@@ -1,0 +1,60 @@
+# Triggers & Automations
+
+Automate recurring and event-driven engineering work directly from your repository. All triggered jobs appear in **Tasks** alongside your direct work, with full logs and Feed notifications.
+
+## Supported Trigger Sources
+
+- **Schedules** — Cron expressions, fixed intervals, or one-time future runs
+- **GitHub** — Pull requests, review comments, push events, and CI workflow failures
+- **Slack & Discord** — Mentions, channel messages, or slash commands (works behind NAT without exposing a public URL via Socket Mode / Gateway)
+- **Feishu / Lark** — Messages over the platform's event stream (also works behind NAT)
+- **Telegram & Email** — Incoming messages routed to a designated Bot
+- **Webhooks** — Custom HTTP triggers from external services. A home machine without a public IP can receive webhooks through your self-hosted relay (see [Relay](../relay.md#receiving-webhooks-behind-nat)).
+
+To control which events wake a Bot and which are only stored as context, see [When a Bot Wakes Up](./bots-and-sessions.md#when-a-bot-wakes-up).
+
+## Defining Triggers in Your Repository
+
+Initialize a starter trigger file in any Git repository:
+
+```bash
+sei triggers init
+```
+
+This creates `.sei/triggers/*.yml`. Here is an example trigger that investigates failed CI checks on pull requests:
+
+```yaml
+name: ci-failure-triage
+on:
+  github:
+    events: [check_run.completed]
+    conclusion: failure
+run:
+  bot: triage-bot
+  tools:
+    - github.read_pr
+    - github.comment_pr
+  prompt: |
+    Inspect the failed check logs, summarize the root cause,
+    and post a proposed fix card to Feed for approval.
+```
+
+Deploy or export trigger configurations with:
+
+```bash
+sei triggers deploy
+sei triggers export
+```
+
+## Safe by Default & Storm-Proof at Scale
+
+Repository-supplied triggers are **disabled by default** when you open an untrusted repository. Review and enable them explicitly in **Tasks › Triggered** (or via `sei triggers enable <name>`) before they can run.
+
+- **Scoped Tool & Token Access**: Each trigger run receives only the tools listed in `run.tools` and short-lived scoped tokens (such as 1-hour GitHub App tokens kept in the daemon vault and revoked automatically when the job finishes).
+- **Per-Message Sender Verification**: Sender permissions are evaluated on every incoming message — if an unverified user replies inside an existing thread, that run automatically drops to read-only, no-network isolation rather than inheriting elevated permissions.
+- **Webhook Flood & Replay Protection**: Public webhook endpoints (`--public-url`) run on a dedicated isolated ingress that verifies HMAC-SHA256 signatures and timestamp windows before parsing payloads, deduplicates deliveries across a 7-day rolling window, and coalesces event bursts server-side so rapid pushes do not trigger runaway runs.
+- **Loop & Rate-Limit Protection**: Sei automatically drops bot self-echoes, prevents unapproved external bots from reopening closed tasks, caps bot-to-bot ping-pong exchanges, and dispatches replies through per-channel rate-limit queues so a rate limit on one channel never stalls others.
+
+## Need Help?
+
+If a trigger did not fire as expected, check [Troubleshooting Triggers](../troubleshooting/index.md#why-did-my-trigger-not-run).

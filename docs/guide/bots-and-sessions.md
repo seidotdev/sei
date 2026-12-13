@@ -1,0 +1,68 @@
+# Sessions & Bots
+
+Sei gives you two ways to work with AI agents, built on the same workspace and history model:
+
+## Sessions (Disposable)
+
+Use a **Session** for focused, one-off tasks:
+
+- Fixing a bug or implementing a single pull request
+- Exploring a codebase or prototyping an idea
+- Running a quick code review or migration
+
+When a Session finishes, its full history and Git checkpoints remain searchable, while its background process unloads automatically to keep your machine fast and light.
+
+### Lightweight Modes
+
+- **Side Chat (`/btw`)** — Ask a quick read-only question beside a running Session without adding anything to its history. If the question grows into real work, promote it to a fork in one click.
+- **Temporary Session** — Lives in memory only and leaves no history, search entries, or memory behind when you close it, unless you choose **Save to Space**.
+- **Scratch Session** — Start a chat in one click in your Space's built-in **Scratch** workspace, with no Git repository needed.
+
+### Steering a Running Agent
+
+- **Steer** adds guidance that the agent picks up at its next safe turn. It never stops a running command.
+- **Interrupt** stops the current turn or tool call. You must choose it explicitly.
+- While an agent waits for your answer to a question or approval, new messages and child results queue up and arrive after you answer, so they never break the prompt.
+
+## Bots (Persistent)
+
+A **Bot** is a long-running, named agent with its own identity, instructions, memory, and schedule. Use Bots for ongoing responsibilities:
+
+- **Code Reviewer Bot** — Watches new PRs and posts structured review summaries to your Feed.
+- **Triage Bot** — Monitors incoming GitHub issues or CI failures and opens draft fixes.
+- **Release Bot** — Prepares changelogs, runs release checks, and asks for your approval before publishing.
+
+Bots can spin up disposable Sessions whenever they need parallel sub-tasks executed, then report concise results back to you in **Feed**. A Bot can also hand a child task to another project; the child always gets the same or fewer permissions than its parent.
+
+### When a Bot Wakes Up
+
+Storing an event and waking a Bot are separate choices. For each source a Bot listens to, you decide which events to keep as context and when they wake the Bot:
+
+- **Immediate** — Wake on every matching event.
+- **Windowed** — Collect events and wake once per time window.
+- **Record only** — Keep the event as searchable context without waking the Bot.
+
+Each wake includes short summaries of the top new items, not just an unread count. A Bot never handles the same event twice, even when two subscriptions deliver it, and your own actions (such as approving the Bot's pull request) do not wake it again. If a watcher keeps failing, it pauses and posts a Feed card instead of waking the Bot in a loop.
+
+## Switching Agents & Rewinding Safely
+
+- **Switch providers mid-conversation**: Start a plan with one coding agent and hand implementation or review to another without losing context.
+- **Fork & Rewind**: Branch a conversation from any earlier turn or restore a Git checkpoint with one click if an experiment goes in the wrong direction.
+
+## Memory & Shared Learnings
+
+- **Versioned Working Memory**: Each Bot's persona (`SOUL`) and working memory (`MEMORY`) are versioned, token-budgeted, synced across high-availability deployments, and included in Space backups. Only the Space Owner (or an approved evolution proposal) can modify a Bot's `SOUL`, while scheduled memory tidying keeps notes concise without silently dropping owner rules.
+- **Shared Knowledge & Dead-End Ledger**: Verified project learnings and failed-approach notes can be shared across parallel agents so a dead end discovered by one agent immediately prevents sibling agents from repeating the same mistake. Dead-end entries automatically mark themselves stale as soon as the underlying files or lockfiles change.
+- **Protected Against Poisoning**: Untrusted external messages and pull requests are structurally prevented from writing to shared Bot memory or learnings, and cross-agent memory hits are always framed as read-only evidence.
+
+## Budgets, Quotas & Smart Model Routing
+
+- **Pre-Turn Budget Reservations**: Sei reserves estimated spend before dispatching turns and settles actual usage when each turn completes, preventing concurrent agent bursts from blowing past per-task, per-Goal, or daily budgets.
+- **Multi-Lane Quota Pools**: Combine personal provider subscriptions, shared team API key pools, and self-hosted local or LAN GPU servers in one workspace. Sei preserves prompt caches via sticky account routing, fails over seamlessly before the first token on transient errors, and pauses background work when subscription headroom drops below 20% so your interactive sessions stay responsive.
+- **Heterogeneous Routing & Independent Review**: Route routine exploration, triage, and summaries to fast or self-hosted models while reserving flagship models for architecture, complex debugging, and independent cross-provider review. Repeated failures automatically escalate to a stronger model tier rather than looping endlessly.
+- **Pin Accounts per Project or Bot**: Assign a specific account to a project or Bot (for example, work and personal), so several accounts run in parallel without switching.
+- **Cache-Aware Failover**: Switching accounts or models mid-session discards the prompt cache. When a quota resets soon, Sei waits for the reset instead of switching. If it does switch, it returns to the original account at the next clean turn after the reset. Sei also checks quota headroom before it starts delegated work.
+- **Paced Resume**: When a quota resets, paused agents resume gradually in priority order, so they do not use up the new window in minutes.
+- **No Silent Downgrades**: Sei checks which models and reasoning levels each CLI version and account supports. If it ever falls back to a different model or a lower reasoning level, you see a Feed notice and a permanent record.
+- **Context Window Cap**: Set a soft context limit per Session or Bot (for example, 200K tokens) to compact or roll over before a long-context pricing tier applies.
+- **Retries Never Double-Bill**: Retrying a launch that may already have started returns the original run instead of starting a second paid one.
