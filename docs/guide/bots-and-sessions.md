@@ -23,6 +23,7 @@ When a Session finishes, its full history and Git checkpoints remain searchable,
 - **Steer** adds guidance that the agent picks up at its next safe turn. It never stops a running command.
 - **Interrupt** stops the current turn or tool call. You must choose it explicitly.
 - While an agent waits for your answer to a question or approval, new messages and child results queue up and arrive after you answer, so they never break the prompt.
+- **Safe Delivery Across Task Switches & Resets** — Queued messages bind to the active task, run, and context generation captured when they were sent. If the Session switches tasks, resets context, or rewinds before delivery, your UI steer pauses and asks you to confirm instead of silently disappearing or hitting the wrong task; automated steers are quarantined with an audit entry; and late child callbacks land in the original task's record without interrupting unrelated work.
 
 ## Bots (Persistent)
 
@@ -33,6 +34,10 @@ A **Bot** is a long-running, named agent with its own identity, instructions, me
 - **Release Bot** — Prepares changelogs, runs release checks, and asks for your approval before publishing.
 
 Bots can spin up disposable Sessions whenever they need parallel sub-tasks executed, then report concise results back to you in **Feed**. A Bot can also hand a child task to another project; the child always gets the same or fewer permissions than its parent.
+
+- **Promoting a Session to a Bot** — Promoting a saved Session always creates a **new Bot** that adopts and manages the original Session (never changing the Session's own identity in place), so the Session keeps its ID, history, and any existing or scheduled task bindings cleanly intact.
+- **Fair Execution Across Bots** — Interactive Sessions keep reserved capacity, while each Bot has a fair active-leaf execution cap so one busy Bot fanning out sub-tasks or races cannot starve other Bots in your Space (with an explicit owner priority boost for urgent incidents).
+- **Scoped Pause & Cancel** — Pausing, cancelling, or archiving a Goal or Task follows the work graph (`Goal → Tasks → delegated Sessions`) and never interrupts a shared specialist Bot's unrelated work in another project.
 
 ### Graduated Autonomy (Earned Per Scope and Model)
 
@@ -54,9 +59,9 @@ Each wake includes short summaries of the top new items, not just an unread coun
 
 ## Switching Agents, Deliverables & Rewinding Safely
 
-- **Switch providers mid-conversation**: Start a plan with one coding agent and hand implementation or review to another without losing context.
-- **Persistent Deliverables & Clean Context Reset**: Work deliverables (patches, reports, documents, screenshots, or external action receipts) are stored with content hashes independently of short-lived Sessions, so they survive conversation compaction and Session cleanup. Resetting a stuck Session's context carries forward only the task definition, acceptance criteria, and committed, verified, authorized deliverables — never drafts or stale chat history.
-- **Fork & Rewind (Git and Plain Folders)**: Branch a conversation from any earlier turn or restore files with one click in both Git repositories and plain non-Git folders (using content-addressed snapshots without adding a hidden `.git` folder). Sei previews the restore and checks twice for outside edits — recovering into a separate worktree or side folder if someone else modified files. For ACP agents without native message truncation, Sei restores files from its own snapshot and rebuilds the conversation cleanly with a clear replay label.
+- **Switch providers mid-conversation (Interactive Sessions & Bot Primary Chats)**: Start a plan with one coding agent and hand implementation or review to another at a clean turn boundary without losing context. Delegated short-lived Sessions do not hot-switch providers mid-run (preserving prompt caches, model-scoped autonomy, and independent review isolation); instead they rotate approved sibling accounts, wait for quota reset, or start a clean Context Reset carrying verified deliverables and worktree diffs.
+- **Four-State Deliverables, Clean Context Reset & Separate Action Receipts**: Work deliverables (patches, reports, documents, or screenshots) live independently of short-lived Sessions and move through four explicit states: **`staged` → `frozen/submitted` → `verified / rejected` → `published`**. Resetting a stuck Session's context carries forward only the task definition, acceptance criteria, and verified or published authorized deliverables — never drafts or stale chat history. Non-rollback external side effects (such as sent emails, webhooks, or payments) are tracked separately as **Receipts** rather than recoverable checkpoints.
+- **Fork & Rewind (Git and Plain Folders)**: Branch a conversation from any earlier turn or restore recoverable workspace **Checkpoints** with one click in both Git repositories and plain non-Git folders (using content-addressed snapshots without adding a hidden `.git` folder). Deleting a source Session preserves branch-point checkpoints for as long as any live fork still depends on them. Sei previews the restore and checks twice for outside edits — recovering into a separate worktree or side folder if someone else modified files. For ACP agents without native message truncation, Sei restores files from its own snapshot and rebuilds the conversation cleanly with a clear replay label.
 
 ## Memory & Shared Learnings
 
@@ -70,7 +75,7 @@ Each wake includes short summaries of the top new items, not just an unread coun
 - **Multi-Lane Quota Pools**: Combine personal provider subscriptions, shared team API key pools, and self-hosted local or LAN GPU servers in one workspace. Sei preserves prompt caches via sticky account routing, fails over seamlessly before the first token on transient errors, and pauses background work when subscription headroom drops below 20% so your interactive sessions stay responsive.
 - **Heterogeneous Routing & Independent Review**: Route routine exploration, triage, and summaries to fast or self-hosted models while reserving flagship models for architecture, complex debugging, and independent cross-provider review. Repeated failures automatically escalate to a stronger model tier rather than looping endlessly.
 - **Pin Accounts per Project or Bot**: Assign a specific account to a project or Bot (for example, work and personal), so several accounts run in parallel without switching.
-- **Cache-Aware Failover**: Switching accounts or models mid-session discards the prompt cache. When a quota resets soon, Sei waits for the reset instead of switching. If it does switch, it returns to the original account at the next clean turn after the reset. Sei also checks quota headroom before it starts delegated work.
+- **Cache-Aware, Authorization-Bound Failover**: Switching accounts or models mid-session discards the prompt cache. When a quota resets soon, Sei waits for the reset instead of switching. Automatic pre-first-token failover only rotates within your authorized equivalent route set (same provider, model, reasoning level, and approved accounts); for high-risk scopes, crossing outside approved routes waits for reset or asks for your approval rather than switching silently. When a session does fail over within an eligible set, it returns to the original account at the next clean turn after the reset. Sei also checks quota headroom before starting delegated work.
 - **Paced Resume**: When a quota resets, paused agents resume gradually in priority order, so they do not use up the new window in minutes.
 - **No Silent Downgrades**: Sei checks which models and reasoning levels each CLI version and account supports. If it ever falls back to a different model or a lower reasoning level, you see a Feed notice and a permanent record.
 - **Context Window Cap**: Set a soft context limit per Session or Bot (for example, 200K tokens) to compact or roll over before a long-context pricing tier applies.

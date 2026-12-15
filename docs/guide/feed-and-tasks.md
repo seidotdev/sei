@@ -34,7 +34,7 @@ When dozens or hundreds of agents run concurrently, Feed compresses activity so 
 - **Scoped Supervisor Bots** — Sub-agents report to their supervising Bot first. Within a budget and capability envelope you authorize upfront, a Supervisor Bot can clear routine sub-task requests while escalating boundary-crossing actions (such as external writes or protected branch merges) to you.
 - **Presence Modes & Emergency Stop** — Switch between **Active** (quiet mobile pushes while you are at your desk), **Quiet** (bundled periodic summaries), and **AFK** (capped away-mode budgets with a concise **Return Brief** when you get back). Trigger **Emergency Stop (`ESTOP`)** anytime to freeze a single Goal or an entire Space immediately.
 - **Organized at 100+ Agents** — Group Sessions and Bots into project folders, collapse them, or switch to a compact tree. Scheduled Bot runs fold into one stream by default with one-click bulk archive, and your tab and workspace layout syncs across paired devices.
-- **One Tree per Workflow** — Every delegated child, local or remote, appears in one visible tree under its parent Goal or Bot, with its phase, status, and answer. Stop or cancel a whole subtree in one action.
+- **One Tree per Workflow** — Every delegated child, local or remote, appears in one visible tree under its parent Goal or Bot, with its phase, status, and answer. Stop, pause, or cancel a whole work subtree in one action without disrupting a shared specialist Bot's tasks in other projects.
 
 ### Approvals on the Move
 
@@ -65,8 +65,10 @@ Switch tabs at the top of **Tasks** depending on how you want to inspect work:
 
 Independent read-only review works for both code changes and non-code deliverables such as reports, plans, and audits:
 
+- **Clear deliverable lifecycle** — Deliverables advance from `staged` (working draft) to `frozen/submitted` (immutable snapshot for verification and review), then `verified` or `rejected`, and finally `published`. Reviewers inspect frozen snapshots rather than mutable drafts.
 - **Multiple check types** — Pair tasks with shell commands, structured schema checks, citation grounding, or rubric-based review by an independent evaluator.
 - **Mechanical citation grounding** — Before review, Sei checks deterministically that every cited file was read in full during the same run and still matches its content hash. Clipped reads are marked unverifiable rather than passed, and plain-text claims never count as proof.
+- **Cross-Run Goal Acceptance Manifests** — Because a Goal coordinates multiple child tasks across projects rather than running as a single leaf, Goal-level acceptance freezes an immutable manifest mapping each Goal criterion to pinned member task proofs and cross-project integration constraints. An independent read-only review checks the manifest as a whole; cancelled member tasks never count as satisfied without an explicit per-criterion waiver, empty Goals never auto-pass, and changing any pinned member automatically marks the manifest stale.
 - **Revision-bound proofs** — Changing a deliverable automatically invalidates earlier verification results so stale checks never carry over.
 
 ### Parallel Merge Queues for Monorepos
@@ -74,8 +76,8 @@ Independent read-only review works for both code changes and non-code deliverabl
 When many agents modify the same repository in parallel, Sei coordinates landing without manual rebase storms:
 
 - **Scoped Parallel Trains** — Changes touching disjoint packages or directories advance in parallel rather than blocking behind a single global queue.
-- **Speculative Batching & Bisection** — Ready changes verify together in batches; if a batch check fails, Sei automatically bisects to isolate and evict only the failing change while letting healthy changes proceed.
+- **Speculative Batching, Bisection & Fair Attribution** — Ready changes verify together in batches; if a batch check fails, Sei re-runs once to filter transient flakes, then bisects to isolate and evict only the failing change while letting healthy changes proceed. Only the confirmed offending change bears blame or bisection cost — two individually passing changes that conflict together are recorded as an integration conflict without penalizing either Bot.
 - **Automated Conflict Recovery** — Generated files and package lockfiles (`Cargo.lock`, `pnpm-lock.yaml`, `uv.lock`, `go.sum`) settle automatically before any agent is woken; harder conflicts route back to the originating agent or a dedicated conflict-resolver before escalating to Feed.
-- **Protected Branch Control** — Speculative checks run automatically, while landing to protected branches (`main`) waits for your batch approval card — or an explicit standing merge policy scoped to approved paths and passing checks.
+- **Protected Branch Control** — Speculative checks run automatically, while landing to protected branches (`main`) waits for your batch approval card — or an explicit standing merge policy scoped to approved paths, passing checks, budget caps, and instant revocation.
 
 Click any task card to zoom straight into the live workspace (**The Cockpit**) with its conversation, file diffs, terminal output, and checkpoints.

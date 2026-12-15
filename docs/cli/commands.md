@@ -57,4 +57,4 @@ Every runtime role and day-to-day command lives inside the single `sei` binary.
 | Command | Description |
 |---|---|
 | `sei acp` | Expose Sei over the Agent Client Protocol (ACP) for compatible editors and tools |
-| `sei mcp` | Expose explicitly allowlisted Bot capabilities over local stdio or owner-only socket with per-client capability tokens, budget limits, and data-destination checks *(planned)* |
+| `sei mcp` | Expose explicitly allowlisted Bot capabilities over local stdio or owner-only socket with per-client capability tokens, budget limits, data-destination checks, and two-stage `acceptance_id` receipts (no premature Task before Gate approval; strict conflict rejection on same-key different-params) *(planned)* |
