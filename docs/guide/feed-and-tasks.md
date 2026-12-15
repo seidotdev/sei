@@ -23,7 +23,7 @@ A Session is not marked complete just because the agent stopped talking. If it s
 
 ### Direct Reply Routing
 
-You can comment on or answer any Feed card directly inline. Your reply is routed straight back to the specific Session or Bot that sent the card — no copy-pasting or switching windows required.
+You can comment on or answer any Feed card directly inline. Your reply is routed straight back to the specific Session or Bot that sent the card — no copy-pasting or switching windows required. If the task has moved to another Bot since the card was sent, your answer goes to the Bot that owns the task now. An answer to a card that has already closed changes nothing, and Sei tells you that it was closed.
 
 ### Staying Focused at Fleet Scale
 
@@ -32,7 +32,7 @@ When dozens or hundreds of agents run concurrently, Feed compresses activity so 
 - **Clustered Batch Cards** — Similar approvals or green reviews across parallel agents automatically group into a single card. You can **Approve All**, inspect outliers, or promote a recurring approval into a scoped standing policy (`Once`, `Shadow Observe 24h`, or `Standing Policy`).
 - **Impact-Based Ordering** — Cards in **Needs You** sort by urgency and how many blocked agents they unblock, not raw arrival time. Opening a card to read it automatically pauses its approval timeout.
 - **Scoped Supervisor Bots** — Sub-agents report to their supervising Bot first. Within a budget and capability envelope you authorize upfront, a Supervisor Bot can clear routine sub-task requests while escalating boundary-crossing actions (such as external writes or protected branch merges) to you.
-- **Presence Modes & Emergency Stop** — Switch between **Active** (quiet mobile pushes while you are at your desk), **Quiet** (bundled periodic summaries), and **AFK** (capped away-mode budgets with a concise **Return Brief** when you get back). Trigger **Emergency Stop (`ESTOP`)** anytime to freeze a single Goal or an entire Space immediately.
+- **Presence Modes & Emergency Stop** — Switch between **Active** (quiet mobile pushes while you are at your desk), **Quiet** (bundled periodic summaries), and **AFK** (capped away-mode budgets with a concise **Return Brief** when you get back). Trigger **Emergency Stop (`ESTOP`)** anytime to stop a single Goal or an entire Space. Sei blocks new dispatch and holds outbound writes at once, asks each running agent to stop, and freezes any agent that does not confirm. A local command that is already running can still reach a remote system before it is frozen.
 - **Organized at 100+ Agents** — Group Sessions and Bots into project folders, collapse them, or switch to a compact tree. Scheduled Bot runs fold into one stream by default with one-click bulk archive, and your tab and workspace layout syncs across paired devices.
 - **One Tree per Workflow** — Every delegated child, local or remote, appears in one visible tree under its parent Goal or Bot, with its phase, status, and answer. Stop, pause, or cancel a whole work subtree in one action without disrupting a shared specialist Bot's tasks in other projects.
 
