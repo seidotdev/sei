@@ -42,5 +42,5 @@ A Sei plugin can be written in any language and consists of:
 ## Security Model
 
 - Plugins declare every capability upfront in `sei-plugin.json`.
-- Declarative, data-only, and declarative-UI plugins run no arbitrary code, launch no backend processes, and cannot declare executable MCP servers or bundle executable skills. Any plugin that runs its own backend code or native binary (`runtime.command`) is trusted code: it can read your files and use the network, and the install prompt says so.
+- Declarative, data-only, and declarative-UI plugins run no arbitrary code, load no custom webview frames, launch no backend processes, and cannot declare executable MCP servers or bundle executable skills. Any plugin that runs its own backend code, custom webview frame, or native binary (`runtime.command`) is trusted code: it can read your files and use the network, and the install prompt says so.
 - Any MCP tools contributed by plugins are hash-pinned against mid-session definition tampering, and any outbound request that uses your stored credentials requires an explicit named grant approved by the user.
