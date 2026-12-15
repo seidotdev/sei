@@ -19,7 +19,7 @@ Sei scales smoothly from a single laptop to thousands of concurrent agents witho
 
 - **Fast Single-Host Default**: Out of the box, a single `sei daemon` uses local SQLite with a separate, rebuildable search index to sustain hundreds of concurrent agents with low idle memory.
 - **Horizontal Multi-Space Scaling**: Split large organizations or business domains into independent Spaces and manage them together from **All Spaces** in the app.
-- **High-Availability Mega-Spaces**: When a single Space needs active-active control-plane redundancy or managed relational storage for thousands of concurrent agents, point the same `sei daemon` to PostgreSQL and object storage:
+- **High-Availability Spaces**: When a single Space needs managed relational storage (such as RDS/PITR backups) or automatic control-plane failover across standby `sei daemon` nodes, point the same `sei daemon` to PostgreSQL and object storage. One active primary daemon holds the Space lease at any time while standby nodes take over automatically on lease expiry without split-brain lock conflicts:
 
 ```bash
 sei daemon --no-worker --db postgres://user:pass@db.internal:5432/sei
