@@ -23,7 +23,7 @@ Every runtime role and day-to-day command lives inside the single `sei` binary.
 | `sei logout` | Sign out of your Sei Account (existing paired local keys keep working) |
 | `sei space list` | List connected Spaces |
 | `sei space switch <name>` | Switch active Space in the CLI |
-| `sei space invite <email>` | Planned: invite a teammate to a Space (`--preset admin\|member\|observer`). In the first release, only the Space owner runs and approves work |
+| `sei space invite <email>` | Planned: invite a teammate to a Space (`--preset admin\|member\|observer`); until team roles ship, only the Space owner runs and approves work |
 | `sei space set-relay <url>` | Move a Space to another relay; paired devices reconnect without re-pairing |
 | `sei pair` | Display a QR code / pairing link for no-account public-key pairing |
 | `sei devices approve <code>` | Approve a new device's 6-digit verification code |

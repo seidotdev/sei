@@ -75,7 +75,7 @@ You can also opt in your phone or tablet as an on-demand mobile Worker when you 
 
 In Sei, each `sei daemon` is a **Space** (a trusted personal or team workspace where collaborators share projects and environments). You can connect to multiple Spaces at once — for example, your personal Mac Mini (`Personal`) and your company's shared server (`Team Engineering`):
 
-- **Automatic sync with a free Sei Account**: Sign in on macOS, Windows, Linux, iOS, Android, or Web to see all of your Spaces automatically. Planned: invite teammates by email (`sei space invite alice@company.com --preset member` or `observer`) with zero seat fees. In the first release, only the Space owner runs and approves work.
+- **Automatic sync with a free Sei Account**: Sign in on macOS, Windows, Linux, iOS, Android, or Web to see all of your Spaces automatically. Planned: invite teammates by email (`sei space invite alice@company.com --preset member` or `observer`) with zero seat fees; until team roles ship, only the Space owner runs and approves work.
 - **No-account public-key mode**: Prefer pure local pairing? Skip sign-in and add any Space via QR code or pairing link (`sei space add <pair-link>`).
 - **One-tap Space switcher**: Switch between your personal machine and team workspaces instantly from the top-left Space pill (`⌘I` / `⌘1–9`), or open **All Spaces** to clear approvals across every Space at once.
 - **One-click Hand-off**: Move a Git branch and summary from your personal Space into a shared team Space without exposing private history or credentials.
