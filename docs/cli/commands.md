@@ -52,8 +52,9 @@ Every runtime role and day-to-day command lives inside the single `sei` binary.
 | `sei doctor --bundle` | Export a redacted diagnostic bundle (including fleet health snapshots) for bug reports |
 | `sei debug replay <session-id>` | Deterministically replay captured session events offline without spending model credits |
 
-## Scripting & ACP
+## Scripting, MCP & ACP
 
 | Command | Description |
 |---|---|
 | `sei acp` | Expose Sei over the Agent Client Protocol (ACP) for compatible editors and tools |
+| `sei mcp` | Expose explicitly allowlisted Bot capabilities over local stdio or owner-only socket with per-client capability tokens, budget limits, and data-destination checks *(planned)* |

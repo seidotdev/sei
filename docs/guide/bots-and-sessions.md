@@ -34,6 +34,14 @@ A **Bot** is a long-running, named agent with its own identity, instructions, me
 
 Bots can spin up disposable Sessions whenever they need parallel sub-tasks executed, then report concise results back to you in **Feed**. A Bot can also hand a child task to another project; the child always gets the same or fewer permissions than its parent.
 
+### Graduated Autonomy (Earned Per Scope and Model)
+
+Bots start in propose-first mode: they present suggested tasks for your approval before acting. Over time, you can grant standing approval for specific scopes without handing over blanket autonomy:
+
+- **Scoped by execution path** — Track record is separated by project, action type, risk level, and model tier. High volume on low-risk tasks never earns approval for high-risk actions, and autonomous runs do not earn their own promotion credits.
+- **No silent trust transfer across models** — Switching a Bot to a different model never silently inherits the old model's standing approval. When a new model ships, Sei can run offline shadow replay against your scope's independent holdout cases and send a one-click transfer card if there are zero regressions.
+- **Slow to promote, instant to fall back** — Moving up requires verified outcomes over time and your explicit sign-off. A severe rejection, post-merge revert, policy violation, or emergency stop immediately returns that scope to manual approval.
+
 ### When a Bot Wakes Up
 
 Storing an event and waking a Bot are separate choices. For each source a Bot listens to, you decide which events to keep as context and when they wake the Bot:
@@ -44,16 +52,17 @@ Storing an event and waking a Bot are separate choices. For each source a Bot li
 
 Each wake includes short summaries of the top new items, not just an unread count. A Bot never handles the same event twice, even when two subscriptions deliver it, and your own actions (such as approving the Bot's pull request) do not wake it again. If a watcher keeps failing, it pauses and posts a Feed card instead of waking the Bot in a loop.
 
-## Switching Agents & Rewinding Safely
+## Switching Agents, Deliverables & Rewinding Safely
 
 - **Switch providers mid-conversation**: Start a plan with one coding agent and hand implementation or review to another without losing context.
-- **Fork & Rewind**: Branch a conversation from any earlier turn or restore a Git checkpoint with one click if an experiment goes in the wrong direction.
+- **Persistent Deliverables & Clean Context Reset**: Work deliverables (patches, reports, documents, screenshots, or external action receipts) are stored with content hashes independently of short-lived Sessions, so they survive conversation compaction and Session cleanup. Resetting a stuck Session's context carries forward only the task definition, acceptance criteria, and committed, verified, authorized deliverables — never drafts or stale chat history.
+- **Fork & Rewind (Git and Plain Folders)**: Branch a conversation from any earlier turn or restore files with one click in both Git repositories and plain non-Git folders (using content-addressed snapshots without adding a hidden `.git` folder). Sei previews the restore and checks twice for outside edits — recovering into a separate worktree or side folder if someone else modified files. For ACP agents without native message truncation, Sei restores files from its own snapshot and rebuilds the conversation cleanly with a clear replay label.
 
 ## Memory & Shared Learnings
 
-- **Versioned Working Memory**: Each Bot's persona (`SOUL`) and working memory (`MEMORY`) are versioned, token-budgeted, synced across high-availability deployments, and included in Space backups. Only the Space Owner (or an approved evolution proposal) can modify a Bot's `SOUL`, while scheduled memory tidying keeps notes concise without silently dropping owner rules.
-- **Shared Knowledge & Dead-End Ledger**: Verified project learnings and failed-approach notes can be shared across parallel agents so a dead end discovered by one agent immediately prevents sibling agents from repeating the same mistake. Dead-end entries automatically mark themselves stale as soon as the underlying files or lockfiles change.
-- **Protected Against Poisoning**: Untrusted external messages and pull requests are structurally prevented from writing to shared Bot memory or learnings, and cross-agent memory hits are always framed as read-only evidence.
+- **Versioned Working Memory & Shared Playbooks**: Each Bot's persona (`SOUL`) and working memory (`MEMORY`) are versioned, token-budgeted, synced across high-availability deployments, and included in Space backups. Space- and Goal-level **Playbooks** (planned) hold versioned shared rules with optimistic conflict checks; only the Space Owner (or an approved evolution proposal) can modify a Bot's `SOUL` or Playbook rules, while scheduled memory tidying keeps notes concise without silently dropping owner rules.
+- **Evidence-Only Findings & Dead-End Ledger**: Verified project findings and failed-approach notes can be shared across parallel agents so a dead end discovered by one agent immediately prevents sibling agents from repeating the same mistake. Findings are strictly framed as read-only evidence to weigh — never as instructions or permissions — and dead-end entries mark themselves stale automatically when the underlying files or dependencies change.
+- **Protected Against Poisoning**: Untrusted external messages and pull requests are structurally prevented from writing to shared Bot memory or learnings, and memory provenance is stamped by Sei from the real triggering message rather than an agent's self-report.
 
 ## Budgets, Quotas & Smart Model Routing
 

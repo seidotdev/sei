@@ -61,6 +61,14 @@ Switch tabs at the top of **Tasks** depending on how you want to inspect work:
 - **Goals** — Track multi-step objectives, milestones, and verification progress. Durable Goals survive restarts and sleep across hours or days with zero idle memory overhead, automatically halting if a step hits repeated crashes.
 - **Trackers** — Filter synced work across GitHub, Linear, and email queues.
 
+### Verification Beyond Code
+
+Independent read-only review works for both code changes and non-code deliverables such as reports, plans, and audits:
+
+- **Multiple check types** — Pair tasks with shell commands, structured schema checks, citation grounding, or rubric-based review by an independent evaluator.
+- **Mechanical citation grounding** — Before review, Sei checks deterministically that every cited file was read in full during the same run and still matches its content hash. Clipped reads are marked unverifiable rather than passed, and plain-text claims never count as proof.
+- **Revision-bound proofs** — Changing a deliverable automatically invalidates earlier verification results so stale checks never carry over.
+
 ### Parallel Merge Queues for Monorepos
 
 When many agents modify the same repository in parallel, Sei coordinates landing without manual rebase storms:
