@@ -29,12 +29,11 @@ You can comment on or answer any Feed card directly inline. Your reply is routed
 
 When dozens or hundreds of agents run concurrently, Feed compresses activity so only high-leverage decisions reach you:
 
-- **Clustered Batch Cards** — Similar approvals or green reviews across parallel agents automatically group into a single card. You can **Approve All**, inspect outliers, or promote a recurring approval into a scoped standing policy (`Once`, `Shadow Observe 24h`, or `Standing Policy`).
-- **Impact-Based Ordering** — Cards in **Needs You** sort by urgency and how many blocked agents they unblock, not raw arrival time. Opening a card to read it automatically pauses its approval timeout.
-- **Scoped Supervisor Bots** — Sub-agents report to their supervising Bot first. Within a budget and capability envelope you authorize upfront, a Supervisor Bot can clear routine in-turn tool permissions for its children while escalating turn-boundary approval gates and boundary-crossing actions (such as external writes or protected branch merges) to you.
+- **Scoped Pre-Authorized Host Firewall** — Sub-agents report to their supervising Bot first. Within a budget and capability envelope you authorize upfront, routine in-turn tool permissions are cleared deterministically by the host with zero model calls, while turn-boundary approval gates and boundary-crossing actions (such as external writes or protected branch merges) escalate to you.
+- **Impact-Based Ordering & Bounded Top-K View** — Cards in **Needs You** sort by urgency and how many blocked agents they unblock, not raw arrival time, showing a bounded Top-K list so large runs never flood your inbox.
 - **Presence Modes & Emergency Stop** — Switch between **Active** (quiet mobile pushes while you are at your desk), **Quiet** (bundled periodic summaries), and **AFK** (capped away-mode budgets with a concise **Return Brief** when you get back). Trigger **Emergency Stop (`ESTOP`)** anytime to stop a single Goal or an entire Space. Sei blocks new dispatch and holds outbound writes at once, asks each running agent to stop, and freezes the managed child process group of any affected slot that does not confirm (leaving unrelated Goals on the same Worker undisturbed). A local command that is already running can still reach a remote system before it is frozen.
 - **Organized at 100+ Agents** — Group Sessions and Bots into project folders, collapse them, or switch to a compact tree. Scheduled Bot runs fold into one stream by default with one-click bulk archive, and your tab and workspace layout syncs across paired devices.
-- **One Tree per Workflow** — Every delegated child, local or remote, appears in one visible tree under its parent Goal or Bot, with its phase, status, and answer. Stop, pause, or cancel a whole work subtree in one action without disrupting a Bot's unrelated work.
+- **One Tree per Workflow** — Every delegated child, local or remote, appears in one visible tree under its parent Goal or Task, with its phase, status, and answer. Stop, pause, or cancel a whole work subtree in one action without disrupting a Bot's unrelated work.
 
 ### Approvals on the Move
 
@@ -70,13 +69,11 @@ Independent read-only review works for both code changes and non-code deliverabl
 - **Goal-level acceptance** — A Goal completes only after every required member task passes (cancelled member tasks never count as satisfied, and empty Goals never auto-pass), followed by an independent read-only review of the combined result.
 - **Revision-bound proofs** — Changing a deliverable automatically invalidates earlier verification results so stale checks never carry over.
 
-### Parallel Merge Queues for Monorepos
+### Safe Local Landing & Forge Merge Queues
 
-When many agents modify the same repository in parallel, Sei coordinates landing without manual rebase storms:
+Sei protects local repositories and integrates cleanly with your Git forge's merge queue:
 
-- **Scoped Parallel Trains** — Changes touching disjoint packages or directories advance in parallel rather than blocking behind a single global queue.
-- **Speculative Batching, Bisection & Fair Attribution** — Ready changes verify together in batches; if a batch check fails, Sei bisects to isolate and evict only the confirmed offending change while letting healthy changes proceed. Only the confirmed offending change bears blame or bisection cost, without penalizing innocent Bots.
-- **Automated Conflict Recovery** — Generated files and package lockfiles (`Cargo.lock`, `pnpm-lock.yaml`, `uv.lock`, `go.sum`) settle automatically before any agent is woken; harder conflicts route back to the originating agent or a dedicated conflict-resolver before escalating to Feed.
-- **Protected Branch Control** — Speculative checks run automatically, while landing to protected branches (`main`) waits for your batch approval card — or an explicit standing merge policy scoped to approved paths, passing checks, budget caps, and instant revocation.
+- **Exclusive Checkout Locks & Isolated Sandbox Git** — Concurrent Sessions targeting the same checkout serialize writes cleanly, while sandboxed background runs use private `.git` metadata with read-only object alternates so no task can tamper with shared hooks or refs.
+- **Clean Local Landing & Forge Handoff** — Verified local changes can land atomically via zero-checkout merge checks, while shared repository PRs hand off cleanly to GitHub or GitLab Merge Queues under explicit approval gates.
 
 Click any task card to zoom straight into the live workspace (**The Cockpit**) with its conversation, file diffs, terminal output, and checkpoints.

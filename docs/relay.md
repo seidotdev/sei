@@ -28,7 +28,7 @@ Your `sei daemon` makes an **outbound** connection to the relay, and your phone 
 
 - **End-to-end encrypted**: Every prompt, diff, terminal stream, and approval card is encrypted between your paired devices before it ever touches the relay.
 - **Zero-knowledge relay**: The relay server only forwards encrypted packets. Even if a relay server is compromised, it cannot read your code, modify messages without detection, or see who is talking to whom.
-- **Works with or without a Sei Account**: Sign in with a free Sei Account for automatic Space discovery across devices, or skip sign-in and pair purely via QR code / one-time pairing link — in both modes, first-time pairing uses the same end-to-end encrypted handshake inside an isolated pairing-only state (consuming the one-time token and registering the device only after encrypted key confirmation), and the relay never sees account details or plaintext data.
+- **Zero-account public-key pairing**: Pair devices directly via QR code or a one-time pairing link — first-time pairing uses the same end-to-end encrypted handshake inside an isolated pairing-only state (consuming the one-time token and registering the device only after encrypted key confirmation), and the relay never sees plaintext data.
 - **Instant, authenticated per-device revocation**: If you lose your phone, revoke just that device (`sei devices revoke <id>`) — its connection is terminated immediately without affecting your other devices. Permanent revocation is delivered inside an authenticated handshake response so an untrusted relay cannot spoof a disconnect code to wipe your local pairing.
 - **Off by default on fresh installs**: Relay is only enabled when you explicitly opt in during pairing (or pass `--relay`). Running `sei daemon --offline` disables all external relay traffic completely.
 
@@ -81,14 +81,6 @@ Verify health with:
 
 ```bash
 curl http://127.0.0.1:8443/healthz
-```
-
-### Option 3: Cloudflare Worker
-
-You can also deploy the open-source Cloudflare Worker build of `sei-relay` directly to your own Cloudflare account:
-
-```bash
-npx wrangler deploy
 ```
 
 ---

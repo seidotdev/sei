@@ -8,7 +8,7 @@
 
 - **[Install Sei](./getting-started/install.md)** — Install the `sei` CLI and native apps for macOS, Windows, Linux, iOS, and Android.
 - **[Quickstart](./getting-started/quickstart.md)** — Start your first coding session and pair your phone in under 3 minutes.
-- **[Supported Coding Agents](./getting-started/agents.md)** — Connect Claude Code, Codex, OpenCode, Pi, and other coding CLIs.
+- **[Supported Coding Agents](./getting-started/agents.md)** — Connect Claude Code, Codex, Pi, and any ACP-compatible coding CLI.
 
 ---
 
@@ -22,9 +22,9 @@
 
 ---
 
-## Multi-Machine & Team Setup
+## Multi-Machine Setup
 
-- **[Multi-Machine & Teams](./multi-machine/overview.md)** — Grow seamlessly from one computer to a multi-machine fleet or shared team workspace, add remote or mobile Workers, and switch Spaces with one tap.
+- **[Multi-Machine Setup](./multi-machine/overview.md)** — Grow seamlessly from one computer to a multi-machine fleet of remote Workers and switch Spaces with one tap.
 - **[Relay & Self-Hosting](./relay.md)** — Connect across firewalls without port forwarding using the free zero-account relay or your own 100% open-source self-hosted `sei-relay`.
 
 ---
@@ -32,6 +32,6 @@
 ## Reference & Extensibility
 
 - **[CLI Reference](./cli/commands.md)** — Essential `sei` commands for daemons, workers, triggers, and diagnostics.
-- **[Plugins](./plugins/overview.md)** — Install community plugins or write your own with `sei-plugin.json`, lifecycle hooks, and native UI components.
-- **[SDK Quickstart](./sdk/quickstart.md)** — Automate and integrate with Sei from TypeScript, Python, Rust, Swift, or Kotlin.
+- **[Extensions (MCP, Skills & ACP)](./plugins/overview.md)** — Extend Sei with standard MCP servers, `SKILL.md` skills, webhooks, and `sei acp`.
+- **[SDK Quickstart](./sdk/quickstart.md)** — Automate and integrate with Sei from Rust, Swift, Kotlin, Web/WASM, or `sei --json`.
 - **[Troubleshooting](./troubleshooting/index.md)** — Diagnose connection issues and understand why a trigger did not run.

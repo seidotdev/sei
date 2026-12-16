@@ -2,19 +2,19 @@
 
 Connect to your local or remote `sei daemon` programmatically to start sessions, stream live updates, respond to Feed cards, or build custom automation.
 
-## Official Packages
+## Official Packages & Automation Paths
 
-| Language | Package |
-|---|---|
-| TypeScript / JavaScript | `@sei_dev/sdk` |
-| Python | `sei-sdk` |
-| Rust | `sei-sdk` |
-| Swift (macOS / iOS) | `SeiSDK` |
-| Kotlin (Android / JVM) | `dev.sei:sdk` |
+| Target | Package / Interface | Notes |
+|---|---|---|
+| Rust | `sei-sdk-rs` (`sei-client`) | Native Rust client with local UDS, encrypted WebSocket, keyring, and path selection |
+| Browser / Web | `@sei_dev/sdk` (WebAssembly) | Compiled from the same sans-I/O Rust protocol core (~250 KB WASM) over encrypted WebSocket |
+| Swift (macOS / iOS) | `SeiSDK` (UniFFI) | Shared native client bindings for desktop and mobile apps |
+| Kotlin (Android) | `dev.sei:sdk` (UniFFI) | Shared native client bindings for Android apps |
+| Python / Node / Shell scripts | `sei --json` or `sei mcp` | Structured NDJSON CLI and standard MCP interface — no native language extension maintenance required |
 
 All official SDKs share the same encrypted transport and authentication behavior, including automatic local discovery and device-key pairing.
 
-## TypeScript Example
+## Browser / Web TypeScript Example
 
 ```bash
 npm install @sei_dev/sdk
@@ -33,25 +33,14 @@ const session = await sei.sessions.create({
 
 for await (const event of sei.sessions.stream(session.id)) {
   if (event.type === "message.delta") {
-    process.stdout.write(event.text);
+    console.log(event.text);
   }
 }
 ```
 
-## Python Example
+## CLI JSON Automation Example
 
 ```bash
-pip install sei-sdk
-```
-
-```python
-import asyncio
-from sei_sdk import SeiClient
-
-async def main():
-    async with await SeiClient.connect() as sei:
-        status = await sei.status()
-        print("Connected workers:", status.workers)
-
-asyncio.run(main())
+sei status --json
+sei exec --permission read-only --json "Audit error handling in src/api"
 ```

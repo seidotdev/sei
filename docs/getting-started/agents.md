@@ -8,9 +8,8 @@ Sei connects natively to:
 
 - **Claude Code**
 - **Codex**
-- **OpenCode**
-- **Pi** / **OMP**
-- **Any ACP-compatible coding agent**
+- **Pi**
+- **Any ACP-compatible coding agent** (with automatic capability detection and graceful degradation)
 
 ## Detecting or Installing Agents
 

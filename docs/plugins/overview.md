@@ -1,46 +1,16 @@
-# Plugins
+# Extensions (MCP, Skills & ACP)
 
-Extend Sei with custom tools, workflow hooks, connectors, and native UI panels — without compromising security or rebuilding per platform.
+Extend Sei using open standards — **MCP servers**, **`SKILL.md` skills**, **CLI/webhooks**, and **`sei acp`** — without installing an embedded plugin runtime or shipping custom client JavaScript.
 
-## Installing & Managing Plugins
+## Standard Extension Paths
 
-```bash
-sei plugins list
-sei plugins install <plugin-name-or-path>
-sei plugins enable <plugin-id>
-sei plugins disable <plugin-id>
-```
-
-Repository-bundled plugins are **disabled by default** until you review their requested permissions and explicitly enable them.
-
-## Writing a Plugin
-
-A Sei plugin can be written in any language and consists of:
-
-1. **Manifest (`sei-plugin.json`)** — Declares plugin metadata, version, entry command, requested permissions, and subscribed hooks.
-2. **Lifecycle Hooks** — Subscribe to workspace, session, task, feed, tool, or approval events to automate checks, enrich context, or bridge external tools.
-3. **Declarative Native UI** — Return structured UI cards and panels that Sei renders natively across macOS, Windows, Linux, iOS, and Android — with zero custom client-side JavaScript required.
-
-### Minimal `sei-plugin.json` Example
-
-```json
-{
-  "schemaVersion": 1,
-  "id": "acme.release-checklist",
-  "name": "Release Checklist",
-  "version": "0.1.0",
-  "runtime": {
-    "command": ["node", "./index.js"]
-  },
-  "permissions": {
-    "hooks": ["task.beforeComplete"],
-    "feed": ["postCard"]
-  }
-}
-```
+1. **MCP Servers (`sei mcp` & Worker-Managed MCP)** — Connect external tools and data sources over standard stdio or HTTP MCP. Sei pins approved tool definitions by cryptographic hash and strips secrets from agent environments.
+2. **Skills (`~/.agents/skills` & Repository Skills)** — Share reusable workflows with `SKILL.md` files across every coding CLI you run in Sei. Personal skills in `~/.agents/skills` load by default; repository-bundled skills stay disabled until you review and approve them.
+3. **Editor & Tool Integration (`sei acp` & `sei --json`)** — Drive Sei from compatible editors over the Agent Client Protocol (`sei acp`, including 30-second ephemeral `TemporaryMcp` attachments run on the Worker) or script workflows cleanly via `sei --json` and webhooks.
+4. **Native Deck Cards** — Sei renders built-in native cards (`Gate`, `Form`, `Plan`, `Diff`, `Decision`, `Return Brief`, and `Race Compare`) across macOS, Windows, Linux, iOS, and Android with zero client-side script execution.
 
 ## Security Model
 
-- Plugins declare every capability upfront in `sei-plugin.json`.
-- Declarative, data-only, and declarative-UI plugins run no arbitrary code, load no custom webview frames, launch no backend processes, and cannot declare executable MCP servers or bundle executable skills. Any plugin that runs its own backend code, custom webview frame, or native binary (`runtime.command`) is trusted code: it can read your files and use the network, and the install prompt says so.
-- Any MCP tools contributed by plugins are hash-pinned against mid-session definition tampering, and any outbound request that uses your stored credentials requires an explicit named grant approved by the user.
+- Repository-supplied hooks, `.mcp.json` entries, skills, and triggers are **disabled by default** until you explicitly review and approve them.
+- Approved MCP tools are hash-pinned against mid-session definition tampering; any drift quarantines the server until you run `sei mcp trust <server>`.
+- Outbound requests that use stored credentials pass through Sei's credential proxy and require explicit named grants approved by the Space owner.
