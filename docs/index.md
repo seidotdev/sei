@@ -15,7 +15,6 @@
 ## Everyday Workflow
 
 - **[Feed & Tasks](./guide/feed-and-tasks.md)** — Answer agent questions and approvals in Feed; organize direct tasks, tracked issues, triggers, and long-running goals in Tasks.
-- **[Intent Bar](./guide/intent-bar.md)** — Dispatch work, switch projects, or find any conversation from one universal command bar.
 - **[Sessions & Bots](./guide/bots-and-sessions.md)** — Know when to spin up a disposable Session versus a persistent Bot.
 - **[Triggers & Automations](./guide/triggers.md)** — Run agents on schedules, pull requests, CI failures, Slack messages, or webhooks using `.sei/triggers/*.yml`.
 - **[Security & Approvals](./guide/security.md)** — Understand how Sei protects credentials, keeps repository-supplied settings off until you approve them, and gates sensitive actions.

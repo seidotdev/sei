@@ -47,7 +47,7 @@ Bots delegate work to Sessions and report results in **Feed**. Start a Session d
 
 ### Graduated Autonomy (Bound to Bot, Scope, and Model)
 
-Bot-initiated work, ambiguous or multi-task requests, and eyes-free voice commands start in propose-first mode: they create draft tasks for your approval before acting. A single task you submit directly in the **Intent Bar** whose target project and assignee are clear in the on-screen preview dispatches on Enter without an extra proposal card (external writes, pushes, and merges still require explicit approval). Over time, you can grant standing approval for specific scopes without handing over blanket autonomy:
+Bot-initiated work, ambiguous or multi-task requests, and eyes-free voice commands start in propose-first mode: they create draft tasks for your approval before acting. A clear single task you submit directly to **`@sei`** or a project Bot on screen dispatches right away with a one-line summary naming the target project and assignee plus a one-click cancel option (external writes, pushes, and merges still require explicit approval). Over time, you can grant standing approval for specific scopes without handing over blanket autonomy:
 
 - **Bound to Bot, scope, and model** — Every standing approval applies only to the specific Bot, project scope, and model you authorized.
 - **No silent trust transfer across models** — Switching a Bot to a different model automatically returns that scope to propose-first approval until you explicitly re-approve it.

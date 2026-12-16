@@ -39,7 +39,7 @@ When dozens or hundreds of agents run concurrently, Feed compresses activity so 
 
 ### Approvals on the Move
 
-On mobile, press and hold to speak into the **Intent Bar**, and answer low-risk approval cards straight from your lock screen or Apple Watch. High-impact actions such as **Approve & Merge** still require you to unlock the app with biometrics.
+On mobile, press and hold to speak directly to **`@sei`** from the bottom dock (or press `⌘L` / `Ctrl+L` on desktop, and `⌘K` / `Ctrl+K` for quick search and navigation), and answer low-risk approval cards straight from your lock screen or Apple Watch. Eyes-free voice commands still wait for your approval before running, and high-impact actions such as **Approve & Merge** require unlocking the app with biometrics.
 
 ---
 

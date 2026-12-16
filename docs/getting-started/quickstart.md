@@ -24,7 +24,7 @@ Sei uses your existing CLI accounts and leaves your personal CLI configuration f
 
 ## 3. Start Your First Session
 
-Open any Git repository in Sei (or press `⌘K` / `Ctrl+K` to open the **Intent Bar**):
+Open any Git repository in Sei (or press `⌘L` / `Ctrl+L` to message **`@sei`** from anywhere, or `⌘K` / `Ctrl+K` to search and jump):
 
 1. Pick your project folder.
 2. Choose your preferred agent (for example, Claude Code or Codex).
