@@ -51,7 +51,7 @@ Bots start in propose-first mode: they create draft tasks for your approval befo
 
 - **Bound to Bot, scope, and model** — Every standing approval applies only to the specific Bot, project scope, and model you authorized.
 - **No silent trust transfer across models** — Switching a Bot to a different model automatically returns that scope to propose-first approval until you explicitly re-approve it.
-- **Instant fallback** — A severe rejection, post-merge revert, policy violation, or emergency stop immediately returns that scope to manual approval.
+- **Instant fallback** — A severe rejection, post-merge revert, or policy violation immediately returns that scope to manual approval. An emergency stop for the whole Space pauses every standing approval instead. When you release the stop, you choose which approvals to restore.
 
 ### When a Bot Wakes Up
 

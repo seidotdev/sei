@@ -33,7 +33,7 @@ Before confirming, check which forks share the history. Sei blocks access first,
 
 **Retry** closes for runs that need purged input. **Run Again** can use a complete, independent current task definition. Supply missing input yourself. Sei will not recover it from an old provider conversation.
 
-Sei withdraws unsent requests and checks uncertain deliveries without resending them. Purging cannot recall messages already delivered. Content previously read with authorization into another independent Session belongs to that Session's own lifecycle: purging the source Session cuts future references without rewriting other Sessions' history or archived objects, and the confirmation dialog lists any linked Sessions so you can purge them too. Independently shared results, existing backups and provider transcripts may remain. Review the separate transcript deletion option before confirming.
+Sei withdraws unsent requests and checks uncertain deliveries without resending them. Purging cannot recall messages already delivered. Content previously read with authorization into another independent Session belongs to that Session's own lifecycle: purging the source Session cuts future references without rewriting other Sessions' history or archived objects, and the confirmation dialog lists any linked Sessions so you can purge them too. After a purge, Sei takes a fresh automatic backup and deletes its older automatic backups, so you cannot roll back to a point before the purge. Independently shared results, provider transcripts, and backups or exports you made yourself may remain. Review the separate transcript deletion option before confirming.
 
 ### 3. Progressive Sandbox Isolation
 Sei matches execution isolation to the trust level of each workload:
