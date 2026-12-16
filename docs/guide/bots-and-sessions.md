@@ -39,7 +39,7 @@ Bots delegate work to Sessions and report results in **Feed**. Start a Session d
 
 **Coordinators are optional.** The first time you need one for a Space or Project, confirm or edit its suggested name. Future requests reuse that coordinator. If you decline, delegation stops. Neither coordinator writes code. Only the Space Coordinator can coordinate across projects. It sees summaries and progress, without direct access to source files.
 
-- **Private chat and project scope** — Each specialist Bot works in one Project and one trust domain. Only the Space owner can read a Bot’s main conversation. Your messages take priority over background checks.
+- **Private chat and project scope** — Each specialist Bot works in one Project and one trust domain, with a single continuous main conversation (concurrent deliverables run as separate Tasks and Sessions rather than extra Bot side chats). Only the Space owner can read a Bot’s main conversation. Your messages take priority over background checks. Direct self-created Sessions stay private to you and are not shared with coordinators unless you hand off specific artifacts.
 - **External threads** — Incoming threads stay separate. They can propose work but cannot read your private chat or change a Bot’s memory. Review requests and replies in Deck before anything is sent. Untrusted senders and pull requests from external forks cannot run code on your machines. Your Git hosting service handles those checks.
 - **Creating Bots Alongside Existing Sessions** — Bots are always created explicitly as new persistent agents rather than converted from an existing Session. When a new Bot needs context from an earlier Session, reference that Session directly (`@session[...]`) while keeping the original Session's ID, history, and task bindings intact.
 - **Fair Execution Across Bots** — Each Bot has an active-Session cap with round-robin scheduling so one busy Bot fanning out sub-tasks cannot starve interactive work or other Bots in your Space.
@@ -47,7 +47,7 @@ Bots delegate work to Sessions and report results in **Feed**. Start a Session d
 
 ### Graduated Autonomy (Bound to Bot, Scope, and Model)
 
-Bots start in propose-first mode: they create draft tasks for your approval before acting. Over time, you can grant standing approval for specific scopes without handing over blanket autonomy:
+Bot-initiated work, ambiguous or multi-task requests, and eyes-free voice commands start in propose-first mode: they create draft tasks for your approval before acting. A single task you submit directly in the **Intent Bar** whose target project and assignee are clear in the on-screen preview dispatches on Enter without an extra proposal card (external writes, pushes, and merges still require explicit approval). Over time, you can grant standing approval for specific scopes without handing over blanket autonomy:
 
 - **Bound to Bot, scope, and model** — Every standing approval applies only to the specific Bot, project scope, and model you authorized.
 - **No silent trust transfer across models** — Switching a Bot to a different model automatically returns that scope to propose-first approval until you explicitly re-approve it.
