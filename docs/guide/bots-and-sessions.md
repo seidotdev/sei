@@ -1,6 +1,6 @@
 # Sessions & Bots
 
-> On-demand coordinators are planned features.
+> Built-in Space coordination and on-demand project coordinators are planned features.
 
 Sei gives you two ways to work with AI agents, built on the same workspace and history model:
 
@@ -37,7 +37,7 @@ A **Bot** is a long-running, named agent with its own identity, instructions, me
 
 Bots delegate work to Sessions and report results in **Feed**. Start a Session directly whenever you need one.
 
-**Coordinators are optional.** The first time you need one for a Space or Project, confirm or edit its suggested name. Future requests reuse that coordinator. If you decline, delegation stops. Neither coordinator writes code. Only the Space Coordinator can coordinate across projects. It sees summaries and progress, without direct access to source files.
+**Built-in Space Coordinator and optional Project Coordinators.** Every Space comes with one built-in Space Coordinator named **Sei** (`@sei`). Its name is fixed and it cannot be deleted or archived; when idle it uses no background process or quota, and you can pause proactive wakes or reset its context at any time. Moving a Space carries its coordinator identity and history to the new host, recovering a Space restores it in its snapshot state once Space recovery checks pass, and cloning a Space creates a fresh Space with its own **Sei** coordinator while keeping the source history read-only. Project Coordinators remain optional: the first time a project needs one, confirm or edit its suggested name (declining stops delegation). Neither coordinator writes code. Only the Space Coordinator can coordinate across projects; it sees summaries and progress without direct access to source files.
 
 - **Private chat and project scope** — Each specialist Bot works in one Project and one trust domain, with a single continuous main conversation (concurrent deliverables run as separate Tasks and Sessions rather than extra Bot side chats). Only the Space owner can read a Bot’s main conversation. Your messages take priority over background checks. Direct self-created Sessions stay private to you and are not shared with coordinators unless you hand off specific artifacts.
 - **External threads** — Incoming threads stay separate. They can propose work but cannot read your private chat or change a Bot’s memory. Review requests and replies in Deck before anything is sent. Untrusted senders and pull requests from external forks cannot run code on your machines. Your Git hosting service handles those checks.
