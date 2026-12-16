@@ -26,6 +26,15 @@ Every runtime role and day-to-day command lives inside the single `sei` binary.
 | `sei devices list` | List all paired devices and Workers |
 | `sei devices revoke <id>` | Immediately revoke a device's access |
 
+### Backups and recovery (planned)
+
+| Command | Purpose |
+|---|---|
+| `sei daemon db backup <path>` | Save a snapshot using the running daemon. Keep the referenced files with the backup. |
+| `sei daemon db verify` | Check database integrity and sample stored content. A pass does not establish that the copy contains the latest changes. |
+| `sei space export <file>` | Save an encrypted copy. Possession of the file does not authorize a takeover. |
+| `sei space import <file>` | Stage a copy in isolation. Check which [recovery options](../guide/security.md#restoring-or-copying-a-space) are available before proceeding. |
+
 ## Agents
 
 | Command | Description |

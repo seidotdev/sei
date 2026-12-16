@@ -45,6 +45,20 @@ When you restore a backup, Sei reapplies purge records before allowing access. I
 
 Independently shared results, provider transcripts, and backups or exports you made yourself may remain. Review the separate transcript deletion option before confirming.
 
+#### Restoring or copying a Space
+
+These recovery options are planned. A backup can pass verification and still predate a payment, a message or a revoked permission. Keep the original files until you know which recovery path is available.
+
+You can purge content and revoke access on the host while offline. Neither action needs a second device. If the entire disk silently rolls back, including the records of those actions, Sei may be unable to detect it. A phone that saw a later change can reveal a stale copy. Matching records alone cannot prove that nothing changed afterward.
+
+When you import a backup, Sei checks it in isolation. It must verify that the purge and revocation records are complete and current, then apply them before opening the history. If that check fails, the copy stays isolated. You can still start an empty Space.
+
+- **Move** when the original host is available. It stops accepting changes and authorizes the destination. Devices can stay paired after they verify the handoff.
+- **Recover** to keep the original Space only when the previous host can no longer write, you have independent recovery authorization and all records through the last committed change are accounted for. Confirm the takeover to rotate keys. A backup alone cannot establish that no requests, spending or deliveries are missing.
+- **Clone** to read verified history in a new Space. You cannot merge it into an existing Space. Old credentials, approvals, scheduled work and queued messages stay inactive. A message shown as pending at backup time might already have reached its destination. Check there before taking any further action. Sei will not resend it.
+
+In a clone, select the material you need to create a new draft task. Old runs cannot be retried or restarted. Review the draft and its permissions separately. You can purge local history even though it is read-only. Once you confirm a copy, purging either Space does not erase the other copy.
+
 ### 3. Progressive Sandbox Isolation
 Sei matches execution isolation to the trust level of each workload:
 
