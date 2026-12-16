@@ -66,7 +66,7 @@ Switch tabs at the top of **Tasks** depending on how you want to inspect work:
 
 Independent read-only review works for both code changes and non-code deliverables such as reports, plans, and audits:
 
-- **Clear deliverable lifecycle** — Deliverables advance from `draft` (working output) to `submitted` (frozen snapshot for verification and review), then `verified` or `rejected`. Reviewers inspect submitted snapshots rather than mutable drafts, and verified deliverables are re-checked once before landing so stale evidence never merges.
+- **Clear deliverable lifecycle** — Deliverables advance from `draft` (working output) to `submitted` (frozen snapshot for verification and review), then `verified` or `rejected`. Reviewers inspect submitted snapshots rather than mutable drafts, and Sei checks that the evidence still applies before delivery.
 - **Multiple check types** — Pair tasks with shell commands, structured schema checks, or rubric-based review by an independent evaluator.
 - **Goal-level acceptance** — A finite Goal needs at least one required delivery. All required deliveries must pass before independent review. Cancelled tasks and background checks do not count as successful deliveries.
 - **Revision-bound proofs** — Changing a deliverable automatically invalidates earlier verification results so stale checks never carry over.
@@ -95,10 +95,18 @@ A task can have only one open run. **Retry** is available only if the most recen
 
 ### Safe Local Landing & Forge Merge Queues
 
-Sei protects local repositories and integrates cleanly with your Git forge's merge queue:
+**Planned workflow.** A background task saves a separate, fixed version of its work. Open the task to inspect the changes and the target. Check these three results separately.
 
-- **Exclusive Checkout Locks & Isolated Sandbox Git** — Concurrent Sessions targeting the same checkout serialize writes cleanly, while sandboxed background runs use private `.git` metadata with read-only object alternates so no task can tamper with shared hooks or refs.
-- **Local changes** — Sei checks for conflicts before applying a verified change to the expected local revision.
+- **Verified** means the candidate passed its required checks.
+- **Delivered** identifies the destination that accepted the change. A private integration line gives later tasks a shared starting point.
+- **Applied** means the change reached your working copy. Background delivery leaves your branch, files and staged changes alone.
+
+To bring a change into your working copy, review the full difference against your current branch and explicitly choose to apply it. Sei checks the branch, starting version, local changes, prerequisites, evidence and permission again. If it cannot confirm a safe update, it keeps the candidate for you to review later.
+
+Local automatic integration requires permission and a private target that only Sei can update. If another task lands first, Sei checks the combined version before advancing the target. If that check fails, the task shows the failure alongside the original candidate's results. After an interruption, Sei checks what landed before trying again. If the result is uncertain, look for one decision in Feed for that target. Other targets can continue.
+
+**Working on dependent changes.** Suppose one task adds a sign-in method and another builds the form that calls it. By default, the second task waits for integration and checks that the method is available. To start earlier, explicitly select a verified candidate as the starting version. The task needs its own permission to read and use that version. If the candidate changes or is withdrawn, Sei keeps the work and pauses delivery for review. The method must land separately before the form can land. Sei checks the combined result again, including whether the form would restore a withdrawn change.
+
 - **Pull requests** — Permission to open a pull request does not authorize a merge. Even a passing review leaves this decision with you.
 - **Automatic merges** — Joining a queue that can merge, enabling auto-merge, or updating a pull request that could merge automatically requires your approval or a matching standing merge policy. Sei checks the repository, target branch and reviewed revision again before submitting. If your host cannot enforce that revision, Sei leaves automatic merging off.
 - **Revoking permission** — Sei stops new submissions and asks the host to cancel accepted work. It reports cancellation only after confirmation. A change may already have landed. While the outcome is unknown, Sei checks the original request and does not resend it.
