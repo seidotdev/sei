@@ -36,6 +36,10 @@ Every runtime role and day-to-day command lives inside the single `sei` binary.
 | `sei mcp pins` | Inspect pinned MCP tool hashes and quarantined drift |
 | `sei mcp trust <server>` | Review and approve pinned MCP tool definitions after a change |
 
+## Goals (planned)
+
+Use `sei tasks create --kind goal --from-task <task-id>` with a standalone root task. Check the new Goal ID and the link on the original task. If any Session in the tree is incompatible, the original tree stays unchanged. See [Start a Goal from an existing task](../guide/feed-and-tasks.md#start-a-goal-from-an-existing-task).
+
 ## Triggers & Diagnostics
 
 | Command | Description |

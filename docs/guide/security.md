@@ -1,5 +1,7 @@
 # Security & Approvals
 
+> Purge and recovery controls are planned features.
+
 Sei is designed so you can delegate real engineering work to AI agents without handing over unrestricted access to your keys, repositories, or devices.
 
 ## Key Protections
@@ -21,9 +23,17 @@ sei devices revoke <device-id>
 API keys, OAuth tokens, and authorized provider subscriptions stay on your `sei daemon` host. Remote Workers and collaborators' sessions never receive plaintext keys on disk or in environment variables (if the Owner explicitly enables the per-provider *"each Worker signs in by itself"* fallback on Owner-trusted Workers, the zero-plaintext guarantee applies strictly to proxied providers while that provider's credentials live in an isolated Sei-managed directory mounted solely for that provider and never shared with non-Owner roles). Every outbound request made on behalf of an agent is checked against explicit named grants and protected against private-network and cloud metadata SSRF attacks. Sei rejects wildcard grants (such as access to every repository) when you save them.
 
 - **Secrets stripped from agent environments**: Even in interactive local Sessions, Sei removes secret-shaped environment variables (such as `*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PASSWORD`, `AWS_*`, `GH_TOKEN`, and `GITHUB_TOKEN`) from agent processes by default. A prompt-injected `env` command therefore cannot leak your shell secrets. Allow a variable per project when an agent really needs it.
-- **Secrets kept out of history & complete purges**: Tool output, provider error messages, and logged URLs are scrubbed of known secrets and embedded credentials before they are written to permanent history. Sei's local database files are readable only by your user account. Purging a Session records the purge in the database first and then idempotently deletes sealed object files via a durable outbox, clearing sealed titles/reports, linked result reports, queued message text, and pending outbound payloads so purged text cannot resurface when rebuilding the search index. Once a sealed delegated Session's cold object is purged, its permanent audit record rests on the seal summary row and Run history rather than per-event envelopes.
+- **Secrets in history** — Sei scrubs known secrets and embedded credentials from tool output, provider errors and logged URLs. Only your user account can read the local database files.
 - **Agents cannot impersonate each other**: When one agent steers, stops, or reconfigures another, Sei checks a permission issued by your Space. The name an agent claims for itself is never trusted as proof.
 - **Allowlisted Bot capabilities & draft task proposals**: When external editors or tools call a Bot over local `sei mcp`, they can only invoke explicitly exported capabilities or submit a bounded task proposal that lands as a **draft task** awaiting your approval gate and immediately returns a stable task ID. Callers never get raw access to internal Sessions, terminals, or the Owner's implicit privileges. Every call checks the intersection of caller grant, exported capability, Bot policy, and Space policy, enforces caller budgets and data-destination rules, deduplicates permanently by idempotency key, and rejects retries that reuse a key with different parameters. Approving the gate promotes the same draft task to ready without issuing a second ID.
+
+#### After a purge
+
+Before confirming, check which forks share the history. Sei blocks access first, clears derived copies including saved run inputs, queued text and search results, then removes archived content. A minimal audit record remains. A fork needs its complete, authorized history. If a required segment is missing, the fork stops.
+
+**Retry** closes for runs that need purged input. **Run Again** can use a complete, independent current task definition. Supply missing input yourself. Sei will not recover it from an old provider conversation.
+
+Sei withdraws unsent requests and checks uncertain deliveries without resending them. Purging cannot recall messages already delivered. Independently shared results, existing backups and provider transcripts may remain. Review the separate transcript deletion option before confirming.
 
 ### 3. Progressive Sandbox Isolation
 Sei matches execution isolation to the trust level of each workload:

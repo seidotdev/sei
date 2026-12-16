@@ -1,5 +1,7 @@
 # Sessions & Bots
 
+> On-demand coordinators are planned features.
+
 Sei gives you two ways to work with AI agents, built on the same workspace and history model:
 
 ## Sessions (Disposable)
@@ -33,9 +35,12 @@ A **Bot** is a long-running, named agent with its own identity, instructions, me
 - **Triage Bot** — Monitors incoming GitHub issues or CI failures and opens draft fixes.
 - **Release Bot** — Prepares changelogs, runs release checks, and asks for your approval before publishing.
 
-Bots can spin up disposable Sessions whenever they need parallel sub-tasks executed, then report concise results back to you in **Feed**. A Bot can also hand a child task to another project; the child always gets the same or fewer permissions than its parent.
+Bots delegate work to Sessions and report results in **Feed**. Start a Session directly whenever you need one.
 
-- **Private Primary Chat, Zero-Auto-Reply External Threads & Single-Project Specialist Bots** — A Bot's continuous primary conversation stays private to the Space owner, never replies directly to external channels, never blocks on in-turn interactive questions, and prioritizes owner messages ahead of background wakes. Slack, GitHub, Discord, Telegram, and Feishu threads are permanently **intake-only / propose-only with zero automatic replies**: they cannot read the Bot's owner chat, hold no owner write tools, never write to Bot long-term memory, truncate thread history at the current message timestamp, send metadata-only inbound notifications to the Bot's owner chat, and queue any requested action or external reply as a draft Task for explicit owner approval in Deck before sending through idempotent delivery receipts. Untrusted external senders and external fork PRs never spawn local code execution in Sei — they are recorded as intake summaries or pending review cards while fork PR checks run on your Git forge CI. Each specialist Bot binds to one Project and one trust domain; Project Coordinators are created on demand rather than automatically for every project; only the Space Coordinator spans projects, reading structured summaries rather than raw source files and never replying directly to external channels.
+**Coordinators are optional.** The first time you need one for a Space or Project, confirm or edit its suggested name. Future requests reuse that coordinator. If you decline, delegation stops. Neither coordinator writes code. Only the Space Coordinator can coordinate across projects. It sees summaries and progress, without direct access to source files.
+
+- **Private chat and project scope** — Each specialist Bot works in one Project and one trust domain. Only the Space owner can read a Bot’s main conversation. Your messages take priority over background checks.
+- **External threads** — Incoming threads stay separate. They can propose work but cannot read your private chat or change a Bot’s memory. Review requests and replies in Deck before anything is sent. Untrusted senders and pull requests from external forks cannot run code on your machines. Your Git hosting service handles those checks.
 - **Creating Bots Alongside Existing Sessions** — Bots are always created explicitly as new persistent agents rather than converted from an existing Session. When a new Bot needs context from an earlier Session, reference that Session directly (`@session[...]`) while keeping the original Session's ID, history, and task bindings intact.
 - **Fair Execution Across Bots** — Each Bot has an active-Session cap with round-robin scheduling so one busy Bot fanning out sub-tasks cannot starve interactive work or other Bots in your Space.
 - **Scoped Pause & Cancel** — Pausing, cancelling, or archiving a Goal or Task follows the work graph (`Goal → Tasks → delegated Sessions`) and never interrupts a Bot's unrelated work.

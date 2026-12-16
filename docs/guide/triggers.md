@@ -1,6 +1,16 @@
 # Triggers & Automations
 
+> Goal checks and delivery limits are planned features.
+
 Automate recurring and event-driven engineering work directly from your repository. All triggered jobs appear in **Tasks** alongside your direct work, with full logs and Feed notifications.
+
+## Keep watch over a Goal
+
+Use one scheduled or event-driven task per check. For example, check the documentation every morning and again after each release. Each check wakes the responsible Bot, records evidence and counts toward the Goal’s budget. It needs no execution Session or delivery slot. If more events arrive during a check, that check runs once more.
+
+A new finding can become a draft task. Approval keeps the same task ID. A Session starts work only after admission. By default, each Goal has five pending proposals and five open delivery tasks. You can change either limit. Queued, blocked and review work counts once per root task. Subtasks and retries share its slot. Recurring deliveries release their slot between runs. When a limit is full, Sei keeps the evidence for reassessment.
+
+Stopping a watch stops future checks and scheduled runs. Work already admitted can finish within its original scope.
 
 ## Supported Trigger Sources
 

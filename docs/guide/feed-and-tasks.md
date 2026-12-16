@@ -1,5 +1,7 @@
 # Feed & Tasks
 
+> Goal linking, retry controls and merge approvals are planned features.
+
 Sei's workspace is organized around two primary hubs in the left sidebar: **Feed** (what agents need from you right now) and **Tasks** (everything planned, running, scheduled, or completed).
 
 ---
@@ -33,7 +35,7 @@ When dozens or hundreds of agents run concurrently, Feed compresses activity so 
 - **Impact-Based Ordering & Bounded Top-K View** — Cards in **Needs You** sort by urgency and how many blocked agents they unblock, not raw arrival time, showing a bounded Top-K list so large runs never flood your inbox.
 - **Presence Modes & Emergency Stop** — Switch between **Active** (quiet mobile pushes while you are at your desk), **Quiet** (bundled periodic summaries), and **AFK** (capped away-mode budgets with a concise **Return Brief** when you get back). Trigger **Emergency Stop (`ESTOP`)** anytime to stop a single Goal or an entire Space. Sei blocks new dispatch and holds outbound writes at once, asks each running agent to stop, and freezes the managed child process group of any affected slot that does not confirm (leaving unrelated Goals on the same Worker undisturbed). A local command that is already running can still reach a remote system before it is frozen.
 - **Organized at 100+ Agents** — Group Sessions and Bots into project folders, collapse them, or switch to a compact tree. Scheduled Bot runs fold into one stream by default with one-click bulk archive, and your tab and workspace layout syncs across paired devices.
-- **One Tree per Workflow** — Every delegated child, local or remote, appears in one visible tree under its parent Goal or Task, with its phase, status, and answer. Stop, pause, or cancel a whole work subtree in one action without disrupting a Bot's unrelated work.
+- **Follow the work** — A Goal can group several task trees. Pause or cancel a branch without interrupting unrelated work handled by the same Bot. Feed groups related alerts while keeping each decision separate.
 
 ### Approvals on the Move
 
@@ -57,7 +59,7 @@ On mobile, press and hold to speak into the **Intent Bar**, and answer low-risk 
 Switch tabs at the top of **Tasks** depending on how you want to inspect work:
 
 - **Board** — Live five-column flow: **Waiting · Running · Scheduled/Triggered · Review · Done**.
-- **Goals** — Track multi-step objectives, milestones, and verification progress. Durable Goals survive restarts and sleep across hours or days with zero idle memory overhead, automatically halting if a step hits repeated crashes.
+- **Goals** — Choose a finish condition or keep watch until you stop it. A Goal groups work across projects. Only ordinary tasks can have subtasks.
 - **Trackers** — Filter synced work across GitHub, Linear, and email queues.
 
 ### Verification Beyond Code
@@ -66,14 +68,27 @@ Independent read-only review works for both code changes and non-code deliverabl
 
 - **Clear deliverable lifecycle** — Deliverables advance from `draft` (working output) to `submitted` (frozen snapshot for verification and review), then `verified` or `rejected`. Reviewers inspect submitted snapshots rather than mutable drafts, and verified deliverables are re-checked once before landing so stale evidence never merges.
 - **Multiple check types** — Pair tasks with shell commands, structured schema checks, or rubric-based review by an independent evaluator.
-- **Goal-level acceptance** — A Goal completes only after every required member task passes (cancelled member tasks never count as satisfied, and empty Goals never auto-pass), followed by an independent read-only review of the combined result.
+- **Goal-level acceptance** — A finite Goal needs at least one required delivery. All required deliveries must pass before independent review. Cancelled tasks and background checks do not count as successful deliveries.
 - **Revision-bound proofs** — Changing a deliverable automatically invalidates earlier verification results so stale checks never carry over.
+
+### Start a Goal from an existing task
+
+Choose a standalone root task and create a Goal, or link the task to an existing Goal. The Goal has its own ID. The task keeps its ID, subtasks, Sessions and run history.
+
+Sei checks the whole tree, including access, budget, available slots and Session context. Existing compatible Sessions become bound to the Goal immediately. New ones bind on first dispatch. A Session cannot switch Goals. Linking never shares private chats or grants permission. If any part is incompatible, the tree stays unchanged. You can choose which approved results to share separately.
+
+### Retry or run again
+
+A task can have only one open run. **Retry** reuses the latest failed run and its original inputs while they remain available. **Run Again** starts a new run using the current task definition. If you purged required inputs, [check what you can still recover](./security.md#after-a-purge).
 
 ### Safe Local Landing & Forge Merge Queues
 
 Sei protects local repositories and integrates cleanly with your Git forge's merge queue:
 
 - **Exclusive Checkout Locks & Isolated Sandbox Git** — Concurrent Sessions targeting the same checkout serialize writes cleanly, while sandboxed background runs use private `.git` metadata with read-only object alternates so no task can tamper with shared hooks or refs.
-- **Clean Local Landing & Forge Handoff** — Verified local changes can land atomically via zero-checkout merge checks, while shared repository PRs hand off cleanly to GitHub or GitLab Merge Queues under explicit approval gates.
+- **Local changes** — Sei checks for conflicts before applying a verified change to the expected local revision.
+- **Pull requests** — Permission to open a pull request does not authorize a merge. Even a passing review leaves this decision with you.
+- **Automatic merges** — Joining a queue that can merge, enabling auto-merge, or updating a pull request that could merge automatically requires your approval or a matching standing merge policy. Sei checks the repository, target branch and reviewed revision again before submitting. If your host cannot enforce that revision, Sei leaves automatic merging off.
+- **Revoking permission** — Sei stops new submissions and asks the host to cancel accepted work. It reports cancellation only after confirmation. A change may already have landed. While the outcome is unknown, Sei checks the original request and does not resend it.
 
 Click any task card to zoom straight into the live workspace (**The Cockpit**) with its conversation, file diffs, terminal output, and checkpoints.
