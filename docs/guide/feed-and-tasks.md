@@ -79,7 +79,7 @@ Sei checks the whole tree, including access, budget, available slots and Session
 
 ### Retry or run again
 
-A task can have only one open run. **Retry** reuses the latest failed run and its original inputs while they remain available. **Run Again** starts a new run using the current task definition. If you purged required inputs, [check what you can still recover](./security.md#after-a-purge).
+A task can have only one open run. **Retry** is available only if the most recent run has a confirmed failure and its original inputs are still available. It reuses that run and its original inputs. **Run Again** starts a new run using the current task definition. Both actions keep the task’s original Session. Neither can start while a person holds the task, a stop is in effect, or the task has subtasks. If you purged required inputs, [check what you can still recover](./security.md#after-a-purge).
 
 ### Safe Local Landing & Forge Merge Queues
 

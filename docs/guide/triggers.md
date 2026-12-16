@@ -6,7 +6,16 @@ Automate recurring and event-driven engineering work directly from your reposito
 
 ## Keep watch over a Goal
 
-Use one scheduled or event-driven task per check. For example, check the documentation every morning and again after each release. Each check wakes the responsible Bot, records evidence, and accounts for every model call idempotently toward the Goal's cumulative budget (missing usage after a crash is flagged as partial without locking remaining budget). It needs no execution Session or delivery slot, and cannot act as a dependency prerequisite for delivery tasks. Checks persist their active watch state so interrupted rounds recover on restart, overlapping triggers coalesce into at most one follow-up check, and stalled checks surface a recovery card. When a check inspects third-party text from an external channel, Sei filters metadata first and summarizes bodies inside an isolated write-free read-only Session so raw third-party content never enters your Bot's private dialogue; any proposal citing that evidence stays a pending draft until you approve it.
+Use one scheduled or event-driven task per check. For example, check the documentation every morning and again after each release. Each check wakes the responsible Bot, records evidence, and accounts for every model call idempotently toward the Goal's cumulative budget (missing usage after a crash is flagged as partial without locking remaining budget). Each check stands on its own under a Goal. It takes no delivery slot, has no parent or subtasks, and cannot participate in delivery dependencies. Checks persist their active watch state so interrupted rounds recover on restart, overlapping triggers coalesce into at most one follow-up check, and stalled checks surface a recovery card. For an approved external source, Sei checks metadata first. An isolated read-only Session summarizes new content. A separate read-only Session proposes work. Your Bot’s private conversation receives only the card ID and metadata.
+
+### What happens when you edit a check?
+
+By default, proposals wait for you. You can grant standing approval for new proposals from a specific check. Before you save an edit, Sei shows whether that approval will carry over.
+
+- Changing only the display name or moving a daily check from 9 a.m. to 10 a.m. in the same time zone keeps its approval status. Sei must be able to verify that the frequency stays the same.
+- Other changes, including a different source, filter, prompt, action, frequency, Bot or model, require fresh approval for automation. Saving the edit revokes the previous grant. Undoing the edit does not restore it.
+
+New approval never applies retroactively to waiting drafts. If you rejected the same work, Sei can bring it back only with material new evidence and must ask you again. Approving work does not authorize a new data source, execution or an external message. Sei checks permissions again before starting queued work.
 
 A new finding can become a draft task. Approval keeps the same task ID. A Session starts work only after admission. By default, each Goal has five pending proposals and five open delivery tasks. You can change either limit. Queued, blocked and review work counts once per root task. Subtasks and retries share its slot. Recurring deliveries release their slot between runs. When a limit is full, Sei keeps the evidence for reassessment.
 
