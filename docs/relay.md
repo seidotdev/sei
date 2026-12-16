@@ -28,8 +28,8 @@ Your `sei daemon` makes an **outbound** connection to the relay, and your phone 
 
 - **End-to-end encrypted**: Every prompt, diff, terminal stream, and approval card is encrypted between your paired devices before it ever touches the relay.
 - **Zero-knowledge relay**: The relay server only forwards encrypted packets. Even if a relay server is compromised, it cannot read your code, modify messages without detection, or see who is talking to whom.
-- **Works with or without a Sei Account**: Sign in with a free Sei Account for automatic Space discovery across devices, or skip sign-in and pair purely via QR code / one-time pairing link — in both modes, connections are secured by device-local cryptographic keys and the relay never sees account details or plaintext data.
-- **Instant per-device revocation**: If you lose your phone, revoke just that device (`sei devices revoke <id>`) — its connection is terminated immediately without affecting your other devices.
+- **Works with or without a Sei Account**: Sign in with a free Sei Account for automatic Space discovery across devices, or skip sign-in and pair purely via QR code / one-time pairing link — in both modes, first-time pairing uses the same end-to-end encrypted handshake inside an isolated pairing-only state (consuming the one-time token and registering the device only after encrypted key confirmation), and the relay never sees account details or plaintext data.
+- **Instant, authenticated per-device revocation**: If you lose your phone, revoke just that device (`sei devices revoke <id>`) — its connection is terminated immediately without affecting your other devices. Permanent revocation is delivered inside an authenticated handshake response so an untrusted relay cannot spoof a disconnect code to wipe your local pairing.
 - **Off by default on fresh installs**: Relay is only enabled when you explicitly opt in during pairing (or pass `--relay`). Running `sei daemon --offline` disables all external relay traffic completely.
 
 ---
@@ -142,7 +142,7 @@ From a paired app, you can open a dev server that runs on a remote Worker (`loca
 
 ## Receiving Webhooks Behind NAT
 
-A self-hosted `sei-relay` can optionally forward incoming webhooks (`POST /hook/<space-id>`) to your online `sei daemon`, which verifies each signature before it accepts the event. This lets a home machine without a public IP receive GitHub, Linear, or Slack webhooks. The forwarder is off by default.
+A self-hosted `sei-relay` can optionally forward incoming webhooks (`POST /hook/<space-id>`) to your online `sei daemon`, which verifies each signature before it accepts the event. This lets a home machine without a public IP receive GitHub, Linear, or Slack webhooks. Because third-party webhook providers terminate HTTPS at your self-hosted relay before entering the encrypted tunnel, this optional forwarder sees webhook payloads in transit (an explicit exception to the zero-knowledge relay boundary, intended for self-hosted deployments only) and is off by default.
 
 ---
 
