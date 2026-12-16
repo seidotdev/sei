@@ -17,9 +17,11 @@ By default, proposals wait for you. You can grant standing approval for new prop
 
 New approval never applies retroactively to waiting drafts. If you rejected the same work, Sei can bring it back only with material new evidence and must ask you again. Approving work does not authorize a new data source, execution or an external message. Sei checks permissions again before starting queued work.
 
-A new finding can become a draft task. Approval keeps the same task ID. A Session starts work only after admission. By default, each Goal has five pending proposals and five open delivery tasks. You can change either limit. Queued, blocked and review work counts once per root task. Subtasks and retries share its slot. Recurring deliveries release their slot between runs. When a limit is full, Sei keeps the evidence for reassessment.
+A new finding can become a draft task. Approval keeps the same task ID. A Session starts work only after admission. By default, each Goal has five pending proposals and five open delivery tasks. You can change either limit. Each open root task uses one slot, including while queued, blocked, paused or awaiting review. Subtasks and retries share its slot. Recurring deliveries release their slot between runs. When a limit is full, Sei keeps the evidence for reassessment.
 
-Stopping a watch stops future checks and scheduled runs. Work already admitted can finish within its original scope.
+If the last slot would block a prerequisite, [review the dependency before approving work](./feed-and-tasks.md#when-a-task-is-waiting-for-another-task). Sei never raises a limit or moves work to a different Goal automatically.
+
+Stopping a watch stops future checks and scheduled runs. Work already admitted can finish within its original scope. If it needs a new independent prerequisite in that Goal, use an existing verified result, revise the delivery or cancel the affected work. Splitting the work into subtasks cannot expand its scope.
 
 ## Supported Trigger Sources
 

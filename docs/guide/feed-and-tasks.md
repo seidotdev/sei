@@ -77,6 +77,18 @@ Choose a standalone root task and create a Goal, or link the task to an existing
 
 Sei checks the whole tree, including access, budget, available slots and Session context. Existing compatible Sessions become bound to the Goal immediately. New ones bind on first dispatch. A Session cannot switch Goals. Linking never shares private chats or grants permission. If any part is incompatible, the tree stays unchanged. You can choose which approved results to share separately.
 
+### When a task is waiting for another task
+
+> Planned behavior for task dependencies and Goal limits.
+
+A task can wait for a draft in another Goal in the same Space. Each prerequisite needs a verified result. Linking tasks keeps their permissions, budgets and limits separate. Cancelling a task leaves the other Goal's work intact. If a prerequisite is cancelled or rejected without a usable result, review the blocked task and revise the plan.
+
+Suppose a release needs a security review. If approving the release would take the last slot the review needs and nothing else can finish, Sei keeps the release in draft and shows you the review first.
+
+If work has already started, check which tasks can finish independently. When one can free a slot, Sei waits. When none can, the Owner receives one decision card for the shared blocker. Check the affected Goals and task count. You can raise the limit, cancel specific work or revise the plan. Pausing a task keeps its slot. After you resolve the conflict, the review still needs its own approval and permission to run.
+
+If you add the review after the build starts, you can keep the build. Sei checks current prerequisites before dispatch, retries, acceptance and irreversible actions such as pushing or publishing. Answering an approval request alone cannot release the build. If a service already accepted a request, Sei checks the original request and avoids resending it while the outcome is unknown.
+
 ### Retry or run again
 
 A task can have only one open run. **Retry** is available only if the most recent run has a confirmed failure and its original inputs are still available. It reuses that run and its original inputs. **Run Again** starts a new run using the current task definition. Both actions keep the task’s original Session. Neither can start while a person holds the task, a stop is in effect, or the task has subtasks. If you purged required inputs, [check what you can still recover](./security.md#after-a-purge).
