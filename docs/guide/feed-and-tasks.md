@@ -71,6 +71,16 @@ Independent read-only review works for both code changes and non-code deliverabl
 - **Goal-level acceptance** — A finite Goal needs at least one required delivery. All required deliveries must pass before independent review. Cancelled tasks and background checks do not count as successful deliveries.
 - **Revision-bound proofs** — Changing a deliverable automatically invalidates earlier verification results so stale checks never carry over.
 
+### Share results across tasks
+
+**Planned workflow.** New projects start with restricted results. To let agents reuse work across tasks, the Owner sets the project default to shared and grants selected Bots and their delegated Sessions permission to search summaries. Each Goal, task, and deliverable inherits its parent's limits and can narrow them. Changing the default leaves older restricted results private.
+
+An authorized agent can search for a result without knowing which task produced it. Search covers short summaries of delivered reports, submitted findings, and verified deliverables. For example, a task might submit a finding about a database lock and then fail. Another task can still discover the risk. Check the verification label before relying on the finding.
+
+Open the source to check the evidence. Each file, attachment, or private record requires its own permission. Searches leave private Session drafts out. If you choose to hand off a result, only the material you selected is eligible for sharing. Revoking access removes affected results from subsequent searches.
+
+When a task relies on a result, its report cites the exact version it used. Reading a summary alone creates no citation. If another task disputes a finding, you can compare both claims and their sources where you have access. A search result cannot authorize an action or replace an approval.
+
 ### Start a Goal from an existing task
 
 Choose a standalone root task and create a Goal, or link the task to an existing Goal. The Goal has its own ID. The task keeps its ID, subtasks, Sessions and run history.
