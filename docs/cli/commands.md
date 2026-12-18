@@ -65,5 +65,6 @@ Use `sei tasks create --kind goal --from-task <task-id>` with a standalone root 
 
 | Command | Description |
 |---|---|
+| `sei exec [--bot <slug>] "<prompt>"` | Run a one-shot task or verification loop through a Bot (defaults to the current project's Project Coordinator, or `@sei` outside a project; supports `--ephemeral` for memory-only read-only questions) |
 | `sei acp` | Expose Sei over the Agent Client Protocol (ACP) for compatible editors and tools |
 | `sei mcp` | Expose explicitly allowlisted Bot capabilities over local stdio or owner-only socket with per-client capability tokens, budget limits, data-destination checks, and draft backlog-task proposals (returns a stable task ID immediately; strict conflict rejection on same-key different-params) *(planned)* |

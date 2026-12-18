@@ -7,7 +7,7 @@
 ## Start Here
 
 - **[Install Sei](./getting-started/install.md)** — Install the `sei` CLI and native apps for macOS, Windows, Linux, iOS, and Android.
-- **[Quickstart](./getting-started/quickstart.md)** — Start your first coding session and pair your phone in under 3 minutes.
+- **[Quickstart](./getting-started/quickstart.md)** — Message your project Bot, run your first delegated coding session, and pair your phone in under 3 minutes.
 - **[Supported Coding Agents](./getting-started/agents.md)** — Connect Claude Code, Codex, Pi, and any ACP-compatible coding CLI.
 
 ---
@@ -15,7 +15,7 @@
 ## Everyday Workflow
 
 - **[Feed & Tasks](./guide/feed-and-tasks.md)** — Answer agent questions and approvals in Feed; organize direct tasks, tracked issues, triggers, and long-running goals in Tasks.
-- **[Sessions & Bots](./guide/bots-and-sessions.md)** — Know when to spin up a disposable Session versus a persistent Bot.
+- **[Bots & Delegated Sessions](./guide/bots-and-sessions.md)** — Coordinate every request through Bots while inspecting, steering, or taking over their delegated Sessions.
 - **[Triggers & Automations](./guide/triggers.md)** — Run agents on schedules, pull requests, CI failures, Slack messages, or webhooks using `.sei/triggers/*.yml`.
 - **[Security & Approvals](./guide/security.md)** — Understand how Sei protects credentials, keeps repository-supplied settings off until you approve them, and gates sensitive actions.
 

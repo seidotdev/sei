@@ -6,7 +6,7 @@ Sei is an Agent Development Environment for running and steering coding agents a
 
 - **Start at the [documentation index](docs/index.md).** Keep each guide in one place. Update the index and incoming links when you add, move, or rename a page.
 - **Write for the person doing the work.** State prerequisites, show the action, and explain how to verify the result. Keep private design notes, local paths, and internal implementation details out of the guides.
-- **Use the product terms consistently.** A [Session](docs/guide/bots-and-sessions.md) handles focused work in a Workspace. A Bot keeps its responsibilities across tasks in a Space. Use [Feed and Tasks](docs/guide/feed-and-tasks.md) for decisions and progress.
+- **Use the product terms consistently.** Every request enters through a [Bot](docs/guide/bots-and-sessions.md) (`@sei`, a project's built-in Project Coordinator, or a specialist Bot), which delegates execution to a Session in a Workspace. Use [Feed and Tasks](docs/guide/feed-and-tasks.md) for decisions and progress.
 - **Keep examples accurate.** When a command, default, or permission changes, update the affected guides and the [CLI reference](docs/cli/commands.md) together. Check examples against the relevant release or CLI help. Label planned behavior clearly.
 
 ## Architecture Boundaries

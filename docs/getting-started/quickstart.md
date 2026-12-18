@@ -22,15 +22,15 @@ Open the Sei app (or run `sei agents setup`) to detect the coding CLIs already i
 
 Sei uses your existing CLI accounts and leaves your personal CLI configuration files untouched.
 
-## 3. Start Your First Session
+## 3. Delegate Your First Task
 
-Open any Git repository in Sei (or press `⌘L` / `Ctrl+L` to message **`@sei`** from anywhere, or `⌘K` / `Ctrl+K` to search and jump):
+Add any Git repository or folder in Sei (or press `⌘L` / `Ctrl+L` to message **`@sei`** from anywhere, or `⌘K` / `Ctrl+K` to search and jump):
 
-1. Pick your project folder.
-2. Choose your preferred agent (for example, Claude Code or Codex).
+1. Click your project in **Projects** to open its built-in **Project Coordinator**.
+2. Choose your preferred coding agent (for example, Claude Code or Codex).
 3. Type what you want built or fixed and press Enter.
 
-Sei creates an isolated Git checkpoint before changes begin so you can inspect diffs, fork a branch, or rewind safely at any time.
+Your Project Coordinator dispatches an isolated delegated **Session** with a Git checkpoint before changes begin, so you can open the live workspace anytime to inspect diffs, steer, fork, or rewind safely.
 
 ## 4. Connect Your Phone or Second Laptop
 

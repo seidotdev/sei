@@ -1,49 +1,45 @@
-# Sessions & Bots
+# Bots & Delegated Sessions
 
-> Built-in Space coordination and on-demand project coordinators are planned features.
+> Built-in Space and Project coordination, specialist multi-project Bots, and incognito turns are planned features.
 
-Sei gives you two ways to work with AI agents, built on the same workspace and history model:
+Sei is **Bot-only** at the conversation layer: you always talk to a named **Bot** with clear responsibilities, while every investigation, code edit, or deliverable runs inside an isolated **delegated Session** managed by that Bot.
 
-## Sessions (Disposable)
+## Bots (Your Entry Point)
 
-Use a **Session** for focused, one-off tasks:
+A **Bot** is a long-lived agent in your Space with its own identity, instructions, memory, and schedule:
 
-- Fixing a bug or implementing a single pull request
-- Exploring a codebase or prototyping an idea
-- Running a quick code review or migration
+- **Built-in Space Coordinator (`@sei`)** — Every Space starts with one built-in Space Coordinator named **Sei** (`@sei`). Its name is fixed and it cannot be deleted or archived; when idle it uses zero background processes or quota, and you can pause proactive wakes or reset its context anytime. Moving a Space carries its coordinator identity and history to the new host, recovering a Space restores it in its snapshot state once Space recovery checks pass, and cloning a Space creates a fresh Space with its own **Sei** coordinator while keeping the source history read-only. The Space Coordinator plans across projects using structured summaries and progress without direct access to source files.
+- **Built-in 1-to-1 Project Coordinator** — Every Project automatically gets one dedicated Project Coordinator when you add or import the project (idle with zero running processes until needed, renamable, and kept inside **Projects** in the sidebar so your top **Bots** list never fills up with dozens of project coordinators). A Project Coordinator cannot be deleted on its own while its project is active, and archives automatically when you archive or remove the project. Neither coordinator writes code directly, and two Project Coordinators never free-chat or dispatch directly to each other: cross-project work is organized on the work graph through **`@sei`** (or a specialist Bot authorized for all involved projects), and once a task dependency exists, Sei delivers permission-filtered readiness and constraint updates directly to the downstream Project Coordinator.
+- **Specialist Bots (`0..N` Authorized Projects)** — Create as many specialist Bots as you need (for example, a **Code Reviewer Bot**, **QA Bot**, or a shared **Release Bot**). Creating a Bot from a project pre-selects that project, and you can grant a specialist Bot zero, one, or several explicit projects — multiple specialist Bots can serve the same project without needing a separate project-only Bot type.
 
-When a Session finishes, its full history and Git checkpoints remain searchable, while its background process unloads automatically to keep your machine fast and light.
+- **Private chat, multi-project scope, and specialty focus** — Each specialist Bot serves only the explicit projects you authorize (new projects are never added automatically) and keeps a single continuous Owner-private main conversation and shared domain memory (concurrent deliverables run as separate per-project Tasks and delegated Sessions rather than extra Bot side chats). Each specialist Bot enforces its defined specialty through its system instructions: it answers only questions within its role and runs or dispatches only operations within its role, declining unrelated requests and pointing you to **`@sei`** or the appropriate Bot (delegated Sessions executing an approved Task receive the task brief without that bot-level refusal rule, while patrol proposal Sessions filter out non-specialty noise). With zero projects assigned, a specialist Bot answers specialty questions only and cannot start project tasks; unbinding or archiving a project revokes standing approvals for that project immediately without deleting the specialist Bot. Only the Space owner can read a Bot’s main conversation, and your messages take priority over background checks.
+- **External threads** — Incoming threads stay separate. They can propose work but cannot read your private chat or change a Bot’s memory. Review requests and replies in Deck before anything is sent. Untrusted senders and pull requests from external forks cannot run code on your machines. Your Git hosting service handles those checks.
+- **Explicit Bot Creation & Lead Handover** — Bots are always created explicitly as new persistent agents rather than promoted from a Session. You can hand over an active Task or Goal from one authorized Bot (such as a Project Coordinator) to another (such as a specialist Release Bot) while keeping existing delegated Session IDs, history, and permissions intact.
+- **Fair Execution Across Bots** — Each Bot has an active-Session cap with round-robin scheduling so one busy Bot fanning out sub-tasks cannot starve your foreground turns or other Bots in your Space.
+- **Scoped Pause & Cancel** — Pausing, cancelling, or archiving a Goal or Task follows the work graph (`Goal → Tasks → delegated Sessions`) and never interrupts a Bot's unrelated work.
 
-### Lightweight Modes
+## Delegated Sessions & Lightweight Modes
 
-- **Side Chat (`/btw`)** — Ask a quick read-only question beside a running Session without adding anything to its history. If the question grows into real work, promote it to a fork in one click.
-- **Temporary Session** — Lives in memory only and leaves no history, search entries, or memory behind when you close it, unless you choose **Save to Space**.
-- **Scratch Session** — Start a chat in one click in your Space's built-in **Scratch** workspace, with no Git repository needed.
+Every persisted **Session** belongs to the Bot that created it and runs focused work inside a Workspace:
 
-### Steering a Running Agent
+- Investigating a bug or answering a repository-level question (short-lived read-only investigation Session that releases its process as soon as it reports back)
+- Implementing a feature, fixing a bug, or preparing a verified report (formal leaf Task bound to one logical Session across runs and retries)
+
+You can click any running or sleeping delegated Session to inspect its timeline, file diffs, and terminal, send guidance, or explicitly **Takeover** the task. When a Session finishes, its history and checkpoints remain searchable while its background process unloads automatically.
+
+### Lightweight & Incognito Modes
+
+- **Side Chat (`/btw`)** — Ask a quick read-only question on any Bot or delegated Session without adding anything to its main timeline. If the question turns into real work, promote it into a task under that Bot.
+- **Incognito Turn (`--ephemeral`)** — Turn on incognito mode before sending a message to a Bot (or pass `--ephemeral` in the CLI). Sei branches into memory before writing anything to the Bot's persistent dialogue, blocks file edits and external writes unless you convert the answer into a tracked Task, and discards the exchange from Sei's database, search index, and memory when closed.
+- **Unassigned Questions & Scratch Work** — Message **`@sei`** directly when your question is not tied to a project; if **`@sei`** needs a temporary directory for a throwaway script or draft, it dispatches a short-lived delegated Session in the Space's built-in Scratch workspace automatically.
+- **Headless One-Shot (`sei exec`)** — Run non-interactive checks or bounded verification-and-repair jobs from scripts and CI under the target project's Project Coordinator (or **`@sei`** outside a project).
+
+### Steering a Running Delegated Session
 
 - **Steer** adds guidance that the agent picks up at its next safe turn. It never stops a running command.
 - **Interrupt** stops the current turn or tool call. You must choose it explicitly.
 - While an agent waits for your answer to a question or approval, new messages and child results queue up and arrive after you answer, so they never break the prompt.
 - **Safe Delivery Across Task Switches & Resets** — Queued messages remember the task they were sent for. If the Session switches tasks, resets context, or rewinds before delivery, pending items pause so you can confirm or discard them instead of silently hitting the wrong task; late updates for an inactive task stay in that task's record without interrupting unrelated work.
-
-## Bots (Persistent)
-
-A **Bot** is a long-running, named agent with its own identity, instructions, memory, and schedule. Use Bots for ongoing responsibilities:
-
-- **Code Reviewer Bot** — Watches new PRs and posts structured review summaries to your Feed.
-- **Triage Bot** — Monitors incoming GitHub issues or CI failures and opens draft fixes.
-- **Release Bot** — Prepares changelogs, runs release checks, and asks for your approval before publishing.
-
-Bots delegate work to Sessions and report results in **Feed**. Start a Session directly whenever you need one.
-
-**Built-in Space Coordinator and optional Project Coordinators.** Every Space comes with one built-in Space Coordinator named **Sei** (`@sei`). Its name is fixed and it cannot be deleted or archived; when idle it uses no background process or quota, and you can pause proactive wakes or reset its context at any time. Moving a Space carries its coordinator identity and history to the new host, recovering a Space restores it in its snapshot state once Space recovery checks pass, and cloning a Space creates a fresh Space with its own **Sei** coordinator while keeping the source history read-only. Project Coordinators remain optional: the first time a project needs one, confirm or edit its suggested name (declining stops delegation). Neither coordinator writes code. The Space Coordinator coordinates across the whole Space using summaries and progress without direct access to source files.
-
-- **Private chat, multi-project scope, and specialty focus** — Each specialist Bot serves an explicit list of projects you select (zero, one, or several — for example, one Release Bot shared across multiple games to keep release checklists in one place, while new unrelated projects are never added automatically) and keeps a single continuous main conversation and shared domain memory (concurrent deliverables run as separate per-project Tasks and Sessions rather than extra Bot side chats). Each specialist Bot also enforces its defined specialty through its system instructions: it answers only questions within its role and runs or dispatches only operations within its role, declining unrelated requests and pointing you to **`@sei`** or the appropriate Bot (delegated Sessions executing an approved Task receive the task brief without that bot-level refusal rule). With zero projects assigned, a specialist Bot answers specialty questions only and cannot start project tasks; removing a project revokes standing approvals for that project immediately. Only the Space owner can read a Bot’s main conversation, and your messages take priority over background checks. Direct self-created Sessions stay private to you and are not shared with coordinators unless you hand off specific artifacts.
-- **External threads** — Incoming threads stay separate. They can propose work but cannot read your private chat or change a Bot’s memory. Review requests and replies in Deck before anything is sent. Untrusted senders and pull requests from external forks cannot run code on your machines. Your Git hosting service handles those checks.
-- **Creating Bots Alongside Existing Sessions** — Bots are always created explicitly as new persistent agents rather than converted from an existing Session. When a new Bot needs context from an earlier Session, reference that Session directly (`@session[...]`) while keeping the original Session's ID, history, and task bindings intact.
-- **Fair Execution Across Bots** — Each Bot has an active-Session cap with round-robin scheduling so one busy Bot fanning out sub-tasks cannot starve interactive work or other Bots in your Space.
-- **Scoped Pause & Cancel** — Pausing, cancelling, or archiving a Goal or Task follows the work graph (`Goal → Tasks → delegated Sessions`) and never interrupts a Bot's unrelated work.
 
 ### Graduated Autonomy (Bound to Bot, Scope, and Model)
 
@@ -78,7 +74,7 @@ Each wake includes short summaries of the top new items, not just an unread coun
 ## Budgets & Quotas
 
 - **Observe & Admission Budget Caps**: Sei tracks per-window API spend and in-flight estimates with atomic admission cutoffs across daily, per-Bot, and per-task budgets. When a crash leaves an in-flight call unsettled, Sei marks that window explicitly as partial rather than hiding or zeroing the unknown cost.
-- **Two-Lane Quota Pools**: Combine personal provider subscriptions and API key pools in one workspace. Sei preserves prompt caches via sticky account routing, fails over seamlessly before the first token on transient errors, and pauses background work when subscription headroom drops below 20% so your interactive sessions stay responsive.
+- **Two-Lane Quota Pools**: Combine personal provider subscriptions and API key pools in one workspace. Sei preserves prompt caches via sticky account routing, fails over seamlessly before the first token on transient errors, and pauses background patrols and auto-dispatched runs when subscription headroom drops below 20% so your foreground Bot turns and human-held takeover sessions keep the final 15–20% reserve.
 - **Independent Cross-Provider Review**: Goals and high-risk tasks undergo read-only independent verification in a fresh context, preferring a different authorized provider so the agent that wrote a change does not grade its own work.
 - **Pin Accounts per Project or Bot**: Assign a specific account to a project or Bot (for example, work and personal), so several accounts run in parallel without switching.
 - **Cache-Aware, Same-Model Account Failover**: Switching accounts or models mid-session discards the prompt cache. When a quota resets soon, Sei waits for the reset instead of switching. Automatic pre-first-token failover only rotates between authorized sibling accounts of the same model and data destination — it never switches models silently. When a session does fail over to a sibling account, it returns to the original account at the next clean turn after the reset. Sei also checks quota headroom before starting delegated work.
