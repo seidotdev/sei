@@ -3,8 +3,8 @@ use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
 };
-use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
-use tokio::process::Command;
+use std::{ffi::OsString, io, path::Path, process::Stdio, time::Duration};
+use tokio::process::{Child, Command};
 
 /// Variables any child may see from its parent's environment. Everything else, including
 /// host-agent markers such as `CLAUDE_CODE_ENTRYPOINT` and credentials, is dropped.
@@ -63,27 +63,158 @@ pub fn command(program: &Path, args: &[&str], cwd: &Path, env: &[(OsString, OsSt
     command
 }
 
-/// Ask a process group to stop, then kill whatever is left after `grace`.
-pub async fn stop_group(pid: u32, grace: Duration) {
-    let Ok(raw) = i32::try_from(pid) else {
-        return;
-    };
-    let group = Pid::from_raw(raw);
-    if killpg(group, Signal::SIGTERM).is_err() {
-        return;
+/// Waits for its stdin to close, then stops the process group it is in, itself last. It signals
+/// "my own group", never a number, so it can only reach the group it was put in.
+const GUARD: &str = "trap '' TERM HUP INT; read -r _; kill -TERM 0; /bin/sleep 2; kill -KILL 0";
+
+/// A process group this process owns, with a guard process as one of its members.
+///
+/// The guard stays until the end, so the group's ID cannot be given to another group, even
+/// after the process that led it is gone: signalling the ID always reaches this group. If the
+/// owner dies or drops this, the guard's stdin closes and it stops the group from within.
+///
+/// A member that moves to its own session or group leaves the guard's reach.
+#[derive(Debug)]
+pub struct Guard {
+    group: Pid,
+    guard: Child,
+}
+
+impl Guard {
+    /// Guard the group `leader` was started to lead. `leader` must not have been waited on.
+    pub fn new(leader: &Child) -> io::Result<Self> {
+        let group = leader
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .ok_or_else(|| io::Error::other("the process is already gone"))?;
+        let guard = Command::new("/bin/sh")
+            .args(["-c", GUARD])
+            .env_clear()
+            .current_dir("/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(group)
+            .spawn();
+        let group = Pid::from_raw(group);
+        match guard {
+            Ok(guard) => Ok(Self { group, guard }),
+            Err(e) => {
+                // The leader was not waited on, so the ID is still its group's.
+                let _ = killpg(group, Signal::SIGKILL);
+                Err(e)
+            }
+        }
     }
-    let deadline = tokio::time::Instant::now() + grace;
-    while tokio::time::Instant::now() < deadline {
-        // Signal 0 only checks that some member of the group still exists.
-        if killpg(group, None).is_err() {
-            return;
+
+    pub fn id(&self) -> u32 {
+        self.group.as_raw() as u32
+    }
+
+    /// Wait up to `leave` for the members to go by themselves, ask those left to stop, and
+    /// kill whatever remains after `grace`.
+    pub async fn stop(mut self, leave: Duration, grace: Duration) {
+        if !self.empty_within(leave).await {
+            let _ = killpg(self.group, Signal::SIGTERM);
+            self.empty_within(grace).await;
+        }
+        let _ = killpg(self.group, Signal::SIGKILL);
+        // Only now may the ID be used again.
+        let _ = self.guard.wait().await;
+    }
+
+    async fn empty_within(&self, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            if self.others().await.is_ok_and(|n| n == 0) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Running members besides the guard.
+    async fn others(&self) -> io::Result<usize> {
+        let out = Command::new("ps")
+            .args(["-A", "-o", "pid=,pgid=,stat="])
+            .stdin(Stdio::null())
+            .output()
+            .await?;
+        if !out.status.success() {
+            return Err(io::Error::other("ps failed"));
+        }
+        let guard = self.guard.id().map(|id| id.to_string());
+        let group = self.group.to_string();
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| {
+                let mut fields = line.split_whitespace();
+                let (pid, pgid, stat) = (fields.next(), fields.next(), fields.next());
+                pgid == Some(&group)
+                    && pid != guard.as_deref()
+                    && !stat.is_some_and(|s| s.starts_with('Z'))
+            })
+            .count())
+    }
+}
+
+/// Wait until no process is in the group, and say whether that was seen. It only looks: the ID
+/// may no longer be the caller's, which can make the answer `false`, never `true`, wrongly.
+pub async fn gone_within(group: u32, limit: Duration) -> bool {
+    let Ok(group) = i32::try_from(group).map(Pid::from_raw) else {
+        return false;
+    };
+    let deadline = tokio::time::Instant::now() + limit;
+    while killpg(group, None) != Err(nix::errno::Errno::ESRCH) {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let _ = killpg(group, Signal::SIGKILL);
+    true
 }
 
-/// Whether any process of the group is still alive.
-pub fn group_alive(pid: u32) -> bool {
-    i32::try_from(pid).is_ok_and(|raw| killpg(Pid::from_raw(raw), None).is_ok())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A group whose leader has exited and been reaped, leaving a `sleep` that ignores nothing.
+    async fn leaderless(dir: &Path) -> (Guard, u32) {
+        let env = base_env();
+        let script = "sleep 60 >/dev/null 2>&1 & echo $! > pid";
+        let mut leader = command(Path::new("/bin/sh"), &["-c", script], dir, &env)
+            .spawn()
+            .unwrap();
+        let guard = Guard::new(&leader).unwrap();
+        leader.wait().await.unwrap();
+        let left = std::fs::read_to_string(dir.join("pid")).unwrap();
+        let left = left.trim().parse().unwrap();
+        assert!(alive(left));
+        (guard, left)
+    }
+
+    fn alive(pid: u32) -> bool {
+        nix::sys::signal::kill(Pid::from_raw(pid as i32), None).is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_group_whose_leader_is_gone_is_stopped_by_its_owner_or_when_the_owner_dies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (guard, left) = leaderless(dir.path()).await;
+        let id = guard.id();
+        guard.stop(Duration::ZERO, Duration::from_secs(5)).await;
+        assert!(gone_within(id, Duration::from_secs(2)).await);
+        assert!(!alive(left));
+
+        // The owner's death closes the guard's stdin, as dropping it does.
+        let (guard, left) = leaderless(dir.path()).await;
+        let id = guard.id();
+        assert!(!gone_within(id, Duration::from_millis(100)).await);
+        drop(guard);
+        assert!(gone_within(id, Duration::from_secs(5)).await);
+        assert!(!alive(left));
+    }
 }

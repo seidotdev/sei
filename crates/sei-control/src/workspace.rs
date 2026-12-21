@@ -139,11 +139,10 @@ fn repo_name(root: &str) -> String {
 
 impl Workspaces {
     pub fn new(home: PathBuf, store: StorePool) -> Self {
-        let ledger = home.join("run").join("children.json");
         Self {
             home,
             store,
-            running: Running::with_ledger(ledger),
+            running: Running::default(),
             files: tokio::sync::Mutex::new(()),
         }
     }

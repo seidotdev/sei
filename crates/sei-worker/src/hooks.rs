@@ -1,6 +1,6 @@
 //! Repository hooks and services from `sei.json`. The caller parses the bytes the Owner
 //! approved; nothing here reads the repository's configuration from disk.
-use crate::process::{base_env, stop_group};
+use crate::process::{Guard, base_env};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, io, path::Path, process::Stdio, time::Duration};
 use tokio::{
@@ -117,116 +117,42 @@ fn command(cmd: &str, cwd: &Path) -> Command {
 
 struct Tracked {
     name: String,
-    /// Never reaped before it is stopped: an unreaped leader keeps its process group ID from
-    /// being reused, so stopping can never signal an unrelated group.
     leader: Child,
+    guard: Guard,
     stop_on_settle: bool,
-    /// The leader's start time, which tells it apart from a later process given its PID.
-    started: Option<String>,
 }
 
-/// A process's start time as `ps` reports it, `None` when it is gone.
-fn start_time(pid: u32) -> Option<String> {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    (out.status.success() && !text.is_empty()).then_some(text)
-}
-
-#[derive(Serialize, Deserialize)]
-struct Orphan {
-    pid: u32,
-    started: String,
-}
-
-/// Stop the process groups a daemon that died left in `ledger`: services and background
-/// hooks it could not stop. A group is signalled only while its leader still has the
-/// recorded start time, so a reused PID is never touched. Returns the PIDs stopped.
-pub async fn reap_orphans(ledger: &Path) -> Vec<u32> {
-    let orphans: Vec<Orphan> = std::fs::read(ledger)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    let mut stopped = Vec::new();
-    for orphan in orphans {
-        if start_time(orphan.pid).as_deref() == Some(orphan.started.as_str()) {
-            stop_group(orphan.pid, Duration::from_secs(2)).await;
-            stopped.push(orphan.pid);
-        }
-    }
-    let _ = std::fs::remove_file(ledger);
-    stopped
-}
-
-/// Long-running processes by workspace: services and background hooks.
+/// Long-running processes by workspace: services and background hooks. If this daemon dies,
+/// each group's guard stops it.
 #[derive(Default)]
 pub struct Running {
     groups: Mutex<HashMap<String, Vec<Tracked>>>,
-    /// Where the running groups are listed for the next daemon, if this one dies.
-    ledger: Option<std::path::PathBuf>,
 }
 
 impl Running {
-    pub fn with_ledger(ledger: std::path::PathBuf) -> Self {
-        Self {
-            groups: Mutex::default(),
-            ledger: Some(ledger),
-        }
-    }
-
-    /// Rewrite the ledger from the tracked groups: a fresh private file renamed into place.
-    fn save(&self, groups: &HashMap<String, Vec<Tracked>>) {
-        let Some(ledger) = &self.ledger else { return };
-        let list: Vec<Orphan> = groups
-            .values()
-            .flatten()
-            .filter_map(|t| {
-                Some(Orphan {
-                    pid: t.leader.id()?,
-                    started: t.started.clone()?,
-                })
-            })
-            .collect();
-        let write = || -> io::Result<()> {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            if let Some(dir) = ledger.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let temp = ledger.with_extension("tmp");
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&temp)?;
-            f.write_all(&serde_json::to_vec(&list).map_err(io::Error::other)?)?;
-            f.sync_all()?;
-            std::fs::rename(&temp, ledger)
-        };
-        // shortcut: a failed write only loses orphan cleanup after a crash; log once a
-        // diagnostic log exists.
-        let _ = write();
-    }
-
-    async fn track(&self, workspace: &str, name: String, leader: Child, stop_on_settle: bool) {
-        let started = leader.id().and_then(start_time);
-        let mut groups = self.groups.lock().await;
-        groups
+    async fn track(
+        &self,
+        workspace: &str,
+        name: String,
+        leader: Child,
+        guard: Guard,
+        stop_on_settle: bool,
+    ) {
+        self.groups
+            .lock()
+            .await
             .entry(workspace.to_owned())
             .or_default()
             .push(Tracked {
                 name,
                 leader,
+                guard,
                 stop_on_settle,
-                started,
             });
-        self.save(&groups);
     }
 
-    /// Run hooks in order. A foreground hook that fails or times out stops the rest.
+    /// Run hooks in order. A foreground hook that fails or times out stops the rest. What a
+    /// foreground hook leaves running in its group ends with it; `background` is for the rest.
     pub async fn run_hooks(
         &self,
         workspace: &str,
@@ -237,10 +163,16 @@ impl Running {
         let mut runs = Vec::new();
         for hook in hooks {
             let mut child = command(&hook.cmd, cwd).spawn()?;
-            let pid = child.id().unwrap_or_default();
+            let guard = Guard::new(&child)?;
             if hook.background {
-                self.track(workspace, format!("hook: {}", hook.cmd), child, false)
-                    .await;
+                self.track(
+                    workspace,
+                    format!("hook: {}", hook.cmd),
+                    child,
+                    guard,
+                    false,
+                )
+                .await;
                 runs.push(HookRun {
                     cmd: hook.cmd.clone(),
                     code: None,
@@ -254,16 +186,13 @@ impl Running {
                     code: status?.code(),
                     timed_out: false,
                 },
-                Err(_) => {
-                    stop_group(pid, Duration::from_secs(2)).await;
-                    let _ = child.wait().await;
-                    HookRun {
-                        cmd: hook.cmd.clone(),
-                        code: None,
-                        timed_out: true,
-                    }
-                }
+                Err(_) => HookRun {
+                    cmd: hook.cmd.clone(),
+                    code: None,
+                    timed_out: true,
+                },
             };
+            guard.stop(Duration::ZERO, Duration::from_secs(2)).await;
             let failed = run.code != Some(0);
             runs.push(run);
             if failed {
@@ -281,10 +210,12 @@ impl Running {
     ) -> io::Result<()> {
         for service in services {
             let child = command(&service.cmd, cwd).spawn()?;
+            let guard = Guard::new(&child)?;
             self.track(
                 workspace,
                 service.name.clone(),
                 child,
+                guard,
                 service.stop_on_settle,
             )
             .await;
@@ -303,14 +234,14 @@ impl Running {
                 .drain(..)
                 .partition(|t| !settle_only || t.stop_on_settle);
             *list = keep;
-            self.save(&groups);
             stop
         };
         let mut names = Vec::new();
         for mut tracked in stopping {
-            if let Some(pid) = tracked.leader.id() {
-                stop_group(pid, Duration::from_secs(2)).await;
-            }
+            tracked
+                .guard
+                .stop(Duration::ZERO, Duration::from_secs(2))
+                .await;
             let _ = tracked.leader.wait().await;
             names.push(tracked.name);
         }

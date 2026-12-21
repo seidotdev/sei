@@ -85,6 +85,8 @@ def hang():
     # Tell the crash tests which processes to look for: the Worker is this process's parent.
     # The running "migration": a tool process that outlives this one unless its group is stopped.
     tool = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if os.environ.get("TMPDIR"):
+        open(os.path.join(os.environ["TMPDIR"], "scratch"), "w").close()
     if os.environ.get("FAKE_TURNS_LOG"):
         with open(os.environ["FAKE_TURNS_LOG"] + ".pids", "w") as f:
             json.dump({"worker": os.getppid(), "codex": os.getpid(), "tool": tool.pid}, f)

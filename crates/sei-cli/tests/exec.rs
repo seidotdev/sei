@@ -81,6 +81,8 @@ fn command(dir: &Path, mode: &str, args: &[&str]) -> Command {
         .args(args)
         .env("SEI_CODEX_BIN", fake_codex())
         .env("FAKE_CODEX", mode)
+        // Set by the runner of these tests; a job of its own must be isolated.
+        .env_remove("CI")
         .env("OPENAI_API_KEY", "sk-must-not-reach-codex");
     command
 }
@@ -729,7 +731,7 @@ fn worker_crash_leaves_daemon_serving_and_marks_turn_interrupted_without_rerunni
     .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(!out.status.success());
-    // The daemon stops the dead Worker's harness, with the tool it was running, and keeps serving.
+    // The dead Worker's harness stops with the tool it was running; the daemon keeps serving.
     let tool = pids["tool"].as_i64().unwrap();
     wait_for("the orphaned harness and its tool to stop", || !alive(tool));
     let status = sei(dir.path(), "hang", &["daemon", "status"]);
@@ -1396,12 +1398,13 @@ fn each_turn_leaves_a_checkpoint_the_owner_can_roll_back_to_and_undo() {
 }
 
 #[test]
-fn services_a_killed_daemon_left_running_are_stopped_by_the_next_daemon() {
+fn services_stop_when_their_daemon_is_killed_even_after_their_leader_left() {
     let (dir, repo, project) = space();
     let marker = format!("sleep 37{}", std::process::id() % 1000);
     fs::write(
         repo.join("sei.json"),
-        format!(r#"{{"services": [{{"name": "web", "cmd": "exec {marker}"}}]}}"#),
+        // The shell that leads the group exits at once and leaves the server behind.
+        format!(r#"{{"services": [{{"name": "web", "cmd": "{marker} & exit 0"}}]}}"#),
     )
     .unwrap();
     let log = dir.path().join("turns.log");
@@ -1438,7 +1441,7 @@ fn services_a_killed_daemon_left_running_are_stopped_by_the_next_daemon() {
     };
     assert!(service());
 
-    // The daemon dies without stopping anything; its service is orphaned.
+    // The daemon dies without stopping anything.
     let space_home = dir.path().join("space").canonicalize().unwrap();
     let pid = Command::new("pgrep")
         .args(["-f", &format!("{} daemon run", space_home.display())])
@@ -1457,12 +1460,7 @@ fn services_a_killed_daemon_left_running_are_stopped_by_the_next_daemon() {
     )
     .unwrap();
     wait_for("the lock to free", || daemon_gone(dir.path()));
-    assert!(service(), "nothing stops it until a daemon starts again");
-
-    let _again = resident(dir.path(), &log);
-    wait_for("the next daemon to stop the orphaned service", || {
-        !service()
-    });
+    wait_for("the orphaned service to stop", || !service());
 }
 
 /// Run one verified turn; returns the output, the JSON result and the turns Codex was sent.
@@ -1919,4 +1917,108 @@ fn a_lost_thread_is_explained_and_rebuilt_only_when_asked() {
         .map(|(_, p, _)| p["text"].as_str().unwrap())
         .collect();
     assert_eq!(asked, ["fake:edit one", "fake:edit two", "fake:edit four"]);
+}
+
+fn signal(pid: u32, signal: nix::sys::signal::Signal) {
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), signal).unwrap();
+}
+
+fn daemon_pid(dir: &Path) -> u32 {
+    let home = dir.join("space").canonicalize().unwrap();
+    let out = Command::new("pgrep")
+        .args(["-f", &format!("{} daemon run", home.display())])
+        .output()
+        .unwrap();
+    let pids = String::from_utf8_lossy(&out.stdout).into_owned();
+    pids.lines().next().unwrap().trim().parse().unwrap()
+}
+
+#[test]
+fn daemon_sigterm_graceful_drain_flushes_partial_turn_and_checkpoints_wal() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let (child, pids) = hanging_exec(dir.path(), &project, &log);
+    // Its temporary files are in the Space and go with it.
+    let scratch = || {
+        walk(&dir.path().join("space/run"))
+            .iter()
+            .any(|p| p.ends_with("scratch"))
+    };
+    assert!(scratch());
+    let started = Instant::now();
+    signal(daemon_pid(dir.path()), nix::sys::signal::Signal::SIGTERM);
+    wait_for("the daemon to exit", || daemon_gone(dir.path()));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    for name in ["worker", "codex", "tool"] {
+        assert!(
+            !alive(pids[name].as_i64().unwrap()),
+            "{name} is still alive"
+        );
+    }
+    assert!(!scratch());
+    assert!(!child.wait_with_output().unwrap().status.success());
+    // The endpoint stays for the next daemon, and nothing is left in the write-ahead log.
+    let run = dir.path().join("space/daemon.sock");
+    assert!(fs::symlink_metadata(&run).is_ok(), "{}", run.display());
+    let wal = fs::metadata(dir.path().join("space/sei.db-wal"));
+    assert!(wal.map_or(true, |m| m.len() == 0));
+    // The partial reply is kept, and the history does not call this a cancel by the user.
+    let (status, _, events) = session_stream(dir.path(), 0);
+    assert_eq!(status, "idle");
+    assert!(events.iter().any(|(kind, p, _)| kind == "message.assistant"
+        && p["text"] == "Applying migration 3"
+        && p["capture"]["completeness"] == "partial"));
+    let last = &events.last().unwrap().1;
+    assert_eq!(last["outcome"], "interrupted");
+    assert!(
+        last["reason"]
+            .as_str()
+            .unwrap()
+            .contains("daemon was stopped")
+    );
+}
+
+#[test]
+fn a_ci_job_waits_for_its_own_processes_and_refuses_a_shared_daemon() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let mut args = vec!["exec", "--project", &project, "job"];
+    args.extend(PASS);
+    let job = || {
+        let mut job = command(dir.path(), "hang", &args);
+        job.env("CI", "true").env("FAKE_TURNS_LOG", &log);
+        job
+    };
+    // The runner cancels the job: when the command returns, everything it started is gone.
+    let mut child = job()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let seen = watch_stderr(&mut child);
+    wait_for("the live partial output", || {
+        seen.lock().unwrap().contains("Applying migration 3")
+    });
+    let pids: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(log.with_extension("log.pids")).unwrap()).unwrap();
+    signal(child.id(), nix::sys::signal::Signal::SIGTERM);
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert!(daemon_gone(dir.path()));
+    for name in ["worker", "codex", "tool"] {
+        assert!(
+            !alive(pids[name].as_i64().unwrap()),
+            "{name} is still alive"
+        );
+    }
+    // Someone else's daemon is neither used nor stopped.
+    let _daemon = resident(dir.path(), &log);
+    let before = turns(&log).len();
+    let out = job().output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not isolated"));
+    assert_eq!(turns(&log).len(), before);
+    assert!(!daemon_gone(dir.path()));
 }

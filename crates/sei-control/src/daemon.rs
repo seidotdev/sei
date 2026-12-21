@@ -32,6 +32,8 @@ pub enum DaemonError {
     /// Space initialization failed after the store opened.
     Init(SeiError),
     Io(io::Error),
+    /// The daemon stopped, but could not see every process it was responsible for gone.
+    Cleanup,
 }
 
 impl std::fmt::Display for DaemonError {
@@ -41,6 +43,7 @@ impl std::fmt::Display for DaemonError {
             Self::Store(e) => write!(f, "{e}"),
             Self::Init(e) => write!(f, "{}", e.message),
             Self::Io(e) => write!(f, "{e}"),
+            Self::Cleanup => f.write_str("some processes may still be running"),
         }
     }
 }
@@ -52,10 +55,13 @@ impl DaemonError {
             Self::Init(e) => e.code.exit_code(),
             // Temporary: the incumbent is often a daemon still shutting down.
             Self::Incumbent => sei_link::local::EXIT_INCUMBENT,
-            Self::Io(_) => 1,
+            Self::Io(_) | Self::Cleanup => 1,
         }
     }
 }
+
+/// Temporary directories of loaded Workers, in the Space.
+const TMP: &str = "run/tmp";
 
 /// Keep-alive state. Admission and the final check share this lock, so a new request is
 /// either admitted before shutdown begins or refused after it.
@@ -81,7 +87,8 @@ struct Shared {
     trust: tokio::sync::Mutex<()>,
     workspaces: crate::workspace::Workspaces,
     checkpoints: crate::checkpoint::Checkpoints,
-    workers: crate::worker::Workers,
+    /// Set when a Worker left a process group that was not seen gone.
+    unclean: std::sync::atomic::AtomicBool,
     /// Sessions whose vendor process is loaded.
     slots: sei_worker::session::Slots<AgentId, crate::worker::Runtime>,
     /// How long such a process may sit idle.
@@ -122,8 +129,13 @@ pub async fn run(
         .await
         .map_err(DaemonError::Init)?;
     let home = home.canonicalize().map_err(DaemonError::Io)?;
-    // Services and background hooks a daemon that died could not stop.
-    sei_worker::hooks::reap_orphans(&home.join("run").join("children.json")).await;
+    // This daemon alone holds the Space now, so whatever is here was left by a dead one.
+    match std::fs::remove_dir_all(home.join(TMP)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            eprintln!("sei: old temporary files were not removed: {e}");
+        }
+        _ => {}
+    }
     let listener = match uds::publish(&home) {
         Ok(listener) => listener,
         Err(uds::PublishError::Incumbent) => return Err(DaemonError::Incumbent),
@@ -154,7 +166,7 @@ pub async fn run(
             store.clone(),
             space.host_id,
         ),
-        workers: crate::worker::Workers::default(),
+        unclean: Default::default(),
         slots: Default::default(),
         idle,
         turns: Mutex::default(),
@@ -196,29 +208,25 @@ pub async fn run(
     // Refuse new connections, close the open ones, then flush the single writer.
     drop(listener);
     connections.shutdown().await;
-    // Workers and repository services never outlive the daemon that started them. A Worker
-    // treats SIGTERM as a cancel and stops its harness first.
+    // Workers and repository services never outlive the daemon that started them. A cancelled
+    // turn keeps what it streamed, stops its harness and settles before the store closes.
     sweeping.abort();
-    let workers: Vec<u32> = shared.workers.lock().unwrap().iter().copied().collect();
-    let mut stopping = tokio::task::JoinSet::new();
-    for pid in workers {
-        stopping.spawn(sei_worker::process::stop_group(
-            pid,
-            crate::worker::STOP_GRACE,
-        ));
+    for turn in shared.live.lock().unwrap().values() {
+        let _ = turn.cancel.send(true);
     }
-    while stopping.join_next().await.is_some() {}
-    // Each stopped Worker has reported or died; let its turn settle before the store closes.
     let mut turns = std::mem::take(&mut *shared.turns.lock().unwrap());
-    let _ = tokio::time::timeout(crate::worker::STOP_GRACE, async {
+    let settled = tokio::time::timeout(crate::worker::STOP_GRACE * 2, async {
         while turns.join_next().await.is_some() {}
     })
-    .await;
+    .await
+    .is_ok();
     release(&shared, |_| true).await;
     shared.workspaces.running.stop_all().await;
-    let _ = store.checkpoint();
     drop(store);
     // The public endpoint is left in place. A successor replaces it; it is never unlinked here.
+    if !settled || shared.unclean.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(DaemonError::Cleanup);
+    }
     Ok(())
 }
 
@@ -525,6 +533,13 @@ async fn one_turn(
             &session.physical_session_id.to_string(),
         )
     });
+    if settlement.outcome == sei_types::event::Outcome::Cancelled
+        && shared.life.lock().unwrap().stopping
+    {
+        // Nobody asked for this turn to end, so it must not read as a user's cancel.
+        settlement.outcome = sei_types::event::Outcome::Interrupted;
+        settlement.reason = "the daemon was stopped during the turn".into();
+    }
     let lost = settlement.outcome == sei_types::event::Outcome::Unknown;
     let finished = shared
         .store
@@ -593,7 +608,7 @@ async fn run_turn(
             if fits && loaded.runtime.alive() {
                 *slot = Some(loaded);
             } else {
-                left.extend(loaded.runtime.shutdown().await);
+                left.extend(shut(shared, loaded).await);
             }
         }
         let reused = slot.is_some();
@@ -603,12 +618,14 @@ async fn run_turn(
                 .iter()
                 .filter_map(|n| shared.ambient.get(n).map(|v| (n.into(), v.into())))
                 .collect();
+            let id = session.session_id.to_string();
             let started = crate::worker::Runtime::start(
                 session,
                 place.project,
                 place.requested.clone(),
                 values,
-                &shared.workers,
+                // Short, because some tools put sockets here and those paths are limited.
+                shared.path.join(TMP).join(&id[id.len() - 10..]),
             );
             *slot = Some(started.map_err(internal)?);
         }
@@ -643,7 +660,18 @@ async fn run_turn(
 /// Stop a Session's processes, storing what they still had to say.
 async fn unload(shared: &Shared, loaded: Loaded) {
     let session = loaded.runtime.session.clone();
-    store_late(shared, &session, loaded.runtime.shutdown().await).await;
+    let left = shut(shared, loaded).await;
+    store_late(shared, &session, left).await;
+}
+
+async fn shut(shared: &Shared, loaded: Loaded) -> Vec<sei_types::store::NewEvent> {
+    let (left, clean) = loaded.runtime.shutdown().await;
+    if !clean {
+        shared
+            .unclean
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    left
 }
 
 /// Store facts about work that ended without a turn.

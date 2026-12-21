@@ -1,6 +1,6 @@
 //! The acceptance check a turn is verified against, frozen before the turn starts.
 use crate::{
-    process::{command, stop_group},
+    process::{Guard, command},
     stream::Redactor,
 };
 use serde::{Deserialize, Serialize};
@@ -304,10 +304,16 @@ pub async fn run(
         ("stdout", tokio::spawn(tail(child.stdout.take()))),
         ("stderr", tokio::spawn(tail(child.stderr.take()))),
     ];
-    let pid = child.id();
-    if let Some(pid) = pid {
-        started(pid).await;
-    }
+    let guard = match Guard::new(&child) {
+        Ok(guard) => guard,
+        Err(e) => {
+            return Verification::not_run(
+                Status::Unverified,
+                format!("the check could not start: {e}"),
+            );
+        }
+    };
+    started(guard.id()).await;
     let (status, reason, exit_code) = tokio::select! {
         ended = child.wait() => match ended {
             Ok(s) if s.success() => (Status::Passed, "the check exited 0".to_owned(), s.code()),
@@ -335,9 +341,7 @@ pub async fn run(
     };
     let duration_ms = start.elapsed().as_millis() as u64;
     // Whatever the check left running goes with it; it would also hold the pipes open.
-    if let Some(pid) = pid {
-        stop_group(pid, Duration::from_secs(1)).await;
-    }
+    guard.stop(Duration::ZERO, Duration::from_secs(1)).await;
     let mut output = String::new();
     for (name, mut stream) in streams {
         match tokio::time::timeout(Duration::from_secs(1), &mut stream).await {

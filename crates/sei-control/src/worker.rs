@@ -17,7 +17,7 @@ use std::{
     io,
     num::NonZeroU64,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -25,11 +25,9 @@ use tokio::{
     sync::{mpsc, watch},
 };
 
-/// How long a Worker gets to cancel its turn and stop its harness before it is killed.
+/// How long a Worker gets to cancel its turn and stop its harness before it is killed. Its
+/// process groups then stop themselves.
 pub(crate) const STOP_GRACE: Duration = Duration::from_secs(8);
-
-/// Workers by process group, so shutdown can stop every one of them.
-pub(crate) type Workers = Arc<Mutex<HashSet<u32>>>;
 
 /// A `WorkerOnly` connection reaches only the Worker methods; every management method is
 /// refused whatever the Worker sends.
@@ -184,9 +182,11 @@ struct Running {
     pid: u32,
     child: tokio::process::Child,
     link: Link<tokio::process::ChildStdin>,
-    workers: Workers,
-    /// The process groups the Worker started, stopped here if it dies before it can.
+    /// The process groups the Worker started. If it dies, their guards stop them; this end
+    /// only looks whether they are gone.
     groups: Groups,
+    /// Temporary files of the Worker and everything it runs.
+    tmp: std::path::PathBuf,
 }
 
 /// The vendor's process group and the running check's.
@@ -198,14 +198,15 @@ pub(crate) struct Groups {
 
 impl Running {
     /// Close the link, which asks the Worker to stop its vendor process and leave. Returns
-    /// the facts not stored yet, including what it said on the way out.
-    async fn stop(self) -> Vec<Value> {
+    /// the facts not stored yet, including what it said on the way out, and whether every
+    /// process it started was seen gone.
+    async fn stop(self) -> (Vec<Value>, bool) {
         let Self {
-            pid,
             mut child,
             mut link,
-            workers,
             groups,
+            tmp,
+            ..
         } = self;
         link.drain();
         let Link {
@@ -217,22 +218,25 @@ impl Running {
         drop(writer);
         let left = tokio::time::timeout(STOP_GRACE, child.wait()).await;
         if left.is_err() {
-            sei_worker::process::stop_group(pid, Duration::from_secs(1)).await;
+            // Not waited on yet, so this is still our child.
+            let _ = child.kill().await;
         }
+        let mut clean = true;
         if !matches!(left, Ok(Ok(status)) if status.success()) {
-            // shortcut: the group ID could be reused once its leader is reaped; check the
-            // process identity when processes are registered.
             for group in [groups.harness, groups.check].into_iter().flatten() {
-                sei_worker::process::stop_group(group, Duration::from_secs(1)).await;
+                clean &= sei_worker::process::gone_within(group, STOP_GRACE).await;
             }
         }
-        workers.lock().unwrap().remove(&pid);
+        // What is left here if this fails goes when the next daemon starts.
+        if clean {
+            let _ = tokio::fs::remove_dir_all(tmp).await;
+        }
         while let Ok(frame) = frames.try_recv() {
             if let Envelope::Event { data, .. } = frame {
                 late.extend(facts(data));
             }
         }
-        late
+        (late, clean)
     }
 }
 
@@ -240,26 +244,34 @@ impl Drop for Runtime {
     /// Covers every path that does not wait for the stop, including a cancelled request.
     fn drop(&mut self) {
         if let Some(running) = self.running.take() {
-            tokio::spawn(running.stop());
+            tokio::spawn(async move { running.stop().await });
         }
     }
 }
 
 impl Runtime {
     /// Start a Worker. It sees the base environment plus `values`, the approved variables for
-    /// this Session, and nothing else.
+    /// this Session, and nothing else. `tmp` is its own temporary directory, removed with it.
     pub(crate) fn start(
         session: &DelegatedSession,
         project: ProjectId,
         env: Vec<String>,
         values: Vec<(std::ffi::OsString, std::ffi::OsString)>,
-        workers: &Workers,
+        tmp: std::path::PathBuf,
     ) -> io::Result<sei_worker::session::Loaded<Self>> {
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&tmp)?;
+        }
         let mut child = tokio::process::Command::new(std::env::current_exe()?)
             .arg("worker")
             .env_clear()
             .envs(sei_worker::process::base_env())
             .envs(values)
+            .env("TMPDIR", &tmp)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -268,7 +280,6 @@ impl Runtime {
         let pid = child
             .id()
             .ok_or_else(|| io::Error::other("the Worker exited at start"))?;
-        workers.lock().unwrap().insert(pid);
         let hold = Arc::<Hold>::default();
         let link = Link {
             frames: read_link(child.stdout.take().expect("piped"), hold.clone()),
@@ -285,8 +296,8 @@ impl Runtime {
                     pid,
                     child,
                     link,
-                    workers: workers.clone(),
                     groups: Groups::default(),
+                    tmp,
                 }),
             },
             hold,
@@ -315,6 +326,13 @@ impl Runtime {
             let _ = nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(pid as i32),
                 nix::sys::signal::Signal::SIGTERM,
+            );
+            tokio::time::sleep(STOP_GRACE).await;
+            // It is stuck. Without it the link ends, and so does the turn. Nothing waits on
+            // the Worker during a turn, so the PID is still its own.
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid as i32),
+                nix::sys::signal::Signal::SIGKILL,
             );
             std::future::pending::<()>().await;
         };
@@ -345,11 +363,14 @@ impl Runtime {
     }
 
     /// Stop the Worker and everything it started, and wait until it is gone. Returns the
-    /// events it left to store.
-    pub(crate) async fn shutdown(mut self) -> Vec<NewEvent> {
+    /// events it left to store, and whether every process was seen gone.
+    pub(crate) async fn shutdown(mut self) -> (Vec<NewEvent>, bool) {
         match self.running.take() {
-            Some(running) => self.late_events(&running.stop().await),
-            None => Vec::new(),
+            Some(running) => {
+                let (late, clean) = running.stop().await;
+                (self.late_events(&late), clean)
+            }
+            None => (Vec::new(), true),
         }
     }
 

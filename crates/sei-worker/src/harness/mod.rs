@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 /// What a harness driver reports to the daemon, in order.
 #[derive(Debug)]
 pub enum Out {
-    /// The vendor's process group, for the daemon to stop if the Worker dies first.
+    /// The vendor's process group, for the daemon to see gone if the Worker dies first.
     Process(u32),
     /// Safe live text. Never stored.
     Delta(crate::stream::Delta),

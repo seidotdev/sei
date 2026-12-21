@@ -171,21 +171,16 @@ pub async fn run(home: &Path, request: Request) -> Result<(), (u8, String)> {
         }
         return Ok(());
     }
-    let result = turn(&mut connection, method, params, key, format).await;
-    let launched = connection.launched.take();
-    drop(connection);
-    if let Some(daemon) = launched {
-        crate::confirm_exit(daemon).await?;
-    }
-    let result = result.map_err(crate::fail)?;
-    match format {
+    let call =
+        async |connection: &mut Connection| turn(connection, method, params, key, format).await;
+    crate::foreground(connection, call, |result| match format {
         Format::Text => println!(
             "{}",
             result["outcome"]["message"].as_str().unwrap_or_default()
         ),
         Format::Json | Format::StreamJson => println!("{result}"),
-    }
-    crate::outcome_exit(&result)
+    })
+    .await
 }
 
 async fn connect(home: &Path) -> Result<Connection, (u8, String)> {

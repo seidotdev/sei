@@ -4,7 +4,7 @@
 use super::{NotSent, Out, TurnEnd, TurnOutcome};
 use crate::{
     policy::{Access, Decision, Policy},
-    process,
+    process::{self, Guard},
     stream::{self, Block, Redactor},
 };
 use sei_codex_app_server_client::{
@@ -53,7 +53,7 @@ pub struct TurnSpec {
 
 /// One loaded `codex app-server` with its thread. It serves turn after turn until stopped.
 pub struct Runtime {
-    pid: u32,
+    guard: Guard,
     connection: Connection,
     thread: ThreadHandle,
     approvals: Arc<Approvals>,
@@ -74,11 +74,10 @@ impl Runtime {
         )
         .spawn()
         .map_err(unavailable)?;
-        let pid = child
-            .id()
-            .ok_or_else(|| unavailable("codex exited at start"))?;
-        // The daemon stops this group if the Worker dies before it can.
-        let _ = spec.out.send(Out::Process(pid)).await;
+        // If this Worker dies, the guard stops Codex and what it runs.
+        let guard = Guard::new(&child).map_err(unavailable)?;
+        // The daemon then waits for this group to be gone.
+        let _ = spec.out.send(Out::Process(guard.id())).await;
         let approvals = Arc::new(Approvals {
             policy: spec.policy.clone(),
             cwd: spec.cwd.clone(),
@@ -87,7 +86,7 @@ impl Runtime {
         });
         match open(child, spec, approvals.clone()).await {
             Ok((connection, thread)) => Ok(Self {
-                pid,
+                guard,
                 connection,
                 thread,
                 approvals,
@@ -95,7 +94,7 @@ impl Runtime {
                 subagents: HashSet::new(),
             }),
             Err(e) => {
-                stop(pid).await;
+                stop(guard).await;
                 Err(e)
             }
         }
@@ -147,23 +146,24 @@ impl Runtime {
     /// Stop Codex and everything it started. Returns the facts about work this cuts short.
     pub async fn stop(mut self) -> Vec<Value> {
         let lost = lost(std::mem::take(&mut self.tools));
-        let pid = self.pid;
+        let Self {
+            guard,
+            connection,
+            thread,
+            ..
+        } = self;
         // Closing stdin asks Codex to leave.
-        drop(self);
-        stop(pid).await;
+        drop((connection, thread));
+        stop(guard).await;
         lost
     }
 }
 
-/// Give a process group whose stdin is closed a second to leave, then stop the whole group.
-async fn stop(pid: u32) {
-    // shortcut: the group is signalled after the leader is reaped, so a reused group ID could
-    // be hit in that window; check start time and the run marker when processes are registered.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    if process::group_alive(pid) {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        process::stop_group(pid, Duration::from_secs(3)).await;
-    }
+/// Give a Codex whose stdin is closed a second to leave, then stop its whole group.
+async fn stop(guard: Guard) {
+    guard
+        .stop(Duration::from_secs(1), Duration::from_secs(3))
+        .await;
 }
 
 fn tool_fact(id: &str, state: Value) -> Value {

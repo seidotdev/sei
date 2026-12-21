@@ -503,45 +503,102 @@ async fn exec(
         return Ok(());
     }
     // Live text goes to stderr as it streams; stdout carries only the final JSON.
-    let result = connection
-        .call_streaming("session.exec", params, Some(new_key()), |topic, data| {
-            if topic == "agent.delta"
-                && let Some(text) = data["text"].as_str()
-            {
-                use std::io::Write;
-                let mut err = std::io::stderr().lock();
-                let _ = err.write_all(text.as_bytes());
-                let _ = err.flush();
-            }
-        })
-        .await;
-    let launched = connection.launched.take();
-    // Release the connection before confirming that the daemon this command started is gone.
-    drop(connection);
-    if let Some(daemon) = launched {
-        confirm_exit(daemon).await?;
+    let call = async |connection: &mut local::Connection| {
+        connection
+            .call_streaming("session.exec", params, Some(new_key()), |topic, data| {
+                if topic == "agent.delta"
+                    && let Some(text) = data["text"].as_str()
+                {
+                    use std::io::Write;
+                    let mut err = std::io::stderr().lock();
+                    let _ = err.write_all(text.as_bytes());
+                    let _ = err.flush();
+                }
+            })
+            .await
+    };
+    foreground(connection, call, |result| {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(result).unwrap_or_default()
+        );
+    })
+    .await
+}
+
+/// Run a foreground turn to its end or until this command is interrupted, which cancels it.
+/// Then let go of the connection, see a daemon this command started exit, and print the
+/// result. Failing to clean up never reads as success, and never hides how the turn ended.
+async fn foreground(
+    mut connection: local::Connection,
+    call: impl AsyncFnOnce(&mut local::Connection) -> Result<serde_json::Value, LinkError>,
+    print: impl FnOnce(&serde_json::Value),
+) -> Result<(), (u8, String)> {
+    let ci = std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false" && v != "0");
+    if ci && connection.launched.is_none() {
+        return Err((
+            1,
+            "not isolated: CI is set, but another client's daemon already serves this Space. \
+             Nothing was sent. Give each job its own empty directory with --home or SEI_HOME"
+                .into(),
+        ));
     }
-    let result = result.map_err(fail)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&result).unwrap_or_default()
-    );
-    outcome_exit(&result)
+    let interrupted = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut int), Ok(mut term)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) else {
+            return std::future::pending().await;
+        };
+        tokio::select! { _ = int.recv() => {}, _ = term.recv() => {} }
+    };
+    let result = tokio::select! {
+        result = call(&mut connection) => result.map_err(fail),
+        () = interrupted => Err((130, "the turn was cancelled".into())),
+    };
+    let launched = connection.launched.take();
+    // Closing the connection cancels a turn that is still running, and lets the daemon exit.
+    drop(connection);
+    let cleaned = match launched {
+        Some(daemon) => confirm_exit(daemon).await,
+        None => Ok(()),
+    };
+    let outcome = result.and_then(|result| {
+        print(&result);
+        outcome_exit(&result)
+    });
+    match (outcome, cleaned) {
+        (outcome, Ok(())) => outcome,
+        (Ok(()), Err(cleanup)) => Err(cleanup),
+        (Err((code, turn)), Err((_, cleanup))) => Err((code, format!("{turn}\n{cleanup}"))),
+    }
 }
 
 /// Wait for a daemon this command cold-started to exit, with its Workers and their harnesses.
+/// Only looks: another client may be using that daemon by now, so it is never forced to stop.
 async fn confirm_exit(mut daemon: Child) -> Result<(), (u8, String)> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         match daemon.try_wait() {
-            Ok(Some(_)) => return Ok(()),
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => {
+                return Err((
+                    1,
+                    "the daemon this command started stopped, but could not confirm that every \
+                     process it was responsible for has exited"
+                        .into(),
+                ));
+            }
             Ok(None) if std::time::Instant::now() < deadline => {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             _ => {
                 return Err((
                     1,
-                    "could not confirm that the daemon this command started has exited".into(),
+                    "could not confirm that the daemon this command started has exited; another \
+                     client may be using it"
+                        .into(),
                 ));
             }
         }

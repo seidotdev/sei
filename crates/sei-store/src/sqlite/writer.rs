@@ -177,6 +177,11 @@ impl Writer {
                     let _ = db.execute_batch("PRAGMA optimize=0x10002");
                 }
                 drop(db);
+                // The last write is done. A reader can prevent this; the next open then reads
+                // the log, and nothing is lost.
+                if writer_health.check().is_ok() {
+                    let _ = writer_maintenance.truncate();
+                }
             })?;
         let (stop, stopped) = mpsc::channel();
         let monitor_health = health.clone();
