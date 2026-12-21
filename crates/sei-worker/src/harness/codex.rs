@@ -37,6 +37,9 @@ pub struct TurnSpec {
     /// The workspace the turn works in; Codex may write only inside it.
     pub cwd: PathBuf,
     pub prompt: String,
+    /// Continue this vendor thread instead of starting one. When it cannot be resumed the
+    /// prompt is never sent.
+    pub resume_thread_id: Option<String>,
     /// The complete child environment, from [`process::clean_env`].
     pub env: Vec<(OsString, OsString)>,
     pub policy: Policy,
@@ -81,6 +84,7 @@ pub async fn run_turn(spec: TurnSpec, cancel: impl Future<Output = ()>) -> io::R
         child,
         &spec.cwd,
         &spec.prompt,
+        spec.resume_thread_id.as_deref(),
         approvals.clone(),
         &mut capture,
         cancel,
@@ -107,6 +111,7 @@ async fn drive(
     child: tokio::process::Child,
     cwd: &Path,
     prompt: &str,
+    resume: Option<&str>,
     approvals: Arc<Approvals>,
     capture: &mut Capture,
     cancel: impl Future<Output = ()>,
@@ -122,13 +127,30 @@ async fn drive(
         .from_child_parts(parts)
         .await
         .map_err(io::Error::other)?;
-    let mut thread = connection
-        .thread_start(params(json!({
-            "cwd": cwd, "approvalPolicy": "on-request", "sandbox": "workspace-write",
-        }))?)
-        .await
-        .map_err(io::Error::other)?
-        .handle;
+    let settings =
+        json!({ "cwd": cwd, "approvalPolicy": "on-request", "sandbox": "workspace-write" });
+    let mut thread = match resume {
+        None => {
+            connection
+                .thread_start(params(settings)?)
+                .await
+                .map_err(io::Error::other)?
+                .handle
+        }
+        Some(id) => {
+            let mut settings = settings;
+            settings["threadId"] = json!(id);
+            connection
+                .thread_resume(params(settings)?)
+                .await
+                .map_err(|e| {
+                    io::Error::other(format!(
+                        "the vendor thread could not be resumed, so the prompt was not sent: {e}"
+                    ))
+                })?
+                .handle
+        }
+    };
     let mut outcome = TurnOutcome {
         end: TurnEnd::Interrupted,
         thread_id: Some(thread.thread_id().to_owned()),

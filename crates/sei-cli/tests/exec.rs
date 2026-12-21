@@ -525,7 +525,7 @@ fn a_streamed_secret_never_reaches_the_terminal_or_the_history() {
             "FAKE_CODEX",
             "--pass-env",
             "SYNTH_SECRET",
-            "go",
+            &format!("go; the key is {SECRET}"),
         ],
     )
     .env("SYNTH_SECRET", SECRET)
@@ -548,6 +548,7 @@ fn a_streamed_secret_never_reaches_the_terminal_or_the_history() {
     assert_eq!(
         kinds,
         [
+            "message.user",
             "tool.call",
             "tool.result",
             "message.assistant",
@@ -557,10 +558,18 @@ fn a_streamed_secret_never_reaches_the_terminal_or_the_history() {
     for (_, payload, _) in &events {
         assert!(!payload.to_string().contains("MARKER"), "{payload}");
     }
+    // The prompt is redacted as a whole before its title, history row or receipt is written.
+    assert_eq!(events[0].1["text"], "go; the key is [REDACTED]");
+    // Nothing was redacted after the fact: the raw bytes of the database and its WAL never
+    // held the value, in the title, the receipt, the workspace or the history.
+    for file in ["sei.db", "sei.db-wal"] {
+        let bytes = fs::read(dir.path().join("space").join(file)).unwrap_or_default();
+        assert!(!bytes.windows(6).any(|w| w == b"MARKER"), "{file}");
+    }
     // The final frame replaced the streamed draft in the history.
-    assert_eq!(events[2].1["text"], "Final: [REDACTED].");
+    assert_eq!(events[3].1["text"], "Final: [REDACTED].");
     // The large output was stored redacted, under the digest the result cites.
-    let sha = events[1].1["blob_sha256"].as_str().unwrap();
+    let sha = events[2].1["blob_sha256"].as_str().unwrap();
     let stored = fs::read(
         dir.path()
             .join("space/blobs")
@@ -572,8 +581,8 @@ fn a_streamed_secret_never_reaches_the_terminal_or_the_history() {
     assert!(!String::from_utf8_lossy(&stored).contains("MARKER"));
     assert_eq!(
         (
-            events[3].1["phase"].as_str(),
-            events[3].1["outcome"].as_str()
+            events[4].1["phase"].as_str(),
+            events[4].1["outcome"].as_str()
         ),
         (Some("settled"), Some("succeeded"))
     );
@@ -612,22 +621,23 @@ fn turn_interrupt_preserves_streamed_partial_output_in_timeline_and_diary() {
     assert_eq!(
         kinds,
         [
+            "message.user",
             "message.assistant",
             "execution.observed",
             "execution.observed"
         ]
     );
-    let (_, partial, partial_end) = &events[0];
+    let (_, partial, partial_end) = &events[1];
     assert_eq!(partial["text"], "Applying migration 3");
     assert_eq!(partial["capture"]["completeness"], "partial");
     // The frozen output and the unfinished command land in one batch; no tool was called.
-    let (_, lost, lost_end) = &events[1];
+    let (_, lost, lost_end) = &events[2];
     assert_eq!(partial_end, lost_end);
     assert_eq!(
         (lost["scope"].as_str(), lost["outcome"].as_str()),
         (Some("tool"), Some("unknown"))
     );
-    let settled = &events[2].1;
+    let settled = &events[3].1;
     assert_eq!(
         (settled["phase"].as_str(), settled["outcome"].as_str()),
         (Some("settled"), Some("cancelled"))
@@ -812,4 +822,465 @@ fn a_turn_left_running_when_the_daemon_dies_is_settled_on_restart_without_rerunn
         last["reason"].as_str().unwrap().contains("daemon stopped"),
         "{last}"
     );
+}
+
+fn watch_stdout(child: &mut std::process::Child) -> std::sync::Arc<std::sync::Mutex<String>> {
+    use std::io::Read;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let (mut pipe, shared) = (child.stdout.take().unwrap(), seen.clone());
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = pipe.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            shared
+                .lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    });
+    seen
+}
+
+/// Every thread action and prompt the fake Codex received, in order.
+fn sent(log: &Path) -> Vec<String> {
+    turns(&log.with_extension("log.sent"))
+}
+
+fn live(dir: &Path, session: &str) -> bool {
+    let out = sei(dir, "hang", &["agents", "--json"]);
+    let list: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    list.as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["session_id"] == session && s["live"] == true)
+}
+
+#[test]
+fn background_work_outlives_its_terminal_and_any_client_can_follow_detach_and_stop_it() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    resident(dir.path(), &log);
+    let pass = ["--pass-env", "FAKE_CODEX", "--pass-env", "FAKE_TURNS_LOG"];
+    // The first terminal returns once the work is durably accepted, and is gone.
+    let mut args = vec!["--bg", "--project", &project];
+    args.extend(pass);
+    args.push("migrate the db");
+    let out = sei(dir.path(), "hang", &args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let session = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    assert!(session.starts_with("agt_"), "{session}");
+    wait_for("the turn to start", || turns(&log).len() == 1);
+    // Two clients follow at once; each joins the live text from its snapshot.
+    let follower = || {
+        let mut child = command(dir.path(), "hang", &["attach", &session])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let seen = watch_stdout(&mut child);
+        (child, seen)
+    };
+    let (mut first, first_seen) = follower();
+    let (second, second_seen) = follower();
+    for seen in [&first_seen, &second_seen] {
+        wait_for("a follower to catch up", || {
+            let seen = seen.lock().unwrap();
+            seen.contains("> migrate the db") && seen.contains("Applying migration 3")
+        });
+    }
+    // The live text was shown once, though both history and the live stream carry the turn.
+    assert_eq!(
+        second_seen
+            .lock()
+            .unwrap()
+            .matches("Applying migration 3")
+            .count(),
+        1
+    );
+    // One client detaches; the turn goes on. A cancelled fake turn settles well within this.
+    first.kill().unwrap();
+    first.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(live(dir.path(), &session));
+    assert!(
+        !second_seen.lock().unwrap().contains("[turn"),
+        "{}",
+        second_seen.lock().unwrap()
+    );
+    // A name never stops work, even a unique one.
+    let out = sei(dir.path(), "hang", &["stop", "migrate the db"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(live(dir.path(), &session));
+    // The full ID stops exactly this turn, and the remaining follower sees it settle.
+    let out = sei(dir.path(), "hang", &["stop", &session]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stopped: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(stopped["stopped"], true);
+    let out = second.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(
+        second_seen.lock().unwrap().contains("[turn cancelled"),
+        "{}",
+        second_seen.lock().unwrap()
+    );
+    // `logs` prints the history once without following: the prompt, the partial, the end.
+    let out = sei(dir.path(), "hang", &["logs", &session]);
+    let logs = String::from_utf8(out.stdout).unwrap();
+    for line in [
+        "> migrate the db",
+        "Applying migration 3",
+        "[turn cancelled",
+    ] {
+        assert_eq!(logs.matches(line).count(), 1, "{logs}");
+    }
+    assert_eq!(turns(&log).len(), 1, "the turn ran once");
+    assert!(!live(dir.path(), &session));
+}
+
+#[test]
+fn resume_sends_its_prompt_once_and_never_after_the_vendor_refuses() {
+    let (dir, repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    resident(dir.path(), &log);
+    let pass = ["--pass-env", "FAKE_CODEX", "--pass-env", "FAKE_TURNS_LOG"];
+    let run = |cwd: &Path, args: &[&str]| {
+        let mut all: Vec<&str> = args.to_vec();
+        all.extend(pass);
+        command(dir.path(), "hang", &all)
+            .current_dir(cwd)
+            .output()
+            .unwrap()
+    };
+    // A first turn from the project directory, as plain text for a pipe.
+    let out = run(&repo, &["-p", "--project", &project, "fake:edit first"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // `-c` from the same directory continues that Session; a script gets one JSON object.
+    let out = run(
+        &repo,
+        &["-c", "-p", "--output-format", "json", "fake:edit second"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let second: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let session = second["session"]["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(second["outcome"]["end"]["status"], "completed");
+    assert_eq!(
+        sent(&log),
+        [
+            "start",
+            "prompt:fake:edit first",
+            "resume:t1",
+            "prompt:fake:edit second"
+        ]
+    );
+    // Another directory has nothing to continue; nothing is sent.
+    let out = run(dir.path(), &["-c", "-p", "fake:edit stray"]);
+    assert_eq!(out.status.code(), Some(2));
+    // The same key retried returns the original turn; the prompt is sent once.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut link = sei_link::local::connect(&dir.path().join("space"), false, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let params = serde_json::json!({ "target": session, "prompt": "fake:edit third",
+            "pass_env": ["FAKE_CODEX", "FAKE_TURNS_LOG"] });
+        for fresh in [true, false] {
+            let result = link
+                .call_keyed("session.resume", params.clone(), Some("retry-1".into()))
+                .await
+                .unwrap();
+            assert_eq!(result["session"]["fresh"], fresh);
+        }
+    });
+    assert_eq!(
+        sent(&log)
+            .iter()
+            .filter(|s| *s == "prompt:fake:edit third")
+            .count(),
+        1
+    );
+    // The vendor refuses to resume: the prompt is never sent and the history says why.
+    fs::write(log.with_extension("log.refuse"), "").unwrap();
+    let out = run(&repo, &["-p", "-r", &session, "fake:edit fourth"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log_now = sent(&log);
+    assert_eq!(
+        log_now.last().map(String::as_str),
+        Some("resume-refused:t1")
+    );
+    assert!(!log_now.iter().any(|s| s.contains("fourth")));
+    let (status, _, events) = session_stream(dir.path(), 0);
+    let tail: Vec<_> = events.iter().rev().take(2).collect();
+    assert_eq!(
+        (tail[1].0.as_str(), tail[1].1["text"].as_str()),
+        ("message.user", Some("fake:edit fourth"))
+    );
+    assert_eq!(tail[0].1["outcome"], "failed");
+    assert!(
+        tail[0].1["reason"]
+            .as_str()
+            .unwrap()
+            .contains("prompt was not sent"),
+        "{}",
+        tail[0].1
+    );
+    assert_eq!(status, "error");
+    // Two Sessions share a name: resuming by it picks neither.
+    fs::remove_file(log.with_extension("log.refuse")).unwrap();
+    for _ in 0..2 {
+        let out = run(&repo, &["-p", "--project", &project, "fake:edit twin"]);
+        assert!(out.status.success());
+    }
+    let before = sent(&log).len();
+    let out = run(&repo, &["-p", "-r", "fake:edit twin", "fake:edit which"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("several Sessions"));
+    assert_eq!(sent(&log).len(), before);
+}
+
+/// Decode a subscription cursor, change it with `edit`, and encode it again.
+fn tamper(cursor: &str, edit: impl FnOnce(&mut serde_json::Value)) -> String {
+    let hex = cursor.strip_prefix("c1.").unwrap();
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    edit(&mut value);
+    let json = serde_json::to_vec(&value).unwrap();
+    format!(
+        "c1.{}",
+        json.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    )
+}
+
+#[test]
+fn stream_subscribe_validates_cursor_and_skips_stale_ephemeral_deltas() {
+    let (dir, repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    resident(dir.path(), &log);
+    let pass = ["--pass-env", "FAKE_CODEX", "--pass-env", "FAKE_TURNS_LOG"];
+    let run = |args: &[&str]| {
+        let mut all: Vec<&str> = args.to_vec();
+        all.extend(pass);
+        let out = command(dir.path(), "hang", &all)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    let first = run(&[
+        "-p",
+        "--output-format",
+        "json",
+        "--project",
+        &project,
+        "fake:edit one",
+    ]);
+    let first: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    let session = first["session"]["session_id"].as_str().unwrap().to_owned();
+    let other = run(&[
+        "-p",
+        "--output-format",
+        "json",
+        "--project",
+        &project,
+        "fake:edit other",
+    ]);
+    let other: serde_json::Value = serde_json::from_slice(&other.stdout).unwrap();
+    let other = other["session"]["session_id"].as_str().unwrap().to_owned();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let home = dir.path().join("space");
+    // Collect one subscription: committed events and the caught-up cursor, or its error.
+    let subscribe = |target: &str, cursor: Option<&str>| {
+        runtime.block_on(async {
+            let mut link = sei_link::local::connect(&home, false, None)
+                .await
+                .unwrap()
+                .unwrap();
+            let (mut events, mut deltas, mut caught_up) = (Vec::new(), 0, None);
+            let result = link
+                .call_streaming(
+                    "session.attach",
+                    serde_json::json!({ "target": target, "cursor": cursor, "follow": true }),
+                    None,
+                    |topic, data| match topic {
+                        "agent.event" => events.push(data["event"].clone()),
+                        "agent.delta" => deltas += 1,
+                        "stream.caught_up" => {
+                            caught_up = data["cursor"].as_str().map(str::to_owned)
+                        }
+                        _ => {}
+                    },
+                )
+                .await;
+            result.map(|_| (events, deltas, caught_up.unwrap()))
+        })
+    };
+    let (snapshot, deltas, cursor) = subscribe(&session, None).unwrap();
+    let kinds: Vec<_> = snapshot
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds.first(), Some(&"message.user"));
+    assert_eq!(kinds.last(), Some(&"execution.observed"));
+    // No turn is running: a settled Session has no live text to send.
+    assert_eq!(deltas, 0);
+    // The same cursor resumes exactly where it was: nothing repeats.
+    let (again, _, same) = subscribe(&session, Some(&cursor)).unwrap();
+    assert!(again.is_empty(), "{again:?}");
+    assert_eq!(same, cursor);
+    // After another turn, the cursor yields precisely the new batches, in order.
+    run(&["-p", "-r", &session, "fake:edit two"]);
+    let (after, _, newer) = subscribe(&session, Some(&cursor)).unwrap();
+    let last_seen = snapshot.last().unwrap()["stream_seq"].as_i64().unwrap();
+    let seqs: Vec<i64> = after
+        .iter()
+        .map(|e| e["stream_seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(
+        seqs,
+        ((last_seen + 1)..=*seqs.last().unwrap()).collect::<Vec<_>>()
+    );
+    assert_eq!(after[0]["payload_json"]["text"], "fake:edit two");
+    assert_ne!(newer, cursor);
+    // A cursor issued for another view needs a fresh snapshot: another Session, another
+    // position, another path, or no cursor this daemon could have issued.
+    let resync = |target: &str, cursor: &str| match subscribe(target, Some(cursor)) {
+        Err(sei_link::local::LinkError::Refused(e)) => {
+            assert_eq!(e.code, sei_types::error::ErrorCode::ResyncRequired)
+        }
+        other => panic!("expected a resync, got {:?}", other.map(|r| r.2)),
+    };
+    resync(&other, &cursor);
+    resync(
+        &session,
+        &tamper(&cursor, |c| {
+            c["seq"] = serde_json::json!(c["seq"].as_i64().unwrap() - 1)
+        }),
+    );
+    resync(
+        &session,
+        &tamper(&cursor, |c| c["path_version"] = serde_json::json!(7)),
+    );
+    resync(&session, "c1.zz");
+    resync(&session, "after_seq=3");
+}
+
+#[test]
+fn a_subscriber_that_falls_behind_is_told_to_resync_and_recovers_every_fact_once() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    resident(dir.path(), &log);
+    let out = sei(
+        dir.path(),
+        "hang",
+        &[
+            "--bg",
+            "--project",
+            &project,
+            "--pass-env",
+            "FAKE_CODEX",
+            "--pass-env",
+            "FAKE_TURNS_LOG",
+            "fake:flood",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let session = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let home = dir.path().join("space");
+    let go = log.with_extension("log.go");
+    let follow = |stall: bool| {
+        runtime.block_on(async {
+            let mut link = sei_link::local::connect(&home, false, None)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut events = Vec::new();
+            let result = link
+                .call_streaming(
+                    "session.attach",
+                    serde_json::json!({ "target": session, "follow": true }),
+                    None,
+                    |topic, data| match topic {
+                        // Stop reading while the turn commits far more than the backlog.
+                        "stream.caught_up" if stall && !go.exists() => {
+                            fs::write(&go, "").unwrap();
+                            wait_for("the flood to settle", || !live(dir.path(), &session));
+                        }
+                        "agent.event" => {
+                            events.push(data["event"]["id"].as_str().unwrap().to_owned())
+                        }
+                        _ => {}
+                    },
+                )
+                .await;
+            (result, events)
+        })
+    };
+    let (result, _) = follow(true);
+    match result {
+        Err(sei_link::local::LinkError::Refused(e)) => {
+            assert_eq!(e.code, sei_types::error::ErrorCode::ResyncRequired)
+        }
+        other => panic!("a lagging subscriber was not told to resync: {other:?}"),
+    }
+    // A fresh snapshot carries every committed fact exactly once.
+    let (result, events) = follow(false);
+    result.unwrap();
+    let unique: std::collections::HashSet<_> = events.iter().collect();
+    assert_eq!(unique.len(), events.len());
+    // The prompt, 700 calls and results, the message and the settlement.
+    assert_eq!(events.len(), 1 + 1400 + 1 + 1);
 }

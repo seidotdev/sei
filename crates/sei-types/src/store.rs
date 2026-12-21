@@ -575,6 +575,29 @@ pub struct SessionDelegation {
     pub title: String,
     /// Harness ID, such as `codex`.
     pub provider: String,
+    /// The user's whole input, already redacted. Committed once as the turn's `message.user`.
+    pub prompt: String,
+}
+
+/// Another turn on an existing delegated Session, continuing its vendor thread.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionResumption {
+    pub idempotency_key: String,
+    pub session_id: AgentId,
+    pub provider: String,
+    /// Redacted. `None` resumes without sending anything.
+    pub prompt: Option<String>,
+}
+
+/// One delegated Session as `sei agents` lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub session_id: AgentId,
+    pub title: String,
+    pub status: String,
+    pub project_id: Option<crate::id::ProjectId>,
+    pub workspace_id: Option<crate::id::WorkspaceId>,
+    pub updated_at: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -587,6 +610,12 @@ pub struct DelegatedSession {
     pub fresh: bool,
     /// The Session's current status.
     pub status: String,
+    /// The turn's `message.user`, linked to this vendor session and settled by the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_event_id: Option<EventId>,
+    /// Set on a resumed turn: the vendor thread to continue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_thread_id: Option<String>,
 }
 
 /// How a delegated turn ended, as the host records it. `Unknown` means the host lost sight of
@@ -630,6 +659,15 @@ pub trait SessionStore {
     /// Settle every turn a previous daemon left running, as lost. Nothing is run again.
     /// Returns the Sessions settled.
     async fn reconcile_sessions(&self) -> StoreResult<Vec<AgentId>>;
+    /// Open another turn on an idle Session whose last vendor session can be continued. The
+    /// same key returns the original turn with `fresh = false` and nothing is sent again.
+    async fn resume_session(
+        &self,
+        caller: &StoreCaller,
+        request: &SessionResumption,
+    ) -> StoreResult<DelegatedSession>;
+    /// Delegated Sessions, most recently active first.
+    async fn list_sessions(&self) -> StoreResult<Vec<SessionSummary>>;
 }
 
 /// Workspaces and the checkouts they use.

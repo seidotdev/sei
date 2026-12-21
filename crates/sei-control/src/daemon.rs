@@ -5,7 +5,7 @@ use sei_store::{ProjectStore, SessionStore, WorkspaceStore, sqlite::StorePool};
 use sei_types::{
     envelope::{Envelope, Flag, Reply},
     error::{ErrorCode, SeiError},
-    id::{HostId, ProjectId, WorkspaceId},
+    id::{AgentId, HostId, ProjectId, WorkspaceId},
     schema::CheckoutKind,
     store::{ProjectRegistration, SessionDelegation, StoreCaller},
 };
@@ -65,6 +65,8 @@ struct Life {
     resident: bool,
     stopping: bool,
     seen_client: bool,
+    /// Turns still running, foreground or background; each keeps the daemon up.
+    turns: usize,
 }
 
 struct Shared {
@@ -81,7 +83,11 @@ struct Shared {
     workers: crate::worker::Workers,
     /// Delegated turns, which outlive the request that started them until they are settled.
     turns: Mutex<tokio::task::JoinSet<()>>,
+    /// The same turns, by Session, for subscribers and `session.stop`.
+    live: crate::live::Registry,
     ambient: std::collections::HashMap<String, String>,
+    /// Serializes read-modify-write of the recent-conversation file.
+    recent: Mutex<()>,
 }
 
 impl Shared {
@@ -134,7 +140,9 @@ pub async fn run(
         workspaces: crate::workspace::Workspaces::new(home.clone(), store.clone()),
         workers: crate::worker::Workers::default(),
         turns: Mutex::default(),
+        live: crate::live::Registry::default(),
         ambient,
+        recent: Mutex::default(),
     });
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(DaemonError::Io)?;
@@ -154,7 +162,12 @@ pub async fn run(
             Some(_) = connections.join_next() => {}
         }
         let mut life = shared.life.lock().unwrap();
-        if !life.stopping && life.seen_client && life.clients == 0 && !life.resident {
+        if !life.stopping
+            && life.seen_client
+            && life.clients == 0
+            && life.turns == 0
+            && !life.resident
+        {
             life.stopping = true;
         }
         if life.stopping {
@@ -239,11 +252,25 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
         ..
     })) = frame::read(&mut stream).await
     {
-        if method == "session.exec" {
-            if !exec_turn(&mut stream, &shared, id, params, idempotency_key).await {
-                return;
-            }
-            continue;
+        let streamed = match method.as_str() {
+            "session.exec" | "session.resume" => Some(
+                exec_turn(
+                    &mut stream,
+                    &shared,
+                    id.clone(),
+                    &method,
+                    params.clone(),
+                    idempotency_key.clone(),
+                )
+                .await,
+            ),
+            "session.attach" => Some(attach(&mut stream, &shared, id.clone(), &params).await),
+            _ => None,
+        };
+        match streamed {
+            Some(true) => continue,
+            Some(false) => return,
+            None => {}
         }
         let result = handle(&shared, &method, &params, idempotency_key).await;
         let stop = method == "daemon.stop" && result.is_ok();
@@ -256,66 +283,142 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
     }
 }
 
-/// Run a delegated turn in its own task, streaming its live text and committed facts to the
-/// client. When the client goes away the turn is cancelled, but it is still settled. Returns
-/// `false` when the connection is gone.
+/// Accept a turn, then either reply at once (background, or a retried key) or stream its
+/// live text and committed facts until it settles. A foreground client that goes away
+/// cancels its turn; a background turn goes on. Returns `false` when the connection is gone.
 async fn exec_turn(
     stream: &mut UnixStream,
     shared: &Arc<Shared>,
     id: String,
+    method: &str,
     params: Value,
     key: Option<String>,
 ) -> bool {
-    let (live_tx, mut live) = tokio::sync::mpsc::unbounded_channel();
-    let (cancel, cancelled) = tokio::sync::watch::channel(false);
-    let (done_tx, mut done) = tokio::sync::oneshot::channel();
-    shared.turns.lock().unwrap().spawn(settle_turn(
-        shared.clone(),
-        params,
-        key,
-        id.clone(),
-        live_tx,
-        cancelled,
-        done_tx,
-    ));
+    let accepted = match method {
+        "session.resume" => accept_resume(shared, &params, key).await,
+        _ => accept_exec(shared, &params, key).await,
+    };
+    let (mut result, launch) = match accepted {
+        Ok(accepted) => accepted,
+        Err(e) => return reply(stream, id, Err(e)).await.is_ok(),
+    };
+    let Some(launch) = launch else {
+        return reply(stream, id, Ok(result)).await.is_ok();
+    };
+    let turn = crate::live::Turn::new(launch.session.session_id);
+    let (mut frames, _) = turn.subscribe();
+    start_turn(shared, launch, turn.clone());
+    if params["background"] == true {
+        result["accepted"] = json!(true);
+        return reply(stream, id, Ok(result)).await.is_ok();
+    }
+    let mut done = turn.done.subscribe();
     let (read, mut write) = stream.split();
-    let result = loop {
+    loop {
         tokio::select! {
             biased;
-            Some(event) = live.recv() => {
-                if frame::write(&mut write, &event).await.is_err() {
-                    let _ = cancel.send(true);
-                    return false;
+            frame = frames.recv() => match frame {
+                Ok(frame) => {
+                    if write_frame(&mut write, &id, frame).await.is_err() {
+                        let _ = turn.cancel.send(true);
+                        return false;
+                    }
                 }
-            }
-            result = &mut done => {
-                break result.unwrap_or_else(|_| Err(internal("the turn ended without a result")));
-            }
+                // The result still arrives; only live text was dropped.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+            },
+            () = async { let _ = done.wait_for(Option::is_some).await; } => break,
             () = closed(&read) => {
-                let _ = cancel.send(true);
+                let _ = turn.cancel.send(true);
                 return false;
             }
         }
-    };
-    // Frames sent before the result keep their order.
-    while let Ok(event) = live.try_recv() {
-        if frame::write(&mut write, &event).await.is_err() {
+    }
+    // Frames published before the result keep their order.
+    while let Ok(frame) = frames.try_recv() {
+        if write_frame(&mut write, &id, frame).await.is_err() {
             return false;
         }
     }
+    let outcome = turn.done.borrow().clone().expect("settled");
+    let result = outcome.map(|outcome| {
+        result["outcome"] = outcome;
+        result
+    });
     reply(&mut write, id, result).await.is_ok()
 }
 
-async fn settle_turn(
-    shared: Arc<Shared>,
-    params: Value,
-    key: Option<String>,
-    sub_id: String,
-    live: tokio::sync::mpsc::UnboundedSender<Envelope>,
-    cancel: tokio::sync::watch::Receiver<bool>,
-    done: tokio::sync::oneshot::Sender<Result<Value, SeiError>>,
-) {
-    let _ = done.send(exec(&shared, &params, key, sub_id, live, cancel).await);
+async fn write_frame(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    sub_id: &str,
+    frame: crate::live::Frame,
+) -> io::Result<()> {
+    frame::write(
+        stream,
+        &Envelope::Event {
+            sub_id: sub_id.to_owned(),
+            topic: frame.topic.into(),
+            position: frame.position,
+            data: frame.data,
+        },
+    )
+    .await
+}
+
+/// A turn ready to start: its Session, the Worker's activity and the approved values.
+struct Launch {
+    session: sei_types::store::DelegatedSession,
+    activity: Value,
+    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+/// Start the turn in its own task. It holds a keep-alive slot until it is settled, and it
+/// is reachable by Session until then.
+fn start_turn(shared: &Arc<Shared>, launch: Launch, turn: Arc<crate::live::Turn>) {
+    shared.update(|life| life.turns += 1);
+    shared
+        .live
+        .lock()
+        .unwrap()
+        .insert(launch.session.session_id, turn.clone());
+    shared
+        .turns
+        .lock()
+        .unwrap()
+        .spawn(drive_turn(shared.clone(), launch, turn));
+}
+
+async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::Turn>) {
+    let Launch {
+        session,
+        activity,
+        env,
+    } = launch;
+    let mut host = crate::worker::TurnHost::new(&shared.store, &session, turn.clone());
+    let report = crate::worker::run(
+        activity,
+        env,
+        &shared.workers,
+        &mut host,
+        turn.cancel.subscribe(),
+    )
+    .await;
+    // The host settles every turn exactly once, whether the Worker reported, failed or died.
+    let settlement = crate::worker::settlement(report.as_ref().ok().and_then(Option::as_ref));
+    let lost = settlement.outcome == sei_types::event::Outcome::Unknown;
+    let finished = shared
+        .store
+        .finish_session(&session, settlement.clone())
+        .await;
+    let result = match (finished, report) {
+        (Err(e), _) | (_, Err(e)) => Err(e),
+        (Ok(()), Ok(_)) if lost => Err(error(ErrorCode::Internal, &settlement.reason)),
+        (Ok(()), Ok(report)) => Ok(report.map_or(Value::Null, |r| r["outcome"].clone())),
+    };
+    shared.live.lock().unwrap().remove(&session.session_id);
+    turn.done.send_replace(Some(result));
+    shared.update(|life| life.turns -= 1);
 }
 
 /// Counts a keep-alive client out when its connection ends, however it ends.
@@ -337,6 +440,51 @@ async fn handle(
     let current = || params["generation"].as_str() == Some(shared.generation.as_str());
     match method {
         "session.ping" => Ok(json!({})),
+        "session.list" => {
+            let sessions = shared.store.list_sessions().await?;
+            let live = shared.live.lock().unwrap();
+            Ok(json!(
+                sessions
+                    .into_iter()
+                    .map(|s| {
+                        let running = live.contains_key(&s.session_id);
+                        let mut row = json!(s);
+                        row["live"] = json!(running);
+                        row
+                    })
+                    .collect::<Vec<_>>()
+            ))
+        }
+        // Only a full ID stops work; a name could match the wrong Session.
+        "session.stop" => {
+            let session: AgentId = params["session_id"]
+                .as_str()
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(|| {
+                    error(
+                        ErrorCode::InvalidParams,
+                        "stop needs a full Session ID; names never stop work",
+                    )
+                })?;
+            let turn = shared.live.lock().unwrap().get(&session).cloned();
+            let Some(turn) = turn else {
+                let summary = resolve(shared, &session.to_string()).await?;
+                return Ok(
+                    json!({ "session_id": session, "stopped": false, "status": summary.status }),
+                );
+            };
+            let _ = turn.cancel.send(true);
+            let mut done = turn.done.subscribe();
+            let _ = done.wait_for(Option::is_some).await;
+            let outcome = done.borrow().clone().and_then(Result::ok);
+            Ok(json!({ "session_id": session, "stopped": true, "outcome": outcome }))
+        }
+        "session.recent" => {
+            let cwd = params["cwd"]
+                .as_str()
+                .ok_or_else(|| error(ErrorCode::InvalidParams, "cwd is required"))?;
+            Ok(json!({ "session_id": recent(shared, cwd) }))
+        }
         "daemon.status" => {
             let life = shared.life.lock().unwrap();
             Ok(
@@ -523,36 +671,13 @@ fn workspace_id(params: &Value) -> Result<WorkspaceId, SeiError> {
         .ok_or_else(|| error(ErrorCode::InvalidParams, "workspace_id is required"))
 }
 
-/// Delegate one Codex turn to a new Session of the project's coordinator.
-async fn exec(
+/// The project's approved names among `requested`, refused before anything is created, and
+/// the redactor for this project's known secrets.
+async fn approved_env(
     shared: &Shared,
+    project: ProjectId,
     params: &Value,
-    key: Option<String>,
-    sub_id: String,
-    live: tokio::sync::mpsc::UnboundedSender<Envelope>,
-    cancel: tokio::sync::watch::Receiver<bool>,
-) -> Result<Value, SeiError> {
-    let key = key.ok_or_else(|| {
-        error(
-            ErrorCode::InvalidParams,
-            "session.exec needs an idempotency key",
-        )
-    })?;
-    let prompt = params["prompt"]
-        .as_str()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .ok_or_else(|| error(ErrorCode::InvalidParams, "prompt is required"))?;
-    let title: String = prompt.chars().take(60).collect();
-    let existing = match params["workspace_id"].as_str() {
-        Some(_) => Some(shared.store.workspace(workspace_id(params)?).await?),
-        None => None,
-    };
-    let project = match &existing {
-        Some(workspace) => workspace.project_id,
-        None => project_id(params)?,
-    };
-    // Only names this project's Owner approved, checked before anything is created.
+) -> Result<(Vec<String>, Arc<sei_worker::stream::Redactor>), SeiError> {
     let requested: Vec<String> = params["pass_env"]
         .as_array()
         .into_iter()
@@ -578,6 +703,80 @@ async fn exec(
             ),
         ));
     }
+    // shortcut: known secrets are this project's approved values; add the proxy vault's live
+    // secrets when the credential proxy lands.
+    let secrets = approved
+        .iter()
+        .filter_map(|n| shared.ambient.get(n).cloned());
+    Ok((requested, sei_worker::stream::Redactor::new(secrets)))
+}
+
+/// The prompt as it may be stored: the whole input redacted, before any part is persisted.
+fn clean_prompt(prompt: &str, redactor: &Arc<sei_worker::stream::Redactor>) -> String {
+    redactor.all(prompt).text.trim().to_owned()
+}
+
+async fn launch(
+    shared: &Shared,
+    session: sei_types::store::DelegatedSession,
+    cwd: &str,
+    prompt: &str,
+    requested: &[String],
+) -> Result<Launch, SeiError> {
+    // Read after acceptance: the turn's `message.user` is already on the stream.
+    let head = shared.store.stream_head(session.session_id).await?;
+    // Names travel over the link; the values only in the Worker's environment.
+    let env = requested
+        .iter()
+        .filter_map(|n| shared.ambient.get(n).map(|v| (n.into(), v.into())))
+        .collect();
+    let activity = json!({
+        "cwd": cwd, "prompt": prompt, "pass_env": requested,
+        "resume_thread_id": session.resume_thread_id,
+        "program": shared.ambient.get("SEI_CODEX_BIN"),
+        "run_marker": session.physical_session_id,
+        "head": { "segment_id": head.head_segment_id, "path_version": head.path_version,
+                  "expected_end_seq": head.stream_seq },
+        "capture": sei_types::event::CapturePolicy::default(),
+    });
+    Ok(Launch {
+        session,
+        activity,
+        env,
+    })
+}
+
+/// Accept one Codex turn on a new Session of the project's coordinator.
+async fn accept_exec(
+    shared: &Shared,
+    params: &Value,
+    key: Option<String>,
+) -> Result<(Value, Option<Launch>), SeiError> {
+    let key = key.ok_or_else(|| {
+        error(
+            ErrorCode::InvalidParams,
+            "session.exec needs an idempotency key",
+        )
+    })?;
+    let prompt = params["prompt"]
+        .as_str()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| error(ErrorCode::InvalidParams, "prompt is required"))?;
+    let existing = match params["workspace_id"].as_str() {
+        Some(_) => Some(shared.store.workspace(workspace_id(params)?).await?),
+        None => None,
+    };
+    let project = match &existing {
+        Some(workspace) => workspace.project_id,
+        None => project_id(params)?,
+    };
+    let (requested, redactor) = approved_env(shared, project, params).await?;
+    // Nothing of the raw input is stored: the title, history and receipt see only this.
+    let stored = clean_prompt(prompt, &redactor);
+    if stored.is_empty() {
+        return Err(error(ErrorCode::InvalidParams, "prompt is required"));
+    }
+    let title: String = stored.chars().take(60).collect();
     let workspace = match existing {
         Some(workspace) => workspace,
         // The project's own checkout, the default local isolation.
@@ -606,43 +805,419 @@ async fn exec(
                 workspace_id: workspace.workspace_id,
                 title,
                 provider: "codex".into(),
+                prompt: stored,
             },
         )
         .await?;
-    let mut result = json!({ "session": session, "workspace_id": workspace.workspace_id });
+    remember(shared, params, session.session_id);
+    let result = json!({ "session": session, "workspace_id": workspace.workspace_id });
     if !session.fresh {
-        // A retry never runs the turn again; the original outcome is reported where it ran.
-        return Ok(result);
+        // A retry never runs or sends anything again; the original outcome is where it ran.
+        return Ok((result, None));
     }
-    // Names travel over the link; the values only in the Worker's environment.
-    let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = requested
-        .iter()
-        .filter_map(|n| shared.ambient.get(n).map(|v| (n.into(), v.into())))
-        .collect();
-    let head = shared.store.stream_head(session.session_id).await?;
-    let activity = json!({
-        "cwd": workspace.root_path, "prompt": prompt, "pass_env": requested,
-        "program": shared.ambient.get("SEI_CODEX_BIN"),
-        "run_marker": session.physical_session_id,
-        "head": { "segment_id": head.head_segment_id, "path_version": head.path_version,
-                  "expected_end_seq": head.stream_seq },
-        "capture": sei_types::event::CapturePolicy::default(),
-    });
-    let mut host = crate::worker::TurnHost::new(&shared.store, &session, live, sub_id);
-    let report = crate::worker::run(activity, env, &shared.workers, &mut host, cancel).await;
-    // The host settles every turn exactly once, whether the Worker reported, failed or died.
-    let settlement = crate::worker::settlement(report.as_ref().ok().and_then(Option::as_ref));
-    let lost = settlement.outcome == sei_types::event::Outcome::Unknown;
-    shared
+    let launch = launch(shared, session, &workspace.root_path, prompt, &requested).await?;
+    Ok((result, Some(launch)))
+}
+
+/// Accept another turn on an existing Session. Its prompt, if any, is sent only after the
+/// vendor thread resumed.
+async fn accept_resume(
+    shared: &Shared,
+    params: &Value,
+    key: Option<String>,
+) -> Result<(Value, Option<Launch>), SeiError> {
+    let key = key.ok_or_else(|| {
+        error(
+            ErrorCode::InvalidParams,
+            "session.resume needs an idempotency key",
+        )
+    })?;
+    let summary = resolve(shared, params["target"].as_str().unwrap_or_default()).await?;
+    let project = summary
+        .project_id
+        .ok_or_else(|| error(ErrorCode::Conflict, "the Session's project is gone"))?;
+    let workspace = shared
         .store
-        .finish_session(&session, settlement.clone())
+        .workspace(
+            summary
+                .workspace_id
+                .ok_or_else(|| error(ErrorCode::Conflict, "the Session's workspace is gone"))?,
+        )
         .await?;
-    let report = report?;
-    if lost {
-        return Err(error(ErrorCode::Internal, &settlement.reason));
+    let (requested, redactor) = approved_env(shared, project, params).await?;
+    // Resuming only to watch is `attach`; a resumed turn always has something to send.
+    let prompt = params["prompt"]
+        .as_str()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| error(ErrorCode::InvalidParams, "prompt is required"))?;
+    let stored = Some(clean_prompt(prompt, &redactor)).filter(|p| !p.is_empty());
+    let session = shared
+        .store
+        .resume_session(
+            &StoreCaller::Host,
+            &sei_types::store::SessionResumption {
+                idempotency_key: key,
+                session_id: summary.session_id,
+                provider: "codex".into(),
+                prompt: stored,
+            },
+        )
+        .await
+        .map_err(|e| match e.code {
+            ErrorCode::Conflict => error(
+                ErrorCode::Conflict,
+                "the Session is running, or its last vendor session cannot be continued",
+            ),
+            _ => e,
+        })?;
+    remember(shared, params, session.session_id);
+    let result = json!({ "session": session, "workspace_id": workspace.workspace_id });
+    if !session.fresh {
+        return Ok((result, None));
     }
-    result["outcome"] = report.map_or(Value::Null, |r| r["outcome"].clone());
-    Ok(result)
+    let launch = launch(shared, session, &workspace.root_path, prompt, &requested).await?;
+    Ok((result, Some(launch)))
+}
+
+/// Resolve a Session by its full ID or its exact, unique name. An ambiguous name never
+/// picks by recency; the caller is shown the candidates.
+async fn resolve(
+    shared: &Shared,
+    target: &str,
+) -> Result<sei_types::store::SessionSummary, SeiError> {
+    // shortcut: scans every Session; add an indexed lookup by ID and name once lists grow large.
+    let sessions = shared.store.list_sessions().await?;
+    if let Ok(id) = target.parse::<AgentId>() {
+        return sessions
+            .into_iter()
+            .find(|s| s.session_id == id)
+            .ok_or_else(|| error(ErrorCode::InvalidParams, "no such Session"));
+    }
+    let mut named: Vec<_> = sessions.into_iter().filter(|s| s.title == target).collect();
+    match named.len() {
+        0 => Err(error(
+            ErrorCode::InvalidParams,
+            "no Session has that ID or name",
+        )),
+        1 => Ok(named.remove(0)),
+        _ => Err(SeiError {
+            details: Some(json!({ "candidates": named })),
+            ..error(
+                ErrorCode::InvalidParams,
+                "several Sessions have that name; use a full Session ID",
+            )
+        }),
+    }
+}
+
+/// The conversation `sei -c` continues from this directory: the last one the user started,
+/// resumed or attached here. Background events never change it.
+fn remember(shared: &Shared, params: &Value, session: AgentId) {
+    let Some(cwd) = params["cwd"].as_str() else {
+        return;
+    };
+    let _guard = shared.recent.lock().unwrap();
+    let path = shared.path.join("recent.json");
+    let mut recent: serde_json::Map<String, Value> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    recent.insert(cwd.to_owned(), json!(session));
+    let staged = shared
+        .path
+        .join(format!("recent.json.{}", std::process::id()));
+    // Best effort: losing it only means `-c` asks for a target.
+    if std::fs::write(&staged, Value::Object(recent).to_string()).is_ok() {
+        let _ = std::fs::rename(&staged, &path);
+    }
+}
+
+fn recent(shared: &Shared, cwd: &str) -> Option<String> {
+    let _guard = shared.recent.lock().unwrap();
+    let bytes = std::fs::read(shared.path.join("recent.json")).ok()?;
+    let recent: Value = serde_json::from_slice(&bytes).ok()?;
+    recent[cwd].as_str().map(str::to_owned)
+}
+
+/// Stream a Session's history after `cursor`; with `follow`, then its live turn until it
+/// settles. Leaving never stops the turn.
+async fn attach(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, params: &Value) -> bool {
+    let summary = match resolve(shared, params["target"].as_str().unwrap_or_default()).await {
+        Ok(summary) => summary,
+        Err(e) => return reply(stream, id, Err(e)).await.is_ok(),
+    };
+    let session = summary.session_id;
+    let follow = params["follow"] == true;
+    if follow {
+        remember(shared, params, session);
+    }
+    // Subscribe before reading history: whatever commits meanwhile arrives on both and the
+    // durable position drops the repeat.
+    let turn = shared.live.lock().unwrap().get(&session).cloned();
+    let (mut frames, open, mut done) = match &turn {
+        Some(turn) if follow => {
+            let (frames, open) = turn.subscribe();
+            (Some(frames), open, Some(turn.done.subscribe()))
+        }
+        _ => (None, Vec::new(), None),
+    };
+    let after = match params["cursor"].as_str() {
+        Some(cursor) => match check_cursor(shared, session, cursor).await {
+            Ok(cursor) => Some(cursor),
+            Err(e) => return reply(stream, id, Err(e)).await.is_ok(),
+        },
+        None => None,
+    };
+    let (read, mut write) = stream.split();
+    let mut last = match history(&mut write, shared, &id, session, after).await {
+        Ok(last) => last,
+        Err(e) => return reply(&mut write, id, Err(e)).await.is_ok(),
+    };
+    if caught_up(&mut write, &id, session, last.as_ref())
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    for block in open {
+        let frame = crate::live::Frame {
+            topic: "agent.delta",
+            position: sei_types::envelope::Position::Live {
+                ephemeral: sei_types::envelope::Flag,
+            },
+            data: block,
+        };
+        if write_frame(&mut write, &id, frame).await.is_err() {
+            return false;
+        }
+    }
+    if let (Some(frames), Some(done)) = (frames.as_mut(), done.as_mut()) {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                frame = frames.recv() => frame,
+                () = async { let _ = done.wait_for(Option::is_some).await; } => break,
+                () = closed(&read) => return false,
+            };
+            match frame {
+                Ok(frame) => {
+                    if forward(&mut write, &id, frame, &mut last).await.is_err() {
+                        return false;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let e = error(
+                        ErrorCode::ResyncRequired,
+                        "this client fell behind; subscribe again from its last cursor",
+                    );
+                    return reply(&mut write, id, Err(e)).await.is_ok();
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        while let Ok(frame) = frames.try_recv() {
+            if forward(&mut write, &id, frame, &mut last).await.is_err() {
+                return false;
+            }
+        }
+        // The host's settlement commits after the Worker's last batch; read it from history.
+        last = match history(&mut write, shared, &id, session, last).await {
+            Ok(last) => last,
+            Err(e) => return reply(&mut write, id, Err(e)).await.is_ok(),
+        };
+        if caught_up(&mut write, &id, session, last.as_ref())
+            .await
+            .is_err()
+        {
+            return false;
+        }
+    }
+    let status = match resolve(shared, &session.to_string()).await {
+        Ok(summary) => summary.status,
+        Err(e) => return reply(&mut write, id, Err(e)).await.is_ok(),
+    };
+    let result = json!({ "session_id": session, "title": summary.title, "status": status,
+        "cursor": last.map(|c| c.encode()) });
+    reply(&mut write, id, Ok(result)).await.is_ok()
+}
+
+/// Forward a live frame unless history already delivered it.
+async fn forward(
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    id: &str,
+    frame: crate::live::Frame,
+    last: &mut Option<crate::live::Cursor>,
+) -> io::Result<()> {
+    if let sei_types::envelope::Position::Durable { seq, cursor, .. } = &frame.position {
+        let seq = i64::try_from(seq.get()).unwrap_or(i64::MAX);
+        if last.as_ref().is_some_and(|c| seq <= c.seq) {
+            return Ok(());
+        }
+        if let Some(cursor) = crate::live::Cursor::decode(cursor)
+            && cursor.seq == seq
+        {
+            *last = Some(cursor);
+        }
+    }
+    write_frame(write, id, frame).await
+}
+
+async fn caught_up(
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    id: &str,
+    session: AgentId,
+    last: Option<&crate::live::Cursor>,
+) -> io::Result<()> {
+    let frame = crate::live::Frame {
+        topic: "stream.caught_up",
+        position: sei_types::envelope::Position::Live {
+            ephemeral: sei_types::envelope::Flag,
+        },
+        data: json!({ "session_id": session, "cursor": last.map(crate::live::Cursor::encode) }),
+    };
+    write_frame(write, id, frame).await
+}
+
+/// Send the Session's committed history after `after`, one frozen page at a time. Returns
+/// the cursor of the last complete batch sent.
+async fn history(
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    shared: &Shared,
+    id: &str,
+    session: AgentId,
+    after: Option<crate::live::Cursor>,
+) -> Result<Option<crate::live::Cursor>, SeiError> {
+    use sei_store::TimelineStore;
+    let mut last = after.clone();
+    for segment in shared.store.segments(session).await? {
+        let segment_id = i64::try_from(segment.bounds.segment_id).map_err(internal)?;
+        let mut from = 0;
+        if let Some(cursor) = &after {
+            if segment_id < cursor.segment {
+                continue;
+            }
+            if segment_id == cursor.segment {
+                from = u64::try_from(cursor.seq).map_err(internal)?;
+            }
+        }
+        loop {
+            let page = shared
+                .store
+                .read_page(
+                    session,
+                    &segment,
+                    from,
+                    std::num::NonZeroU32::new(256).expect("nonzero"),
+                )
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            let rows: Vec<Value> = page
+                .iter()
+                .map(|e| serde_json::to_value(e).map_err(internal))
+                .collect::<Result<_, _>>()?;
+            // Pages end on a batch boundary, so every batch's last event is in this page.
+            let tails: std::collections::HashMap<i64, String> = rows
+                .iter()
+                .filter(|r| r["stream_seq"] == r["batch_end_stream_seq"])
+                .filter_map(|r| {
+                    Some((
+                        r["batch_end_stream_seq"].as_i64()?,
+                        r["id"].as_str()?.to_owned(),
+                    ))
+                })
+                .collect();
+            for row in &rows {
+                let (Some(seq), Some(end)) = (
+                    row["stream_seq"].as_i64(),
+                    row["batch_end_stream_seq"].as_i64(),
+                ) else {
+                    return Err(internal("an event without a position"));
+                };
+                let cursor = crate::live::Cursor {
+                    session,
+                    segment: segment_id,
+                    path_version: segment.path_version,
+                    seq: end,
+                    event: tails
+                        .get(&end)
+                        .and_then(|id| id.parse().ok())
+                        .ok_or_else(|| internal("a batch without its last event"))?,
+                };
+                let event = crate::live::event_view(
+                    row["id"].as_str().unwrap_or_default(),
+                    &row["kind"],
+                    &row["payload_json"],
+                    seq,
+                    end,
+                    row["turn_id"].as_str(),
+                    row["raw_event_id"].as_str(),
+                );
+                let frame = crate::live::Frame {
+                    topic: "agent.event",
+                    position: sei_types::envelope::Position::Durable {
+                        ephemeral: sei_types::envelope::Flag,
+                        seq: std::num::NonZeroU64::new(u64::try_from(seq).map_err(internal)?)
+                            .ok_or_else(|| internal("an event at position 0"))?,
+                        cursor: cursor.encode(),
+                    },
+                    data: json!({ "session_id": session, "event": event }),
+                };
+                write_frame(write, id, frame).await.map_err(internal)?;
+                if seq == end {
+                    from = u64::try_from(end).map_err(internal)?;
+                    last = Some(cursor);
+                }
+            }
+        }
+    }
+    Ok(last)
+}
+
+/// A cursor resumes only the view it was issued for: the same Session, path and batch. Any
+/// change (another head, a rewind, a purge, a restored backup) needs a fresh snapshot.
+async fn check_cursor(
+    shared: &Shared,
+    session: AgentId,
+    text: &str,
+) -> Result<crate::live::Cursor, SeiError> {
+    use sei_store::TimelineStore;
+    let stale = || {
+        error(
+            ErrorCode::ResyncRequired,
+            "this view changed; subscribe again without a cursor",
+        )
+    };
+    let cursor = crate::live::Cursor::decode(text).ok_or_else(stale)?;
+    if cursor.session != session {
+        return Err(stale());
+    }
+    let segments = shared.store.segments(session).await?;
+    let on_path = segments.iter().any(|s| {
+        i64::try_from(s.bounds.segment_id).is_ok_and(|id| id == cursor.segment)
+            && s.path_version == cursor.path_version
+    });
+    if !on_path {
+        return Err(stale());
+    }
+    let (pool, event) = (shared.store.clone(), cursor.event);
+    let stored = tokio::task::spawn_blocking(move || pool.read_event(session, event))
+        .await
+        .map_err(internal)?
+        .map_err(SeiError::from)?;
+    let row = stored
+        .map(|e| serde_json::to_value(e).map_err(internal))
+        .transpose()?
+        .ok_or_else(stale)?;
+    let at = |field: &str| row[field].as_i64();
+    if at("segment_id") != Some(cursor.segment)
+        || at("stream_seq") != Some(cursor.seq)
+        || at("batch_end_stream_seq") != Some(cursor.seq)
+    {
+        return Err(stale());
+    }
+    Ok(cursor)
 }
 
 fn project_id(params: &Value) -> Result<ProjectId, SeiError> {

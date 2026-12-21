@@ -51,6 +51,7 @@ fn open(space: &Path) -> (StorePool, DelegatedSession) {
             workspace_id: workspace.workspace_id,
             title: "t".into(),
             provider: "codex".into(),
+            prompt: "fix the build".into(),
         },
     ))
     .unwrap();
@@ -91,7 +92,8 @@ fn event_batch_commit_rejects_stale_expected_end_seq_and_old_fencing_token() {
     let (pool, session) = open(&space);
     let fence = session.physical_session_id;
     let head = block_on(pool.stream_head(session.session_id)).unwrap();
-    assert_eq!(head.stream_seq, 0);
+    // The turn's prompt was committed when it was accepted.
+    assert_eq!(head.stream_seq, 1);
     let batch = || vec![message(&session, E1, "one"), message(&session, E2, "two")];
 
     let first = block_on(pool.append_turn(fence, head, batch())).unwrap();
@@ -100,12 +102,12 @@ fn event_batch_commit_rejects_stale_expected_end_seq_and_old_fencing_token() {
     let again = block_on(pool.append_turn(fence, head, batch())).unwrap();
     assert_eq!(first.appended, again.appended);
     let mut moved = head;
-    moved.stream_seq = 2;
+    moved.stream_seq = 3;
     assert_eq!(
         block_on(pool.stream_head(session.session_id))
             .unwrap()
             .stream_seq,
-        2
+        3
     );
     // The same IDs with other content are a different batch.
     let forged = vec![
@@ -152,7 +154,7 @@ fn event_batch_commit_rejects_stale_expected_end_seq_and_old_fencing_token() {
     let current = block_on(pool.stream_head(session.session_id)).unwrap();
     assert_eq!(
         (current.path_version, current.stream_seq),
-        (moved.path_version + 2, 2)
+        (moved.path_version + 2, 3)
     );
 
     // Settling the turn closes the fence: the old Worker's next batch is refused and it stops.
@@ -164,7 +166,7 @@ fn event_batch_commit_rejects_stale_expected_end_seq_and_old_fencing_token() {
     };
     block_on(pool.finish_session(&session, settled.clone())).unwrap();
     let after = block_on(pool.stream_head(session.session_id)).unwrap();
-    assert_eq!(after.stream_seq, 3, "the settlement is one host fact");
+    assert_eq!(after.stream_seq, 4, "the settlement is one host fact");
     let err =
         block_on(pool.append_turn(fence, after, vec![message(&session, E3, "late")])).unwrap_err();
     assert_eq!(err.code, ErrorCode::Conflict);

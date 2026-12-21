@@ -1,0 +1,383 @@
+//! Request mode (`sei -p`, `--bg`, `-c`, `-r`) and following a Session's output.
+use clap::{Parser, ValueEnum};
+use sei_link::{
+    live::{Applied, LiveView, block_of},
+    local::{self, Connection, LinkError},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Format {
+    Text,
+    Json,
+    StreamJson,
+}
+
+/// `sei` with a prompt: delegate a turn, continue or resume a Session, or follow one.
+#[derive(Parser)]
+#[command(name = "sei", disable_version_flag = true)]
+pub struct Request {
+    #[arg(long, value_name = "PATH")]
+    pub home: Option<PathBuf>,
+    /// Wait for the result, print it and exit.
+    #[arg(short = 'p', long = "print", conflicts_with = "background")]
+    pub print: bool,
+    /// Return once the work is durably accepted; it goes on after this command exits.
+    #[arg(long = "bg", visible_alias = "background")]
+    pub background: bool,
+    /// Continue the conversation last used from this directory.
+    #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
+    pub continue_: bool,
+    /// Resume a Session by its full ID or its exact name.
+    #[arg(short = 'r', long = "resume", num_args = 0..=1, default_missing_value = "", value_name = "ID|NAME")]
+    pub resume: Option<String>,
+    #[arg(long = "output-format", value_enum, conflicts_with = "background")]
+    pub output_format: Option<Format>,
+    /// With --bg: print the acceptance as one JSON object.
+    #[arg(long, requires = "background")]
+    pub json: bool,
+    #[arg(long)]
+    pub project: Option<String>,
+    #[arg(long)]
+    pub workspace: Option<String>,
+    #[arg(long = "pass-env", value_name = "NAME")]
+    pub pass_env: Vec<String>,
+    pub prompt: Option<String>,
+}
+
+const REQUEST_FLAGS: [&str; 8] = [
+    "-p",
+    "--print",
+    "--bg",
+    "--background",
+    "-c",
+    "--continue",
+    "-r",
+    "--resume",
+];
+
+/// Whether `args` asks for request mode: a request flag before any subcommand word. Then
+/// every later word is the prompt, even one that names a subcommand.
+pub fn wanted(args: &[String]) -> bool {
+    let mut words = args.iter().skip(1);
+    while let Some(word) = words.next() {
+        if word == "--" {
+            return false;
+        }
+        if word == "--home" {
+            words.next();
+            continue;
+        }
+        let flag = word.split('=').next().unwrap_or(word);
+        if REQUEST_FLAGS.contains(&flag) {
+            return true;
+        }
+        if !word.starts_with('-') {
+            return false;
+        }
+    }
+    false
+}
+
+pub async fn run(home: &Path, request: Request) -> Result<(), (u8, String)> {
+    let cwd = std::env::current_dir()
+        .and_then(|d| d.canonicalize())
+        .map(|d| d.to_string_lossy().into_owned())
+        .map_err(|e| (1, e.to_string()))?;
+    let format = request.output_format.unwrap_or(Format::Text);
+    let mut connection = connect(home).await?;
+    let target = match (&request.resume, request.continue_) {
+        (Some(target), _) if target.is_empty() => {
+            return Err((
+                2,
+                "pass a Session ID or name to --resume; there is no picker here".into(),
+            ));
+        }
+        (Some(target), _) => Some(target.clone()),
+        (None, true) => {
+            let recent = connection
+                .call("session.recent", json!({ "cwd": cwd }))
+                .await
+                .map_err(crate::fail)?;
+            let Some(id) = recent["session_id"].as_str() else {
+                return Err((2, "nothing to continue from this directory".into()));
+            };
+            Some(id.to_owned())
+        }
+        (None, false) => None,
+    };
+    let Some(prompt) = request.prompt.filter(|p| !p.trim().is_empty()) else {
+        // No input: only following an existing Session makes sense.
+        let Some(target) = target else {
+            return Err((2, "no prompt given".into()));
+        };
+        if request.print || request.background {
+            return Err((2, "--print and --bg need a prompt".into()));
+        }
+        return follow(&mut connection, &target, true, &cwd).await;
+    };
+    let (method, mut params) = match &target {
+        Some(target) => ("session.resume", json!({ "target": target })),
+        None => {
+            if request.project.is_none() == request.workspace.is_none() {
+                return Err((2, "pass exactly one of --project or --workspace".into()));
+            }
+            (
+                "session.exec",
+                json!({ "project_id": request.project, "workspace_id": request.workspace }),
+            )
+        }
+    };
+    params["prompt"] = json!(prompt);
+    params["pass_env"] = json!(request.pass_env);
+    params["cwd"] = json!(cwd);
+    params["background"] = json!(request.background);
+    let key = crate::new_key();
+    if request.background {
+        let accepted = accept(&mut connection, home, method, params, key).await?;
+        let session = accepted["session"]["session_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if request.json {
+            println!("{accepted}");
+        } else {
+            println!("{session}");
+            eprintln!(
+                "accepted; follow with `sei attach {session}`, stop with `sei stop {session}`"
+            );
+        }
+        return Ok(());
+    }
+    let result = turn(&mut connection, method, params, key, format).await;
+    let launched = connection.launched.take();
+    drop(connection);
+    if let Some(daemon) = launched {
+        crate::confirm_exit(daemon).await?;
+    }
+    let result = result.map_err(crate::fail)?;
+    match format {
+        Format::Text => println!(
+            "{}",
+            result["outcome"]["message"].as_str().unwrap_or_default()
+        ),
+        Format::Json | Format::StreamJson => println!("{result}"),
+    }
+    crate::outcome_exit(&result)
+}
+
+async fn connect(home: &Path) -> Result<Connection, (u8, String)> {
+    Ok(local::connect(home, true, Some(&crate::launch))
+        .await
+        .map_err(crate::fail)?
+        .expect("started"))
+}
+
+/// Durable acceptance. A lost reply is retried once with the same key, which only reads the
+/// receipt; a new key is never used.
+async fn accept(
+    connection: &mut Connection,
+    home: &Path,
+    method: &str,
+    params: Value,
+    key: String,
+) -> Result<Value, (u8, String)> {
+    match connection
+        .call_keyed(method, params.clone(), Some(key.clone()))
+        .await
+    {
+        Err(LinkError::Unreachable(_) | LinkError::Io(_)) => {
+            let mut again = connect(home).await?;
+            again
+                .call_keyed(method, params, Some(key))
+                .await
+                .map_err(crate::fail)
+        }
+        other => other.map_err(crate::fail),
+    }
+}
+
+async fn turn(
+    connection: &mut Connection,
+    method: &str,
+    params: Value,
+    key: String,
+    format: Format,
+) -> Result<Value, LinkError> {
+    let mut printer = Printer::default();
+    connection
+        .call_streaming(method, params, Some(key), |topic, data| match format {
+            Format::StreamJson => println!("{}", json!({ "topic": topic, "data": data })),
+            Format::Json => {}
+            // Live text goes to stderr; stdout carries only the answer.
+            Format::Text => printer.live(topic, data, &mut std::io::stderr()),
+        })
+        .await
+}
+
+/// Follow a Session: its history, then its live turn until it settles. Leaving never stops
+/// the turn. A client that falls behind or loses text starts over from its last cursor.
+pub async fn follow(
+    connection: &mut Connection,
+    target: &str,
+    live: bool,
+    cwd: &str,
+) -> Result<(), (u8, String)> {
+    let mut printer = Printer::default();
+    let mut cursor: Option<String> = None;
+    for _ in 0..8 {
+        printer.gap = false;
+        let mut caught_up = None;
+        let params = json!({ "target": target, "follow": live, "cursor": cursor, "cwd": cwd });
+        let result = connection
+            .call_streaming("session.attach", params, None, |topic, data| {
+                if topic == "stream.caught_up" {
+                    caught_up = data["cursor"].as_str().map(str::to_owned);
+                }
+                printer.show(topic, data, &mut std::io::stdout());
+            })
+            .await;
+        if caught_up.is_some() {
+            cursor = caught_up;
+        }
+        match result {
+            Ok(result) => {
+                if printer.gap && result["status"] == "running" {
+                    continue;
+                }
+                eprintln!(
+                    "[{}: {}]",
+                    result["session_id"].as_str().unwrap_or_default(),
+                    result["status"].as_str().unwrap_or_default()
+                );
+                return Ok(());
+            }
+            Err(LinkError::Refused(e)) if e.code == sei_types::error::ErrorCode::ResyncRequired => {
+                // History already shown is skipped by event ID; open blocks restart clean.
+                cursor = None;
+                printer.view.reset();
+                printer.shown.clear();
+            }
+            Err(e) => return Err(crate::fail(e)),
+        }
+    }
+    Err((1, "the Session's view kept changing; try again".into()))
+}
+
+/// Renders events once each and joins live text by offset, so a replayed or resumed view
+/// never prints anything twice.
+#[derive(Default)]
+struct Printer {
+    view: LiveView,
+    shown: HashMap<String, String>,
+    printed: HashSet<String>,
+    gap: bool,
+}
+
+impl Printer {
+    fn live(&mut self, topic: &str, data: &Value, out: &mut impl Write) {
+        if topic == "agent.delta" {
+            self.delta(data, out);
+        }
+    }
+
+    fn show(&mut self, topic: &str, data: &Value, out: &mut impl Write) {
+        match topic {
+            "agent.delta" => self.delta(data, out),
+            "agent.event" => self.event(&data["event"], out),
+            _ => {}
+        }
+    }
+
+    fn delta(&mut self, data: &Value, out: &mut impl Write) {
+        let (Some(block), Some(revision), Some(text)) = (
+            data["block"].as_str(),
+            data["revision"].as_u64(),
+            data["text"].as_str(),
+        ) else {
+            return;
+        };
+        let applied = if data["snapshot"] == true {
+            self.view.snapshot(block, revision, text)
+        } else {
+            let offset = data["offset"].as_u64().unwrap_or_default() as usize;
+            self.view.delta(block, revision, offset, text)
+        };
+        match applied {
+            Applied::Append(more) => {
+                self.shown
+                    .entry(block.to_owned())
+                    .or_default()
+                    .push_str(&more);
+                let _ = write!(out, "{more}");
+            }
+            Applied::Replace(all) => {
+                let shown = self.shown.entry(block.to_owned()).or_default();
+                // Print only what the reader has not seen yet, else the whole new text.
+                match all.strip_prefix(shown.as_str()) {
+                    Some(rest) => {
+                        let _ = write!(out, "{rest}");
+                    }
+                    None => {
+                        let _ = write!(out, "\n{all}");
+                    }
+                }
+                *shown = all;
+            }
+            Applied::Ignored => {}
+            Applied::Gap => self.gap = true,
+        }
+        let _ = out.flush();
+    }
+
+    fn event(&mut self, event: &Value, out: &mut impl Write) {
+        let Some(id) = event["id"].as_str() else {
+            return;
+        };
+        if !self.printed.insert(id.to_owned()) {
+            return;
+        }
+        let text = event["payload_json"]["text"].as_str().unwrap_or_default();
+        match event["kind"].as_str() {
+            Some("message.user") => {
+                let _ = writeln!(out, "> {text}");
+            }
+            Some("message.assistant") => {
+                let block = event["raw_event_id"].as_str().and_then(block_of);
+                let shown = block
+                    .inspect(|b| {
+                        self.view.finish(b);
+                    })
+                    .and_then(|b| self.shown.remove(b))
+                    .unwrap_or_default();
+                // The committed text replaces the live draft; print what the draft lacked.
+                match text.strip_prefix(shown.as_str()) {
+                    Some(rest) => {
+                        let _ = writeln!(out, "{rest}");
+                    }
+                    None => {
+                        let _ = writeln!(out, "\n{text}");
+                    }
+                }
+            }
+            Some("execution.observed") => {
+                let p = &event["payload_json"];
+                if p["scope"] == "turn" {
+                    let _ = writeln!(
+                        out,
+                        "[turn {}: {}]",
+                        p["outcome"].as_str().unwrap_or("?"),
+                        p["reason"].as_str().unwrap_or_default()
+                    );
+                }
+            }
+            _ => {}
+        }
+        let _ = out.flush();
+    }
+}

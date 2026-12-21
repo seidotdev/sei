@@ -1,0 +1,137 @@
+//! Turns in flight, so any number of clients can follow one, detach, and come back. A
+//! subscriber registers and takes the open blocks' text under one lock, so nothing published
+//! after its snapshot is missed and nothing before it is repeated.
+use sei_types::{envelope::Position, id::AgentId};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::{broadcast, watch};
+
+/// Frames a slow subscriber may fall behind before it must resynchronize.
+const BACKLOG: usize = 1024;
+
+#[derive(Clone, Debug)]
+pub(crate) struct Frame {
+    pub topic: &'static str,
+    pub position: Position,
+    pub data: Value,
+}
+
+pub(crate) struct Turn {
+    pub session: AgentId,
+    tx: broadcast::Sender<Frame>,
+    /// Open blocks: revision and the redacted text so far.
+    blocks: Mutex<HashMap<String, (u64, String)>>,
+    pub cancel: watch::Sender<bool>,
+    /// The turn's result once it is settled.
+    pub done: watch::Sender<Option<Result<Value, sei_types::error::SeiError>>>,
+}
+
+pub(crate) type Registry = Arc<Mutex<HashMap<AgentId, Arc<Turn>>>>;
+
+impl Turn {
+    pub(crate) fn new(session: AgentId) -> Arc<Self> {
+        Arc::new(Self {
+            session,
+            tx: broadcast::channel(BACKLOG).0,
+            blocks: Mutex::default(),
+            cancel: watch::channel(false).0,
+            done: watch::channel(None).0,
+        })
+    }
+
+    /// Live text. The Worker sends a block's text in order; a new revision restarts it.
+    pub(crate) fn delta(&self, block: &str, revision: u64, offset: usize, text: &str) {
+        let mut blocks = self.blocks.lock().unwrap();
+        let entry = blocks.entry(block.to_owned()).or_default();
+        if entry.0 != revision {
+            *entry = (revision, String::new());
+        }
+        if entry.1.len() == offset {
+            entry.1.push_str(text);
+        }
+        let data = json!({ "session_id": self.session, "block": block, "revision": revision,
+            "offset": offset, "text": text });
+        let _ = self.tx.send(Frame {
+            topic: "agent.delta",
+            position: Position::Live {
+                ephemeral: sei_types::envelope::Flag,
+            },
+            data,
+        });
+    }
+
+    /// A committed fact. It ends its block's live text, if it finalizes one.
+    pub(crate) fn event(&self, block: Option<&str>, position: Position, data: Value) {
+        let mut blocks = self.blocks.lock().unwrap();
+        if let Some(block) = block {
+            blocks.remove(block);
+        }
+        let _ = self.tx.send(Frame {
+            topic: "agent.event",
+            position,
+            data,
+        });
+    }
+
+    /// Subscribe, with the open blocks' text at this point.
+    pub(crate) fn subscribe(&self) -> (broadcast::Receiver<Frame>, Vec<Value>) {
+        let blocks = self.blocks.lock().unwrap();
+        let open = blocks
+            .iter()
+            .map(|(block, (revision, text))| {
+                json!({ "session_id": self.session, "block": block, "revision": revision,
+                    "offset": 0, "text": text, "snapshot": true })
+            })
+            .collect();
+        (self.tx.subscribe(), open)
+    }
+}
+
+/// A subscription cursor: the last complete batch a client applied. Opaque to clients. It
+/// proves nothing by itself; resuming checks every field against the store.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Cursor {
+    pub session: AgentId,
+    pub segment: i64,
+    pub path_version: i64,
+    pub seq: i64,
+    /// The batch's last event, which must still sit at `seq` in `segment`.
+    pub event: sei_types::id::EventId,
+}
+
+impl Cursor {
+    pub(crate) fn encode(&self) -> String {
+        let json = serde_json::to_vec(self).unwrap_or_default();
+        let hex: String = json.iter().map(|b| format!("{b:02x}")).collect();
+        format!("c1.{hex}")
+    }
+
+    pub(crate) fn decode(text: &str) -> Option<Self> {
+        let hex = text.strip_prefix("c1.")?;
+        if hex.len() % 2 != 0 || !hex.is_ascii() {
+            return None;
+        }
+        let bytes: Option<Vec<u8>> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+            .collect();
+        serde_json::from_slice(&bytes?).ok()
+    }
+}
+
+/// An event as clients see it, whether read from history or committed live.
+pub(crate) fn event_view(
+    id: &str,
+    kind: &Value,
+    payload: &Value,
+    seq: i64,
+    batch_end: i64,
+    turn_id: Option<&str>,
+    raw_event_id: Option<&str>,
+) -> Value {
+    json!({ "id": id, "kind": kind, "payload_json": payload, "stream_seq": seq,
+        "batch_end_stream_seq": batch_end, "turn_id": turn_id, "raw_event_id": raw_event_id })
+}

@@ -5,62 +5,138 @@ use super::{
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
-    event::{Capture, Completeness, EventContent, Observation, Outcome, Phase, Source, Subject},
-    id::{AgentId, PhysicalSessionId},
+    event::{
+        Capture, Completeness, EventContent, Message, Observation, Outcome, Phase, Source, Subject,
+    },
+    id::{AgentId, EventId, PhysicalSessionId},
     sanitize::canonical_content_sha256,
     schema::{ActorKind, DiaryChannel, GrantTarget, Permission, TrustRole},
     store::{
-        CommitReceipt, DelegatedSession, ExpectedHead, NewEvent, SessionDelegation, SessionStore,
-        StorageWrite, StoreCaller, StoreResult, TurnSettlement,
+        CommitReceipt, DelegatedSession, ExpectedHead, NewEvent, SessionDelegation,
+        SessionResumption, SessionStore, SessionSummary, StorageWrite, StoreCaller, StoreResult,
+        TurnSettlement,
     },
+    transcript::Sourced,
 };
 use serde_json::json;
 
 const METHOD: &str = "session.exec";
+const RESUME: &str = "session.resume";
 
-fn delegate(
-    tx: &Transaction<'_>,
-    caller: &StoreCaller,
-    req: &SessionDelegation,
-) -> Result<DelegatedSession> {
-    let caller_key = match caller {
+fn caller_key(tx: &Transaction<'_>, caller: &StoreCaller) -> Result<String> {
+    Ok(match caller {
         StoreCaller::Host => "host".to_owned(),
         StoreCaller::Device { id, member_id } => {
             let auth = authorization::device_authority(tx, *id, member_id)?;
             auth.require(Permission::WorkspaceManage, GrantTarget::Space(auth.space))?;
             id.to_string()
         }
+    })
+}
+
+/// The original turn for a key seen before, which is never run or sent again.
+fn replayed(
+    tx: &Transaction<'_>,
+    caller_key: &str,
+    key: &str,
+    method: &str,
+    digest: &str,
+) -> Result<Option<DelegatedSession>> {
+    let prior: Option<(String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT method,payload_sha256,response_json FROM rpc_idempotency_receipts
+             WHERE kind='rpc' AND caller_key=? AND idempotency_key=? AND julianday(expires_at)>julianday('now')",
+            (caller_key, key),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((stored, hash, json)) = prior else {
+        return Ok(None);
     };
+    if stored != method || hash != digest {
+        return Err(StoreError::KeyConflict);
+    }
+    let mut original: DelegatedSession =
+        serde_json::from_str(json.as_deref().ok_or(StoreError::Reconcile)?)
+            .map_err(|_| StoreError::Reconcile)?;
+    original.fresh = false;
+    original.status = tx.query_row(
+        "SELECT status FROM agents WHERE id=?",
+        [original.session_id.to_string()],
+        |r| r.get(0),
+    )?;
+    Ok(Some(original))
+}
+
+fn receipt(
+    tx: &Transaction<'_>,
+    caller_key: &str,
+    key: &str,
+    method: &str,
+    digest: &str,
+    turn: &DelegatedSession,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json,expires_at)
+         VALUES('rpc',?,?,?,?,'completed',?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day'))
+         ON CONFLICT(kind,caller_key,idempotency_key) DO UPDATE SET method=excluded.method,
+           payload_sha256=excluded.payload_sha256,response_json=excluded.response_json,expires_at=excluded.expires_at",
+        (caller_key, key, method, digest, serde_json::to_string(turn)?),
+    )?;
+    Ok(())
+}
+
+/// The turn's input, committed once with the vendor session that will receive it.
+fn prompt(
+    tx: &Transaction<'_>,
+    agent: AgentId,
+    physical: PhysicalSessionId,
+    text: &str,
+) -> Result<EventId> {
+    let event = NewEvent {
+        id: new_id("evt_"),
+        channel: DiaryChannel::Cli,
+        subagent_key: None,
+        acts_for_role: TrustRole::Owner,
+        turn_id: None,
+        causation_event_id: None,
+        trace_id: None,
+        physical_session_id: Some(physical),
+        raw_event_id: None,
+        actor_kind: ActorKind::User,
+        is_state_block: false,
+        content: EventContent::User(Sourced {
+            provenance: None,
+            content: Message {
+                text: text.to_owned(),
+                content_blocks: vec![],
+            },
+        }),
+        occurred_at: jiff::Timestamp::now().to_string(),
+    };
+    let id = event.id;
+    append(tx, head(tx, agent)?, vec![event])?;
+    Ok(id)
+}
+
+fn delegate(
+    tx: &Transaction<'_>,
+    caller: &StoreCaller,
+    req: &SessionDelegation,
+) -> Result<DelegatedSession> {
+    let caller_key = caller_key(tx, caller)?;
     if req.idempotency_key.trim().is_empty()
         || req.title.trim().is_empty()
         || req.provider.is_empty()
+        || req.prompt.trim().is_empty()
     {
         return Err(StoreError::InvalidEvent);
     }
     let digest = canonical_content_sha256(&json!({
         "workspace_id": req.workspace_id, "title": req.title, "provider": req.provider,
+        "prompt": req.prompt,
     }))?;
-    let prior: Option<(String, String, Option<String>)> = tx
-        .query_row(
-            "SELECT method,payload_sha256,response_json FROM rpc_idempotency_receipts
-             WHERE kind='rpc' AND caller_key=? AND idempotency_key=? AND julianday(expires_at)>julianday('now')",
-            (&caller_key, &req.idempotency_key),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    if let Some((method, hash, json)) = prior {
-        if method != METHOD || hash != digest {
-            return Err(StoreError::KeyConflict);
-        }
-        let mut original: DelegatedSession =
-            serde_json::from_str(json.as_deref().ok_or(StoreError::Reconcile)?)
-                .map_err(|_| StoreError::Reconcile)?;
-        original.fresh = false;
-        original.status = tx.query_row(
-            "SELECT status FROM agents WHERE id=?",
-            [original.session_id.to_string()],
-            |r| r.get(0),
-        )?;
+    if let Some(original) = replayed(tx, &caller_key, &req.idempotency_key, METHOD, &digest)? {
         return Ok(original);
     }
     // The workspace must be live and its project active; the coordinator delegates.
@@ -93,6 +169,7 @@ fn delegate(
          VALUES(?,?,1,?,?,'delivering',{NOW},{NOW})"),
         (physical.to_string(), session.to_string(), &req.provider, host),
     )?;
+    let prompt_event_id = Some(prompt(tx, session, physical, &req.prompt)?);
     let delegated = DelegatedSession {
         session_id: session,
         physical_session_id: physical,
@@ -100,15 +177,115 @@ fn delegate(
         workspace_id: req.workspace_id,
         fresh: true,
         status: "running".into(),
+        prompt_event_id,
+        resume_thread_id: None,
     };
-    tx.execute(
-        "INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json,expires_at)
-         VALUES('rpc',?,?,?,?,'completed',?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day'))
-         ON CONFLICT(kind,caller_key,idempotency_key) DO UPDATE SET method=excluded.method,
-           payload_sha256=excluded.payload_sha256,response_json=excluded.response_json,expires_at=excluded.expires_at",
-        (&caller_key, &req.idempotency_key, METHOD, &digest, serde_json::to_string(&delegated)?),
+    receipt(
+        tx,
+        &caller_key,
+        &req.idempotency_key,
+        METHOD,
+        &digest,
+        &delegated,
     )?;
     Ok(delegated)
+}
+
+fn resume(
+    tx: &Transaction<'_>,
+    caller: &StoreCaller,
+    req: &SessionResumption,
+) -> Result<DelegatedSession> {
+    let caller_key = caller_key(tx, caller)?;
+    if req.idempotency_key.trim().is_empty()
+        || req.provider.is_empty()
+        || req.prompt.as_deref().is_some_and(|p| p.trim().is_empty())
+    {
+        return Err(StoreError::InvalidEvent);
+    }
+    let digest = canonical_content_sha256(&json!({
+        "session_id": req.session_id, "provider": req.provider, "prompt": req.prompt,
+    }))?;
+    if let Some(original) = replayed(tx, &caller_key, &req.idempotency_key, RESUME, &digest)? {
+        return Ok(original);
+    }
+    // Only an idle Session whose latest vendor session closed with a thread can continue it.
+    let (workspace, coordinator, ordinal, thread, host): (String, String, i64, String, Option<String>) = tx
+        .query_row(
+            "SELECT a.workspace_id,a.parent_agent_id,p.ordinal,p.native_thread_id,p.host_id
+             FROM agents a JOIN physical_sessions p ON p.agent_id=a.id
+             JOIN workspaces w ON w.id=a.workspace_id AND w.archived_at IS NULL AND w.deleted_at IS NULL
+             WHERE a.id=? AND a.kind='session' AND a.status='idle' AND a.deleted_at IS NULL
+               AND p.provider=? AND p.status='closed' AND p.native_thread_id IS NOT NULL
+               AND p.ordinal=(SELECT max(ordinal) FROM physical_sessions WHERE agent_id=a.id)",
+            (req.session_id.to_string(), &req.provider),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?
+        .ok_or(StoreError::Conflict)?;
+    let physical: PhysicalSessionId = new_id("psn_");
+    tx.execute(
+        &format!("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,host_id,status,created_at,updated_at)
+         VALUES(?,?,?,?,?,'delivering',{NOW},{NOW})"),
+        (physical.to_string(), req.session_id.to_string(), ordinal + 1, &req.provider, host),
+    )?;
+    tx.execute(
+        &format!("UPDATE agents SET status='running',active_physical_session_id=?,updated_at={NOW} WHERE id=?"),
+        (physical.to_string(), req.session_id.to_string()),
+    )?;
+    let prompt_event_id = match &req.prompt {
+        Some(text) => Some(prompt(tx, req.session_id, physical, text)?),
+        None => None,
+    };
+    let resumed = DelegatedSession {
+        session_id: req.session_id,
+        physical_session_id: physical,
+        coordinator_id: coordinator.parse().map_err(|_| StoreError::Reconcile)?,
+        workspace_id: workspace.parse().map_err(|_| StoreError::Reconcile)?,
+        fresh: true,
+        status: "running".into(),
+        prompt_event_id,
+        resume_thread_id: Some(thread),
+    };
+    receipt(
+        tx,
+        &caller_key,
+        &req.idempotency_key,
+        RESUME,
+        &digest,
+        &resumed,
+    )?;
+    Ok(resumed)
+}
+
+fn list(db: &rusqlite::Connection) -> Result<Vec<SessionSummary>> {
+    let mut query = db.prepare(
+        "SELECT id,title,status,project_id,workspace_id,updated_at FROM agents
+         WHERE kind='session' AND deleted_at IS NULL ORDER BY updated_at DESC, id DESC",
+    )?;
+    let rows = query.query_map([], |r| {
+        let text = |i: usize| r.get::<_, Option<String>>(i);
+        Ok((
+            r.get::<_, String>(0)?,
+            text(1)?.unwrap_or_default(),
+            r.get::<_, String>(2)?,
+            text(3)?,
+            text(4)?,
+            r.get::<_, String>(5)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (id, title, status, project, workspace, updated_at) = row?;
+        Ok(SessionSummary {
+            session_id: id.parse().map_err(|_| StoreError::Reconcile)?,
+            title,
+            status,
+            project_id: project.and_then(|v| v.parse().ok()),
+            workspace_id: workspace.and_then(|v| v.parse().ok()),
+            updated_at,
+        })
+    })
+    .collect()
 }
 
 fn head(tx: &Transaction<'_>, agent: AgentId) -> Result<ExpectedHead> {
@@ -162,13 +339,21 @@ fn finish(
     // Only the turn's own vendor session settles it, once.
     fenced(tx, physical, session)?;
     let lost = end.outcome == Outcome::Unknown;
+    let input: Option<String> = tx
+        .query_row(
+            "SELECT id FROM timeline_events WHERE physical_session_id=? AND kind='message.user'",
+            [physical.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
     let fact = NewEvent {
         id: new_id("evt_"),
         channel: DiaryChannel::Cli,
         subagent_key: None,
         acts_for_role: TrustRole::Owner,
         turn_id: end.turn_id.clone(),
-        causation_event_id: None,
+        // The settlement answers the input this vendor session was given.
+        causation_event_id: input.and_then(|id| id.parse().ok()),
         trace_id: None,
         physical_session_id: Some(physical),
         raw_event_id: None,
@@ -298,6 +483,24 @@ impl SessionStore for StorePool {
     async fn reconcile_sessions(&self) -> StoreResult<Vec<AgentId>> {
         let writer = self.writer.clone();
         blocking::unblock(move || writer.transaction(None, reconcile))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn resume_session(
+        &self,
+        caller: &StoreCaller,
+        request: &SessionResumption,
+    ) -> StoreResult<DelegatedSession> {
+        let (writer, caller, request) = (self.writer.clone(), caller.clone(), request.clone());
+        blocking::unblock(move || writer.transaction(None, move |tx| resume(tx, &caller, &request)))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn list_sessions(&self) -> StoreResult<Vec<SessionSummary>> {
+        let pool = self.clone();
+        blocking::unblock(move || pool.read(list))
             .await
             .map_err(Into::into)
     }

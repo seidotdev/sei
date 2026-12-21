@@ -21,7 +21,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, watch},
+    sync::watch,
 };
 
 /// How long a Worker gets to cancel its turn and stop its harness before it is killed.
@@ -114,13 +114,11 @@ impl Drop for Reap {
 const MAX_BLOB: usize = 64 * 1024 * 1024;
 
 /// The daemon's half of one delegated turn: it commits what the Worker reports, before
-/// acknowledging it, and forwards live text and committed facts to the client.
+/// acknowledging it, and publishes live text and committed facts to every subscriber.
 pub(crate) struct TurnHost<'a> {
     pub store: &'a StorePool,
     pub session: &'a DelegatedSession,
-    /// Frames for the client that started the turn; `sub_id` is its request ID.
-    pub live: mpsc::UnboundedSender<Envelope>,
-    pub sub_id: String,
+    pub turn: Arc<crate::live::Turn>,
     blobs: HashMap<String, String>,
     uploaded: HashSet<String>,
     /// The vendor's process group, stopped here if the Worker dies before it can.
@@ -140,28 +138,16 @@ impl<'a> TurnHost<'a> {
     pub(crate) fn new(
         store: &'a StorePool,
         session: &'a DelegatedSession,
-        live: mpsc::UnboundedSender<Envelope>,
-        sub_id: String,
+        turn: Arc<crate::live::Turn>,
     ) -> Self {
         Self {
             store,
             session,
-            live,
-            sub_id,
+            turn,
             blobs: HashMap::new(),
             uploaded: HashSet::new(),
             harness: None,
         }
-    }
-
-    fn push(&self, topic: &str, position: Position, data: Value) {
-        // A client that has gone away no longer reads; the turn goes on regardless.
-        let _ = self.live.send(Envelope::Event {
-            sub_id: self.sub_id.clone(),
-            topic: topic.into(),
-            position,
-            data,
-        });
     }
 
     pub(crate) async fn handle(&mut self, method: &str, params: Value) -> Result<Value, SeiError> {
@@ -171,9 +157,17 @@ impl<'a> TurnHost<'a> {
                 Ok(json!({}))
             }
             "worker.delta" => {
-                let data = json!({ "session_id": self.session.session_id, "block": params["block"],
-                    "revision": params["revision"], "offset": params["offset"], "text": params["text"] });
-                self.push("agent.delta", Position::Live { ephemeral: Flag }, data);
+                let (Some(block), Some(revision), Some(offset), Some(text)) = (
+                    params["block"].as_str(),
+                    params["revision"].as_u64(),
+                    params["offset"]
+                        .as_u64()
+                        .and_then(|o| usize::try_from(o).ok()),
+                    params["text"].as_str(),
+                ) else {
+                    return Err(invalid("a delta needs block, revision, offset and text"));
+                };
+                self.turn.delta(block, revision, offset, text);
                 Ok(json!({}))
             }
             "worker.blob" => self.blob(&params).await,
@@ -283,18 +277,41 @@ impl<'a> TurnHost<'a> {
             .store
             .append_turn(self.session.physical_session_id, expected, events)
             .await?;
-        // Only committed facts reach the client, each at its durable position.
+        // Only committed facts reach subscribers, each with its batch's cursor.
+        let end = expected.stream_seq + facts.len() as i64;
+        let cursor = crate::live::Cursor {
+            session: self.session.session_id,
+            segment: expected.head_segment_id,
+            path_version: expected.path_version,
+            seq: end,
+            event: receipt
+                .appended
+                .last()
+                .copied()
+                .ok_or_else(|| invalid("empty batch"))?,
+        }
+        .encode();
         for (i, fact) in facts.iter().enumerate() {
-            let seq = u64::try_from(expected.stream_seq).unwrap_or_default() + i as u64 + 1;
+            let seq = expected.stream_seq + i as i64 + 1;
             let position = Position::Durable {
                 ephemeral: Flag,
-                seq: NonZeroU64::new(seq).unwrap_or(NonZeroU64::MIN),
-                cursor: fact["id"].as_str().unwrap_or_default().to_owned(),
+                seq: NonZeroU64::new(u64::try_from(seq).unwrap_or(1)).unwrap_or(NonZeroU64::MIN),
+                cursor: cursor.clone(),
             };
-            self.push(
-                "agent.event",
+            let raw = fact["raw_event_id"].as_str();
+            let event = crate::live::event_view(
+                fact["id"].as_str().unwrap_or_default(),
+                &fact["content"]["kind"],
+                &fact["content"]["payload_json"],
+                seq,
+                end,
+                fact["turn_id"].as_str(),
+                raw,
+            );
+            self.turn.event(
+                raw.and_then(sei_link::live::block_of),
                 position,
-                json!({ "session_id": self.session.session_id, "fact": fact }),
+                json!({ "session_id": self.session.session_id, "event": event }),
             );
         }
         Ok(json!({ "appended": receipt.appended }))
@@ -508,6 +525,7 @@ mod tests {
             workspace_id: workspace.workspace_id,
             title: "t".into(),
             provider: "codex".into(),
+            prompt: "fix the build".into(),
         };
         let session = pool
             .delegate_session(&StoreCaller::Host, &delegation)
@@ -520,10 +538,13 @@ mod tests {
     async fn a_worker_cannot_settle_the_turn_or_cite_objects_it_did_not_upload() {
         let dir = tempfile::tempdir().unwrap();
         let (pool, session) = delegated(&dir.path().join("space")).await;
-        let (live, mut frames) = mpsc::unbounded_channel();
-        let mut host = TurnHost::new(&pool, &session, live, "7".into());
-        let head = json!({ "segment_id": pool.stream_head(session.session_id).await.unwrap().head_segment_id,
-                           "path_version": 0, "expected_end_seq": 0 });
+        let turn = crate::live::Turn::new(session.session_id);
+        let (mut frames, _) = turn.subscribe();
+        let mut host = TurnHost::new(&pool, &session, turn);
+        // The turn's prompt is already on the stream.
+        let start = pool.stream_head(session.session_id).await.unwrap();
+        let head = json!({ "segment_id": start.head_segment_id,
+                           "path_version": start.path_version, "expected_end_seq": start.stream_seq });
         let fact = |id: &str, content: Value| json!({ "id": id, "occurred_at": "2026-12-21T20:00:00Z", "content": content });
         let batch = |facts: Vec<Value>| json!({ "head": head, "facts": facts });
 
@@ -581,8 +602,8 @@ mod tests {
         host.handle("worker.events", batch(vec![cited(sha)]))
             .await
             .unwrap();
-        // The client sees the fact only now, at its durable position.
-        let Some(Envelope::Event {
+        // Subscribers see the fact only now, at its durable position.
+        let Some(crate::live::Frame {
             topic,
             position: Position::Durable { seq, .. },
             ..
@@ -590,7 +611,7 @@ mod tests {
         else {
             panic!("the committed fact was not forwarded");
         };
-        assert_eq!((topic.as_str(), seq.get()), ("agent.event", 1));
+        assert_eq!((topic, seq.get()), ("agent.event", 2));
         assert_eq!(
             pool.get(&{
                 let mut d = [0u8; 32];

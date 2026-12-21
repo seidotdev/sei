@@ -32,6 +32,8 @@ struct Head {
 struct Activity {
     cwd: PathBuf,
     prompt: String,
+    #[serde(default)]
+    resume_thread_id: Option<String>,
     /// Extra variables the Owner allowed this harness to see, by name.
     #[serde(default)]
     pass_env: Vec<String>,
@@ -182,6 +184,7 @@ where
         ),
         cwd: activity.cwd,
         prompt: activity.prompt,
+        resume_thread_id: activity.resume_thread_id,
         // Nobody answers approvals over this link yet: anything not granted fails closed.
         policy: Policy::default(),
         capture: activity.capture,

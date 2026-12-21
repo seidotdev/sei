@@ -50,6 +50,20 @@ def stream():
     send(item("completed", {"type": "agentMessage", "id": "m1", "text": "Final: " + secret + "."}))
     finish("completed")
 
+def flood():
+    # More committed facts than a subscriber's backlog holds, as fast as the host commits them.
+    item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": "t1", "turnId": "u1", "item": i}}
+    # Start once the test's subscriber is in place.
+    go = os.environ.get("FAKE_TURNS_LOG", "") + ".go"
+    while not os.path.exists(go):
+        time.sleep(0.02)
+    for n in range(700):
+        command = {"type": "commandExecution", "id": "f%d" % n, "command": "true %d" % n}
+        send(item("started", dict(command, status="inProgress")))
+        send(item("completed", dict(command, aggregatedOutput="ok\n", exitCode=0, status="completed")))
+    send(item("completed", {"type": "agentMessage", "id": "m1", "text": "flooded"}))
+    finish("completed")
+
 def hang():
     # Tell the crash tests which processes to look for: the Worker is this process's parent.
     # The running "migration": a tool process that outlives this one unless its group is stopped.
@@ -61,6 +75,12 @@ def hang():
     send(item("started", {"type": "commandExecution", "id": "c9", "command": "make migrate", "status": "inProgress"}))
     send({"method": "item/agentMessage/delta",
           "params": {"threadId": "t1", "turnId": "u1", "itemId": "m9", "delta": "Applying migration 3"}})
+
+def sent(what):
+    # Every thread action and every prompt Codex was given, so tests can count them.
+    if os.environ.get("FAKE_TURNS_LOG"):
+        with open(os.environ["FAKE_TURNS_LOG"] + ".sent", "a") as f:
+            f.write(what.replace("\n", " ") + "\n")
 
 for line in sys.stdin:
     message = json.loads(line)
@@ -76,10 +96,21 @@ for line in sys.stdin:
             note("grandchild", str(child.pid))
         send({"id": ident, "result": {"userAgent": "codex_cli_rs/0.179.0 (fake)"}})
     elif method == "thread/start":
+        sent("start")
         send({"id": ident, "result": {"thread": {"id": "t1"}}})
+    elif method == "thread/resume":
+        thread = message.get("params", {}).get("threadId")
+        refuse = os.environ.get("FAKE_TURNS_LOG", "") and os.path.exists(os.environ["FAKE_TURNS_LOG"] + ".refuse")
+        if os.environ.get("FAKE_RESUME") == "fail" or refuse or thread != "t1":
+            sent("resume-refused:" + str(thread))
+            send({"id": ident, "error": {"code": -32600, "message": "no rollout found for thread"}})
+        else:
+            sent("resume:" + thread)
+            send({"id": ident, "result": {"thread": {"id": "t1"}}})
     elif method == "turn/start":
         # A prompt of `fake:<mode>` picks this turn's behavior, for a daemon already running.
         prompt = (message.get("params", {}).get("input") or [{}])[0].get("text", "")
+        sent("prompt:" + prompt)
         if prompt.startswith("fake:"):
             mode = prompt[5:].split()[0]
         send({"id": ident, "result": {"turn": {"id": "u1", "status": "inProgress", "items": []}}})
@@ -97,6 +128,8 @@ for line in sys.stdin:
             stream()
         elif mode == "hang":
             hang()
+        elif mode == "flood":
+            flood()
         elif mode == "ask":
             send({"id": "s1", "method": "item/commandExecution/requestApproval",
                   "params": {"threadId": "t1", "turnId": "u1", "itemId": "i1", "command": "touch ran.txt", "cwd": "/"}})

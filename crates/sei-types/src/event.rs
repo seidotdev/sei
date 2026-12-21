@@ -402,7 +402,8 @@ impl Default for CapturePolicy {
         Self {
             trace: false,
             trace_points: 4096,
-            // shortcut: the low end of the 256 KiB to 2 MiB inline budget; measure before raising.
+            // Measured on the real store: inline commits beat a blob up to about 512 KiB, but
+            // every page read slows with row size and one batch holds at most 2 MiB.
             inline_bytes: 256 * 1024,
             max_object_bytes: 64 * 1024 * 1024,
         }

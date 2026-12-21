@@ -1,4 +1,5 @@
 //! The `sei` command.
+mod request;
 use clap::{Parser, Subcommand};
 use sei_link::local::{self, Connection, LinkError};
 use serde_json::json;
@@ -51,7 +52,37 @@ enum Command_ {
         /// configuration names. Repeat for each.
         #[arg(long = "pass-env", value_name = "NAME")]
         pass_env: Vec<String>,
+        /// Return once the turn is durably accepted, with its Session ID; it runs on.
+        #[arg(long)]
+        no_wait: bool,
         prompt: String,
+    },
+    /// List delegated Sessions and whether a turn is running in each.
+    Agents {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Follow a Session's history and live output until its turn settles. Leaving with
+    /// Ctrl+C detaches; the turn goes on.
+    Attach {
+        /// Full Session ID or exact name.
+        target: String,
+    },
+    /// Print a Session's history.
+    Logs {
+        target: String,
+        /// Keep following the running turn.
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Stop the running turn of one Session. Only a full Session ID is accepted.
+    Stop { session_id: String },
+    /// Continue a Session's vendor thread with another prompt, sent once it resumed.
+    Resume {
+        session_id: String,
+        prompt: String,
+        #[arg(long = "pass-env", value_name = "NAME")]
+        pass_env: Vec<String>,
     },
     /// Run one Worker over stdin and stdout. Started by the daemon.
     #[command(hide = true)]
@@ -133,6 +164,16 @@ enum Daemon {
 }
 
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    if request::wanted(&args) {
+        let request = request::Request::parse_from(&args);
+        let Some(home) = space_home(request.home.clone()) else {
+            eprintln!("error: no home directory; set SEI_HOME or pass --home");
+            return ExitCode::from(2);
+        };
+        let runtime = tokio::runtime::Runtime::new().expect("start the async runtime");
+        return finish(runtime.block_on(request::run(&home, request)));
+    }
     let cli = Cli::parse();
     if cli.version {
         // A version query never runs a command alongside it.
@@ -164,9 +205,37 @@ fn main() -> ExitCode {
                 project,
                 workspace,
                 pass_env,
+                no_wait,
                 prompt,
             } => {
-                return exec(&home, project, workspace, pass_env, prompt).await;
+                return exec(&home, project, workspace, pass_env, no_wait, prompt).await;
+            }
+            Command_::Agents { json } => return agents(&home, json).await,
+            Command_::Attach { target } => return follow(&home, &target, true).await,
+            Command_::Logs {
+                target,
+                follow: live,
+            } => return follow(&home, &target, live).await,
+            Command_::Stop { session_id } => return stop_session(&home, &session_id).await,
+            Command_::Resume {
+                session_id,
+                prompt,
+                pass_env,
+            } => {
+                let request = request::Request {
+                    home: None,
+                    print: true,
+                    background: false,
+                    continue_: false,
+                    resume: Some(session_id),
+                    output_format: Some(request::Format::Json),
+                    json: false,
+                    project: None,
+                    workspace: None,
+                    pass_env,
+                    prompt: Some(prompt),
+                };
+                return request::run(&home, request).await;
             }
             Command_::Worker => {
                 let mut terminate =
@@ -197,6 +266,10 @@ fn main() -> ExitCode {
             Daemon::Status => status(&home).await.map_err(fail),
         }
     });
+    finish(result)
+}
+
+fn finish(result: Result<(), (u8, String)>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err((code, message)) => {
@@ -206,12 +279,82 @@ fn main() -> ExitCode {
     }
 }
 
+/// One exit contract for every way a turn is run: terminal, pipe or JSON.
+fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
+    match result["outcome"]["end"]["status"].as_str() {
+        Some("completed") => Ok(()),
+        Some("blocked") => Err((
+            3,
+            "Codex asked for something not authorized; nobody can approve it here".into(),
+        )),
+        Some("cancelled") => Err((130, "the turn was cancelled".into())),
+        // A retried key reports the original turn, which is not run again.
+        None if result["session"]["fresh"] == false => Ok(()),
+        _ => Err((1, "the turn did not complete".into())),
+    }
+}
+
+async fn agents(home: &Path, as_json: bool) -> Result<(), (u8, String)> {
+    let mut connection = local::connect(home, true, Some(&launch))
+        .await
+        .map_err(fail)?
+        .expect("started");
+    let sessions = connection
+        .call("session.list", json!({}))
+        .await
+        .map_err(fail)?;
+    if as_json {
+        println!("{sessions}");
+        return Ok(());
+    }
+    for s in sessions.as_array().into_iter().flatten() {
+        let running = if s["live"] == true {
+            "running"
+        } else {
+            s["status"].as_str().unwrap_or("?")
+        };
+        println!(
+            "{}  {:<8}  {}",
+            s["session_id"].as_str().unwrap_or_default(),
+            running,
+            s["title"].as_str().unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+async fn follow(home: &Path, target: &str, live: bool) -> Result<(), (u8, String)> {
+    let cwd = std::env::current_dir()
+        .and_then(|d| d.canonicalize())
+        .map(|d| d.to_string_lossy().into_owned())
+        .map_err(|e| (1, e.to_string()))?;
+    let mut connection = local::connect(home, true, Some(&launch))
+        .await
+        .map_err(fail)?
+        .expect("started");
+    request::follow(&mut connection, target, live, &cwd).await
+}
+
+async fn stop_session(home: &Path, session_id: &str) -> Result<(), (u8, String)> {
+    let mut connection = local::connect(home, true, Some(&launch))
+        .await
+        .map_err(fail)?
+        .expect("started");
+    let result = connection
+        .call("session.stop", json!({ "session_id": session_id }))
+        .await
+        .map_err(fail)?;
+    println!("{result}");
+    Ok(())
+}
+
 /// Exit code of a delegated turn: 0 completed, 3 blocked on an approval, 130 cancelled, 1 else.
 async fn exec(
     home: &Path,
     project: Option<String>,
     workspace: Option<String>,
     pass_env: Vec<String>,
+    no_wait: bool,
     prompt: String,
 ) -> Result<(), (u8, String)> {
     if project.is_none() == workspace.is_none() {
@@ -221,7 +364,24 @@ async fn exec(
         .await
         .map_err(fail)?
         .expect("started");
-    let params = json!({ "project_id": project, "workspace_id": workspace, "prompt": prompt, "pass_env": pass_env });
+    let cwd = std::env::current_dir()
+        .and_then(|d| d.canonicalize())
+        .map(|d| d.to_string_lossy().into_owned())
+        .ok();
+    let params = json!({ "project_id": project, "workspace_id": workspace, "prompt": prompt,
+        "pass_env": pass_env, "background": no_wait, "cwd": cwd });
+    if no_wait {
+        // Acceptance only; the turn keeps the daemon up and runs on after this exits.
+        let accepted = connection
+            .call_keyed("session.exec", params, Some(new_key()))
+            .await
+            .map_err(fail)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&accepted).unwrap_or_default()
+        );
+        return Ok(());
+    }
     // Live text goes to stderr as it streams; stdout carries only the final JSON.
     let result = connection
         .call_streaming("session.exec", params, Some(new_key()), |topic, data| {
@@ -246,16 +406,7 @@ async fn exec(
         "{}",
         serde_json::to_string_pretty(&result).unwrap_or_default()
     );
-    match result["outcome"]["end"]["status"].as_str() {
-        Some("completed") => Ok(()),
-        Some("blocked") => Err((
-            3,
-            "Codex asked for something not authorized; nobody can approve it here".into(),
-        )),
-        Some("cancelled") => Err((130, "the turn was cancelled".into())),
-        None if result["session"]["fresh"] == false => Ok(()),
-        _ => Err((1, "the turn did not complete".into())),
-    }
+    outcome_exit(&result)
 }
 
 /// Wait for a daemon this command cold-started to exit, with its Workers and their harnesses.

@@ -43,6 +43,7 @@ fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, tokio::sync::mpsc::Receiver<O
         program: fake(),
         cwd: dir.to_path_buf(),
         prompt: "create hello.txt".into(),
+        resume_thread_id: None,
         env: clean_env(host, &["FAKE_CODEX".into(), "SYNTH_SECRET".into()], "run-1"),
         policy: Policy::default(),
         capture: Default::default(),
