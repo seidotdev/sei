@@ -1106,3 +1106,74 @@ fn interim_inline_layout_keeps_the_original_proof_and_requires_its_guard() {
     assert_eq!(submit(&pool, batch()).unwrap(), receipt);
     assert_eq!(proof(), original);
 }
+
+#[test]
+fn restarting_prunes_only_completed_short_lived_receipts() {
+    let (dir, pool, db) = setup();
+    submit(&pool, vec![append(head(A, 1, 0), &[1])]).unwrap();
+    db.execute(
+        "UPDATE rpc_idempotency_receipts SET expires_at='2000-01-01'",
+        [],
+    )
+    .unwrap();
+    db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<520)
+        INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,expires_at)
+        SELECT 'rpc','pending-backlog',cast(i AS TEXT),'fixture','digest','pending','1999-01-01' FROM n").unwrap();
+    for (kind, key, state, expires) in [
+        ("webhook_replay", "old", "completed", Some("2000-01-01")),
+        ("webhook_replay", "current", "completed", Some("9999-01-01")),
+        ("rpc", "unresolved", "pending", Some("2000-01-01")),
+        ("webhook_replay", "unknown", "pending", Some("2000-01-01")),
+        ("run_lifetime", "paid", "completed", None),
+        ("task_submit", "task", "completed", None),
+        ("purge_outbox", "purge", "pending", None),
+    ] {
+        db.execute("INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,expires_at)
+            VALUES(?,'fixture',?,'fixture','digest',?,?)", (kind,key,state,expires)).unwrap();
+    }
+    drop(pool);
+    let space = dir.path().join("space");
+    let limited =
+        StorePool::open_with_limits(&space, u64::MAX, std::time::Duration::from_secs(60)).unwrap();
+    assert!(submit(&limited, vec![append(head(A, 1, 0), &[1])]).is_err());
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM rpc_idempotency_receipts WHERE idempotency_key='old'",
+            [],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        1
+    );
+    drop(limited);
+    let pool = StorePool::open(&space).unwrap();
+    // The backlog spans three sweeps. A user request may run between any two pages.
+    for _ in 0..3 {
+        assert_eq!(
+            submit(&pool, vec![append(head(A, 1, 0), &[1])])
+                .unwrap()
+                .appended,
+            [event(1).id]
+        );
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM rpc_idempotency_receipts WHERE caller_key='pending-backlog'",
+            [],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        520
+    );
+    let keys = db
+        .prepare("SELECT idempotency_key FROM rpc_idempotency_receipts WHERE caller_key<>'pending-backlog' ORDER BY idempotency_key")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        keys,
+        ["current", "paid", "purge", "task", "unknown", "unresolved"]
+    );
+}

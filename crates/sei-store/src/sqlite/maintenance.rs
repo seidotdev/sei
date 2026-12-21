@@ -19,6 +19,38 @@ pub struct WalStatus {
     pub oldest_reader: Option<Duration>,
 }
 
+/// Leave unresolved operations and permanent receipts available for reconciliation.
+pub(super) fn prune_expired_receipts(
+    tx: &rusqlite::Transaction<'_>,
+    after: Option<&(String, i64)>,
+) -> Result<Option<(String, i64)>> {
+    const PAGE: u16 = 256;
+    let (expires, seq) = after.map_or(("", 0), |(expires, seq)| (expires.as_str(), *seq));
+    // Bound the candidates, including pending rows. The expiry index ends with the rowid.
+    let mut query = tx.prepare_cached(
+        "SELECT expires_at,seq FROM rpc_idempotency_receipts
+         WHERE (expires_at,seq) > (?1,?2) AND expires_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         ORDER BY expires_at,seq LIMIT ?3",
+    )?;
+    let page = query
+        .query_map((expires, seq, PAGE), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut delete = tx.prepare_cached(
+        "DELETE FROM rpc_idempotency_receipts WHERE seq=? AND kind IN ('rpc','webhook_replay')
+         AND state='completed' AND julianday(expires_at)<=julianday('now')",
+    )?;
+    for (_, id) in &page {
+        delete.execute([id])?;
+    }
+    Ok(if page.len() == usize::from(PAGE) {
+        page.into_iter().last()
+    } else {
+        None
+    })
+}
+
 pub(super) struct Maintenance {
     path: PathBuf,
     reserve: u64,

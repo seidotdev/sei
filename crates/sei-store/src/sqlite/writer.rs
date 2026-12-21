@@ -68,6 +68,45 @@ fn io_failure(error: &StoreError) -> bool {
     )
 }
 
+fn run_transaction<T>(
+    db: &mut Connection,
+    health: &Health,
+    maintenance: &Maintenance,
+    f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+) -> Result<T> {
+    let result = (|| {
+        health.check()?;
+        maintenance.check_space()?;
+        let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = match f(&transaction).and_then(|v| health.check().map(|_| v)) {
+            Ok(v) => v,
+            Err(e) => {
+                if transaction.rollback().is_err() {
+                    return Err(health.poison());
+                }
+                return Err(e);
+            }
+        };
+        if let Err(e) = transaction.commit() {
+            let error = StoreError::from(e);
+            if io_failure(&error) || !db.is_autocommit() {
+                return Err(health.poison());
+            }
+            return Err(error);
+        }
+        health.check()?;
+        Ok(value)
+    })();
+    if result.as_ref().is_err_and(io_failure) {
+        if health.failures.fetch_add(1, Ordering::AcqRel) >= 1 {
+            health.poison();
+        }
+    } else {
+        health.failures.store(0, Ordering::Release);
+    }
+    result
+}
+
 impl Writer {
     pub fn start(
         mut db: Connection,
@@ -75,6 +114,7 @@ impl Writer {
         maintenance: Arc<Maintenance>,
         hard_limit: Duration,
     ) -> Result<Self> {
+        let writer_maintenance = maintenance.clone();
         let (sender, rx) = mpsc::channel::<Job>();
         let health = Arc::new(Health {
             poisoned: AtomicBool::new(false),
@@ -87,25 +127,47 @@ impl Writer {
             .name("sei-sqlite-writer".into())
             .spawn(move || {
                 let _owner = owner;
-                loop {
-                    match rx.recv_timeout(Duration::from_secs(60)) {
-                        Ok(job) if writer_health.check().is_ok() => {
+                let interval = Duration::from_secs(60);
+                let mut sweep = Instant::now();
+                let mut cursor = None;
+                let mut idle = false;
+                while writer_health.check().is_ok() {
+                    if Instant::now() >= sweep {
+                        *writer_health.active_since.lock().unwrap() = Some(Instant::now());
+                        let result =
+                            run_transaction(&mut db, &writer_health, &writer_maintenance, |tx| {
+                                let next = super::maintenance::prune_expired_receipts(
+                                    tx,
+                                    cursor.as_ref(),
+                                )?;
+                                if idle && next.is_none() {
+                                    tx.execute_batch("PRAGMA optimize=0x10002")?;
+                                }
+                                Ok(next)
+                            });
+                        *writer_health.active_since.lock().unwrap() = None;
+                        let mut delay = interval;
+                        if let Ok(next) = result {
+                            cursor = next;
+                            if cursor.is_some() {
+                                delay = Duration::ZERO;
+                            }
+                        }
+                        sweep = Instant::now() + delay;
+                    }
+                    let next = rx.recv_timeout(sweep.saturating_duration_since(Instant::now()));
+                    if writer_health.check().is_err() {
+                        break;
+                    }
+                    match next {
+                        Ok(job) => {
                             *writer_health.active_since.lock().unwrap() = Some(Instant::now());
                             job(&mut db, &writer_health);
                             *writer_health.active_since.lock().unwrap() = None;
+                            idle = false;
                         }
-                        Ok(_) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) if writer_health.check().is_ok() => {
-                            *writer_health.active_since.lock().unwrap() = Some(Instant::now());
-                            let result = db.execute_batch("PRAGMA optimize=0x10002");
-                            if result.is_err_and(|e| io_failure(&StoreError::Sqlite(e)))
-                                && writer_health.failures.fetch_add(1, Ordering::AcqRel) >= 1
-                            {
-                                writer_health.poison();
-                            }
-                            *writer_health.active_since.lock().unwrap() = None;
-                        }
-                        Err(_) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => idle = true,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
                 if writer_health.check().is_ok() {
@@ -158,43 +220,12 @@ impl Writer {
             .as_ref()
             .unwrap()
             .send(Box::new(move |db, health| {
-                let result = (|| {
-                    health.check()?;
-                    maintenance.check_space()?;
-                    let transaction =
-                        db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    let guard = stream.map_or(Ok(()), |agent| {
-                        super::upcast::require_writable(&transaction, agent)
-                    });
-                    let value = match guard
-                        .and_then(|_| f(&transaction))
-                        .and_then(|v| health.check().map(|_| v))
-                    {
-                        Ok(v) => v,
-                        Err(e) => {
-                            if transaction.rollback().is_err() {
-                                return Err(health.poison());
-                            }
-                            return Err(e);
-                        }
-                    };
-                    if let Err(e) = transaction.commit() {
-                        let error = StoreError::from(e);
-                        if io_failure(&error) || !db.is_autocommit() {
-                            return Err(health.poison());
-                        }
-                        return Err(error);
+                let result = run_transaction(db, health, &maintenance, |tx| {
+                    if let Some(agent) = stream {
+                        super::upcast::require_writable(tx, agent)?;
                     }
-                    health.check()?;
-                    Ok(value)
-                })();
-                if result.as_ref().is_err_and(io_failure) {
-                    if health.failures.fetch_add(1, Ordering::AcqRel) >= 1 {
-                        health.poison();
-                    }
-                } else {
-                    health.failures.store(0, Ordering::Release);
-                }
+                    f(tx)
+                });
                 let _ = tx.send(result);
             }))
             .map_err(|_| self.health.poison())?;
