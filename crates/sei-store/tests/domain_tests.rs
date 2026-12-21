@@ -3345,3 +3345,355 @@ fn an_inconsistent_purged_catalog_cannot_expose_a_surviving_hot_row() {
         sei_types::error::ErrorCode::ScopeForbidden
     );
 }
+
+mod purge {
+    use super::*;
+    use sei_store::sqlite::{PurgeRequest, PurgeTarget};
+    use sei_types::{error::ErrorCode, store::StoreCaller};
+    use std::fs;
+
+    const DEVICE: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const MARKER: &str = "PURGE-MARKER-6b1e0c4f";
+
+    fn owner() -> StoreCaller {
+        StoreCaller::Device {
+            id: DEVICE.parse().unwrap(),
+            member_id: "owner".into(),
+        }
+    }
+
+    fn grant(db: &Connection, grants: serde_json::Value) {
+        db.execute(
+            "UPDATE paired_devices SET scopes_json=? WHERE id=?",
+            (grants.to_string(), DEVICE),
+        )
+        .unwrap();
+    }
+
+    fn purge_grants(agents: &[&str]) -> serde_json::Value {
+        agents
+            .iter()
+            .map(|a| serde_json::json!({"permission":"history.purge","target":{"agent":a}}))
+            .collect()
+    }
+
+    /// A owns a secret at stream position 2. B forks A through it, so both read it.
+    fn shared_secret() -> (tempfile::TempDir, StorePool, Connection, EventId) {
+        let (dir, pool, db) = setup_with_projects();
+        db.execute("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+            VALUES(?,'hst_01ARZ3NDEKTSV4RRFFQ69G5FAV','owner','phone','ios','key','owner','[]','local_approval','now')", [DEVICE]).unwrap();
+        let mut secret = event(2);
+        if let EventContent::User(message) = &mut secret.content {
+            message.content.text = MARKER.into();
+        }
+        let id = secret.id;
+        submit(
+            &pool,
+            vec![StorageWrite::Append {
+                expected: head(A, 1, 0),
+                events: vec![event(1), secret],
+            }],
+        )
+        .unwrap();
+        submit(
+            &pool,
+            fork_batch(
+                StorageWrite::Fork {
+                    expected: head(A, 1, 2),
+                    child_id: B.parse().unwrap(),
+                    through_stream_seq: 2,
+                },
+                90,
+            ),
+        )
+        .unwrap();
+        (dir, pool, db, id)
+    }
+
+    fn payload(db: &Connection, id: EventId) -> (i64, String) {
+        db.query_row(
+            "SELECT codec,payload_json FROM timeline_events WHERE id=?",
+            [id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    fn code<T: std::fmt::Debug>(r: Result<T, sei_store::sqlite::StoreError>) -> ErrorCode {
+        r.unwrap_err().code()
+    }
+
+    fn contains(path: &std::path::Path, marker: &str) -> bool {
+        fs::read(path)
+            .is_ok_and(|bytes| bytes.windows(marker.len()).any(|w| w == marker.as_bytes()))
+    }
+
+    #[test]
+    fn purge_needs_an_explicit_grant_for_every_reader_and_the_reviewed_scope() {
+        let (dir, pool, db, id) = shared_secret();
+        let target = PurgeTarget::Event {
+            agent: A.parse().unwrap(),
+            event: id,
+        };
+        // Neither management nor write access implies purge, and the fork B also reads the event.
+        grant(
+            &db,
+            serde_json::json!([{"permission":"workspace.manage","target":{"agent":A}},{"permission":"workspace.write","target":{"agent":A}}]),
+        );
+        assert_eq!(
+            code(pool.purge_preview(&owner(), &target)),
+            ErrorCode::ScopeForbidden
+        );
+        grant(&db, purge_grants(&[A]));
+        assert_eq!(
+            code(pool.purge_preview(&owner(), &target)),
+            ErrorCode::ScopeForbidden
+        );
+        assert_eq!(
+            code(pool.purge_preview(&StoreCaller::Host, &target)),
+            ErrorCode::ScopeForbidden
+        );
+        grant(&db, purge_grants(&[A, B]));
+        let review = pool.purge_preview(&owner(), &target).unwrap();
+        let request = |key: &str, digest: &str| PurgeRequest {
+            target: target.clone(),
+            idempotency_key: key.into(),
+            confirmed_scope_sha256: digest.into(),
+        };
+        assert_eq!(
+            code(pool.purge(&owner(), &request("k1", "stale"))),
+            ErrorCode::Conflict
+        );
+        assert_eq!(payload(&db, id).0, 0);
+
+        let receipt = pool
+            .purge(&owner(), &request("k1", &review.scope_sha256))
+            .unwrap();
+        assert_eq!(receipt.order, 1);
+        assert_eq!(payload(&db, id), (254, "{}".into()));
+        let manifest = dir.path().join("space/purge/00000000000000000001.json");
+        assert!(!contains(&manifest, MARKER));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&manifest).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(
+            pool.purge(&owner(), &request("k1", &review.scope_sha256))
+                .unwrap(),
+            receipt
+        );
+
+        // A new reader after the review changes the scope and needs a fresh confirmation.
+        db.execute_batch("INSERT INTO segments(segment_id,segment_uuid,parent_id,base_seq,created_at) VALUES(9,'nine',1,2,'now');
+            INSERT INTO segment_paths VALUES(9,1,2),(9,9,NULL);
+            INSERT INTO agents(id,kind,head_segment_id,path_version,title,model_config_json,created_at,updated_at)
+            VALUES('agt_01ARZ3NDEKTSV4RRFFQ69G5FB0','bot',9,1,'c','{}','now','now');").unwrap();
+        assert_eq!(
+            code(pool.purge(&owner(), &request("k1", &review.scope_sha256))),
+            ErrorCode::ScopeForbidden
+        );
+        grant(&db, purge_grants(&[A, B, "agt_01ARZ3NDEKTSV4RRFFQ69G5FB0"]));
+        assert_eq!(
+            code(pool.purge(&owner(), &request("k1", &review.scope_sha256))),
+            ErrorCode::Conflict
+        );
+        let changed = pool.purge_preview(&owner(), &target).unwrap();
+        assert_ne!(changed.scope_sha256, review.scope_sha256);
+        assert_eq!(
+            code(pool.purge(&owner(), &request("k1", &changed.scope_sha256))),
+            ErrorCode::ConflictIdempotency
+        );
+        db.execute("UPDATE paired_devices SET revoked_at='now'", [])
+            .unwrap();
+        assert_eq!(
+            code(pool.purge(&owner(), &request("k1", &review.scope_sha256))),
+            ErrorCode::DeviceRevoked
+        );
+    }
+
+    #[test]
+    fn a_restored_snapshot_reapplies_a_durable_purge_after_revocation() {
+        let (dir, pool, db, id) = shared_secret();
+        grant(&db, purge_grants(&[A, B]));
+        let space = dir.path().join("space");
+        let before = dir.path().join("before.db");
+        pool.backup(&before).unwrap();
+        let target = PurgeTarget::Event {
+            agent: B.parse().unwrap(),
+            event: id,
+        };
+        let digest = pool.purge_preview(&owner(), &target).unwrap().scope_sha256;
+        pool.purge(
+            &owner(),
+            &PurgeRequest {
+                target,
+                idempotency_key: "k".into(),
+                confirmed_scope_sha256: digest,
+            },
+        )
+        .unwrap();
+        db.execute("UPDATE paired_devices SET revoked_at='now'", [])
+            .unwrap();
+        drop((pool, db));
+
+        // The old snapshot still holds the text. Its own records cannot prove it is current.
+        for ext in ["db-wal", "db-shm"] {
+            let _ = fs::remove_file(space.join("sei").with_extension(ext));
+        }
+        fs::copy(&before, space.join("sei.db")).unwrap();
+        assert!(contains(&space.join("sei.db"), MARKER));
+        let pool = StorePool::open(&space).unwrap();
+        let db = Connection::open(space.join("sei.db")).unwrap();
+        assert_eq!(payload(&db, id), (254, "{}".into()));
+        assert_eq!(
+            db.query_row(
+                "SELECT state FROM rpc_idempotency_receipts WHERE kind='purge_outbox'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "pending"
+        );
+
+        // A long reader blocks truncation. Collection must not report completion.
+        let reader = Connection::open(space.join("sei.db")).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM timeline_events;")
+            .unwrap();
+        assert!(!pool.collect_purges().unwrap());
+        reader.execute_batch("COMMIT").unwrap();
+        assert!(pool.collect_purges().unwrap());
+        assert!(!contains(&space.join("sei.db"), MARKER));
+        assert!(!contains(&space.join("sei.db-wal"), MARKER));
+        assert_eq!(
+            db.query_row(
+                "SELECT state FROM rpc_idempotency_receipts WHERE kind='purge_outbox'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "completed"
+        );
+    }
+
+    #[test]
+    fn an_untrusted_manifest_set_keeps_the_space_closed() {
+        let (dir, pool, db, id) = shared_secret();
+        grant(&db, purge_grants(&[A, B]));
+        let target = PurgeTarget::Event {
+            agent: A.parse().unwrap(),
+            event: id,
+        };
+        let digest = pool.purge_preview(&owner(), &target).unwrap().scope_sha256;
+        pool.purge(
+            &owner(),
+            &PurgeRequest {
+                target,
+                idempotency_key: "k".into(),
+                confirmed_scope_sha256: digest,
+            },
+        )
+        .unwrap();
+        drop((pool, db));
+        let space = dir.path().join("space");
+        let first = space.join("purge/00000000000000000001.json");
+        let original = fs::read(&first).unwrap();
+        let reject = |name: &str, bytes: &[u8]| {
+            fs::remove_file(&first).unwrap();
+            fs::write(space.join("purge").join(name), bytes).unwrap();
+            let db = fs::read(space.join("sei.db")).unwrap();
+            assert_eq!(
+                StorePool::open(&space).err().unwrap().code(),
+                ErrorCode::ResyncRequired,
+                "{name}"
+            );
+            assert_eq!(fs::read(space.join("sei.db")).unwrap(), db);
+            fs::remove_file(space.join("purge").join(name)).unwrap();
+            fs::write(&first, &original).unwrap();
+        };
+        let text = String::from_utf8(original.clone()).unwrap();
+        reject(
+            "00000000000000000001.json",
+            text.replace("\"version\": 1", "\"version\": 2").as_bytes(),
+        );
+        reject(
+            "00000000000000000001.json",
+            text.replace("\n}", ",\n  \"extra\": 1\n}").as_bytes(),
+        );
+        reject(
+            "00000000000000000001.json",
+            text.replace(
+                "spc_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "spc_01ARZ3NDEKTSV4RRFFQ69G5FAW",
+            )
+            .as_bytes(),
+        );
+        reject("00000000000000000002.json", &original);
+
+        // A reservation whose record never became durable is dropped on restart.
+        let pool = StorePool::open(&space).unwrap();
+        drop(pool);
+        let db = Connection::open(space.join("sei.db")).unwrap();
+        db.execute("INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state)
+            VALUES('purge_outbox','purge/00000000000000000002','lost','history.purge','d','pending')", []).unwrap();
+        drop(StorePool::open(&space).unwrap());
+        assert!(
+            !db.prepare("SELECT 1 FROM rpc_idempotency_receipts WHERE idempotency_key='lost'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_sealed_event_is_never_erased_alone_but_its_whole_archive_can_be() {
+        let (dir, pool, db) = setup_with_projects();
+        let source = "agt_01ARZ3NDEKTSV4RRFFQ69G5FAX";
+        create_delegated_session(&db, source);
+        submit(&pool, vec![append(head(source, 3, 0), &[410, 411])]).unwrap();
+        let object = register_pack(&db, &dir.path().join("space"), "", true);
+        let packed = fs::read(&object).unwrap();
+        db.execute("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+            VALUES(?,'hst_01ARZ3NDEKTSV4RRFFQ69G5FAV','owner','phone','ios','key','owner',?,'local_approval','now')",
+            (DEVICE, purge_grants(&[source]).to_string())).unwrap();
+        let one = PurgeTarget::Event {
+            agent: source.parse().unwrap(),
+            event: event(410).id,
+        };
+        assert_eq!(
+            pool.purge_preview(&owner(), &one).unwrap_err().code(),
+            ErrorCode::InvalidParams
+        );
+        assert_eq!(fs::read(&object).unwrap(), packed);
+
+        let whole = PurgeTarget::Seal {
+            seal_id: "sel_test".into(),
+        };
+        let digest = pool.purge_preview(&owner(), &whole).unwrap().scope_sha256;
+        pool.purge(
+            &owner(),
+            &PurgeRequest {
+                target: whole,
+                idempotency_key: "seal".into(),
+                confirmed_scope_sha256: digest,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT title,purged_at IS NOT NULL FROM session_seals",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+            )
+            .unwrap(),
+            (String::new(), true)
+        );
+        assert!(object.exists());
+        assert!(pool.collect_purges().unwrap());
+        assert!(!object.exists());
+    }
+}

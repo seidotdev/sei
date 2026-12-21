@@ -506,6 +506,9 @@ pub enum Permission {
     AutomationManage,
     #[serde(rename = "gate.approve")]
     GateApprove,
+    /// Permanently purge history. No other permission or role implies it.
+    #[serde(rename = "history.purge")]
+    HistoryPurge,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -6,9 +6,9 @@ use sei_types::{
     store::{OperationKind, StorageWrite, StoreCaller},
 };
 
-struct Authority<'a> {
+pub(super) struct Authority<'a> {
     db: &'a Connection,
-    space: SpaceId,
+    pub(super) space: SpaceId,
     grants: Vec<DeviceGrant>,
 }
 
@@ -33,7 +33,7 @@ impl Authority<'_> {
         Ok(project)
     }
 
-    fn require(&self, permission: Permission, target: GrantTarget) -> Result<()> {
+    pub(super) fn require(&self, permission: Permission, target: GrantTarget) -> Result<()> {
         let project = self.current_project(target)?;
         if self.grants.iter().any(|grant| {
             grant.permission == permission
@@ -199,7 +199,7 @@ pub(in crate::sqlite) fn check_owner(db: &Connection, member: &str) -> Result<()
     }
 }
 
-fn device_authority<'a>(
+pub(super) fn device_authority<'a>(
     tx: &'a Connection,
     id: sei_types::id::DeviceId,
     member_id: &str,

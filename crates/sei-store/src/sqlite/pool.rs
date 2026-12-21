@@ -34,6 +34,8 @@ pub struct StorePool {
     pub(super) writer: std::sync::Arc<super::writer::Writer>,
     pub(super) retry_source: Option<(String, std::sync::Arc<dyn super::RetryEvidenceSource>)>,
     readers: std::sync::Arc<std::sync::Mutex<Vec<Connection>>>,
+    pub(super) purge_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    pub(super) mirror: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl StorePool {
@@ -92,7 +94,11 @@ impl StorePool {
             writer: writer.into(),
             readers: Default::default(),
             retry_source: None,
+            purge_lock: Default::default(),
+            mirror: Default::default(),
         };
+        // Apply durable purge records before any recovery path can read or deliver history.
+        super::purge::recover(&pool)?;
         super::repos::agent::recover_deliveries(&pool)?;
         super::dispatch::pause_unconfirmed(&pool)?;
         Ok(pool)

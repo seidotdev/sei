@@ -119,4 +119,27 @@ impl Maintenance {
             .store((log - done).max(0) as u64, Ordering::Release);
         Ok(())
     }
+
+    /// Checkpoint every frame and empty the WAL. Return false when a reader prevents it.
+    pub fn truncate(&self) -> Result<bool> {
+        let db =
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        migrate::configure(&db, true)?;
+        db.busy_timeout(Duration::ZERO)?;
+        match db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        }) {
+            Ok(result) => Ok(result == (0, 0, 0)),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
 }

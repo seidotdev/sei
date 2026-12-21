@@ -7,6 +7,9 @@ pub use diary::DiaryCursor;
 mod group_commit;
 mod maintenance;
 mod migrate;
+mod mirror;
+mod purge;
+pub use purge::{PurgeReceipt, PurgeRequest, PurgeReview, PurgeScope, PurgeTarget};
 mod replay;
 mod retry;
 pub use retry::{ClosedAttempt, JournalRecord, RetryBilling, RetryEvidenceSource};
@@ -46,6 +49,10 @@ pub enum StoreError {
     DiskPressure,
     #[error("the current budget does not permit another attempt")]
     BudgetExceeded,
+    #[error("an archived event can only be purged with its whole sealed archive")]
+    SealedEvent,
+    #[error("the purge scope changed after review; confirm the new scope")]
+    ScopeChanged,
     #[error("invalid event record")]
     InvalidEvent,
     #[error(transparent)]
@@ -72,14 +79,14 @@ impl StoreError {
             Self::Revoked => ErrorCode::DeviceRevoked,
             Self::Forbidden => ErrorCode::ScopeForbidden,
             Self::Reconcile | Self::SealedHistoryUnavailable => ErrorCode::ResyncRequired,
-            Self::Conflict | Self::ReadChanged => ErrorCode::Conflict,
+            Self::Conflict | Self::ReadChanged | Self::ScopeChanged => ErrorCode::Conflict,
             Self::KeyConflict => ErrorCode::ConflictIdempotency,
             Self::NewerSchema => ErrorCode::SchemaReadOnly,
             Self::Unknown => ErrorCode::StorageOutcomeUnknown,
             Self::CorruptSeal | Self::BackupCancelled | Self::DiskPressure => ErrorCode::Internal,
             Self::WriterActive => ErrorCode::Conflict,
             Self::BudgetExceeded => ErrorCode::BudgetExceeded,
-            Self::InvalidEvent => ErrorCode::InvalidParams,
+            Self::InvalidEvent | Self::SealedEvent => ErrorCode::InvalidParams,
             Self::Json(_)
             | Self::ForeignDatabase
             | Self::UnsupportedDirectory(_)
