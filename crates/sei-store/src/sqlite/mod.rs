@@ -32,6 +32,8 @@ pub enum StoreError {
     Reconcile,
     #[error("the visible branch requires a verified sealed history object")]
     SealedHistoryUnavailable,
+    #[error("the read view changed during delivery; retry the read")]
+    ReadChanged,
     #[error("sealed history failed verification")]
     CorruptSeal,
     #[error("device authorization was revoked")]
@@ -70,7 +72,7 @@ impl StoreError {
             Self::Revoked => ErrorCode::DeviceRevoked,
             Self::Forbidden => ErrorCode::ScopeForbidden,
             Self::Reconcile | Self::SealedHistoryUnavailable => ErrorCode::ResyncRequired,
-            Self::Conflict => ErrorCode::Conflict,
+            Self::Conflict | Self::ReadChanged => ErrorCode::Conflict,
             Self::KeyConflict => ErrorCode::ConflictIdempotency,
             Self::NewerSchema => ErrorCode::SchemaReadOnly,
             Self::Unknown => ErrorCode::StorageOutcomeUnknown,
@@ -94,7 +96,7 @@ impl From<StoreError> for sei_types::error::SeiError {
         Self {
             code: e.code(),
             message: e.to_string(),
-            retryable: false,
+            retryable: matches!(e, StoreError::ReadChanged),
             details: None,
         }
     }

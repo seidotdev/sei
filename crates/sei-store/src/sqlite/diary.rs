@@ -43,14 +43,53 @@ pub(super) fn page(
     {
         return Err(StoreError::Forbidden);
     }
-    let selection = super::cold::Selection::Diary {
-        reader,
-        task: query.task,
-        path: cursor.as_ref().map(|c| c.path_version),
-    };
-    super::cold::read(pool, query.source, selection, |tx, sealed| {
-        read_snapshot(tx, store, reader, query, cursor, limit, sealed)
-    })
+    let lower = query.after_seq.unwrap_or(0);
+    let ceilings = pool.read(|db|{
+        let tx=db.unchecked_transaction()?;
+        let (_,reset)=scope(&tx,reader,query.source,query.task)?;
+        let mut q=tx.prepare_cached("SELECT DISTINCT s.last_seq FROM agents a
+            JOIN segment_paths p ON p.segment_id=a.head_segment_id JOIN session_seals s ON s.segment_id=p.member_id
+            WHERE a.id=?1 AND s.last_seq>?2 AND (?3 IS NULL OR s.first_seq<?3)
+            AND (p.end_seq IS NULL OR p.end_seq>=s.last_stream_seq-s.event_count+1)
+            ORDER BY s.last_seq DESC")?;
+        Ok(q.query_map((query.source.to_string(),lower.max(reset),query.before_seq),|r|r.get::<_,i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    // Start with the hot suffix. Widen geometrically only while the page still
+    // needs older entries. Each probe checks the current reader and reset again.
+    let mut index = 0_usize;
+    loop {
+        let floor = ceilings.get(index).copied().unwrap_or(lower);
+        let mut window = query.clone();
+        window.after_seq = Some(floor);
+        let selection = super::cold::Selection::Diary {
+            reader,
+            task: query.task,
+            after: floor,
+            before: query.before_seq,
+            cursor: cursor.as_ref().map(|c| (c.segment, c.stream_seq)),
+            path: cursor.as_ref().map(|c| c.path_version),
+        };
+        let mut page = super::cold::read(pool, query.source, selection, |tx, sealed| {
+            read_snapshot(
+                tx,
+                store.clone(),
+                reader,
+                window.clone(),
+                cursor.clone(),
+                limit,
+                sealed,
+            )
+        })?;
+        if let Some(earlier) = page.earlier.as_mut() {
+            earlier.query = query;
+            return Ok(page);
+        }
+        if floor == lower {
+            return Ok(page);
+        }
+        index = index.saturating_mul(2).saturating_add(1);
+    }
 }
 
 pub(super) fn scope(

@@ -150,6 +150,7 @@ impl TimelineStore for StorePool {
                 cursor,
                 end,
                 path_version: segment.path_version,
+                limit: limit.get(),
             };
             super::cold::read(&pool, agent, selection, |tx, _| {
                 page_rows(tx, agent, id, cursor, end, limit)
@@ -174,9 +175,10 @@ fn page_rows(
             continue;
         }
         let complete: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM timeline_events WHERE segment_id=? AND stream_seq=?
-                     AND batch_end_stream_seq=stream_seq)",
-            (id, bound),
+            "SELECT EXISTS(SELECT 1 FROM timeline_events WHERE segment_id=?1 AND stream_seq=?2
+                     AND batch_end_stream_seq=stream_seq) OR EXISTS(SELECT 1 FROM session_seals
+                     WHERE segment_id=?1 AND last_stream_seq=?2 AND ?2=?3)",
+            (id, bound, end),
             |r| r.get(0),
         )?;
         if !complete {

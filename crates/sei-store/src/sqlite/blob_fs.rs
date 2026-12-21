@@ -58,17 +58,22 @@ pub(super) fn open_private(path: &Path) -> io::Result<File> {
     options.read(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        if meta.permissions().mode() & 0o777 != 0o600 {
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if opened.permissions().mode() & 0o777 != 0o600 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "blob must be private",
             ));
         }
     }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    if !opened.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid blob object",
