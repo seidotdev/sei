@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/sei-types"]
+exclude = ["vendor/transcript-ir"]
 resolver = "3"
 
 [workspace.package]

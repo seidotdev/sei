@@ -1,26 +1,9 @@
 use crate::error::SeiError;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::num::NonZeroU64;
 
-/// A protocol discriminator whose boolean value cannot disagree with the variant.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Flag<const B: bool>;
-
-impl<const B: bool> Serialize for Flag<B> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bool(B)
-    }
-}
-impl<'de, const B: bool> Deserialize<'de> for Flag<B> {
-    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        if bool::deserialize(input)? == B {
-            Ok(Self)
-        } else {
-            Err(de::Error::custom("invalid frame discriminator"))
-        }
-    }
-}
+pub use transcript_ir::Flag;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]

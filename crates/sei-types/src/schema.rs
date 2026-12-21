@@ -35,6 +35,7 @@ pub enum TimelineEventKind {
     #[serde(rename = "input.withdrawn")]
     InputWithdrawn,
     Compaction,
+    Context,
     #[serde(rename = "context.reset")]
     ContextReset,
     #[serde(rename = "native.confirmed")]

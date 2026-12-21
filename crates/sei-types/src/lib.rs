@@ -10,3 +10,4 @@ pub mod policy;
 pub mod sanitize;
 pub mod schema;
 pub mod store;
+pub mod transcript;

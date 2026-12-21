@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+transcript-ir = { path = "../../vendor/transcript-ir", version = "=0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 ulid.workspace = true

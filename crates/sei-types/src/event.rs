@@ -167,11 +167,24 @@ pub enum ProjectionMode {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct CoverageRange {
+#[serde(rename_all = "snake_case")]
+pub enum NativeMode {
+    Native,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeEvidence {
+    HistoryReadback,
+    TurnAck,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CoverageRange<M = ProjectionMode> {
     pub segment_id: NonZeroU64,
     pub from_stream_seq: NonZeroU64,
     pub to_stream_seq: NonZeroU64,
-    pub mode: ProjectionMode,
+    pub mode: M,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -186,7 +199,7 @@ pub enum Handoff {
     Intent {
         handoff_id: String,
         target_physical_session_id: PhysicalSessionId,
-        target_native_id: Option<String>,
+        target_native_id: Option<transcript_ir::NonBlank>,
         delivery_mode: DeliveryMode,
         ranges: CoverageRanges,
         #[serde(default)]
@@ -196,15 +209,15 @@ pub enum Handoff {
     },
     Delivered {
         handoff_id: String,
-        target_native_id: String,
+        target_native_id: transcript_ir::NonBlank,
     },
     Unsent {
         handoff_id: String,
-        target_native_id: Option<String>,
+        target_native_id: Option<transcript_ir::NonBlank>,
     },
     Unknown {
         handoff_id: String,
-        target_native_id: Option<String>,
+        target_native_id: Option<transcript_ir::NonBlank>,
     },
 }
 
@@ -217,18 +230,21 @@ pub struct LossManifest {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(try_from = "Vec<CoverageRange>")]
-pub struct CoverageRanges(Vec<CoverageRange>);
+#[serde(
+    try_from = "Vec<CoverageRange<M>>",
+    bound(deserialize = "M: Deserialize<'de>")
+)]
+pub struct CoverageRanges<M = ProjectionMode>(Vec<CoverageRange<M>>);
 
-impl CoverageRanges {
-    pub fn as_slice(&self) -> &[CoverageRange] {
+impl<M> CoverageRanges<M> {
+    pub fn as_slice(&self) -> &[CoverageRange<M>] {
         &self.0
     }
 }
 
-impl TryFrom<Vec<CoverageRange>> for CoverageRanges {
+impl<M> TryFrom<Vec<CoverageRange<M>>> for CoverageRanges<M> {
     type Error = &'static str;
-    fn try_from(ranges: Vec<CoverageRange>) -> Result<Self, Self::Error> {
+    fn try_from(ranges: Vec<CoverageRange<M>>) -> Result<Self, Self::Error> {
         let mut ends = BTreeMap::new();
         let mut previous = None;
         for range in &ranges {
@@ -267,84 +283,10 @@ impl TryFrom<Vec<CoverageException>> for CoverageExceptions {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Producer {
-    pub provider: Option<String>,
-    pub api: Option<String>,
-    pub model: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ContentBlock {
-    Text {
-        text: String,
-    },
-    Image {
-        blob_sha256: String,
-        mime_type: String,
-    },
-    Document {
-        blob_sha256: String,
-        mime_type: String,
-    },
-    Audio {
-        blob_sha256: String,
-        mime_type: String,
-    },
-    ToolReference {
-        tool_name: String,
-    },
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Message {
-    pub text: String,
-    pub content_blocks: Vec<ContentBlock>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum ToolArguments {
-    Structured {
-        input: serde_json::Map<String, serde_json::Value>,
-        input_is_raw_string: crate::envelope::Flag<false>,
-    },
-    Raw {
-        input: String,
-        input_is_raw_string: crate::envelope::Flag<true>,
-    },
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ToolCall {
-    pub tool_call_id: String,
-    pub tool_name: String,
-    pub producer: Producer,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub namespace: Option<String>,
-    #[serde(flatten)]
-    pub arguments: ToolArguments,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ToolResult {
-    pub tool_call_id: String,
-    pub is_error: bool,
-    pub content_blocks: Vec<ContentBlock>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blob_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Visibility {
-    Readable,
-    Redacted,
-    Encrypted,
-}
+use transcript_ir::{Compaction, Context, Sourced, Thinking};
+pub use transcript_ir::{
+    ContentBlock, Message, Producer, ToolArguments, ToolCall, ToolResult, Visibility,
+};
 
 type Fields = serde_json::Map<String, serde_json::Value>;
 
@@ -353,40 +295,33 @@ type Fields = serde_json::Map<String, serde_json::Value>;
 #[serde(tag = "kind", content = "payload_json")]
 pub enum EventContent {
     #[serde(rename = "message.user")]
-    User(Message),
+    User(Sourced<Message>),
     #[serde(rename = "message.assistant")]
     Assistant {
         #[serde(flatten)]
-        message: Message,
+        message: Sourced<Message>,
         producer: Producer,
     },
     #[serde(rename = "message.system")]
     System {
         #[serde(flatten)]
-        message: Message,
+        message: Sourced<Message>,
         privileged: crate::envelope::Flag<true>,
     },
     #[serde(rename = "message.thinking")]
-    Thinking {
-        visibility: Visibility,
-        producer: Producer,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        text: Option<String>,
-    },
+    Thinking(Sourced<Thinking>),
     #[serde(rename = "tool.call")]
-    ToolCall(ToolCall),
+    ToolCall(Sourced<ToolCall>),
     #[serde(rename = "tool.result")]
-    ToolResult(ToolResult),
+    ToolResult(Sourced<ToolResult>),
     #[serde(rename = "execution.observed")]
     ExecutionObserved(ExecutionObservation),
     #[serde(rename = "handoff")]
     Handoff(Handoff),
     #[serde(rename = "compaction")]
-    Compaction {
-        summary_text: String,
-        boundary_stream_seq: u64,
-        source_subtype: String,
-    },
+    Compaction(Sourced<Compaction>),
+    #[serde(rename = "context")]
+    Context(Sourced<Context>),
     #[serde(rename = "gate.opened")]
     GateOpened(crate::gate::GateCard),
     #[serde(rename = "gate.resolved")]
@@ -402,7 +337,10 @@ pub enum EventContent {
     #[serde(rename = "context.reset")]
     ContextReset(Fields),
     #[serde(rename = "native.confirmed")]
-    NativeConfirmed(Fields),
+    NativeConfirmed {
+        ranges: CoverageRanges<NativeMode>,
+        evidence: NativeEvidence,
+    },
     #[serde(rename = "branch.created")]
     BranchCreated(Fields),
     #[serde(rename = "branch.ended")]
