@@ -1,0 +1,83 @@
+use super::{Result, StoreError};
+use rusqlite::Transaction;
+use sei_types::{id::AgentId, store::ExpectedHead};
+
+pub(super) fn check_head(tx: &Transaction<'_>, head: &ExpectedHead) -> Result<()> {
+    let matches: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agents a JOIN segments s ON s.segment_id=a.head_segment_id
+        WHERE a.id=?1 AND a.head_segment_id=?2 AND a.path_version=?3 AND a.deleted_at IS NULL
+        AND coalesce((SELECT max(stream_seq) FROM timeline_events WHERE segment_id=?2),0)=?4)",
+        (
+            head.agent_id.to_string(),
+            head.head_segment_id,
+            head.path_version,
+            head.stream_seq,
+        ),
+        |r| r.get(0),
+    )?;
+    if !matches {
+        return Err(StoreError::Conflict);
+    }
+    Ok(())
+}
+
+pub(super) fn fork(
+    tx: &Transaction<'_>,
+    head: &ExpectedHead,
+    child: AgentId,
+    cut: i64,
+) -> Result<()> {
+    check_head(tx, head)?;
+    if child == head.agent_id || cut < 0 || cut > head.stream_seq {
+        return Err(StoreError::Conflict);
+    }
+    // Every inherited range must be complete, including ranges on older ancestors.
+    let complete: bool = tx.query_row(
+        "WITH prefix AS (
+            SELECT member_id, coalesce(end_seq,?2) AS last FROM segment_paths WHERE segment_id=?1
+         ) SELECT EXISTS(SELECT 1 FROM prefix WHERE member_id=?1)
+              AND NOT EXISTS(SELECT 1 FROM prefix p WHERE
+                (SELECT count(*) FROM timeline_events WHERE segment_id=p.member_id AND stream_seq<=p.last)<>p.last
+                OR (p.last>0 AND NOT EXISTS(SELECT 1 FROM timeline_events WHERE segment_id=p.member_id
+                    AND stream_seq=p.last AND batch_end_stream_seq=p.last)))",
+        (head.head_segment_id, cut), |row| row.get(0),
+    )?;
+    if !complete {
+        return Err(StoreError::Conflict);
+    }
+
+    // Attach the provisioned child only while its initial root is still empty.
+    let untouched: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agents c JOIN segments s ON s.segment_id=c.head_segment_id
+         WHERE c.id=? AND c.path_version=0 AND s.parent_id IS NULL AND c.deleted_at IS NULL
+         AND NOT EXISTS(SELECT 1 FROM timeline_events WHERE segment_id=c.head_segment_id))",
+        [child.to_string()],
+        |row| row.get(0),
+    )?;
+    if !untouched {
+        return Err(StoreError::Conflict);
+    }
+
+    let new: i64 = tx.query_row(
+        "INSERT INTO segments(segment_uuid,parent_id,base_seq,created_at)
+         VALUES(lower(hex(randomblob(16))),?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now')) RETURNING segment_id",
+        (head.head_segment_id, cut), |row| row.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO segment_paths(segment_id,member_id,end_seq)
+         SELECT ?1, member_id, coalesce(end_seq,?2) FROM segment_paths WHERE segment_id=?3",
+        (new, cut, head.head_segment_id),
+    )?;
+    tx.execute(
+        "INSERT INTO segment_paths(segment_id,member_id,end_seq) VALUES(?,?,NULL)",
+        (new, new),
+    )?;
+    let moved = tx.execute(
+        "UPDATE agents SET head_segment_id=?, path_version=path_version+1 WHERE id=? AND path_version=0",
+        (new, child.to_string()),
+    )?;
+    if moved != 1 {
+        return Err(StoreError::Conflict);
+    }
+    Ok(())
+}

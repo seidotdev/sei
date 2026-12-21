@@ -1,0 +1,61 @@
+use crate::sqlite::{Result, StoreError};
+use rusqlite::{Transaction, params};
+use sei_types::{
+    id::DeviceId,
+    sanitize::sanitize_device_label,
+    schema::{PairedDevice, RevocationReason},
+};
+
+pub(in crate::sqlite) fn pair(tx: &Transaction<'_>, device: PairedDevice) -> Result<()> {
+    if device.noise_public_key.trim().is_empty()
+        || device.member_id.trim().is_empty()
+        || device.revoked_at.is_some()
+        || device.revoked_reason.is_some()
+    {
+        return Err(StoreError::InvalidEvent);
+    }
+    let label = sanitize_device_label(&device.label).map_err(|_| StoreError::InvalidEvent)?;
+    let count = tx.execute(
+        "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,
+            signing_public_key,role,scopes_json,paired_via,last_transport,last_seen_at,created_at)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+        params![
+            device.id.to_string(),
+            device.host_id.to_string(),
+            device.member_id,
+            label,
+            serde_json::to_value(device.device_kind)?.as_str(),
+            device.noise_public_key,
+            device.signing_public_key,
+            serde_json::to_value(device.role)?.as_str(),
+            device.scopes_json.map(|v| v.to_string()),
+            serde_json::to_value(device.paired_via)?.as_str(),
+            serde_json::to_value(device.last_transport)?.as_str(),
+            device.last_seen_at,
+            device.created_at
+        ],
+    )?;
+    if count != 1 {
+        return Err(StoreError::Conflict);
+    }
+    Ok(())
+}
+
+pub(in crate::sqlite) fn revoke(
+    tx: &Transaction<'_>,
+    id: DeviceId,
+    reason: RevocationReason,
+) -> Result<()> {
+    let id = id.to_string();
+    let updated = tx.execute(
+        "UPDATE paired_devices SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),revoked_reason=?
+         WHERE id=? AND revoked_at IS NULL",
+        (serde_json::to_value(reason)?.as_str(), &id),
+    )?;
+    if updated != 1 {
+        return Err(StoreError::Conflict);
+    }
+    tx.execute("UPDATE agent_queue_items SET status='paused',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE origin_device_id=? AND status='pending'", [id])?;
+    Ok(())
+}

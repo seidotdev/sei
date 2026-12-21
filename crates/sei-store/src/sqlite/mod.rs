@@ -1,6 +1,10 @@
 mod blob_fs;
+mod group_commit;
 mod maintenance;
 mod migrate;
+mod repos;
+mod segment;
+mod timeline;
 pub use maintenance::WalStatus;
 mod pool;
 mod upcast;
@@ -11,6 +15,10 @@ use sei_types::error::ErrorCode;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error("expected storage state has changed")]
+    Conflict,
+    #[error("request key already names a different batch")]
+    KeyConflict,
     #[error("backup cancelled or its time limit expired")]
     BackupCancelled,
     #[error("insufficient free disk space for a durable write")]
@@ -38,12 +46,14 @@ pub enum StoreError {
 impl StoreError {
     pub fn code(&self) -> ErrorCode {
         match self {
+            Self::Conflict => ErrorCode::Conflict,
+            Self::KeyConflict => ErrorCode::ConflictIdempotency,
             Self::NewerSchema => ErrorCode::SchemaReadOnly,
             Self::Unknown => ErrorCode::StorageOutcomeUnknown,
             Self::BackupCancelled | Self::DiskPressure => ErrorCode::Internal,
             Self::WriterActive => ErrorCode::Conflict,
-            Self::InvalidEvent
-            | Self::Json(_)
+            Self::InvalidEvent => ErrorCode::InvalidParams,
+            Self::Json(_)
             | Self::ForeignDatabase
             | Self::UnsupportedDirectory(_)
             | Self::Sqlite(_)
@@ -53,3 +63,14 @@ impl StoreError {
 }
 
 type Result<T> = std::result::Result<T, StoreError>;
+
+impl From<StoreError> for sei_types::error::SeiError {
+    fn from(e: StoreError) -> Self {
+        Self {
+            code: e.code(),
+            message: e.to_string(),
+            retryable: false,
+            details: None,
+        }
+    }
+}

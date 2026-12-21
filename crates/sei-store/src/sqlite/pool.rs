@@ -28,10 +28,11 @@ pub(super) fn private_file(path: &Path) -> Result<File> {
     Ok(options.open(path)?)
 }
 
+#[derive(Clone)]
 pub struct StorePool {
     pub(super) path: PathBuf,
-    pub(super) writer: super::writer::Writer,
-    readers: std::sync::Mutex<Vec<Connection>>,
+    pub(super) writer: std::sync::Arc<super::writer::Writer>,
+    readers: std::sync::Arc<std::sync::Mutex<Vec<Connection>>>,
 }
 
 impl StorePool {
@@ -87,12 +88,12 @@ impl StorePool {
         )?;
         Ok(Self {
             path,
-            writer,
+            writer: writer.into(),
             readers: Default::default(),
         })
     }
 
-    fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    pub(super) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.writer.health.check()?;
         let cached = self.readers.lock().unwrap().pop();
         let reader = match cached {

@@ -9,12 +9,13 @@ use crate::{
     id::{AgentId, EventId, GateId, PhysicalSessionId},
     schema::{ActorKind, DiaryChannel, GateStatus, TimelineEvent, TrustRole},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::num::{NonZeroU32, NonZeroU64};
 
 pub type StoreResult<T> = Result<T, SeiError>;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize)]
 pub struct ExpectedHead {
     pub agent_id: AgentId,
     pub head_segment_id: i64,
@@ -22,7 +23,7 @@ pub struct ExpectedHead {
     pub stream_seq: i64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct NewEvent {
     pub id: EventId,
     pub channel: DiaryChannel,
@@ -39,8 +40,14 @@ pub struct NewEvent {
     pub occurred_at: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub enum StorageWrite {
+    /// Stable identity for retriable control-only batches or an externally assigned request.
+    Request {
+        caller_key: String,
+        idempotency_key: String,
+    },
+
     Append {
         expected: ExpectedHead,
         events: Vec<NewEvent>,
@@ -50,6 +57,14 @@ pub enum StorageWrite {
         child_id: AgentId,
         through_stream_seq: i64,
     },
+    ArchiveWorkspace {
+        workspace_id: crate::id::WorkspaceId,
+    },
+    PairDevice(crate::schema::PairedDevice),
+    RevokeDevice {
+        device_id: crate::id::DeviceId,
+        reason: crate::schema::RevocationReason,
+    },
     ResolveGate {
         gate_id: GateId,
         expected: GateStatus,
@@ -57,25 +72,29 @@ pub enum StorageWrite {
         resolution: Value,
     },
     RenewLease {
-        step_id: String,
+        run_id: String,
+        step_name: String,
         expected_fencing_token: NonZeroU64,
         lease_owner: String,
         expires_at: String,
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct CommitReceipt {
     pub appended: Vec<EventId>,
 }
 
 pub trait ControlStore {
-    /// Each inner batch is atomic. Deliver one outcome per batch, in submission order,
-    /// after releasing its write lock. An unknown commit outcome stops further writes.
+    async fn checkout_active_refs(&self, id: crate::id::CheckoutId) -> StoreResult<u64>;
+
+    /// Each inner batch is atomic. Report confirmed outcomes in submission order after lock release.
+    /// On an unknown outcome, return an error with the first uncertain batch index in
+    /// `details.uncertain_batch`. Later batches have not been submitted.
     async fn commit(
         &self,
         batches: Vec<Vec<StorageWrite>>,
-        receive: impl FnMut(StoreResult<CommitReceipt>) + Send,
+        receive: impl FnMut(usize, StoreResult<CommitReceipt>) + Send,
     ) -> StoreResult<()>;
 }
 
@@ -86,14 +105,21 @@ pub struct ReadSegment {
     pub through_stream_seq: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct FrozenSegment {
+    pub agent_id: AgentId,
+    pub path_version: i64,
+    pub bounds: ReadSegment,
+}
+
 pub trait TimelineStore {
     /// Freeze the current path. Reading it later must not include newer appends.
-    async fn segments(&self, agent: AgentId) -> StoreResult<Vec<ReadSegment>>;
+    async fn segments(&self, agent: AgentId) -> StoreResult<Vec<FrozenSegment>>;
     /// Read after the cursor through the fixed upper bound, ending on a batch boundary.
     async fn read_page(
         &self,
         agent: AgentId,
-        segment: &ReadSegment,
+        segment: &FrozenSegment,
         after: u64,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<crate::schema::ReadEvent>>;
