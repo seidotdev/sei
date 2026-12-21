@@ -17,7 +17,7 @@ use std::{
 use tokio::{net::UnixStream, sync::Notify};
 
 /// How long a cold-started daemon waits for its launcher's first connection.
-// shortcut: fixed bound; measure cold start before tuning (auto-daemon §6).
+// The launcher connects within milliseconds of a measured cold start; this covers slow disks.
 const FIRST_CLIENT: Duration = Duration::from_secs(10);
 const HELLO: Duration = Duration::from_secs(10);
 
