@@ -1,5 +1,7 @@
 mod authorization;
 mod blob_fs;
+mod diary;
+pub use diary::DiaryCursor;
 mod group_commit;
 mod maintenance;
 mod migrate;

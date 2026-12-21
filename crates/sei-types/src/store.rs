@@ -185,7 +185,60 @@ pub struct FrozenSegment {
     pub bounds: ReadSegment,
 }
 
+/// The daemon derives these fields from the active invocation, outside model tool arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelDiaryReader {
+    pub bot: AgentId,
+    /// None for the Owner's private main conversation. A project-scoped invocation
+    /// cannot access an unscoped specialist conversation.
+    pub project: Option<crate::id::ProjectId>,
+    pub channel: DiaryChannel,
+    pub role: TrustRole,
+    pub patrol: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiaryQuery {
+    pub source: AgentId,
+    pub task: Option<crate::id::WorkItemId>,
+    pub subagent_key: Option<String>,
+    pub after_seq: Option<i64>,
+    pub before_seq: Option<i64>,
+    /// UTC bounds for the selected local calendar dates, inclusive start and exclusive end.
+    pub from_unix_seconds: Option<i64>,
+    pub until_unix_seconds: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DiaryEntry {
+    pub seq: i64,
+    pub id: EventId,
+    pub occurred_at: String,
+    pub kind: String,
+    pub channel: DiaryChannel,
+    pub acts_for_role: TrustRole,
+    pub actor_kind: ActorKind,
+    pub text: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug)]
+pub struct DiaryPage<C> {
+    pub entries: Vec<DiaryEntry>,
+    pub earlier: Option<C>,
+}
+
 pub trait TimelineStore {
+    type DiaryCursor;
+    /// Return authorized model-visible summaries, newest first.
+    async fn diary_page(
+        &self,
+        reader: &ModelDiaryReader,
+        query: &DiaryQuery,
+        cursor: Option<&Self::DiaryCursor>,
+        limit: NonZeroU32,
+    ) -> StoreResult<DiaryPage<Self::DiaryCursor>>;
+
     /// Freeze the current path. Reading it later must not include newer appends.
     async fn segments(&self, agent: AgentId) -> StoreResult<Vec<FrozenSegment>>;
     /// Read after the cursor through the fixed upper bound, ending on a batch boundary.

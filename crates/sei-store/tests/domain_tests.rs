@@ -1612,3 +1612,147 @@ fn handoff_rechecks_the_retained_batch_before_activation() {
         1
     );
 }
+
+#[test]
+fn model_diary_rechecks_reader_reset_and_current_project_on_every_page() {
+    use sei_store::TimelineStore;
+    use sei_types::store::{DiaryQuery, ModelDiaryReader};
+    let (_dir, pool, db) = setup();
+    db.execute_batch(
+        "INSERT INTO projects(id,canonical_key,kind,title,created_at,updated_at)
+        VALUES('prj_01ARZ3NDEKTSV4RRFFQ69G5FAV','p','folder','p','now','now');
+        UPDATE agents SET bot_role='specialist';
+        UPDATE agents SET bot_role='project_coordinator',project_id='prj_01ARZ3NDEKTSV4RRFFQ69G5FAV' WHERE head_segment_id=1;
+        INSERT INTO bot_projects SELECT id,'prj_01ARZ3NDEKTSV4RRFFQ69G5FAV','now' FROM agents WHERE bot_role='specialist';",
+    )
+    .unwrap();
+    let reader = ModelDiaryReader {
+        bot: A.parse().unwrap(),
+        project: Some("prj_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
+        channel: DiaryChannel::Cli,
+        role: TrustRole::Owner,
+        patrol: false,
+    };
+    let query = DiaryQuery {
+        source: reader.bot,
+        task: None,
+        subagent_key: None,
+        after_seq: None,
+        before_seq: None,
+        from_unix_seconds: None,
+        until_unix_seconds: None,
+    };
+    submit(&pool, vec![append(head(A, 1, 0), &[31, 32, 33, 34])]).unwrap();
+    let read = |reader, query, cursor| {
+        block_on(pool.diary_page(reader, query, cursor, std::num::NonZeroU32::MIN))
+    };
+    let first = read(&reader, &query, None).unwrap();
+    assert_eq!(first.entries[0].id, event(34).id);
+    assert_eq!(first.entries[0].text, "hello");
+    let cursor = first.earlier.as_ref().unwrap();
+    let other = ModelDiaryReader {
+        bot: B.parse().unwrap(),
+        ..reader
+    };
+    assert!(read(&other, &query, Some(cursor)).is_err());
+    let private = DiaryQuery {
+        source: other.bot,
+        ..query.clone()
+    };
+    assert!(read(&reader, &private, None).is_err());
+    assert!(read(&other, &private, Some(cursor)).is_err());
+    let external = ModelDiaryReader {
+        channel: DiaryChannel::Slack,
+        ..reader
+    };
+    assert!(read(&external, &query, None).is_err());
+    submit(&pool, vec![append(head(A, 1, 4), &[35])]).unwrap();
+    db.execute("UPDATE agents SET context_reset_seq=2 WHERE id=?", [A])
+        .unwrap();
+    let next = read(&reader, &query, Some(cursor)).unwrap();
+    assert_eq!(next.entries[0].id, event(33).id);
+    assert!(next.earlier.is_none());
+    db.execute(
+        "UPDATE timeline_events SET codec=254,payload_json='{}' WHERE id=?",
+        [event(33).id.to_string()],
+    )
+    .unwrap();
+    assert!(
+        read(&reader, &query, Some(cursor))
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let other_view = DiaryQuery {
+        before_seq: Some(3),
+        ..query.clone()
+    };
+    assert!(read(&reader, &other_view, Some(cursor)).is_err());
+    let later_dates = DiaryQuery {
+        from_unix_seconds: Some(1_798_156_800),
+        ..query.clone()
+    };
+    assert!(
+        read(&reader, &later_dates, None)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    // A project invocation cannot read a specialist's Space-wide private conversation.
+    assert!(read(&other, &private, None).is_err());
+    let own_conversation = ModelDiaryReader {
+        project: None,
+        ..other
+    };
+    assert!(read(&own_conversation, &private, None).is_ok());
+    db.execute("INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state)
+        VALUES('purge_outbox','host','pending-purge','purge','hash','pending')", []).unwrap();
+    assert!(read(&reader, &query, Some(cursor)).is_err());
+    db.execute(
+        "UPDATE rpc_idempotency_receipts SET state='completed' WHERE kind='purge_outbox'",
+        [],
+    )
+    .unwrap();
+    let mut large: Vec<_> = (100..108).map(event).collect();
+    for item in &mut large {
+        let EventContent::User(message) = &mut item.content else {
+            unreachable!()
+        };
+        message.content.text = "\t".repeat(1100);
+    }
+    submit(
+        &pool,
+        vec![StorageWrite::Append {
+            expected: head(A, 1, 5),
+            events: large,
+        }],
+    )
+    .unwrap();
+    let recent = DiaryQuery {
+        after_seq: Some(5),
+        ..query.clone()
+    };
+    let mut earlier = None;
+    let mut seen = Vec::new();
+    loop {
+        let page =
+            block_on(pool.diary_page(&reader, &recent, earlier.as_ref(), 32.try_into().unwrap()))
+                .unwrap();
+        assert!(serde_json::to_vec(&page.entries).unwrap().len() <= 16 * 1024);
+        assert!(page.entries.iter().all(|e| e.truncated
+            && e.acts_for_role == TrustRole::Owner
+            && e.channel == DiaryChannel::Cli));
+        seen.extend(page.entries.iter().map(|e| e.id));
+        earlier = page.earlier;
+        if earlier.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        seen,
+        (100..108).rev().map(|n| event(n).id).collect::<Vec<_>>()
+    );
+    db.execute("UPDATE projects SET archived_at='now'", [])
+        .unwrap();
+    assert!(read(&reader, &query, Some(cursor)).is_err());
+}

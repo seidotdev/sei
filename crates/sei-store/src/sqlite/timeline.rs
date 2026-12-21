@@ -97,6 +97,22 @@ pub(super) fn visible_segments(
 }
 
 impl TimelineStore for StorePool {
+    type DiaryCursor = super::DiaryCursor;
+
+    async fn diary_page(
+        &self,
+        reader: &sei_types::store::ModelDiaryReader,
+        query: &sei_types::store::DiaryQuery,
+        cursor: Option<&Self::DiaryCursor>,
+        limit: NonZeroU32,
+    ) -> StoreResult<sei_types::store::DiaryPage<Self::DiaryCursor>> {
+        let pool = self.clone();
+        let (reader, query, cursor) = (*reader, query.clone(), cursor.cloned());
+        blocking::unblock(move || super::diary::page(&pool, reader, query, cursor, limit))
+            .await
+            .map_err(Into::into)
+    }
+
     async fn segments(&self, agent: AgentId) -> StoreResult<Vec<FrozenSegment>> {
         let pool = self.clone();
         blocking::unblock(move || pool.read(|db| visible_segments(db, agent)))
