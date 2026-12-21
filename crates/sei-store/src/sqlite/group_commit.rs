@@ -368,10 +368,15 @@ fn apply_fresh(
             StorageWrite::Fork {
                 expected,
                 child_id,
+                from_segment_id,
                 through_stream_seq,
-            } => receipt
-                .forks
-                .push(segment::fork(tx, &expected, child_id, through_stream_seq)?),
+            } => receipt.forks.push(segment::fork(
+                tx,
+                &expected,
+                child_id,
+                from_segment_id,
+                through_stream_seq,
+            )?),
             StorageWrite::ArchiveWorkspace { workspace_id } => {
                 super::repos::workspace::archive(tx, workspace_id)?
             }

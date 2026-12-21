@@ -813,6 +813,7 @@ mod tests {
             StorageWrite::Fork {
                 expected,
                 child_id: child.parse().unwrap(),
+                from_segment_id: None,
                 through_stream_seq: 1,
             },
         ];

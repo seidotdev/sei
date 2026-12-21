@@ -1,5 +1,5 @@
 use super::{Result, StoreError};
-use rusqlite::Transaction;
+use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
     id::AgentId,
     store::{ExpectedHead, ForkResult},
@@ -43,6 +43,7 @@ pub(super) fn fork(
     tx: &Transaction<'_>,
     head: &ExpectedHead,
     child: AgentId,
+    from: Option<i64>,
     cut: i64,
 ) -> Result<ForkResult> {
     check_head(tx, head)?;
@@ -56,7 +57,20 @@ pub(super) fn fork(
     {
         return Err(StoreError::Conflict);
     }
-    if child == head.agent_id || cut < 0 || cut > head.stream_seq {
+    // The cut must lie on the parent's current path: in the head, or inside an ancestor's
+    // inherited range. The child then descends from the segment that really holds it.
+    let source = from.unwrap_or(head.head_segment_id);
+    let visible: Option<Option<i64>> = tx
+        .query_row(
+            "SELECT end_seq FROM segment_paths WHERE segment_id=? AND member_id=?",
+            (head.head_segment_id, source),
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(end) = visible else {
+        return Err(StoreError::Conflict);
+    };
+    if child == head.agent_id || cut < 0 || cut > end.unwrap_or(head.stream_seq) {
         return Err(StoreError::Conflict);
     }
     // Every inherited range must be complete, including ranges on older ancestors.
@@ -68,7 +82,7 @@ pub(super) fn fork(
                 (SELECT count(*) FROM timeline_events WHERE segment_id=p.member_id AND stream_seq<=p.last)<>p.last
                 OR (p.last>0 AND NOT EXISTS(SELECT 1 FROM timeline_events WHERE segment_id=p.member_id
                     AND stream_seq=p.last AND batch_end_stream_seq=p.last)))",
-        (head.head_segment_id, cut), |row| row.get(0),
+        (source, cut), |row| row.get(0),
     )?;
     if !complete {
         return Err(StoreError::Conflict);
@@ -89,12 +103,12 @@ pub(super) fn fork(
     let new: i64 = tx.query_row(
         "INSERT INTO segments(segment_uuid,parent_id,base_seq,created_at)
          VALUES(lower(hex(randomblob(16))),?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now')) RETURNING segment_id",
-        (head.head_segment_id, cut), |row| row.get(0),
+        (source, cut), |row| row.get(0),
     )?;
     tx.execute(
         "INSERT INTO segment_paths(segment_id,member_id,end_seq)
          SELECT ?1, member_id, coalesce(end_seq,?2) FROM segment_paths WHERE segment_id=?3",
-        (new, cut, head.head_segment_id),
+        (new, cut, source),
     )?;
     tx.execute(
         "INSERT INTO segment_paths(segment_id,member_id,end_seq) VALUES(?,?,NULL)",

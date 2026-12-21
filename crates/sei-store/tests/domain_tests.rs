@@ -142,6 +142,7 @@ fn fork_and_paging_freeze_whole_batches_without_copying_events() {
     let fork = |cut| StorageWrite::Fork {
         expected: head(A, 1, 2),
         child_id: child,
+        from_segment_id: None,
         through_stream_seq: cut,
     };
     assert!(submit(&pool, fork_batch(fork(1), 101)).is_err());
@@ -186,6 +187,7 @@ fn fork_and_paging_freeze_whole_batches_without_copying_events() {
             StorageWrite::Fork {
                 expected: at_child(1),
                 child_id: grandchild.parse().unwrap(),
+                from_segment_id: None,
                 through_stream_seq: 1,
             },
             103,
@@ -558,6 +560,7 @@ fn fork_rejects_a_gap_even_when_the_cut_is_a_complete_batch() {
     let fork = StorageWrite::Fork {
         expected: head(A, 1, 2),
         child_id: B.parse().unwrap(),
+        from_segment_id: None,
         through_stream_seq: 2,
     };
     let mut result = None;
@@ -631,6 +634,7 @@ fn mixed_fork_replay_uses_the_original_result_and_current_authority() {
             StorageWrite::Fork {
                 expected: head(A, 1, 1),
                 child_id: B.parse().unwrap(),
+                from_segment_id: None,
                 through_stream_seq: cut,
             },
         ]
@@ -2750,6 +2754,7 @@ fn a_pruned_session_root_cannot_be_read_as_empty_or_reused() {
                 StorageWrite::Fork {
                     expected: head(A, 1, 0),
                     child_id: agent,
+                    from_segment_id: None,
                     through_stream_seq: 0,
                 },
                 312
@@ -2781,6 +2786,7 @@ fn live_fork_protects_shared_hot_events_and_purge_hides_their_content() {
             StorageWrite::Fork {
                 expected: head(source, 3, 1),
                 child_id: child,
+                from_segment_id: None,
                 through_stream_seq: 1,
             },
             315,
@@ -3424,6 +3430,7 @@ mod purge {
                 StorageWrite::Fork {
                     expected: head(A, 1, 2),
                     child_id: B.parse().unwrap(),
+                    from_segment_id: None,
                     through_stream_seq: 2,
                 },
                 90,
@@ -3818,4 +3825,293 @@ mod purge {
         );
         assert!(object(&only_hex).exists());
     }
+}
+
+/// Provision an empty Bot root that a fork can attach.
+fn provision(db: &Connection, agent: &str) {
+    db.execute(
+        "INSERT INTO segments(segment_uuid,created_at) VALUES(?,'now')",
+        [agent],
+    )
+    .unwrap();
+    db.execute_batch(
+        "INSERT INTO segment_paths VALUES(last_insert_rowid(),last_insert_rowid(),NULL)",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO agents(id,kind,head_segment_id,title,model_config_json,created_at,updated_at)
+         VALUES(?,'bot',(SELECT max(segment_id) FROM segments),'child','{}','now','now')",
+        [agent],
+    )
+    .unwrap();
+}
+
+fn fork_at(
+    parent: ExpectedHead,
+    child: &str,
+    from: Option<i64>,
+    cut: i64,
+    op: usize,
+) -> Vec<StorageWrite> {
+    fork_batch(
+        StorageWrite::Fork {
+            expected: parent,
+            child_id: child.parse().unwrap(),
+            from_segment_id: from,
+            through_stream_seq: cut,
+        },
+        op,
+    )
+}
+
+/// Page through a frozen path one minimal page at a time. Each page ends on a batch tail.
+fn read_frozen(
+    pool: &StorePool,
+    agent: &str,
+    path: &[sei_types::store::FrozenSegment],
+    between_pages: &mut dyn FnMut(),
+) -> Vec<EventId> {
+    use sei_store::TimelineStore;
+    use sei_types::schema::ReadEvent;
+    let agent: AgentId = agent.parse().unwrap();
+    let mut ids = Vec::new();
+    for segment in path {
+        let mut after = 0;
+        loop {
+            let page =
+                block_on(pool.read_page(agent, segment, after, std::num::NonZeroU32::MIN)).unwrap();
+            let Some(ReadEvent::Current(last)) = page.last() else {
+                break;
+            };
+            assert_eq!(
+                last.batch_end_stream_seq, last.stream_seq,
+                "a page ends on a batch tail"
+            );
+            after = u64::try_from(last.stream_seq).unwrap();
+            for row in &page {
+                let ReadEvent::Current(e) = row else {
+                    panic!("expected a current envelope")
+                };
+                ids.push(e.id);
+            }
+            between_pages();
+        }
+    }
+    ids
+}
+
+fn read_all(pool: &StorePool, agent: &str) -> Vec<EventId> {
+    use sei_store::TimelineStore;
+    let path = block_on(pool.segments(agent.parse().unwrap())).unwrap();
+    read_frozen(pool, agent, &path, &mut || {})
+}
+
+fn ids(ns: &[usize]) -> Vec<EventId> {
+    ns.iter().map(|n| event(*n).id).collect()
+}
+
+#[test]
+fn three_forks_at_one_batch_tail_share_one_prefix_and_frozen_pages_skip_new_batches() {
+    use sei_store::TimelineStore;
+    let (_dir, pool, db) = setup();
+    let (c, d) = (
+        "agt_01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "agt_01ARZ3NDEKTSV4RRFFQ69G5FAY",
+    );
+    provision(&db, c);
+    provision(&db, d);
+    submit(&pool, vec![append(head(A, 1, 0), &[1, 2])]).unwrap();
+    submit(&pool, vec![append(head(A, 1, 2), &[3, 4])]).unwrap();
+    // A cut inside the second batch is rejected. Each fork records one fact on A's stream.
+    assert!(submit(&pool, fork_at(head(A, 1, 4), B, None, 3, 100)).is_err());
+    let mut tip = 4;
+    for (n, child) in [B, c, d].into_iter().enumerate() {
+        submit(&pool, fork_at(head(A, 1, tip), child, None, 4, 101 + n)).unwrap();
+        tip += 1;
+    }
+    // The prefix is stored once: the children own no copied rows.
+    let copied: i64 = db
+        .query_row(
+            "SELECT count(*) FROM timeline_events WHERE segment_id<>1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(copied, 0);
+    for (n, child) in [B, c, d].into_iter().enumerate() {
+        let segment = block_on(pool.segments(child.parse().unwrap())).unwrap()[1]
+            .bounds
+            .segment_id as i64;
+        let at = ExpectedHead {
+            path_version: 1,
+            ..head(child, segment, 0)
+        };
+        submit(&pool, vec![append(at, &[10 + n])]).unwrap();
+    }
+    for (n, child) in [B, c, d].into_iter().enumerate() {
+        assert_eq!(
+            read_all(&pool, child),
+            ids(&[1, 2, 3, 4, 10 + n]),
+            "{child}"
+        );
+    }
+
+    // A long read of B's frozen path never picks up batches committed between its pages.
+    let frozen = block_on(pool.segments(B.parse().unwrap())).unwrap();
+    let b_segment = frozen[1].bounds.segment_id as i64;
+    let mut next = 20;
+    let mut b_tip = 1;
+    let paged = read_frozen(&pool, B, &frozen, &mut || {
+        submit(&pool, vec![append(head(A, 1, tip), &[next, next + 1])]).unwrap();
+        tip += 2;
+        let at = ExpectedHead {
+            path_version: 1,
+            ..head(B, b_segment, b_tip)
+        };
+        submit(&pool, vec![append(at, &[next + 2])]).unwrap();
+        b_tip += 1;
+        next += 3;
+    });
+    assert_eq!(paged, ids(&[1, 2, 3, 4, 10]));
+}
+
+#[test]
+fn stale_writes_after_a_round_trip_are_rejected_and_reopen_matches_the_reference() {
+    let (dir, pool, db) = setup();
+    let (c, g) = (
+        "agt_01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "agt_01ARZ3NDEKTSV4RRFFQ69G5FAY",
+    );
+    provision(&db, c);
+    provision(&db, g);
+    submit(&pool, vec![append(head(A, 1, 0), &[1, 2])]).unwrap();
+    submit(&pool, vec![append(head(A, 1, 2), &[3, 4])]).unwrap();
+    submit(&pool, fork_at(head(A, 1, 4), B, None, 4, 100)).unwrap();
+    let b_segment = block_on(sei_store::TimelineStore::segments(
+        &pool,
+        B.parse().unwrap(),
+    ))
+    .unwrap()[1]
+        .bounds
+        .segment_id as i64;
+    let b = |seq| ExpectedHead {
+        path_version: 1,
+        ..head(B, b_segment, seq)
+    };
+    submit(&pool, vec![append(b(0), &[5])]).unwrap();
+    // A moves on past what B inherited.
+    submit(&pool, vec![append(head(A, 1, 5), &[6, 7])]).unwrap();
+
+    // Same event ids with different content are a key conflict, and change nothing.
+    let mut changed = event(5);
+    changed.trace_id = Some("other".into());
+    let conflict = submit(
+        &pool,
+        vec![StorageWrite::Append {
+            expected: b(0),
+            events: vec![changed],
+        }],
+    )
+    .unwrap_err();
+    assert_eq!(
+        conflict.code,
+        sei_types::error::ErrorCode::ConflictIdempotency
+    );
+
+    // T28: fork C from B's path at a batch tail inside A, B's ancestor.
+    assert!(
+        submit(&pool, fork_at(b(1), c, Some(1), 3, 101)).is_err(),
+        "mid-batch cut"
+    );
+    assert!(
+        submit(&pool, fork_at(b(1), c, Some(1), 7, 102)).is_err(),
+        "beyond B's view of A"
+    );
+    let fork = submit(&pool, fork_at(b(1), c, Some(1), 2, 103)).unwrap();
+    assert_eq!(fork.forks[0].source_segment, "one");
+    assert_eq!(fork.forks[0].through_stream_seq, 2);
+    assert_eq!(read_all(&pool, c), ids(&[1, 2]));
+
+    // T21: a grandchild of B at B's own tip, then appends on every level.
+    submit(&pool, fork_at(b(2), g, None, 2, 104)).unwrap();
+    submit(&pool, vec![append(head(A, 1, 7), &[8])]).unwrap();
+    submit(&pool, vec![append(b(3), &[9])]).unwrap();
+    let c_segment = block_on(sei_store::TimelineStore::segments(
+        &pool,
+        c.parse().unwrap(),
+    ))
+    .unwrap()[1]
+        .bounds
+        .segment_id as i64;
+    submit(
+        &pool,
+        vec![append(
+            ExpectedHead {
+                path_version: 1,
+                ..head(c, c_segment, 0)
+            },
+            &[11],
+        )],
+    )
+    .unwrap();
+
+    // T19: A→other→A returns to the same head, yet a write at the old path version hits nothing.
+    db.execute_batch(
+        "INSERT INTO segments(segment_uuid,created_at) VALUES('side','now');
+         INSERT INTO segment_paths VALUES(last_insert_rowid(),last_insert_rowid(),NULL);",
+    )
+    .unwrap();
+    let side: i64 = db
+        .query_row(
+            "SELECT segment_id FROM segments WHERE segment_uuid='side'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    for next in [side, 1] {
+        db.execute(
+            "UPDATE agents SET head_segment_id=?,path_version=path_version+1 WHERE id=?",
+            (next, A),
+        )
+        .unwrap();
+    }
+    assert!(submit(&pool, vec![append(head(A, 1, 8), &[12])]).is_err());
+    submit(
+        &pool,
+        vec![append(
+            ExpectedHead {
+                path_version: 2,
+                ..head(A, 1, 8)
+            },
+            &[12],
+        )],
+    )
+    .unwrap();
+
+    // Reopen and compare every path with the independently computed reference.
+    drop(pool);
+    let pool = StorePool::open(&dir.path().join("space")).unwrap();
+    let fact = |op: usize| event(op);
+    let reference = [
+        (A, vec![1, 2, 3, 4]),
+        (B, vec![1, 2, 3, 4, 5]),
+        (c, vec![1, 2, 11]),
+        (g, vec![1, 2, 3, 4, 5]),
+    ];
+    let a_tail = read_all(&pool, A);
+    assert_eq!(&a_tail[..4], ids(&reference[0].1).as_slice());
+    assert_eq!(
+        a_tail[4],
+        fact(100).id,
+        "fork fact follows the inherited tail"
+    );
+    assert_eq!(&a_tail[5..], ids(&[6, 7, 8, 12]).as_slice());
+    let b_all = read_all(&pool, B);
+    assert_eq!(&b_all[..5], ids(&reference[1].1).as_slice());
+    assert_eq!(&b_all[5..], [fact(103).id, fact(104).id, event(9).id]);
+    assert_eq!(read_all(&pool, c), ids(&reference[2].1));
+    // G was cut at B's position 2, which holds the fact of C's fork.
+    let mut g_reference = ids(&reference[3].1);
+    g_reference.push(fact(103).id);
+    assert_eq!(read_all(&pool, g), g_reference);
 }

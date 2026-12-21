@@ -176,6 +176,9 @@ pub enum StorageWrite {
     Fork {
         expected: ExpectedHead,
         child_id: AgentId,
+        /// A segment on the parent's visible path that holds the cut. `None` means the head segment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_segment_id: Option<i64>,
         through_stream_seq: i64,
     },
     ArchiveWorkspace {
