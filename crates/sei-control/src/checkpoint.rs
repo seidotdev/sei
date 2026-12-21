@@ -394,18 +394,27 @@ impl Checkpoints {
     }
 
     /// The baseline a series starts from, taken once before the agent's first turn here.
-    pub async fn baseline(&self, workspace: WorkspaceId, agent: AgentId) -> Result<(), SeiError> {
-        let started = self
+    /// Returns the series' first checkpoint, the start every later check is frozen against.
+    pub async fn baseline(
+        &self,
+        workspace: WorkspaceId,
+        agent: AgentId,
+    ) -> Result<sei_types::id::CheckpointId, SeiError> {
+        let first = self
             .store
             .checkpoints(workspace)
             .await?
-            .iter()
-            .any(|c| c.agent_id == agent);
-        if !started {
-            self.capture(workspace, agent, CheckpointKind::Baseline, None)
-                .await?;
-        }
-        Ok(())
+            .into_iter()
+            .filter(|c| c.agent_id == agent)
+            .min_by_key(|c| c.ordinal);
+        Ok(match first {
+            Some(c) => c.id,
+            None => {
+                self.capture(workspace, agent, CheckpointKind::Baseline, None)
+                    .await?
+                    .id
+            }
+        })
     }
 
     async fn blob(&self, digest: &str) -> io::Result<Vec<u8>> {

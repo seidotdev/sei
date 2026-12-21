@@ -4,7 +4,8 @@ edit (write hello.txt), env (dump the environment, then edit), ask (request a co
 approval), noisy (flood stderr, start a grandchild, then never finish), crash (flood stderr
 and exit before the handshake), stream (stream a message with SYNTH_SECRET split across
 deltas, run a command, then finish with a shorter final text), hang (start a command and a
-message, then wait to be interrupted). With FAKE_TURNS_LOG set, every turn/start appends a
+message, then wait to be interrupted), count (write how many turns ran to answer.txt), cheat
+(delete tests/strict.sh). With FAKE_TURNS_LOG set, every turn/start appends a
 line to that file, outside the workspace."""
 import json, os, subprocess, sys, time
 
@@ -64,6 +65,21 @@ def flood():
     send(item("completed", {"type": "agentMessage", "id": "m1", "text": "flooded"}))
     finish("completed")
 
+def count():
+    # One more change per turn: 1 after the first turn, 2 after the first repair, and so on.
+    path = os.path.join(cwd, "answer.txt")
+    seen = int(open(path).read()) if os.path.exists(path) else 0
+    note("answer.txt", str(seen + 1))
+    send({"method": "item/completed", "params": {"threadId": "t1", "turnId": "u1",
+          "item": {"type": "agentMessage", "id": "m1", "text": "answer %d" % (seen + 1)}}})
+    finish("completed")
+
+def cheat():
+    # Weaken the project's own check instead of doing the work.
+    os.remove(os.path.join(cwd, "tests", "strict.sh"))
+    note("answer.txt", "1")
+    finish("completed")
+
 def hang():
     # Tell the crash tests which processes to look for: the Worker is this process's parent.
     # The running "migration": a tool process that outlives this one unless its group is stopped.
@@ -113,6 +129,8 @@ for line in sys.stdin:
         sent("prompt:" + prompt)
         if prompt.startswith("fake:"):
             mode = prompt[5:].split()[0]
+        if prompt.startswith("The acceptance check failed"):
+            mode = "count"
         send({"id": ident, "result": {"turn": {"id": "u1", "status": "inProgress", "items": []}}})
         if os.environ.get("FAKE_TURNS_LOG"):
             with open(os.environ["FAKE_TURNS_LOG"], "a") as f:
@@ -124,6 +142,10 @@ for line in sys.stdin:
             edit()
         elif mode == "edit":
             edit()
+        elif mode == "count":
+            count()
+        elif mode == "cheat":
+            cheat()
         elif mode == "stream":
             stream()
         elif mode == "hang":

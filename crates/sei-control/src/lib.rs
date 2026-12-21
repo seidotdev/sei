@@ -4,5 +4,6 @@ pub mod daemon;
 pub(crate) mod live;
 pub mod project;
 pub mod trust;
-pub mod worker;
+mod verify;
+mod worker;
 pub mod workspace;

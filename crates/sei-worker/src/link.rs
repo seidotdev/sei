@@ -44,6 +44,9 @@ struct Activity {
     head: Head,
     #[serde(default)]
     capture: sei_types::event::CapturePolicy,
+    /// The acceptance check frozen before the first turn, run after this one completes.
+    #[serde(default)]
+    verify: Option<crate::verify::Check>,
 }
 
 /// Largest blob chunk per frame, well inside the link's frame limit.
@@ -142,6 +145,15 @@ where
 {
     let (reply_tx, replies) = mpsc::channel(4);
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let mut verify_cancel = cancel_rx.clone();
+    // A stop is turned into the cancel flag and never completes, so every phase can wait on it.
+    let stopper = cancel_tx.clone();
+    let stop = async move {
+        stop.await;
+        let _ = stopper.send(true);
+        std::future::pending::<()>().await
+    };
+    let mut stop = std::pin::pin!(stop);
     let link_closed = cancel_tx.clone();
     let reading = tokio::spawn(async move {
         while let Ok(Some(frame)) = frame::read(&mut reader).await {
@@ -164,8 +176,11 @@ where
         .map_err(io::Error::other)?;
     let before = snapshot(&activity.cwd);
     let cwd = activity.cwd.clone();
+    let check = activity.verify.clone();
+    // The approved variables are for the harness; the check gets none of them.
+    let check_env = clean_env(std::env::vars_os(), &[], &activity.run_marker);
     // The values of the approved variables are the secrets this turn must never show.
-    let redactor = Redactor::new(
+    let redactor: std::sync::Arc<Redactor> = Redactor::new(
         activity
             .pass_env
             .iter()
@@ -188,13 +203,13 @@ where
         // Nobody answers approvals over this link yet: anything not granted fails closed.
         policy: Policy::default(),
         capture: activity.capture,
-        redactor,
+        redactor: redactor.clone(),
         out,
     };
-    let cancelled = async move {
+    let cancelled = async {
         tokio::select! {
             _ = cancel_rx.wait_for(|c| *c) => {}
-            () = stop => {}
+            () = stop.as_mut() => {}
         }
     };
     let turn = codex::run_turn(spec, cancelled);
@@ -240,7 +255,45 @@ where
                 }
                 (Err(e), _) | (_, Err(e)) => outcome.workspace_check_error = Some(e.to_string()),
             }
-            json!({ "outcome": outcome })
+            let verification = match (&check, &outcome.end) {
+                (None, _) => None,
+                (Some(check), TurnEnd::Completed) => {
+                    // The daemon captures the code as it is now; that revision is what is judged.
+                    let captured = link
+                        .call("worker.candidate", json!({ "turn_id": outcome.turn_id }))
+                        .await;
+                    Some(match captured {
+                        Err(e) => crate::verify::Verification::not_run(
+                            crate::verify::Status::Unverified,
+                            e.map_or("the daemon closed the link".into(), |e| {
+                                format!("the candidate was not captured: {}", e.message)
+                            }),
+                        ),
+                        Ok(_) => {
+                            let started = async |pid: u32| {
+                                let _ = link.call("worker.process", json!({ "pid": pid })).await;
+                            };
+                            let cancel = async {
+                                tokio::select! {
+                                    _ = verify_cancel.wait_for(|c| *c) => {}
+                                    () = stop.as_mut() => {}
+                                }
+                            };
+                            crate::verify::run(check, &cwd, &check_env, &redactor, started, cancel)
+                                .await
+                        }
+                    })
+                }
+                (Some(_), TurnEnd::Cancelled) => Some(crate::verify::Verification::not_run(
+                    crate::verify::Status::Cancelled,
+                    "the turn was cancelled before the check ran",
+                )),
+                (Some(_), _) => Some(crate::verify::Verification::not_run(
+                    crate::verify::Status::Unverified,
+                    "the turn did not complete, so the check was not run",
+                )),
+            };
+            json!({ "outcome": outcome, "verification": verification })
         }
         Err(e) => json!({ "outcome": TurnOutcome {
             end: TurnEnd::Failed { reason: e.to_string() },

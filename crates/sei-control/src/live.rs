@@ -12,6 +12,10 @@ use tokio::sync::{broadcast, watch};
 /// Frames a slow subscriber may fall behind before it must resynchronize.
 const BACKLOG: usize = 1024;
 
+/// Tells subscribers that the host committed facts they should read from history. Never sent
+/// to a client.
+pub(crate) const COMMITTED: &str = "stream.committed";
+
 #[derive(Clone, Debug)]
 pub(crate) struct Frame {
     pub topic: &'static str,
@@ -73,6 +77,17 @@ impl Turn {
             topic: "agent.event",
             position,
             data,
+        });
+    }
+
+    /// The host itself committed facts between two turns of one request.
+    pub(crate) fn committed(&self) {
+        let _ = self.tx.send(Frame {
+            topic: COMMITTED,
+            position: Position::Live {
+                ephemeral: sei_types::envelope::Flag,
+            },
+            data: Value::Null,
         });
     }
 

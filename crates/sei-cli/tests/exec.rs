@@ -1455,3 +1455,283 @@ fn services_a_killed_daemon_left_running_are_stopped_by_the_next_daemon() {
         !service()
     });
 }
+
+/// Run one verified turn; returns the output, the JSON result and the turns Codex was sent.
+fn verified(
+    dir: &Path,
+    project: &str,
+    prompt: &str,
+    check: &str,
+    extra: &[&str],
+) -> (Output, serde_json::Value, Vec<String>) {
+    let log = dir.join(format!("turns-{}.log", fs::read_dir(dir).unwrap().count()));
+    let mut args = vec!["exec", "--project", project, "--verify", check];
+    for name in ["FAKE_CODEX", "FAKE_TURNS_LOG", "SYNTH_SECRET"] {
+        args.extend(["--pass-env", name]);
+    }
+    args.extend(extra);
+    args.push(prompt);
+    let out = command(dir, "edit", &args)
+        .env("FAKE_TURNS_LOG", &log)
+        .env("SYNTH_SECRET", SECRET)
+        .output()
+        .unwrap();
+    let result = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    (out, result, sent(&log))
+}
+
+#[test]
+fn exec_verify_repairs_on_failure_and_stops_at_repair_attempts_budget() {
+    let (dir, repo, project) = space();
+    allow(
+        dir.path(),
+        &project,
+        &["FAKE_CODEX", "FAKE_TURNS_LOG", "SYNTH_SECRET"],
+    );
+    let prompts = |sent: &[String]| sent.iter().filter(|s| s.starts_with("prompt:")).count();
+    let restart = || {
+        let _ = fs::remove_file(repo.join("answer.txt"));
+    };
+
+    // Checking only is the default: a failure is reported once and nothing is repaired.
+    let wants = |n: u8| format!("cat ../leak >&2; env > ../env; test $(cat answer.txt) = {n}");
+    fs::write(dir.path().join("leak"), format!("saw {SECRET} here\n")).unwrap();
+    let (out, result, sent) = verified(dir.path(), &project, "fake:count", &wants(2), &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("not verified (failed)"), "{stderr}");
+    assert_eq!(prompts(&sent), 1);
+    assert_eq!(result["outcome"]["end"]["status"], "completed");
+    let check = &result["verification"];
+    assert_eq!(
+        (&check["status"], &check["repairs"]),
+        (&"failed".into(), &0.into())
+    );
+    // The check runs without the harness's credentials, and what it prints is redacted.
+    let env = fs::read_to_string(dir.path().join("env")).unwrap();
+    assert!(
+        !env.contains("SYNTH_SECRET") && !env.contains("sk-must-not"),
+        "{env}"
+    );
+    assert!(
+        check["runs"][0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("saw [REDACTED]")
+    );
+    assert!(!stderr.contains("MARKER"));
+
+    // The second repair makes the original check pass.
+    restart();
+    let (out, result, sent) = verified(
+        dir.path(),
+        &project,
+        "fake:count",
+        &wants(3),
+        &["--repair-attempts", "3"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(prompts(&sent), 3);
+    assert_eq!(sent.iter().filter(|s| *s == "resume:t1").count(), 2);
+    assert!(sent.iter().all(|s| !s.contains("MARKER")), "{sent:?}");
+    let runs = result["verification"]["runs"].as_array().unwrap();
+    let statuses: Vec<_> = runs.iter().map(|r| r["status"].as_str().unwrap()).collect();
+    assert_eq!(statuses, ["failed", "failed", "passed"]);
+    // Every run is a separate fact about its own candidate, against one start and one check.
+    let (_, _, events) = session_stream(dir.path(), 1);
+    let facts: Vec<_> = events
+        .iter()
+        .map(|e| &e.1)
+        .filter(|p| p["scope"] == "verification")
+        .collect();
+    assert_eq!(facts.len(), 3);
+    let distinct = |f: &dyn Fn(usize) -> String| {
+        (0..3)
+            .map(f)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    };
+    assert_eq!(distinct(&|i| facts[i]["candidate_revision"].to_string()), 3);
+    assert_eq!(distinct(&|i| facts[i]["check_id"].to_string()), 1);
+    let start = |i: usize| facts[i]["content_blocks"][0]["start_revision"].to_string();
+    assert_eq!(distinct(&start), 1);
+    assert!(start(0).contains("cpk_"));
+    assert_eq!(facts[2]["outcome"], "succeeded");
+    assert_eq!(facts[0]["capture"]["source"], "verifier");
+
+    // The limit stops it, with the last failure as the result.
+    restart();
+    let (out, result, sent) = verified(
+        dir.path(),
+        &project,
+        "fake:count",
+        &wants(9),
+        &["--repair-attempts", "2"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(prompts(&sent), 3);
+    assert_eq!(result["verification"]["repairs"], 2);
+    assert_eq!(result["verification"]["status"], "failed");
+
+    // A limit without a check, or above three, is a usage error.
+    for args in [
+        &["--repair-attempts", "1"][..],
+        &["--verify", "true", "--repair-attempts", "4"],
+    ] {
+        let mut all = vec!["exec", "--project", &project];
+        all.extend(args);
+        all.push("x");
+        assert_eq!(sei(dir.path(), "edit", &all).status.code(), Some(2));
+    }
+    assert!(daemon_gone(dir.path()));
+}
+
+#[test]
+fn a_changed_check_or_a_withdrawn_approval_never_passes_or_repairs() {
+    let (dir, repo, project) = space();
+    let names = ["FAKE_CODEX", "FAKE_TURNS_LOG", "SYNTH_SECRET"];
+    allow(dir.path(), &project, &names);
+    fs::create_dir(repo.join("tests")).unwrap();
+    let strict = repo.join("tests/strict.sh");
+    fs::write(&strict, "exit 1\n").unwrap();
+    let two = &["--repair-attempts", "2"];
+
+    // Deleting an existing test would make this check pass; it is not run at all.
+    let check = "test ! -e tests/strict.sh && touch ../passed";
+    let (out, result, sent) = verified(dir.path(), &project, "fake:cheat", check, two);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(result["verification"]["status"], "unverified");
+    assert_eq!(
+        result["verification"]["runs"][0]["changed_files"][0],
+        "tests/strict.sh"
+    );
+    assert!(!dir.path().join("passed").exists());
+    assert_eq!(sent.iter().filter(|s| s.starts_with("prompt:")).count(), 1);
+
+    // A command that cannot run says nothing about the code.
+    let (_, result, sent) = verified(dir.path(), &project, "fake:count", "no-such-tool", two);
+    assert_eq!(result["verification"]["status"], "unverified");
+    assert_eq!(sent.iter().filter(|s| s.starts_with("prompt:")).count(), 1);
+
+    // A turn that did not complete is never checked.
+    let (out, result, _) = verified(dir.path(), &project, "fake:ask", "touch ../checked", two);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(result["verification"]["status"], "unverified");
+    assert!(!dir.path().join("checked").exists());
+
+    // The approval is read again before a repair: withdrawn meanwhile, nothing more is sent.
+    let log = dir.path().join("log");
+    let _resident = resident(dir.path(), &log);
+    let mut args = vec!["exec", "--project", &project, "--repair-attempts", "2"];
+    for name in names {
+        args.extend(["--pass-env", name]);
+    }
+    let gate = "touch ../checking; while [ ! -e ../go ]; do sleep 0.05; done; exit 1";
+    args.extend(["--verify", gate, "fake:count"]);
+    let child = command(dir.path(), "edit", &args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for("the check to start", || {
+        dir.path().join("checking").exists()
+    });
+    allow(dir.path(), &project, &["FAKE_CODEX"]);
+    fs::write(dir.path().join("go"), "").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["verification"]["repairs"], 0);
+    let stopped = result["verification"]["stopped"].as_str().unwrap();
+    assert!(stopped.contains("not approved"), "{stopped}");
+}
+
+#[test]
+fn a_follower_sees_every_check_and_repair_once_and_stop_ends_a_running_check() {
+    let (dir, repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("log");
+    let _resident = resident(dir.path(), &log);
+    let start = |check: &str| {
+        let args = [
+            "--bg",
+            "--json",
+            "--project",
+            &project,
+            "--pass-env",
+            "FAKE_TURNS_LOG",
+            "--verify",
+            check,
+            "--repair-attempts",
+            "1",
+            "fake:count",
+        ];
+        let out = sei(dir.path(), "edit", &args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let accepted: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        accepted["session"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let gated =
+        "touch ../checking; while [ ! -e ../go ]; do sleep 0.05; done; test $(cat answer.txt) = 2";
+    let session = start(gated);
+    wait_for("the check to start", || {
+        dir.path().join("checking").exists()
+    });
+    let mut follower = command(dir.path(), "edit", &["attach", &session])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let seen = watch_stdout(&mut follower);
+    wait_for("the history", || {
+        seen.lock().unwrap().contains("fake:count")
+    });
+    // Give the follower time to pass from history to the live turn.
+    std::thread::sleep(Duration::from_millis(300));
+    fs::write(dir.path().join("go"), "").unwrap();
+    assert!(follower.wait().unwrap().success());
+    let seen = seen.lock().unwrap().clone();
+    for once in [
+        "[check failed",
+        "> The acceptance check failed",
+        "[check succeeded",
+    ] {
+        assert_eq!(seen.matches(once).count(), 1, "{once}: {seen}");
+    }
+    assert_eq!(seen.matches("[turn succeeded").count(), 2, "{seen}");
+    assert_eq!(seen.matches("answer 1").count(), 1, "{seen}");
+    assert_eq!(seen.matches("answer 2").count(), 1, "{seen}");
+
+    // Stopping during a check ends its processes, records it as cancelled and repairs nothing.
+    fs::remove_file(repo.join("answer.txt")).unwrap();
+    let session = start("echo $$ > ../checkpid; sleep 300");
+    let pid = dir.path().join("checkpid");
+    wait_for("the check's process", || {
+        fs::read_to_string(&pid).is_ok_and(|p| p.ends_with('\n'))
+    });
+    let pid: i64 = fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+    assert!(
+        sei(dir.path(), "edit", &["stop", &session])
+            .status
+            .success()
+    );
+    wait_for("the check to be gone", || !alive(pid));
+    let (_, _, events) = session_stream(dir.path(), 1);
+    let last = &events.last().unwrap().1;
+    assert_eq!(
+        (&last["scope"], &last["outcome"]),
+        (&"verification".into(), &"cancelled".into())
+    );
+    assert_eq!(events.iter().filter(|e| e.0 == "message.user").count(), 1);
+}

@@ -35,7 +35,7 @@ pub(crate) type Workers = Arc<Mutex<HashSet<u32>>>;
 fn admit(method: &str) -> Result<(), SeiError> {
     match method {
         "worker.claim" | "worker.report" | "worker.events" | "worker.delta" | "worker.blob"
-        | "worker.process" => Ok(()),
+        | "worker.process" | "worker.candidate" => Ok(()),
         _ => Err(SeiError {
             code: ErrorCode::ScopeForbidden,
             message: format!("a Worker connection cannot call {method}"),
@@ -121,8 +121,12 @@ pub(crate) struct TurnHost<'a> {
     pub turn: Arc<crate::live::Turn>,
     blobs: HashMap<String, String>,
     uploaded: HashSet<String>,
-    /// The vendor's process group, stopped here if the Worker dies before it can.
+    /// The running process group, the vendor's or the check's, stopped here if the Worker
+    /// dies before it can.
     harness: Option<u32>,
+    checkpoints: Option<&'a crate::checkpoint::Checkpoints>,
+    /// The code the turn left, captured before its check ran.
+    pub candidate: Option<sei_types::id::CheckpointId>,
 }
 
 fn invalid(message: &str) -> SeiError {
@@ -139,6 +143,7 @@ impl<'a> TurnHost<'a> {
         store: &'a StorePool,
         session: &'a DelegatedSession,
         turn: Arc<crate::live::Turn>,
+        checkpoints: Option<&'a crate::checkpoint::Checkpoints>,
     ) -> Self {
         Self {
             store,
@@ -147,6 +152,8 @@ impl<'a> TurnHost<'a> {
             blobs: HashMap::new(),
             uploaded: HashSet::new(),
             harness: None,
+            checkpoints,
+            candidate: None,
         }
     }
 
@@ -169,6 +176,21 @@ impl<'a> TurnHost<'a> {
                 };
                 self.turn.delta(block, revision, offset, text);
                 Ok(json!({}))
+            }
+            "worker.candidate" => {
+                let checkpoints = self
+                    .checkpoints
+                    .ok_or_else(|| invalid("this turn has no check"))?;
+                let captured = checkpoints
+                    .capture(
+                        self.session.workspace_id,
+                        self.session.session_id,
+                        sei_types::schema::CheckpointKind::TurnEnd,
+                        params["turn_id"].as_str().map(str::to_owned),
+                    )
+                    .await?;
+                self.candidate = Some(captured.id);
+                Ok(json!({ "candidate_revision": captured.id }))
             }
             "worker.blob" => self.blob(&params).await,
             "worker.events" => self.events(&params).await,
@@ -356,6 +378,7 @@ pub(crate) fn settlement(report: Option<&Value>) -> TurnSettlement {
         turn_id: outcome
             .and_then(|o| o["turn_id"].as_str())
             .map(str::to_owned),
+        verification: None,
     }
 }
 
@@ -526,6 +549,7 @@ mod tests {
             title: "t".into(),
             provider: "codex".into(),
             prompt: "fix the build".into(),
+            verify: None,
         };
         let session = pool
             .delegate_session(&StoreCaller::Host, &delegation)
@@ -540,7 +564,7 @@ mod tests {
         let (pool, session) = delegated(&dir.path().join("space")).await;
         let turn = crate::live::Turn::new(session.session_id);
         let (mut frames, _) = turn.subscribe();
-        let mut host = TurnHost::new(&pool, &session, turn);
+        let mut host = TurnHost::new(&pool, &session, turn, None);
         // The turn's prompt is already on the stream.
         let start = pool.stream_head(session.session_id).await.unwrap();
         let head = json!({ "segment_id": start.head_segment_id,

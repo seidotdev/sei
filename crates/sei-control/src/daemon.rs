@@ -326,6 +326,7 @@ async fn exec_turn(
         tokio::select! {
             biased;
             frame = frames.recv() => match frame {
+                Ok(frame) if frame.topic == crate::live::COMMITTED => {}
                 Ok(frame) => {
                     if write_frame(&mut write, &id, frame).await.is_err() {
                         let _ = turn.cancel.send(true);
@@ -345,13 +346,17 @@ async fn exec_turn(
     }
     // Frames published before the result keep their order.
     while let Ok(frame) = frames.try_recv() {
-        if write_frame(&mut write, &id, frame).await.is_err() {
+        if frame.topic != crate::live::COMMITTED
+            && write_frame(&mut write, &id, frame).await.is_err()
+        {
             return false;
         }
     }
-    let outcome = turn.done.borrow().clone().expect("settled");
-    let result = outcome.map(|outcome| {
-        result["outcome"] = outcome;
+    let settled = turn.done.borrow().clone().expect("settled");
+    let result = settled.map(|settled| {
+        for (key, value) in settled.as_object().into_iter().flatten() {
+            result[key] = value.clone();
+        }
         result
     });
     reply(&mut write, id, result).await.is_ok()
@@ -381,6 +386,11 @@ struct Launch {
     env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     /// The turn's share of the checkout lock; a rollback waits for every turn to release it.
     hold: crate::checkpoint::TurnHold,
+    gate: Option<crate::verify::Gate>,
+    project: ProjectId,
+    cwd: String,
+    /// Names of the approved variables the turn was given.
+    requested: Vec<String>,
 }
 
 /// Start the turn in its own task. It holds a keep-alive slot until it is settled, and it
@@ -401,23 +411,78 @@ fn start_turn(shared: &Arc<Shared>, launch: Launch, turn: Arc<crate::live::Turn>
 
 async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::Turn>) {
     let Launch {
-        session,
-        activity,
-        env,
+        mut session,
+        mut activity,
+        mut env,
         hold,
+        mut gate,
+        project,
+        cwd,
+        requested,
     } = launch;
     // A series starts with a snapshot before the agent's first change here.
-    if let Err(e) = shared
+    let start = shared
         .checkpoints
         .baseline(session.workspace_id, session.session_id)
-        .await
-    {
-        eprintln!(
+        .await;
+    match (start, &mut gate) {
+        (Ok(start), Some(gate)) => gate.start = Some(start),
+        (Ok(_), None) => {}
+        (Err(e), _) => eprintln!(
             "sei: no baseline checkpoint for {}: {}",
             session.workspace_id, e.message
-        );
+        ),
     }
-    let mut host = crate::worker::TurnHost::new(&shared.store, &session, turn.clone());
+    let mut stopped = None;
+    let outcome = loop {
+        let outcome = one_turn(&shared, &session, activity, env, &turn, &mut gate).await;
+        let Some((attempt, prompt)) = gate.as_ref().and_then(|g| g.repair()) else {
+            break outcome;
+        };
+        if outcome.is_err() {
+            break outcome;
+        }
+        if *turn.cancel.borrow() {
+            stopped = Some("cancelled before the next repair".to_owned());
+            break outcome;
+        }
+        let next = repair(
+            &shared, &session, project, &cwd, &requested, attempt, &prompt, &gate,
+        );
+        match next.await {
+            Ok(next) => (session, activity, env) = next,
+            Err(e) => {
+                stopped = Some(e.message);
+                break outcome;
+            }
+        }
+        turn.committed();
+    };
+    drop(hold);
+    let result = outcome.map(|outcome| {
+        let mut result = json!({ "outcome": outcome });
+        if let Some(gate) = &gate {
+            result["verification"] = gate.result(stopped);
+        }
+        result
+    });
+    shared.live.lock().unwrap().remove(&session.session_id);
+    turn.done.send_replace(Some(result));
+    shared.update(|life| life.turns -= 1);
+}
+
+/// Run one turn in a Worker, settle it with its check in one transaction, and leave a
+/// checkpoint of the code.
+async fn one_turn(
+    shared: &Shared,
+    session: &sei_types::store::DelegatedSession,
+    activity: Value,
+    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    turn: &Arc<crate::live::Turn>,
+    gate: &mut Option<crate::verify::Gate>,
+) -> Result<Value, SeiError> {
+    let checkpoints = gate.is_some().then_some(&shared.checkpoints);
+    let mut host = crate::worker::TurnHost::new(&shared.store, session, turn.clone(), checkpoints);
     let report = crate::worker::run(
         activity,
         env,
@@ -426,37 +491,79 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
         turn.cancel.subscribe(),
     )
     .await;
+    let candidate = host.candidate;
+    let reported = report.as_ref().ok().and_then(Option::as_ref);
     // The host settles every turn exactly once, whether the Worker reported, failed or died.
-    let settlement = crate::worker::settlement(report.as_ref().ok().and_then(Option::as_ref));
+    let mut settlement = crate::worker::settlement(reported);
+    settlement.verification = gate.as_mut().map(|gate| {
+        gate.record(
+            reported,
+            candidate,
+            &session.physical_session_id.to_string(),
+        )
+    });
     let lost = settlement.outcome == sei_types::event::Outcome::Unknown;
     let finished = shared
         .store
-        .finish_session(&session, settlement.clone())
+        .finish_session(session, settlement.clone())
         .await;
-    if let Err(e) = shared
-        .checkpoints
-        .capture(
-            session.workspace_id,
-            session.session_id,
-            sei_types::schema::CheckpointKind::TurnEnd,
-            settlement.turn_id.clone(),
-        )
-        .await
+    if candidate.is_none()
+        && let Err(e) = shared
+            .checkpoints
+            .capture(
+                session.workspace_id,
+                session.session_id,
+                sei_types::schema::CheckpointKind::TurnEnd,
+                settlement.turn_id.clone(),
+            )
+            .await
     {
         eprintln!(
             "sei: no checkpoint after the turn in {}: {}",
             session.workspace_id, e.message
         );
     }
-    drop(hold);
-    let result = match (finished, report) {
-        (Err(e), _) | (_, Err(e)) => Err(e),
-        (Ok(()), Ok(_)) if lost => Err(error(ErrorCode::Internal, &settlement.reason)),
-        (Ok(()), Ok(report)) => Ok(report.map_or(Value::Null, |r| r["outcome"].clone())),
+    finished?;
+    let report = report?;
+    if lost {
+        return Err(error(ErrorCode::Internal, &settlement.reason));
+    }
+    Ok(report.map_or(Value::Null, |r| r["outcome"].clone()))
+}
+
+type NextTurn = (
+    sei_types::store::DelegatedSession,
+    Value,
+    Vec<(std::ffi::OsString, std::ffi::OsString)>,
+);
+
+/// Give the failed check's output back to the same Session. The project's approvals are read
+/// again, so one withdrawn since the last turn stops the repairs.
+#[allow(clippy::too_many_arguments)]
+async fn repair(
+    shared: &Shared,
+    session: &sei_types::store::DelegatedSession,
+    project: ProjectId,
+    cwd: &str,
+    requested: &[String],
+    attempt: usize,
+    prompt: &str,
+    gate: &Option<crate::verify::Gate>,
+) -> Result<NextTurn, SeiError> {
+    approved_env(shared, project, &json!({ "pass_env": requested })).await?;
+    let request = sei_types::store::SessionResumption {
+        idempotency_key: format!("{}/repair-{attempt}", session.physical_session_id),
+        session_id: session.session_id,
+        provider: "codex".into(),
+        prompt: Some(prompt.to_owned()),
+        author: sei_types::schema::ActorKind::System,
     };
-    shared.live.lock().unwrap().remove(&session.session_id);
-    turn.done.send_replace(Some(result));
-    shared.update(|life| life.turns -= 1);
+    let next = shared
+        .store
+        .resume_session(&StoreCaller::Host, &request)
+        .await?;
+    let (activity, env) = activity(shared, &next, cwd, prompt, requested, gate).await?;
+    Ok((next, activity, env))
 }
 
 /// Counts a keep-alive client out when its connection ends, however it ends.
@@ -514,7 +621,8 @@ async fn handle(
             let _ = turn.cancel.send(true);
             let mut done = turn.done.subscribe();
             let _ = done.wait_for(Option::is_some).await;
-            let outcome = done.borrow().clone().and_then(Result::ok);
+            let settled = done.borrow().clone().and_then(Result::ok);
+            let outcome = settled.map(|settled| settled["outcome"].clone());
             Ok(json!({ "session_id": session, "stopped": true, "outcome": outcome }))
         }
         "session.recent" => {
@@ -811,14 +919,14 @@ fn clean_prompt(prompt: &str, redactor: &Arc<sei_worker::stream::Redactor>) -> S
     redactor.all(prompt).text.trim().to_owned()
 }
 
-async fn launch(
+async fn activity(
     shared: &Shared,
-    session: sei_types::store::DelegatedSession,
+    session: &sei_types::store::DelegatedSession,
     cwd: &str,
     prompt: &str,
     requested: &[String],
-    hold: crate::checkpoint::TurnHold,
-) -> Result<Launch, SeiError> {
+    gate: &Option<crate::verify::Gate>,
+) -> Result<(Value, Vec<(std::ffi::OsString, std::ffi::OsString)>), SeiError> {
     // Read after acceptance: the turn's `message.user` is already on the stream.
     let head = shared.store.stream_head(session.session_id).await?;
     // Names travel over the link; the values only in the Worker's environment.
@@ -834,13 +942,9 @@ async fn launch(
         "head": { "segment_id": head.head_segment_id, "path_version": head.path_version,
                   "expected_end_seq": head.stream_seq },
         "capture": sei_types::event::CapturePolicy::default(),
+        "verify": gate.as_ref().map(|g| g.check()),
     });
-    Ok(Launch {
-        session,
-        activity,
-        env,
-        hold,
-    })
+    Ok((activity, env))
 }
 
 /// Accept one Codex turn on a new Session of the project's coordinator.
@@ -895,6 +999,7 @@ async fn accept_exec(
     };
     // Refused while a rollback is changing the checkout, before the input is accepted.
     let hold = shared.checkpoints.hold(workspace.checkout_id)?;
+    let gate = crate::verify::Gate::requested(params, &workspace.root_path, &redactor).await?;
     let session = shared
         .store
         .delegate_session(
@@ -905,6 +1010,7 @@ async fn accept_exec(
                 title,
                 provider: "codex".into(),
                 prompt: stored,
+                verify: gate.as_ref().map(crate::verify::Gate::request),
             },
         )
         .await?;
@@ -914,16 +1020,21 @@ async fn accept_exec(
         // A retry never runs or sends anything again; the original outcome is where it ran.
         return Ok((result, None));
     }
-    let launch = launch(
-        shared,
-        session,
-        &workspace.root_path,
-        prompt,
-        &requested,
-        hold,
-    )
-    .await?;
-    Ok((result, Some(launch)))
+    let cwd = workspace.root_path;
+    let (activity, env) = activity(shared, &session, &cwd, prompt, &requested, &gate).await?;
+    Ok((
+        result,
+        Some(Launch {
+            session,
+            activity,
+            env,
+            hold,
+            gate,
+            project,
+            cwd,
+            requested,
+        }),
+    ))
 }
 
 /// Accept another turn on an existing Session. Its prompt, if any, is sent only after the
@@ -968,6 +1079,7 @@ async fn accept_resume(
                 session_id: summary.session_id,
                 provider: "codex".into(),
                 prompt: stored,
+                author: sei_types::schema::ActorKind::User,
             },
         )
         .await
@@ -983,16 +1095,22 @@ async fn accept_resume(
     if !session.fresh {
         return Ok((result, None));
     }
-    let launch = launch(
-        shared,
-        session,
-        &workspace.root_path,
-        prompt,
-        &requested,
-        hold,
-    )
-    .await?;
-    Ok((result, Some(launch)))
+    let cwd = workspace.root_path;
+    let gate = None;
+    let (activity, env) = activity(shared, &session, &cwd, prompt, &requested, &gate).await?;
+    Ok((
+        result,
+        Some(Launch {
+            session,
+            activity,
+            env,
+            hold,
+            gate,
+            project,
+            cwd,
+            requested,
+        }),
+    ))
 }
 
 /// Resolve a Session by its full ID or its exact, unique name. An ambiguous name never
@@ -1116,6 +1234,12 @@ async fn attach(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, param
                 () = closed(&read) => return false,
             };
             match frame {
+                Ok(frame) if frame.topic == crate::live::COMMITTED => {
+                    last = match history(&mut write, shared, &id, session, last).await {
+                        Ok(last) => last,
+                        Err(e) => return reply(&mut write, id, Err(e)).await.is_ok(),
+                    };
+                }
                 Ok(frame) => {
                     if forward(&mut write, &id, frame, &mut last).await.is_err() {
                         return false;
@@ -1132,6 +1256,10 @@ async fn attach(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, param
             }
         }
         while let Ok(frame) = frames.try_recv() {
+            // The history read below covers this marker's facts and everything after them.
+            if frame.topic == crate::live::COMMITTED {
+                break;
+            }
             if forward(&mut write, &id, frame, &mut last).await.is_err() {
                 return false;
             }

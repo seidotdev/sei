@@ -9,3 +9,4 @@ pub mod loss;
 pub mod policy;
 pub mod process;
 pub mod stream;
+pub mod verify;

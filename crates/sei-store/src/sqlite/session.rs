@@ -92,6 +92,7 @@ fn prompt(
     agent: AgentId,
     physical: PhysicalSessionId,
     text: &str,
+    author: ActorKind,
 ) -> Result<EventId> {
     let event = NewEvent {
         id: new_id("evt_"),
@@ -103,7 +104,7 @@ fn prompt(
         trace_id: None,
         physical_session_id: Some(physical),
         raw_event_id: None,
-        actor_kind: ActorKind::User,
+        actor_kind: author,
         is_state_block: false,
         content: EventContent::User(Sourced {
             provenance: None,
@@ -132,10 +133,15 @@ fn delegate(
     {
         return Err(StoreError::InvalidEvent);
     }
-    let digest = canonical_content_sha256(&json!({
+    let mut request = json!({
         "workspace_id": req.workspace_id, "title": req.title, "provider": req.provider,
         "prompt": req.prompt,
-    }))?;
+    });
+    // Added only when asked for, so receipts written without a check keep their digest.
+    if let Some(verify) = &req.verify {
+        request["verify"] = verify.clone();
+    }
+    let digest = canonical_content_sha256(&request)?;
     if let Some(original) = replayed(tx, &caller_key, &req.idempotency_key, METHOD, &digest)? {
         return Ok(original);
     }
@@ -169,7 +175,7 @@ fn delegate(
          VALUES(?,?,1,?,?,'delivering',{NOW},{NOW})"),
         (physical.to_string(), session.to_string(), &req.provider, host),
     )?;
-    let prompt_event_id = Some(prompt(tx, session, physical, &req.prompt)?);
+    let prompt_event_id = Some(prompt(tx, session, physical, &req.prompt, ActorKind::User)?);
     let delegated = DelegatedSession {
         session_id: session,
         physical_session_id: physical,
@@ -234,7 +240,7 @@ fn resume(
         (physical.to_string(), req.session_id.to_string()),
     )?;
     let prompt_event_id = match &req.prompt {
-        Some(text) => Some(prompt(tx, req.session_id, physical, text)?),
+        Some(text) => Some(prompt(tx, req.session_id, physical, text, req.author)?),
         None => None,
     };
     let resumed = DelegatedSession {
@@ -381,7 +387,45 @@ fn finish(
         ),
         occurred_at: jiff::Timestamp::now().to_string(),
     };
-    append(tx, head(tx, session)?, vec![fact])?;
+    let settled = fact.id;
+    let mut facts = vec![fact];
+    if let Some(v) = &end.verification {
+        facts.push(NewEvent {
+            id: new_id("evt_"),
+            channel: DiaryChannel::Cli,
+            subagent_key: None,
+            acts_for_role: TrustRole::Owner,
+            turn_id: end.turn_id.clone(),
+            // The check judges the candidate this settled turn left behind.
+            causation_event_id: Some(settled),
+            trace_id: None,
+            physical_session_id: Some(physical),
+            raw_event_id: None,
+            actor_kind: ActorKind::System,
+            is_state_block: false,
+            content: EventContent::ExecutionObserved(
+                Observation {
+                    subject: Subject::Verification {
+                        candidate_revision: v.candidate_revision.clone(),
+                        check_id: v.check_id.clone(),
+                    },
+                    phase: Phase::Settled,
+                    capture: Capture {
+                        source: Source::Verifier,
+                        completeness: Completeness::Complete,
+                        losses: Vec::new(),
+                    },
+                    outcome: Some(v.outcome),
+                    reason: Some(v.reason.clone()),
+                    content_blocks: vec![v.detail.clone()],
+                }
+                .try_into()
+                .map_err(|_| StoreError::InvalidEvent)?,
+            ),
+            occurred_at: jiff::Timestamp::now().to_string(),
+        });
+    }
+    append(tx, head(tx, session)?, facts)?;
     // A cancelled or interrupted vendor thread can still be resumed; a lost or failed one cannot.
     let resumable = matches!(
         end.outcome,
@@ -414,6 +458,7 @@ fn reconcile(tx: &Transaction<'_>) -> Result<Vec<AgentId>> {
         reason: "the daemon stopped during the turn; nothing was run again".into(),
         native_thread_id: None,
         turn_id: None,
+        verification: None,
     };
     open.into_iter()
         .map(|(agent, physical)| {

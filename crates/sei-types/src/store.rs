@@ -577,6 +577,9 @@ pub struct SessionDelegation {
     pub provider: String,
     /// The user's whole input, already redacted. Committed once as the turn's `message.user`.
     pub prompt: String,
+    /// The acceptance check and repair limit asked for, part of what the key stands for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<serde_json::Value>,
 }
 
 /// Another turn on an existing delegated Session, continuing its vendor thread.
@@ -587,6 +590,8 @@ pub struct SessionResumption {
     pub provider: String,
     /// Redacted. `None` resumes without sending anything.
     pub prompt: Option<String>,
+    /// Who wrote the prompt: the user, or the system asking for a repair.
+    pub author: crate::schema::ActorKind,
 }
 
 /// One delegated Session as `sei agents` lists it.
@@ -628,6 +633,22 @@ pub struct TurnSettlement {
     pub native_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+    /// The frozen acceptance check run after the turn, written with the settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationFact>,
+}
+
+/// One run of a frozen check against one candidate revision.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VerificationFact {
+    /// The checkpoint the candidate was captured as after the turn.
+    pub candidate_revision: String,
+    /// The digest of the frozen check: the same for the first check and every repair.
+    pub check_id: String,
+    pub outcome: crate::event::Outcome,
+    pub reason: String,
+    /// Attempt number, frozen start, exit code, duration, redacted output, changed pins.
+    pub detail: serde_json::Value,
 }
 
 /// Delegated Sessions and their vendor sessions.

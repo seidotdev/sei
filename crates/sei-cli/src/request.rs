@@ -47,6 +47,8 @@ pub struct Request {
     pub workspace: Option<String>,
     #[arg(long = "pass-env", value_name = "NAME")]
     pub pass_env: Vec<String>,
+    #[command(flatten)]
+    pub verify: crate::Verify,
     pub prompt: Option<String>,
 }
 
@@ -90,6 +92,12 @@ pub async fn run(home: &Path, request: Request) -> Result<(), (u8, String)> {
         .map(|d| d.to_string_lossy().into_owned())
         .map_err(|e| (1, e.to_string()))?;
     let format = request.output_format.unwrap_or(Format::Text);
+    if request.verify.command.is_some() && (request.continue_ || request.resume.is_some()) {
+        return Err((
+            2,
+            "--verify applies to a new request, not to --continue or --resume".into(),
+        ));
+    }
     let mut connection = connect(home).await?;
     let target = match (&request.resume, request.continue_) {
         (Some(target), _) if target.is_empty() => {
@@ -137,6 +145,8 @@ pub async fn run(home: &Path, request: Request) -> Result<(), (u8, String)> {
     params["pass_env"] = json!(request.pass_env);
     params["cwd"] = json!(cwd);
     params["background"] = json!(request.background);
+    params["verify"] = json!(request.verify.command);
+    params["repair_attempts"] = json!(request.verify.repair_attempts);
     let key = crate::new_key();
     if request.background {
         let accepted = accept(&mut connection, home, method, params, key).await?;
@@ -367,6 +377,14 @@ impl Printer {
             }
             Some("execution.observed") => {
                 let p = &event["payload_json"];
+                if p["scope"] == "verification" {
+                    let _ = writeln!(
+                        out,
+                        "[check {}: {}]",
+                        p["outcome"].as_str().unwrap_or("?"),
+                        p["reason"].as_str().unwrap_or_default()
+                    );
+                }
                 if p["scope"] == "turn" {
                     let _ = writeln!(
                         out,

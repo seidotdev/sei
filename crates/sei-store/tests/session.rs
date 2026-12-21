@@ -52,6 +52,7 @@ fn open(space: &Path) -> (StorePool, DelegatedSession) {
             title: "t".into(),
             provider: "codex".into(),
             prompt: "fix the build".into(),
+            verify: None,
         },
     ))
     .unwrap();
@@ -163,6 +164,7 @@ fn event_batch_commit_rejects_stale_expected_end_seq_and_old_fencing_token() {
         reason: "test".into(),
         native_thread_id: Some("t1".into()),
         turn_id: Some("u1".into()),
+        verification: None,
     };
     block_on(pool.finish_session(&session, settled.clone())).unwrap();
     let after = block_on(pool.stream_head(session.session_id)).unwrap();

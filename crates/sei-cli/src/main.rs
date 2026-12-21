@@ -60,6 +60,8 @@ enum Command_ {
         /// Return once the turn is durably accepted, with its Session ID; it runs on.
         #[arg(long)]
         no_wait: bool,
+        #[command(flatten)]
+        verify: Verify,
         prompt: String,
     },
     /// List delegated Sessions and whether a turn is running in each.
@@ -92,6 +94,18 @@ enum Command_ {
     /// Run one Worker over stdin and stdout. Started by the daemon.
     #[command(hide = true)]
     Worker,
+}
+
+/// The acceptance check for a delegated turn.
+#[derive(clap::Args, Default)]
+pub struct Verify {
+    /// After the turn, run this command in the workspace; the exit code is 0 only if it passes.
+    #[arg(long = "verify", value_name = "COMMAND", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub command: Option<String>,
+    /// Let the same Session fix a failed check up to this many times. Without it, a failure
+    /// is only reported.
+    #[arg(long, value_name = "N", requires = "command", value_parser = clap::value_parser!(u8).range(0..=3))]
+    pub repair_attempts: Option<u8>,
 }
 
 #[derive(Subcommand)]
@@ -255,9 +269,10 @@ fn main() -> ExitCode {
                 workspace,
                 pass_env,
                 no_wait,
+                verify,
                 prompt,
             } => {
-                return exec(&home, project, workspace, pass_env, no_wait, prompt).await;
+                return exec(&home, project, workspace, pass_env, no_wait, verify, prompt).await;
             }
             Command_::Agents { json } => return agents(&home, json).await,
             Command_::Attach { target } => return follow(&home, &target, true).await,
@@ -282,6 +297,7 @@ fn main() -> ExitCode {
                     project: None,
                     workspace: None,
                     pass_env,
+                    verify: Verify::default(),
                     prompt: Some(prompt),
                 };
                 return request::run(&home, request).await;
@@ -328,10 +344,41 @@ fn finish(result: Result<(), (u8, String)>) -> ExitCode {
     }
 }
 
+/// A completed turn succeeds only when the check it was asked to pass did pass.
+fn verified(check: &serde_json::Value) -> Result<(), (u8, String)> {
+    let status = match check["status"].as_str() {
+        Some("passed") => return Ok(()),
+        None if check.is_null() => return Ok(()),
+        status => status.unwrap_or("unverified"),
+    };
+    let mut message = format!(
+        "not verified ({status}): {}",
+        check["reason"].as_str().unwrap_or_default()
+    );
+    let last = check["runs"].as_array().and_then(|runs| runs.last());
+    for path in last
+        .and_then(|run| run["changed_files"].as_array())
+        .into_iter()
+        .flatten()
+    {
+        message.push_str(&format!(
+            "\n  changed: {}",
+            path.as_str().unwrap_or_default()
+        ));
+    }
+    if let Some(output) = last.and_then(|run| run["output"].as_str()) {
+        message.push_str(&format!("\n{output}"));
+    }
+    if let Some(stopped) = check["stopped"].as_str() {
+        message.push_str(&format!("\nno further repair: {stopped}"));
+    }
+    Err((if status == "cancelled" { 130 } else { 1 }, message))
+}
+
 /// One exit contract for every way a turn is run: terminal, pipe or JSON.
 fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
     match result["outcome"]["end"]["status"].as_str() {
-        Some("completed") => Ok(()),
+        Some("completed") => verified(&result["verification"]),
         Some("blocked") => Err((
             3,
             "Codex asked for something not authorized; nobody can approve it here".into(),
@@ -404,6 +451,7 @@ async fn exec(
     workspace: Option<String>,
     pass_env: Vec<String>,
     no_wait: bool,
+    verify: Verify,
     prompt: String,
 ) -> Result<(), (u8, String)> {
     if project.is_none() == workspace.is_none() {
@@ -418,7 +466,8 @@ async fn exec(
         .map(|d| d.to_string_lossy().into_owned())
         .ok();
     let params = json!({ "project_id": project, "workspace_id": workspace, "prompt": prompt,
-        "pass_env": pass_env, "background": no_wait, "cwd": cwd });
+        "pass_env": pass_env, "background": no_wait, "cwd": cwd,
+        "verify": verify.command, "repair_attempts": verify.repair_attempts });
     if no_wait {
         // Acceptance only; the turn keeps the daemon up and runs on after this exits.
         let accepted = connection
