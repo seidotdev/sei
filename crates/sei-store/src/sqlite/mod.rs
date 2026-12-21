@@ -1,5 +1,6 @@
 mod authorization;
 mod blob_fs;
+mod cold;
 mod diary;
 mod dispatch;
 pub use diary::DiaryCursor;
@@ -31,6 +32,8 @@ pub enum StoreError {
     Reconcile,
     #[error("the visible branch requires a verified sealed history object")]
     SealedHistoryUnavailable,
+    #[error("sealed history failed verification")]
+    CorruptSeal,
     #[error("device authorization was revoked")]
     Revoked,
     #[error("access to this operation is no longer authorized")]
@@ -71,7 +74,7 @@ impl StoreError {
             Self::KeyConflict => ErrorCode::ConflictIdempotency,
             Self::NewerSchema => ErrorCode::SchemaReadOnly,
             Self::Unknown => ErrorCode::StorageOutcomeUnknown,
-            Self::BackupCancelled | Self::DiskPressure => ErrorCode::Internal,
+            Self::CorruptSeal | Self::BackupCancelled | Self::DiskPressure => ErrorCode::Internal,
             Self::WriterActive => ErrorCode::Conflict,
             Self::BudgetExceeded => ErrorCode::BudgetExceeded,
             Self::InvalidEvent => ErrorCode::InvalidParams,

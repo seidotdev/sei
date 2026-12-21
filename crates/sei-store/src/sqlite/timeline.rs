@@ -138,67 +138,75 @@ impl TimelineStore for StorePool {
         }
         let pool = self.clone();
         let segment = segment.clone();
-        blocking::unblock(move || pool.read(|db| {
-            let tx = db.unchecked_transaction()?;
-            let agent = agent.to_string();
+        blocking::unblock(move || {
             let bounds = segment.bounds;
             let id = i64::try_from(bounds.segment_id).map_err(|_| StoreError::InvalidEvent)?;
-            let end = i64::try_from(bounds.through_stream_seq).map_err(|_| StoreError::InvalidEvent)?;
-            let cursor = i64::try_from(after.max(bounds.after_stream_seq)).map_err(|_| StoreError::InvalidEvent)?;
-            let visible: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agents a JOIN segment_paths p ON p.segment_id=a.head_segment_id
-                 WHERE a.id=? AND a.path_version=? AND a.deleted_at IS NULL AND p.member_id=?
-                   AND (p.end_seq IS NULL OR p.end_seq>=?))",
-                (&agent, segment.path_version, id, end), |r| r.get(0),
-            )?;
-            if cursor > end || !visible {
-                return Err(StoreError::Conflict);
-            }
-            // The cursor itself must be a verified batch end. A strictly later hot cursor
-            // lets this page proceed without reading a previous archive.
-            let seal: Option<bool> = tx.query_row(
-                "SELECT max(purged_at IS NOT NULL) FROM session_seals
-                 WHERE segment_id=?1 AND last_stream_seq>=?2
-                   AND first_seq<=coalesce((SELECT seq FROM timeline_events
-                       WHERE segment_id=?1 AND stream_seq=?3),9223372036854775807)",
-                (id,cursor,end), |r|r.get(0),
-            )?;
-            match seal {
-                Some(true)=>return Err(StoreError::Forbidden),
-                Some(false)=>return Err(StoreError::SealedHistoryUnavailable),
-                None=>{}
-            }
-            for bound in [cursor, end] {
-                if bound == 0 { continue; }
-                let complete: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM timeline_events WHERE segment_id=? AND stream_seq=?
-                     AND batch_end_stream_seq=stream_seq)", (id, bound), |r| r.get(0),
-                )?;
-                if !complete { return Err(StoreError::Conflict); }
-            }
-            let page_end: Option<i64> = tx.query_row(
+            let end =
+                i64::try_from(bounds.through_stream_seq).map_err(|_| StoreError::InvalidEvent)?;
+            let cursor = i64::try_from(after.max(bounds.after_stream_seq))
+                .map_err(|_| StoreError::InvalidEvent)?;
+            let selection = super::cold::Selection::Page {
+                segment: id,
+                cursor,
+                end,
+                path_version: segment.path_version,
+            };
+            super::cold::read(&pool, agent, selection, |tx, _| {
+                page_rows(tx, agent, id, cursor, end, limit)
+            })
+        })
+        .await
+        .map_err(Into::into)
+    }
+}
+
+fn page_rows(
+    tx: &Transaction<'_>,
+    agent: AgentId,
+    id: i64,
+    cursor: i64,
+    end: i64,
+    limit: NonZeroU32,
+) -> Result<Vec<ReadEvent>> {
+    let agent = agent.to_string();
+    for bound in [cursor, end] {
+        if bound == 0 {
+            continue;
+        }
+        let complete: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM timeline_events WHERE segment_id=? AND stream_seq=?
+                     AND batch_end_stream_seq=stream_seq)",
+            (id, bound),
+            |r| r.get(0),
+        )?;
+        if !complete {
+            return Err(StoreError::Conflict);
+        }
+    }
+    let page_end: Option<i64> = tx.query_row(
                 "SELECT MAX(batch_end_stream_seq) FROM (
                     SELECT batch_end_stream_seq FROM timeline_events WHERE segment_id=? AND stream_seq>?
                     AND stream_seq<=? ORDER BY stream_seq LIMIT ?)",
                 (id, cursor, end, limit.get()), |r| r.get(0),
             )?;
-            let mut page = Vec::new();
-            if let Some(last) = page_end {
-                if last > end { return Err(StoreError::InvalidEvent); }
-                let mut query = tx.prepare_cached(
-                    "SELECT * FROM agent_events WHERE agent_id=? AND segment_id=? AND stream_seq>?
-                     AND stream_seq<=? ORDER BY stream_seq"
-                )?;
-                let mut rows = query.query((&agent, id, cursor, last))?;
-                while let Some(row) = rows.next()? { page.push(upcast::decode(row)?); }
-                if i64::try_from(page.len()).ok() != Some(last - cursor) {
-                    return Err(StoreError::InvalidEvent);
-                }
-            } else if cursor != end {
-                return Err(StoreError::InvalidEvent);
-            }
-            tx.commit()?;
-            Ok(page)
-        })).await.map_err(Into::into)
+    let mut page = Vec::new();
+    if let Some(last) = page_end {
+        if last > end {
+            return Err(StoreError::InvalidEvent);
+        }
+        let mut query = tx.prepare_cached(
+            "SELECT * FROM agent_events WHERE agent_id=? AND segment_id=? AND stream_seq>?
+                     AND stream_seq<=? ORDER BY stream_seq",
+        )?;
+        let mut rows = query.query((&agent, id, cursor, last))?;
+        while let Some(row) = rows.next()? {
+            page.push(upcast::decode(row)?);
+        }
+        if i64::try_from(page.len()).ok() != Some(last - cursor) {
+            return Err(StoreError::InvalidEvent);
+        }
+    } else if cursor != end {
+        return Err(StoreError::InvalidEvent);
     }
+    Ok(page)
 }

@@ -46,7 +46,7 @@ fn shard(home: &Path, name: &str, create: bool) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn read_verified(path: &Path, digest: &[u8; 32]) -> io::Result<Vec<u8>> {
+pub(super) fn open_private(path: &Path) -> io::Result<File> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() {
         return Err(io::Error::new(
@@ -74,8 +74,12 @@ fn read_verified(path: &Path, digest: &[u8; 32]) -> io::Result<Vec<u8>> {
             "invalid blob object",
         ));
     }
+    Ok(file)
+}
+
+fn read_verified(path: &Path, digest: &[u8; 32]) -> io::Result<Vec<u8>> {
     let mut content = Vec::new();
-    (&file).read_to_end(&mut content)?;
+    open_private(path)?.read_to_end(&mut content)?;
     if &<[u8; 32]>::from(Sha256::digest(&content)) != digest {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

@@ -1,5 +1,8 @@
+#[path = "fixtures/seal.rs"]
+mod seal;
 use futures_lite::future::block_on;
 use rusqlite::Connection;
+use seal::{create_delegated_session, register_pack};
 use sei_store::{ControlStore, sqlite::StorePool};
 use sei_types::{
     event::{EventContent, Message},
@@ -1777,18 +1780,6 @@ fn model_diary_rechecks_reader_reset_and_current_project_on_every_page() {
     assert!(read(&reader, &query, Some(cursor)).is_err());
 }
 
-fn create_delegated_session(db: &Connection, source: &str) {
-    db.execute_batch("INSERT INTO project_hosts(id,project_id,host_id,root_path,updated_at)
-          SELECT 'phs_p','prj_01ARZ3NDEKTSV4RRFFQ69G5FAV',id,'/','now' FROM hosts;
-        INSERT INTO checkouts(id,project_host_id,kind,root_path,created_at) VALUES('chk_p','phs_p','directory','/','now');
-        INSERT INTO workspaces(id,project_id,host_id,checkout_id,title,created_at,updated_at)
-          SELECT 'wks_p','prj_01ARZ3NDEKTSV4RRFFQ69G5FAV',id,'chk_p','w','now','now' FROM hosts;
-        INSERT INTO segments(segment_uuid,created_at) VALUES('delegated','now');
-        INSERT INTO segment_paths VALUES(3,3,NULL);").unwrap();
-    db.execute("INSERT INTO agents(id,kind,parent_agent_id,workspace_id,head_segment_id,title,model_config_json,created_at,updated_at)
-        VALUES(?,'session',?,'wks_p',3,'shared','{}','now','now')",(source, A)).unwrap();
-}
-
 #[test]
 fn diary_grants_isolate_tasks_sharing_a_session_and_turn() {
     use sei_store::TimelineStore;
@@ -1969,6 +1960,13 @@ fn diary_grants_isolate_tasks_sharing_a_session_and_turn() {
     let next = read(Some(cursor)).unwrap();
     assert_eq!(next.entries[0].id, event(3).id);
     assert!(next.earlier.is_none());
+    register_pack(&db, &dir.path().join("space"), "", true);
+    let cold = read(Some(cursor)).unwrap();
+    assert_eq!(
+        cold.entries.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [event(3).id]
+    );
+    assert!(cold.earlier.is_none());
     db.execute("DELETE FROM bot_projects WHERE bot_id=?", [A])
         .unwrap();
     assert!(read(Some(cursor)).is_err());
@@ -2702,6 +2700,7 @@ fn a_pruned_session_root_cannot_be_read_as_empty_or_reused() {
     let agent = source.parse().unwrap();
     create_delegated_session(&db, source);
     submit(&pool, vec![append(head(source, 3, 0), &[310])]).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
     catalog_first_session_event(&db);
     assert!(
         db.execute("DELETE FROM timeline_events WHERE segment_id=3", [])
@@ -2714,6 +2713,7 @@ fn a_pruned_session_root_cannot_be_read_as_empty_or_reused() {
             .unwrap(),
         1
     );
+    db.execute_batch("COMMIT").unwrap();
     assert_eq!(
         block_on(pool.segments(agent)).unwrap()[0]
             .bounds
@@ -2743,7 +2743,7 @@ fn a_pruned_session_root_cannot_be_read_as_empty_or_reused() {
 fn catalog_first_session_event(db: &Connection) {
     db.execute("INSERT INTO session_seals(seal_id,agent_id,segment_id,first_seq,last_seq,last_stream_seq,
         event_count,step_count,signal_count,blob_key,byte_len,sha256,title,outcome,usage_json,sealed_at)
-        SELECT 'sel_session',agent_id,segment_id,seq,seq,stream_seq,1,0,0,'missing-object',1,content_sha256,
+        SELECT 'sel_session',agent_id,segment_id,seq,seq,stream_seq,1,0,0,'seals/' || substr(content_sha256,1,2) || '/' || substr(content_sha256,3,2) || '/' || content_sha256 || '.zst',1,content_sha256,
                'archived','completed','{}','now' FROM timeline_events WHERE segment_id=3 AND stream_seq=1", []).unwrap();
 }
 
@@ -2777,7 +2777,10 @@ fn live_fork_protects_shared_hot_events_and_purge_hides_their_content() {
         )
         .is_err()
     );
-    assert!(pool.read_event(child, event(314).id).unwrap().is_some());
+    assert!(matches!(
+        pool.read_event(child, event(314).id),
+        Err(sei_store::sqlite::StoreError::SealedHistoryUnavailable)
+    ));
     db.execute("UPDATE session_seals SET title='',purged_at='now'", [])
         .unwrap();
     for reader in [agent, child] {
@@ -3135,6 +3138,7 @@ fn a_hot_suffix_remains_readable_beyond_an_unavailable_seal() {
     for (seq, id) in [(0, 401), (1, 402), (2, 403)] {
         submit(&pool, vec![append(head(source, 3, seq), &[id])]).unwrap();
     }
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
     catalog_first_session_event(&db);
     db.execute("UPDATE agents SET status='archived' WHERE id=?", [source])
         .unwrap();
@@ -3143,6 +3147,7 @@ fn a_hot_suffix_remains_readable_beyond_an_unavailable_seal() {
         [],
     )
     .unwrap();
+    db.execute_batch("COMMIT").unwrap();
     let path = block_on(pool.segments(agent)).unwrap();
     let read = |after| block_on(pool.read_page(agent, &path[0], after, std::num::NonZeroU32::MIN));
     assert_eq!(read(0).unwrap_err().code, ErrorCode::ResyncRequired);
@@ -3153,4 +3158,115 @@ fn a_hot_suffix_remains_readable_beyond_an_unavailable_seal() {
         .unwrap();
     assert_eq!(read(0).unwrap_err().code, ErrorCode::ScopeForbidden);
     assert_eq!(read(2).unwrap().len(), 1);
+}
+
+#[test]
+fn a_registered_cold_batch_remains_readable_after_pruning() {
+    use sei_store::TimelineStore;
+    let (dir, pool, db) = setup_with_projects();
+    let source = "agt_01ARZ3NDEKTSV4RRFFQ69G5FAX";
+    create_delegated_session(&db, source);
+    submit(&pool, vec![append(head(source, 3, 0), &[410, 411])]).unwrap();
+    let agent = source.parse().unwrap();
+    let path = register_pack(&db, &dir.path().join("space"), "", true);
+    let segments = block_on(pool.segments(agent)).unwrap();
+    let page = || block_on(pool.read_page(agent, &segments[0], 0, std::num::NonZeroU32::MIN));
+    assert_eq!(page().unwrap().len(), 2);
+    assert!(
+        matches!(pool.read_event(agent,event(411).id).unwrap(),Some(sei_types::schema::ReadEvent::Current(e)) if e.id==event(411).id)
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM timeline_events WHERE segment_id=3",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(
+        page().unwrap_err().code,
+        sei_types::error::ErrorCode::ResyncRequired
+    );
+}
+
+#[test]
+fn cold_reads_validate_the_entire_registered_batch_before_projection() {
+    use sei_store::TimelineStore;
+    use sei_types::error::ErrorCode;
+    let source = "agt_01ARZ3NDEKTSV4RRFFQ69G5FAX";
+    for (change, prune) in [
+        ("", false),
+        (
+            "UPDATE pack.timeline_events SET batch_request_sha256=zeroblob(32) WHERE stream_seq=1",
+            false,
+        ),
+        ("INSERT INTO pack.seal_header VALUES(1)", true),
+        ("PRAGMA pack.user_version=2", true),
+        (
+            "UPDATE pack.timeline_events SET batch_request_sha256=x'01' WHERE stream_seq=1",
+            true,
+        ),
+        (
+            "ALTER TABLE pack.timeline_events ADD COLUMN unexpected TEXT",
+            true,
+        ),
+        (
+            "UPDATE pack.timeline_events SET batch_end_stream_seq=3 WHERE stream_seq=1",
+            true,
+        ),
+        (
+            "UPDATE pack.timeline_events SET agent_id='other' WHERE stream_seq=2",
+            true,
+        ),
+        (
+            "UPDATE pack.timeline_events SET id=(SELECT id FROM main.timeline_events WHERE segment_id=1) WHERE stream_seq=1",
+            true,
+        ),
+    ] {
+        let (dir, pool, db) = setup_with_projects();
+        create_delegated_session(&db, source);
+        submit(&pool, vec![append(head(A, 1, 0), &[412])]).unwrap();
+        submit(&pool, vec![append(head(source, 3, 0), &[410, 411])]).unwrap();
+        let path = register_pack(&db, &dir.path().join("space"), change, prune);
+        let agent = source.parse().unwrap();
+        let segments = block_on(pool.segments(agent)).unwrap();
+        let read = || block_on(pool.read_page(agent, &segments[0], 0, std::num::NonZeroU32::MIN));
+        if !change.is_empty() {
+            assert!(read().is_err(), "{change}");
+            assert!(pool.read_event(agent, event(411).id).is_err(), "{change}");
+            continue;
+        }
+        let page = read().unwrap();
+        assert_eq!(page.len(), 2);
+        assert!(
+            matches!(&page[0],sei_types::schema::ReadEvent::Current(row) if row.id==event(410).id)
+        );
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(read().unwrap_err().code, ErrorCode::Internal);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(read().unwrap_err().code, ErrorCode::ResyncRequired);
+        db.execute("UPDATE session_seals SET title='',purged_at='now'", [])
+            .unwrap();
+        assert_eq!(read().unwrap_err().code, ErrorCode::ScopeForbidden);
+    }
+}
+
+#[test]
+fn a_newer_sealed_event_is_returned_opaque() {
+    let (dir, pool, db) = setup_with_projects();
+    let source = "agt_01ARZ3NDEKTSV4RRFFQ69G5FAX";
+    create_delegated_session(&db, source);
+    let id = event(413).id;
+    db.execute("INSERT INTO timeline_events(id,schema_version,segment_id,stream_seq,batch_end_stream_seq,agent_id,channel,acts_for_role,actor_kind,kind,payload_json,content_sha256,occurred_at)
+        VALUES(?,99,3,1,1,?,'cli','owner','system','future.kind','[1,2]','digest','now')",(id.to_string(),source)).unwrap();
+    register_pack(&db, &dir.path().join("space"), "", true);
+    let agent = source.parse().unwrap();
+    assert!(
+        matches!(pool.read_event(agent,id).unwrap(),Some(sei_types::schema::ReadEvent::Newer(json)) if json["payload_json"]==serde_json::json!([1,2]))
+    );
+    assert!(pool.require_writable_stream(agent).is_err());
 }

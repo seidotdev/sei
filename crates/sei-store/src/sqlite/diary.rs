@@ -43,10 +43,37 @@ pub(super) fn page(
     {
         return Err(StoreError::Forbidden);
     }
-    pool.read(|db| {
-        let tx = db.unchecked_transaction()?;
-        read_snapshot(&tx, store, reader, query, cursor, limit)
+    let selection = super::cold::Selection::Diary {
+        reader,
+        task: query.task,
+        path: cursor.as_ref().map(|c| c.path_version),
+    };
+    super::cold::read(pool, query.source, selection, |tx, sealed| {
+        read_snapshot(tx, store, reader, query, cursor, limit, sealed)
     })
+}
+
+pub(super) fn scope(
+    tx: &rusqlite::Transaction<'_>,
+    reader: ModelDiaryReader,
+    source: AgentId,
+    task: Option<sei_types::id::WorkItemId>,
+) -> Result<(i64, i64)> {
+    match (reader.bot == source, task) {
+        (true, None) => self_scope(tx, reader),
+        (false, Some(task_id)) => {
+            let grant = DiaryReadGrant {
+                source_session_id: source,
+                task_id,
+            };
+            let scope = task_scope(tx, reader.bot, reader.project, grant)?;
+            if !policy(tx, reader.bot)?.diary_read_grants.contains(&grant) {
+                return Err(StoreError::Forbidden);
+            }
+            Ok(scope)
+        }
+        _ => Err(StoreError::Forbidden),
+    }
 }
 
 fn read_snapshot(
@@ -56,29 +83,9 @@ fn read_snapshot(
     query: DiaryQuery,
     cursor: Option<DiaryCursor>,
     limit: NonZeroU32,
+    sealed: bool,
 ) -> Result<DiaryPage<DiaryCursor>> {
-    let frozen: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM rpc_idempotency_receipts WHERE kind='purge_outbox' AND state='pending')",
-        [], |row| row.get(0))?;
-    if frozen {
-        return Err(StoreError::Forbidden);
-    }
-    let (path_version, reset) = match (reader.bot == query.source, query.task) {
-        (true, None) => self_scope(tx, reader)?,
-        (false, Some(task_id)) => {
-            let grant = DiaryReadGrant {
-                source_session_id: query.source,
-                task_id,
-            };
-            let (path, reset) = task_scope(tx, reader.bot, reader.project, grant)?;
-            if !policy(tx, reader.bot)?.diary_read_grants.contains(&grant) {
-                return Err(StoreError::Forbidden);
-            }
-            (path, reset)
-        }
-        _ => return Err(StoreError::Forbidden),
-    };
-    super::segment::require_hot_history(tx, query.source)?;
+    let (path_version, reset) = scope(tx, reader, query.source, query.task)?;
     let source = query.source.to_string();
     if cursor
         .as_ref()
@@ -95,6 +102,11 @@ fn read_snapshot(
             "idx_timeline_root_events",
             "e.subagent_key IS NULL AND :subagent IS NULL",
         )
+    };
+    let index = if sealed {
+        String::new()
+    } else {
+        format!("INDEXED BY {index}")
     };
     // A dispatched input records the exact event ID. A turn or physical Session can span Tasks.
     let attribution = if query.task.is_some() {
@@ -114,7 +126,7 @@ fn read_snapshot(
                 WHEN 'tool.result' THEN CASE json_extract(e.payload_json,'$.is_error') WHEN 1 THEN 'failed' ELSE 'finished' END
                 ELSE substr(json_extract(e.payload_json,'$.text'),1,1025) END,
              e.channel,e.acts_for_role,e.actor_kind,e.stream_seq
-         FROM timeline_events e INDEXED BY {index}
+         FROM timeline_events e {index}
          WHERE e.segment_id=:segment AND e.stream_seq BETWEEN :first AND :end_seq AND e.agent_id=:source
            AND ({attribution}) AND NOT ({unconfirmed}) AND e.seq>:after AND (:before IS NULL OR e.seq<:before)
            AND e.codec=0 AND e.schema_version=1 AND {stream}

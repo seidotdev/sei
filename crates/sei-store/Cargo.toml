@@ -13,11 +13,12 @@ sha2.workspace = true
 fs2 = "0.4.3"
 serde.workspace = true
 serde_json.workspace = true
-rusqlite = { version = "0.41.1", features = ["bundled", "backup", "functions"] }
+rusqlite = { version = "0.41.1", features = ["bundled", "backup", "functions", "serialize"] }
 sei-types = { path = "../sei-types" }
 tempfile = "3"
 thiserror.workspace = true
 time = { workspace = true, features = ["parsing", "formatting"] }
+zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

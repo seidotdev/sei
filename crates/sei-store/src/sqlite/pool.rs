@@ -159,23 +159,13 @@ impl StorePool {
         agent: sei_types::id::AgentId,
         id: sei_types::id::EventId,
     ) -> Result<Option<sei_types::schema::ReadEvent>> {
-        self.read(|db| {
-            let tx = db.unchecked_transaction()?;
-            let mut query =
-                tx.prepare_cached("SELECT * FROM agent_events WHERE agent_id=? AND id=?")?;
+        super::cold::read(self, agent, super::cold::Selection::Event(id), |tx, _| {
+            let mut query = tx.prepare_cached(
+                "SELECT e.* FROM agent_events e JOIN agents a ON a.id=e.agent_id
+                WHERE a.id=? AND a.deleted_at IS NULL AND e.id=?",
+            )?;
             let mut rows = query.query((agent.to_string(), id.to_string()))?;
-            if let Some(row) = rows.next()? {
-                let purged = tx.prepare_cached(
-                    "SELECT 1 FROM session_seals WHERE segment_id=? AND ? BETWEEN first_seq AND last_seq
-                     AND purged_at IS NOT NULL LIMIT 1",
-                )?.exists((row.get::<_, i64>("segment_id")?, row.get::<_, i64>("seq")?))?;
-                if purged {
-                    return Err(StoreError::Forbidden);
-                }
-                return Ok(Some(super::upcast::decode(row)?));
-            }
-            super::segment::require_hot_history(&tx, agent)?;
-            Ok(None)
+            rows.next()?.map(super::upcast::decode).transpose()
         })
     }
 
