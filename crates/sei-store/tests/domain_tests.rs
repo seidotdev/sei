@@ -975,7 +975,7 @@ fn upgrading_the_previous_layout_preserves_history_and_rolls_back_failed_ddl() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            3
+            5
         );
         assert_eq!(
             db.query_row(
@@ -1122,7 +1122,7 @@ fn interim_inline_layout_keeps_the_original_proof_and_requires_its_guard() {
     assert_eq!(proof(), original);
     db.execute_batch(&guard).unwrap();
     let pool = StorePool::open(&space).unwrap();
-    assert_eq!(version(), 3);
+    assert_eq!(version(), 5);
     assert_eq!(submit(&pool, batch()).unwrap(), receipt);
     assert_eq!(proof(), original);
 }
@@ -2692,4 +2692,53 @@ fn settled_retry_cannot_pause_a_resumed_item_or_a_different_task() {
     );
     assert_eq!(status(next), "pending");
     assert_eq!(status(sibling), "pending");
+}
+
+#[test]
+fn a_pruned_session_root_cannot_be_read_as_empty_or_reused() {
+    use sei_store::TimelineStore;
+    let (_dir, pool, db) = setup_with_projects();
+    let source = "agt_01ARZ3NDEKTSV4RRFFQ69G5FAX";
+    let agent = source.parse().unwrap();
+    create_delegated_session(&db, source);
+    submit(&pool, vec![append(head(source, 3, 0), &[310])]).unwrap();
+    db.execute("INSERT INTO session_seals(seal_id,agent_id,segment_id,first_seq,last_seq,last_stream_seq,
+        event_count,step_count,signal_count,blob_key,byte_len,sha256,title,outcome,usage_json,sealed_at)
+        SELECT 'sel_session',agent_id,segment_id,seq,seq,stream_seq,1,0,0,'missing-object',1,content_sha256,
+               'archived','completed','{}','now' FROM timeline_events WHERE segment_id=3", []).unwrap();
+    assert!(
+        db.execute("DELETE FROM timeline_events WHERE segment_id=3", [])
+            .is_err()
+    );
+    db.execute("UPDATE agents SET status='archived' WHERE id=?", [source])
+        .unwrap();
+    assert_eq!(
+        db.execute("DELETE FROM timeline_events WHERE segment_id=3", [])
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        block_on(pool.segments(agent)).unwrap()[0]
+            .bounds
+            .through_stream_seq,
+        1
+    );
+    assert!(pool.read_event(agent, event(310).id).is_err());
+    assert!(pool.require_writable_stream(agent).is_err());
+    assert!(submit(&pool, vec![append(head(source, 3, 0), &[311])]).is_err());
+    assert!(
+        submit(
+            &pool,
+            fork_batch(
+                StorageWrite::Fork {
+                    expected: head(A, 1, 0),
+                    child_id: agent,
+                    through_stream_seq: 0,
+                },
+                312
+            )
+        )
+        .is_err()
+    );
+    submit(&pool, vec![append(head(B, 2, 0), &[313])]).unwrap();
 }

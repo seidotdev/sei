@@ -158,10 +158,15 @@ impl StorePool {
         id: sei_types::id::EventId,
     ) -> Result<Option<sei_types::schema::ReadEvent>> {
         self.read(|db| {
+            let tx = db.unchecked_transaction()?;
             let mut query =
-                db.prepare_cached("SELECT * FROM agent_events WHERE agent_id=? AND id=?")?;
+                tx.prepare_cached("SELECT * FROM agent_events WHERE agent_id=? AND id=?")?;
             let mut rows = query.query((agent.to_string(), id.to_string()))?;
-            rows.next()?.map(super::upcast::decode).transpose()
+            if let Some(row) = rows.next()? {
+                return Ok(Some(super::upcast::decode(row)?));
+            }
+            super::segment::require_hot_history(&tx, agent)?;
+            Ok(None)
         })
     }
 

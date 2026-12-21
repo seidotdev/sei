@@ -5,6 +5,21 @@ use sei_types::{
     store::{ExpectedHead, ForkResult},
 };
 
+/// The hot reader cannot verify an archived object's kinds or recover its event IDs.
+pub(super) fn require_hot_history(db: &rusqlite::Connection, agent: AgentId) -> Result<()> {
+    let sealed = db
+        .prepare_cached(
+            "SELECT 1 FROM agents a JOIN segment_paths p ON p.segment_id=a.head_segment_id
+         JOIN session_seals s ON s.segment_id=p.member_id
+         WHERE a.id=? AND (p.end_seq IS NULL OR p.end_seq>0) LIMIT 1",
+        )?
+        .exists([agent.to_string()])?;
+    if sealed {
+        return Err(StoreError::SealedHistoryUnavailable);
+    }
+    Ok(())
+}
+
 pub(super) fn check_head(tx: &Transaction<'_>, head: &ExpectedHead) -> Result<()> {
     let matches: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agents a JOIN segments s ON s.segment_id=a.head_segment_id

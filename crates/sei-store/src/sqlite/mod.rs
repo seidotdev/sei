@@ -27,6 +27,8 @@ pub enum StoreError {
     KeyConflict,
     #[error("insufficient durable evidence to repeat the operation; reconcile its outcome")]
     Reconcile,
+    #[error("the visible branch requires a verified sealed history object")]
+    SealedHistoryUnavailable,
     #[error("device authorization was revoked")]
     Revoked,
     #[error("access to this operation is no longer authorized")]
@@ -60,7 +62,7 @@ impl StoreError {
         match self {
             Self::Revoked => ErrorCode::DeviceRevoked,
             Self::Forbidden => ErrorCode::ScopeForbidden,
-            Self::Reconcile => ErrorCode::ResyncRequired,
+            Self::Reconcile | Self::SealedHistoryUnavailable => ErrorCode::ResyncRequired,
             Self::Conflict => ErrorCode::Conflict,
             Self::KeyConflict => ErrorCode::ConflictIdempotency,
             Self::NewerSchema => ErrorCode::SchemaReadOnly,

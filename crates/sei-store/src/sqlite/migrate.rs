@@ -5,10 +5,10 @@ use std::{fs, path::Path};
 
 pub(super) const INITIAL: &str = include_str!("../../migrations/0001_initial.sql");
 const APPLICATION: i64 = 0x53454931;
-const DATABASE_VERSION: i64 = 3;
+const DATABASE_VERSION: i64 = 5;
 const RUN_ENGINE: &str = include_str!("../../migrations/0002_run_engine.sql");
 
-fn upgrade_legacy(tx: &Transaction<'_>, version: i64) -> Result<()> {
+fn validate_and_upgrade(tx: &Transaction<'_>, version: i64) -> Result<()> {
     // Hash the persisted DDL only. Statistics, root page numbers and user data can change.
     let mut objects = tx.prepare(
         "SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name",
@@ -26,7 +26,14 @@ fn upgrade_legacy(tx: &Transaction<'_>, version: i64) -> Result<()> {
         }
         // Interim installations either created the proof inline or added it with ALTER TABLE.
         "f81597cdabcf7b1729b16b0fd00696749b95c0483c5d11813779029c35df6083"
-        | "3365ad21218e6988a1e10247e8a8c47ac1c72d73d36ce76dcb4e89e2370d530a" => {}
+        | "3365ad21218e6988a1e10247e8a8c47ac1c72d73d36ce76dcb4e89e2370d530a"
+            if version == 1 || version == 2 => {}
+        "7c75acca6f465a0707cff431f9a84680a9e0629dd75c8b320a7e8ccae603c6ad"
+        | "ee770836d6b7a227c9f8a1c52f1a26b708006dcef22db440d94a230b89bc4cc9"
+            if version == 3 => {}
+        "77c4b168bebc8859b888acfefff4644627f991509661001b4a0be71419c9b860"
+        | "1c9b92878c54a29a2e1554337e98ca5dc231091a983efeff2cede12faab0e25b"
+            if version == 4 => {}
         _ => return Err(StoreError::ForeignDatabase),
     }
     Ok(())
@@ -171,9 +178,18 @@ fn install_schema(db: &mut Connection, version: i64) -> Result<()> {
     if version == 0 {
         tx.execute_batch(INITIAL)?;
     } else {
-        upgrade_legacy(&tx, version)?;
+        validate_and_upgrade(&tx, version)?;
     }
-    tx.execute_batch(RUN_ENGINE)?;
+    if version < 3 {
+        tx.execute_batch(RUN_ENGINE)?;
+    }
+    if version < 4 {
+        tx.execute_batch(include_str!("../../migrations/0003_session_seals.sql"))?;
+    }
+    tx.execute_batch(include_str!("../../migrations/0004_governance_ledgers.sql"))?;
+    if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err(StoreError::ForeignDatabase);
+    }
     tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -200,6 +216,68 @@ fn check_sidecars(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrading_seal_and_governance_layouts_preserves_the_deletion_boundary() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(INITIAL).unwrap();
+        db.execute_batch(RUN_ENGINE).unwrap();
+        db.execute_batch(include_str!("../../tests/fixtures/legacy_append.sql"))
+            .unwrap();
+        db.pragma_update(None, "user_version", 3).unwrap();
+        db.commit_hook(Some(|| true)).unwrap();
+        assert!(install_schema(&mut db, 3).is_err());
+        db.commit_hook(None::<fn() -> bool>).unwrap();
+        assert!(db.prepare("SELECT id FROM effect_receipts").is_err());
+        assert!(db.prepare("SELECT seal_id FROM session_seals").is_err());
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        assert!(db.execute("DELETE FROM timeline_events", []).is_err());
+
+        db.execute_batch(include_str!("../../migrations/0003_session_seals.sql"))
+            .unwrap();
+        db.pragma_update(None, "user_version", 4).unwrap();
+        // A catalog entry already present when the governance migration starts.
+        db.execute("INSERT INTO session_seals(seal_id,agent_id,segment_id,first_seq,last_seq,last_stream_seq,
+            event_count,step_count,signal_count,blob_key,byte_len,sha256,title,outcome,usage_json,sealed_at)
+            SELECT 'sel_fixture',agent_id,segment_id,seq,seq,stream_seq,1,0,0,'fixture',1,content_sha256,'fixture','completed','{}','now'
+            FROM timeline_events",[]).unwrap();
+        db.commit_hook(Some(|| true)).unwrap();
+        assert!(install_schema(&mut db, 4).is_err());
+        db.commit_hook(None::<fn() -> bool>).unwrap();
+        assert!(db.prepare("SELECT id FROM effect_receipts").is_err());
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+        install_schema(&mut db, 4).unwrap();
+        assert!(
+            db.execute("UPDATE session_seals SET last_seq=2", [])
+                .is_err()
+        );
+        assert!(db.execute("DELETE FROM session_seals", []).is_err());
+        db.execute("INSERT INTO timeline_events(id,segment_id,stream_seq,batch_end_stream_seq,agent_id,channel,acts_for_role,actor_kind,kind,payload_json,content_sha256,occurred_at)
+            SELECT 'evt_outside',segment_id,2,2,agent_id,channel,acts_for_role,actor_kind,kind,payload_json,content_sha256,occurred_at FROM timeline_events WHERE seq=1",[]).unwrap();
+        assert!(
+            db.execute("DELETE FROM timeline_events WHERE seq=2", [])
+                .is_err()
+        );
+        // An old catalog entry over a Bot's segment cannot retire permanent history.
+        assert!(
+            db.execute("DELETE FROM timeline_events WHERE seq=1", [])
+                .is_err()
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM timeline_events", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+    }
 
     #[test]
     fn grant_upgrade_is_atomic_and_preserves_legacy_policy_bytes() {
@@ -232,7 +310,7 @@ mod tests {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            3
+            5
         );
     }
 

@@ -7,6 +7,7 @@ use sei_types::{
 use serde_json::{Map, Value};
 
 pub(super) fn require_writable(db: &Connection, agent: AgentId) -> Result<()> {
+    super::segment::require_hot_history(db, agent)?;
     let mut kinds = db
         .prepare_cached("SELECT DISTINCT kind,schema_version FROM agent_events WHERE agent_id=?")?;
     let mut rows = kinds.query([agent.to_string()])?;
@@ -22,6 +23,7 @@ pub(super) fn require_writable(db: &Connection, agent: AgentId) -> Result<()> {
 /// Cache only contiguous, immutable positions. A rollback also rolls back the checked prefix.
 /// Each fork checks its own visible upper bound, including a cut before an unknown event.
 pub(super) fn fence_writer(tx: &rusqlite::Transaction<'_>, agent: AgentId) -> Result<()> {
+    super::segment::require_hot_history(tx, agent)?;
     let mut path = tx.prepare_cached("SELECT p.member_id,coalesce(p.end_seq,
         (SELECT max(stream_seq) FROM timeline_events WHERE segment_id=p.member_id),0),coalesce(c.through_seq,0)
         FROM agents a JOIN segment_paths p ON p.segment_id=a.head_segment_id

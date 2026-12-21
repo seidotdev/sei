@@ -81,7 +81,8 @@ pub(super) fn visible_segments(
 ) -> Result<Vec<FrozenSegment>> {
     let mut query = db.prepare_cached(
         "SELECT a.path_version, p.member_id, coalesce(p.end_seq,
-                    (SELECT max(stream_seq) FROM timeline_events WHERE segment_id=p.member_id),0)
+                    max(coalesce((SELECT max(stream_seq) FROM timeline_events WHERE segment_id=p.member_id),0),
+                        coalesce((SELECT max(last_stream_seq) FROM session_seals WHERE segment_id=p.member_id),0)))
                  FROM agents a JOIN segment_paths p ON p.segment_id=a.head_segment_id
                  WHERE a.id=? AND a.deleted_at IS NULL ORDER BY p.member_id",
     )?;
@@ -139,6 +140,7 @@ impl TimelineStore for StorePool {
         let segment = segment.clone();
         blocking::unblock(move || pool.read(|db| {
             let tx = db.unchecked_transaction()?;
+            super::segment::require_hot_history(&tx, agent)?;
             let agent = agent.to_string();
             let bounds = segment.bounds;
             let id = i64::try_from(bounds.segment_id).map_err(|_| StoreError::InvalidEvent)?;

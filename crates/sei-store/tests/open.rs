@@ -414,3 +414,62 @@ fn assert_check_rejected(result: rusqlite::Result<usize>) {
         other => panic!("expected the subagent key constraint, got {other}"),
     }
 }
+
+#[test]
+fn upgrading_a_populated_run_database_installs_seals_and_effect_constraints() {
+    let root = tempfile::tempdir().unwrap();
+    let space = root.path().join("space");
+    fs::create_dir(&space).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&space, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = space.join("sei.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("../migrations/0001_initial.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../migrations/0002_run_engine.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("fixtures/legacy_append.sql"))
+        .unwrap();
+    db.execute_batch("PRAGMA application_id=0x53454931; PRAGMA user_version=3;")
+        .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let _store = StorePool::open(&space).unwrap();
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM session_seals", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM effect_receipts", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0
+        );
+        assert!(db.execute("DELETE FROM timeline_events", []).is_err());
+        assert_eq!(
+            db.query_row("SELECT payload_json FROM timeline_events", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            r#"{"content_blocks":[],"text":"hello"}"#
+        );
+    }
+}

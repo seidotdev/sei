@@ -74,6 +74,12 @@ def main():
     run_schema = migration.with_name("0002_run_engine.sql")
     if hashlib.sha256(run_schema.read_bytes()).hexdigest() != "cebdd297bb9a273940b38b86676434930e764d9a2b34d563cf6fa668fe49cdb8":
         sys.exit("the write-budget baseline requires its recorded Run migration")
+    for name, expected in {
+        "0003_session_seals.sql": "dd1a953b2de352d421979e32418672c88ecf7410f0fb9abf4c3bbb05b65170fd",
+        "0004_governance_ledgers.sql": "967f1aa67a2b01b5a34254dca65df55ec272ee066e708c95f43e903e41a365be",
+    }.items():
+        if hashlib.sha256(migration.with_name(name).read_bytes()).hexdigest() != expected:
+            sys.exit(f"the write-budget baseline requires its recorded {name}")
     environment = dict(os.environ, LIBSQLITE3_FLAGS="SQLITE_FORCE_OS_TRACE SQLITE_DEBUG_OS_TRACE=1")
     with subprocess.Popen(COMMAND, stdout=subprocess.PIPE, text=True, env=environment) as run:
         try:

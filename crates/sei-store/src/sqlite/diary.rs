@@ -78,6 +78,7 @@ fn read_snapshot(
         }
         _ => return Err(StoreError::Forbidden),
     };
+    super::segment::require_hot_history(tx, query.source)?;
     let source = query.source.to_string();
     if cursor
         .as_ref()
