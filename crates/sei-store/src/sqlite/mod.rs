@@ -1,6 +1,7 @@
 mod authorization;
 mod blob_fs;
 mod diary;
+mod dispatch;
 pub use diary::DiaryCursor;
 mod group_commit;
 mod maintenance;
@@ -8,6 +9,7 @@ mod migrate;
 mod replay;
 mod repos;
 mod segment;
+mod settlement;
 mod timeline;
 pub use maintenance::WalStatus;
 mod pool;

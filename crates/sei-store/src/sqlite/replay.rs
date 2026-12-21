@@ -100,6 +100,9 @@ pub(super) fn reserved_fact(e: &NewEvent, mixed: bool) -> bool {
         | EventContent::GateResolved(f)
         | EventContent::ContextReset(f)
         | EventContent::Checkpoint(f) => f,
+        EventContent::ExecutionObserved(o) => {
+            return o.observation().phase == sei_types::event::Phase::DispatchIntent;
+        }
         _ => return false,
     };
     // Only the transaction writer emits the terminal host fact in a mixed batch.
@@ -150,17 +153,32 @@ pub(super) struct StoredProof {
 
 impl StoredHandoff {
     pub(super) fn decode(json: &str, hash: &str, id: &str) -> Result<Self> {
-        let payload: serde_json::Value =
-            serde_json::from_str(json).map_err(|_| StoreError::Reconcile)?;
-        if canonical_content_sha256(&payload)? != hash {
-            return Err(StoreError::Reconcile);
-        }
-        let stored: Self = serde_json::from_str(json).map_err(|_| StoreError::Reconcile)?;
-        // Only the writer creates this format. A nested decoder must not discard extra fields.
-        if serde_json::to_value(&stored)? != payload {
-            return Err(StoreError::Reconcile);
-        }
-        let proof = &stored.store_operation;
+        let stored: Self = checked_payload(json, hash)?;
+        stored.store_operation.validate(id)?;
+        Ok(stored)
+    }
+}
+
+pub(super) fn checked_payload<T: serde::de::DeserializeOwned + serde::Serialize>(
+    json: &str,
+    hash: &str,
+) -> Result<T> {
+    let payload: serde_json::Value =
+        serde_json::from_str(json).map_err(|_| StoreError::Reconcile)?;
+    if canonical_content_sha256(&payload)? != hash {
+        return Err(StoreError::Reconcile);
+    }
+    let stored: T = serde_json::from_str(json).map_err(|_| StoreError::Reconcile)?;
+    // Only the writer creates this format. A nested decoder must not discard extra fields.
+    if serde_json::to_value(&stored)? != payload {
+        return Err(StoreError::Reconcile);
+    }
+    Ok(stored)
+}
+
+impl StoredProof {
+    pub(super) fn validate(&self, id: &str) -> Result<()> {
+        let proof = self;
         if proof.operation_id.to_string() != id
             || proof.result.appended.last() != Some(&proof.operation_id)
             || proof.caller.trim().is_empty()
@@ -173,12 +191,16 @@ impl StoredHandoff {
         {
             return Err(StoreError::Reconcile);
         }
-        Ok(stored)
+        Ok(())
     }
 }
 
 impl OperationProof<'_> {
-    pub(super) fn lookup(&self, tx: &Transaction<'_>) -> Result<Option<CommitReceipt>> {
+    pub(super) fn lookup(
+        &self,
+        tx: &Transaction<'_>,
+        batch: &[StorageWrite],
+    ) -> Result<Option<CommitReceipt>> {
         // The operation ID is the unique immutable event ID, also after erasure.
         let row: Option<(String, String, String, u32, String, String, u32)> = tx.query_row(
             "SELECT agent_id,kind,actor_kind,codec,payload_json,content_sha256,schema_version FROM timeline_events WHERE id=?",
@@ -199,7 +221,49 @@ impl OperationProof<'_> {
         if agent != self.op.expected.agent_id.to_string() || kind != fact_kind(self.op.kind) {
             return Err(StoreError::KeyConflict);
         }
-        let proof: StoredProof = if self.op.kind == OperationKind::Handoff {
+        let proof: StoredProof = if self.op.kind == OperationKind::Dispatch {
+            if version != sei_types::schema::DISPATCH_INTENT_VERSION {
+                return Err(StoreError::Reconcile);
+            }
+            let stored =
+                super::dispatch::StoredDispatch::decode(&json, &hash, &self.op.id.to_string())?;
+            if stored.store_operation.request_sha256 == self.digest {
+                let [StorageWrite::Request(_), StorageWrite::Dispatch(request)] = batch else {
+                    return Err(StoreError::Reconcile);
+                };
+                if stored.dispatch.target != request.target
+                    || stored.store_operation.result.appended != [request.input_id, self.op.id]
+                    || !tx.query_row("SELECT EXISTS(SELECT 1 FROM timeline_events i JOIN timeline_events e ON e.id=i.causation_event_id
+                        WHERE i.id=?1 AND e.id=?2 AND i.agent_id=e.agent_id AND i.physical_session_id=?3
+                          AND e.physical_session_id=i.physical_session_id AND i.turn_id=?4 AND e.turn_id=i.turn_id
+                          AND e.kind='message.user' AND e.actor_kind='user' AND e.segment_id=i.segment_id
+                          AND e.stream_seq+1=i.stream_seq AND e.batch_end_stream_seq=i.stream_seq AND i.batch_end_stream_seq=i.stream_seq)",
+                        (self.op.id.to_string(),request.input_id.to_string(),request.target.physical_session_id.to_string(),&request.target.turn_id),
+                        |r|r.get::<_,bool>(0))? {
+                    return Err(StoreError::Reconcile);
+                }
+            }
+            stored.store_operation
+        } else if self.op.kind == OperationKind::TerminalPause {
+            if version != sei_types::schema::TERMINAL_PAUSE_VERSION {
+                return Err(StoreError::Reconcile);
+            }
+            let stored =
+                super::settlement::StoredTerminal::decode(&json, &hash, &self.op.id.to_string())?;
+            if stored.store_operation.request_sha256 == self.digest {
+                let [StorageWrite::Append { events, .. }] = batch else {
+                    return Err(StoreError::Reconcile);
+                };
+                let terminal = events.last().ok_or(StoreError::Reconcile)?;
+                if terminal.causation_event_id != Some(stored.dispatch_id)
+                    || terminal.physical_session_id != Some(stored.target.physical_session_id)
+                    || terminal.turn_id.as_ref() != Some(&stored.target.turn_id)
+                {
+                    return Err(StoreError::Reconcile);
+                }
+            }
+            stored.store_operation
+        } else if self.op.kind == OperationKind::Handoff {
             if version != sei_types::schema::HANDOFF_PROOF_VERSION {
                 return Err(StoreError::Reconcile);
             }
@@ -227,8 +291,23 @@ impl OperationProof<'_> {
         {
             return Err(StoreError::KeyConflict);
         }
+        if self.op.kind == OperationKind::TerminalPause
+            && !super::settlement::matches_result(batch, &proof.result)
+        {
+            return Err(StoreError::Reconcile);
+        }
         let receipt = proof.result;
         Ok(Some(receipt))
+    }
+
+    pub(super) fn stored(&self, receipt: &CommitReceipt) -> StoredProof {
+        StoredProof {
+            caller: self.caller.into(),
+            method: self.op.method.clone(),
+            operation_id: self.op.id,
+            request_sha256: self.digest.into(),
+            result: receipt.clone(),
+        }
     }
 
     pub(super) fn record(
@@ -239,13 +318,7 @@ impl OperationProof<'_> {
         transition: Option<super::repos::agent::HandoffFact>,
     ) -> Result<()> {
         let op = self.op;
-        let proof = StoredProof {
-            caller: self.caller.into(),
-            method: op.method.clone(),
-            operation_id: op.id,
-            request_sha256: self.digest.into(),
-            result: receipt.clone(),
-        };
+        let proof = self.stored(receipt);
         let legacy_fields = || -> Result<_> {
             Ok(serde_json::Map::from_iter([(
                 "store_operation".into(),
@@ -256,6 +329,9 @@ impl OperationProof<'_> {
         let mut cause = None;
         let mut evidence = super::timeline::Evidence::Append(None);
         let content = match op.kind {
+            OperationKind::TerminalPause | OperationKind::Dispatch => {
+                return Err(StoreError::InvalidEvent);
+            }
             OperationKind::BranchCreated => EventContent::BranchCreated(legacy_fields()?),
             OperationKind::GateResolved => EventContent::GateResolved(legacy_fields()?),
             OperationKind::Handoff => {
@@ -293,6 +369,7 @@ pub(super) struct OperationProof<'a> {
 
 fn fact_kind(kind: OperationKind) -> &'static str {
     match kind {
+        OperationKind::TerminalPause | OperationKind::Dispatch => "execution.observed",
         OperationKind::BranchCreated => "branch.created",
         OperationKind::GateResolved => "gate.resolved",
         OperationKind::Handoff => "handoff",

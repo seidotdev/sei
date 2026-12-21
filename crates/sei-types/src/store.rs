@@ -55,6 +55,8 @@ pub enum OperationKind {
     BranchCreated,
     GateResolved,
     Handoff,
+    Dispatch,
+    TerminalPause,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -104,10 +106,49 @@ pub struct LeaseFence {
     pub step_token: NonZeroU64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchTask {
+    pub task_id: crate::id::WorkItemId,
+    pub run_id: String,
+    pub generation: NonZeroU64,
+    pub attempt_no: NonZeroU64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchTarget {
+    pub queue_item_id: crate::id::QueueItemId,
+    pub physical_session_id: PhysicalSessionId,
+    pub turn_id: String,
+    pub space_generation: NonZeroU64,
+    pub task: Option<DispatchTask>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DispatchRequest {
+    pub input_id: EventId,
+    pub origin_device: crate::id::DeviceId,
+    pub target: DispatchTarget,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub enum PausedQueueAction {
+    Resume,
+    Discard,
+}
+
 #[derive(Debug, Serialize)]
 pub enum StorageWrite {
     /// Write this host operation fact in the same transaction as the associated changes.
     Request(HostOperation),
+    Dispatch(Box<DispatchRequest>),
+    ReviewPaused {
+        expected: ExpectedHead,
+        item: crate::id::QueueItemId,
+        task: Option<crate::id::WorkItemId>,
+        action: PausedQueueAction,
+    },
     SwitchSession(Box<SessionSwitch>),
 
     Append {
@@ -162,6 +203,9 @@ pub struct CommitReceipt {
     pub appended: Vec<EventId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forks: Vec<ForkResult>,
+    /// Canonical input for the first post-commit delivery. Never persisted or replayed.
+    #[serde(skip)]
+    pub delivery: Option<String>,
 }
 
 pub trait ControlStore {

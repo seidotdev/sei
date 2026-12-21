@@ -247,11 +247,38 @@ pub(super) fn authorize(
     batch: &[StorageWrite],
 ) -> Result<String> {
     let StoreCaller::Device { id, member_id } = caller else {
-        if batch
-            .iter()
-            .any(|w| matches!(w, StorageWrite::SetDiaryReadGrants { .. }))
-        {
+        if batch.iter().any(|w| {
+            matches!(
+                w,
+                StorageWrite::SetDiaryReadGrants { .. } | StorageWrite::ReviewPaused { .. }
+            )
+        }) {
             return Err(StoreError::Forbidden);
+        }
+        if let [StorageWrite::Request(op), StorageWrite::Dispatch(req)] = batch {
+            let agent = op.expected.agent_id;
+            let member: String = tx.query_row(
+                "SELECT d.member_id FROM agent_queue_items q JOIN paired_devices d ON d.id=q.origin_device_id
+                 WHERE q.id=? AND q.agent_id=? AND d.id=? AND q.target_task_id IS ?
+                   AND (q.sender_ref IS NULL OR q.sender_ref=d.member_id)",
+                (req.target.queue_item_id.to_string(),agent.to_string(),req.origin_device.to_string(),
+                    req.target.task.as_ref().map(|t|t.task_id.to_string())), |r|r.get(0)).optional()?.ok_or(StoreError::Forbidden)?;
+            let auth = device_authority(tx, req.origin_device, &member)?;
+            auth.require(Permission::WorkspaceWrite, GrantTarget::Agent(agent))?;
+            if let Some(task) = &req.target.task {
+                let project = auth.agent_project(agent)?;
+                if !tx.query_row("SELECT EXISTS(SELECT 1 FROM work_items t
+                    JOIN agents a ON a.id=t.bound_agent_id AND a.kind='session'
+                    JOIN agents owner ON owner.id=a.parent_agent_id AND owner.kind='bot' AND owner.deleted_at IS NULL AND owner.status<>'archived'
+                    JOIN projects p ON p.id=t.project_id AND p.archived_at IS NULL AND p.deleted_at IS NULL
+                    WHERE t.id=? AND t.kind='task' AND a.id=? AND t.project_id=?
+                      AND t.owner_agent_id=owner.id AND t.goal_id IS a.goal_id
+                      AND (t.workspace_id IS NULL OR t.workspace_id=a.workspace_id)
+                      AND (owner.project_id=p.id OR EXISTS(SELECT 1 FROM bot_projects bp WHERE bp.bot_id=owner.id AND bp.project_id=p.id)))",
+                    (task.task_id.to_string(),agent.to_string(),project.map(|p|p.to_string())),|r|r.get::<_,bool>(0))? {
+                    return Err(StoreError::Forbidden);
+                }
+            }
         }
         return Ok("host".into());
     };
@@ -264,7 +291,11 @@ pub(super) fn authorize(
                 match op.kind {
                     OperationKind::BranchCreated => WorkspaceWrite,
                     OperationKind::GateResolved => GateApprove,
-                    OperationKind::Handoff => return Err(StoreError::Forbidden),
+                    OperationKind::TerminalPause
+                    | OperationKind::Handoff
+                    | OperationKind::Dispatch => {
+                        return Err(StoreError::Forbidden);
+                    }
                 },
                 Agent(op.expected.agent_id),
             )?,
@@ -320,6 +351,22 @@ pub(super) fn authorize(
                     auth.require(WorkspaceRead, Agent(grant.source_session_id))?;
                 }
             }
+            StorageWrite::ReviewPaused {
+                expected,
+                item,
+                task,
+                ..
+            } => {
+                let agent = expected.agent_id;
+                let live:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_queue_items q
+                    WHERE q.id=?1 AND q.agent_id=?2 AND q.target_task_id IS ?3
+                      AND (?3 IS NULL OR EXISTS(SELECT 1 FROM work_items t WHERE t.id=?3 AND t.kind='task' AND t.bound_agent_id=?2 AND t.project_id=?4)))",
+                    (item.to_string(),agent.to_string(),task.map(|t|t.to_string()),auth.agent_project(agent)?.map(|p|p.to_string())),|r|r.get(0))?;
+                if !live {
+                    return Err(StoreError::Forbidden);
+                }
+                auth.require(WorkspaceWrite, Agent(agent))?;
+            }
             StorageWrite::PairDevice(device) => {
                 auth.require(AccessManage, Space(auth.space))?;
                 if device.member_id != *member_id {
@@ -329,7 +376,9 @@ pub(super) fn authorize(
                     auth.require(grant.permission, grant.target)?;
                 }
             }
-            StorageWrite::RenewLease { .. } | StorageWrite::SwitchSession(_) => {
+            StorageWrite::Dispatch(_)
+            | StorageWrite::RenewLease { .. }
+            | StorageWrite::SwitchSession(_) => {
                 return Err(StoreError::Forbidden);
             }
         }

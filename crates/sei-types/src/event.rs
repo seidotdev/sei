@@ -78,6 +78,48 @@ pub enum Subject {
     },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnScope {
+    Turn,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchPhase {
+    DispatchIntent,
+}
+
+#[derive(Clone, Copy, Default, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchSource {
+    #[default]
+    Host,
+}
+
+#[derive(Clone, Copy, Default, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchCompleteness {
+    #[default]
+    Complete,
+}
+
+#[derive(Clone, Copy, Default, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchCapture {
+    pub source: DispatchSource,
+    pub completeness: DispatchCompleteness,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DispatchIntent {
+    pub capture: DispatchCapture,
+    pub scope: TurnScope,
+    pub phase: DispatchPhase,
+    #[serde(flatten)]
+    pub target: crate::store::DispatchTarget,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Observation {
     #[serde(flatten)]
@@ -97,6 +139,14 @@ pub struct Observation {
 pub struct ExecutionObservation(Observation);
 
 impl ExecutionObservation {
+    pub fn pauses_dispatch(&self) -> bool {
+        let obs = &self.0;
+        matches!(obs.subject, Subject::Turn)
+            && matches!(obs.capture.source, Source::Host | Source::Verifier)
+            && matches!(obs.phase, Phase::Settled | Phase::Reconciled)
+            && matches!(obs.outcome, Some(Outcome::Failed | Outcome::Cancelled))
+    }
+
     pub fn observation(&self) -> &Observation {
         &self.0
     }

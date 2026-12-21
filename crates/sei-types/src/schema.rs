@@ -7,12 +7,15 @@ use serde_json::Value;
 /// Ordinary events retain this write format until their own payload contract changes.
 pub const SCHEMA_VERSION: u32 = 1;
 pub const HANDOFF_PROOF_VERSION: u32 = 2;
-pub const SUPPORTED_MAX_SCHEMA_VERSION: u32 = HANDOFF_PROOF_VERSION;
+pub const DISPATCH_INTENT_VERSION: u32 = 3;
+pub const TERMINAL_PAUSE_VERSION: u32 = 4;
+pub const SUPPORTED_MAX_SCHEMA_VERSION: u32 = TERMINAL_PAUSE_VERSION;
 
 pub fn supports_event_version(kind: &str, version: u64) -> bool {
     match version {
         1 => TimelineEventKind::deserialize(serde_json::Value::String(kind.into())).is_ok(),
         2 => kind == "handoff",
+        3 | 4 => kind == "execution.observed",
         _ => false,
     }
 }
@@ -859,8 +862,62 @@ impl<'de> Deserialize<'de> for ReadEvent {
                 _ => return Err(D::Error::custom("invalid handoff encoding")),
             }
         }
-        serde_json::from_value(Value::Object(object))
-            .map(Self::Current)
-            .map_err(D::Error::custom)
+        let event: TimelineEvent =
+            serde_json::from_value(Value::Object(object)).map_err(D::Error::custom)?;
+        if version == u64::from(DISPATCH_INTENT_VERSION) {
+            if event.actor_kind != ActorKind::System
+                || event.causation_event_id.is_none()
+                || event
+                    .turn_id
+                    .as_deref()
+                    .is_none_or(|id| id.trim().is_empty())
+                || event.physical_session_id.is_none()
+            {
+                return Err(D::Error::custom("invalid dispatch envelope"));
+            }
+            match event.codec {
+                0 => {
+                    let intent: crate::event::DispatchIntent =
+                        serde_json::from_value(event.payload_json.clone())
+                            .map_err(D::Error::custom)?;
+                    if serde_json::to_value(&intent).map_err(D::Error::custom)?
+                        != event.payload_json
+                        || Some(intent.target.physical_session_id) != event.physical_session_id
+                        || Some(intent.target.turn_id) != event.turn_id
+                    {
+                        return Err(D::Error::custom("invalid dispatch linkage"));
+                    }
+                }
+                254 if event.payload_json == serde_json::json!({}) => {}
+                _ => return Err(D::Error::custom("invalid dispatch encoding")),
+            }
+        }
+        if version == u64::from(TERMINAL_PAUSE_VERSION) {
+            if event.is_state_block
+                || event.actor_kind != ActorKind::System
+                || event.subagent_key.is_some()
+                || event.causation_event_id.is_none()
+                || event.physical_session_id.is_none()
+                || event.turn_id.as_deref().is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(D::Error::custom("invalid terminal envelope"));
+            }
+            match event.codec {
+                0 => {
+                    let observation: crate::event::ExecutionObservation =
+                        serde_json::from_value(event.payload_json.clone())
+                            .map_err(D::Error::custom)?;
+                    if !observation.pauses_dispatch()
+                        || serde_json::to_value(observation).map_err(D::Error::custom)?
+                            != event.payload_json
+                    {
+                        return Err(D::Error::custom("invalid terminal observation"));
+                    }
+                }
+                254 if event.payload_json == serde_json::json!({}) => {}
+                _ => return Err(D::Error::custom("invalid terminal encoding")),
+            }
+        }
+        Ok(Self::Current(Box::new(event)))
     }
 }

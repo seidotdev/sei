@@ -1777,6 +1777,18 @@ fn model_diary_rechecks_reader_reset_and_current_project_on_every_page() {
     assert!(read(&reader, &query, Some(cursor)).is_err());
 }
 
+fn create_delegated_session(db: &Connection, source: &str) {
+    db.execute_batch("INSERT INTO project_hosts(id,project_id,host_id,root_path,updated_at)
+          SELECT 'phs_p','prj_01ARZ3NDEKTSV4RRFFQ69G5FAV',id,'/','now' FROM hosts;
+        INSERT INTO checkouts(id,project_host_id,kind,root_path,created_at) VALUES('chk_p','phs_p','directory','/','now');
+        INSERT INTO workspaces(id,project_id,host_id,checkout_id,title,created_at,updated_at)
+          SELECT 'wks_p','prj_01ARZ3NDEKTSV4RRFFQ69G5FAV',id,'chk_p','w','now','now' FROM hosts;
+        INSERT INTO segments(segment_uuid,created_at) VALUES('delegated','now');
+        INSERT INTO segment_paths VALUES(3,3,NULL);").unwrap();
+    db.execute("INSERT INTO agents(id,kind,parent_agent_id,workspace_id,head_segment_id,title,model_config_json,created_at,updated_at)
+        VALUES(?,'session',?,'wks_p',3,'shared','{}','now','now')",(source, A)).unwrap();
+}
+
 #[test]
 fn diary_grants_isolate_tasks_sharing_a_session_and_turn() {
     use sei_store::TimelineStore;
@@ -1792,16 +1804,8 @@ fn diary_grants_isolate_tasks_sharing_a_session_and_turn() {
     let other = "wrk_01ARZ3NDEKTSV4RRFFQ69G5FAW";
     let device = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
     db.execute_batch("UPDATE agents SET project_id=NULL,bot_role='specialist' WHERE head_segment_id=1;
-        INSERT INTO bot_projects SELECT id,'prj_01ARZ3NDEKTSV4RRFFQ69G5FAV','now' FROM agents WHERE bot_role='specialist';
-        INSERT INTO project_hosts(id,project_id,host_id,root_path,updated_at)
-          SELECT 'phs_p','prj_01ARZ3NDEKTSV4RRFFQ69G5FAV',id,'/','now' FROM hosts;
-        INSERT INTO checkouts(id,project_host_id,kind,root_path,created_at) VALUES('chk_p','phs_p','directory','/','now');
-        INSERT INTO workspaces(id,project_id,host_id,checkout_id,title,created_at,updated_at)
-          SELECT 'wks_p','prj_01ARZ3NDEKTSV4RRFFQ69G5FAV',id,'chk_p','w','now','now' FROM hosts;
-        INSERT INTO segments(segment_uuid,created_at) VALUES('delegated','now');
-        INSERT INTO segment_paths VALUES(3,3,NULL);").unwrap();
-    db.execute("INSERT INTO agents(id,kind,parent_agent_id,workspace_id,head_segment_id,title,model_config_json,created_at,updated_at)
-        VALUES(?,'session',?,'wks_p',3,'shared','{}','now','now')",(source,A)).unwrap();
+        INSERT INTO bot_projects SELECT id,'prj_01ARZ3NDEKTSV4RRFFQ69G5FAV','now' FROM agents WHERE bot_role='specialist';").unwrap();
+    create_delegated_session(&db, source);
     for task in [first, other] {
         db.execute("INSERT INTO work_items(id,kind,origin_role,owner_agent_id,project_id,bound_agent_id,title,created_at,updated_at)
           VALUES(?,'task','owner',?,?,?,'task','now','now')",(task,A,project,source)).unwrap();
@@ -2150,4 +2154,542 @@ fn renewal_requires_the_current_space_run_attempt_and_step_lease() {
     )
     .unwrap();
     assert!(renew(current, "2099-04-01").is_err());
+}
+
+const DISPATCH_DEVICE: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+const DISPATCH_BINDING: &str = "psn_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+const DISPATCH_QUEUE: &str = "que_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+fn create_dispatch_queue(db: &Connection, agent: &str) {
+    let (device, binding, queue) = (DISPATCH_DEVICE, DISPATCH_BINDING, DISPATCH_QUEUE);
+    let grants = serde_json::json!([{"permission":"workspace.write","target":{"agent":agent}}]);
+    db.execute("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+        SELECT ?,id,'owner','device','cli','key','owner',?,'local_approval','now' FROM hosts",(device,grants.to_string())).unwrap();
+    db.execute("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,native_session_id,created_at,updated_at)
+        VALUES(?,?,1,'fixture','native','now','now')",(binding,agent)).unwrap();
+    db.execute(
+        "UPDATE agents SET active_physical_session_id=? WHERE id=?",
+        (binding, agent),
+    )
+    .unwrap();
+    db.execute("INSERT INTO agent_queue_items(id,agent_id,position,channel,origin_device_id,content,created_at,updated_at)
+        VALUES(?,?,1,'cli',?,'from queue','now','now')",(queue,agent,device)).unwrap();
+}
+
+fn dispatch_batch(expected: ExpectedHead, generation: std::num::NonZeroU64) -> Vec<StorageWrite> {
+    use sei_types::store::{DispatchRequest, DispatchTarget};
+    vec![
+        StorageWrite::Request(sei_types::store::HostOperation {
+            id: event(43).id,
+            expected,
+            method: "queue.dispatch".into(),
+            kind: sei_types::store::OperationKind::Dispatch,
+            channel: DiaryChannel::Cli,
+            occurred_at: event(43).occurred_at,
+        }),
+        StorageWrite::Dispatch(Box::new(DispatchRequest {
+            input_id: event(42).id,
+            origin_device: DISPATCH_DEVICE.parse().unwrap(),
+            target: DispatchTarget {
+                queue_item_id: DISPATCH_QUEUE.parse().unwrap(),
+                physical_session_id: DISPATCH_BINDING.parse().unwrap(),
+                turn_id: "turn-42".into(),
+                space_generation: generation,
+                task: None,
+            },
+        })),
+    ]
+}
+
+#[test]
+fn lost_dispatch_ack_returns_the_same_input_without_delivery_after_restart() {
+    let (dir, pool, db) = setup_with_projects();
+    let (device, binding, queue) = (DISPATCH_DEVICE, DISPATCH_BINDING, DISPATCH_QUEUE);
+    db.execute(
+        "UPDATE agents SET bot_role='project_coordinator' WHERE id=?",
+        [A],
+    )
+    .unwrap();
+    create_dispatch_queue(&db, A);
+    let dispatch = |generation| dispatch_batch(head(A, 1, 0), generation);
+    let one = std::num::NonZeroU64::MIN;
+    assert_eq!(
+        submit(&pool, dispatch(2.try_into().unwrap()))
+            .unwrap_err()
+            .code,
+        sei_types::error::ErrorCode::Conflict
+    );
+    db.execute_batch("CREATE TRIGGER fail_intent BEFORE INSERT ON timeline_events WHEN NEW.kind='execution.observed'
+        BEGIN SELECT RAISE(ABORT,'intent rejected'); END;").unwrap();
+    assert!(submit(&pool, dispatch(one)).is_err());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM timeline_events", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER fail_intent").unwrap();
+    db.execute(
+        "UPDATE agent_queue_items SET sender_ref='another member'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        submit(&pool, dispatch(one)).unwrap_err().code,
+        sei_types::error::ErrorCode::ScopeForbidden
+    );
+    db.execute("UPDATE agent_queue_items SET sender_ref='owner',model_config_json='{}',provider_switch_json='{}'",[]).unwrap();
+    assert!(submit(&pool, dispatch(one)).is_err());
+    db.execute(
+        "UPDATE agent_queue_items SET model_config_json=NULL,provider_switch_json=NULL",
+        [],
+    )
+    .unwrap();
+    let first = submit(&pool, dispatch(one)).unwrap();
+    assert_eq!(first.delivery.as_deref(), Some("from queue"));
+    assert_eq!(first.appended, [event(42).id, event(43).id]);
+    let mut generic = event(60);
+    generic.actor_kind = ActorKind::System;
+    generic.content = serde_json::from_value(serde_json::json!({
+        "kind":"execution.observed","payload_json":{"scope":"turn","phase":"dispatch_intent",
+        "capture":{"source":"host","completeness":"complete"},"store_operation":{"method":"queue.dispatch"}}})).unwrap();
+    assert_eq!(
+        submit(
+            &pool,
+            vec![StorageWrite::Append {
+                expected: head(A, 1, 2),
+                events: vec![generic]
+            }]
+        )
+        .unwrap_err()
+        .code,
+        sei_types::error::ErrorCode::InvalidParams
+    );
+    let stored = pool
+        .read_event(A.parse().unwrap(), event(43).id)
+        .unwrap()
+        .unwrap();
+    let sei_types::schema::ReadEvent::Current(intent) = stored else {
+        panic!("unknown dispatch")
+    };
+    let mut projected = serde_json::to_value(&intent).unwrap();
+    projected["payload_json"]["store_operation"] = serde_json::json!({"caller":"host"});
+    assert!(serde_json::from_value::<sei_types::schema::ReadEvent>(projected).is_err());
+    assert_eq!(intent.schema_version, 3);
+    assert_eq!(intent.causation_event_id, Some(event(42).id));
+    assert_eq!(intent.payload_json["queue_item_id"], queue);
+    assert!(intent.payload_json.get("store_operation").is_none());
+    assert!(db.query_row("SELECT status='dispatched' AND content IS NULL AND input_event_id=? FROM agent_queue_items",
+        [event(42).id.to_string()],|r|r.get::<_,bool>(0)).unwrap());
+    assert!(submit(&pool, dispatch(one)).unwrap().delivery.is_none());
+    let second_queue = "que_01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    db.execute("INSERT INTO agent_queue_items(id,agent_id,position,channel,origin_device_id,content,created_at,updated_at)
+        VALUES(?,?,2,'cli',?,'next input','now','now')",(second_queue,A,device)).unwrap();
+    let second = |seq| {
+        let mut batch = dispatch(one);
+        if let StorageWrite::Request(op) = &mut batch[0] {
+            op.expected.stream_seq = seq;
+            op.id = event(45).id;
+        }
+        if let StorageWrite::Dispatch(r) = &mut batch[1] {
+            r.input_id = event(44).id;
+            r.target.queue_item_id = second_queue.parse().unwrap();
+            r.target.turn_id = "turn-next".into();
+        }
+        batch
+    };
+    assert_eq!(
+        submit(&pool, second(2)).unwrap_err().code,
+        sei_types::error::ErrorCode::ResyncRequired
+    );
+    drop(pool);
+    db.execute("DELETE FROM rpc_idempotency_receipts", [])
+        .unwrap();
+    let pool = StorePool::open(&dir.path().join("space")).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT status FROM agent_queue_items WHERE id=?",
+            [second_queue],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "paused"
+    );
+    use sei_types::store::{DiaryQuery, ModelDiaryReader, TimelineStore};
+    let agent = A.parse().unwrap();
+    let diary = || {
+        block_on(pool.diary_page(
+            &ModelDiaryReader {
+                bot: agent,
+                project: None,
+                role: TrustRole::Owner,
+                channel: DiaryChannel::Cli,
+                patrol: false,
+            },
+            &DiaryQuery {
+                source: agent,
+                task: None,
+                subagent_key: None,
+                after_seq: None,
+                before_seq: None,
+                from_unix_seconds: None,
+                until_unix_seconds: None,
+            },
+            None,
+            1.try_into().unwrap(),
+        ))
+        .unwrap()
+        .entries
+    };
+    assert!(diary().is_empty());
+    let confirm = |number, seq, turn: &str| {
+        let mut e = event(number);
+        e.actor_kind = ActorKind::System;
+        e.physical_session_id = Some(binding.parse().unwrap());
+        e.turn_id = Some(turn.into());
+        e.causation_event_id = Some(event(43).id);
+        e.content=serde_json::from_value(serde_json::json!({"kind":"native.confirmed","payload_json":{"evidence":"turn_ack","ranges":[{"segment_id":1,"from_stream_seq":1,"to_stream_seq":2,"mode":"native"}]}})).unwrap();
+        StorageWrite::Append {
+            expected: head(A, 1, seq),
+            events: vec![e],
+        }
+    };
+    submit(&pool, vec![confirm(50, 2, "other-turn")]).unwrap();
+    assert!(diary().is_empty());
+    submit(&pool, vec![confirm(51, 3, "turn-42")]).unwrap();
+    assert_eq!(diary()[0].id, event(42).id);
+    db.execute(
+        "UPDATE agent_queue_items SET status='pending' WHERE id=?",
+        [second_queue],
+    )
+    .unwrap();
+    assert_eq!(
+        submit(&pool, second(4)).unwrap_err().code,
+        sei_types::error::ErrorCode::Conflict
+    );
+    let mut settled = event(52);
+    settled.actor_kind = ActorKind::System;
+    settled.turn_id = Some("turn-42".into());
+    settled.physical_session_id = Some(binding.parse().unwrap());
+    settled.causation_event_id = Some(event(43).id);
+    settled.content=serde_json::from_value(serde_json::json!({"kind":"execution.observed","payload_json":{
+        "scope":"turn","phase":"settled","outcome":"succeeded","reason":"terminal response","capture":{"source":"host","completeness":"complete"}}})).unwrap();
+    submit(
+        &pool,
+        vec![StorageWrite::Append {
+            expected: head(A, 1, 4),
+            events: vec![settled],
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        submit(&pool, second(5)).unwrap().delivery.as_deref(),
+        Some("next input")
+    );
+    let retry = submit(&pool, dispatch(one)).unwrap();
+    assert_eq!(retry.appended, first.appended);
+    assert!(retry.delivery.is_none());
+    db.execute("UPDATE paired_devices SET revoked_at='now'", [])
+        .unwrap();
+    assert_eq!(
+        submit(&pool, dispatch(one)).unwrap_err().code,
+        sei_types::error::ErrorCode::DeviceRevoked
+    );
+}
+
+#[test]
+fn dispatch_rechecks_the_active_task_binding_and_attempt() {
+    use sei_types::{error::ErrorCode, store::DispatchTask};
+    let (_dir, pool, db) = setup_with_projects();
+    let session = "agt_01ARZ3NDEKTSV4RRFFQ69G5FAX";
+    let task = "wrk_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let one = std::num::NonZeroU64::MIN;
+    create_delegated_session(&db, session);
+    create_dispatch_queue(&db, session);
+    let goal = "wrk_01ARZ3NDEKTSV4RRFFQ69G5FAY";
+    db.execute("INSERT INTO work_items(id,kind,origin_role,title,created_at,updated_at) VALUES(?,'goal','owner','stop control','now','now')",[goal]).unwrap();
+    db.execute("UPDATE agents SET goal_id=? WHERE id=?", (goal, session))
+        .unwrap();
+    db.execute("INSERT INTO work_items(id,kind,origin_role,owner_agent_id,project_id,bound_agent_id,active_agent_id,goal_id,title,created_at,updated_at)
+        VALUES(?,'task','owner',?,'prj_01ARZ3NDEKTSV4RRFFQ69G5FAV',?,?,?,'task','now','now')",(task,A,session,session,goal)).unwrap();
+    db.execute("INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,admitted_at)
+        VALUES('run_current',?,1,'{}','go',?,'owner','digest','now')",(task,session)).unwrap();
+    db.execute("INSERT INTO run_attempts(run_id,attempt_no,physical_session_id,generation,reason,started_at)
+        VALUES('run_current',1,?,1,'first','now')",[DISPATCH_BINDING]).unwrap();
+    db.execute(
+        "UPDATE agent_queue_items SET target_task_id=? WHERE id=?",
+        (task, DISPATCH_QUEUE),
+    )
+    .unwrap();
+    let dispatch = |generation| {
+        let mut batch = dispatch_batch(head(session, 3, 0), one);
+        let StorageWrite::Dispatch(req) = &mut batch[1] else {
+            unreachable!()
+        };
+        req.target.task = Some(DispatchTask {
+            task_id: task.parse().unwrap(),
+            run_id: "run_current".into(),
+            attempt_no: one,
+            generation,
+        });
+        submit(&pool, batch)
+    };
+    assert_eq!(
+        dispatch(2.try_into().unwrap()).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    db.execute(
+        "UPDATE work_items SET active_agent_id=NULL WHERE id=?",
+        [task],
+    )
+    .unwrap();
+    assert_eq!(dispatch(one).unwrap_err().code, ErrorCode::Conflict);
+    db.execute(
+        "UPDATE work_items SET active_agent_id=? WHERE id=?",
+        (session, task),
+    )
+    .unwrap();
+    db.execute("UPDATE physical_sessions SET status='expired'", [])
+        .unwrap();
+    assert_eq!(dispatch(one).unwrap_err().code, ErrorCode::Conflict);
+    db.execute("UPDATE physical_sessions SET status='active'", [])
+        .unwrap();
+    db.execute("UPDATE work_items SET estop_at='now' WHERE id=?", [goal])
+        .unwrap();
+    assert_eq!(dispatch(one).unwrap_err().code, ErrorCode::Conflict);
+    db.execute("UPDATE work_items SET estop_at=NULL WHERE id=?", [goal])
+        .unwrap();
+    db.execute(
+        "UPDATE work_items SET revision=revision+1 WHERE id=?",
+        [task],
+    )
+    .unwrap();
+    assert_eq!(
+        dispatch(one).unwrap().delivery.as_deref(),
+        Some("from queue")
+    );
+}
+
+#[test]
+fn a_failed_dispatched_turn_pauses_the_queue_once_and_allows_explicit_resume() {
+    let (dir, pool, db) = setup_with_projects();
+    create_dispatch_queue(&db, A);
+    let one = std::num::NonZeroU64::MIN;
+    let first = dispatch_batch(head(A, 1, 0), one);
+    submit(&pool, first).unwrap();
+    let next = "que_01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    db.execute("INSERT INTO agent_queue_items(id,agent_id,position,channel,origin_device_id,content,created_at,updated_at)
+        VALUES(?,?,2,'cli',?,'next input','now','now')",(next,A,DISPATCH_DEVICE)).unwrap();
+    let observation = |id, kind, payload| {
+        let mut e = event(id);
+        e.actor_kind = ActorKind::System;
+        e.physical_session_id = Some(DISPATCH_BINDING.parse().unwrap());
+        e.turn_id = Some("turn-42".into());
+        e.causation_event_id = Some(event(43).id);
+        e.content = serde_json::from_value(serde_json::json!({"kind":kind,"payload_json":payload}))
+            .unwrap();
+        e
+    };
+    let evidence = vec![
+        observation(
+            50,
+            "native.confirmed",
+            serde_json::json!({"evidence":"turn_ack","ranges":[{"segment_id":1,"from_stream_seq":1,"to_stream_seq":2,"mode":"native"}]}),
+        ),
+        observation(
+            51,
+            "execution.observed",
+            serde_json::json!({"scope":"turn","phase":"settled","outcome":"failed","reason":"worker reported terminal failure","capture":{"source":"host","completeness":"complete"}}),
+        ),
+    ];
+    submit(
+        &pool,
+        vec![StorageWrite::Append {
+            expected: head(A, 1, 2),
+            events: evidence,
+        }],
+    )
+    .unwrap();
+    let status = || {
+        db.query_row(
+            "SELECT status FROM agent_queue_items WHERE id=?",
+            [next],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(status(), "paused");
+    drop(pool);
+    let pool = StorePool::open(&dir.path().join("space")).unwrap();
+    assert_eq!(status(), "paused");
+    db.execute(
+        "UPDATE agent_queue_items SET status='pending' WHERE id=? AND status='paused'",
+        [next],
+    )
+    .unwrap();
+    let mut second = dispatch_batch(head(A, 1, 4), one);
+    let StorageWrite::Request(op) = &mut second[0] else {
+        unreachable!()
+    };
+    op.id = event(60).id;
+    let StorageWrite::Dispatch(req) = &mut second[1] else {
+        unreachable!()
+    };
+    req.target.queue_item_id = next.parse().unwrap();
+    req.target.turn_id = "next".into();
+    req.input_id = event(61).id;
+    assert_eq!(
+        submit(&pool, second).unwrap().delivery.as_deref(),
+        Some("next input")
+    );
+}
+
+#[test]
+fn settled_retry_cannot_pause_a_resumed_item_or_a_different_task() {
+    use sei_types::{
+        error::ErrorCode,
+        schema::ReadEvent,
+        store::{PausedQueueAction, StoreCaller},
+    };
+    let (dir, pool, db) = setup_with_projects();
+    create_dispatch_queue(&db, A);
+    let next = "que_01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    let sibling = "que_01ARZ3NDEKTSV4RRFFQ69G5FAX";
+    let one = std::num::NonZeroU64::MIN;
+    submit(&pool, dispatch_batch(head(A, 1, 0), one)).unwrap();
+    for (id, task) in [(next, None), (sibling, Some("wrk_other"))] {
+        db.execute("INSERT INTO agent_queue_items(id,agent_id,position,origin_device_id,target_task_id,content,created_at,updated_at)
+            VALUES(?,?,2,?,?,'later','now','now')",(id,A,DISPATCH_DEVICE,task)).unwrap();
+    }
+    let terminal = |id| {
+        let mut e = event(id);
+        e.actor_kind = ActorKind::System;
+        e.turn_id = Some("turn-42".into());
+        e.physical_session_id = Some(DISPATCH_BINDING.parse().unwrap());
+        e.causation_event_id = Some(event(43).id);
+        e.content=serde_json::from_value(serde_json::json!({"kind":"execution.observed","payload_json":{"scope":"turn","phase":"settled","outcome":"cancelled","reason":"terminal cancellation","capture":{"source":"verifier","completeness":"complete"}}})).unwrap();
+        e
+    };
+    let settlement = |id, seq| {
+        vec![StorageWrite::Append {
+            expected: head(A, 1, seq),
+            events: vec![terminal(id)],
+        }]
+    };
+    let status = |id| {
+        db.query_row(
+            "SELECT status FROM agent_queue_items WHERE id=?",
+            [id],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    db.execute("UPDATE space_state SET space_generation=2", [])
+        .unwrap();
+    assert_eq!(
+        submit(&pool, settlement(70, 2)).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    db.execute("UPDATE space_state SET space_generation=1", [])
+        .unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_pause BEFORE INSERT ON timeline_events WHEN NEW.schema_version=4
+        BEGIN SELECT RAISE(ABORT,'failed terminal insert'); END;",
+    )
+    .unwrap();
+    assert!(submit(&pool, settlement(70, 2)).is_err());
+    assert_eq!(status(next), "pending");
+    assert!(
+        pool.read_event(A.parse().unwrap(), event(70).id)
+            .unwrap()
+            .is_none()
+    );
+    db.execute_batch("DROP TRIGGER fail_pause").unwrap();
+    let mut success = terminal(68);
+    success.content=serde_json::from_value(serde_json::json!({"kind":"execution.observed","payload_json":{"scope":"turn","phase":"settled","outcome":"succeeded","reason":"terminal success","capture":{"source":"host","completeness":"complete"}}})).unwrap();
+    let contradiction = StorageWrite::Append {
+        expected: head(A, 1, 2),
+        events: vec![success, terminal(69)],
+    };
+    assert_eq!(
+        submit(&pool, vec![contradiction]).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    assert!(
+        pool.read_event(A.parse().unwrap(), event(68).id)
+            .unwrap()
+            .is_none()
+    );
+    let original = submit(&pool, settlement(70, 2)).unwrap();
+    assert_eq!(status(next), "paused");
+    assert_eq!(status(sibling), "pending");
+    let Some(ReadEvent::Current(row)) = pool.read_event(A.parse().unwrap(), event(70).id).unwrap()
+    else {
+        panic!("missing terminal observation")
+    };
+    assert_eq!(row.schema_version, 4);
+    assert_eq!(row.payload_json["outcome"], "cancelled");
+    assert!(row.payload_json.get("store_operation").is_none());
+    let review = |pool: &StorePool, caller: &StoreCaller, action, seq| {
+        let mut result = None;
+        block_on(pool.commit_as(
+            caller,
+            vec![vec![StorageWrite::ReviewPaused {
+                expected: head(A, 1, seq),
+                item: next.parse().unwrap(),
+                task: None,
+                action,
+            }]],
+            |_, r| result = Some(r),
+        ))
+        .unwrap();
+        result.unwrap()
+    };
+    let owner = StoreCaller::Device {
+        id: DISPATCH_DEVICE.parse().unwrap(),
+        member_id: "owner".into(),
+    };
+    assert_eq!(
+        review(&pool, &owner, PausedQueueAction::Resume, 3)
+            .unwrap_err()
+            .code,
+        ErrorCode::ResyncRequired
+    );
+    let mut confirm = terminal(71);
+    confirm.content=serde_json::from_value(serde_json::json!({"kind":"native.confirmed","payload_json":{"evidence":"history_readback","ranges":[{"segment_id":1,"from_stream_seq":1,"to_stream_seq":2,"mode":"native"}]}})).unwrap();
+    submit(
+        &pool,
+        vec![StorageWrite::Append {
+            expected: head(A, 1, 3),
+            events: vec![confirm],
+        }],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE rpc_idempotency_receipts SET expires_at='2000-01-01' WHERE idempotency_key=?",
+        [event(70).id.to_string()],
+    )
+    .unwrap();
+    assert_eq!(submit(&pool, settlement(70, 2)).unwrap(), original);
+    drop(pool);
+    db.execute(
+        "UPDATE rpc_idempotency_receipts SET expires_at='2000-01-01'",
+        [],
+    )
+    .unwrap();
+    let pool = StorePool::open(&dir.path().join("space")).unwrap();
+    assert_eq!(
+        review(&pool, &StoreCaller::Host, PausedQueueAction::Resume, 4)
+            .unwrap_err()
+            .code,
+        ErrorCode::ScopeForbidden
+    );
+    review(&pool, &owner, PausedQueueAction::Resume, 4).unwrap();
+    assert_eq!(submit(&pool, settlement(70, 2)).unwrap(), original);
+    assert_eq!(
+        submit(&pool, settlement(72, 4)).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(status(next), "pending");
+    assert_eq!(status(sibling), "pending");
 }

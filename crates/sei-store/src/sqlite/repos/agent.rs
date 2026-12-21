@@ -40,12 +40,13 @@ fn check_coverage(
             i64::try_from(range.from_stream_seq.get()).map_err(|_| StoreError::InvalidEvent)?;
         let last =
             i64::try_from(range.to_stream_seq.get()).map_err(|_| StoreError::InvalidEvent)?;
-        let mut q = tx.prepare_cached("SELECT e.stream_seq,e.batch_end_stream_seq,e.kind,
-            e.subagent_key IS NULL AND e.codec=0 AND e.seq>a.context_reset_seq
+        let unconfirmed = super::super::dispatch::UNCONFIRMED_INPUT;
+        let mut q = tx.prepare_cached(&format!("SELECT e.stream_seq,e.batch_end_stream_seq,e.kind,
+            e.subagent_key IS NULL AND e.codec=0 AND NOT ({unconfirmed}) AND e.seq>a.context_reset_seq
             AND e.id NOT IN (SELECT input_event_id FROM agent_queue_items WHERE agent_id=?1
                 AND status IN ('recalled','cancelled') AND input_event_id IS NOT NULL) AS retained
             FROM agent_events e JOIN agents a ON a.id=e.agent_id
-            WHERE e.agent_id=?1 AND e.segment_id=?2 AND e.stream_seq BETWEEN ?3 AND ?4 ORDER BY e.stream_seq")?;
+            WHERE e.agent_id=?1 AND e.segment_id=?2 AND e.stream_seq BETWEEN ?3 AND ?4 ORDER BY e.stream_seq"))?;
         let mut rows = q.query((&agent, segment, first - 1, last))?;
         let mut count = 0;
         while let Some(row) = rows.next()? {

@@ -92,6 +92,7 @@ impl StorePool {
             readers: Default::default(),
         };
         super::repos::agent::recover_deliveries(&pool)?;
+        super::dispatch::pause_unconfirmed(&pool)?;
         Ok(pool)
     }
 

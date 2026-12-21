@@ -40,6 +40,7 @@ pub(super) fn read_only(path: &Path) -> Result<Connection> {
 }
 
 pub(super) fn configure(db: &Connection, writable: bool) -> Result<()> {
+    super::dispatch::register_confirmation_check(db)?;
     db.execute_batch(
         "PRAGMA synchronous=FULL; PRAGMA checkpoint_fullfsync=ON;
         PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON; PRAGMA busy_timeout=5000;",

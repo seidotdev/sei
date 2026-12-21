@@ -105,6 +105,7 @@ fn read_snapshot(
     } else {
         ":task IS NULL"
     };
+    let unconfirmed = super::dispatch::UNCONFIRMED_INPUT;
     let sql = format!(
         "SELECT e.seq,e.id,substr(e.occurred_at,1,64),e.kind,
              CASE e.kind WHEN 'tool.call' THEN substr(json_extract(e.payload_json,'$.tool_name'),1,161)
@@ -113,7 +114,7 @@ fn read_snapshot(
              e.channel,e.acts_for_role,e.actor_kind,e.stream_seq
          FROM timeline_events e INDEXED BY {index}
          WHERE e.segment_id=:segment AND e.stream_seq BETWEEN :first AND :end_seq AND e.agent_id=:source
-           AND ({attribution}) AND e.seq>:after AND (:before IS NULL OR e.seq<:before)
+           AND ({attribution}) AND NOT ({unconfirmed}) AND e.seq>:after AND (:before IS NULL OR e.seq<:before)
            AND e.codec=0 AND e.schema_version=1 AND {stream}
            AND e.kind IN ('message.user','message.assistant','tool.call','tool.result')
            AND (:start IS NULL OR unixepoch(e.occurred_at)>=:start)

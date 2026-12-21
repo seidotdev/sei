@@ -14,6 +14,7 @@ fn tag(value: serde_json::Value) -> Result<String> {
 
 pub(super) enum Evidence<'a> {
     Append(Option<&'a str>),
+    Terminal(&'a super::settlement::StoredTerminal),
     Handoff(&'a super::replay::StoredProof),
 }
 
@@ -31,6 +32,10 @@ pub(super) fn insert(
     let wrapped;
     let (version, payload, batch_hash) = match evidence {
         Evidence::Append(hash) => (sei_types::schema::SCHEMA_VERSION, payload, hash),
+        Evidence::Terminal(stored) => {
+            wrapped = serde_json::to_value(stored)?;
+            (sei_types::schema::TERMINAL_PAUSE_VERSION, &wrapped, None)
+        }
         Evidence::Handoff(proof) => {
             let sei_types::event::EventContent::Handoff(handoff) = &e.content else {
                 return Err(StoreError::InvalidEvent);

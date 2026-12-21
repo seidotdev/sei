@@ -98,6 +98,43 @@ pub(super) fn decode(row: &Row<'_>) -> Result<ReadEvent> {
                         &row.get::<_, String>("id")?,
                     )?;
                     serde_json::to_value(stored.handoff)?
+                } else if version == sei_types::schema::DISPATCH_INTENT_VERSION
+                    && row.get::<_, String>("kind")? == "execution.observed"
+                {
+                    let stored = super::dispatch::StoredDispatch::decode(
+                        &json,
+                        &row.get::<_, String>("content_sha256")?,
+                        &row.get::<_, String>("id")?,
+                    )?;
+                    if row.get::<_, Option<String>>("causation_event_id")?
+                        != stored
+                            .store_operation
+                            .result
+                            .appended
+                            .first()
+                            .map(ToString::to_string)
+                    {
+                        return Err(StoreError::Reconcile);
+                    }
+                    serde_json::to_value(stored.dispatch)?
+                } else if version == sei_types::schema::TERMINAL_PAUSE_VERSION
+                    && row.get::<_, String>("kind")? == "execution.observed"
+                {
+                    let stored = super::settlement::StoredTerminal::decode(
+                        &json,
+                        &row.get::<_, String>("content_sha256")?,
+                        &row.get::<_, String>("id")?,
+                    )?;
+                    if row.get::<_, Option<String>>("turn_id")?.as_ref()
+                        != Some(&stored.target.turn_id)
+                        || row.get::<_, Option<String>>("causation_event_id")?
+                            != Some(stored.dispatch_id.to_string())
+                        || row.get::<_, Option<String>>("physical_session_id")?
+                            != Some(stored.target.physical_session_id.to_string())
+                    {
+                        return Err(StoreError::Reconcile);
+                    }
+                    serde_json::to_value(stored.observation)?
                 } else if version != 1 {
                     serde_json::from_str(&json)?
                 } else {

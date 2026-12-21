@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 // Bound a single lock hold and the largest batch that a page must finish.
 pub(super) const MAX_BATCH_EVENTS: usize = 256;
-const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
 
 pub(super) fn batch_digest(caller: &StoreCaller, batch: &[StorageWrite]) -> Result<String> {
     let count: usize = batch
@@ -50,7 +50,9 @@ fn streams(batch: &[StorageWrite]) -> HashSet<AgentId> {
         .iter()
         .flat_map(|op| match op {
             StorageWrite::Request(op) => [Some(op.expected.agent_id), None],
-            StorageWrite::Append { expected, .. } => [Some(expected.agent_id), None],
+            StorageWrite::Append { expected, .. } | StorageWrite::ReviewPaused { expected, .. } => {
+                [Some(expected.agent_id), None]
+            }
             StorageWrite::Fork {
                 expected, child_id, ..
             } => [Some(expected.agent_id), Some(*child_id)],
@@ -62,6 +64,16 @@ fn streams(batch: &[StorageWrite]) -> HashSet<AgentId> {
 }
 
 fn operation(batch: &[StorageWrite]) -> Result<Option<HostOperation>> {
+    if batch.iter().any(|w| matches!(w, StorageWrite::Dispatch(_))) {
+        return match batch {
+            [StorageWrite::Request(op), StorageWrite::Dispatch(_)]
+                if op.kind == OperationKind::Dispatch && op.method == "queue.dispatch" =>
+            {
+                Ok(Some(op.clone()))
+            }
+            _ => Err(StoreError::InvalidEvent),
+        };
+    }
     let mut facts = batch.iter().filter_map(|w| match w {
         StorageWrite::Request(fact) => Some(fact),
         _ => None,
@@ -123,13 +135,23 @@ pub(super) fn apply(
 ) -> Result<CommitReceipt> {
     let subject = super::authorization::authorize(tx, caller, &batch)?;
     if batch.len() != 1
-        && batch
-            .iter()
-            .any(|w| matches!(w, StorageWrite::SetDiaryReadGrants { .. }))
+        && batch.iter().any(|w| {
+            matches!(
+                w,
+                StorageWrite::SetDiaryReadGrants { .. } | StorageWrite::ReviewPaused { .. }
+            )
+        })
     {
         return Err(StoreError::InvalidEvent);
     }
-    let op = operation(&batch)?;
+    let explicit = operation(&batch)?;
+    let op = match super::settlement::operation(tx, &batch)? {
+        Some(terminal) if matches!(caller, StoreCaller::Host) && explicit.is_none() => {
+            Some(terminal)
+        }
+        Some(_) => return Err(StoreError::Forbidden),
+        None => explicit,
+    };
     let proof = op.as_ref().map(|op| super::replay::OperationProof {
         op,
         caller: &subject,
@@ -184,15 +206,30 @@ pub(super) fn apply(
                         return Err(StoreError::KeyConflict);
                     }
                 }
-                return serde_json::from_str(json.as_deref().ok_or(StoreError::Reconcile)?)
-                    .map_err(|_| StoreError::Reconcile);
+                let receipt: CommitReceipt =
+                    serde_json::from_str(json.as_deref().ok_or(StoreError::Reconcile)?)
+                        .map_err(|_| StoreError::Reconcile)?;
+                if let [StorageWrite::Request(op), StorageWrite::Dispatch(request)] =
+                    batch.as_slice()
+                    && (receipt.appended != [request.input_id, op.id] || !receipt.forks.is_empty())
+                {
+                    return Err(StoreError::Reconcile);
+                }
+                if op
+                    .as_ref()
+                    .is_some_and(|op| op.kind == OperationKind::TerminalPause)
+                    && !super::settlement::matches_result(&batch, &receipt)
+                {
+                    return Err(StoreError::Reconcile);
+                }
+                return Ok(receipt);
             }
             expired = true;
         }
     }
 
     let previous = match &proof {
-        Some(p) => p.lookup(tx)?,
+        Some(p) => p.lookup(tx, &batch)?,
         None => super::replay::pure_append(tx, &batch, digest)?,
     };
     if let Some(receipt) = previous {
@@ -205,8 +242,35 @@ pub(super) fn apply(
         upcast::fence_writer(tx, stream)?;
     }
 
+    let receipt = match (batch.as_slice(), &proof) {
+        ([StorageWrite::Request(_), StorageWrite::Dispatch(request)], Some(proof)) => {
+            super::dispatch::record(tx, proof, request)?
+        }
+        ([StorageWrite::Append { events, .. }], Some(proof))
+            if proof.op.kind == OperationKind::TerminalPause =>
+        {
+            super::settlement::record(tx, proof, events)?
+        }
+        _ => apply_fresh(tx, batch, op.as_ref(), proof.as_ref(), digest)?,
+    };
+    if let Some((caller, id, method)) = key {
+        tx.execute("INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json,expires_at)
+            VALUES('rpc',?,?,?,?,'completed',?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day'))",
+            (caller,id,method,digest,serde_json::to_string(&receipt)?))?;
+    }
+    Ok(receipt)
+}
+
+fn apply_fresh(
+    tx: &Transaction<'_>,
+    batch: Vec<StorageWrite>,
+    op: Option<&HostOperation>,
+    proof: Option<&super::replay::OperationProof<'_>>,
+    digest: &str,
+) -> Result<CommitReceipt> {
     if let Some(fact) = &op {
         let matches_target = match fact.kind {
+            OperationKind::TerminalPause | OperationKind::Dispatch => return Err(StoreError::InvalidEvent),
             OperationKind::Handoff => true,
             OperationKind::BranchCreated => batch.iter().any(|w| matches!(w, StorageWrite::Fork {expected,..}
                 if expected.agent_id == fact.expected.agent_id && expected.head_segment_id == fact.expected.head_segment_id)),
@@ -296,6 +360,15 @@ pub(super) fn apply(
                 expected_revision,
                 diary_read_grants,
             } => super::diary::set_grants(tx, reader, expected_revision, &diary_read_grants)?,
+            StorageWrite::ReviewPaused {
+                expected,
+                item,
+                task,
+                action,
+            } => {
+                segment::check_head(tx, &expected)?;
+                super::dispatch::review_paused(tx, expected.agent_id, item, task, action)?;
+            }
             StorageWrite::PairDevice(device) => super::repos::topology::pair(tx, device)?,
             StorageWrite::RevokeDevice { device_id, reason } => {
                 super::repos::topology::revoke(tx, device_id, reason)?
@@ -329,17 +402,13 @@ pub(super) fn apply(
                     *change,
                 )?);
             }
+            StorageWrite::Dispatch(_) => return Err(StoreError::InvalidEvent),
             StorageWrite::Request(_) => {}
         }
     }
     if let (Some(proof), Some(end)) = (proof, fact_end) {
         receipt.appended.push(proof.op.id);
         proof.record(tx, end, &receipt, handoff)?;
-    }
-    if let Some((caller, id, method)) = key {
-        tx.execute("INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json,expires_at)
-            VALUES('rpc',?,?,?,?,'completed',?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day'))",
-            (caller,id,method,digest,serde_json::to_string(&receipt)?))?;
     }
     Ok(receipt)
 }
