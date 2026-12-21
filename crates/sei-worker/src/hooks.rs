@@ -100,7 +100,7 @@ pub struct HookRun {
 }
 
 fn command(cmd: &str, cwd: &Path) -> Command {
-    let mut command = Command::new("sh");
+    let mut command = crate::process::confined("sh");
     command
         .args(["-c", cmd])
         .current_dir(cwd)

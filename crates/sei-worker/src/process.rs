@@ -3,7 +3,13 @@ use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
 };
-use std::{ffi::OsString, io, path::Path, process::Stdio, time::Duration};
+use std::{
+    ffi::{OsStr, OsString},
+    io,
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
 use tokio::process::{Child, Command};
 
 /// Variables any child may see from its parent's environment. Everything else, including
@@ -63,9 +69,100 @@ pub fn granted() -> impl Iterator<Item = (String, String)> {
     })
 }
 
+/// What `program` is started through, so that work running out of memory ends alone.
+///
+/// On Linux each command gets its own cgroup scope below the machine's memory and task limits,
+/// and the kernel picks it before the daemon, the Workers and other commands when memory runs
+/// out. Where there is no systemd user manager, only the second holds. macOS has neither.
+/// It becomes `program` under the same process ID.
+pub fn confined(program: impl AsRef<OsStr>) -> Command {
+    #[cfg(target_os = "linux")]
+    {
+        static SCOPE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        linux::command(SCOPE.get_or_init(linux::scope), program.as_ref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    Command::new(program)
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{Command, OsStr, Stdio};
+    use std::os::unix::fs::MetadataExt;
+
+    /// Left for everything else on the machine; half of a small one.
+    const RESERVED: u64 = 4 << 30;
+    /// Raising one's own score needs no privilege. The user manager's address was only for
+    /// `systemd-run`.
+    const BECOME: &str = "unset XDG_RUNTIME_DIR; echo 300 >/proc/self/oom_score_adj; exec \"$@\"";
+
+    pub fn command(scope: &[String], program: &OsStr) -> Command {
+        let mut command = Command::new("/usr/bin/env");
+        command
+            .args(scope)
+            .args(["/bin/sh", "-c", BECOME, "sh"])
+            .arg(program);
+        command
+    }
+
+    /// The arguments that open a scope, or none when that does not work here.
+    pub fn scope() -> Vec<String> {
+        let total = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|text| text.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .map(|kib| kib * 1024);
+        let opened = total.and_then(|total| {
+            open(total.saturating_sub(RESERVED).max(total / 2), &[]).filter(|scope| works(scope))
+        });
+        if opened.is_none() {
+            eprintln!("sei: no systemd user manager, so commands run without a memory limit");
+        }
+        opened.unwrap_or_default()
+    }
+
+    pub fn open(max: u64, more: &[&str]) -> Option<Vec<String>> {
+        let user = std::fs::metadata("/proc/self").ok()?.uid();
+        let mut scope = vec![format!("XDG_RUNTIME_DIR=/run/user/{user}")];
+        scope.extend(
+            [
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                // Without these it rewrites `$` in the command and logs the command itself.
+                "--expand-environment=no",
+                "--description=Sei command",
+            ]
+            .map(String::from),
+        );
+        let high = format!("MemoryHigh={}", max / 10 * 9);
+        let max = format!("MemoryMax={max}");
+        for property in [&*high, &max, "TasksMax=25%", "OOMPolicy=stop"]
+            .iter()
+            .chain(more)
+        {
+            scope.push(format!("--property={property}"));
+        }
+        scope.push("--".into());
+        Some(scope)
+    }
+
+    pub fn works(scope: &[String]) -> bool {
+        std::process::Command::new("/usr/bin/env")
+            .args(scope)
+            .arg("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+}
+
 /// A piped command in its own process group with exactly `env`. The child dies with its handle.
 pub fn command(program: &Path, args: &[&str], cwd: &Path, env: &[(OsString, OsString)]) -> Command {
-    let mut command = Command::new(program);
+    let mut command = confined(program);
     command
         .args(args)
         .current_dir(cwd)
@@ -214,6 +311,47 @@ mod tests {
 
     fn alive(pid: u32) -> bool {
         nix::sys::signal::kill(Pid::from_raw(pid as i32), None).is_ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_command_out_of_memory_ends_alone_in_its_own_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |mut command: Command, script: &'static str| {
+            let work = dir.path().to_owned();
+            async move {
+                command
+                    .args(["-c", script])
+                    .current_dir(work)
+                    .env_clear()
+                    .envs(base_env())
+                    .output()
+                    .await
+                    .unwrap()
+            }
+        };
+        let text = |out: &std::process::Output| String::from_utf8_lossy(&out.stdout).into_owned();
+        // With or without systemd, it is picked before this process.
+        let script = "cat /proc/self/oom_score_adj; echo \"[$XDG_RUNTIME_DIR]\"; test $$ -gt 0";
+        let out = run(confined("sh"), script).await;
+        assert_eq!(text(&out), "300\n[]\n");
+        // `$$` reached the shell as written.
+        assert!(out.status.success());
+        let small = linux::open(64 << 20, &["MemorySwapMax=0"]).unwrap();
+        if !linux::works(&small) {
+            eprintln!("no systemd user manager here: the memory limit was not tested");
+            return;
+        }
+        let beside = tokio::spawn(run(confined("sh"), "sleep 3; cat /proc/self/cgroup"));
+        let hog = linux::command(&small, OsStr::new("sh"));
+        // A fixed amount, and none of it is captured: this process has no limit of its own.
+        let script = "python3 -c 'x = bytearray(256 << 20)' && echo survived";
+        let hog = run(hog, script).await;
+        assert!(!text(&hog).contains("survived"));
+        let beside = beside.await.unwrap();
+        assert!(beside.status.success());
+        let mine = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        assert!(text(&beside).contains(".scope") && text(&beside) != mine);
     }
 
     #[tokio::test]

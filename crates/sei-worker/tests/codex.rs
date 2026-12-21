@@ -207,10 +207,9 @@ async fn an_unauthorized_command_fails_closed_at_once_without_running() {
         panic!("expected a blocked turn, got {:?}", outcome.end);
     };
     assert!(requests[0].contains("touch ran.txt"), "{requests:?}");
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("decision")).unwrap(),
-        "decline"
-    );
+    // The turn may be stopped before the vendor has read the refusal.
+    let decision = std::fs::read_to_string(dir.path().join("decision"));
+    assert!(decision.map_or(true, |d| d == "decline"));
     assert!(!dir.path().join("ran.txt").exists());
     // Refusal does not wait for the vendor; the stop grace dominates.
     assert!(
