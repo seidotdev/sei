@@ -294,4 +294,32 @@ mod tests {
         })
         .unwrap();
     }
+
+    #[test]
+    fn every_commit_is_flushed_before_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = StorePool::open(&dir.path().join("space")).unwrap();
+        // Read the settings on the sole writer connection that issues every receipt.
+        let (sync, checkpoint, full) = pool
+            .writer
+            .transaction(None, |tx| {
+                let get = |pragma: &str| {
+                    tx.query_row(&format!("PRAGMA {pragma}"), [], |r| r.get::<_, i64>(0))
+                };
+                Ok((
+                    get("synchronous")?,
+                    get("checkpoint_fullfsync")?,
+                    get("fullfsync")?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(
+            (sync, checkpoint),
+            (2, 1),
+            "synchronous=FULL and checkpoint_fullfsync=ON"
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(full, 1, "macOS needs fullfsync for ordinary commits");
+        }
+    }
 }

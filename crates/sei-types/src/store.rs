@@ -435,7 +435,9 @@ pub trait PurgeStore {
         caller: &StoreCaller,
         request: &PurgeRequest,
     ) -> StoreResult<PurgeReceipt>;
-    /// Finish local cleanup. Return false while cleanup is still blocked.
+    /// Finish store-side cleanup: archive objects, released attachments, mirrors and the WAL.
+    /// Return false while cleanup is still blocked. The search index and backup rotation finish
+    /// separately; report the purge complete on this device only after both.
     async fn collect_purges(&self) -> StoreResult<bool>;
 }
 
