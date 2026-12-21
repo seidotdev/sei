@@ -155,6 +155,14 @@ pub(super) fn open(path: &Path) -> Result<Connection> {
     if version < 0 {
         return Err(StoreError::ForeignDatabase);
     }
+    // A restoring Space must remain isolated before migrations and dispatch recovery.
+    if version > 0
+        && reader
+            .prepare("SELECT 1 FROM space_state WHERE singleton=1 AND transfer_state='recovering'")?
+            .exists([])?
+    {
+        return Err(StoreError::Reconcile);
+    }
     drop(reader);
     super::pool::private_file(path)?;
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;

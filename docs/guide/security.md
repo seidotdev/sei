@@ -29,7 +29,7 @@ API keys, OAuth tokens, and authorized provider subscriptions stay on your `sei 
 
 #### After a purge
 
-Before confirming, check which forks share the history. You can purge an entire Session or erase a single sensitive event (`sei diary erase-event <event-id>`) across both active history and sealed archives without losing the rest of a long-lived Bot or Session conversation; erasing an event also starts a fresh underlying provider session on the next turn so the CLI's local transcript cannot re-inject the removed text. Sei blocks access first, clears derived copies including saved run inputs, queued text and search results, then updates or removes archived content. A minimal audit record remains. A fork needs its complete, authorized history. If a required segment is missing, the fork stops.
+Before confirming, check which forks share the history. The Owner can erase one event while it remains in active storage with `sei diary erase-event <event-id>`. If the event has been sealed, Sei rejects the request and shows which archive contains it. Removing that archive requires separate confirmation and erases all its contents. After an event is erased, the next turn starts a fresh provider session so the provider cannot reintroduce the text from its local transcript. Sei blocks access first, clears derived copies including saved run inputs, queued text and search results, then updates or removes archived content. A minimal audit record remains. A fork needs its complete, authorized history. If a required segment is missing, the fork stops.
 
 **Retry** closes for runs that need purged input. **Run Again** can use a complete, independent current task definition. Supply missing input yourself. Sei will not recover it from an old provider conversation.
 

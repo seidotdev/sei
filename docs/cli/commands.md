@@ -59,7 +59,7 @@ Use `sei tasks create --kind goal --from-task <task-id>` with a standalone root 
 | `sei status` | Show daemon status, connected Workers, and active sessions |
 | `sei doctor` | Run health checks across agents, network, and storage |
 | `sei doctor --bundle` | Export a redacted diagnostic bundle (including fleet health snapshots) for bug reports |
-| `sei diary erase-event <event-id>` | Permanently erase a single sensitive event payload across active or sealed history and reset the underlying provider session |
+| `sei diary erase-event <event-id>` | Erase one event in active storage as Owner and reset the provider session. A sealed event requires separate confirmation to purge its whole archive |
 | `sei debug replay <session-id>` | Deterministically replay active or sealed session history offline without spending model credits |
 | `sei corpus export --format eval\|sft\|dpo` | Export anonymized, redacted evaluation or training datasets locally from active and sealed history *(owner-only, planned)* |
 

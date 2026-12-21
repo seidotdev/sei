@@ -473,3 +473,22 @@ fn upgrading_a_populated_run_database_installs_seals_and_effect_constraints() {
         );
     }
 }
+
+#[test]
+fn a_space_in_recovery_cannot_open_for_service() {
+    let (_dir, path, pool, db) = fixture();
+    db.execute(
+        "INSERT INTO space_state(singleton,space_id,transfer_state,updated_at)
+         VALUES(1,'spc_01ARZ3NDEKTSV4RRFFQ69G5FAV','recovering','now')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    drop(pool);
+    let before = fs::read(path.join("sei.db")).unwrap();
+    assert!(matches!(
+        StorePool::open(&path),
+        Err(sei_store::sqlite::StoreError::Reconcile)
+    ));
+    assert_eq!(fs::read(path.join("sei.db")).unwrap(), before);
+}
