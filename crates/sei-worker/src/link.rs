@@ -8,7 +8,8 @@ use crate::{
 use sei_link::frame;
 use sei_types::envelope::{Envelope, Reply};
 use serde_json::{Value, json};
-use std::{io, path::PathBuf};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, io, path::PathBuf};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// One activity: a Codex turn in `cwd`.
@@ -20,6 +21,9 @@ struct Activity {
     #[serde(default)]
     pass_env: Vec<String>,
     run_marker: String,
+    /// The `codex` binary, when the daemon was told one; else the first on `PATH`.
+    #[serde(default)]
+    program: Option<PathBuf>,
 }
 
 async fn call<R, W>(
@@ -54,17 +58,52 @@ where
     }
 }
 
-/// `codex` from `SEI_CODEX_BIN`, else the first one on `PATH`.
-fn codex_program() -> io::Result<PathBuf> {
-    if let Some(bin) = std::env::var_os("SEI_CODEX_BIN") {
-        return Ok(bin.into());
-    }
+/// The first `codex` on `PATH`.
+fn codex_on_path() -> io::Result<PathBuf> {
     std::env::var_os("PATH")
         .iter()
         .flat_map(std::env::split_paths)
         .map(|dir| dir.join("codex"))
         .find(|candidate| candidate.is_file())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "codex is not installed on PATH"))
+}
+
+/// Each path `git status` lists, with a hash of its content (`None` when it is not a file).
+fn snapshot(cwd: &std::path::Path) -> io::Result<BTreeMap<String, Option<[u8; 32]>>> {
+    crate::loss::uncommitted(cwd)?
+        .into_iter()
+        .map(|path| {
+            let hash = match std::fs::read(cwd.join(&path)) {
+                Ok(bytes) => Some(Sha256::digest(&bytes).into()),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::IsADirectory
+                    ) =>
+                {
+                    None
+                }
+                Err(e) => return Err(e),
+            };
+            Ok((path, hash))
+        })
+        .collect()
+}
+
+/// Paths that appeared, disappeared, or changed content between two snapshots.
+fn changed(
+    before: &BTreeMap<String, Option<[u8; 32]>>,
+    after: &BTreeMap<String, Option<[u8; 32]>>,
+) -> Vec<String> {
+    let mut paths: Vec<String> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|p| before.get(*p) != after.get(*p))
+        .cloned()
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
 }
 
 /// Serve one activity. The run is cancelled when the daemon closes the link or `stop` resolves.
@@ -81,12 +120,13 @@ where
         call(&mut reader, &mut writer, "1", "worker.claim", json!({})).await?,
     )
     .map_err(io::Error::other)?;
-    // shortcut: a path already dirty before the turn is not reported again even if the turn
-    // changed it further; compare content hashes when results feed review.
-    let before = crate::loss::uncommitted(&activity.cwd).unwrap_or_default();
+    let before = snapshot(&activity.cwd);
     let cwd = activity.cwd.clone();
     let spec = codex::TurnSpec {
-        program: codex_program()?,
+        program: match activity.program.clone() {
+            Some(program) => program,
+            None => codex_on_path()?,
+        },
         env: clean_env(
             std::env::vars_os(),
             &activity.pass_env,
@@ -112,17 +152,19 @@ where
     };
     let report = match outcome {
         Ok(mut outcome) => {
-            outcome.workspace_changes = crate::loss::uncommitted(&cwd)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|path| !before.contains(path))
-                .collect();
+            match (before, snapshot(&cwd)) {
+                (Ok(before), Ok(after)) => {
+                    outcome.workspace_changes = Some(changed(&before, &after))
+                }
+                (Err(e), _) | (_, Err(e)) => outcome.workspace_check_error = Some(e.to_string()),
+            }
             json!({ "outcome": outcome })
         }
         Err(e) => json!({ "outcome": TurnOutcome {
             end: TurnEnd::Failed { reason: e.to_string() },
             thread_id: None, turn_id: None, message: String::new(),
-            changed_files: Vec::new(), workspace_changes: Vec::new(), observed_tools: Vec::new(),
+            changed_files: Vec::new(), workspace_changes: None,
+        workspace_check_error: None, observed_tools: Vec::new(),
         } }),
     };
     // The link may already be gone after a cancel; the daemon then has nothing to record.

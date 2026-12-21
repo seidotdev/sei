@@ -6,9 +6,9 @@ use nix::{
 use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
 use tokio::process::Command;
 
-/// Variables a harness may see from the Worker's own environment. Everything else, including
-/// host-agent markers such as `CLAUDE_CODE_ENTRYPOINT` and unrelated credentials, is dropped.
-const ALLOWED: &[&str] = &[
+/// Variables any child may see from its parent's environment. Everything else, including
+/// host-agent markers such as `CLAUDE_CODE_ENTRYPOINT` and credentials, is dropped.
+pub const BASE_ENV: &[&str] = &[
     "HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM",
     "TZ",
 ];
@@ -24,11 +24,18 @@ pub fn clean_env(
         .into_iter()
         .filter(|(k, _)| {
             k.to_str()
-                .is_some_and(|k| ALLOWED.contains(&k) || pass.iter().any(|p| p == k))
+                .is_some_and(|k| BASE_ENV.contains(&k) || pass.iter().any(|p| p == k))
         })
         .collect();
     env.push(("SEI_CLI_RUN".into(), run_marker.into()));
     env
+}
+
+/// The base variables of this process's environment, for a child that needs no credentials.
+pub fn base_env() -> Vec<(OsString, OsString)> {
+    std::env::vars_os()
+        .filter(|(k, _)| k.to_str().is_some_and(|k| BASE_ENV.contains(&k)))
+        .collect()
 }
 
 /// A piped command in its own process group with exactly `env`. The child dies with its handle.

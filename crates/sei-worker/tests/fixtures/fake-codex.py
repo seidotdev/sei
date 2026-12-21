@@ -22,6 +22,10 @@ def finish(status):
 def edit():
     with open(os.path.join(cwd, "hello.txt"), "w") as f:
         f.write("hello\n")
+    # A file that was already dirty before the turn changes again.
+    if os.path.exists(os.path.join(cwd, "notes.txt")):
+        with open(os.path.join(cwd, "notes.txt"), "a") as f:
+            f.write("more\n")
     item = lambda i: {"method": "item/completed", "params": {"threadId": "t1", "turnId": "u1", "item": i}}
     send(item({"type": "fileChange", "id": "i1", "changes": [{"path": "hello.txt", "kind": "add"}]}))
     send(item({"type": "agentMessage", "id": "i2", "text": "done"}))

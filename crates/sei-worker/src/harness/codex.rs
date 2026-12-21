@@ -102,7 +102,8 @@ async fn drive(
         turn_id: None,
         message: String::new(),
         changed_files: Vec::new(),
-        workspace_changes: Vec::new(),
+        workspace_changes: None,
+        workspace_check_error: None,
         observed_tools: Vec::new(),
     };
     // Raw, so a reply that drifted from the pinned schema still yields the turn ID.

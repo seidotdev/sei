@@ -79,6 +79,7 @@ struct Shared {
     trust: tokio::sync::Mutex<()>,
     workspaces: crate::workspace::Workspaces,
     workers: crate::worker::Workers,
+    ambient: std::collections::HashMap<String, String>,
 }
 
 impl Shared {
@@ -89,7 +90,13 @@ impl Shared {
 }
 
 /// Serve the Space at `home` until stopped. `explicit` marks a daemon the user started on purpose.
-pub async fn run(home: &Path, explicit: bool) -> Result<(), DaemonError> {
+/// `ambient` is the launching environment less the base variables. It stays in memory: only
+/// the names an Owner approved for a project reach that project's Worker.
+pub async fn run(
+    home: &Path,
+    explicit: bool,
+    ambient: std::collections::HashMap<String, String>,
+) -> Result<(), DaemonError> {
     let store = StorePool::open(home).map_err(|e| match e {
         sei_store::sqlite::StoreError::WriterActive => DaemonError::Incumbent,
         e => DaemonError::Store(e),
@@ -119,6 +126,7 @@ pub async fn run(home: &Path, explicit: bool) -> Result<(), DaemonError> {
         trust: tokio::sync::Mutex::new(()),
         workspaces: crate::workspace::Workspaces::new(home.clone(), store.clone()),
         workers: crate::worker::Workers::default(),
+        ambient,
     });
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(DaemonError::Io)?;
@@ -310,6 +318,22 @@ async fn handle(
             Ok(serde_json::to_value(project).map_err(internal)?)
         }
         "session.exec" => exec(shared, params, key).await,
+        "project.harness_env" => {
+            let id = project_id(params)?;
+            let names = match params.get("allow") {
+                Some(allow) => {
+                    let names = serde_json::from_value(allow.clone()).map_err(|_| {
+                        error(ErrorCode::InvalidParams, "allow must be a list of names")
+                    })?;
+                    shared
+                        .store
+                        .set_harness_env(&StoreCaller::Host, id, names)
+                        .await?
+                }
+                None => shared.store.harness_env(id).await?,
+            };
+            Ok(json!({ "project_id": id, "harness_env": names }))
+        }
         "project.inspect" => {
             let project = shared.store.project(project_id(params)?).await?;
             let path = shared.path.clone();
@@ -441,15 +465,49 @@ async fn exec(shared: &Shared, params: &Value, key: Option<String>) -> Result<Va
         .filter(|p| !p.is_empty())
         .ok_or_else(|| error(ErrorCode::InvalidParams, "prompt is required"))?;
     let title: String = prompt.chars().take(60).collect();
-    let workspace = match params["workspace_id"].as_str() {
-        Some(_) => shared.store.workspace(workspace_id(params)?).await?,
+    let existing = match params["workspace_id"].as_str() {
+        Some(_) => Some(shared.store.workspace(workspace_id(params)?).await?),
+        None => None,
+    };
+    let project = match &existing {
+        Some(workspace) => workspace.project_id,
+        None => project_id(params)?,
+    };
+    // Only names this project's Owner approved, checked before anything is created.
+    let requested: Vec<String> = params["pass_env"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|n| {
+            n.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| error(ErrorCode::InvalidParams, "pass_env must be names"))
+        })
+        .collect::<Result<_, _>>()?;
+    let approved = shared.store.harness_env(project).await?;
+    let refused: Vec<&str> = requested
+        .iter()
+        .filter(|n| !approved.contains(n))
+        .map(String::as_str)
+        .collect();
+    if !refused.is_empty() {
+        return Err(error(
+            ErrorCode::ScopeForbidden,
+            &format!(
+                "not approved for this project: {}; an Owner can allow them with `sei project env`",
+                refused.join(", ")
+            ),
+        ));
+    }
+    let workspace = match existing {
+        Some(workspace) => workspace,
         // The project's own checkout, the default local isolation.
         None => {
             shared
                 .workspaces
                 .create(
                     &StoreCaller::Host,
-                    project_id(params)?,
+                    project,
                     Some(title.clone()),
                     CheckoutKind::LocalCheckout,
                     None,
@@ -477,17 +535,17 @@ async fn exec(shared: &Shared, params: &Value, key: Option<String>) -> Result<Va
         // A retry never runs the turn again; the original outcome is reported where it ran.
         return Ok(result);
     }
-    let pass_env: Vec<&str> = params["pass_env"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
+    // Names travel over the link; the values only in the Worker's environment.
+    let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = requested
+        .iter()
+        .filter_map(|n| shared.ambient.get(n).map(|v| (n.into(), v.into())))
         .collect();
     let activity = json!({
-        "cwd": workspace.root_path, "prompt": prompt, "pass_env": pass_env,
+        "cwd": workspace.root_path, "prompt": prompt, "pass_env": requested,
+        "program": shared.ambient.get("SEI_CODEX_BIN"),
         "run_marker": session.physical_session_id,
     });
-    let report = crate::worker::run(activity, &shared.workers).await;
+    let report = crate::worker::run(activity, env, &shared.workers).await;
     let outcome = report
         .as_ref()
         .map(|r| r["outcome"].clone())

@@ -18,7 +18,24 @@ pub enum Created {
     Adopted,
 }
 
-pub use git_cow::git;
+/// `git -C dir args`, trimmed stdout. Ported from `git_cow::git`, but with only the base
+/// environment: no credentials, and no `GIT_DIR`-style variables to redirect it.
+pub fn git(dir: &Path, args: &[&str]) -> std::io::Result<String> {
+    let out = std::process::Command::new("git")
+        .env_clear()
+        .envs(crate::process::base_env())
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(format!(
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
 
 fn refuse(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)

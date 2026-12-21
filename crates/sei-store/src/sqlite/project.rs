@@ -299,6 +299,56 @@ fn restore(tx: &Transaction<'_>, caller: &StoreCaller, id: &str) -> Result<Regis
     load(tx, id)
 }
 
+fn harness_env(db: &rusqlite::Connection, id: &str) -> Result<Vec<String>> {
+    let meta: Option<Option<String>> = db
+        .query_row(
+            "SELECT meta_json FROM projects WHERE id=? AND deleted_at IS NULL",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let meta = meta.ok_or(StoreError::Conflict)?;
+    let meta: serde_json::Value = meta
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(meta["harness_env"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_str().map(str::to_owned))
+        .collect())
+}
+
+fn set_harness_env(
+    tx: &Transaction<'_>,
+    caller: &StoreCaller,
+    id: &str,
+    mut names: Vec<String>,
+) -> Result<Vec<String>> {
+    authorize(tx, caller)?;
+    let valid = |n: &str| {
+        n.len() <= 128
+            && !n.starts_with("SEI_")
+            && n.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if names.len() > 32 || !names.iter().all(|n| valid(n)) {
+        return Err(StoreError::InvalidEvent);
+    }
+    names.sort();
+    names.dedup();
+    harness_env(tx, id)?;
+    tx.execute(
+        &format!("UPDATE projects SET meta_json=json_set(coalesce(meta_json,'{{}}'),'$.harness_env',json(?)),updated_at={NOW} WHERE id=?"),
+        (serde_json::to_string(&names)?, id),
+    )?;
+    Ok(names)
+}
+
 impl ProjectStore for StorePool {
     async fn init_space(&self) -> StoreResult<SpaceInit> {
         let writer = self.writer.clone();
@@ -337,6 +387,29 @@ impl ProjectStore for StorePool {
         let (writer, caller) = (self.writer.clone(), caller.clone());
         blocking::unblock(move || {
             writer.transaction(None, move |tx| restore(tx, &caller, &id.to_string()))
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    async fn harness_env(&self, id: ProjectId) -> StoreResult<Vec<String>> {
+        let pool = self.clone();
+        blocking::unblock(move || pool.read(|db| harness_env(db, &id.to_string())))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn set_harness_env(
+        &self,
+        caller: &StoreCaller,
+        id: ProjectId,
+        names: Vec<String>,
+    ) -> StoreResult<Vec<String>> {
+        let (writer, caller) = (self.writer.clone(), caller.clone());
+        blocking::unblock(move || {
+            writer.transaction(None, move |tx| {
+                set_harness_env(tx, &caller, &id.to_string(), names)
+            })
         })
         .await
         .map_err(Into::into)

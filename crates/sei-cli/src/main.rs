@@ -100,6 +100,17 @@ enum Project {
     Remove { project_id: String },
     /// Bring back a removed project and its coordinator under the same IDs.
     Restore { project_id: String },
+    /// Show or set which of the daemon's launching environment variables this project's
+    /// harnesses may see when `sei exec --pass-env` asks for them.
+    Env {
+        project_id: String,
+        /// Allow exactly these names, replacing the list. Repeat for each.
+        #[arg(long = "allow", value_name = "NAME")]
+        allow: Vec<String>,
+        /// Allow none.
+        #[arg(long, conflicts_with = "allow")]
+        clear: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -115,6 +126,9 @@ enum Daemon {
     Run {
         #[arg(long)]
         explicit: bool,
+        /// Read the launching environment from stdin instead of inheriting it.
+        #[arg(long)]
+        env_stdin: bool,
     },
 }
 
@@ -167,10 +181,14 @@ fn main() -> ExitCode {
             }
         };
         match action {
-            Daemon::Run { explicit } => {
+            Daemon::Run {
+                explicit,
+                env_stdin,
+            } => {
                 // Detach from the launching terminal's session.
                 let _ = nix::unistd::setsid();
-                sei_control::daemon::run(&home, explicit)
+                let ambient = launch_env(env_stdin).map_err(|e| (1, e.to_string()))?;
+                sei_control::daemon::run(&home, explicit, ambient)
                     .await
                     .map_err(|e| (e.exit_code(), e.to_string()))
             }
@@ -249,6 +267,22 @@ async fn confirm_exit(mut daemon: Child) -> Result<(), (u8, String)> {
     }
 }
 
+/// The launching environment, less the base variables: from stdin when the CLI started the
+/// daemon, else this process's own (a daemon run by hand keeps it in its environment too).
+fn launch_env(from_stdin: bool) -> std::io::Result<std::collections::HashMap<String, String>> {
+    use std::io::Read;
+    if !from_stdin {
+        return Ok(std::env::vars()
+            .filter(|(k, _)| !sei_worker::process::BASE_ENV.contains(&k.as_str()))
+            .collect());
+    }
+    let mut text = String::new();
+    std::io::stdin()
+        .take(4 * 1024 * 1024)
+        .read_to_string(&mut text)?;
+    serde_json::from_str(&text).map_err(std::io::Error::other)
+}
+
 fn fail(e: LinkError) -> (u8, String) {
     (e.exit_code(), e.to_string())
 }
@@ -259,18 +293,29 @@ fn space_home(flag: Option<PathBuf>) -> Option<PathBuf> {
         .or_else(|| std::env::home_dir().map(|home| home.join(".sei")))
 }
 
-/// Start the daemon in the background, detached from this terminal.
+/// Start the daemon in the background, detached from this terminal. It starts with only the
+/// base environment, so nothing it runs inherits credentials; the rest of this environment goes
+/// over stdin into its memory, for the variables an Owner approves per project.
 fn launch(home: &Path) -> std::io::Result<Child> {
-    Command::new(std::env::current_exe()?)
+    use std::io::Write;
+    let ambient: std::collections::BTreeMap<String, String> = std::env::vars()
+        .filter(|(k, _)| !sei_worker::process::BASE_ENV.contains(&k.as_str()))
+        .collect();
+    let mut child = Command::new(std::env::current_exe()?)
         .arg("--home")
         .arg(home)
-        .args(["daemon", "run"])
+        .args(["daemon", "run", "--env-stdin"])
+        .env_clear()
+        .envs(sei_worker::process::base_env())
         .current_dir("/")
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
-        .spawn()
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("piped");
+    stdin.write_all(&serde_json::to_vec(&ambient)?)?;
+    Ok(child)
 }
 
 async fn start(home: &Path) -> Result<(), LinkError> {
@@ -325,6 +370,17 @@ async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
         }
         Project::Restore { project_id } => {
             ("project.restore", json!({ "project_id": project_id }), None)
+        }
+        Project::Env {
+            project_id,
+            allow,
+            clear,
+        } => {
+            let mut params = json!({ "project_id": project_id });
+            if clear || !allow.is_empty() {
+                params["allow"] = json!(allow);
+            }
+            ("project.harness_env", params, None)
         }
     };
     send(home, method, params, key).await

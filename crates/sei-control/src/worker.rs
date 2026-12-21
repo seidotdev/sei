@@ -92,8 +92,13 @@ impl Drop for Reap {
     }
 }
 
-/// Run `activity` in a new Worker process and return its report.
-pub(crate) async fn run(activity: Value, workers: &Workers) -> Result<Value, SeiError> {
+/// Run `activity` in a new Worker process and return its report. The Worker sees the base
+/// environment plus `env`, the approved variables for this activity, and nothing else.
+pub(crate) async fn run(
+    activity: Value,
+    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    workers: &Workers,
+) -> Result<Value, SeiError> {
     let fail = |e: io::Error| SeiError {
         code: ErrorCode::Internal,
         message: e.to_string(),
@@ -102,6 +107,9 @@ pub(crate) async fn run(activity: Value, workers: &Workers) -> Result<Value, Sei
     };
     let mut child = tokio::process::Command::new(std::env::current_exe().map_err(fail)?)
         .arg("worker")
+        .env_clear()
+        .envs(sei_worker::process::base_env())
+        .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

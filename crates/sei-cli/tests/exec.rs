@@ -17,46 +17,60 @@ fn fake_codex() -> PathBuf {
 fn space() -> (tempfile::TempDir, PathBuf, String) {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("demo");
-    fs::create_dir(&repo).unwrap();
-    for args in [
-        &["init", "-q"][..],
-        &[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "init",
-        ],
-    ] {
+    git_repo(&repo);
+    let id = add(dir.path(), &repo);
+    allow(dir.path(), &id, &["FAKE_CODEX"]);
+    (dir, repo, id)
+}
+
+/// An Owner approves these launching-environment variables for the project's harnesses.
+fn allow(dir: &Path, project: &str, names: &[&str]) {
+    let mut args = vec!["project", "env", project];
+    for name in names {
+        args.extend(["--allow", name]);
+    }
+    let out = sei(dir, "edit", &args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn git_repo(path: &Path) {
+    fs::create_dir(path).unwrap();
+    let commit = [
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+    ];
+    for args in [&["init", "-q"][..], &commit] {
         assert!(
             Command::new("git")
                 .args(args)
-                .current_dir(&repo)
+                .current_dir(path)
                 .status()
                 .unwrap()
                 .success()
         );
     }
-    let out = sei(
-        dir.path(),
-        "edit",
-        &["project", "add", repo.to_str().unwrap()],
-    );
+}
+
+fn add(dir: &Path, path: &Path) -> String {
+    let out = sei(dir, "edit", &["project", "add", path.to_str().unwrap()]);
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
     let project: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    (
-        dir,
-        repo,
-        project["project_id"].as_str().unwrap().to_owned(),
-    )
+    project["project_id"].as_str().unwrap().to_owned()
 }
 
 fn command(dir: &Path, mode: &str, args: &[&str]) -> Command {
@@ -217,4 +231,217 @@ fn cancelling_exec_stops_the_harness_and_its_descendants() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[test]
+fn a_warm_daemon_gives_each_project_only_its_approved_variables() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    git_repo(&a);
+    git_repo(&b);
+    // The daemon starts from a terminal holding two credentials and an unrelated variable.
+    let started = command(dir.path(), "env", &["daemon", "start"])
+        .env("SECRET_A", "marker-a-7f3c")
+        .env("SECRET_B", "marker-b-91d2")
+        .env("UNRELATED_TOKEN", "marker-u-55e0")
+        .output()
+        .unwrap();
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    // The daemon itself holds no credential in its environment, so nothing it starts without
+    // clearing (git run by a library, a repository's git hooks) can inherit one.
+    let env = daemon_environment(&dir.path().join("space"));
+    assert!(env.contains("PATH=") && !env.contains("marker-"), "{env}");
+    let (pa, pb) = (add(dir.path(), &a), add(dir.path(), &b));
+    allow(dir.path(), &pa, &["FAKE_CODEX", "SECRET_A"]);
+    allow(dir.path(), &pb, &["FAKE_CODEX"]);
+
+    // The requesting terminal's own value is never used: only names cross the RPC.
+    let args = [
+        "exec",
+        "--project",
+        &pa,
+        "--pass-env",
+        "SECRET_A",
+        "--pass-env",
+        "FAKE_CODEX",
+        "go",
+    ];
+    let out = command(dir.path(), "env", &args)
+        .env("SECRET_A", "client-side-value")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env: serde_json::Value =
+        serde_json::from_slice(&fs::read(a.join("env.json")).unwrap()).unwrap();
+    assert_eq!(env["SECRET_A"], "marker-a-7f3c");
+    assert!(env.get("SECRET_B").is_none() && env.get("UNRELATED_TOKEN").is_none());
+
+    // Another project cannot ask for it; nothing is delegated or run.
+    let args = [
+        "exec",
+        "--project",
+        &pb,
+        "--pass-env",
+        "SECRET_A",
+        "--pass-env",
+        "FAKE_CODEX",
+        "go",
+    ];
+    let refused = sei(dir.path(), "env", &args);
+    assert_eq!(
+        refused.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("SECRET_A"));
+    assert!(refused.stdout.is_empty() && !b.join("env.json").exists());
+    let out = sei(
+        dir.path(),
+        "env",
+        &["exec", "--project", &pb, "--pass-env", "FAKE_CODEX", "go"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env: serde_json::Value =
+        serde_json::from_slice(&fs::read(b.join("env.json")).unwrap()).unwrap();
+    for name in ["SECRET_A", "SECRET_B", "UNRELATED_TOKEN", "SEI_CODEX_BIN"] {
+        assert!(env.get(name).is_none(), "{name} reached project B");
+    }
+    // `SEI_` names are reserved and cannot be approved.
+    let reserved = sei(
+        dir.path(),
+        "edit",
+        &["project", "env", &pb, "--allow", "SEI_CODEX_BIN"],
+    );
+    assert!(!reserved.status.success());
+
+    assert!(
+        sei(dir.path(), "edit", &["daemon", "stop"])
+            .status
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !daemon_gone(dir.path()) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // No value reached the Space's database, its log or any other file there.
+    for path in walk(&dir.path().join("space")) {
+        let bytes = fs::read(&path).unwrap_or_default();
+        for marker in ["marker-a-7f3c", "marker-b-91d2", "marker-u-55e0"] {
+            let found = bytes.windows(marker.len()).any(|w| w == marker.as_bytes());
+            assert!(!found, "{marker} in {}", path.display());
+        }
+    }
+}
+
+/// The environment of the daemon serving `space`, as the OS reports it.
+fn daemon_environment(space: &Path) -> String {
+    let pattern = format!("{} daemon run", space.display());
+    let out = Command::new("pgrep")
+        .args(["-f", &pattern])
+        .output()
+        .unwrap();
+    let pid = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .expect("a daemon")
+        .trim()
+        .to_owned();
+    match fs::read(format!("/proc/{pid}/environ")) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).replace('\0', "\n"),
+        // macOS: `ps -E` appends the environment to the command line.
+        Err(_) => {
+            let out = Command::new("ps")
+                .args(["-E", "-ww", "-o", "command=", "-p", &pid])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+    }
+}
+
+fn walk(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(walk(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+#[test]
+fn reported_changes_are_verified_and_never_guessed() {
+    let (dir, repo, project) = space();
+    // Dirty before the turn: one file the turn changes again, one it leaves alone.
+    fs::write(repo.join("notes.txt"), "draft\n").unwrap();
+    fs::write(repo.join("same.txt"), "untouched\n").unwrap();
+    let out = sei(
+        dir.path(),
+        "edit",
+        &[
+            "exec",
+            "--project",
+            &project,
+            "--pass-env",
+            "FAKE_CODEX",
+            "go",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        result["outcome"]["workspace_changes"],
+        serde_json::json!(["hello.txt", "notes.txt"])
+    );
+
+    // Without git the changes are unknown, not empty.
+    let plain = dir.path().join("plain");
+    fs::create_dir(&plain).unwrap();
+    let folder = add(dir.path(), &plain);
+    allow(dir.path(), &folder, &["FAKE_CODEX"]);
+    let out = sei(
+        dir.path(),
+        "edit",
+        &[
+            "exec",
+            "--project",
+            &folder,
+            "--pass-env",
+            "FAKE_CODEX",
+            "go",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(result["outcome"]["workspace_changes"].is_null());
+    assert!(
+        result["outcome"]["workspace_check_error"]
+            .as_str()
+            .is_some()
+    );
 }

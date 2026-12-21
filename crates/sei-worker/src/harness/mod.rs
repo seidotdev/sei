@@ -29,10 +29,14 @@ pub struct TurnOutcome {
     /// Files the vendor reported changing. A claim, not proof: Codex may also write with shell
     /// commands, which it does not report as file changes.
     pub changed_files: Vec<String>,
-    /// Paths `git status` shows changed after the turn that were clean before it: what the
-    /// Worker verified in the workspace itself.
+    /// Paths whose content the Worker saw change during the turn: new to `git status`, gone
+    /// from it, or dirty before and after with different content. `None` when git could not
+    /// answer, which never means "nothing changed".
     #[serde(default)]
-    pub workspace_changes: Vec<String>,
+    pub workspace_changes: Option<Vec<String>>,
+    /// Why `workspace_changes` is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_check_error: Option<String>,
     /// Tools the vendor ran on its own authority, kept as evidence only.
     pub observed_tools: Vec<String>,
 }

@@ -1,6 +1,6 @@
 //! Repository hooks and services from `sei.json`. The caller parses the bytes the Owner
 //! approved; nothing here reads the repository's configuration from disk.
-use crate::process::stop_group;
+use crate::process::{base_env, stop_group};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, io, path::Path, process::Stdio, time::Duration};
 use tokio::{
@@ -66,6 +66,9 @@ fn command(cmd: &str, cwd: &Path) -> Command {
     command
         .args(["-c", cmd])
         .current_dir(cwd)
+        // Repository commands get no credentials from the daemon's environment.
+        .env_clear()
+        .envs(base_env())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -198,5 +201,32 @@ impl Running {
         for workspace in workspaces {
             self.stop(&workspace, false).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn repository_hooks_get_no_credentials_from_the_daemon() {
+        // Cargo sets this for the test process; it stands in for a credential in the daemon's
+        // environment.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let hook = Hook {
+            cmd: "env > env.txt".into(),
+            background: false,
+        };
+        let runs = Running::default()
+            .run_hooks("w", &[hook], dir.path(), Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(runs[0].code, Some(0));
+        let env = std::fs::read_to_string(dir.path().join("env.txt")).unwrap();
+        assert!(
+            env.contains("PATH=") && !env.contains("CARGO_MANIFEST_DIR"),
+            "{env}"
+        );
     }
 }

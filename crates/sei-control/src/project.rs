@@ -12,6 +12,8 @@ pub struct Identity {
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
+        .env_clear()
+        .envs(sei_worker::process::base_env())
         .arg("-C")
         .arg(dir)
         .args(args)

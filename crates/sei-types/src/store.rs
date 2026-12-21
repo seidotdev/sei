@@ -517,6 +517,16 @@ pub trait ProjectStore {
         id: crate::id::ProjectId,
     ) -> StoreResult<RegisteredProject>;
     async fn project(&self, id: crate::id::ProjectId) -> StoreResult<RegisteredProject>;
+    /// Names of the launching-environment variables an Owner lets this project's harnesses
+    /// see. Stored in the Space, never read from the repository.
+    async fn harness_env(&self, id: crate::id::ProjectId) -> StoreResult<Vec<String>>;
+    /// Replace that list. Names must look like `NAME_1`; `SEI_` names are reserved.
+    async fn set_harness_env(
+        &self,
+        caller: &StoreCaller,
+        id: crate::id::ProjectId,
+        names: Vec<String>,
+    ) -> StoreResult<Vec<String>>;
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
