@@ -87,6 +87,7 @@ struct Shared {
     store: StorePool,
     host: HostId,
     providers: crate::provider::Providers,
+    derived: crate::derived::Derived,
     /// Serializes read-modify-write of the approval file.
     trust: tokio::sync::Mutex<()>,
     workspaces: crate::workspace::Workspaces,
@@ -168,6 +169,10 @@ pub async fn run(
         host: space.host_id,
         trust: tokio::sync::Mutex::new(()),
         providers: crate::provider::Providers::new(home.clone(), config.offline),
+        derived: crate::derived::Derived::new(
+            store.clone(),
+            config.time_zone.unwrap_or_else(crate::derived::system_zone),
+        ),
         workspaces: crate::workspace::Workspaces::new(home.clone(), store.clone()),
         checkpoints: crate::checkpoint::Checkpoints::new(
             home.clone(),
@@ -736,6 +741,7 @@ async fn sweep(shared: Arc<Shared>) {
     let every =
         sei_worker::session::SWEEP.min(shared.idle.max(std::time::Duration::from_millis(100)));
     loop {
+        shared.derived.catch_up().await;
         tokio::time::sleep(every).await;
         finish_purges(&shared.store).await;
         // Store what ended in the background; not only once the Session is idle for long.
@@ -847,6 +853,40 @@ async fn handle(
                     })
                     .collect::<Vec<_>>()
             ))
+        }
+        "diary.search" => {
+            let text = |key: &str| params[key].as_str().map(str::to_owned);
+            let day = |key: &str| match text(key) {
+                // The index compares days as text, so only the full form will do.
+                Some(day)
+                    if day
+                        .parse::<jiff::civil::Date>()
+                        .is_ok_and(|d| d.to_string() == day) =>
+                {
+                    Ok(Some(day))
+                }
+                Some(day) => Err(error(
+                    ErrorCode::InvalidParams,
+                    &format!("{day} is not a date like 2026-01-31"),
+                )),
+                None => Ok(None),
+            };
+            let agent = text("agent_id")
+                .map(|id| {
+                    id.parse()
+                        .map_err(|_| error(ErrorCode::InvalidParams, "agent_id"))
+                })
+                .transpose()?;
+            let search = sei_types::store::DiarySearch {
+                query: text("query")
+                    .filter(|q| !q.trim().is_empty())
+                    .ok_or_else(|| error(ErrorCode::InvalidParams, "query is required"))?,
+                agent,
+                from: day("from")?,
+                to: day("to")?,
+                limit: params["limit"].as_u64().unwrap_or(20).clamp(1, 100) as u32,
+            };
+            Ok(json!(shared.derived.search(&search).await?))
         }
         // Only a full ID stops work; a name could match the wrong Session.
         "session.stop" => {

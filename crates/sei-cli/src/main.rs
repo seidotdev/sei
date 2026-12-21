@@ -91,6 +91,11 @@ enum Command_ {
         #[arg(long)]
         follow: bool,
     },
+    /// Search what was said in your Sessions and Bots.
+    Diary {
+        #[command(subcommand)]
+        action: Diary,
+    },
     /// Stop the running turn of one Session. Only a full Session ID is accepted.
     Stop { session_id: String },
     /// Continue a Session's vendor thread with another prompt, sent once it resumed.
@@ -151,6 +156,28 @@ enum Workspace {
     },
     /// Review and approve the repository configuration this workspace would run.
     ApproveHooks { workspace_id: String },
+}
+
+#[derive(Subcommand)]
+enum Diary {
+    /// Find text in what you and your agents said, newest first.
+    Search {
+        query: String,
+        /// Only this Session or Bot.
+        #[arg(long)]
+        agent: Option<String>,
+        /// From this day on, as YYYY-MM-DD.
+        #[arg(long)]
+        from: Option<String>,
+        /// Up to and including this day.
+        #[arg(long)]
+        to: Option<String>,
+        /// At most 100.
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -319,6 +346,7 @@ fn main() -> ExitCode {
                 return exec(&home, params).await;
             }
             Command_::Agents { json } => return agents(&home, json).await,
+            Command_::Diary { action } => return diary(&home, action).await,
             Command_::Attach { target } => return follow(&home, &target, true).await,
             Command_::Logs {
                 target,
@@ -490,6 +518,42 @@ async fn agents(home: &Path, as_json: bool) -> Result<(), (u8, String)> {
             s["session_id"].as_str().unwrap_or_default(),
             running,
             s["title"].as_str().unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+async fn diary(home: &Path, action: Diary) -> Result<(), (u8, String)> {
+    let Diary::Search {
+        query,
+        agent,
+        from,
+        to,
+        limit,
+        json,
+    } = action;
+    let mut connection = local::connect(home, true, Some(&launch))
+        .await
+        .map_err(fail)?
+        .expect("started");
+    let params = json!({ "query": query, "agent_id": agent, "from": from, "to": to,
+        "limit": limit });
+    let found = connection
+        .call("diary.search", params)
+        .await
+        .map_err(fail)?;
+    if json {
+        println!("{found}");
+        return Ok(());
+    }
+    for m in found.as_array().into_iter().flatten() {
+        let text = |key: &str| m[key].as_str().unwrap_or_default();
+        println!(
+            "{}  {}  {}: {}",
+            text("date"),
+            text("agent_id"),
+            text("sender"),
+            text("excerpt").replace(char::is_control, " ")
         );
     }
     Ok(())

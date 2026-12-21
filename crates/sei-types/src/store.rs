@@ -350,6 +350,27 @@ pub enum SearchHit {
     Seal(String),
 }
 
+/// The Owner's search. Days are in the zone of the index, both ends included.
+#[derive(Clone, Debug)]
+pub struct DiarySearch {
+    pub query: String,
+    pub agent: Option<AgentId>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DiaryMatch {
+    pub agent_id: String,
+    pub event_id: String,
+    pub seq: i64,
+    pub date: Option<String>,
+    pub sender: String,
+    /// The text around the first match, not all of it.
+    pub excerpt: String,
+}
+
 /// Rebuildable full-text index. It trails primary storage and never takes its write lock.
 pub trait SearchIndex {
     /// Diary hits visible to one Session or Bot, newest first. Project results never match here.
@@ -367,6 +388,9 @@ pub trait SearchIndex {
         query: &str,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<String>>;
+    /// What the Owner finds in every Session and Bot, or in one, newest first. Nothing that
+    /// was erased is returned, even while the index still trails that.
+    async fn search_all(&self, search: &DiarySearch) -> StoreResult<Vec<DiaryMatch>>;
     /// Catch up with primary storage: applied purges first, then new history and results.
     async fn flush(&self) -> StoreResult<()>;
     /// Drop every row and index primary storage again.
@@ -747,6 +771,12 @@ pub trait MirrorStore {
         date: &str,
         time_zone: &str,
     ) -> StoreResult<()>;
+    /// Bring every enabled mirror up to date. Returns the Bots whose mirror could not be
+    /// written; they are tried again on the next call.
+    async fn catch_up_mirrors(
+        &self,
+        time_zone: &str,
+    ) -> StoreResult<Vec<(AgentId, crate::error::SeiError)>>;
 }
 
 /// A workspace snapshot to record. `refs_json` is the disk side's description of it.

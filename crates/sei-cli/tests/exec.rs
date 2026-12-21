@@ -2251,3 +2251,69 @@ fn a_thread_that_lost_the_last_turn_gets_no_prompt_and_an_unseen_end_is_not_a_su
     let prompts = sent(&log).iter().filter(|s| s.contains("vanish")).count();
     assert_eq!(prompts, 1);
 }
+
+#[test]
+fn a_finished_turn_is_searchable_at_once_and_a_bots_mirror_is_written_by_the_daemon() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    // A Bot that spoke today and has its mirror on.
+    let home = dir.path().canonicalize().unwrap().join("bot");
+    fs::create_dir(&home).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("space/sei.db")).unwrap();
+    db.execute(
+        "UPDATE agents SET diary_mirror_enabled=1,home_path=? WHERE bot_role='space_coordinator'",
+        [home.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO timeline_events(id,segment_id,stream_seq,batch_end_stream_seq,agent_id,channel,acts_for_role,actor_kind,kind,payload_json,content_sha256,occurred_at)
+         SELECT 'evt_01ARZ3NDEKTSV4RRFFQ69G5FAV',head_segment_id,1,1,id,'cli','owner','user','message.user',json_object('text','good morning'),'x',strftime('%Y-%m-%dT%H:%M:%SZ','now')
+         FROM agents WHERE bot_role='space_coordinator'",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    fs::write(dir.path().join("space/search.db"), "damaged").unwrap();
+    let zone = |zone: &str| fs::write(dir.path().join("space/config.toml"), zone).unwrap();
+    zone("time_zone = \"Mars/Olympus\"");
+    let out = sei(dir.path(), "edit", &["diary", "search", "x"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not an IANA zone"));
+    zone("time_zone = \"Asia/Shanghai\"");
+
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let session = turn(
+        dir.path(),
+        &["exec", "--project", &project, "fake:edit a zebra"],
+    );
+    let search = |args: &[&str]| {
+        let out = sei(dir.path(), "edit", &[&["diary", "search"], args].concat());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let found = search(&["zebra", "--agent", &session]);
+    assert_eq!(found.lines().count(), 1, "{found}");
+    assert!(found.contains(&session) && found.contains("user: fake:edit a zebra"));
+    assert_eq!(search(&["zebra", "--to", "2020-01-01"]), "");
+    let out = sei(
+        dir.path(),
+        "edit",
+        &["diary", "search", "zebra", "--from", "yesterday"],
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a date"));
+    let diary = home.join("diary");
+    wait_for("the mirror", || diary.join(".zone").exists());
+    assert_eq!(
+        fs::read_to_string(diary.join(".zone")).unwrap(),
+        "Asia/Shanghai\n"
+    );
+    wait_for("the day", || {
+        fs::read_dir(&diary).unwrap().any(|day| {
+            fs::read_to_string(day.unwrap().path()).is_ok_and(|text| text.contains("good morning"))
+        })
+    });
+}

@@ -35,7 +35,9 @@ pub struct StorePool {
     pub(super) retry_source: Option<(String, std::sync::Arc<dyn super::RetryEvidenceSource>)>,
     readers: std::sync::Arc<std::sync::Mutex<Vec<Connection>>>,
     pub(super) purge_lock: std::sync::Arc<std::sync::Mutex<()>>,
-    pub(super) mirror: std::sync::Arc<std::sync::Mutex<()>>,
+    /// Serializes mirror writes, and holds the last event each Bot's mirror includes.
+    pub(super) mirror:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<sei_types::id::AgentId, i64>>>,
 }
 
 impl StorePool {

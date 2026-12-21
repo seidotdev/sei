@@ -120,6 +120,7 @@ Use `sei tasks create --kind goal --from-task <task-id>` with a standalone root 
 | `sei status` | Show daemon status, connected Workers, and active sessions |
 | `sei doctor` | Run health checks across agents, network, and storage |
 | `sei doctor --bundle` | Export a redacted diagnostic bundle (including fleet health snapshots) for bug reports |
+| `sei diary search "<words>" [--agent <id>] [--from <day>] [--to <day>] [--limit <N>] [--json]` | Find text in what you and your agents said, across all Sessions and Bots or in one, newest first: 20 results, at most 100. Every word must match; punctuation is literal, and Chinese works from one character. Days are `YYYY-MM-DD` in this machine's time zone, or the one in `time_zone = "Europe/Paris"` in the Space's `config.toml`. Tool output is not searched. The index is `search.db`; it can be deleted while the daemon is stopped, and Sei makes it again |
 | `sei diary erase-event <event-id>` | Planned. Erase one event in active storage as Owner and reset the provider session. A sealed event requires separate confirmation to purge its whole archive |
 | `sei debug replay <session-id>` | Deterministically replay active or sealed session history offline without spending model credits |
 | `sei corpus export --format eval\|sft\|dpo` | Export anonymized, redacted evaluation or training datasets locally from active and sealed history *(owner-only, planned)* |

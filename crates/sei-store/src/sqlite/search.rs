@@ -6,7 +6,7 @@ use jiff::{Timestamp, tz::TimeZone};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use sei_types::{
     id::{AgentId, ProjectId},
-    store::{PurgeScope, SearchHit, SearchIndex, StoreResult},
+    store::{DiaryMatch, DiarySearch, PurgeScope, SearchHit, SearchIndex, StoreResult},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -78,7 +78,26 @@ struct Batch {
 impl SearchDb {
     /// Open or create `search.db` beside the space's `sei.db`. `time_zone` is the user's IANA
     /// zone for `diary_date`. A changed zone rebuilds the index.
+    /// So does a damaged file: nothing is lost with it. [`SearchIndex::flush`] fills the index.
     pub fn open(pool: &StorePool, time_zone: &str) -> Result<Self> {
+        use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+        match Self::open_file(pool, time_zone) {
+            Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, _)))
+                if matches!(e.code, DatabaseCorrupt | NotADatabase) =>
+            {
+                for name in ["search.db", "search.db-wal", "search.db-shm"] {
+                    match std::fs::remove_file(pool.path.with_file_name(name)) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                        _ => {}
+                    }
+                }
+                Self::open_file(pool, time_zone)
+            }
+            opened => opened,
+        }
+    }
+
+    fn open_file(pool: &StorePool, time_zone: &str) -> Result<Self> {
         let zone = TimeZone::get(time_zone).map_err(|_| StoreError::InvalidEvent)?;
         let path = pool.path.with_file_name("search.db");
         private_file(&path)?;
@@ -113,7 +132,7 @@ impl SearchDb {
             }),
         };
         if stored.as_deref() != Some(time_zone) {
-            db.rebuild_now()?;
+            db.reset()?;
         }
         Ok(db)
     }
@@ -361,23 +380,26 @@ impl SearchDb {
         }
     }
 
+    fn reset(&self) -> Result<()> {
+        let mut writer = self.inner.writer.lock().unwrap();
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("DROP TABLE diary_fts; DROP TABLE search_meta;")?;
+        tx.execute_batch(SCHEMA)?;
+        // Purges already applied in primary storage are reflected in every row read from now on.
+        let applied = self
+            .inner
+            .pool
+            .read(|db| Ok(applied_since(db, 0)?.last().map_or(0, |(order, _)| *order)))?;
+        tx.execute(
+            "INSERT INTO search_meta VALUES('last_purge_seq',?),('time_zone',?)",
+            (applied.to_string(), &self.inner.zone_name),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn rebuild_now(&self) -> Result<()> {
-        {
-            let mut writer = self.inner.writer.lock().unwrap();
-            let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute_batch("DROP TABLE diary_fts; DROP TABLE search_meta;")?;
-            tx.execute_batch(SCHEMA)?;
-            // Purges already applied in primary storage are reflected in every row read from now on.
-            let applied = self
-                .inner
-                .pool
-                .read(|db| Ok(applied_since(db, 0)?.last().map_or(0, |(order, _)| *order)))?;
-            tx.execute(
-                "INSERT INTO search_meta VALUES('last_purge_seq',?),('time_zone',?)",
-                (applied.to_string(), &self.inner.zone_name),
-            )?;
-            tx.commit()?;
-        }
+        self.reset()?;
         self.flush_with(|| {})
     }
 
@@ -447,6 +469,42 @@ impl SearchDb {
             )?);
         }
         Ok(hits)
+    }
+
+    fn search_all_now(&self, search: &DiarySearch) -> Result<Vec<DiaryMatch>> {
+        let Some((condition, terms)) = plan(&search.query) else {
+            return Ok(Vec::new());
+        };
+        let first = search.query.split_whitespace().next().unwrap_or_default();
+        // shortcut: finds events only; sealed Sessions join here once the daemon seals any.
+        let sql = format!(
+            "SELECT e.agent_id,e.id,e.seq,f.diary_date,f.sender_label,
+                    substr(f.body_markdown,max(1,instr(lower(f.body_markdown),lower(?{}))-60),240)
+             FROM diary_fts f JOIN src.timeline_events e ON e.seq=f.rowid AND e.codec=0
+             WHERE {condition} AND f.result_ref IS NULL AND f.rowid>0
+               AND (?1 IS NULL OR EXISTS(SELECT 1 FROM src.agent_events v WHERE v.agent_id=?1 AND v.seq=e.seq))
+               AND (?2 IS NULL OR f.diary_date>=?2) AND (?3 IS NULL OR f.diary_date<=?3)
+             ORDER BY f.rowid DESC LIMIT {}",
+            terms.len() + 4,
+            search.limit
+        );
+        let agent = search.agent.map(|a| a.to_string());
+        let mut params: Vec<&dyn rusqlite::ToSql> = vec![&agent, &search.from, &search.to];
+        params.extend(terms.iter().map(|t| t as &dyn rusqlite::ToSql));
+        params.push(&first);
+        let reader = self.inner.reader.lock().unwrap();
+        let mut statement = reader.prepare(&sql)?;
+        let found = statement.query_map(params.as_slice(), |r| {
+            Ok(DiaryMatch {
+                agent_id: r.get(0)?,
+                event_id: r.get(1)?,
+                seq: r.get(2)?,
+                date: r.get(3)?,
+                sender: r.get(4)?,
+                excerpt: r.get(5)?,
+            })
+        })?;
+        Ok(found.collect::<rusqlite::Result<_>>()?)
     }
 
     fn search_results_now(
@@ -608,6 +666,13 @@ impl SearchIndex for SearchDb {
     ) -> StoreResult<Vec<String>> {
         let (db, query) = (self.clone(), query.to_owned());
         blocking::unblock(move || db.search_results_now(project, &query, limit))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn search_all(&self, search: &DiarySearch) -> StoreResult<Vec<DiaryMatch>> {
+        let (db, search) = (self.clone(), search.clone());
+        blocking::unblock(move || db.search_all_now(&search))
             .await
             .map_err(Into::into)
     }
@@ -779,6 +844,51 @@ mod tests {
         let home = pool.path.parent().unwrap();
         assert!(!holds(&home.join("search.db"), MARKER));
         assert!(!holds(&home.join("search.db-wal"), MARKER));
+    }
+
+    #[test]
+    fn the_owner_finds_text_by_agent_and_day_but_nothing_erased_and_a_damaged_index_is_remade() {
+        let (_dir, pool) = setup();
+        let long = format!("{} needle {}", "x".repeat(500), "y".repeat(500));
+        let ids = append(&pool, &["plain needle", &long, MARKER]);
+        let path = pool.path.with_file_name("search.db");
+        fs::write(
+            &path,
+            "not a database at all, but long enough to be read as one",
+        )
+        .unwrap();
+        // 23:30 UTC on Dec 20 is Dec 21 in Paris.
+        let db = SearchDb::open(&pool, "Europe/Paris").unwrap();
+        block_on(db.flush()).unwrap();
+        let find = |query: &str, agent: Option<&str>, from: Option<&str>, to: Option<&str>| {
+            let search = DiarySearch {
+                query: query.into(),
+                agent: agent.map(|a| a.parse().unwrap()),
+                from: from.map(str::to_owned),
+                to: to.map(str::to_owned),
+                limit: 20,
+            };
+            block_on(db.search_all(&search)).unwrap()
+        };
+        let all = find("needle", None, None, None);
+        assert_eq!(
+            all.iter().map(|m| &m.event_id).collect::<Vec<_>>(),
+            [&ids[1], &ids[0]]
+        );
+        assert!(all[0].excerpt.contains("needle") && all[0].excerpt.len() == 240);
+        assert_eq!(all[0].date.as_deref(), Some("2026-12-21"));
+        assert_eq!(
+            find("needle", Some(A), Some("2026-12-21"), Some("2026-12-21")),
+            all
+        );
+        assert!(find("needle", None, None, Some("2026-12-20")).is_empty());
+        let other = "agt_01ARZ3NDEKTSV4RRFFQ69G5FAW";
+        assert!(find("needle", Some(other), None, None).is_empty());
+
+        // The index has not heard of this purge yet.
+        assert_eq!(find(MARKER, None, None, None).len(), 1);
+        purge(&pool, &ids[2], "k1");
+        assert!(find(MARKER, None, None, None).is_empty());
     }
 
     fn work_item(
@@ -997,6 +1107,7 @@ mod tests {
             let _ = fs::remove_file(dir.path().join(format!("space/search.db{suffix}")));
         }
         let db = SearchDb::open(&pool, "Asia/Shanghai").unwrap();
+        block_on(db.flush()).unwrap();
         let rebuilt: Vec<Vec<String>> = queries.iter().map(|q| find(&db, q)).collect();
         assert_eq!(rebuilt, incremental);
     }

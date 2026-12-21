@@ -3,10 +3,12 @@
 use super::{Result, StoreError, StorePool};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use sei_types::{
+    error::SeiError,
     id::AgentId,
     store::{MirrorStore, StoreResult},
 };
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -22,6 +24,15 @@ fn parse_day(day: &str) -> Option<Date> {
 
 fn zone(name: &str) -> Result<TimeZone> {
     TimeZone::get(name).map_err(|_| StoreError::InvalidEvent)
+}
+
+/// The first second of a local day.
+fn start_of(day: Date, tz: &TimeZone) -> Result<i64> {
+    Ok(day
+        .to_zoned_datetime(tz.clone())
+        .map_err(|_| StoreError::InvalidEvent)?
+        .timestamp()
+        .as_second())
 }
 
 /// Return the managed diary directory. Reject symlinks anywhere in the configured path.
@@ -80,16 +91,8 @@ fn settings(pool: &StorePool, agent: AgentId) -> Result<Option<(String, bool)>> 
 
 /// Render one local day and the watermark it observed, in one read snapshot.
 fn render(pool: &StorePool, agent: AgentId, day: Date, tz: &TimeZone) -> Result<(String, i64)> {
-    let bound = |d: Date| -> Result<i64> {
-        Ok(d.to_zoned_datetime(tz.clone())
-            .map_err(|_| StoreError::InvalidEvent)?
-            .timestamp()
-            .as_second())
-    };
-    let (start, end) = (
-        bound(day)?,
-        bound(day.tomorrow().map_err(|_| StoreError::InvalidEvent)?)?,
-    );
+    let next = day.tomorrow().map_err(|_| StoreError::InvalidEvent)?;
+    let (start, end) = (start_of(day, tz)?, start_of(next, tz)?);
     pool.read(|db| {
         let tx = db.unchecked_transaction()?;
         let mut text = String::new();
@@ -235,6 +238,74 @@ fn write_day(
     publish(pool, agent, &dir, day, Some(&tz), before_publish)
 }
 
+/// Write the days that changed since this process last wrote the Bot's mirror. The first time,
+/// that is the newest day there is a file for and everything after it, or only today: turning
+/// the mirror on does not write out the past.
+fn catch_up_bot(pool: &StorePool, bot: AgentId, zone_name: &str, tz: &TimeZone) -> Result<()> {
+    let (seen, newest) = {
+        let serial = pool.mirror.lock().unwrap();
+        let seen = serial.get(&bot).copied();
+        let home = settings(pool, bot)?.map(|(home, _)| home);
+        let dir = home.map(|h| diary_dir(&h, false)).transpose()?.flatten();
+        let days = dir.map(|d| managed_days(&d)).transpose()?;
+        (seen, days.into_iter().flatten().max())
+    };
+    let from = newest.unwrap_or_else(|| {
+        let now = Timestamp::now().to_zoned_datetime(tz.clone());
+        now.date()
+    });
+    let mut days = BTreeSet::new();
+    if seen.is_none() {
+        days.extend(newest);
+    }
+    let start = seen.is_none().then(|| start_of(from, tz)).transpose()?;
+    let last = pool.read(|db| {
+        let mut last = seen.unwrap_or(0);
+        let mut query = db.prepare_cached(
+            "SELECT seq,occurred_at,?3 IS NULL OR unixepoch(occurred_at)>=?3 FROM agent_events
+             WHERE agent_id=?1 AND seq>?2 AND subagent_key IS NULL
+               AND kind IN ('message.user','message.assistant') ORDER BY seq",
+        )?;
+        let mut rows = query.query((bot.to_string(), last, start))?;
+        while let Some(row) = rows.next()? {
+            last = row.get(0)?;
+            // A malformed time belongs to no day; it does not hold back the others.
+            if let Ok(at) = row.get::<_, String>(1)?.parse::<Timestamp>()
+                && row.get::<_, Option<bool>>(2)?.unwrap_or(false)
+            {
+                days.insert(at.to_zoned_datetime(tz.clone()).date());
+            }
+        }
+        Ok(last)
+    })?;
+    for day in days {
+        write_day(pool, bot, &day.to_string(), zone_name, || {})?;
+    }
+    pool.mirror.lock().unwrap().insert(bot, last);
+    Ok(())
+}
+
+fn catch_up(pool: &StorePool, zone_name: &str) -> Result<Vec<(AgentId, StoreError)>> {
+    let tz = zone(zone_name)?;
+    let bots = pool.read(|db| {
+        let mut query = db.prepare_cached(
+            "SELECT id FROM agents WHERE kind='bot' AND diary_mirror_enabled=1
+             AND home_path IS NOT NULL AND deleted_at IS NULL",
+        )?;
+        Ok(query
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    let mut failed = Vec::new();
+    for bot in bots {
+        let bot = bot.parse().map_err(|_| StoreError::InvalidEvent)?;
+        if let Err(e) = catch_up_bot(pool, bot, zone_name, &tz) {
+            failed.push((bot, e));
+        }
+    }
+    Ok(failed)
+}
+
 /// Rebuild every managed day of these Bots from the purged hot database.
 pub(super) fn rebuild(pool: &StorePool, agents: &[AgentId]) -> Result<()> {
     for agent in agents {
@@ -266,6 +337,12 @@ impl MirrorStore for StorePool {
         blocking::unblock(move || write_day(&pool, agent, &date, &zone, || {}))
             .await
             .map_err(Into::into)
+    }
+
+    async fn catch_up_mirrors(&self, time_zone: &str) -> StoreResult<Vec<(AgentId, SeiError)>> {
+        let (pool, zone) = (self.clone(), time_zone.to_owned());
+        let failed = blocking::unblock(move || catch_up(&pool, &zone)).await?;
+        Ok(failed.into_iter().map(|(bot, e)| (bot, e.into())).collect())
     }
 }
 
@@ -358,6 +435,55 @@ mod tests {
                 .code,
             ErrorCode::InvalidParams
         );
+    }
+
+    #[test]
+    fn mirrors_follow_new_messages_from_the_newest_file_on_and_never_write_out_the_past() {
+        let (_dir, pool, home) = setup(true);
+        let catch_up = |pool: &StorePool| block_on(pool.catch_up_mirrors("UTC")).unwrap();
+        let say = |n: i64, text: &'static str, at: String| {
+            pool.writer
+                .transaction(None, move |tx| {
+                    tx.execute("INSERT INTO timeline_events(id,segment_id,stream_seq,batch_end_stream_seq,agent_id,channel,acts_for_role,actor_kind,kind,payload_json,content_sha256,occurred_at)
+                        VALUES(?,1,?,?,?,'cli','owner','user','message.user',json_object('text',?),'x',?)",
+                        (format!("evt_{n:026}"), n, n, BOT, text, at))?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let now = Timestamp::now().to_string();
+        let today = now[..10].to_owned();
+        // Just turned on: what was said on earlier days stays out.
+        say(3, "hello", now);
+        assert!(catch_up(&pool).is_empty());
+        assert!(read(&home, &today).unwrap().contains("hello"));
+        assert_eq!(read(&home, "2026-12-20"), None);
+
+        // Said while this process runs: written wherever it falls.
+        say(4, "late import", "2026-12-19T10:00:00Z".into());
+        catch_up(&pool);
+        assert!(
+            read(&home, "2026-12-19")
+                .unwrap()
+                .contains("10:00:00 user: late import")
+        );
+        assert_eq!(read(&home, "2026-12-20"), None);
+
+        // A process that died before writing leaves a gap after the newest file.
+        fs::remove_file(home.join(format!("diary/{today}.md"))).unwrap();
+        pool.mirror.lock().unwrap().clear();
+        catch_up(&pool);
+        assert!(read(&home, "2026-12-20").is_some() && read(&home, &today).is_some());
+
+        // One that cannot be written is named, and is tried again.
+        let blocked = home.join("diary").join(format!("{today}.md"));
+        fs::remove_file(&blocked).unwrap();
+        fs::create_dir(&blocked).unwrap();
+        say(5, "again", Timestamp::now().to_string());
+        assert_eq!(catch_up(&pool)[0].0.to_string(), BOT);
+        fs::remove_dir(&blocked).unwrap();
+        assert!(catch_up(&pool).is_empty());
+        assert!(read(&home, &today).unwrap().contains("again"));
     }
 
     #[test]

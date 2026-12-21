@@ -1,6 +1,7 @@
 //! The `sei daemon` control plane.
 pub mod checkpoint;
 pub mod daemon;
+mod derived;
 pub(crate) mod live;
 pub mod project;
 mod provider;

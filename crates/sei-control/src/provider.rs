@@ -21,6 +21,8 @@ use std::{
 pub struct Config {
     /// Never use the public network: no installs, updates or version checks.
     pub offline: bool,
+    /// The IANA zone days are counted in, such as `Europe/Paris`; this machine's by default.
+    pub time_zone: Option<String>,
 }
 
 impl Config {
@@ -30,12 +32,17 @@ impl Config {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             text => text?,
         };
-        toml::from_str(&text).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{}: {}", path.display(), e.message()),
-            )
-        })
+        let invalid = |what: &str| {
+            let message = format!("{}: {what}", path.display());
+            io::Error::new(io::ErrorKind::InvalidData, message)
+        };
+        let config: Self = toml::from_str(&text).map_err(|e| invalid(e.message()))?;
+        if let Some(zone) = &config.time_zone
+            && jiff::tz::TimeZone::get(zone).is_err()
+        {
+            return Err(invalid(&format!("time_zone: {zone} is not an IANA zone")));
+        }
+        Ok(config)
     }
 }
 
