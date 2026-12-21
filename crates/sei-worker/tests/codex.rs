@@ -2,10 +2,7 @@
 //! without a vendor account.
 use sei_codex_app_server_client::ClientError;
 use sei_worker::{
-    harness::{
-        Out, TurnEnd,
-        codex::{TurnSpec, run_turn},
-    },
+    harness::{Engine, NotSent, Out, TurnEnd, TurnSpec, run_turn},
     policy::Policy,
     process::clean_env,
     stream::Redactor,
@@ -40,6 +37,9 @@ fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, tokio::sync::mpsc::Receiver<O
     ]
     .map(|(k, v)| (OsString::from(k), OsString::from(v)));
     let spec = TurnSpec {
+        engine: Engine::Codex,
+        instructions: None,
+        last_turn_id: None,
         program: fake(),
         cwd: dir.to_path_buf(),
         prompt: "create hello.txt".into(),
@@ -265,4 +265,89 @@ async fn process_group_kills_grandchild_tree_and_drains_128kb_stderr_without_dea
         excerpt.len()
     );
     assert!(!error.to_string().contains("xxxx"));
+}
+
+fn log(dir: &Path) -> String {
+    dir.join("log").to_str().unwrap().to_owned()
+}
+
+/// A spec whose fake records what it was sent.
+fn logged(dir: &Path, mode: &str) -> (TurnSpec, tokio::sync::mpsc::Receiver<Out>) {
+    let (mut spec, outs) = spec_with(dir, mode);
+    spec.env.push(("FAKE_TURNS_LOG".into(), log(dir).into()));
+    (spec, outs)
+}
+
+fn sent(dir: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(log(dir) + ".sent").unwrap_or_default();
+    text.lines().map(str::to_owned).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_retry_is_observed_and_cancel_targets_only_current_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    for (mode, stays) in [("backoff", true), ("deaf", false)] {
+        let _ = std::fs::remove_file(log(dir.path()) + ".sent");
+        let mut runtime = None;
+        let (spec, outs) = logged(dir.path(), mode);
+        // Another turn's end arrives first; this one goes on until it is cancelled.
+        let cancel = tokio::time::sleep(Duration::from_millis(500));
+        let outcome = run_turn(&mut runtime, spec, cancel).await.unwrap();
+        assert_eq!(outcome.end, TurnEnd::Cancelled);
+        let progress: Vec<_> = drain(outs)
+            .into_iter()
+            .filter_map(|out| match out {
+                Out::Facts(facts) => Some(facts),
+                _ => None,
+            })
+            .flatten()
+            .map(|f| f["content"]["payload_json"].clone())
+            .collect();
+        assert_eq!(progress.len(), 1, "{progress:?}");
+        assert_eq!(progress[0]["phase"], "progress");
+        assert!(progress[0]["reason"].as_str().unwrap().contains("retrying"));
+        // One prompt whatever the vendor retried, and a stop that names this turn.
+        assert_eq!(
+            sent(dir.path()),
+            ["start", "prompt:create hello.txt", "interrupt:t1/u1"]
+        );
+        // Without the vendor's word that it stopped, its process does not survive.
+        assert_eq!(runtime.is_some(), stays, "{mode}");
+        if let Some(runtime) = runtime {
+            runtime.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unconfirmed_prompt_is_unknown_and_a_changed_thread_is_sent_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, _outs) = logged(dir.path(), "vanish");
+    let outcome = run_turn(&mut None, spec, pending()).await.unwrap();
+    assert!(
+        matches!(outcome.end, TurnEnd::Unknown { .. }),
+        "{:?}",
+        outcome.end
+    );
+    assert_eq!(sent(dir.path()), ["start", "prompt:create hello.txt"]);
+
+    // The ID still resolves, but the thread no longer holds the last turn known to be in it.
+    std::fs::remove_file(log(dir.path()) + ".sent").unwrap();
+    std::fs::write(log(dir.path()) + ".changed", "").unwrap();
+    let (mut spec, _outs) = logged(dir.path(), "edit");
+    spec.resume_thread_id = Some("t1".into());
+    spec.last_turn_id = Some("u1".into());
+    let outcome = run_turn(&mut None, spec, pending()).await.unwrap();
+    assert_eq!(outcome.not_sent, Some(NotSent::HistoryChanged));
+    assert_eq!(sent(dir.path()), ["resume:t1"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn project_instructions_come_after_the_users_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut spec, _outs) = logged(dir.path(), "edit");
+    spec.env.push(("FAKE_OWN".into(), "Be brief.".into()));
+    spec.instructions = Some("Use tabs.".into());
+    run_turn(&mut None, spec, pending()).await.unwrap();
+    assert_eq!(sent(dir.path())[1], "instructions:Be brief.  Use tabs.");
 }

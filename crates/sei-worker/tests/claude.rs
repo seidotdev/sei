@@ -1,0 +1,200 @@
+//! The Claude Code driver against a fake `claude` that sends the frames the real one does:
+//! what ends a turn, what goes on after it, and what is never sent twice.
+use sei_worker::{
+    harness::{Engine, NotSent, Out, PendingKind, Runtime, TurnEnd, TurnSpec, run_turn},
+    policy::Policy,
+    process::clean_env,
+    stream::Redactor,
+};
+use serde_json::Value;
+use std::{ffi::OsString, fs, future::pending, path::Path, time::Duration};
+
+fn spec(dir: &Path, prompt: &str) -> (TurnSpec, tokio::sync::mpsc::Receiver<Out>) {
+    let (out, outs) = tokio::sync::mpsc::channel(1024);
+    let host = [
+        ("HOME", std::env::var("HOME").unwrap()),
+        ("PATH", std::env::var("PATH").unwrap()),
+        ("FAKE_TURNS_LOG", log(dir)),
+    ]
+    .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+    fs::create_dir_all(dir.join("work")).unwrap();
+    let spec = TurnSpec {
+        engine: Engine::Claude,
+        instructions: Some("Answer in English.".into()),
+        last_turn_id: None,
+        program: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude.py"),
+        cwd: dir.join("work"),
+        prompt: prompt.into(),
+        resume_thread_id: None,
+        env: clean_env(host, &["FAKE_TURNS_LOG".into()], "run-1"),
+        policy: Policy::default(),
+        capture: Default::default(),
+        redactor: Redactor::new([]),
+        out,
+    };
+    (spec, outs)
+}
+
+fn log(dir: &Path) -> String {
+    dir.join("log").to_str().unwrap().to_owned()
+}
+
+fn sent(dir: &Path) -> Vec<String> {
+    let text = fs::read_to_string(log(dir) + ".sent").unwrap_or_default();
+    text.lines().map(str::to_owned).collect()
+}
+
+fn facts(mut outs: tokio::sync::mpsc::Receiver<Out>) -> Vec<Value> {
+    let mut all = Vec::new();
+    while let Ok(out) = outs.try_recv() {
+        if let Out::Facts(batch) = out {
+            all.extend(batch);
+        }
+    }
+    all
+}
+
+fn kinds(facts: &[Value]) -> Vec<&str> {
+    let kind = |f: &'_ Value| f["content"]["kind"].as_str().unwrap().to_owned();
+    facts.iter().map(|f| kind(f).leak() as &str).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turns_share_one_process_and_only_the_prompts_own_result_ends_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = None;
+    let (first, outs) = spec(dir.path(), "fake:edit");
+    let outcome = run_turn(&mut runtime, first, pending()).await.unwrap();
+    assert_eq!(outcome.end, TurnEnd::Completed);
+    assert_eq!(outcome.message, "done");
+    assert_eq!(outcome.observed_tools, ["Write"]);
+    assert!(outcome.changed_files[0].ends_with("work/hello.txt"));
+    let edit = facts(outs);
+    assert_eq!(
+        kinds(&edit),
+        ["tool.call", "tool.result", "message.assistant"]
+    );
+    assert!(
+        edit.iter()
+            .all(|f| f["turn_id"] == outcome.turn_id.as_deref().unwrap())
+    );
+
+    // Claude Code's own retry and compaction are recorded; the end of something else, sent
+    // in between, is not this turn's end.
+    let (second, outs) = spec(dir.path(), "fake:retry");
+    let outcome = run_turn(&mut runtime, second, pending()).await.unwrap();
+    assert_eq!(outcome.end, TurnEnd::Completed);
+    assert_eq!(outcome.message, "after the summary");
+    let seen = facts(outs);
+    assert_eq!(
+        kinds(&seen),
+        [
+            "execution.observed",
+            "message.assistant",
+            "compaction",
+            "message.assistant"
+        ]
+    );
+    assert_eq!(seen[0]["content"]["payload_json"]["phase"], "progress");
+    assert_eq!(
+        sent(dir.path()),
+        [
+            "start",
+            "instructions:Answer in English.",
+            "prompt:fake:edit",
+            "prompt:fake:retry"
+        ]
+    );
+    runtime.take().unwrap().stop().await;
+}
+
+/// Wait for the runtime to say something about its background work.
+async fn idle(runtime: &mut Option<Runtime>) -> Vec<Value> {
+    let next = runtime.as_mut().unwrap().idle();
+    let next = tokio::time::timeout(Duration::from_secs(5), next).await;
+    next.expect("no word on the background work")
+        .expect("Claude Code left")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_outlives_the_reply_and_its_end_is_reported_when_it_comes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = None;
+    let (turn, _outs) = spec(dir.path(), "fake:leave");
+    let outcome = run_turn(&mut runtime, turn, pending()).await.unwrap();
+    assert_eq!(outcome.end, TurnEnd::Completed);
+    let left: Vec<_> = outcome.pending.iter().map(|p| (p.kind, &*p.what)).collect();
+    assert_eq!(left, [(PendingKind::BgShell, "make watch")]);
+
+    fs::write(log(dir.path()) + ".go", "").unwrap();
+    let mut seen = Vec::new();
+    while !runtime.as_ref().unwrap().pending().is_empty() || seen.len() < 2 {
+        seen.extend(idle(&mut runtime).await);
+    }
+    // The command's end, then what Claude Code said about it on its own.
+    assert_eq!(kinds(&seen), ["execution.observed", "message.assistant"]);
+    let end = &seen[0]["content"]["payload_json"];
+    assert_eq!(
+        (&end["tool_call_id"], &end["phase"], &end["outcome"]),
+        (&"t2".into(), &"settled".into(), &"succeeded".into())
+    );
+    assert!(seen.iter().all(|f| f["turn_id"].is_null()));
+    runtime.take().unwrap().stop().await;
+
+    // Stopped with the command running: nobody saw how it ended, and nothing says it did.
+    let dir = tempfile::tempdir().unwrap();
+    let (turn, _outs) = spec(dir.path(), "fake:leave");
+    run_turn(&mut runtime, turn, pending()).await.unwrap();
+    let lost = runtime.take().unwrap().stop().await;
+    let lost = &lost[0]["content"]["payload_json"];
+    assert_eq!(
+        (&lost["phase"], &lost["outcome"]),
+        (&"observation_lost".into(), &"unknown".into())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_turn_leaves_the_session_usable_and_a_refused_request_ends_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = None;
+    let (turn, _outs) = spec(dir.path(), "fake:hang");
+    let cancel = tokio::time::sleep(Duration::from_millis(500));
+    let outcome = run_turn(&mut runtime, turn, cancel).await.unwrap();
+    assert_eq!(outcome.end, TurnEnd::Cancelled);
+    assert!(runtime.is_some(), "Claude Code confirmed the interrupt");
+    let (turn, _outs) = spec(dir.path(), "fake:ask");
+    let outcome = run_turn(&mut runtime, turn, pending()).await.unwrap();
+    let TurnEnd::Blocked { requests } = outcome.end else {
+        panic!("{:?}", outcome.end);
+    };
+    assert!(requests[0].contains("touch ran.txt"), "{requests:?}");
+    assert!(runtime.is_none());
+    let sent = sent(dir.path());
+    assert_eq!(sent.iter().filter(|s| *s == "start").count(), 1);
+    assert!(sent.contains(&"answer:deny".into()), "{sent:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_with_an_unknown_fate_is_not_sent_again_and_a_lost_session_gets_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = None;
+    let (turn, _outs) = spec(dir.path(), "fake:vanish");
+    let outcome = run_turn(&mut runtime, turn, pending()).await.unwrap();
+    assert!(
+        matches!(outcome.end, TurnEnd::Unknown { .. }),
+        "{:?}",
+        outcome.end
+    );
+    assert!(runtime.is_none() && outcome.not_sent.is_none());
+
+    fs::write(log(dir.path()) + ".refuse", "").unwrap();
+    let (mut turn, _outs) = spec(dir.path(), "fake:edit");
+    turn.resume_thread_id = outcome.thread_id;
+    let outcome = run_turn(&mut runtime, turn, pending()).await.unwrap();
+    assert_eq!(outcome.not_sent, Some(NotSent::ThreadGone), "{outcome:?}");
+    let prompts: Vec<_> = sent(dir.path())
+        .into_iter()
+        .filter(|s| s.starts_with("prompt:"))
+        .collect();
+    assert_eq!(prompts, ["prompt:fake:vanish"]);
+}

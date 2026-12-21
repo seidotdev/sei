@@ -1,0 +1,377 @@
+//! What a harness has said so far, turned into live text and facts. The same for every vendor:
+//! a driver translates its protocol into these calls and never builds a fact itself.
+use super::{Out, TurnOutcome};
+use crate::stream::{self, Block, Redactor};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::Digest;
+use std::{collections::HashMap, sync::Arc, time::Instant};
+
+/// Work that goes on although its turn ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    pub kind: PendingKind,
+    /// The redacted command line or description.
+    pub what: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingKind {
+    BgShell,
+    Subagent,
+    /// The harness is answering something other than a prompt, such as its own finished command.
+    Reply,
+}
+
+struct Background {
+    pending: Pending,
+    /// The history already says that it runs on.
+    announced: bool,
+}
+
+struct Tool {
+    name: String,
+    /// Redacted.
+    input: Value,
+}
+
+/// A tool's result as the vendor reported it.
+pub struct Done<'a> {
+    pub output: &'a str,
+    pub failed: bool,
+    pub exit_code: Option<i64>,
+}
+
+/// Results that arrive without a turn cannot be moved to a blob, so they keep this much.
+const LATE_BYTES: usize = 16 * 1024;
+
+pub struct Capture {
+    /// Names the vendor in recorded reasons.
+    vendor: &'static str,
+    policy: sei_types::event::CapturePolicy,
+    pub redactor: Arc<Redactor>,
+    started: Instant,
+    /// The vendor's turn that answers the prompt; `None` while it does something else.
+    pub turn_id: Option<String>,
+    /// Messages that have started streaming and not yet completed.
+    blocks: HashMap<String, Block>,
+    /// Tool calls without a result yet.
+    tools: HashMap<String, Tool>,
+    background: HashMap<String, Background>,
+    /// Reports in order, for the caller to send on.
+    queue: Vec<Out>,
+}
+
+impl Capture {
+    pub fn new(vendor: &'static str) -> Self {
+        Self {
+            vendor,
+            policy: late_policy(),
+            redactor: Redactor::new([]),
+            started: Instant::now(),
+            turn_id: None,
+            blocks: HashMap::new(),
+            tools: HashMap::new(),
+            background: HashMap::new(),
+            queue: Vec::new(),
+        }
+    }
+
+    /// A new turn starts. What still runs from earlier ones is kept.
+    pub fn begin(&mut self, policy: sei_types::event::CapturePolicy, redactor: Arc<Redactor>) {
+        self.policy = policy;
+        self.redactor = redactor;
+        self.started = Instant::now();
+        self.turn_id = None;
+    }
+
+    pub fn take(&mut self) -> Vec<Out> {
+        std::mem::take(&mut self.queue)
+    }
+
+    pub fn pending(&self) -> Vec<Pending> {
+        self.background
+            .values()
+            .map(|b| b.pending.clone())
+            .collect()
+    }
+
+    fn fact(&mut self, raw_event_id: Option<String>, content: Value) {
+        let fact = json!({
+            "id": format!("evt_{}", ulid::Ulid::generate()),
+            "turn_id": self.turn_id,
+            "raw_event_id": raw_event_id,
+            "occurred_at": jiff::Timestamp::now().to_string(),
+            "content": content,
+        });
+        self.queue.push(Out::Facts(vec![fact]));
+    }
+
+    fn observed(&mut self, payload: Value) {
+        self.fact(
+            None,
+            json!({ "kind": "execution.observed", "payload_json": payload }),
+        );
+    }
+
+    /// Queue the live text gathered since the last call.
+    pub fn flush(&mut self) {
+        let deltas = self.blocks.values_mut().filter_map(Block::flush);
+        self.queue.extend(deltas.map(Out::Delta));
+    }
+
+    fn block(&mut self, id: &str) -> Block {
+        self.blocks.remove(id).unwrap_or_else(|| {
+            Block::new(
+                id.to_owned(),
+                self.redactor.clone(),
+                self.started,
+                &self.policy,
+            )
+        })
+    }
+
+    pub fn delta(&mut self, id: &str, text: &str) {
+        let mut block = self.block(id);
+        block.delta(text, Instant::now(), &self.policy);
+        self.blocks.insert(id.to_owned(), block);
+    }
+
+    /// A finished message. Its full text replaces what was streamed.
+    pub fn message(&mut self, id: &str, text: &str, outcome: Option<&mut TurnOutcome>) {
+        let fact = self
+            .block(id)
+            .complete(text, &self.redactor, Instant::now());
+        if let Some(outcome) = outcome {
+            outcome.message = fact["payload_json"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+        }
+        self.fact(Some(format!("{id}#message")), fact);
+    }
+
+    /// A call was made. Nothing is recorded before its result: an unfinished call must not
+    /// read as one that was carried out.
+    pub fn tool(&mut self, id: &str, name: &str, input: &Value) {
+        let input = self.redactor.json(input);
+        let name = name.to_owned();
+        self.tools.insert(id.to_owned(), Tool { name, input });
+    }
+
+    /// Record a call with its result. Returns the call's redacted input.
+    pub fn tool_done(&mut self, id: &str, done: &Done<'_>) -> Option<(String, Value)> {
+        let Tool { name, input } = self.tools.remove(id)?;
+        let (result, blob) = stream::tool_output(done.output, &self.redactor, &self.policy);
+        let mut payload = json!({
+            "tool_call_id": id,
+            "is_error": done.failed,
+            "content_blocks": [{ "type": "text", "text": result["text"] }],
+        });
+        if let Some(code) = done.exit_code {
+            payload["exit_code"] = json!(code);
+        }
+        if let Some(blob) = blob {
+            let sha256 = format!("{:x}", sha2::Sha256::digest(blob.as_bytes()));
+            payload["blob_sha256"] = json!(sha256);
+            self.queue.push(Out::Blob { sha256, text: blob });
+        }
+        for key in ["byte_length", "capture"] {
+            if !result[key].is_null() {
+                payload[key] = result[key].clone();
+            }
+        }
+        let call = json!({ "kind": "tool.call", "payload_json": {
+            "tool_call_id": id, "tool_name": name,
+            "producer": { "provider": null, "api": null, "model": null },
+            "input": input, "input_is_raw_string": false,
+        } });
+        // One batch, so the history never holds one without the other.
+        self.fact(Some(format!("{id}#call")), call);
+        let Some(Out::Facts(mut pair)) = self.queue.pop() else {
+            unreachable!("just queued")
+        };
+        self.fact(
+            Some(format!("{id}#result")),
+            json!({ "kind": "tool.result", "payload_json": payload }),
+        );
+        if let Some(Out::Facts(result)) = self.queue.last_mut() {
+            pair.append(result);
+            *result = pair;
+        }
+        Some((name, input))
+    }
+
+    pub fn knows(&self, id: &str) -> bool {
+        self.tools.contains_key(id)
+    }
+
+    /// A call was made and has no result.
+    pub fn unfinished(&self) -> bool {
+        !self.tools.is_empty()
+    }
+
+    /// This turn started work that is still going on.
+    pub fn left_background(&self) -> bool {
+        self.background.values().any(|b| !b.announced)
+    }
+
+    /// Work that ended inside the turn it belongs to, which the history shows already.
+    pub fn forget(&mut self, id: &str) {
+        self.background.remove(id);
+    }
+
+    /// The history says that this goes on beside its turn.
+    pub fn announced(&self, id: &str) -> bool {
+        self.background.get(id).is_some_and(|b| b.announced)
+    }
+
+    pub fn runs_on(&self, id: &str) -> bool {
+        self.background.contains_key(id)
+    }
+
+    /// Something works beside the turn, and may outlive it.
+    pub fn background(&mut self, id: &str, kind: PendingKind, what: &str) {
+        let what = self.redactor.all(what).text;
+        self.background.entry(id.to_owned()).or_insert(Background {
+            pending: Pending { kind, what },
+            announced: false,
+        });
+    }
+
+    /// Every call without a result goes on beside the turn.
+    pub fn leave_running(&mut self) {
+        for (id, tool) in std::mem::take(&mut self.tools) {
+            let what = tool.input["command"].as_str().unwrap_or(&tool.name);
+            self.background(&id, PendingKind::BgShell, what);
+        }
+    }
+
+    /// Background work ended. Recorded as `outcome`, with the basis for it and any output.
+    pub fn background_done(&mut self, id: &str, outcome: &str, reason: &str, output: &str) {
+        if self.background.remove(id).is_none() {
+            return;
+        }
+        let reason = self.redactor.all(reason).text;
+        let mut payload = json!({ "scope": "tool", "tool_call_id": id, "phase": "settled",
+            "outcome": outcome, "reason": reason,
+            "capture": { "source": "harness", "completeness": "complete" } });
+        if !output.is_empty() {
+            let (result, _) = stream::tool_output(output, &self.redactor, &late_policy());
+            payload["content_blocks"] = json!([{ "type": "text", "text": result["text"] }]);
+            if !result["capture"].is_null() {
+                payload["capture"] = result["capture"].clone();
+            }
+        }
+        self.observed(payload);
+    }
+
+    /// Background work is gone and nobody said how it ended.
+    pub fn background_lost(&mut self, id: &str) {
+        if self.background.remove(id).is_some() {
+            let reason = format!("{} stopped listing it without a result", self.vendor);
+            self.observed(unknown(id, &reason));
+        }
+    }
+
+    pub fn background_ids(&self) -> Vec<String> {
+        self.background.keys().cloned().collect()
+    }
+
+    /// Something visible about the turn itself that does not end it, such as the vendor's own
+    /// retry. Sei adds no retry to it.
+    pub fn progress(&mut self, what: &str) {
+        let reason = self.redactor.all(what).text;
+        self.observed(
+            json!({ "scope": "turn", "phase": "progress", "reason": reason,
+            "capture": { "source": "harness", "completeness": "metadata_only" } }),
+        );
+    }
+
+    /// The vendor replaced earlier context by a summary: what was sent before is no longer in
+    /// front of the model word for word. The host fills in the position.
+    pub fn compacted(&mut self, how: &str) {
+        self.fact(
+            None,
+            json!({ "kind": "compaction", "payload_json": { "summary_text": "",
+                "boundary_stream_seq": 0, "source_subtype": how } }),
+        );
+    }
+
+    /// The turn is over. Whatever was still open is frozen in one batch, so the end is atomic
+    /// in the history. Background work is recorded as running on when the vendor process
+    /// `stays`; otherwise it is lost, like every call without a result.
+    pub fn close(&mut self, stays: bool) {
+        let now = Instant::now();
+        let earlier = self.queue.len();
+        for (id, block) in std::mem::take(&mut self.blocks) {
+            let frozen = block.interrupt(&self.redactor, now);
+            self.fact(Some(format!("{id}#partial")), frozen);
+        }
+        let stopped = format!("{} was stopped before it reported a result", self.vendor);
+        for (id, _) in std::mem::take(&mut self.tools) {
+            self.observed(unknown(&id, &stopped));
+        }
+        if stays {
+            let new: Vec<String> = self
+                .background
+                .iter_mut()
+                .filter_map(|(id, b)| {
+                    (!std::mem::replace(&mut b.announced, true)).then(|| id.clone())
+                })
+                .collect();
+            for id in new {
+                self.observed(
+                    json!({ "scope": "tool", "tool_call_id": id, "phase": "progress",
+                    "reason": "still running when the turn ended",
+                    "capture": { "source": "harness", "completeness": "complete" } }),
+                );
+            }
+        } else {
+            for (id, _) in std::mem::take(&mut self.background) {
+                self.observed(unknown(&id, &stopped));
+            }
+        }
+        let last = self.queue.split_off(earlier);
+        let batch: Vec<Value> = last
+            .into_iter()
+            .filter_map(|out| match out {
+                Out::Facts(facts) => Some(facts),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if !batch.is_empty() {
+            self.queue.push(Out::Facts(batch));
+        }
+        self.turn_id = None;
+        self.policy = late_policy();
+    }
+
+    /// The facts gathered without a turn. There is nobody to show live text to.
+    pub fn late(&mut self) -> Vec<Value> {
+        self.take()
+            .into_iter()
+            .filter_map(|out| match out {
+                Out::Facts(facts) => Some(facts),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+}
+
+fn late_policy() -> sei_types::event::CapturePolicy {
+    sei_types::event::CapturePolicy {
+        inline_bytes: LATE_BYTES,
+        max_object_bytes: LATE_BYTES,
+        ..Default::default()
+    }
+}
+
+fn unknown(id: &str, reason: &str) -> Value {
+    json!({ "scope": "tool", "tool_call_id": id, "phase": "observation_lost",
+        "outcome": "unknown", "reason": reason,
+        "capture": { "source": "harness", "completeness": "unknown" } })
+}

@@ -57,7 +57,7 @@ where
     tokio::spawn(async move {
         while let Ok(Some(frame)) = frame::read(&mut reader).await {
             if let Envelope::Event { data, .. } = &frame {
-                hold.set(data["count"].as_u64().unwrap_or_default() as usize);
+                hold.set(data["pending"].as_array().map_or(0, Vec::len));
                 if data["facts"].as_array().is_none_or(Vec::is_empty) {
                     continue;
                 }
@@ -380,7 +380,6 @@ impl Runtime {
             .iter()
             // One malformed fact does not hold back the rest.
             .filter_map(|fact| new_event(&self.session, fact, &HashSet::new()).ok())
-            .filter(|event| matches!(event.content, EventContent::ExecutionObserved(_)))
             .collect()
     }
 }
@@ -599,7 +598,9 @@ fn new_event(
         }
         EventContent::ExecutionObserved(o)
             if matches!(o.observation().capture.source, Source::Harness)
-                && !matches!(o.observation().subject, Subject::Turn)
+                // How the turn itself ended is the host's to say.
+                && (!matches!(o.observation().subject, Subject::Turn)
+                    || o.observation().phase == Phase::Progress)
                 && matches!(
                     o.observation().phase,
                     Phase::ObservationLost | Phase::Progress | Phase::Settled
@@ -607,6 +608,7 @@ fn new_event(
         {
             ActorKind::Tool
         }
+        EventContent::Compaction(_) => ActorKind::System,
         _ => {
             return Err(SeiError {
                 code: ErrorCode::ScopeForbidden,
@@ -666,6 +668,13 @@ pub(crate) fn settlement(report: Option<&Value>, session: &DelegatedSession) -> 
         Some("blocked") => (
             Outcome::Failed,
             "a request needed an approval nobody could give".to_owned(),
+        ),
+        // It may have worked on the prompt, so this must not read as a failure to try again.
+        Some("unknown") => (
+            Outcome::Unknown,
+            end.and_then(|e| e["reason"].as_str())
+                .unwrap_or("nobody saw how the turn ended")
+                .to_owned(),
         ),
         Some(_) => (
             Outcome::Failed,

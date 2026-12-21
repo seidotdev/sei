@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""A stand-in for `claude` over stream-json, with the frames Claude Code 2.1.354 sends. The
+prompt picks the behavior with `fake:<mode>`: edit (write hello.txt), ask (request a command),
+hang (start a command, then wait to be interrupted), leave (end the turn with a command still
+running, which ends once $FAKE_TURNS_LOG.go exists; then answer that on its own), retry
+(report a retry, compact, and send the end of something else before the prompt's own), vanish
+(take the prompt and exit). With FAKE_TURNS_LOG set, `<log>.sent` lists every session start,
+instruction and prompt, and `<log>.claude` every process."""
+import json, os, sys, threading, time, uuid
+
+if sys.argv[1:] == ["--version"]:
+    print("2.1.354 (Claude Code)")
+    sys.exit()
+
+# A repository's settings run commands unasked, so only its CLAUDE.md may be loaded.
+if ("--setting-sources=user" not in sys.argv
+        or not any(a.startswith("--add-dir=") and os.path.samefile(a[10:], ".") for a in sys.argv)
+        or os.environ.get("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD") != "1"):
+    sys.exit("started without the repository's instructions, or with its settings")
+
+log = os.environ.get("FAKE_TURNS_LOG")
+session, resumed = "", False
+for arg in sys.argv[1:]:
+    if arg.startswith("--session-id=") or arg.startswith("--resume="):
+        resumed = arg.startswith("--resume=")
+        session = arg.split("=", 1)[1]
+
+def record(suffix, line):
+    if log:
+        with open(log + suffix, "a") as f:
+            f.write(line.replace("\n", " ") + "\n")
+
+def send(message):
+    message.setdefault("session_id", session)
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+def system(subtype, **more):
+    send(dict(type="system", subtype=subtype, **more))
+
+def assistant(ident, *blocks):
+    send({"type": "assistant", "parent_tool_use_id": None, "uuid": str(uuid.uuid4()),
+          "message": {"id": ident, "role": "assistant", "content": list(blocks)}})
+
+def say(ident, text):
+    event = lambda **e: send({"type": "stream_event", "parent_tool_use_id": None, "event": e})
+    event(type="message_start", message={"id": ident})
+    event(type="content_block_start", index=0, content_block={"type": "text", "text": ""})
+    event(type="content_block_delta", index=0, delta={"type": "text_delta", "text": text})
+    assistant(ident, {"type": "text", "text": text})
+    event(type="content_block_stop", index=0)
+
+def tool(ident, name, given):
+    assistant("msg_" + ident, {"type": "tool_use", "id": ident, "name": name, "input": given})
+
+def answer(ident, text, failed=False):
+    send({"type": "user", "parent_tool_use_id": None, "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": ident, "content": text, "is_error": failed}]}})
+
+def end(prompt=None, **more):
+    result = dict({"type": "result", "subtype": "success", "is_error": False,
+                   "terminal_reason": "completed", "result": "ok"}, **more)
+    if prompt:
+        result["user_message_uuid"] = prompt
+    send(result)
+    system("session_state_changed", state="idle")
+
+def edit(prompt):
+    with open("hello.txt", "w") as f:
+        f.write("hello\n")
+    tool("t1", "Write", {"file_path": os.path.abspath("hello.txt"), "content": "hello\n"})
+    answer("t1", "File created")
+    say("msg_done", "done")
+    end(prompt)
+
+def leave(prompt):
+    task = {"task_id": "b1", "task_type": "local_bash", "description": "make watch"}
+    tool("t2", "Bash", {"command": "make watch", "run_in_background": True})
+    system("background_tasks_changed", tasks=[task])
+    system("task_started", tool_use_id="t2", is_backgrounded=True, **task)
+    answer("t2", "Command running in background with ID: b1")
+    say("msg_left", "left it running")
+    end(prompt)
+    def later():
+        while not os.path.exists((log or "") + ".go"):
+            time.sleep(0.02)
+        system("task_notification", task_id="b1", tool_use_id="t2", status="completed",
+               summary="make watch completed (exit code 0)")
+        system("background_tasks_changed", tasks=[])
+        system("session_state_changed", state="running")
+        time.sleep(0.2)
+        say("msg_own", "the watch finished")
+        end(origin={"kind": "task-notification"})
+    threading.Thread(target=later, daemon=True).start()
+
+def retry(prompt):
+    system("api_retry", attempt=1, max_retries=10, error="overloaded_error")
+    say("msg_early", "before the summary")
+    system("compact_boundary", compact_metadata={"trigger": "auto", "pre_tokens": 1000})
+    # The end of something that is not this prompt.
+    end(str(uuid.uuid4()), result="not yours")
+    time.sleep(0.2)
+    say("msg_late", "after the summary")
+    end(prompt)
+
+record(".claude", str(os.getpid()))
+if resumed and log and os.path.exists(log + ".refuse"):
+    record(".sent", "resume-refused")
+    send({"type": "result", "subtype": "error_during_execution", "is_error": True,
+          "errors": ["No conversation found with session ID: " + session]})
+    sys.exit(1)
+record(".sent", "resume" if resumed else "start")
+running = None
+for line in sys.stdin:
+    message = json.loads(line)
+    if message["type"] == "control_request":
+        request = message["request"]
+        if request["subtype"] == "initialize" and request.get("appendSystemPrompt"):
+            record(".sent", "instructions:" + request["appendSystemPrompt"])
+        send({"type": "control_response", "response": {
+            "subtype": "success", "request_id": message["request_id"], "response": {}}})
+        if request["subtype"] == "interrupt" and running:
+            record(".sent", "interrupt")
+            answer("t3", "interrupted", True)
+            end(running, subtype="error_during_execution", is_error=True,
+                terminal_reason="aborted_tools", errors=["interrupted"])
+            running = None
+    elif message["type"] == "control_response":
+        behavior = message["response"]["response"]["behavior"]
+        record(".sent", "answer:" + behavior)
+    elif message["type"] == "user":
+        prompt, text = message["uuid"], message["message"]["content"]
+        record(".sent", "prompt:" + text)
+        mode = text.rsplit("fake:", 1)[-1].split()[0]
+        if mode == "vanish":
+            sys.exit(1)
+        system("session_state_changed", state="running")
+        for state in ("queued", "started"):
+            send({"type": "command_lifecycle", "command_uuid": prompt, "state": state})
+        if mode == "hang":
+            running = prompt
+            tool("t3", "Bash", {"command": "make migrate"})
+        elif mode == "ask":
+            running = prompt
+            tool("t4", "Bash", {"command": "touch ran.txt"})
+            send({"type": "control_request", "request_id": "ask1", "request": {
+                "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "t4",
+                "input": {"command": "touch ran.txt"}, "permission_suggestions": []}})
+        else:
+            {"edit": edit, "leave": leave, "retry": retry}[mode](prompt)

@@ -185,6 +185,7 @@ fn delegate(
         status: "running".into(),
         prompt_event_id,
         resume_thread_id: None,
+        last_turn_id: None,
     };
     receipt(
         tx,
@@ -251,6 +252,17 @@ fn resume(
         Some(text) => Some(prompt(tx, req.session_id, physical, text, req.author)?),
         None => None,
     };
+    let thread = thread.filter(|_| !req.rebuild);
+    let last_turn_id = tx
+        .query_row(
+            "SELECT e.turn_id FROM timeline_events e JOIN physical_sessions p ON p.id=e.physical_session_id
+             WHERE p.agent_id=? AND p.provider=? AND p.native_thread_id=? AND e.kind='native.confirmed'
+             ORDER BY e.seq DESC LIMIT 1",
+            (req.session_id.to_string(), &req.provider, &thread),
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
     let resumed = DelegatedSession {
         session_id: req.session_id,
         physical_session_id: physical,
@@ -259,7 +271,8 @@ fn resume(
         fresh: true,
         status: "running".into(),
         prompt_event_id,
-        resume_thread_id: thread.filter(|_| !req.rebuild),
+        resume_thread_id: thread,
+        last_turn_id,
     };
     receipt(
         tx,
@@ -274,7 +287,9 @@ fn resume(
 
 fn list(db: &rusqlite::Connection) -> Result<Vec<SessionSummary>> {
     let mut query = db.prepare(
-        "SELECT id,title,status,project_id,workspace_id,updated_at FROM agents
+        "SELECT id,title,status,project_id,workspace_id,updated_at,
+           (SELECT provider FROM physical_sessions p WHERE p.agent_id=agents.id ORDER BY ordinal DESC LIMIT 1)
+         FROM agents
          WHERE kind='session' AND deleted_at IS NULL ORDER BY updated_at DESC, id DESC",
     )?;
     let rows = query.query_map([], |r| {
@@ -286,14 +301,16 @@ fn list(db: &rusqlite::Connection) -> Result<Vec<SessionSummary>> {
             text(3)?,
             text(4)?,
             r.get::<_, String>(5)?,
+            text(6)?.unwrap_or_default(),
         ))
     })?;
     rows.map(|row| {
-        let (id, title, status, project, workspace, updated_at) = row?;
+        let (id, title, status, project, workspace, updated_at, provider) = row?;
         Ok(SessionSummary {
             session_id: id.parse().map_err(|_| StoreError::Reconcile)?,
             title,
             status,
+            provider,
             project_id: project.and_then(|v| v.parse().ok()),
             workspace_id: workspace.and_then(|v| v.parse().ok()),
             updated_at,
@@ -323,8 +340,14 @@ pub(super) fn head(tx: &Transaction<'_>, agent: AgentId) -> Result<ExpectedHead>
 pub(super) fn append(
     tx: &Transaction<'_>,
     expected: ExpectedHead,
-    events: Vec<NewEvent>,
+    mut events: Vec<NewEvent>,
 ) -> Result<CommitReceipt> {
+    for event in &mut events {
+        // Only the host knows where in the history a vendor's own compaction fell.
+        if let EventContent::Compaction(c) = &mut event.content {
+            c.content.boundary_stream_seq = expected.stream_seq as _;
+        }
+    }
     let batch = vec![StorageWrite::Append { expected, events }];
     let digest = group_commit::batch_digest(&StoreCaller::Host, &batch)?;
     group_commit::apply(tx, &StoreCaller::Host, batch, &digest, None)
@@ -353,11 +376,12 @@ fn finish(
     // Only the turn's own vendor session settles it, once.
     fenced(tx, physical, session)?;
     let lost = end.outcome == Outcome::Unknown;
-    let input: Option<String> = tx
+    let input: Option<(String, i64, i64)> = tx
         .query_row(
-            "SELECT id FROM timeline_events WHERE physical_session_id=? AND kind='message.user'",
+            "SELECT id,segment_id,stream_seq FROM timeline_events
+             WHERE physical_session_id=? AND kind='message.user'",
             [physical.to_string()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
     let fact = NewEvent {
@@ -367,7 +391,7 @@ fn finish(
         acts_for_role: TrustRole::Owner,
         turn_id: end.turn_id.clone(),
         // The settlement answers the input this vendor session was given.
-        causation_event_id: input.and_then(|id| id.parse().ok()),
+        causation_event_id: input.as_ref().and_then(|(id, ..)| id.parse().ok()),
         trace_id: None,
         physical_session_id: Some(physical),
         raw_event_id: None,
@@ -433,7 +457,15 @@ fn finish(
             occurred_at: jiff::Timestamp::now().to_string(),
         });
     }
-    append(tx, head(tx, session)?, facts)?;
+    let at = head(tx, session)?;
+    if let (Outcome::Succeeded, Some(turn), Some((_, segment, from))) =
+        (end.outcome, &end.turn_id, input)
+        && segment == at.head_segment_id
+    {
+        // First, so that the settlement stays the last word on the turn.
+        facts.splice(..0, confirmed(tx, physical, turn, &at, from)?);
+    }
+    append(tx, at, facts)?;
     // A cancelled or interrupted vendor thread can still be resumed, and so can one a prompt
     // never reached unless the vendor said it is gone. A lost or failed one cannot.
     let unsent = end.outcome == Outcome::NotRun;
@@ -458,6 +490,45 @@ fn finish(
         ),
     )?;
     Ok(())
+}
+
+/// What the vendor's thread holds word for word now that it confirmed the end of `turn`: the
+/// input and everything after it, but nothing from before a compaction on the way.
+fn confirmed(
+    tx: &Transaction<'_>,
+    physical: PhysicalSessionId,
+    turn: &str,
+    at: &ExpectedHead,
+    input: i64,
+) -> Result<Option<NewEvent>> {
+    let compacted: Option<i64> = tx.query_row(
+        "SELECT max(batch_end_stream_seq) FROM timeline_events
+         WHERE physical_session_id=? AND segment_id=? AND kind='compaction'",
+        (physical.to_string(), at.head_segment_id),
+        |r| r.get(0),
+    )?;
+    let from = compacted.map_or(input, |end| input.max(end + 1));
+    if from > at.stream_seq {
+        return Ok(None);
+    }
+    Ok(Some(NewEvent {
+        id: new_id("evt_"),
+        channel: DiaryChannel::Cli,
+        subagent_key: None,
+        acts_for_role: TrustRole::Owner,
+        turn_id: Some(turn.to_owned()),
+        causation_event_id: None,
+        trace_id: None,
+        physical_session_id: Some(physical),
+        raw_event_id: None,
+        actor_kind: ActorKind::System,
+        is_state_block: false,
+        content: serde_json::from_value(json!({ "kind": "native.confirmed", "payload_json": {
+            "evidence": "turn_ack",
+            "ranges": [{ "segment_id": at.head_segment_id, "from_stream_seq": from,
+                         "to_stream_seq": at.stream_seq, "mode": "native" }] } }))?,
+        occurred_at: jiff::Timestamp::now().to_string(),
+    }))
 }
 
 fn reconcile(tx: &Transaction<'_>) -> Result<Vec<AgentId>> {

@@ -80,6 +80,10 @@ fn command(dir: &Path, mode: &str, args: &[&str]) -> Command {
         .arg(dir.join("space"))
         .args(args)
         .env("SEI_CODEX_BIN", fake_codex())
+        .env(
+            "SEI_CLAUDE_BIN",
+            fake_codex().with_file_name("fake-claude.py"),
+        )
         .env("FAKE_CODEX", mode)
         // Set by the runner of these tests; a job of its own must be isolated.
         .env_remove("CI")
@@ -570,6 +574,7 @@ fn a_streamed_secret_never_reaches_the_terminal_or_the_history() {
             "tool.call",
             "tool.result",
             "message.assistant",
+            "native.confirmed",
             "execution.observed"
         ]
     );
@@ -599,8 +604,8 @@ fn a_streamed_secret_never_reaches_the_terminal_or_the_history() {
     assert!(!String::from_utf8_lossy(&stored).contains("MARKER"));
     assert_eq!(
         (
-            events[4].1["phase"].as_str(),
-            events[4].1["outcome"].as_str()
+            events[5].1["phase"].as_str(),
+            events[5].1["outcome"].as_str()
         ),
         (Some("settled"), Some("succeeded"))
     );
@@ -1425,8 +1430,8 @@ fn a_subscriber_that_falls_behind_is_told_to_resync_and_recovers_every_fact_once
     result.unwrap();
     let unique: std::collections::HashSet<_> = events.iter().collect();
     assert_eq!(unique.len(), events.len());
-    // The prompt, 700 calls and results, the message and the settlement.
-    assert_eq!(events.len(), 1 + 1400 + 1 + 1);
+    // The prompt, 700 calls and results, the message, the vendor's receipt and the settlement.
+    assert_eq!(events.len(), 1 + 1400 + 1 + 2);
 }
 
 #[test]
@@ -1927,7 +1932,7 @@ fn an_idle_session_loses_its_process_keeps_its_history_and_goes_on_when_asked() 
     assert_eq!(codexes(&log).len(), 1);
     // Being idle is not an end: the Session is not closed and nothing was added to it.
     let (status, _, events) = session_stream(dir.path(), 0);
-    assert_eq!((status.as_str(), events.len()), ("idle", 6));
+    assert_eq!((status.as_str(), events.len()), ("idle", 8));
     turn(dir.path(), &["resume", &session, "fake:edit three"]);
     assert_eq!(
         sent(&log),
@@ -2143,4 +2148,106 @@ fn a_ci_job_waits_for_its_own_processes_and_refuses_a_shared_daemon() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("not isolated"));
     assert_eq!(turns(&log).len(), before);
     assert!(!daemon_gone(dir.path()));
+}
+
+#[test]
+fn bg_shell_and_live_grandchildren_keep_session_pending_until_settled() {
+    let (dir, repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    // The user's own instructions reach a worktree's harness, but not the worktree.
+    fs::write(repo.join("AGENTS.local.md"), "Use tabs.").unwrap();
+    let made = sei(
+        dir.path(),
+        "edit",
+        &["workspace", "new", &project, "--checkout", "worktree"],
+    );
+    let made: serde_json::Value = serde_json::from_slice(&made.stdout).unwrap();
+    let made = &made["workspace"];
+    let workspace = made["workspace_id"].as_str().unwrap();
+    let mut args = vec!["exec", "--workspace", workspace, "--harness", "claude"];
+    args.extend(["--verify", "true", "fake:leave"]);
+    args.extend(PASS);
+    let out = sei(dir.path(), "edit", &args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // The reply came, but the work did not end: nothing is judged and nothing passes.
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("still running: make watch"), "{stderr}");
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["outcome"]["end"]["status"], "completed");
+    assert_eq!(result["outcome"]["pending"][0]["kind"], "bg_shell");
+    assert_eq!(result["verification"]["status"], "unverified");
+    assert_eq!(sent(&log)[1], "instructions:Use tabs.");
+    let root = Path::new(made["root_path"].as_str().unwrap());
+    assert!(root.is_dir() && !root.join("AGENTS.local.md").exists());
+    let session = result["session"]["session_id"].as_str().unwrap();
+    let state = || {
+        let out = sei(dir.path(), "edit", &["agents"]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        text.split_whitespace().nth(1).unwrap().to_owned()
+    };
+    assert_eq!(state(), "pending");
+
+    // Its end and what the harness then said on its own are both in the history.
+    fs::write(log.with_extension("log.go"), "").unwrap();
+    wait_for("the background command to settle", || state() == "idle");
+    sei(dir.path(), "edit", &["stop", session]);
+    let (_, _, events) = session_stream(dir.path(), 0);
+    let tail: Vec<_> = events.iter().rev().take(2).collect();
+    assert_eq!(tail[0].1["text"], "the watch finished");
+    assert_eq!(
+        (&tail[1].1["phase"], &tail[1].1["outcome"]),
+        (&"settled".into(), &"succeeded".into())
+    );
+
+    // The next turn goes on in the same vendor session. The vendor compacts midway, so its
+    // receipt covers only what came after.
+    turn(dir.path(), &["resume", session, "fake:retry"]);
+    assert!(sent(&log).contains(&"resume".to_owned()));
+    let (_, _, events) = session_stream(dir.path(), 0);
+    let at = |kind: &str| events.iter().rfind(|e| e.0 == kind).unwrap();
+    let compacted = at("compaction");
+    assert_eq!(compacted.1["boundary_stream_seq"], compacted.2 - 1);
+    let confirmed = &at("native.confirmed").1["ranges"][0];
+    assert_eq!(confirmed["from_stream_seq"], compacted.2 + 1);
+
+    // Instructions that link out of the project are refused before anything is stored.
+    fs::remove_file(repo.join("AGENTS.local.md")).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", repo.join("AGENTS.local.md")).unwrap();
+    let before = sent(&log);
+    let out = sei(dir.path(), "edit", &args);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("outside the project"));
+    assert_eq!(sent(&log), before);
+}
+
+#[test]
+fn a_thread_that_lost_the_last_turn_gets_no_prompt_and_an_unseen_end_is_not_a_success() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let session = turn(dir.path(), &["exec", "--project", &project, "fake:edit"]);
+    sei(dir.path(), "edit", &["stop", &session]);
+    fs::write(log.with_extension("log.changed"), "").unwrap();
+    let mut args = vec!["resume", &session, "fake:edit again"];
+    args.extend(PASS);
+    let out = sei(dir.path(), "edit", &args);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("last turn is missing"));
+    assert!(!sent(&log).iter().any(|s| s.contains("again")));
+
+    // The vendor took the prompt and vanished. The history says so, and nothing repeats it.
+    let mut args = vec!["exec", "--project", &project, "fake:vanish"];
+    args.extend(PASS);
+    let out = sei(dir.path(), "edit", &args);
+    assert_eq!(out.status.code(), Some(1));
+    let (status, _, events) = session_stream(dir.path(), 1);
+    let last = &events.last().unwrap().1;
+    assert_eq!(
+        (status.as_str(), &last["phase"], &last["outcome"]),
+        ("error", &"observation_lost".into(), &"unknown".into())
+    );
+    let prompts = sent(&log).iter().filter(|s| s.contains("vanish")).count();
+    assert_eq!(prompts, 1);
 }

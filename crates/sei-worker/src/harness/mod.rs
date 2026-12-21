@@ -1,8 +1,27 @@
-//! Vendor harness drivers. Each one owns its vendor process and reports what the vendor did.
-pub mod codex;
+//! Vendor harnesses. Each has a driver that translates its protocol; what a turn is, when it
+//! ends, and what becomes of its process is decided here, once for all of them.
+mod capture;
+mod claude;
+mod codex;
 pub mod installer;
 
+use crate::{
+    policy::{Access, Decision, Policy},
+    process::{self, Guard},
+    stream::Redactor,
+};
+use capture::Capture;
+pub use capture::{Pending, PendingKind};
 use serde::{Deserialize, Serialize};
+use std::{
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{Notify, mpsc};
 
 /// What a harness driver reports to the daemon, in order.
 #[derive(Debug)]
@@ -31,6 +50,10 @@ pub enum TurnEnd {
         requests: Vec<String>,
     },
     Cancelled,
+    /// The prompt may have been worked on, and nobody saw how that ended.
+    Unknown {
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,8 +63,8 @@ pub struct TurnOutcome {
     pub turn_id: Option<String>,
     /// The final assistant message.
     pub message: String,
-    /// Files the vendor reported changing. A claim, not proof: Codex may also write with shell
-    /// commands, which it does not report as file changes.
+    /// Files the vendor reported changing. A claim, not proof: a harness may also write with
+    /// shell commands, which it does not report as file changes.
     pub changed_files: Vec<String>,
     /// Paths whose content the Worker saw change during the turn: new to `git status`, gone
     /// from it, or dirty before and after with different content. `None` when git could not
@@ -53,6 +76,9 @@ pub struct TurnOutcome {
     pub workspace_check_error: Option<String>,
     /// Tools the vendor ran on its own authority, kept as evidence only.
     pub observed_tools: Vec<String>,
+    /// What still runs. While there is any, the work as a whole is not finished.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<Pending>,
     /// The prompt was never sent, because the vendor thread could not be continued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_sent: Option<NotSent>,
@@ -64,6 +90,8 @@ pub struct TurnOutcome {
 pub enum NotSent {
     /// The vendor no longer has the thread.
     ThreadGone,
+    /// The thread is there, but without the last turn known to be in it.
+    HistoryChanged,
     /// It could not be reached or refused for another reason; the thread may still be there.
     Unavailable,
 }
@@ -79,7 +107,462 @@ impl TurnOutcome {
             workspace_changes: None,
             workspace_check_error: None,
             observed_tools: Vec::new(),
+            pending: Vec::new(),
             not_sent: None,
+        }
+    }
+}
+
+/// The harnesses there is a driver for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine {
+    #[default]
+    Codex,
+    Claude,
+}
+
+pub struct TurnSpec {
+    pub engine: Engine,
+    /// The vendor's CLI.
+    pub program: PathBuf,
+    /// The workspace the turn works in; the harness may write only inside it.
+    pub cwd: PathBuf,
+    pub prompt: String,
+    /// Added to the vendor's and the user's own instructions, never in place of them.
+    pub instructions: Option<String>,
+    /// Continue this vendor thread instead of starting one. When it cannot be resumed the
+    /// prompt is never sent.
+    pub resume_thread_id: Option<String>,
+    /// The last turn known to be in that thread.
+    pub last_turn_id: Option<String>,
+    /// The complete child environment, from [`process::clean_env`].
+    pub env: Vec<(OsString, OsString)>,
+    pub policy: Policy,
+    pub capture: sei_types::event::CapturePolicy,
+    /// Every output leaves through this; it holds the secret values this turn was given.
+    pub redactor: Arc<Redactor>,
+    /// Ordered reports to the daemon. Bounded, so a slow link slows the turn instead of growing.
+    pub out: mpsc::Sender<Out>,
+}
+
+/// Live text from one stream is merged over this window before it is sent.
+const LIVE_WINDOW: Duration = Duration::from_millis(50);
+/// How long the vendor gets to confirm that it stopped the turn before its process is stopped.
+const CONFIRM: Duration = Duration::from_secs(3);
+
+type Boxed<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Why a prompt did not start a turn.
+enum Undelivered {
+    /// Certainly not worked on.
+    NotSent(String),
+    /// It may have been.
+    Unknown(String),
+}
+
+/// One vendor process's protocol. Everything here is about reading and writing it; nothing
+/// decides what the turn becomes.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one per Worker process, never moved around"
+)]
+enum Session {
+    Codex(codex::Session),
+    Claude(claude::Session),
+}
+
+enum Frame {
+    Codex(sei_codex_app_server_client::ThreadEnvelope),
+    Claude(serde_json::Value),
+}
+
+impl Session {
+    fn thread_id(&self) -> &str {
+        match self {
+            Self::Codex(s) => s.thread_id(),
+            Self::Claude(s) => s.thread_id(),
+        }
+    }
+
+    /// Send the prompt and return the ID its turn will report. No retry, whatever happens.
+    async fn send(&mut self, prompt: &str) -> Result<String, Undelivered> {
+        match self {
+            Self::Codex(s) => s.send(prompt).await,
+            Self::Claude(s) => s.send(prompt).await,
+        }
+    }
+
+    /// The next frame, `None` when the vendor is gone. Cancel safe.
+    async fn next(&mut self) -> Option<Frame> {
+        match self {
+            Self::Codex(s) => s.next().await.map(Frame::Codex),
+            Self::Claude(s) => s.next().await.map(Frame::Claude),
+        }
+    }
+
+    /// Fold a frame in; `Some` when it ends the turn `outcome` is about.
+    fn observe(
+        &mut self,
+        frame: Frame,
+        capture: &mut Capture,
+        outcome: Option<&mut TurnOutcome>,
+    ) -> Option<TurnEnd> {
+        match (self, frame) {
+            (Self::Codex(s), Frame::Codex(frame)) => s.observe(frame, capture, outcome),
+            (Self::Claude(s), Frame::Claude(frame)) => s.observe(&frame, capture, outcome),
+            _ => None,
+        }
+    }
+
+    /// Ask the vendor to stop `turn`. Resolves when it has taken the request.
+    fn interrupt(&self, turn: &str) -> Boxed<()> {
+        match self {
+            Self::Codex(s) => s.interrupt(turn),
+            Self::Claude(s) => s.interrupt(),
+        }
+    }
+
+    /// Whether the vendor is busy with something that is not the prompt's turn.
+    fn replying(&self) -> bool {
+        matches!(self, Self::Claude(s) if s.replying())
+    }
+}
+
+/// One loaded vendor process with its thread. It serves turn after turn until stopped.
+pub struct Runtime {
+    guard: Guard,
+    session: Session,
+    capture: Capture,
+    approvals: Arc<Approvals>,
+}
+
+impl Runtime {
+    /// Start the vendor and open its thread. Nothing of the process is left when this fails.
+    async fn start(spec: &TurnSpec) -> Result<Self, (NotSent, io::Error)> {
+        let approvals = Arc::new(Approvals::new(spec.policy.clone(), spec.cwd.clone()));
+        // Claude Code takes the ID of a new session; Codex gives one.
+        let thread = spec.resume_thread_id.clone();
+        let thread = thread.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let (args, mut env) = match spec.engine {
+            Engine::Codex => (codex::arguments(), Vec::new()),
+            Engine::Claude => claude::arguments(spec, &thread),
+        };
+        env.extend(spec.env.iter().cloned());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let child = process::command(&spec.program, &args, &spec.cwd, &env)
+            .spawn()
+            .map_err(unavailable)?;
+        // If this Worker dies, the guard stops the vendor and what it runs.
+        let guard = Guard::new(&child).map_err(unavailable)?;
+        // The daemon then waits for this group to be gone.
+        let _ = spec.out.send(Out::Process(guard.id())).await;
+        let opened = match spec.engine {
+            Engine::Codex => codex::Session::open(child, spec, approvals.clone())
+                .await
+                .map(|s| (Session::Codex(s), "Codex")),
+            Engine::Claude => claude::Session::open(child, spec, thread, approvals.clone())
+                .await
+                .map(|s| (Session::Claude(s), "Claude Code")),
+        };
+        match opened {
+            Ok((session, vendor)) => Ok(Self {
+                guard,
+                session,
+                capture: Capture::new(vendor),
+                approvals,
+            }),
+            Err(e) => {
+                stop(guard).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Work that goes on although no turn is running.
+    pub fn pending(&self) -> Vec<Pending> {
+        let mut pending = self.capture.pending();
+        if self.session.replying() {
+            pending.push(Pending {
+                kind: PendingKind::Reply,
+                what: "answering its own background work".into(),
+            });
+        }
+        pending
+    }
+
+    /// Wait for background work to change; its facts, if any, are safe to send. `None` when
+    /// the vendor is gone. Cancel safe.
+    pub async fn idle(&mut self) -> Option<Vec<serde_json::Value>> {
+        loop {
+            let before = self.pending().len();
+            let frame = self.session.next().await?;
+            self.session.observe(frame, &mut self.capture, None);
+            let facts = self.capture.late();
+            if !facts.is_empty() || self.pending().len() != before {
+                return Some(facts);
+            }
+        }
+    }
+
+    /// Stop the vendor and everything it started. Returns the facts about work this cuts short.
+    pub async fn stop(mut self) -> Vec<serde_json::Value> {
+        self.capture.close(false);
+        let lost = self.capture.late();
+        // Closing stdin asks the vendor to leave.
+        drop(self.session);
+        stop(self.guard).await;
+        lost
+    }
+
+    /// Run one turn to its end. `true` when the vendor itself confirmed that end, so its
+    /// process is known to be at rest and may stay.
+    async fn drive(
+        &mut self,
+        spec: TurnSpec,
+        cancel: impl Future<Output = ()>,
+    ) -> (TurnOutcome, bool) {
+        let Self {
+            session,
+            capture,
+            approvals,
+            ..
+        } = self;
+        capture.begin(spec.capture, spec.redactor);
+        let out = spec.out;
+        let mut outcome = TurnOutcome {
+            end: TurnEnd::Cancelled,
+            thread_id: Some(session.thread_id().to_owned()),
+            ..TurnOutcome::failed(String::new())
+        };
+        tokio::pin!(cancel);
+        // Cancelled while the vendor was starting: nothing was sent, nothing needs stopping.
+        let early = tokio::select! {
+            biased;
+            () = &mut cancel => true,
+            () = std::future::ready(()) => false,
+        };
+        if early {
+            return (outcome, true);
+        }
+        approvals.open();
+        let turn = match session.send(&spec.prompt).await {
+            Ok(turn) => turn,
+            Err(why) => {
+                approvals.close();
+                match why {
+                    Undelivered::NotSent(reason) => {
+                        outcome.end = TurnEnd::Failed { reason };
+                        outcome.not_sent = Some(NotSent::Unavailable);
+                    }
+                    Undelivered::Unknown(reason) => outcome.end = TurnEnd::Unknown { reason },
+                }
+                return (outcome, false);
+            }
+        };
+        approvals.turn(&turn);
+        outcome.turn_id = Some(turn.clone());
+        let mut window = tokio::time::interval(LIVE_WINDOW);
+        let mut interrupt: Option<Boxed<()>> = None;
+        let mut limit = None;
+        let confirmed = loop {
+            let ended = tokio::select! {
+                frame = session.next() => match frame {
+                    Some(frame) => session.observe(frame, capture, Some(&mut outcome)),
+                    None => {
+                        // Cancelled, and nothing is left that could go on.
+                        if limit.is_none() {
+                            outcome.end = TurnEnd::Unknown {
+                                reason: "the harness was gone before it said how the turn ended; \
+                                    nothing was run again".into(),
+                            };
+                        }
+                        break false;
+                    }
+                },
+                _ = window.tick() => {
+                    capture.flush();
+                    None
+                }
+                () = approvals.changed.notified(), if limit.is_none() => {
+                    let requests = approvals.blocked();
+                    if requests.is_empty() {
+                        continue;
+                    }
+                    // Refused without anyone to ask: stop now rather than wait for the end.
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        session.interrupt(&turn),
+                    )
+                    .await;
+                    outcome.end = TurnEnd::Blocked { requests };
+                    break false;
+                }
+                () = &mut cancel, if limit.is_none() => {
+                    // Nothing more is authorized for this turn, whatever it still asks.
+                    approvals.close();
+                    interrupt = Some(session.interrupt(&turn));
+                    limit = Some(tokio::time::Instant::now() + CONFIRM);
+                    continue;
+                }
+                () = async { interrupt.as_mut().expect("checked").await }, if interrupt.is_some() => {
+                    interrupt = None;
+                    continue;
+                }
+                () = tokio::time::sleep_until(limit.unwrap_or_else(tokio::time::Instant::now)),
+                    if limit.is_some() => break false,
+            };
+            for item in capture.take() {
+                // The link is gone only when the daemon is; the turn is then cancelled anyway.
+                let _ = out.send(item).await;
+            }
+            match ended {
+                None => {}
+                // The user asked for this end.
+                Some(TurnEnd::Interrupted) if limit.is_some() => break true,
+                Some(end) => {
+                    outcome.end = end;
+                    break true;
+                }
+            }
+        };
+        approvals.close();
+        // A confirmed interrupt does not mean the turn's commands ended: Codex leaves them
+        // running. Then only stopping the process group stops them.
+        let stays = confirmed
+            && !capture.unfinished()
+            && match outcome.end {
+                TurnEnd::Completed => true,
+                TurnEnd::Cancelled | TurnEnd::Interrupted => !capture.left_background(),
+                _ => false,
+            };
+        capture.close(stays);
+        for item in capture.take() {
+            let _ = out.send(item).await;
+        }
+        (outcome, stays)
+    }
+}
+
+/// Give a vendor whose stdin is closed a second to leave, then stop its whole group.
+async fn stop(guard: Guard) {
+    guard
+        .stop(Duration::from_secs(1), Duration::from_secs(3))
+        .await;
+}
+
+/// Run one turn on `runtime`, starting it first when there is none. The runtime stays only
+/// when the vendor confirmed that the turn ended in order; otherwise its process group is gone
+/// when this returns. `cancel` resolving stops this turn and no other work.
+pub async fn run_turn(
+    runtime: &mut Option<Runtime>,
+    spec: TurnSpec,
+    cancel: impl Future<Output = ()>,
+) -> io::Result<TurnOutcome> {
+    let mut loaded = match runtime.take() {
+        Some(loaded) => loaded,
+        None => match Runtime::start(&spec).await {
+            Ok(loaded) => loaded,
+            Err((why, reason)) if spec.resume_thread_id.is_some() => {
+                let mut outcome = TurnOutcome::failed(format!(
+                    "the vendor thread could not be resumed, so the prompt was not sent: {reason}"
+                ));
+                outcome.not_sent = Some(why);
+                return Ok(outcome);
+            }
+            Err((_, e)) => return Err(e),
+        },
+    };
+    let (mut outcome, stays) = loaded.drive(spec, cancel).await;
+    if stays {
+        outcome.pending = loaded.pending();
+        *runtime = Some(loaded);
+    } else {
+        loaded.stop().await;
+    }
+    Ok(outcome)
+}
+
+/// A failure that says nothing about whether the vendor still has the thread.
+fn unavailable(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> (NotSent, io::Error) {
+    (NotSent::Unavailable, io::Error::other(e))
+}
+
+/// Answers a vendor's requests from the policy, at once, so none is ever left waiting. Only a
+/// request of the running turn can block it.
+struct Approvals {
+    policy: Policy,
+    cwd: PathBuf,
+    state: Mutex<Asked>,
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct Asked {
+    open: bool,
+    /// Known once the vendor has named the turn; a request can come before that.
+    turn: Option<String>,
+    blocked: Vec<String>,
+}
+
+impl Approvals {
+    fn new(policy: Policy, cwd: PathBuf) -> Self {
+        Self {
+            policy,
+            cwd,
+            state: Mutex::default(),
+            changed: Notify::new(),
+        }
+    }
+
+    fn open(&self) {
+        *self.state.lock().unwrap() = Asked {
+            open: true,
+            ..Asked::default()
+        };
+    }
+
+    fn turn(&self, id: &str) {
+        self.state.lock().unwrap().turn = Some(id.to_owned());
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap().open = false;
+    }
+
+    fn blocked(&self) -> Vec<String> {
+        self.state.lock().unwrap().blocked.clone()
+    }
+
+    /// Whether the request may go on. `target` is what it touches, `None` for what no grant
+    /// covers; `turn` is the turn it names, if it names one.
+    fn ask(
+        &self,
+        target: Option<(&Path, Access)>,
+        subagent: bool,
+        turn: Option<&str>,
+        what: impl FnOnce() -> String,
+    ) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let other = matches!((turn, &state.turn), (Some(asks), Some(runs)) if asks != runs);
+        if !state.open || other {
+            return false;
+        }
+        let decision = match target {
+            Some((path, access)) => self.policy.decide(path, access, subagent),
+            None if self.policy.interactive => Decision::Ask,
+            None => Decision::FailClosed,
+        };
+        match decision {
+            Decision::Allow => true,
+            Decision::Deny => false,
+            // shortcut: `Ask` is refused like `FailClosed` until approval cards reach a person.
+            Decision::Ask | Decision::FailClosed => {
+                state.blocked.push(what());
+                drop(state);
+                self.changed.notify_one();
+                false
+            }
         }
     }
 }

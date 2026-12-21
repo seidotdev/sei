@@ -35,7 +35,7 @@ Sei reads quota status only from real responses and from sources you authorize. 
 
 ## Repository Instructions & Git Identity
 
-- **Local overrides**: Besides the shared instruction files in a repository, Sei reads a gitignored `AGENTS.local.md` for your personal additions.
+- **Local overrides**: Besides the shared instruction files in a repository, Sei reads a gitignored `AGENTS.local.md` in the project's root for your personal additions, up to 64 KiB. They are added after your own Codex or Claude Code instructions and never replace them, and they also reach managed worktrees, where nothing is written. A file that links outside the project is refused.
 - **Git identity per connection**: Give each Space or connection its own Git commit author. Sei sets it per run and never edits your `~/.gitconfig`.
 
 ## Using One Set of Credentials Across Multiple Machines

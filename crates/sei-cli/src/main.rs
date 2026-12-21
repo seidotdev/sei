@@ -49,8 +49,9 @@ enum Command_ {
         #[command(subcommand)]
         action: Checkpoint,
     },
-    /// Delegate one Codex turn to a new Session of a project's coordinator and print the result.
-    /// Exits 3 when Codex asks for something not authorized, since nobody can approve it here.
+    /// Delegate one turn to a new Session of a project's coordinator and print the result.
+    /// Exits 3 when the harness asks for something not authorized, since nobody can approve it
+    /// here.
     Exec {
         /// The project whose coordinator delegates the turn.
         #[arg(long)]
@@ -58,7 +59,10 @@ enum Command_ {
         /// Work in this workspace instead of the project's own checkout.
         #[arg(long)]
         workspace: Option<String>,
-        /// Let Codex see this environment variable, such as the credential its own
+        /// What runs the turn: codex or claude.
+        #[arg(long, value_name = "NAME", default_value = "codex")]
+        harness: String,
+        /// Let the harness see this environment variable, such as the credential its own
         /// configuration names. Repeat for each.
         #[arg(long = "pass-env", value_name = "NAME")]
         pass_env: Vec<String>,
@@ -93,7 +97,7 @@ enum Command_ {
     Resume {
         session_id: String,
         prompt: String,
-        /// Go on in a new Codex thread, because the old one is gone. It starts from the end
+        /// Go on in a new vendor thread, because the old one is gone. It starts from the end
         /// of the stored history.
         #[arg(long)]
         rebuild: bool,
@@ -302,12 +306,17 @@ fn main() -> ExitCode {
             Command_::Exec {
                 project,
                 workspace,
+                harness,
                 pass_env,
                 no_wait,
                 verify,
                 prompt,
             } => {
-                return exec(&home, project, workspace, pass_env, no_wait, verify, prompt).await;
+                let params = json!({ "project_id": project, "workspace_id": workspace,
+                    "harness": harness, "prompt": prompt, "pass_env": pass_env,
+                    "background": no_wait, "cwd": here().ok(), "verify": verify.command,
+                    "repair_attempts": verify.repair_attempts });
+                return exec(&home, params).await;
             }
             Command_::Agents { json } => return agents(&home, json).await,
             Command_::Attach { target } => return follow(&home, &target, true).await,
@@ -333,6 +342,7 @@ fn main() -> ExitCode {
                     json: false,
                     project: None,
                     workspace: None,
+                    harness: None,
                     pass_env,
                     verify: Verify::default(),
                     prompt: Some(prompt),
@@ -414,26 +424,36 @@ fn verified(check: &serde_json::Value) -> Result<(), (u8, String)> {
 
 /// One exit contract for every way a turn is run: terminal, pipe or JSON.
 fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
+    let vendor = match result["harness"].as_str() {
+        Some("claude") => "Claude Code",
+        _ => "Codex",
+    };
+    let not_sent = result["outcome"]["not_sent"].as_str().unwrap_or_default();
     match result["outcome"]["end"]["status"].as_str() {
         Some("completed") => verified(&result["verification"]),
         Some("blocked") => Err((
             3,
-            "Codex asked for something not authorized; nobody can approve it here".into(),
+            format!("{vendor} asked for something not authorized; nobody can approve it here"),
         )),
         Some("cancelled") => Err((130, "the turn was cancelled".into())),
         // A retried key reports the original turn, which is not run again.
         None if result["session"]["fresh"] == false => Ok(()),
-        _ if result["outcome"]["not_sent"] == "thread_gone" => Err((
-            1,
-            "Codex no longer has this thread, so the prompt was not sent. The Session's history \
-             is kept. `sei resume --rebuild` goes on in a new Codex thread that starts from the \
-             end of that history, 32 KiB at most; everything else Codex knew is lost"
-                .into(),
-        )),
-        _ if result["outcome"]["not_sent"] == "unavailable" => Err((
+        _ if matches!(not_sent, "thread_gone" | "history_changed") => Err((
             1,
             format!(
-                "{}. The Codex thread is kept; fix the cause and resume again",
+                "{vendor} no longer has {}, so the prompt was not sent. The Session's history is \
+                 kept. `sei resume --rebuild` goes on in a new {vendor} thread that starts from \
+                 the end of that history, 32 KiB at most; everything else {vendor} knew is lost",
+                match not_sent {
+                    "thread_gone" => "this thread",
+                    _ => "this thread as it was: the last turn is missing from it",
+                }
+            ),
+        )),
+        _ if not_sent == "unavailable" => Err((
+            1,
+            format!(
+                "{}. The {vendor} thread is kept; fix the cause and resume again",
                 result["outcome"]["end"]["reason"]
                     .as_str()
                     .unwrap_or_default()
@@ -459,6 +479,9 @@ async fn agents(home: &Path, as_json: bool) -> Result<(), (u8, String)> {
     for s in sessions.as_array().into_iter().flatten() {
         let running = if s["live"] == true {
             "running"
+        } else if s["background"] != 0 {
+            // Its turn ended, but not everything the turn started.
+            "pending"
         } else {
             s["status"].as_str().unwrap_or("?")
         };
@@ -472,11 +495,13 @@ async fn agents(home: &Path, as_json: bool) -> Result<(), (u8, String)> {
     Ok(())
 }
 
+fn here() -> std::io::Result<String> {
+    let cwd = std::env::current_dir()?.canonicalize()?;
+    Ok(cwd.to_string_lossy().into_owned())
+}
+
 async fn follow(home: &Path, target: &str, live: bool) -> Result<(), (u8, String)> {
-    let cwd = std::env::current_dir()
-        .and_then(|d| d.canonicalize())
-        .map(|d| d.to_string_lossy().into_owned())
-        .map_err(|e| (1, e.to_string()))?;
+    let cwd = here().map_err(|e| (1, e.to_string()))?;
     let mut connection = local::connect(home, true, Some(&launch))
         .await
         .map_err(fail)?
@@ -498,30 +523,15 @@ async fn stop_session(home: &Path, session_id: &str) -> Result<(), (u8, String)>
 }
 
 /// Exit code of a delegated turn: 0 completed, 3 blocked on an approval, 130 cancelled, 1 else.
-async fn exec(
-    home: &Path,
-    project: Option<String>,
-    workspace: Option<String>,
-    pass_env: Vec<String>,
-    no_wait: bool,
-    verify: Verify,
-    prompt: String,
-) -> Result<(), (u8, String)> {
-    if project.is_none() == workspace.is_none() {
+async fn exec(home: &Path, params: serde_json::Value) -> Result<(), (u8, String)> {
+    if params["project_id"].is_null() == params["workspace_id"].is_null() {
         return Err((2, "pass exactly one of --project or --workspace".into()));
     }
     let mut connection = local::connect(home, true, Some(&launch))
         .await
         .map_err(fail)?
         .expect("started");
-    let cwd = std::env::current_dir()
-        .and_then(|d| d.canonicalize())
-        .map(|d| d.to_string_lossy().into_owned())
-        .ok();
-    let params = json!({ "project_id": project, "workspace_id": workspace, "prompt": prompt,
-        "pass_env": pass_env, "background": no_wait, "cwd": cwd,
-        "verify": verify.command, "repair_attempts": verify.repair_attempts });
-    if no_wait {
+    if params["background"] == true {
         // Acceptance only; the turn keeps the daemon up and runs on after this exits.
         let accepted = connection
             .call_keyed("session.exec", params, Some(new_key()))
@@ -597,6 +607,16 @@ async fn foreground(
     };
     let outcome = result.and_then(|result| {
         print(&result);
+        for work in result["outcome"]["pending"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            eprintln!(
+                "not finished, still running: {}",
+                work["what"].as_str().unwrap_or("background work")
+            );
+        }
         outcome_exit(&result)
     });
     match (outcome, cleaned) {

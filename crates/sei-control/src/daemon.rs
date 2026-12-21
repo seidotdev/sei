@@ -434,8 +434,11 @@ struct Place {
     cwd: String,
     /// Names of the approved variables the turn was given.
     requested: Vec<String>,
+    harness: String,
     /// The vendor CLI, checked when the request was accepted.
     program: std::path::PathBuf,
+    /// The project's `AGENTS.local.md`.
+    instructions: Option<String>,
 }
 
 /// Start the turn in its own task. It holds a keep-alive slot until it is settled, and it
@@ -650,6 +653,8 @@ async fn run_turn(
         let activity = json!({
             "cwd": place.cwd, "prompt": prompt, "pass_env": place.requested,
             "resume_thread_id": session.resume_thread_id,
+            "last_turn_id": session.last_turn_id,
+            "engine": place.harness, "instructions": place.instructions,
             "program": place.program,
             "run_marker": session.physical_session_id,
             "head": { "segment_id": head.head_segment_id, "path_version": head.path_version,
@@ -788,7 +793,7 @@ async fn repair(
     let request = sei_types::store::SessionResumption {
         idempotency_key: format!("{}/repair-{attempt}", session.physical_session_id),
         session_id: session.session_id,
-        provider: "codex".into(),
+        provider: place.harness.clone(),
         prompt: Some(prompt.to_owned()),
         author: sei_types::schema::ActorKind::System,
         rebuild: false,
@@ -828,6 +833,16 @@ async fn handle(
                         let running = live.contains_key(&s.session_id);
                         let mut row = json!(s);
                         row["live"] = json!(running);
+                        // Work that went on after its turn: the Session is not finished.
+                        row["background"] = json!(
+                            shared
+                                .slots
+                                .try_acquire(&s.session_id)
+                                .map_or(0, |mut lease| lease
+                                    .loaded()
+                                    .as_ref()
+                                    .map_or(0, |l| l.hold.count()))
+                        );
                         row
                     })
                     .collect::<Vec<_>>()
@@ -1200,13 +1215,34 @@ fn clean_prompt(prompt: &str, redactor: &Arc<sei_worker::stream::Redactor>) -> S
     redactor.all(prompt).text.trim().to_owned()
 }
 
-/// The Codex to run, before anything about the request is stored.
-async fn codex(shared: &Shared) -> Result<std::path::PathBuf, SeiError> {
-    let told = shared.ambient.get("SEI_CODEX_BIN");
-    shared.providers.ready("codex", told).await
+/// The CLI to run and the project's own instructions for it, before anything about the
+/// request is stored.
+async fn prepare(
+    shared: &Shared,
+    project: ProjectId,
+    harness: &str,
+) -> Result<(std::path::PathBuf, Option<String>), SeiError> {
+    let told = match harness {
+        "codex" => "SEI_CODEX_BIN",
+        "claude" => "SEI_CLAUDE_BIN",
+        _ => {
+            return Err(error(
+                ErrorCode::InvalidParams,
+                &format!("no turn can run on {harness} yet; use codex or claude"),
+            ));
+        }
+    };
+    let root = shared.store.project(project).await?.root_path;
+    let instructions = crate::project::local_instructions(Path::new(&root))
+        .map_err(|e| error(ErrorCode::InvalidParams, &format!("AGENTS.local.md: {e}")))?;
+    let program = shared
+        .providers
+        .ready(harness, shared.ambient.get(told))
+        .await?;
+    Ok((program, instructions))
 }
 
-/// Accept one Codex turn on a new Session of the project's coordinator.
+/// Accept one turn on a new Session of the project's coordinator.
 async fn accept_exec(
     shared: &Shared,
     params: &Value,
@@ -1237,7 +1273,8 @@ async fn accept_exec(
         return Err(error(ErrorCode::InvalidParams, "prompt is required"));
     }
     let title: String = stored.chars().take(60).collect();
-    let program = codex(shared).await?;
+    let harness = params["harness"].as_str().unwrap_or("codex").to_owned();
+    let (program, instructions) = prepare(shared, project, &harness).await?;
     let workspace = match existing {
         Some(workspace) => workspace,
         // The project's own checkout, the default local isolation.
@@ -1268,14 +1305,15 @@ async fn accept_exec(
                 idempotency_key: key,
                 workspace_id: workspace.workspace_id,
                 title,
-                provider: "codex".into(),
+                provider: harness.clone(),
                 prompt: stored,
                 verify: gate.as_ref().map(crate::verify::Gate::request),
             },
         )
         .await?;
     remember(shared, params, session.session_id);
-    let result = json!({ "session": session, "workspace_id": workspace.workspace_id });
+    let result = json!({ "session": session, "workspace_id": workspace.workspace_id,
+        "harness": harness });
     if !session.fresh {
         // A retry never runs or sends anything again; the original outcome is where it ran.
         return Ok((result, None));
@@ -1292,7 +1330,9 @@ async fn accept_exec(
                 checkout: workspace.checkout_id,
                 cwd: workspace.root_path,
                 requested,
+                harness,
                 program,
+                instructions,
             },
         }),
     ))
@@ -1324,7 +1364,8 @@ async fn accept_resume(
         )
         .await?;
     let (requested, redactor) = approved_env(shared, project, params).await?;
-    let program = codex(shared).await?;
+    let harness = summary.provider;
+    let (program, instructions) = prepare(shared, project, &harness).await?;
     let hold = shared.checkpoints.hold(workspace.checkout_id)?;
     // Resuming only to watch is `attach`; a resumed turn always has something to send.
     let prompt = params["prompt"]
@@ -1347,7 +1388,7 @@ async fn accept_resume(
             &sei_types::store::SessionResumption {
                 idempotency_key: key,
                 session_id: summary.session_id,
-                provider: "codex".into(),
+                provider: harness.clone(),
                 prompt: stored,
                 author: sei_types::schema::ActorKind::User,
                 rebuild: context.is_some(),
@@ -1364,7 +1405,8 @@ async fn accept_resume(
             _ => e,
         })?;
     remember(shared, params, session.session_id);
-    let result = json!({ "session": session, "workspace_id": workspace.workspace_id });
+    let result = json!({ "session": session, "workspace_id": workspace.workspace_id,
+        "harness": harness });
     if !session.fresh {
         return Ok((result, None));
     }
@@ -1380,7 +1422,9 @@ async fn accept_resume(
                 checkout: workspace.checkout_id,
                 cwd: workspace.root_path,
                 requested,
+                harness,
                 program,
+                instructions,
             },
         }),
     ))
@@ -1419,9 +1463,9 @@ async fn resolve(
 
 /// The conversation `sei -c` continues from this directory: the last one the user started,
 /// resumed or attached here. Background events never change it.
-const CANNOT_CONTINUE: &str = "the Session is running, or Codex can no longer continue its \
-    thread. Its history is kept. `sei resume --rebuild` goes on in a new Codex thread that \
-    starts from the end of that history, 32 KiB at most; everything else Codex knew is lost";
+const CANNOT_CONTINUE: &str = "the Session is running, or its harness can no longer continue \
+    its thread. Its history is kept. `sei resume --rebuild` goes on in a new thread that starts \
+    from the end of that history, 32 KiB at most; everything else the harness knew is lost";
 
 /// How much of the history a rebuilt vendor session starts from.
 const CONTEXT: usize = 32 * 1024;

@@ -37,7 +37,8 @@ pub const NATIVE: [Harness; 3] = [
         installer: "https://claude.ai/install.sh",
         package: "@anthropic-ai/claude-code",
         account: Some(&["auth", "status"]),
-        minimum: None,
+        // The version whose frames the driver was checked against.
+        minimum: Some("2.1.354"),
     },
     Harness {
         name: "codex",

@@ -1,0 +1,577 @@
+//! Claude Code over stream-json. The SDK speaks the control protocol on a transport of our own:
+//! the Worker owns the one process, and every other frame arrives here as Claude Code wrote it.
+use super::{
+    Approvals, Boxed, NotSent, PendingKind, TurnEnd, TurnOutcome, TurnSpec, Undelivered,
+    capture::{Capture, Done},
+    unavailable,
+};
+use crate::policy::Access;
+use sei_claude_agent_sdk::{
+    CLIConnectionError, ClaudeAgentClient, ClaudeAgentOptions, PermissionResult,
+    SystemPromptPreset, ToolPermissionContext, Transport,
+};
+use serde_json::{Map, Value, json};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout},
+    sync::mpsc,
+};
+
+/// A longer line ends the connection instead of growing without bound.
+const MAX_LINE: usize = 64 * 1024 * 1024;
+
+/// How Claude Code is started. Only the user's own settings are loaded: a repository's settings
+/// and MCP servers start commands before anything is asked, and nobody approved those. Its
+/// `CLAUDE.md` is only text and is read, which `--add-dir` does without the settings. Edits
+/// are free inside the workspace, commands run in Claude Code's sandbox, and everything else
+/// is asked for.
+pub fn arguments(spec: &TurnSpec, thread: &str) -> (Vec<String>, Vec<(OsString, OsString)>) {
+    let settings = json!({ "sandbox": { "enabled": true, "autoAllowBashIfSandboxed": true,
+        "allowUnsandboxedCommands": false, "failIfUnavailable": true } });
+    let session = match spec.resume_thread_id {
+        Some(_) => "--resume",
+        None => "--session-id",
+    };
+    let args = [
+        "--output-format=stream-json",
+        "--input-format=stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--replay-user-messages",
+        "--permission-prompt-tool=stdio",
+        "--permission-mode=acceptEdits",
+        "--setting-sources=user",
+        &format!("--settings={settings}"),
+        &format!("--add-dir={}", spec.cwd.display()),
+        &format!("{session}={thread}"),
+    ]
+    .map(String::from);
+    let env = [
+        ("CLAUDE_CODE_ENTRYPOINT", "sdk-ts"),
+        ("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1"),
+        // Says when it works on something other than a prompt.
+        ("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1"),
+    ]
+    .map(|(k, v)| (k.into(), v.into()));
+    (args.into(), env.into())
+}
+
+/// The process's stdio. Control frames go to the SDK, all others to the session.
+struct Pipe {
+    child: Option<Child>,
+    /// Feeds the task that writes stdin, so a write never waits for Claude Code to read.
+    input: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    output: Option<BufReader<ChildStdout>>,
+    line: Vec<u8>,
+    frames: Option<mpsc::UnboundedSender<Value>>,
+}
+
+async fn feed(mut stdin: ChildStdin, mut lines: mpsc::UnboundedReceiver<Vec<u8>>) {
+    while let Some(line) = lines.recv().await {
+        if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
+            break;
+        }
+    }
+}
+
+fn broken(what: &str) -> sei_claude_agent_sdk::ClaudeSDKError {
+    CLIConnectionError::new(what).into()
+}
+
+impl Pipe {
+    fn new(mut child: Child, frames: mpsc::UnboundedSender<Value>) -> io::Result<Self> {
+        let (Some(stdin), Some(stdout), Some(mut stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            return Err(io::Error::other("claude stdio not piped"));
+        };
+        let (input, lines) = mpsc::unbounded_channel();
+        tokio::spawn(feed(stdin, lines));
+        // Read so it never blocks; it can quote anything, so it is not shown.
+        tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
+        Ok(Self {
+            child: Some(child),
+            input: Some(input),
+            output: Some(BufReader::new(stdout)),
+            line: Vec::new(),
+            frames: Some(frames),
+        })
+    }
+
+    /// One line, without its end. Cancel safe: what was read stays in `self.line`.
+    async fn line(&mut self) -> io::Result<Option<Vec<u8>>> {
+        let Some(output) = &mut self.output else {
+            return Ok(None);
+        };
+        loop {
+            let chunk = output.fill_buf().await?;
+            if chunk.is_empty() {
+                // A line without its end was cut off, so it is not a frame.
+                return Ok(None);
+            }
+            let end = chunk.iter().position(|b| *b == b'\n');
+            let taken = end.unwrap_or(chunk.len());
+            self.line.extend_from_slice(&chunk[..taken]);
+            output.consume(end.map_or(taken, |end| end + 1));
+            if self.line.len() > MAX_LINE {
+                return Err(io::Error::other("a frame is too long"));
+            }
+            if end.is_some() {
+                return Ok(Some(std::mem::take(&mut self.line)));
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Transport for Pipe {
+    async fn connect(&mut self) -> sei_claude_agent_sdk::Result<()> {
+        Ok(())
+    }
+
+    async fn write(&mut self, data: &[u8]) -> sei_claude_agent_sdk::Result<()> {
+        let sent = self.input.as_ref().map(|input| input.send(data.to_vec()));
+        match sent {
+            Some(Ok(())) => Ok(()),
+            _ => Err(broken("Claude Code no longer reads its input")),
+        }
+    }
+
+    async fn close_input(&mut self) -> sei_claude_agent_sdk::Result<()> {
+        self.input = None;
+        Ok(())
+    }
+
+    async fn read(&mut self) -> sei_claude_agent_sdk::Result<Option<Vec<u8>>> {
+        loop {
+            let line = match self.line().await {
+                Ok(Some(line)) => line,
+                Ok(None) => {
+                    self.frames = None;
+                    return Ok(None);
+                }
+                Err(e) => {
+                    self.frames = None;
+                    return Err(broken(&e.to_string()));
+                }
+            };
+            // Anything that is not JSON is no frame.
+            let Ok(frame) = serde_json::from_slice::<Value>(&line) else {
+                continue;
+            };
+            let kind = frame["type"].as_str().unwrap_or_default();
+            if kind.starts_with("control_") {
+                return Ok(Some(line));
+            }
+            if let Some(frames) = &self.frames {
+                let _ = frames.send(frame);
+            }
+        }
+    }
+
+    /// Closing stdin asks Claude Code to leave. Its group is stopped by whoever owns the guard.
+    async fn close(&mut self) -> sei_claude_agent_sdk::Result<()> {
+        self.input = None;
+        self.output = None;
+        self.frames = None;
+        if let Some(mut child) = self.child.take() {
+            tokio::spawn(async move { child.wait().await });
+        }
+        Ok(())
+    }
+}
+
+pub struct Session {
+    client: Arc<ClaudeAgentClient>,
+    frames: mpsc::UnboundedReceiver<Value>,
+    thread: String,
+    /// The prompt being answered: the ID we gave its message, which its result names.
+    prompt: Option<String>,
+    /// Busy with something else.
+    replying: bool,
+    /// Text blocks being streamed, in order, as `<message>:<index>`.
+    open: VecDeque<String>,
+    /// The message whose blocks are being streamed.
+    message: String,
+    /// Tasks as Claude Code numbers them, with the call that started each.
+    tasks: HashMap<String, String>,
+}
+
+impl Session {
+    pub async fn open(
+        child: Child,
+        spec: &TurnSpec,
+        thread: String,
+        approvals: Arc<Approvals>,
+    ) -> Result<Self, (NotSent, io::Error)> {
+        let (tx, mut frames) = mpsc::unbounded_channel();
+        let pipe = Pipe::new(child, tx).map_err(unavailable)?;
+        let mut prompt = SystemPromptPreset::claude_code();
+        if let Some(extra) = &spec.instructions {
+            prompt = prompt.with_append(extra);
+        }
+        let options = ClaudeAgentOptions::builder()
+            .system_prompt_preset(prompt)
+            // A prompt is text: it never runs as a slash command.
+            .verbatim_prompts(true)
+            .can_use_tool(move |tool, input, context| {
+                let answer = approvals.tool(&tool, &input, &context);
+                async move { Ok(answer) }
+            })
+            .build();
+        let mut client =
+            ClaudeAgentClient::with_transport(options, Box::new(pipe)).map_err(unavailable)?;
+        // `connect` does not wait for Claude Code's answer. A session that cannot be resumed
+        // ends the process instead of answering, and must do so before any prompt is sent.
+        let answered = match client.connect().await {
+            Ok(()) => client.initialization_result().await.map(drop),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = answered {
+            while let Ok(frame) = frames.try_recv() {
+                let errors = frame["errors"].as_array().into_iter().flatten();
+                for error in errors.filter_map(Value::as_str) {
+                    if error.starts_with("No conversation found") {
+                        let gone = io::Error::other("Claude Code no longer has it");
+                        return Err((NotSent::ThreadGone, gone));
+                    }
+                }
+            }
+            return Err(unavailable(e));
+        }
+        Ok(Self {
+            client: Arc::new(client),
+            frames,
+            thread,
+            prompt: None,
+            replying: false,
+            open: VecDeque::new(),
+            message: String::new(),
+            tasks: HashMap::new(),
+        })
+    }
+
+    pub fn thread_id(&self) -> &str {
+        &self.thread
+    }
+
+    pub fn replying(&self) -> bool {
+        self.replying
+    }
+
+    pub async fn send(&mut self, prompt: &str) -> Result<String, Undelivered> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let message = json!({ "type": "user", "uuid": id, "session_id": self.thread,
+            "message": { "role": "user", "content": prompt }, "parent_tool_use_id": null });
+        self.prompt = Some(id.clone());
+        let sent = self
+            .client
+            .query_stream(futures_util::stream::iter([message]))
+            .await;
+        match sent {
+            Ok(()) => Ok(id),
+            Err(e) => Err(Undelivered::Unknown(format!(
+                "Claude Code may have taken the prompt but did not confirm it; it was not sent \
+                 again: {e}"
+            ))),
+        }
+    }
+
+    pub async fn next(&mut self) -> Option<Value> {
+        self.frames.recv().await
+    }
+
+    pub fn observe(
+        &mut self,
+        frame: &Value,
+        capture: &mut Capture,
+        outcome: Option<&mut TurnOutcome>,
+    ) -> Option<TurnEnd> {
+        let mine = self.prompt.is_some() && capture.turn_id == self.prompt;
+        match frame["type"].as_str().unwrap_or_default() {
+            // From here on it works on our prompt; before, on something of its own.
+            "command_lifecycle"
+                if frame["state"] == "started"
+                    && self.prompt.as_deref() == frame["command_uuid"].as_str() =>
+            {
+                capture.turn_id.clone_from(&self.prompt);
+                self.replying = false;
+            }
+            "system" => self.system(frame, capture),
+            // What a subagent says inside its own call is not this conversation.
+            "stream_event" | "assistant" | "user" if !frame["parent_tool_use_id"].is_null() => {}
+            "stream_event" => self.stream(&frame["event"], capture),
+            "assistant" => self.assistant(frame, capture, outcome.filter(|_| mine)),
+            "user" => results(frame, capture, outcome),
+            "result" => return self.result(frame, capture),
+            _ => {}
+        }
+        None
+    }
+
+    fn system(&mut self, frame: &Value, capture: &mut Capture) {
+        let task = frame["task_id"].as_str().unwrap_or_default();
+        match frame["subtype"].as_str().unwrap_or_default() {
+            "session_state_changed" => {
+                self.replying = self.prompt.is_none() && frame["state"] == "running";
+            }
+            "task_started" => {
+                let call = frame["tool_use_id"].as_str().unwrap_or(task).to_owned();
+                // The list of running tasks can name it before this does.
+                let listed = capture.runs_on(task) && call != task;
+                if listed {
+                    capture.forget(task);
+                }
+                if listed || frame["is_backgrounded"] == true {
+                    capture.background(&call, kind(frame), describe(frame));
+                }
+                self.tasks.insert(task.to_owned(), call);
+            }
+            // Every background task there is now, whatever was missed before.
+            "background_tasks_changed" => {
+                let mut listed = HashSet::new();
+                for task in frame["tasks"].as_array().into_iter().flatten() {
+                    let id = task["task_id"].as_str().unwrap_or_default();
+                    let call = self.tasks.get(id).map_or(id, String::as_str);
+                    listed.insert(call.to_owned());
+                    capture.background(call, kind(task), describe(task));
+                }
+                for id in capture.background_ids() {
+                    if !listed.contains(&id) {
+                        capture.background_lost(&id);
+                    }
+                }
+            }
+            "task_notification" => {
+                let call = self.tasks.remove(task).unwrap_or_else(|| task.to_owned());
+                let summary = frame["summary"].as_str().unwrap_or_default();
+                let outcome = match frame["status"].as_str() {
+                    Some("completed") => "succeeded",
+                    Some("failed") => "failed",
+                    Some("stopped") => "interrupted",
+                    _ => "unknown",
+                };
+                capture.background_done(&call, outcome, summary, "");
+            }
+            // Claude Code's own retry of a model request. Nothing is sent again from here.
+            "api_retry" => capture.progress(&format!(
+                "Claude Code is retrying: {}, attempt {} of {}",
+                frame["error"].as_str().unwrap_or("an error"),
+                frame["attempt"],
+                frame["max_retries"]
+            )),
+            "compact_boundary" => {
+                capture.compacted(match frame["compact_metadata"]["trigger"].as_str() {
+                    Some("manual") => "claude_manual",
+                    _ => "claude_auto",
+                })
+            }
+            _ => {}
+        }
+    }
+
+    fn stream(&mut self, event: &Value, capture: &mut Capture) {
+        let block = |message: &str| format!("{message}:{}", event["index"]);
+        match event["type"].as_str().unwrap_or_default() {
+            "message_start" => {
+                let id = event["message"]["id"].as_str().unwrap_or_default();
+                id.clone_into(&mut self.message);
+            }
+            "content_block_start" if event["content_block"]["type"] == "text" => {
+                self.open.push_back(block(&self.message));
+            }
+            "content_block_delta" if event["delta"]["type"] == "text_delta" => {
+                let id = block(&self.message);
+                let text = event["delta"]["text"].as_str().unwrap_or_default();
+                if self.open.contains(&id) {
+                    capture.delta(&id, text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Finished blocks of a message, each reported once.
+    fn assistant(
+        &mut self,
+        frame: &Value,
+        capture: &mut Capture,
+        mut outcome: Option<&mut TurnOutcome>,
+    ) {
+        for block in frame["message"]["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str().unwrap_or_default() {
+                "text" => {
+                    let message = frame["message"]["id"].as_str().unwrap_or_default();
+                    let streamed = self
+                        .open
+                        .iter()
+                        .position(|id| id.rsplit_once(':').is_some_and(|(m, _)| m == message));
+                    let id = match streamed.and_then(|at| self.open.remove(at)) {
+                        Some(id) => id,
+                        None => frame["uuid"].as_str().unwrap_or(message).to_owned(),
+                    };
+                    let text = block["text"].as_str().unwrap_or_default();
+                    capture.message(&id, text, outcome.as_deref_mut());
+                }
+                "tool_use" => capture.tool(
+                    block["id"].as_str().unwrap_or_default(),
+                    block["name"].as_str().unwrap_or("a tool"),
+                    &block["input"],
+                ),
+                _ => {}
+            }
+        }
+    }
+
+    /// A result ends the turn only when it names our prompt. Claude Code also sends one after
+    /// it answered its own background work.
+    fn result(&mut self, frame: &Value, capture: &Capture) -> Option<TurnEnd> {
+        let prompt = self.prompt.as_deref()?;
+        let named = |id: &Value| id == prompt;
+        let ours = named(&frame["user_message_uuid"])
+            || frame["user_message_uuids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(named));
+        if !ours {
+            return None;
+        }
+        self.prompt = None;
+        self.open.clear();
+        let how = frame["terminal_reason"].as_str().unwrap_or_default();
+        if frame["subtype"] == "success" && frame["is_error"] == false {
+            return Some(TurnEnd::Completed);
+        }
+        if how.starts_with("aborted") {
+            return Some(TurnEnd::Interrupted);
+        }
+        let errors = frame["errors"].as_array().into_iter().flatten();
+        let reason = frame["result"]
+            .as_str()
+            .or_else(|| errors.filter_map(Value::as_str).next())
+            .unwrap_or("the turn failed");
+        Some(TurnEnd::Failed {
+            reason: capture.redactor.all(reason).text,
+        })
+    }
+
+    pub fn interrupt(&self) -> Boxed<()> {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let _ = client.interrupt().await;
+        })
+    }
+}
+
+fn kind(task: &Value) -> PendingKind {
+    match task["task_type"].as_str() {
+        Some("local_bash") => PendingKind::BgShell,
+        _ => PendingKind::Subagent,
+    }
+}
+
+fn describe(task: &Value) -> &str {
+    task["description"].as_str().unwrap_or("background work")
+}
+
+/// The results of tool calls, which Claude Code reports as the user's next message.
+fn results(frame: &Value, capture: &mut Capture, mut outcome: Option<&mut TurnOutcome>) {
+    for block in frame["message"]["content"].as_array().into_iter().flatten() {
+        if block["type"] != "tool_result" {
+            continue;
+        }
+        let output = match &block["content"] {
+            Value::String(text) => text.clone(),
+            parts => parts
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|part| match part["text"].as_str() {
+                    Some(text) => text.to_owned(),
+                    None => format!("[{}]", part["type"].as_str().unwrap_or("content")),
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        let done = Done {
+            output: &output,
+            failed: block["is_error"] == true,
+            exit_code: None,
+        };
+        let id = block["tool_use_id"].as_str().unwrap_or_default();
+        let (Some((name, input)), Some(outcome)) =
+            (capture.tool_done(id, &done), outcome.as_deref_mut())
+        else {
+            continue;
+        };
+        match input["file_path"]
+            .as_str()
+            .or(input["notebook_path"].as_str())
+        {
+            Some(path) if !done.failed && writes(&name) => {
+                outcome.changed_files.push(path.to_owned());
+            }
+            _ => {}
+        }
+        outcome
+            .observed_tools
+            .push(match input["command"].as_str() {
+                Some(command) => command.to_owned(),
+                None => name,
+            });
+    }
+}
+
+fn writes(tool: &str) -> bool {
+    matches!(tool, "Write" | "Edit" | "MultiEdit" | "NotebookEdit")
+}
+
+impl Approvals {
+    /// Only what the sandbox and the workspace's own edits do not cover is asked for.
+    fn tool(
+        &self,
+        tool: &str,
+        input: &Map<String, Value>,
+        context: &ToolPermissionContext,
+    ) -> PermissionResult {
+        let text = |key: &str| input.get(key).and_then(Value::as_str);
+        let at = |path: &str| self.cwd.join(path);
+        let target: Option<(PathBuf, Access)> = match tool {
+            "Bash" => {
+                // The path it was stopped at, when Claude Code names one.
+                let path = context.blocked_path.as_deref().map_or(self.cwd.clone(), at);
+                Some((path, Access::Write))
+            }
+            _ if writes(tool) => text("file_path")
+                .or(text("notebook_path"))
+                .map(|path| (at(path), Access::Write)),
+            "Read" => text("file_path").map(|path| (at(path), Access::Read)),
+            "Glob" | "Grep" => Some((at(text("path").unwrap_or(".")), Access::Read)),
+            _ => None,
+        };
+        // `..` would name another place than the grant's prefix suggests.
+        let target = target.filter(|(path, _)| {
+            !path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        });
+        let target = target
+            .as_ref()
+            .map(|(path, access)| (Path::new(path), *access));
+        let what = || match (text("command"), target) {
+            (Some(command), _) => format!("run `{command}` in {}", self.cwd.display()),
+            (None, Some((path, _))) => format!("use {tool} on {}", path.display()),
+            (None, None) => format!("use {tool}"),
+        };
+        match self.ask(target, context.agent_id.is_some(), None, what) {
+            true => PermissionResult::allow(),
+            false => PermissionResult::deny("not authorized"),
+        }
+    }
+}

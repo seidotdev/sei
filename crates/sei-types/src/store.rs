@@ -606,6 +606,9 @@ pub struct SessionSummary {
     pub session_id: AgentId,
     pub title: String,
     pub status: String,
+    /// The harness its latest turn ran on.
+    #[serde(default)]
+    pub provider: String,
     pub project_id: Option<crate::id::ProjectId>,
     pub workspace_id: Option<crate::id::WorkspaceId>,
     pub updated_at: String,
@@ -627,6 +630,10 @@ pub struct DelegatedSession {
     /// Set on a resumed turn: the vendor thread to continue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_thread_id: Option<String>,
+    /// The last turn that thread confirmed. A thread without it no longer holds what this
+    /// Session believes it does, whatever its ID says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_id: Option<String>,
 }
 
 /// How a delegated turn ended, as the host records it. `Unknown` means the host lost sight of

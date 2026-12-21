@@ -1,7 +1,7 @@
 //! The Worker's side of its link to the daemon: claim one activity, run it, report the outcome.
 //! The link is the Worker's own stdin and stdout, which the daemon serves as `WorkerOnly`.
 use crate::{
-    harness::{Out, TurnEnd, TurnOutcome, codex},
+    harness::{self, Engine, Out, Pending, Runtime, TurnEnd, TurnOutcome},
     policy::Policy,
     process::clean_env,
     stream::Redactor,
@@ -28,9 +28,15 @@ struct Head {
     expected_end_seq: i64,
 }
 
-/// One activity: a Codex turn in `cwd`.
+/// One activity: a turn in `cwd`.
 #[derive(Debug, serde::Deserialize)]
 struct Activity {
+    #[serde(default)]
+    engine: Engine,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    last_turn_id: Option<String>,
     cwd: PathBuf,
     prompt: String,
     #[serde(default)]
@@ -39,7 +45,7 @@ struct Activity {
     #[serde(default)]
     pass_env: Vec<String>,
     run_marker: String,
-    /// The `codex` the daemon checked when it accepted the turn.
+    /// The vendor's CLI, which the daemon checked when it accepted the turn.
     program: PathBuf,
     head: Head,
     #[serde(default)]
@@ -74,16 +80,16 @@ impl<W: AsyncWrite + Unpin> Link<W> {
         Ok(id)
     }
 
-    /// Say how much work goes on without a turn, with facts about work that ended. An event,
+    /// Say what work goes on without a turn, with facts about work that ended. An event,
     /// so it can cross with the reply to a waiting claim.
-    async fn background(&mut self, count: usize, facts: Vec<Value>) -> io::Result<()> {
+    async fn background(&mut self, pending: Vec<Pending>, facts: Vec<Value>) -> io::Result<()> {
         let event = Envelope::Event {
             sub_id: String::new(),
             topic: "worker.background".into(),
             position: sei_types::envelope::Position::Live {
                 ephemeral: sei_types::envelope::Flag,
             },
-            data: json!({ "count": count, "facts": facts }),
+            data: json!({ "pending": pending, "facts": facts }),
         };
         frame::write(&mut self.writer, &event).await
     }
@@ -189,7 +195,7 @@ where
         };
         if let Some(runtime) = runtime {
             let lost = runtime.stop().await;
-            let _ = link.background(0, lost).await;
+            let _ = link.background(Vec::new(), lost).await;
         }
         end
     };
@@ -209,19 +215,17 @@ where
 /// `None` when there will be none.
 async fn claim<W: AsyncWrite + Unpin>(
     link: &mut Link<W>,
-    runtime: &mut Option<codex::Runtime>,
+    runtime: &mut Option<Runtime>,
     cancel: &watch::Sender<bool>,
 ) -> io::Result<Option<Activity>> {
     let mut cancelled = cancel.subscribe();
     let Ok(id) = link.send("worker.claim", json!({})).await else {
         return Ok(None);
     };
-    // This process was given the same variables for its whole life.
-    let redactor = Redactor::new(crate::process::granted().map(|(_, value)| value));
     loop {
         let changed = async {
             match runtime.as_mut() {
-                Some(loaded) => (loaded.idle(&redactor).await, loaded.background()),
+                Some(loaded) => (loaded.idle().await, loaded.pending()),
                 None => std::future::pending().await,
             }
         };
@@ -239,10 +243,10 @@ async fn claim<W: AsyncWrite + Unpin>(
                 }
                 _ => Ok(None),
             },
-            (facts, count) = changed => {
-                // Codex left by itself: nothing to keep, and the next turn needs a new one.
+            (facts, pending) = changed => {
+                // The vendor left by itself: nothing to keep, and the next turn needs a new one.
                 let Some(facts) = facts else { return Ok(None) };
-                if link.background(count, facts).await.is_err() {
+                if link.background(pending, facts).await.is_err() {
                     return Ok(None);
                 }
             }
@@ -253,7 +257,7 @@ async fn claim<W: AsyncWrite + Unpin>(
 /// Run one activity and report it.
 async fn work<W: AsyncWrite + Unpin>(
     link: &mut Link<W>,
-    runtime: &mut Option<codex::Runtime>,
+    runtime: &mut Option<Runtime>,
     cancel: &watch::Sender<bool>,
     activity: Activity,
 ) -> io::Result<()> {
@@ -270,7 +274,10 @@ async fn work<W: AsyncWrite + Unpin>(
             .filter_map(|n| std::env::var(n).ok()),
     );
     let (out, mut outs) = mpsc::channel(64);
-    let spec = codex::TurnSpec {
+    let spec = harness::TurnSpec {
+        engine: activity.engine,
+        instructions: activity.instructions,
+        last_turn_id: activity.last_turn_id,
         program: activity.program.clone(),
         env: clean_env(
             std::env::vars_os(),
@@ -286,7 +293,7 @@ async fn work<W: AsyncWrite + Unpin>(
         redactor: redactor.clone(),
         out,
     };
-    let turn = codex::run_turn(runtime, spec, cancelled());
+    let turn = harness::run_turn(runtime, spec, cancelled());
     // Send everything the turn reports, in order, until the turn drops its sender.
     let report_link = async {
         let mut head = activity.head;
@@ -332,6 +339,11 @@ async fn work<W: AsyncWrite + Unpin>(
     let verification = match &activity.verify {
         None => None,
         Some(check) => Some(match &outcome.end {
+            // It could still change what the check would judge.
+            TurnEnd::Completed if !outcome.pending.is_empty() => Verification::not_run(
+                Status::Unverified,
+                "work the turn started is still running, so the check was not run",
+            ),
             TurnEnd::Completed => {
                 // The approved variables are for the harness; the check gets none of them.
                 let env = clean_env(std::env::vars_os(), &[], &activity.run_marker);
@@ -349,7 +361,7 @@ async fn work<W: AsyncWrite + Unpin>(
     };
     if let Some(runtime) = runtime.as_ref() {
         // Before the report: the daemon must know what is still running when the turn ends.
-        let _ = link.background(runtime.background(), Vec::new()).await;
+        let _ = link.background(runtime.pending(), Vec::new()).await;
     }
     let report = json!({ "outcome": outcome, "verification": verification,
         "stays": runtime.is_some() });

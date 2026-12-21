@@ -6,7 +6,9 @@ and exit before the handshake), stream (stream a message with SYNTH_SECRET split
 deltas, run a command, then finish with a shorter final text), hang (start a command and a
 message, then wait to be interrupted), count (write how many turns ran to answer.txt), cheat
 (delete tests/strict.sh), leave (finish the turn with a command still running, which ends once
-$FAKE_TURNS_LOG.go exists). With FAKE_TURNS_LOG set, every turn/start appends a
+$FAKE_TURNS_LOG.go exists), backoff (report a retry, a compaction and the end of another turn, then wait to be
+interrupted), deaf (the same, but never confirm the interrupt), vanish (take the prompt and exit
+without a reply), compact (compact in the middle of a turn). With FAKE_TURNS_LOG set, every turn/start appends a
 line to that file, outside the workspace."""
 import json, os, subprocess, sys, threading, time
 
@@ -99,6 +101,18 @@ def hang():
     send({"method": "item/agentMessage/delta",
           "params": {"threadId": "t1", "turnId": "u1", "itemId": "m9", "delta": "Applying migration 3"}})
 
+def backoff():
+    about = {"threadId": "t1", "turnId": "u1"}
+    send({"method": "error", "params": dict(about, willRetry=True, error={"message": "stream disconnected"})})
+    send({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u0", "status": "completed", "items": []}}})
+
+def compact():
+    item = lambda i: send({"method": "item/completed", "params": {"threadId": "t1", "turnId": "u1", "item": i}})
+    item({"type": "agentMessage", "id": "m1", "text": "before the summary"})
+    item({"type": "contextCompaction", "id": "x1"})
+    item({"type": "agentMessage", "id": "m2", "text": "after the summary"})
+    finish("completed")
+
 def leave():
     item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": "t1", "turnId": "u1", "item": i}}
     command = {"type": "commandExecution", "id": "b1", "command": "make watch"}
@@ -134,8 +148,12 @@ for line in sys.stdin:
             child = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             note("grandchild", str(child.pid))
         send({"id": ident, "result": {"userAgent": "codex_cli_rs/0.179.0 (fake)"}})
+    elif method == "config/read":
+        send({"id": ident, "result": {"config": {"developer_instructions": os.environ.get("FAKE_OWN")}, "origins": {}}})
     elif method == "thread/start":
         sent("start")
+        if message["params"].get("developerInstructions"):
+            sent("instructions:" + message["params"]["developerInstructions"])
         send({"id": ident, "result": {"thread": {"id": "t1"}}})
     elif method == "thread/resume":
         thread = message.get("params", {}).get("threadId")
@@ -145,7 +163,10 @@ for line in sys.stdin:
             send({"id": ident, "error": {"code": -32600, "message": "no rollout found for thread"}})
         else:
             sent("resume:" + thread)
-            send({"id": ident, "result": {"thread": {"id": "t1"}}})
+            # Rolled back or replaced: the same ID, without the turn Sei knows.
+            changed = os.environ.get("FAKE_TURNS_LOG", "") and os.path.exists(os.environ["FAKE_TURNS_LOG"] + ".changed")
+            turns = [] if changed else [{"id": "u1", "status": "completed", "items": []}]
+            send({"id": ident, "result": {"thread": {"id": "t1", "turns": turns}}})
     elif method == "turn/start":
         # A prompt of `fake:<mode>` picks this turn's behavior, for a daemon already running.
         prompt = (message.get("params", {}).get("input") or [{}])[0].get("text", "")
@@ -154,6 +175,8 @@ for line in sys.stdin:
             mode = prompt.rsplit("fake:", 1)[1].split()[0]
         if prompt.startswith("The acceptance check failed"):
             mode = "count"
+        if mode == "vanish":
+            os._exit(1)
         send({"id": ident, "result": {"turn": {"id": "u1", "status": "inProgress", "items": []}}})
         if os.environ.get("FAKE_TURNS_LOG"):
             with open(os.environ["FAKE_TURNS_LOG"], "a") as f:
@@ -177,12 +200,18 @@ for line in sys.stdin:
             flood()
         elif mode == "leave":
             leave()
+        elif mode in ("backoff", "deaf"):
+            backoff()
+        elif mode == "compact":
+            compact()
         elif mode == "ask":
             send({"id": "s1", "method": "item/commandExecution/requestApproval",
                   "params": {"threadId": "t1", "turnId": "u1", "itemId": "i1", "command": "touch ran.txt", "cwd": "/"}})
     elif method == "turn/interrupt":
-        send({"id": ident, "result": {}})
-        finish("interrupted")
+        sent("interrupt:%s/%s" % (message["params"]["threadId"], message["params"]["turnId"]))
+        if mode != "deaf":
+            send({"id": ident, "result": {}})
+            finish("interrupted")
     elif ident == "s1":
         decision = message.get("result", {}).get("decision", "error")
         note("decision", decision)

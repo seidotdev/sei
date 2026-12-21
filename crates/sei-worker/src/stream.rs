@@ -108,6 +108,32 @@ impl Redactor {
     }
 }
 
+/// Longest text kept of one field of a tool's input.
+const MAX_FIELD: usize = 16 * 1024;
+
+impl Redactor {
+    /// `value` with every text in it redacted and cut to a bounded length.
+    pub fn json(self: &Arc<Self>, value: &Value) -> Value {
+        match value {
+            Value::String(text) => {
+                let mut text = self.all(text).text;
+                if text.len() > MAX_FIELD {
+                    let whole = text.len();
+                    text.truncate(text.floor_char_boundary(MAX_FIELD));
+                    text.push_str(&format!("... [cut: {whole} bytes in all]"));
+                }
+                Value::String(text)
+            }
+            Value::Array(items) => items.iter().map(|v| self.json(v)).collect(),
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(k, v)| (self.all(k).text, self.json(v)))
+                .collect(),
+            other => other.clone(),
+        }
+    }
+}
+
 /// Redaction over a stream of chunks. Whatever could still turn out to be a secret is held
 /// back until the next chunk settles it.
 pub struct Stream {
