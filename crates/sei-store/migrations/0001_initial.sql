@@ -313,6 +313,7 @@ CREATE TABLE timeline_events (
     codec                 INTEGER NOT NULL DEFAULT 0 CHECK (codec >= 0),
     content_sha256        TEXT NOT NULL,
     occurred_at           TEXT NOT NULL,
+    batch_request_sha256 BLOB CHECK (batch_request_sha256 IS NULL OR length(batch_request_sha256)=32),
     UNIQUE (segment_id, stream_seq),
     CONSTRAINT ck_timeline_subagent_key CHECK (
         (channel <> 'subagent' AND subagent_key IS NULL)
@@ -362,6 +363,7 @@ WHEN NEW.seq IS NOT OLD.seq OR NEW.id IS NOT OLD.id OR NEW.schema_version IS NOT
   OR NEW.physical_session_id IS NOT OLD.physical_session_id OR NEW.raw_event_id IS NOT OLD.raw_event_id
   OR NEW.actor_kind IS NOT OLD.actor_kind OR NEW.kind IS NOT OLD.kind
   OR NEW.is_state_block IS NOT OLD.is_state_block OR NEW.content_sha256 IS NOT OLD.content_sha256
+  OR NEW.batch_request_sha256 IS NOT OLD.batch_request_sha256
   OR NEW.occurred_at IS NOT OLD.occurred_at
   OR NOT (OLD.codec <> 254 AND NEW.codec = 254 AND NEW.payload_json = '{}')
 BEGIN

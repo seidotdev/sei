@@ -18,6 +18,7 @@ pub(super) fn insert(
     seq: i64,
     end: i64,
     e: &NewEvent,
+    batch_hash: Option<&str>,
 ) -> Result<()> {
     let content = serde_json::to_value(&e.content)?;
     let kind = content["kind"].as_str().ok_or(StoreError::InvalidEvent)?;
@@ -33,12 +34,12 @@ pub(super) fn insert(
         }
     }
     tx.prepare_cached("INSERT INTO timeline_events(id,segment_id,stream_seq,batch_end_stream_seq,agent_id,channel,
-        subagent_key,acts_for_role,turn_id,causation_event_id,trace_id,physical_session_id,raw_event_id,actor_kind,kind,is_state_block,payload_json,content_sha256,occurred_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(rusqlite::params![
+        subagent_key,acts_for_role,turn_id,causation_event_id,trace_id,physical_session_id,raw_event_id,actor_kind,kind,is_state_block,payload_json,content_sha256,occurred_at,batch_request_sha256)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,unhex(?))")?.execute(rusqlite::params![
             e.id.to_string(),head.head_segment_id,seq,end,head.agent_id.to_string(),tag(serde_json::to_value(e.channel)?)?,
             e.subagent_key,tag(serde_json::to_value(e.acts_for_role)?)?,e.turn_id,e.causation_event_id.map(|v|v.to_string()),e.trace_id,
             e.physical_session_id.map(|v|v.to_string()),e.raw_event_id,tag(serde_json::to_value(e.actor_kind)?)?,kind,e.is_state_block,
-            serde_json::to_string(payload)?,canonical_content_sha256(payload)?,e.occurred_at])?;
+            serde_json::to_string(payload)?,canonical_content_sha256(payload)?,e.occurred_at,batch_hash])?;
     Ok(())
 }
 

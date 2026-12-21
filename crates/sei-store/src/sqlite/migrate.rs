@@ -1,9 +1,35 @@
 use super::{Result, StoreError};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, Transaction};
+use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 
 pub(super) const INITIAL: &str = include_str!("../../migrations/0001_initial.sql");
 const APPLICATION: i64 = 0x53454931;
+const DATABASE_VERSION: i64 = 2;
+
+fn upgrade_v1(tx: &Transaction<'_>) -> Result<()> {
+    // Hash the persisted DDL only. Statistics, root page numbers and user data can change.
+    let mut objects = tx.prepare(
+        "SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name",
+    )?;
+    let mut hash = Sha256::new();
+    for sql in objects.query_map([], |row| row.get::<_, String>(0))? {
+        hash.update(sql?.as_bytes());
+        hash.update([0]);
+    }
+    match format!("{:x}", hash.finalize()).as_str() {
+        "6136a6c31c97a6389f9c5988d36a57a1df83f64d326d303d44a3281bd6c2ad28" => {
+            tx.execute_batch(include_str!(
+                "../../migrations/0001_upgrade_batch_proof.sql"
+            ))?;
+        }
+        // Interim installations either created the proof inline or added it with ALTER TABLE.
+        "f81597cdabcf7b1729b16b0fd00696749b95c0483c5d11813779029c35df6083"
+        | "3365ad21218e6988a1e10247e8a8c47ac1c72d73d36ce76dcb4e89e2370d530a" => {}
+        _ => return Err(StoreError::ForeignDatabase),
+    }
+    Ok(())
+}
 
 pub(super) fn read_only(path: &Path) -> Result<Connection> {
     Ok(Connection::open_with_flags(
@@ -114,7 +140,7 @@ pub(super) fn open(path: &Path) -> Result<Connection> {
     if id != APPLICATION && !(empty && id == 0 && version == 0) {
         return Err(StoreError::ForeignDatabase);
     }
-    if version > 1 {
+    if version > DATABASE_VERSION {
         return Err(StoreError::NewerSchema);
     }
     if version < 0 {
@@ -128,15 +154,26 @@ pub(super) fn open(path: &Path) -> Result<Connection> {
     }
     wal(&db)?;
     configure(&db, true)?;
-    if version == 0 {
-        let tx = db.transaction()?;
-        tx.execute_batch(INITIAL)?;
-        tx.pragma_update(None, "user_version", 1)?;
-        tx.commit()?;
-        db.execute_batch("PRAGMA optimize=0x10002")?;
+    if version < DATABASE_VERSION {
+        install_schema(&mut db, version)?;
+        if version == 0 {
+            db.execute_batch("PRAGMA optimize=0x10002")?;
+        }
     }
     check_sidecars(path)?;
     Ok(db)
+}
+
+fn install_schema(db: &mut Connection, version: i64) -> Result<()> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if version == 0 {
+        tx.execute_batch(INITIAL)?;
+    } else {
+        upgrade_v1(&tx)?;
+    }
+    tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn check_sidecars(_path: &Path) -> Result<()> {
@@ -155,4 +192,56 @@ fn check_sidecars(_path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusing_the_migration_commit_restores_history_guard_and_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let mut db = Connection::open(&path).unwrap();
+        wal(&db).unwrap();
+        let legacy: String = INITIAL
+            .split_inclusive('\n')
+            .filter(|line| !line.contains("batch_request_sha256"))
+            .collect();
+        db.execute_batch(&legacy).unwrap();
+        db.execute_batch(include_str!("../../tests/fixtures/legacy_append.sql"))
+            .unwrap();
+        db.execute_batch("PRAGMA user_version=1").unwrap();
+        db.commit_hook(Some(|| true)).unwrap();
+        assert!(install_schema(&mut db, 1).is_err());
+        drop(db);
+
+        let db = read_only(&path.canonicalize().unwrap()).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            1
+        );
+        assert!(
+            db.prepare("SELECT batch_request_sha256 FROM timeline_events")
+                .is_err()
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT stream_seq,payload_json FROM timeline_events",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            )
+            .unwrap(),
+            (1, r#"{"content_blocks":[],"text":"hello"}"#.to_owned())
+        );
+        let guard: String = db
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='trg_timeline_events_no_update'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(legacy.contains(&guard));
+    }
 }

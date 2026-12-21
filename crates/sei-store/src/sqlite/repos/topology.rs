@@ -14,6 +14,11 @@ pub(in crate::sqlite) fn pair(tx: &Transaction<'_>, device: PairedDevice) -> Res
     {
         return Err(StoreError::InvalidEvent);
     }
+    if device.role != sei_types::schema::DeviceRole::Owner {
+        return Err(StoreError::Forbidden);
+    }
+    crate::sqlite::authorization::check_owner(tx, &device.member_id)?;
+    crate::sqlite::authorization::validate_targets(tx, &device.scopes_json)?;
     let label = sanitize_device_label(&device.label).map_err(|_| StoreError::InvalidEvent)?;
     let count = tx.execute(
         "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,
@@ -28,7 +33,7 @@ pub(in crate::sqlite) fn pair(tx: &Transaction<'_>, device: PairedDevice) -> Res
             device.noise_public_key,
             device.signing_public_key,
             serde_json::to_value(device.role)?.as_str(),
-            device.scopes_json.map(|v| v.to_string()),
+            serde_json::to_string(&device.scopes_json)?,
             serde_json::to_value(device.paired_via)?.as_str(),
             serde_json::to_value(device.last_transport)?.as_str(),
             device.last_seen_at,

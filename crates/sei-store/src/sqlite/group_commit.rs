@@ -3,14 +3,53 @@ use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
     id::AgentId,
     sanitize::canonical_content_sha256,
-    store::{CommitReceipt, ControlStore, StorageWrite, StoreResult},
+    store::{
+        CommitReceipt, ControlStore, HostOperation, OperationKind, StorageWrite, StoreCaller,
+        StoreResult,
+    },
 };
 use std::collections::{HashMap, HashSet};
+
+// Bound a single lock hold and the largest batch that a page must finish.
+pub(super) const MAX_BATCH_EVENTS: usize = 256;
+const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
+
+fn batch_digest(caller: &StoreCaller, batch: &[StorageWrite]) -> Result<String> {
+    let count: usize = batch
+        .iter()
+        .map(|op| match op {
+            StorageWrite::Append { events, .. } => events.len(),
+            _ => 1,
+        })
+        .sum();
+    if count > MAX_BATCH_EVENTS {
+        return Err(StoreError::InvalidEvent);
+    }
+    struct Remaining(usize);
+    impl std::io::Write for Remaining {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or_else(|| std::io::Error::other("batch exceeds storage limit"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Remaining(MAX_BATCH_BYTES), batch)
+        .map_err(|_| StoreError::InvalidEvent)?;
+    Ok(canonical_content_sha256(&serde_json::to_value((
+        caller, batch,
+    ))?)?)
+}
 
 fn streams(batch: &[StorageWrite]) -> HashSet<AgentId> {
     batch
         .iter()
         .flat_map(|op| match op {
+            StorageWrite::Request(op) => [Some(op.expected.agent_id), None],
             StorageWrite::Append { expected, .. } => [Some(expected.agent_id), None],
             StorageWrite::Fork {
                 expected, child_id, ..
@@ -21,55 +60,152 @@ fn streams(batch: &[StorageWrite]) -> HashSet<AgentId> {
         .collect()
 }
 
-fn identity(batch: &[StorageWrite]) -> Result<Option<(String, String)>> {
-    let mut requests = batch.iter().filter_map(|op| match op {
-        StorageWrite::Request {
-            caller_key,
-            idempotency_key,
-        } => Some((caller_key, idempotency_key)),
+fn operation(batch: &[StorageWrite]) -> Result<Option<HostOperation>> {
+    let mut facts = batch.iter().filter_map(|w| match w {
+        StorageWrite::Request(fact) => Some(fact),
         _ => None,
     });
-    if let Some((caller, key)) = requests.next() {
-        if caller.trim().is_empty() || key.trim().is_empty() || requests.next().is_some() {
+    let fact = facts.next().cloned();
+    if facts.next().is_some() || batch.is_empty() {
+        return Err(StoreError::InvalidEvent);
+    }
+    let has_fork = batch.iter().any(|w| matches!(w, StorageWrite::Fork { .. }));
+    let expected_kind = if has_fork {
+        Some(OperationKind::BranchCreated)
+    } else if batch
+        .iter()
+        .any(|w| matches!(w, StorageWrite::ResolveGate { .. }))
+    {
+        Some(OperationKind::GateResolved)
+    } else {
+        None
+    };
+    if fact
+        .as_ref()
+        .is_some_and(|op| Some(op.kind) != expected_kind)
+        || (has_fork && fact.is_none())
+    {
+        return Err(StoreError::InvalidEvent);
+    }
+    if let Some(op) = &fact {
+        if op.method.trim().is_empty() || batch.len() == 1 {
             return Err(StoreError::InvalidEvent);
         }
-        return Ok(Some((format!("request/{caller}"), key.clone())));
+    } else if batch.len() > 1 {
+        let Some(StorageWrite::Append {
+            expected: first, ..
+        }) = batch.first()
+        else {
+            return Err(StoreError::InvalidEvent);
+        };
+        if !batch.iter().all(|w| matches!(w, StorageWrite::Append {expected,..} if expected.agent_id==first.agent_id && expected.head_segment_id==first.head_segment_id)) {
+            return Err(StoreError::InvalidEvent);
+        }
     }
-    Ok(batch.iter().find_map(|op| match op {
-        StorageWrite::Append { expected, events } => events
-            .first()
-            .map(|e| (expected.agent_id.to_string(), e.id.to_string())),
-        _ => None,
-    }))
+    Ok(fact)
 }
 
-fn apply(tx: &Transaction<'_>, batch: Vec<StorageWrite>) -> Result<CommitReceipt> {
-    let key = identity(&batch)?;
-    let digest = if key.is_some() {
-        Some(canonical_content_sha256(&serde_json::to_value(&batch)?)?)
+fn apply(
+    tx: &Transaction<'_>,
+    caller: &StoreCaller,
+    batch: Vec<StorageWrite>,
+    digest: &str,
+) -> Result<CommitReceipt> {
+    let subject = super::authorization::authorize(tx, caller, &batch)?;
+    let op = operation(&batch)?;
+    let proof = op.as_ref().map(|op| super::replay::OperationProof {
+        op,
+        caller: &subject,
+        digest,
+    });
+    let key = if let Some(op) = &op {
+        Some((subject.clone(), op.id.to_string(), op.method.as_str()))
+    } else if let [StorageWrite::Append { expected, events }, ..] = batch.as_slice() {
+        let first = events.first().ok_or(StoreError::InvalidEvent)?;
+        Some((
+            match caller {
+                StoreCaller::Host => expected.agent_id.to_string(),
+                StoreCaller::Device { .. } => subject.clone(),
+            },
+            first.id.to_string(),
+            "store.commit",
+        ))
     } else {
         None
     };
     for stream in streams(&batch) {
-        upcast::require_writable(tx, stream)?;
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND deleted_at IS NULL)",
+            [stream.to_string()],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(StoreError::Forbidden);
+        }
     }
-    if let (Some((caller, id)), Some(hash)) = (&key, &digest) {
-        let prior: Option<(String, String)> = tx
+    let mut expired = false;
+    if let Some((receipt_owner, id, method)) = &key {
+        let prior: Option<(String, String, Option<String>, bool)> = tx
             .query_row(
-                "SELECT payload_sha256,response_json FROM rpc_idempotency_receipts
-            WHERE kind='rpc' AND caller_key=? AND idempotency_key=? AND method='store.commit'",
-                (caller, id),
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT method,payload_sha256,response_json,
+             coalesce(state='completed' AND julianday(expires_at)>julianday('now'),0)
+             FROM rpc_idempotency_receipts WHERE kind='rpc' AND caller_key=? AND idempotency_key=?",
+                (receipt_owner, id),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        if let Some((previous, receipt)) = prior {
-            if previous != *hash {
-                return Err(StoreError::KeyConflict);
+        if let Some((original, hash, json, valid)) = prior {
+            if valid {
+                if original != *method {
+                    return Err(StoreError::KeyConflict);
+                }
+                if hash != digest {
+                    // The previous writer accepted only host calls and keyed pure appends by Agent.
+                    if !matches!(caller, StoreCaller::Host)
+                        || proof.is_some()
+                        || hash != canonical_content_sha256(&serde_json::to_value(&batch)?)?
+                    {
+                        return Err(StoreError::KeyConflict);
+                    }
+                }
+                return serde_json::from_str(json.as_deref().ok_or(StoreError::Reconcile)?)
+                    .map_err(|_| StoreError::Reconcile);
             }
-            return Ok(serde_json::from_str(&receipt)?);
+            expired = true;
         }
     }
 
+    let previous = match &proof {
+        Some(p) => p.lookup(tx)?,
+        None => super::replay::pure_append(tx, &batch, digest)?,
+    };
+    if let Some(receipt) = previous {
+        return Ok(receipt);
+    }
+    if expired {
+        return Err(StoreError::Reconcile);
+    }
+    for stream in streams(&batch) {
+        upcast::require_writable(tx, stream)?;
+    }
+
+    if let Some(fact) = &op {
+        let matches_target = match fact.kind {
+            OperationKind::BranchCreated => batch.iter().any(|w| matches!(w, StorageWrite::Fork {expected,..}
+                if expected.agent_id == fact.expected.agent_id && expected.head_segment_id == fact.expected.head_segment_id)),
+            OperationKind::GateResolved => {
+                let mut found = false;
+                for write in &batch {
+                    if let StorageWrite::ResolveGate { gate_id, .. } = write {
+                        found |= super::authorization::gate_agent(tx, *gate_id)? == Some(fact.expected.agent_id);
+                    }
+                }
+                found
+            }
+        };
+        if !matches_target {
+            return Err(StoreError::InvalidEvent);
+        }
+    }
     let mut totals = HashMap::new();
     for op in &batch {
         if let StorageWrite::Append { expected, events } = op {
@@ -80,10 +216,21 @@ fn apply(tx: &Transaction<'_>, batch: Vec<StorageWrite>) -> Result<CommitReceipt
                 i64::try_from(events.len()).map_err(|_| StoreError::InvalidEvent)?;
         }
     }
-    let mut end_by_segment = HashMap::new();
-    let mut receipt = CommitReceipt {
-        appended: Vec::new(),
+    let fact_end = if let Some(op) = &op {
+        segment::check_head(tx, &op.expected)?;
+        let count = totals.entry(op.expected.head_segment_id).or_insert(0);
+        *count = count.checked_add(1).ok_or(StoreError::InvalidEvent)?;
+        Some(
+            op.expected
+                .stream_seq
+                .checked_add(*count)
+                .ok_or(StoreError::InvalidEvent)?,
+        )
+    } else {
+        None
     };
+    let mut end_by_segment = HashMap::new();
+    let mut receipt = CommitReceipt::default();
     for op in batch {
         match op {
             StorageWrite::Append { expected, events } => {
@@ -99,7 +246,12 @@ fn apply(tx: &Transaction<'_>, batch: Vec<StorageWrite>) -> Result<CommitReceipt
                         .stream_seq
                         .checked_add(i as i64 + 1)
                         .ok_or(StoreError::InvalidEvent)?;
-                    timeline::insert(tx, &expected, seq, end, &event)?;
+                    if super::replay::reserved_fact(&event, proof.is_some()) {
+                        return Err(StoreError::InvalidEvent);
+                    }
+                    let batch_hash =
+                        (proof.is_none() && receipt.appended.is_empty()).then_some(digest);
+                    timeline::insert(tx, &expected, seq, end, &event, batch_hash)?;
                     receipt.appended.push(event.id);
                 }
             }
@@ -107,7 +259,9 @@ fn apply(tx: &Transaction<'_>, batch: Vec<StorageWrite>) -> Result<CommitReceipt
                 expected,
                 child_id,
                 through_stream_seq,
-            } => segment::fork(tx, &expected, child_id, through_stream_seq)?,
+            } => receipt
+                .forks
+                .push(segment::fork(tx, &expected, child_id, through_stream_seq)?),
             StorageWrite::ArchiveWorkspace { workspace_id } => {
                 super::repos::workspace::archive(tx, workspace_id)?
             }
@@ -137,13 +291,17 @@ fn apply(tx: &Transaction<'_>, batch: Vec<StorageWrite>) -> Result<CommitReceipt
                 &lease_owner,
                 &expires_at,
             )?,
-            StorageWrite::Request { .. } => {}
+            StorageWrite::Request(_) => {}
         }
     }
-    if let (Some((caller, id)), Some(hash)) = (key, digest) {
+    if let (Some(proof), Some(end)) = (proof, fact_end) {
+        receipt.appended.push(proof.op.id);
+        proof.record(tx, end, &receipt)?;
+    }
+    if let Some((caller, id, method)) = key {
         tx.execute("INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json,expires_at)
-            VALUES('rpc',?,?,'store.commit',?,'completed',?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day'))",
-            (caller,id,hash,serde_json::to_string(&receipt)?))?;
+            VALUES('rpc',?,?,?,?,'completed',?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day'))",
+            (caller,id,method,digest,serde_json::to_string(&receipt)?))?;
     }
     Ok(receipt)
 }
@@ -177,8 +335,9 @@ impl ControlStore for StorePool {
             .map_err(Into::into)
     }
 
-    async fn commit(
+    async fn commit_as(
         &self,
+        caller: &StoreCaller,
         batches: Vec<Vec<StorageWrite>>,
         mut receive: impl FnMut(usize, StoreResult<CommitReceipt>) + Send,
     ) -> StoreResult<()> {
@@ -187,8 +346,12 @@ impl ControlStore for StorePool {
             let touched = streams(&batch);
             let result = if touched.is_disjoint(&rejected) {
                 let writer = self.writer.clone();
-                blocking::unblock(move || writer.transaction(None, move |tx| apply(tx, batch)))
-                    .await
+                let caller = caller.clone();
+                blocking::unblock(move || {
+                    let digest = batch_digest(&caller, &batch)?;
+                    writer.transaction(None, move |tx| apply(tx, &caller, batch, &digest))
+                })
+                .await
             } else {
                 Err(StoreError::Conflict)
             };

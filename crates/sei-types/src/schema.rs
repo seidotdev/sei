@@ -458,6 +458,42 @@ pub struct SpaceState {
     pub updated_at: String,
 }
 
+/// A grant authorizes one operation in one resource scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceGrant {
+    pub permission: Permission,
+    pub target: GrantTarget,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantTarget {
+    Space(SpaceId),
+    Project(ProjectId),
+    Agent(AgentId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Permission {
+    #[serde(rename = "daemon.read")]
+    DaemonRead,
+    #[serde(rename = "daemon.manage")]
+    DaemonManage,
+    #[serde(rename = "access.manage")]
+    AccessManage,
+    #[serde(rename = "workspace.read")]
+    WorkspaceRead,
+    #[serde(rename = "workspace.write")]
+    WorkspaceWrite,
+    #[serde(rename = "workspace.manage")]
+    WorkspaceManage,
+    #[serde(rename = "automation.manage")]
+    AutomationManage,
+    #[serde(rename = "gate.approve")]
+    GateApprove,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PairedDevice {
     pub id: DeviceId,
@@ -468,7 +504,7 @@ pub struct PairedDevice {
     pub noise_public_key: String,
     pub signing_public_key: Option<String>,
     pub role: DeviceRole,
-    pub scopes_json: Option<Value>,
+    pub scopes_json: Vec<DeviceGrant>,
     pub paired_via: PairingMethod,
     pub last_transport: Option<DeviceTransport>,
     pub last_seen_at: Option<String>,

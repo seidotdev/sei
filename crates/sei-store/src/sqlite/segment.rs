@@ -1,6 +1,9 @@
 use super::{Result, StoreError};
 use rusqlite::Transaction;
-use sei_types::{id::AgentId, store::ExpectedHead};
+use sei_types::{
+    id::AgentId,
+    store::{ExpectedHead, ForkResult},
+};
 
 pub(super) fn check_head(tx: &Transaction<'_>, head: &ExpectedHead) -> Result<()> {
     let matches: bool = tx.query_row(
@@ -26,7 +29,7 @@ pub(super) fn fork(
     head: &ExpectedHead,
     child: AgentId,
     cut: i64,
-) -> Result<()> {
+) -> Result<ForkResult> {
     check_head(tx, head)?;
     if child == head.agent_id || cut < 0 || cut > head.stream_seq {
         return Err(StoreError::Conflict);
@@ -79,5 +82,17 @@ pub(super) fn fork(
     if moved != 1 {
         return Err(StoreError::Conflict);
     }
-    Ok(())
+    let (source_segment, child_segment) = tx.query_row(
+        "SELECT parent.segment_uuid, child.segment_uuid FROM segments child
+         JOIN segments parent ON parent.segment_id=child.parent_id WHERE child.segment_id=?",
+        [new],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(ForkResult {
+        source_agent: head.agent_id,
+        source_segment,
+        through_stream_seq: cut,
+        child_agent: child,
+        child_segment,
+    })
 }

@@ -1,7 +1,9 @@
+mod authorization;
 mod blob_fs;
 mod group_commit;
 mod maintenance;
 mod migrate;
+mod replay;
 mod repos;
 mod segment;
 mod timeline;
@@ -19,6 +21,12 @@ pub enum StoreError {
     Conflict,
     #[error("request key already names a different batch")]
     KeyConflict,
+    #[error("insufficient durable evidence to repeat the operation; reconcile its outcome")]
+    Reconcile,
+    #[error("device authorization was revoked")]
+    Revoked,
+    #[error("access to this operation is no longer authorized")]
+    Forbidden,
     #[error("backup cancelled or its time limit expired")]
     BackupCancelled,
     #[error("insufficient free disk space for a durable write")]
@@ -46,6 +54,9 @@ pub enum StoreError {
 impl StoreError {
     pub fn code(&self) -> ErrorCode {
         match self {
+            Self::Revoked => ErrorCode::DeviceRevoked,
+            Self::Forbidden => ErrorCode::ScopeForbidden,
+            Self::Reconcile => ErrorCode::ResyncRequired,
             Self::Conflict => ErrorCode::Conflict,
             Self::KeyConflict => ErrorCode::ConflictIdempotency,
             Self::NewerSchema => ErrorCode::SchemaReadOnly,

@@ -36,9 +36,9 @@ pub(super) fn decode(row: &Row<'_>) -> Result<ReadEvent> {
     let version: u32 = row.get("schema_version")?;
     let mut object = Map::new();
     for (i, name) in row.as_ref().column_names().enumerate() {
-        if name == "agent_id" {
+        if matches!(name, "agent_id" | "batch_request_sha256") {
             continue;
-        } // The view's agent_id selects the reader's path.
+        } // Expose the original writer. The batch proof is private to storage.
         let value = match name {
             "is_state_block" => Value::Bool(row.get(i)?),
             "payload_json" => {

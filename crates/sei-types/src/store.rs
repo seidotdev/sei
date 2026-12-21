@@ -40,13 +40,36 @@ pub struct NewEvent {
     pub occurred_at: String,
 }
 
+/// Identity supplied by the authenticated daemon session, outside the request body.
+#[derive(Clone, Debug, Serialize)]
+pub enum StoreCaller {
+    Host,
+    Device {
+        id: crate::id::DeviceId,
+        member_id: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum OperationKind {
+    BranchCreated,
+    GateResolved,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HostOperation {
+    pub id: EventId,
+    pub method: String,
+    pub expected: ExpectedHead,
+    pub kind: OperationKind,
+    pub channel: DiaryChannel,
+    pub occurred_at: String,
+}
+
 #[derive(Debug, Serialize)]
 pub enum StorageWrite {
-    /// Stable identity for retriable control-only batches or an externally assigned request.
-    Request {
-        caller_key: String,
-        idempotency_key: String,
-    },
+    /// Write this host operation fact in the same transaction as the associated changes.
+    Request(HostOperation),
 
     Append {
         expected: ExpectedHead,
@@ -80,9 +103,20 @@ pub enum StorageWrite {
     },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkResult {
+    pub source_agent: AgentId,
+    pub source_segment: String,
+    pub through_stream_seq: i64,
+    pub child_agent: AgentId,
+    pub child_segment: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitReceipt {
     pub appended: Vec<EventId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forks: Vec<ForkResult>,
 }
 
 pub trait ControlStore {
@@ -93,6 +127,15 @@ pub trait ControlStore {
     /// `details.uncertain_batch`. Later batches have not been submitted.
     async fn commit(
         &self,
+        batches: Vec<Vec<StorageWrite>>,
+        receive: impl FnMut(usize, StoreResult<CommitReceipt>) + Send,
+    ) -> StoreResult<()> {
+        self.commit_as(&StoreCaller::Host, batches, receive).await
+    }
+
+    async fn commit_as(
+        &self,
+        caller: &StoreCaller,
         batches: Vec<Vec<StorageWrite>>,
         receive: impl FnMut(usize, StoreResult<CommitReceipt>) + Send,
     ) -> StoreResult<()>;

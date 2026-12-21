@@ -106,6 +106,23 @@ fn ordered_receipts_observe_committed_rows_and_isolate_failed_batches() {
     );
 }
 
+fn fork_batch(write: StorageWrite, op: usize) -> Vec<StorageWrite> {
+    let StorageWrite::Fork { expected, .. } = &write else {
+        return vec![write];
+    };
+    vec![
+        StorageWrite::Request(sei_types::store::HostOperation {
+            id: event(op).id,
+            method: "agent.fork".into(),
+            expected: *expected,
+            kind: sei_types::store::OperationKind::BranchCreated,
+            channel: DiaryChannel::Cli,
+            occurred_at: "2026-12-21T00:01:00Z".into(),
+        }),
+        write,
+    ]
+}
+
 #[test]
 fn fork_and_paging_freeze_whole_batches_without_copying_events() {
     use sei_store::TimelineStore;
@@ -124,11 +141,11 @@ fn fork_and_paging_freeze_whole_batches_without_copying_events() {
         child_id: child,
         through_stream_seq: cut,
     };
-    assert!(put(fork(1)).is_err());
-    put(fork(2)).unwrap();
+    assert!(submit(&pool, fork_batch(fork(1), 101)).is_err());
+    submit(&pool, fork_batch(fork(2), 102)).unwrap();
     let path = block_on(pool.segments(child)).unwrap();
     assert_eq!(path.len(), 2);
-    put(append(head(A, 1, 2), &[3])).unwrap();
+    put(append(head(A, 1, 3), &[3])).unwrap();
     let n = NonZeroU32::MIN;
     let page = block_on(pool.read_page(child, &path[0], 0, n)).unwrap();
     assert_eq!(page.len(), 2);
@@ -160,13 +177,19 @@ fn fork_and_paging_freeze_whole_batches_without_copying_events() {
         ..head(B, child_segment, seq)
     };
     put(append(at_child(0), &[4])).unwrap();
-    put(StorageWrite::Fork {
-        expected: at_child(1),
-        child_id: grandchild.parse().unwrap(),
-        through_stream_seq: 1,
-    })
+    submit(
+        &pool,
+        fork_batch(
+            StorageWrite::Fork {
+                expected: at_child(1),
+                child_id: grandchild.parse().unwrap(),
+                through_stream_seq: 1,
+            },
+            103,
+        ),
+    )
     .unwrap();
-    put(append(at_child(1), &[5])).unwrap();
+    put(append(at_child(2), &[5])).unwrap();
     let grandchild = grandchild.parse().unwrap();
     let fixed = block_on(pool.segments(grandchild)).unwrap();
     assert_eq!(fixed.len(), 3);
@@ -185,7 +208,7 @@ fn fork_and_paging_freeze_whole_batches_without_copying_events() {
         db.query_row("SELECT count(*) FROM timeline_events", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
-        5
+        7
     );
     // Even a switch back to the same head invalidates the old read point.
     for next in [2, fixed[2].bounds.segment_id as i64] {
@@ -227,6 +250,86 @@ fn replay_after_erasure_returns_original_receipt_and_rejects_changed_content() {
             .unwrap(),
         "{}"
     );
+}
+
+fn submit(
+    pool: &StorePool,
+    batch: Vec<StorageWrite>,
+) -> sei_types::store::StoreResult<sei_types::store::CommitReceipt> {
+    let mut outcome = None;
+    block_on(pool.commit(vec![batch], |_, r| outcome = Some(r)))?;
+    outcome.unwrap()
+}
+
+#[test]
+fn complete_erased_batch_can_be_proved_after_cache_expiry_and_restart() {
+    let (dir, pool, db) = setup();
+    let batch = || vec![append(head(A, 1, 0), &[10, 11])];
+    let original = submit(&pool, batch()).unwrap();
+    db.execute(
+        "UPDATE timeline_events SET codec=254,payload_json='{}' WHERE id=?",
+        [event(10).id.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE rpc_idempotency_receipts SET expires_at='2000-01-01',response_json='{}'",
+        [],
+    )
+    .unwrap();
+    drop(pool);
+    let pool = StorePool::open(&dir.path().join("space")).unwrap();
+    for clean in [false, true] {
+        if clean {
+            db.execute("DELETE FROM rpc_idempotency_receipts", [])
+                .unwrap();
+        }
+        assert_eq!(submit(&pool, batch()).unwrap().appended, original.appended);
+        for partial in [append(head(A, 1, 0), &[10]), append(head(A, 1, 1), &[11])] {
+            assert!(submit(&pool, vec![partial]).is_err());
+        }
+        let mut changed = event(10);
+        changed.raw_event_id = Some("changed".into());
+        assert!(
+            submit(
+                &pool,
+                vec![StorageWrite::Append {
+                    expected: head(A, 1, 0),
+                    events: vec![changed, event(11)]
+                }]
+            )
+            .is_err()
+        );
+        let mut changed = event(10);
+        changed.content = EventContent::User(Sourced {
+            provenance: None,
+            content: Message {
+                text: "different".into(),
+                content_blocks: vec![],
+            },
+        });
+        assert!(
+            submit(
+                &pool,
+                vec![StorageWrite::Append {
+                    expected: head(A, 1, 0),
+                    events: vec![changed, event(11)]
+                }]
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT payload_json FROM timeline_events WHERE codec=254",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "{}"
+    );
+    db.execute("UPDATE agents SET deleted_at='now' WHERE id=?", [A])
+        .unwrap();
+    assert!(submit(&pool, batch()).is_err());
 }
 
 #[test]
@@ -313,7 +416,7 @@ fn device_pairing_conflicts_and_revocation_isolates_the_lost_device() {
         noise_public_key: key.into(),
         signing_public_key: None,
         role: DeviceRole::Owner,
-        scopes_json: None,
+        scopes_json: vec![],
         paired_via: PairingMethod::LocalApproval,
         last_transport: None,
         last_seen_at: None,
@@ -455,7 +558,7 @@ fn fork_rejects_a_gap_even_when_the_cut_is_a_complete_batch() {
         through_stream_seq: 2,
     };
     let mut result = None;
-    block_on(pool.commit(vec![vec![fork]], |_, r| result = Some(r))).unwrap();
+    block_on(pool.commit(vec![fork_batch(fork, 101)], |_, r| result = Some(r))).unwrap();
     assert!(result.unwrap().is_err());
     assert_eq!(
         db.query_row("SELECT head_segment_id FROM agents WHERE id=?", [B], |r| {
@@ -464,4 +567,542 @@ fn fork_rejects_a_gap_even_when_the_cut_is_a_complete_batch() {
         .unwrap(),
         2
     );
+}
+
+#[test]
+fn mixed_fork_replay_uses_the_original_result_and_current_authority() {
+    use sei_types::{
+        error::ErrorCode,
+        store::{HostOperation, OperationKind, StoreCaller},
+    };
+    let (dir, pool, db) = setup();
+    let device = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let space = "spc_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let host = "hst_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    db.execute(
+        "INSERT INTO hosts(id,name,kind,created_at) VALUES(?,'local','local','now')",
+        [host],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO space_state(singleton,space_id,updated_at) VALUES(1,?,'now')",
+        [space],
+    )
+    .unwrap();
+    let grants = serde_json::json!([
+        {"permission":"workspace.write", "target":{"agent":A}},
+        {"permission":"workspace.write", "target":{"agent":B}},
+        {"permission":"gate.approve", "target":{"agent":A}}
+    ]);
+    let paired = serde_json::from_value(serde_json::json!({
+        "id":device,"host_id":host,"member_id":"owner","label":"phone","device_kind":"ios",
+        "noise_public_key":"key","role":"owner","scopes_json":grants,
+        "paired_via":"local_approval","created_at":"now"
+    }))
+    .unwrap();
+    submit(&pool, vec![StorageWrite::PairDevice(paired)]).unwrap();
+    let gate = "gat_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    db.execute(
+        "INSERT INTO gates(id,agent_id,kind,triggered_by_role,title,payload_json,created_at)
+        VALUES(?,?,'question','owner','Question','{}','now')",
+        (gate, A),
+    )
+    .unwrap();
+    submit(&pool, vec![append(head(A, 1, 0), &[1])]).unwrap();
+    let batch = |answer, cut| {
+        vec![
+            StorageWrite::Request(HostOperation {
+                id: event(100).id,
+                method: "agent.fork".into(),
+                expected: head(A, 1, 1),
+                kind: OperationKind::BranchCreated,
+                channel: DiaryChannel::Cli,
+                occurred_at: "2026-12-21T00:01:00Z".into(),
+            }),
+            StorageWrite::ResolveGate {
+                gate_id: gate.parse().unwrap(),
+                expected: sei_types::schema::GateStatus::Pending,
+                status: sei_types::schema::GateStatus::Approved,
+                resolution: serde_json::json!({"answer":answer}),
+            },
+            StorageWrite::Fork {
+                expected: head(A, 1, 1),
+                child_id: B.parse().unwrap(),
+                through_stream_seq: cut,
+            },
+        ]
+    };
+    let commit = |pool: &StorePool, writes| {
+        let mut result = None;
+        let caller = StoreCaller::Device {
+            id: device.parse().unwrap(),
+            member_id: "owner".into(),
+        };
+        block_on(pool.commit_as(&caller, vec![writes], |_, r| result = Some(r))).unwrap();
+        result.unwrap()
+    };
+    let original = commit(&pool, batch("yes", 1)).unwrap();
+    assert_eq!(original.forks.len(), 1);
+    drop(pool);
+    let pool = StorePool::open(&dir.path().join("space")).unwrap();
+    for state in ["valid", "expired", "removed"] {
+        match state {
+            "expired" => {
+                db.execute("UPDATE rpc_idempotency_receipts SET expires_at='2000-01-01',response_json='{}'",[]).unwrap();
+            }
+            "removed" => {
+                db.execute("DELETE FROM rpc_idempotency_receipts", [])
+                    .unwrap();
+            }
+            _ => {}
+        }
+        db.execute(
+            "UPDATE paired_devices SET scopes_json='[]' WHERE id=?",
+            [device],
+        )
+        .unwrap();
+        assert_eq!(
+            commit(&pool, batch("yes", 1)).unwrap_err().code,
+            ErrorCode::ScopeForbidden
+        );
+        db.execute(
+            "UPDATE paired_devices SET scopes_json=? WHERE id=?",
+            (grants.to_string(), device),
+        )
+        .unwrap();
+        assert_eq!(commit(&pool, batch("yes", 1)).unwrap(), original);
+        assert_eq!(
+            commit(&pool, batch("no", 1)).unwrap_err().code,
+            ErrorCode::ConflictIdempotency
+        );
+        assert_eq!(
+            commit(&pool, batch("yes", 0)).unwrap_err().code,
+            ErrorCode::ConflictIdempotency
+        );
+    }
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM segments WHERE parent_id=1", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    db.execute(
+        "UPDATE paired_devices SET scopes_json='[\"workspace.write\"]' WHERE id=?",
+        [device],
+    )
+    .unwrap();
+    assert_eq!(
+        commit(&pool, batch("yes", 1)).unwrap_err().code,
+        ErrorCode::ScopeForbidden
+    );
+    db.execute(
+        "UPDATE paired_devices SET scopes_json=?, revoked_at='now' WHERE id=?",
+        (grants.to_string(), device),
+    )
+    .unwrap();
+    assert_eq!(
+        commit(&pool, batch("yes", 1)).unwrap_err().code,
+        ErrorCode::DeviceRevoked
+    );
+    db.execute(
+        "UPDATE paired_devices SET revoked_at=NULL WHERE id=?",
+        [device],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE timeline_events SET codec=254,payload_json='{}' WHERE id=?",
+        [event(100).id.to_string()],
+    )
+    .unwrap();
+    assert_eq!(
+        commit(&pool, batch("yes", 1)).unwrap_err().code,
+        ErrorCode::ResyncRequired
+    );
+}
+
+#[test]
+fn expired_pure_retry_rejects_changed_guards_and_regrouping() {
+    let (_dir, pool, db) = setup();
+    let orig = || vec![append(head(A, 1, 0), &[1]), append(head(A, 1, 1), &[2])];
+    submit(&pool, orig()).unwrap();
+    db.execute("DELETE FROM rpc_idempotency_receipts", [])
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO segments(segment_uuid,created_at) VALUES('new-head','now');
+        INSERT INTO segment_paths VALUES(3,3,NULL);",
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE agents SET head_segment_id=3,path_version=path_version+1 WHERE id=?",
+        [A],
+    )
+    .unwrap();
+    let changed = |seq| ExpectedHead {
+        path_version: 99,
+        ..head(A, 1, seq)
+    };
+    for writes in [
+        vec![append(changed(0), &[1]), append(changed(1), &[2])],
+        vec![append(head(A, 1, 0), &[1, 2])],
+    ] {
+        assert_eq!(
+            submit(&pool, writes).unwrap_err().code,
+            sei_types::error::ErrorCode::ConflictIdempotency
+        );
+    }
+    assert_eq!(
+        submit(&pool, orig()).unwrap().appended,
+        [event(1).id, event(2).id]
+    );
+}
+
+#[test]
+fn unrelated_erased_operation_cannot_invalidate_a_complete_pure_batch() {
+    let (_dir, pool, db) = setup();
+    let orig = || vec![append(head(A, 1, 0), &[1])];
+    let receipt = submit(&pool, orig()).unwrap();
+    let mut other = event(9);
+    other.actor_kind = ActorKind::System;
+    other.content = EventContent::Checkpoint(Default::default());
+    submit(
+        &pool,
+        vec![StorageWrite::Append {
+            expected: head(B, 2, 0),
+            events: vec![other],
+        }],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE timeline_events SET codec=254,payload_json='{}' WHERE id=?",
+        [event(9).id.to_string()],
+    )
+    .unwrap();
+    db.execute("DELETE FROM rpc_idempotency_receipts", [])
+        .unwrap();
+    assert_eq!(submit(&pool, orig()).unwrap(), receipt);
+}
+
+#[test]
+fn grants_bind_each_permission_to_one_current_resource_and_limit_pairing() {
+    use sei_types::{error::ErrorCode, schema::PairedDevice, store::StoreCaller};
+    let (_dir, pool, db) = setup_with_projects();
+    let host = "hst_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let space = "spc_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let first = "prj_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let second = "prj_01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    let parent = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let child = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    let pair = |id, grants| {
+        let device: PairedDevice = serde_json::from_value(serde_json::json!({
+            "id":id,"host_id":host,"member_id":"owner","label":"test","device_kind":"cli",
+            "noise_public_key":id,"role":"owner","scopes_json":grants,
+            "paired_via":"local_approval","created_at":"now"
+        }))
+        .unwrap();
+        StorageWrite::PairDevice(device)
+    };
+    let grants = serde_json::json!([
+        {"permission":"workspace.write","target":{"project":first}},
+        {"permission":"gate.approve","target":{"project":second}},
+        {"permission":"access.manage","target":{"space":space}}
+    ]);
+    submit(&pool, vec![pair(parent, grants.clone())]).unwrap();
+    let commit = |id: &str, writes| {
+        let caller = StoreCaller::Device {
+            id: id.parse().unwrap(),
+            member_id: "owner".into(),
+        };
+        let mut result = None;
+        block_on(pool.commit_as(&caller, vec![writes], |_, r| result = Some(r))).unwrap();
+        result.unwrap()
+    };
+    let mut forged = event(99);
+    forged.actor_kind = ActorKind::System;
+    forged.content = EventContent::GateResolved(Default::default());
+    assert_eq!(
+        commit(
+            parent,
+            vec![StorageWrite::Append {
+                expected: head(A, 1, 0),
+                events: vec![forged]
+            }]
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::ScopeForbidden
+    );
+    let retry = || vec![append(head(A, 1, 0), &[1])];
+    let original = commit(parent, retry()).unwrap();
+    assert_eq!(
+        commit(parent, vec![append(head(B, 2, 0), &[2])])
+            .unwrap_err()
+            .code,
+        ErrorCode::ScopeForbidden
+    );
+    assert_eq!(
+        commit(
+            parent,
+            vec![pair(
+                child,
+                serde_json::json!([
+                    {"permission":"workspace.write","target":{"agent":B}}
+                ])
+            )]
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::ScopeForbidden
+    );
+    commit(
+        parent,
+        vec![pair(
+            child,
+            serde_json::json!([
+                {"permission":"workspace.write","target":{"agent":A}}
+            ]),
+        )],
+    )
+    .unwrap();
+    for clean in [false, true] {
+        if clean {
+            db.execute("DELETE FROM rpc_idempotency_receipts", [])
+                .unwrap();
+        }
+        assert_eq!(commit(parent, retry()).unwrap(), original);
+        assert_eq!(
+            commit(child, retry()).unwrap_err().code,
+            ErrorCode::ConflictIdempotency
+        );
+        db.execute("UPDATE agents SET project_id=? WHERE id=?", (second, A))
+            .unwrap();
+        assert_eq!(
+            commit(parent, retry()).unwrap_err().code,
+            ErrorCode::ScopeForbidden
+        );
+        db.execute("UPDATE agents SET project_id=? WHERE id=?", (first, A))
+            .unwrap();
+    }
+    for denied in [
+        None,
+        Some("[]"),
+        Some("not-json"),
+        Some(r#"["workspace.write"]"#),
+        Some(r#"[{"permission":"workspace.write","target":{}}]"#),
+        Some(
+            r#"[{"permission":"workspace.write","target":{"agent":"agt_01ARZ3NDEKTSV4RRFFQ69G5FAV","space":"spc_01ARZ3NDEKTSV4RRFFQ69G5FAV"}}]"#,
+        ),
+        Some(r#"[{"permission":"*","target":{"agent":"agt_01ARZ3NDEKTSV4RRFFQ69G5FAV"}}]"#),
+    ] {
+        db.execute(
+            "UPDATE paired_devices SET scopes_json=? WHERE id=?",
+            (denied, parent),
+        )
+        .unwrap();
+        assert_eq!(
+            commit(parent, retry()).unwrap_err().code,
+            ErrorCode::ScopeForbidden
+        );
+    }
+}
+
+fn setup_with_projects() -> (tempfile::TempDir, StorePool, Connection) {
+    let (dir, pool, db) = setup();
+    db.execute_batch("INSERT INTO hosts(id,name,kind,created_at) VALUES('hst_01ARZ3NDEKTSV4RRFFQ69G5FAV','local','local','now');
+        INSERT INTO space_state(singleton,space_id,updated_at) VALUES(1,'spc_01ARZ3NDEKTSV4RRFFQ69G5FAV','now');").unwrap();
+    for (agent, id) in [
+        (A, "prj_01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+        (B, "prj_01ARZ3NDEKTSV4RRFFQ69G5FAW"),
+    ] {
+        db.execute("INSERT INTO projects(id,canonical_key,kind,title,created_at,updated_at) VALUES(?1,?1,'folder',?1,'now','now')", [id]).unwrap();
+        db.execute("UPDATE agents SET project_id=? WHERE id=?", (id, agent))
+            .unwrap();
+    }
+    (dir, pool, db)
+}
+
+#[test]
+fn upgrading_the_previous_layout_preserves_history_and_rolls_back_failed_ddl() {
+    use sei_types::error::ErrorCode;
+    use sha2::{Digest, Sha256};
+    // Reconstruct the exact pre-proof SQL. The pinned digest guards against fixture drift.
+    let previous: String = include_str!("../migrations/0001_initial.sql")
+        .split_inclusive('\n')
+        .filter(|line| !line.contains("batch_request_sha256"))
+        .collect();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&previous)),
+        "23dc8e0c661341b3717da050c3ab31fc9846eb6181c67d6c85ab8efb6e1886d3"
+    );
+    let home = tempfile::tempdir().unwrap();
+    let space = home.path().join("space");
+    drop(StorePool::open(&space).unwrap());
+    let path = space.join("sei.db");
+    std::fs::remove_file(&path).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(&previous).unwrap();
+    db.execute_batch("PRAGMA application_id=0x53454931; PRAGMA user_version=1;")
+        .unwrap();
+    db.execute_batch(include_str!("fixtures/legacy_append.sql"))
+        .unwrap();
+    db.execute(
+        "UPDATE rpc_idempotency_receipts SET expires_at='9999-01-01'",
+        [],
+    )
+    .unwrap();
+    // A missing guard makes this an unrecognized layout.
+    let guard: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='trg_timeline_events_no_update'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.execute_batch("DROP TRIGGER trg_timeline_events_no_update")
+        .unwrap();
+    assert!(StorePool::open(&space).is_err());
+    assert!(
+        db.prepare("SELECT batch_request_sha256 FROM timeline_events")
+            .is_err()
+    );
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+    db.execute_batch(&guard).unwrap();
+    for pass in 0..3 {
+        if pass == 1 {
+            // The interim writer also upgraded old files with ALTER TABLE while retaining version 1.
+            db.execute_batch("PRAGMA user_version=1").unwrap();
+        }
+        let pool = StorePool::open(&space).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM timeline_events WHERE batch_request_sha256 IS NULL",
+                [],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert!(db.execute("UPDATE timeline_events SET batch_request_sha256=zeroblob(32),codec=254,payload_json='{}' ", []).is_err());
+        assert_eq!(
+            submit(&pool, vec![append(head(A, 1, 0), &[1])])
+                .unwrap()
+                .appended,
+            [event(1).id]
+        );
+        assert_eq!(
+            submit(&pool, vec![append(head(A, 1, 1), &[1])])
+                .unwrap_err()
+                .code,
+            ErrorCode::ConflictIdempotency
+        );
+    }
+    let pool = StorePool::open(&space).unwrap();
+    for sql in [
+        "UPDATE rpc_idempotency_receipts SET expires_at='2000-01-01'",
+        "DELETE FROM rpc_idempotency_receipts",
+    ] {
+        db.execute(sql, []).unwrap();
+        assert_eq!(
+            submit(&pool, vec![append(head(A, 1, 0), &[1])])
+                .unwrap_err()
+                .code,
+            ErrorCode::ResyncRequired
+        );
+    }
+}
+
+#[test]
+fn task_gate_records_and_replays_the_decision_on_its_owners_stream() {
+    use sei_types::{
+        schema::GateStatus,
+        store::{HostOperation, OperationKind},
+    };
+    let (_dir, pool, db) = setup();
+    let gate = "gat_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    db.execute(
+        "INSERT INTO work_items(id,kind,origin_role,owner_agent_id,title,created_at,updated_at)
+        VALUES('wrk_task','task','owner',?,'task','now','now')",
+        [A],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO gates(id,work_item_id,kind,triggered_by_role,title,payload_json,created_at)
+        VALUES(?,'wrk_task','question','owner','decision','{}','now')",
+        [gate],
+    )
+    .unwrap();
+    let resolve = |agent, segment| {
+        vec![
+            StorageWrite::Request(HostOperation {
+                id: event(90).id,
+                method: "gate.resolve".into(),
+                expected: head(agent, segment, 0),
+                kind: OperationKind::GateResolved,
+                channel: DiaryChannel::Cli,
+                occurred_at: "now".into(),
+            }),
+            StorageWrite::ResolveGate {
+                gate_id: gate.parse().unwrap(),
+                expected: GateStatus::Pending,
+                status: GateStatus::Approved,
+                resolution: serde_json::json!({"answer":"yes"}),
+            },
+        ]
+    };
+    assert!(submit(&pool, resolve(B, 2)).is_err());
+    let receipt = submit(&pool, resolve(A, 1)).unwrap();
+    db.execute("DELETE FROM rpc_idempotency_receipts", [])
+        .unwrap();
+    assert_eq!(submit(&pool, resolve(A, 1)).unwrap(), receipt);
+}
+
+#[test]
+fn interim_inline_layout_keeps_the_original_proof_and_requires_its_guard() {
+    let (dir, pool, db) = setup();
+    let space = dir.path().join("space");
+    let batch = || vec![append(head(A, 1, 0), &[1])];
+    let receipt = submit(&pool, batch()).unwrap();
+    let version = || {
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap()
+    };
+    assert_eq!(version(), 2);
+    let proof = || {
+        db.query_row(
+            "SELECT batch_request_sha256 FROM timeline_events",
+            [],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .unwrap()
+    };
+    let original = proof();
+    assert_eq!(original.len(), 32);
+    drop(pool);
+    db.execute_batch("PRAGMA user_version=1; DELETE FROM rpc_idempotency_receipts")
+        .unwrap();
+    let guard: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='trg_timeline_events_no_update'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.execute_batch("DROP TRIGGER trg_timeline_events_no_update")
+        .unwrap();
+    assert!(StorePool::open(&space).is_err());
+    assert_eq!(version(), 1);
+    assert_eq!(proof(), original);
+    db.execute_batch(&guard).unwrap();
+    let pool = StorePool::open(&space).unwrap();
+    assert_eq!(version(), 2);
+    assert_eq!(submit(&pool, batch()).unwrap(), receipt);
+    assert_eq!(proof(), original);
 }
