@@ -175,6 +175,21 @@ impl StorePool {
         })
     }
 
+    /// Which version of history readers see: it changes when a restored backup starts a new
+    /// generation and with every purge. Text read under one version may be gone in the next.
+    pub fn history_version(&self) -> Result<String> {
+        self.read(|db| {
+            db.query_row(
+                "SELECT (SELECT space_generation FROM space_state WHERE singleton=1) || '.' ||
+                 (SELECT count(*) FROM rpc_idempotency_receipts WHERE kind='purge_outbox'
+                  AND caller_key LIKE 'purge/%' AND response_json IS NOT NULL)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+    }
+
     pub fn wal_status(&self) -> Result<super::WalStatus> {
         self.writer.maintenance.status()
     }

@@ -2,7 +2,7 @@
 use super::{Result, StoreError, StorePool, authorization};
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
-    id::{AgentId, HostId, ProjectHostId, ProjectId},
+    id::{AgentId, HostId, ProjectHostId, ProjectId, SpaceId},
     sanitize::canonical_content_sha256,
     schema::{GrantTarget, Permission},
     store::{
@@ -69,7 +69,18 @@ fn ensure_space(tx: &Transaction<'_>) -> Result<SpaceInit> {
             id
         }
     };
+    // An existing row keeps its identity, generation and transfer state.
+    tx.execute(
+        &format!("INSERT INTO space_state(singleton,space_id,primary_host_id,updated_at) VALUES(1,?,?,{NOW}) ON CONFLICT DO NOTHING"),
+        (new_id::<SpaceId>("spc_").to_string(), host_id.to_string()),
+    )?;
+    let space_id: String = tx.query_row(
+        "SELECT space_id FROM space_state WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
     Ok(SpaceInit {
+        space_id: space_id.parse().map_err(|_| StoreError::Reconcile)?,
         coordinator_id,
         host_id,
     })

@@ -128,6 +128,8 @@ pub async fn run(
         .reconcile_sessions()
         .await
         .map_err(DaemonError::Init)?;
+    // Nobody reads yet, so this usually finishes at once.
+    finish_purges(&store).await;
     let home = home.canonicalize().map_err(DaemonError::Io)?;
     // This daemon alone holds the Space now, so whatever is here was left by a dead one.
     match std::fs::remove_dir_all(home.join(TMP)) {
@@ -174,6 +176,10 @@ pub async fn run(
         ambient,
         recent: Mutex::default(),
     });
+    // Nobody can create a workspace yet, so every directory without a record was left behind.
+    if let Err(e) = shared.workspaces.quarantine_orphans().await {
+        eprintln!("sei: leftover worktrees were not listed: {}", e.message);
+    }
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(DaemonError::Io)?;
     let grace = tokio::time::sleep(FIRST_CLIENT);
@@ -703,12 +709,22 @@ async fn release(shared: &Shared, matches: impl Fn(&Loaded) -> bool) {
     }
 }
 
+/// History stays closed until every copy of purged text is gone, so keep trying: a reader or an
+/// attachment's grace period can hold it up.
+async fn finish_purges(store: &StorePool) {
+    use sei_store::PurgeStore;
+    if let Err(e) = store.collect_purges().await {
+        eprintln!("sei: a purge is not finished yet: {}", e.message);
+    }
+}
+
 /// Release Sessions that have been idle for long enough, for as long as the daemon runs.
 async fn sweep(shared: Arc<Shared>) {
     let every =
         sei_worker::session::SWEEP.min(shared.idle.max(std::time::Duration::from_millis(100)));
     loop {
         tokio::time::sleep(every).await;
+        finish_purges(&shared.store).await;
         // Store what ended in the background; not only once the Session is idle for long.
         for session in shared.slots.keys() {
             let Some(mut lease) = shared.slots.try_acquire(&session) else {
@@ -1479,7 +1495,7 @@ async fn attach(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, param
         _ => (None, Vec::new(), None),
     };
     let after = match params["cursor"].as_str() {
-        Some(cursor) => match check_cursor(shared, session, cursor).await {
+        Some(cursor) => match check_cursor(&shared.store, session, cursor).await {
             Ok(cursor) => Some(cursor),
             Err(e) => return reply(stream, id, Err(e)).await.is_ok(),
         },
@@ -1616,6 +1632,7 @@ async fn history(
 ) -> Result<Option<crate::live::Cursor>, SeiError> {
     use sei_store::TimelineStore;
     let mut last = after.clone();
+    let view = crate::live::view(&shared.store).await?;
     for segment in shared.store.segments(session).await? {
         let segment_id = i64::try_from(segment.bounds.segment_id).map_err(internal)?;
         let mut from = 0;
@@ -1671,6 +1688,7 @@ async fn history(
                         .get(&end)
                         .and_then(|id| id.parse().ok())
                         .ok_or_else(|| internal("a batch without its last event"))?,
+                    view: view.clone(),
                 };
                 let event = crate::live::event_view(
                     row["id"].as_str().unwrap_or_default(),
@@ -1705,7 +1723,7 @@ async fn history(
 /// A cursor resumes only the view it was issued for: the same Session, path and batch. Any
 /// change (another head, a rewind, a purge, a restored backup) needs a fresh snapshot.
 async fn check_cursor(
-    shared: &Shared,
+    store: &StorePool,
     session: AgentId,
     text: &str,
 ) -> Result<crate::live::Cursor, SeiError> {
@@ -1717,10 +1735,10 @@ async fn check_cursor(
         )
     };
     let cursor = crate::live::Cursor::decode(text).ok_or_else(stale)?;
-    if cursor.session != session {
+    if cursor.session != session || cursor.view != crate::live::view(store).await? {
         return Err(stale());
     }
-    let segments = shared.store.segments(session).await?;
+    let segments = store.segments(session).await?;
     let on_path = segments.iter().any(|s| {
         i64::try_from(s.bounds.segment_id).is_ok_and(|id| id == cursor.segment)
             && s.path_version == cursor.path_version
@@ -1728,7 +1746,7 @@ async fn check_cursor(
     if !on_path {
         return Err(stale());
     }
-    let (pool, event) = (shared.store.clone(), cursor.event);
+    let (pool, event) = (store.clone(), cursor.event);
     let stored = tokio::task::spawn_blocking(move || pool.read_event(session, event))
         .await
         .map_err(internal)?

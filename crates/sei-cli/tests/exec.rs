@@ -446,6 +446,22 @@ fn reported_changes_are_verified_and_never_guessed() {
             .as_str()
             .is_some()
     );
+    // A plain folder stays one, and its Session goes on after everything has exited.
+    let session = result["session"]["session_id"].as_str().unwrap();
+    let out = command(
+        dir.path(),
+        "edit",
+        &["-p", "-r", session, "--pass-env", "FAKE_CODEX", "again"],
+    )
+    .current_dir(&plain)
+    .output()
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!plain.join(".git").exists());
 }
 
 const SECRET: &str = "SYNTH-MARKER-7f3a9c";
@@ -1114,7 +1130,7 @@ fn stream_subscribe_validates_cursor_and_skips_stale_ephemeral_deltas() {
     let (dir, repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.path().join("turns.log");
-    let _daemon = resident(dir.path(), &log);
+    let daemon = resident(dir.path(), &log);
     let pass = ["--pass-env", "FAKE_CODEX", "--pass-env", "FAKE_TURNS_LOG"];
     let run = |args: &[&str]| {
         let mut all: Vec<&str> = args.to_vec();
@@ -1229,6 +1245,112 @@ fn stream_subscribe_validates_cursor_and_skips_stale_ephemeral_deltas() {
     );
     resync(&session, "c1.zz");
     resync(&session, "after_seq=3");
+
+    // An unrelated restart keeps the cursor; each change below, made while no daemon runs,
+    // ends every view issued before it and leaves a fresh snapshot readable.
+    drop(daemon);
+    let daemon = resident(dir.path(), &log);
+    let (_, _, before) = subscribe(&session, Some(&newer)).unwrap();
+    drop(daemon);
+    // A purge keeps the event's id and place, so only the history version tells.
+    let secret = snapshot[0]["id"].as_str().unwrap();
+    purge(&home, &session, secret);
+    let daemon = resident(dir.path(), &log);
+    resync(&session, &before);
+    let (after_purge, _, purged) = subscribe(&session, None).unwrap();
+    assert_eq!(after_purge[0]["id"], secret);
+    assert!(
+        !serde_json::to_string(&after_purge)
+            .unwrap()
+            .contains("fake:edit one")
+    );
+    drop(daemon);
+    // Switching to another path and back leaves the same head under a later path version.
+    {
+        let db = rusqlite::Connection::open(home.join("sei.db")).unwrap();
+        let head: i64 = db
+            .query_row(
+                "SELECT head_segment_id FROM agents WHERE id=?",
+                [&session],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO segments(segment_uuid,created_at) VALUES('side','now');
+             INSERT INTO segment_paths SELECT segment_id,segment_id,NULL FROM segments WHERE segment_uuid='side';",
+        )
+        .unwrap();
+        let side: i64 = db
+            .query_row(
+                "SELECT segment_id FROM segments WHERE segment_uuid='side'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for to in [side, head] {
+            db.execute(
+                "UPDATE agents SET head_segment_id=?,path_version=path_version+1 WHERE id=?",
+                (to, &session),
+            )
+            .unwrap();
+        }
+    }
+    let daemon = resident(dir.path(), &log);
+    resync(&session, &purged);
+    let (_, _, switched) = subscribe(&session, None).unwrap();
+    drop(daemon);
+    // A restored backup starts a new generation.
+    edit(
+        &home,
+        "UPDATE space_state SET space_generation=space_generation+1 WHERE ?<>''",
+        &session,
+    );
+    let _daemon = resident(dir.path(), &log);
+    resync(&session, &switched);
+    subscribe(&session, None).unwrap();
+}
+
+/// Change a Space's database directly while its daemon is stopped.
+fn edit(home: &Path, sql: &str, param: &str) {
+    let db = rusqlite::Connection::open(home.join("sei.db")).unwrap();
+    assert_eq!(db.execute(sql, [param]).unwrap(), 1);
+}
+
+/// Permanently erase one event as an Owner device holding an explicit grant.
+fn purge(home: &Path, session: &str, event: &str) {
+    use sei_store::{PurgeStore, sqlite::StorePool};
+    use sei_types::store::StoreCaller;
+    let device = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let grants = serde_json::json!([{"permission":"history.purge","target":{"agent":session}}]);
+    edit(
+        home,
+        &format!(
+            "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+             SELECT '{device}',primary_host_id,'owner','phone','ios','key','owner',?,'local_approval','now' FROM space_state"
+        ),
+        &grants.to_string(),
+    );
+    let store = StorePool::open(home).unwrap();
+    let caller = StoreCaller::Device {
+        id: device.parse().unwrap(),
+        member_id: "owner".into(),
+    };
+    let target = sei_types::store::PurgeTarget::Event {
+        agent: session.parse().unwrap(),
+        event: event.parse().unwrap(),
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let review = store.purge_preview(&caller, &target).await.unwrap();
+            let request = sei_types::store::PurgeRequest {
+                target,
+                idempotency_key: "erase".into(),
+                confirmed_scope_sha256: review.scope_sha256,
+            };
+            store.purge(&caller, &request).await.unwrap();
+        });
 }
 
 #[test]

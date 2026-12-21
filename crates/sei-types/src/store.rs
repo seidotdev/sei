@@ -468,6 +468,8 @@ pub trait PurgeStore {
 /// The Space's built-in Coordinator and its local host, created once at initialization.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceInit {
+    /// Stable for the life of the Space; grants, purge records and transfers name it.
+    pub space_id: crate::id::SpaceId,
     pub coordinator_id: AgentId,
     pub host_id: crate::id::HostId,
 }
@@ -725,6 +727,8 @@ pub trait WorkspaceStore {
         id: crate::id::WorkspaceId,
     ) -> StoreResult<WorkspaceView>;
     async fn mark_checkout_cleaned(&self, id: crate::id::CheckoutId) -> StoreResult<()>;
+    /// The path of every checkout Sei ever recorded as its own, cleaned ones included.
+    async fn managed_checkouts(&self) -> StoreResult<Vec<String>>;
 }
 
 /// Optional daily Markdown copy of a Bot's diary.

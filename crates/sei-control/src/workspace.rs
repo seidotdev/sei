@@ -490,6 +490,53 @@ impl Workspaces {
         .await
     }
 
+    /// A crash between making a worktree and recording it leaves a directory no workspace names.
+    /// List each once for the user and delete nothing: a retry with the same key may adopt it.
+    pub async fn quarantine_orphans(&self) -> Result<(), SeiError> {
+        let known = self.store.managed_checkouts().await?;
+        let (root, listed) = (
+            self.managed_root(),
+            self.home.join("audit/quarantine.jsonl"),
+        );
+        let found = blocking(move || {
+            let read = |dir: &Path| match fs::read_dir(dir) {
+                Ok(entries) => entries.map(|e| Ok(e?.path())).collect(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(e) => Err(e),
+            };
+            let listed = match fs::read_to_string(listed) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+                text => text?,
+            };
+            let listed: Vec<PathBuf> = listed
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter_map(|v| Some(v["path"].as_str()?.into()))
+                .collect();
+            let mut found = Vec::new();
+            for project in read(&root)?.iter().filter(|p| p.is_dir()) {
+                for dir in read(project)?.into_iter().filter(|p| p.is_dir()) {
+                    if !known.iter().any(|k| Path::new(k).starts_with(&dir))
+                        && !listed.contains(&dir)
+                    {
+                        found.push(dir);
+                    }
+                }
+            }
+            Ok(found)
+        })
+        .await?;
+        for dir in found {
+            let why = "no workspace records this directory";
+            self.append(
+                "quarantine.jsonl",
+                json!({ "path": dir, "disk": Disk::Quarantined { why: why.into() }, "at_unix_ms": unix_ms() }),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Archive a workspace. The record is always archived unless deleting would lose work; the
     /// directory goes only when Sei made it, nothing else uses it, someone owns the work, and
     /// nothing unsaved is in it. `actor` is the verified caller, never a client claim.

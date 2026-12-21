@@ -524,6 +524,7 @@ impl<'a> TurnHost<'a> {
         for fact in facts {
             events.push(new_event(self.session, fact, &self.uploaded)?);
         }
+        let view = crate::live::view(self.store).await?;
         let receipt = self
             .store
             .append_turn(self.session.physical_session_id, expected, events)
@@ -540,6 +541,7 @@ impl<'a> TurnHost<'a> {
                 .last()
                 .copied()
                 .ok_or_else(|| invalid("empty batch"))?,
+            view,
         }
         .encode();
         for (i, fact) in facts.iter().enumerate() {

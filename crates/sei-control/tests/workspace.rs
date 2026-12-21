@@ -218,6 +218,19 @@ async fn worktree_creation_writes_metadata_never_index_and_isolates_siblings() {
         .await
         .unwrap();
     assert_ne!(Path::new(&b.workspace.root_path).parent(), Some(parent));
+    // Warmed files are copies: a change in one worktree reaches neither source nor sibling.
+    let sibling = Path::new(&b.workspace.root_path);
+    if b.checkouts == [Created::Cloned] {
+        fs::write(wt.join("target/debug/out"), "changed here").unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("target/debug/out")).unwrap(),
+            "built"
+        );
+        assert_eq!(
+            fs::read_to_string(sibling.join("target/debug/out")).unwrap(),
+            "built"
+        );
+    }
     let again = s
         .workspaces
         .create(
@@ -292,6 +305,41 @@ async fn worktree_creation_writes_metadata_never_index_and_isolates_siblings() {
         ),
         git(&sub, &["rev-parse", "HEAD"])
     );
+
+    // Within the hour a new worktree gets the build output last warmed; after it, today's.
+    if b.checkouts == [Created::Cloned] {
+        fs::write(root.join("target/debug/out"), "rebuilt").unwrap();
+        let template = s.home.join("templates").join(project.to_string());
+        let next = |name: &str| {
+            let wt = s.dir.join(name).join("app");
+            sei_worker::checkout::create_worktree(&root, &template, &wt, name, "HEAD").unwrap();
+            fs::read_to_string(wt.join("target/debug/out")).unwrap()
+        };
+        assert_eq!(next("early"), "built");
+        let stamp = fs::read_dir(template.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().ends_with("warmed"))
+            .expect("the template's warm time");
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3601);
+        fs::File::options()
+            .write(true)
+            .open(stamp)
+            .unwrap()
+            .set_modified(hour_ago)
+            .unwrap();
+        assert_eq!(next("late"), "rebuilt");
+    }
+
+    // A target that already holds the user's files is refused and left as it was.
+    let taken = s.dir.join("taken/app");
+    fs::create_dir_all(&taken).unwrap();
+    fs::write(taken.join("mine.txt"), "mine").unwrap();
+    sei_worker::checkout::create_worktree(&root, &s.home.join("t"), &taken, "sei/taken", "HEAD")
+        .unwrap_err();
+    assert_eq!(fs::read_dir(&taken).unwrap().count(), 1);
+    assert_eq!(fs::read_to_string(taken.join("mine.txt")).unwrap(), "mine");
+    assert!(git(&root, &["branch", "--list", "sei/taken"]).is_empty());
 
     // A target inside the source repository is refused.
     let inside = sei_worker::checkout::create_worktree(
@@ -1391,4 +1439,42 @@ async fn checkpoint_refs_follow_the_data_contract_and_diff_reads_without_recordi
         read(&PathBuf::from(back["dirs"][0].as_str().unwrap()).join("a.txt")),
         "1\n2\n"
     );
+}
+
+#[tokio::test]
+async fn a_worktree_a_crash_left_unrecorded_is_listed_once_and_never_deleted() {
+    let s = space();
+    let root = repo(&s.dir, "app", &[("a.txt", "a")]);
+    let project = s.project(&root, "app").await;
+    let kept = s
+        .workspaces
+        .create(
+            &StoreCaller::Host,
+            project,
+            None,
+            CheckoutKind::Worktree,
+            None,
+            vec![],
+            "recorded".into(),
+        )
+        .await
+        .unwrap();
+    // As if the daemon died after making the directory and before recording it.
+    let left = s
+        .home
+        .join("worktrees")
+        .join(project.to_string())
+        .join("0123456789abcdef");
+    fs::create_dir_all(left.join("app")).unwrap();
+    fs::write(left.join("app/draft.txt"), "unsaved").unwrap();
+    s.workspaces.quarantine_orphans().await.unwrap();
+    s.workspaces.quarantine_orphans().await.unwrap();
+    let listed = s.audit("quarantine.jsonl");
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["path"].as_str(), left.to_str());
+    assert_eq!(
+        fs::read_to_string(left.join("app/draft.txt")).unwrap(),
+        "unsaved"
+    );
+    assert!(Path::new(&kept.workspace.root_path).exists());
 }

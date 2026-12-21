@@ -308,4 +308,18 @@ impl WorkspaceStore for StorePool {
         .await
         .map_err(Into::into)
     }
+
+    async fn managed_checkouts(&self) -> StoreResult<Vec<String>> {
+        let pool = self.clone();
+        blocking::unblock(move || {
+            pool.read(|db| {
+                db.prepare("SELECT root_path FROM checkouts WHERE is_sei_managed=1")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()
+                    .map_err(Into::into)
+            })
+        })
+        .await
+        .map_err(Into::into)
+    }
 }

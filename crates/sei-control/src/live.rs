@@ -115,6 +115,24 @@ pub(crate) struct Cursor {
     pub seq: i64,
     /// The batch's last event, which must still sit at `seq` in `segment`.
     pub event: sei_types::id::EventId,
+    /// The history version the client's copy was read under; see `StorePool::history_version`.
+    pub view: String,
+}
+
+/// Read this before the history it will vouch for: a purge in between then costs the client
+/// one extra snapshot instead of leaving erased text on its screen.
+pub(crate) async fn view(
+    store: &sei_store::sqlite::StorePool,
+) -> Result<String, sei_types::error::SeiError> {
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || store.history_version())
+        .await
+        .map_err(|e| {
+            sei_types::error::SeiError::from(sei_store::sqlite::StoreError::Io(
+                std::io::Error::other(e),
+            ))
+        })?
+        .map_err(Into::into)
 }
 
 impl Cursor {

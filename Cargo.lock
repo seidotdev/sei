@@ -794,6 +794,7 @@ dependencies = [
  "rusqlite",
  "sei-control",
  "sei-link",
+ "sei-store",
  "sei-types",
  "sei-worker",
  "serde_json",
