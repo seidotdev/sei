@@ -657,7 +657,17 @@ fn turn_interrupt_preserves_streamed_partial_output_in_timeline_and_diary() {
 }
 
 /// A resident daemon started with `env`, so its launching environment is fixed.
-fn resident(dir: &Path, log: &Path) {
+/// Stops the resident daemon when the test ends, passed or not, so none outlives its Space.
+struct Resident(PathBuf);
+
+impl Drop for Resident {
+    fn drop(&mut self) {
+        let _ = sei(&self.0, "hang", &["daemon", "stop"]);
+    }
+}
+
+#[must_use]
+fn resident(dir: &Path, log: &Path) -> Resident {
     let out = command(dir, "hang", &["daemon", "start"])
         .env("FAKE_TURNS_LOG", log)
         .output()
@@ -667,6 +677,7 @@ fn resident(dir: &Path, log: &Path) {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    Resident(dir.to_owned())
 }
 
 fn turns(log: &Path) -> Vec<String> {
@@ -709,7 +720,7 @@ fn worker_crash_leaves_daemon_serving_and_marks_turn_interrupted_without_rerunni
     let (dir, _repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.path().join("turns.log");
-    resident(dir.path(), &log);
+    let _daemon = resident(dir.path(), &log);
     let (child, pids) = hanging_exec(dir.path(), &project, &log);
     nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(pids["worker"].as_i64().unwrap() as i32),
@@ -770,7 +781,7 @@ fn a_turn_left_running_when_the_daemon_dies_is_settled_on_restart_without_rerunn
     let (dir, _repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.path().join("turns.log");
-    resident(dir.path(), &log);
+    let _daemon = resident(dir.path(), &log);
     let (child, pids) = hanging_exec(dir.path(), &project, &log);
     let worker = pids["worker"].as_i64().unwrap();
     let ps = Command::new("ps")
@@ -862,7 +873,7 @@ fn background_work_outlives_its_terminal_and_any_client_can_follow_detach_and_st
     let (dir, _repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.path().join("turns.log");
-    resident(dir.path(), &log);
+    let _daemon = resident(dir.path(), &log);
     let pass = ["--pass-env", "FAKE_CODEX", "--pass-env", "FAKE_TURNS_LOG"];
     // The first terminal returns once the work is durably accepted, and is gone.
     let mut args = vec!["--bg", "--project", &project];
@@ -958,7 +969,7 @@ fn resume_sends_its_prompt_once_and_never_after_the_vendor_refuses() {
     let (dir, repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.path().join("turns.log");
-    resident(dir.path(), &log);
+    let _daemon = resident(dir.path(), &log);
     let pass = ["--pass-env", "FAKE_CODEX", "--pass-env", "FAKE_TURNS_LOG"];
     let run = |cwd: &Path, args: &[&str]| {
         let mut all: Vec<&str> = args.to_vec();
@@ -1092,7 +1103,7 @@ fn stream_subscribe_validates_cursor_and_skips_stale_ephemeral_deltas() {
     let (dir, repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.path().join("turns.log");
-    resident(dir.path(), &log);
+    let _daemon = resident(dir.path(), &log);
     let pass = ["--pass-env", "FAKE_CODEX", "--pass-env", "FAKE_TURNS_LOG"];
     let run = |args: &[&str]| {
         let mut all: Vec<&str> = args.to_vec();
@@ -1214,7 +1225,7 @@ fn a_subscriber_that_falls_behind_is_told_to_resync_and_recovers_every_fact_once
     let (dir, _repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.path().join("turns.log");
-    resident(dir.path(), &log);
+    let _daemon = resident(dir.path(), &log);
     let out = sei(
         dir.path(),
         "hang",
@@ -1283,4 +1294,94 @@ fn a_subscriber_that_falls_behind_is_told_to_resync_and_recovers_every_fact_once
     assert_eq!(unique.len(), events.len());
     // The prompt, 700 calls and results, the message and the settlement.
     assert_eq!(events.len(), 1 + 1400 + 1 + 1);
+}
+
+#[test]
+fn each_turn_leaves_a_checkpoint_the_owner_can_roll_back_to_and_undo() {
+    let (dir, repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    // Already present before the first turn; every edit turn appends a line to it.
+    fs::write(repo.join("notes.txt"), "start\n").unwrap();
+    let json = |out: Output| -> serde_json::Value {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let turn = |args: &[&str]| {
+        let mut all = vec!["-p", "--output-format", "json"];
+        all.extend(args);
+        all.extend(["--pass-env", "FAKE_CODEX", "--pass-env", "FAKE_TURNS_LOG"]);
+        json(
+            command(dir.path(), "hang", &all)
+                .current_dir(&repo)
+                .output()
+                .unwrap(),
+        )
+    };
+    let first = turn(&["--project", &project, "fake:edit one"]);
+    let session = first["session"]["session_id"].as_str().unwrap().to_owned();
+    let workspace = first["workspace_id"].as_str().unwrap().to_owned();
+    turn(&["-r", &session, "fake:edit two"]);
+    assert_eq!(
+        fs::read_to_string(repo.join("notes.txt")).unwrap(),
+        "start\nmore\nmore\n"
+    );
+
+    let list = json(sei(dir.path(), "hang", &["checkpoint", "list", &workspace]));
+    let kinds: Vec<_> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["baseline", "turn_end", "turn_end"]);
+    let after_one = list[1]["id"].as_str().unwrap();
+
+    let back = json(sei(
+        dir.path(),
+        "hang",
+        &["checkpoint", "rollback", after_one],
+    ));
+    assert_eq!(back["mode"], "in_place", "{back}");
+    assert_eq!(
+        fs::read_to_string(repo.join("notes.txt")).unwrap(),
+        "start\nmore\n"
+    );
+    let undo = json(sei(
+        dir.path(),
+        "hang",
+        &[
+            "checkpoint",
+            "rollback",
+            back["protection_checkpoint_id"].as_str().unwrap(),
+        ],
+    ));
+    assert_eq!(undo["mode"], "in_place", "{undo}");
+    assert_eq!(
+        fs::read_to_string(repo.join("notes.txt")).unwrap(),
+        "start\nmore\nmore\n"
+    );
+
+    // While a turn runs in the checkout, a rollback is refused and changes nothing.
+    let (mut running, _) = hanging_exec(dir.path(), &project, &log);
+    let list = json(sei(dir.path(), "hang", &["checkpoint", "list", &workspace]));
+    let base = list[0]["id"].as_str().unwrap();
+    let refused = sei(dir.path(), "hang", &["checkpoint", "rollback", base]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("another session"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("notes.txt")).unwrap(),
+        "start\nmore\nmore\n"
+    );
+    running.kill().unwrap();
+    running.wait().unwrap();
 }

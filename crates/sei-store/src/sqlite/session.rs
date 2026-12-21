@@ -288,7 +288,7 @@ fn list(db: &rusqlite::Connection) -> Result<Vec<SessionSummary>> {
     .collect()
 }
 
-fn head(tx: &Transaction<'_>, agent: AgentId) -> Result<ExpectedHead> {
+pub(super) fn head(tx: &Transaction<'_>, agent: AgentId) -> Result<ExpectedHead> {
     Ok(tx.query_row(
         "SELECT head_segment_id,path_version,
            coalesce((SELECT max(stream_seq) FROM timeline_events WHERE segment_id=a.head_segment_id),0)
@@ -306,7 +306,7 @@ fn head(tx: &Transaction<'_>, agent: AgentId) -> Result<ExpectedHead> {
 }
 
 /// Commit one append batch as the host, through the same checks as `ControlStore::commit`.
-fn append(
+pub(super) fn append(
     tx: &Transaction<'_>,
     expected: ExpectedHead,
     events: Vec<NewEvent>,

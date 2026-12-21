@@ -1,0 +1,472 @@
+//! Checkpoints: snapshot a workspace's code, and roll it back after taking a protection
+//! snapshot of what is there now. A rollback overwrites a directory only when it is a single
+//! repository or directory still in the state Sei last recorded; otherwise it restores into a
+//! separate directory and leaves the original for the user to compare.
+use sei_store::{BlobStore, CheckpointStore, WorkspaceStore, sqlite::StorePool};
+use sei_types::{
+    error::{ErrorCode, SeiError},
+    id::{AgentId, CheckoutId, CheckpointId, HostId, WorkspaceId},
+    schema::{CheckoutKind, Checkpoint, CheckpointKind, CheckpointStatus},
+    store::{NewCheckpoint, WorkspaceView},
+};
+use sei_worker::{
+    checkout::Member,
+    checkpoint::{self as disk, GitSnapshot, Manifest},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
+
+fn error(code: ErrorCode, message: impl Into<String>) -> SeiError {
+    SeiError {
+        code,
+        message: message.into(),
+        retryable: false,
+        details: None,
+    }
+}
+
+fn io_error(e: io::Error) -> SeiError {
+    let code = match e.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => ErrorCode::InvalidParams,
+        io::ErrorKind::NotFound => ErrorCode::Conflict,
+        _ => ErrorCode::Internal,
+    };
+    error(code, e.to_string())
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, SeiError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| error(ErrorCode::Internal, e.to_string()))?
+        .map_err(io_error)
+}
+
+/// What a snapshot holds, as the disk side recorded it.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Refs {
+    Git {
+        repos: Vec<GitSnapshot>,
+    },
+    FsCas {
+        root: String,
+        manifest_blob: String,
+        tree_digest: String,
+    },
+}
+
+impl Refs {
+    /// The content identity of the snapshot, one entry per repository.
+    fn state(&self) -> Vec<String> {
+        match self {
+            Refs::Git { repos } => repos.iter().map(|r| r.tree.clone()).collect(),
+            Refs::FsCas { tree_digest, .. } => vec![tree_digest.clone()],
+        }
+    }
+}
+
+fn refs_of(c: &Checkpoint) -> Result<Refs, SeiError> {
+    serde_json::from_value(c.refs_json.clone())
+        .map_err(|e| error(ErrorCode::Internal, format!("checkpoint {}: {e}", c.id)))
+}
+
+/// What the directory should hold now if nothing outside Sei touched it: the last snapshot,
+/// or what an in-place rollback after it put there.
+fn expected_state(last: &Checkpoint) -> Result<Vec<String>, SeiError> {
+    match last.refs_json.pointer("/rollback") {
+        Some(r) if r["mode"] == "in_place" && r.get("error").is_none() => {
+            Ok(serde_json::from_value(r["state"].clone()).unwrap_or_default())
+        }
+        _ => Ok(refs_of(last)?.state()),
+    }
+}
+
+fn hex(digest: [u8; 32]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> io::Result<[u8; 32]> {
+    let mut out = [0u8; 32];
+    if text.len() != 64 {
+        return Err(io::Error::other("bad digest"));
+    }
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).map_err(io::Error::other)?;
+    }
+    Ok(out)
+}
+
+/// A turn's hold on its checkout. While any turn holds one, the checkout cannot be rolled back.
+pub type TurnHold = OwnedRwLockReadGuard<()>;
+
+pub struct Checkpoints {
+    home: PathBuf,
+    store: StorePool,
+    host: HostId,
+    /// The checkout write lock: turns share it, a rollback takes it alone.
+    locks: Mutex<HashMap<CheckoutId, Arc<RwLock<()>>>>,
+}
+
+impl Checkpoints {
+    pub fn new(home: PathBuf, store: StorePool, host: HostId) -> Self {
+        Self {
+            home,
+            store,
+            host,
+            locks: Mutex::default(),
+        }
+    }
+
+    fn lock(&self, checkout: CheckoutId) -> Arc<RwLock<()>> {
+        self.locks
+            .lock()
+            .unwrap()
+            .entry(checkout)
+            .or_default()
+            .clone()
+    }
+
+    /// Hold the checkout for a turn. Refused while a rollback is changing it.
+    pub fn hold(&self, checkout: CheckoutId) -> Result<TurnHold, SeiError> {
+        self.lock(checkout).try_read_owned().map_err(|_| {
+            error(
+                ErrorCode::Conflict,
+                "a rollback is changing this checkout; try again when it ends",
+            )
+        })
+    }
+
+    /// The directories a workspace's snapshot covers, with whether they are Git repositories.
+    fn targets(ws: &WorkspaceView) -> Result<(bool, Vec<PathBuf>), SeiError> {
+        match ws.kind {
+            CheckoutKind::TaskFolder => {
+                let members: Vec<Member> =
+                    serde_json::from_value(ws.repos.clone().unwrap_or(Value::Null))
+                        .map_err(|e| error(ErrorCode::Internal, e.to_string()))?;
+                Ok((
+                    true,
+                    members
+                        .into_iter()
+                        .map(|m| m.worktree_path.into())
+                        .collect(),
+                ))
+            }
+            CheckoutKind::Directory => Ok((false, vec![ws.root_path.clone().into()])),
+            CheckoutKind::Worktree | CheckoutKind::LocalCheckout => {
+                Ok((true, vec![ws.root_path.clone().into()]))
+            }
+        }
+    }
+
+    async fn snapshot(
+        &self,
+        ws: &WorkspaceView,
+        id: CheckpointId,
+    ) -> Result<(Refs, Option<Manifest>), SeiError> {
+        let (git, dirs) = Self::targets(ws)?;
+        if git {
+            let id = id.to_string();
+            let repos =
+                blocking(move || dirs.iter().map(|d| disk::capture(d, &id)).collect()).await?;
+            return Ok((Refs::Git { repos }, None));
+        }
+        let root = dirs.into_iter().next().unwrap_or_default();
+        let (store, handle) = (self.store.clone(), tokio::runtime::Handle::current());
+        let walk = root.clone();
+        let manifest = blocking(move || {
+            disk::manifest(&walk, |bytes| {
+                handle
+                    .block_on(store.put(&bytes))
+                    .map(hex)
+                    .map_err(|e| io::Error::other(e.message))
+            })
+        })
+        .await?;
+        let blob = self
+            .store
+            .put(
+                &serde_json::to_vec(&manifest)
+                    .map_err(|e| error(ErrorCode::Internal, e.to_string()))?,
+            )
+            .await?;
+        Ok((
+            Refs::FsCas {
+                root: root.to_string_lossy().into_owned(),
+                manifest_blob: hex(blob),
+                tree_digest: disk::manifest_digest(&manifest),
+            },
+            Some(manifest),
+        ))
+    }
+
+    async fn record(
+        &self,
+        ws: &WorkspaceView,
+        agent: AgentId,
+        kind: CheckpointKind,
+        turn_id: Option<String>,
+    ) -> Result<Checkpoint, SeiError> {
+        let id: CheckpointId = format!("cpk_{}", ulid::Ulid::generate())
+            .parse()
+            .map_err(|_| error(ErrorCode::Internal, "checkpoint id"))?;
+        let (refs, _) = self.snapshot(ws, id).await?;
+        let mut refs_json =
+            serde_json::to_value(refs).map_err(|e| error(ErrorCode::Internal, e.to_string()))?;
+        // Git refs and blob paths are this machine's; another host cannot restore from them.
+        refs_json["portable"] = false.into();
+        refs_json["host_id"] = self.host.to_string().into();
+        self.store
+            .record_checkpoint(NewCheckpoint {
+                id,
+                workspace_id: ws.workspace_id,
+                agent_id: agent,
+                turn_id,
+                kind,
+                refs_json,
+            })
+            .await
+    }
+
+    /// Snapshot a workspace for `agent`. A turn holds the checkout already; a manual snapshot
+    /// takes the same shared hold so it never overlaps a rollback.
+    pub async fn capture(
+        &self,
+        workspace: WorkspaceId,
+        agent: AgentId,
+        kind: CheckpointKind,
+        turn_id: Option<String>,
+    ) -> Result<Checkpoint, SeiError> {
+        let ws = self.store.workspace(workspace).await?;
+        let _hold = (kind == CheckpointKind::Manual)
+            .then(|| self.hold(ws.checkout_id))
+            .transpose()?;
+        self.record(&ws, agent, kind, turn_id).await
+    }
+
+    /// The baseline a series starts from, taken once before the agent's first turn here.
+    pub async fn baseline(&self, workspace: WorkspaceId, agent: AgentId) -> Result<(), SeiError> {
+        let started = self
+            .store
+            .checkpoints(workspace)
+            .await?
+            .iter()
+            .any(|c| c.agent_id == agent);
+        if !started {
+            self.capture(workspace, agent, CheckpointKind::Baseline, None)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn blob(&self, digest: &str) -> io::Result<Vec<u8>> {
+        self.store
+            .get(&unhex(digest)?)
+            .await
+            .map_err(|e| io::Error::other(e.message))?
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("blob {digest} is gone"))
+            })
+    }
+
+    async fn manifest(&self, refs: &Refs) -> Result<Manifest, SeiError> {
+        let Refs::FsCas { manifest_blob, .. } = refs else {
+            return Ok(Manifest::new());
+        };
+        let bytes = self.blob(manifest_blob).await.map_err(io_error)?;
+        serde_json::from_slice(&bytes).map_err(|e| error(ErrorCode::Internal, e.to_string()))
+    }
+
+    /// Write a manifest's files into `root` from the blob store.
+    async fn write(
+        &self,
+        root: PathBuf,
+        target: Manifest,
+        current: Manifest,
+    ) -> Result<(), SeiError> {
+        let (store, handle) = (self.store.clone(), tokio::runtime::Handle::current());
+        blocking(move || {
+            disk::write_manifest(&root, &target, &current, |digest| {
+                handle
+                    .block_on(store.get(&unhex(digest)?))
+                    .map_err(|e| io::Error::other(e.message))?
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, format!("blob {digest} is gone"))
+                    })
+            })
+        })
+        .await
+    }
+
+    /// Roll a workspace back to `target`. A protection snapshot of the current state is taken
+    /// first and recorded, so the rollback can itself be rolled back; the outcome, success or
+    /// not, is written on it and on the agent's timeline.
+    pub async fn rollback(&self, target: CheckpointId) -> Result<Value, SeiError> {
+        let goal = self.store.find_checkpoint(target).await?;
+        if goal.status != CheckpointStatus::Ready {
+            return Err(error(
+                ErrorCode::Conflict,
+                format!("checkpoint {target} is not ready"),
+            ));
+        }
+        let ws = self.store.workspace(goal.workspace_id).await?;
+        if ws.cleaned {
+            return Err(error(
+                ErrorCode::Conflict,
+                "the workspace's directory is gone",
+            ));
+        }
+        let _write = self.lock(ws.checkout_id).try_write_owned().map_err(|_| {
+            error(
+                ErrorCode::Conflict,
+                "another session is working in this checkout; roll back when its turn ends",
+            )
+        })?;
+        let (git, dirs) = Self::targets(&ws)?;
+        if git {
+            let check = dirs.clone();
+            let locked = blocking(move || {
+                check
+                    .iter()
+                    .map(|d| disk::index_locked(d))
+                    .collect::<io::Result<Vec<_>>>()
+            })
+            .await?;
+            if locked.contains(&true) {
+                return Err(error(
+                    ErrorCode::Conflict,
+                    "another Git command holds this checkout's index lock",
+                ));
+            }
+        }
+        let goal_refs = refs_of(&goal)?;
+        let earlier = self.store.checkpoints(ws.workspace_id).await?;
+        let last = earlier
+            .iter()
+            .filter(|c| c.agent_id == goal.agent_id)
+            .max_by_key(|c| c.ordinal)
+            .cloned();
+        let pre = self
+            .record(&ws, goal.agent_id, CheckpointKind::PreRollback, None)
+            .await?;
+        let pre_refs = refs_of(&pre)?;
+
+        let why = if dirs.len() > 1 {
+            Some("a workspace with several repositories is restored into a separate directory")
+        } else {
+            match last.as_ref().map(expected_state).transpose()? {
+                Some(expected) if expected == pre_refs.state() => None,
+                Some(_) => Some("the directory changed outside Sei since the last checkpoint"),
+                None => Some("Sei has no earlier checkpoint to tell whether the directory changed"),
+            }
+        };
+        let result = match why {
+            None => self.in_place(&goal_refs, &pre_refs, dirs[0].clone()).await.map(|()| {
+                json!({ "mode": "in_place", "state": goal_refs.state() })
+            }),
+            Some(reason) => self.isolated(&goal_refs, &pre).await.map(|dirs| {
+                json!({ "mode": "isolated", "reason": reason, "dirs": dirs, "state": pre_refs.state() })
+            }),
+        };
+        let mut outcome = match &result {
+            Ok(v) => v.clone(),
+            Err(e) => {
+                json!({ "mode": if why.is_none() { "in_place" } else { "isolated" }, "error": e.message })
+            }
+        };
+        outcome["checkpoint_id"] = target.to_string().into();
+        self.store.settle_rollback(pre.id, outcome.clone()).await?;
+        outcome["protection_checkpoint_id"] = pre.id.to_string().into();
+        match result {
+            Ok(_) => Ok(outcome),
+            Err(mut e) => {
+                e.details = Some(outcome);
+                Err(e)
+            }
+        }
+    }
+
+    async fn in_place(&self, goal: &Refs, pre: &Refs, root: PathBuf) -> Result<(), SeiError> {
+        match (goal, pre) {
+            (Refs::Git { repos: g }, Refs::Git { repos: p }) => {
+                let (g, p) = (g[0].clone(), p[0].clone());
+                blocking(move || {
+                    disk::restore_in_place(&g, &p).or_else(|e| {
+                        // Put the protection snapshot back over whatever the failure left.
+                        disk::restore_in_place(&p, &g)?;
+                        Err(e)
+                    })
+                })
+                .await
+            }
+            _ => {
+                let (target, current) = (self.manifest(goal).await?, self.manifest(pre).await?);
+                match self
+                    .write(root.clone(), target.clone(), current.clone())
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        self.write(root, current, target).await?;
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Restore into `restores/<protection id>/`. Any failure removes everything made there.
+    async fn isolated(&self, goal: &Refs, pre: &Checkpoint) -> Result<Vec<String>, SeiError> {
+        let base = self.home.join("restores").join(pre.id.to_string());
+        match goal {
+            Refs::Git { repos } => {
+                let (repos, base) = (repos.clone(), base.clone());
+                blocking(move || {
+                    let mut made: Vec<(PathBuf, PathBuf)> = Vec::new();
+                    for (i, snap) in repos.iter().enumerate() {
+                        let name = Path::new(&snap.repo_path).file_name().map_or_else(
+                            || format!("repo-{i}"),
+                            |n| n.to_string_lossy().into_owned(),
+                        );
+                        let dir = base.join(name);
+                        if let Err(e) = std::fs::create_dir_all(&base)
+                            .and_then(|()| disk::restore_isolated(snap, &dir))
+                        {
+                            for (repo, dir) in made.iter().rev() {
+                                disk::remove_isolated(repo, dir);
+                            }
+                            let _ = std::fs::remove_dir_all(&base);
+                            return Err(io::Error::new(
+                                e.kind(),
+                                format!("{}: {e}", snap.repo_path),
+                            ));
+                        }
+                        made.push((snap.repo_path.clone().into(), dir));
+                    }
+                    Ok(made
+                        .into_iter()
+                        .map(|(_, d)| d.to_string_lossy().into_owned())
+                        .collect())
+                })
+                .await
+            }
+            Refs::FsCas { .. } => {
+                let target = self.manifest(goal).await?;
+                let dir = base.join("files");
+                std::fs::create_dir_all(&dir).map_err(io_error)?;
+                if let Err(e) = self.write(dir.clone(), target, Manifest::new()).await {
+                    let _ = std::fs::remove_dir_all(&base);
+                    return Err(e);
+                }
+                Ok(vec![dir.to_string_lossy().into_owned()])
+            }
+        }
+    }
+}

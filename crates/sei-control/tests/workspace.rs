@@ -648,3 +648,489 @@ impl View for Space {
         self.store.workspace(id).await.unwrap().triage_status
     }
 }
+
+// ---- Checkpoints ----
+
+use sei_control::checkpoint::Checkpoints;
+use sei_store::{CheckpointStore, WorkspaceStore};
+use sei_types::{
+    id::{AgentId, CheckpointId, WorkspaceId},
+    schema::CheckpointKind,
+};
+
+impl Space {
+    fn checkpoints(&self) -> Checkpoints {
+        Checkpoints::new(
+            self.home.clone(),
+            self.store.clone(),
+            "hst_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+        )
+    }
+
+    /// A Bot bound to the checkout, by its ID.
+    fn agent(&self, checkout: &str) -> AgentId {
+        self.own(checkout);
+        let db = rusqlite::Connection::open(self.home.join("sei.db")).unwrap();
+        db.query_row(
+            "SELECT id FROM agents WHERE checkout_id=? ORDER BY rowid DESC LIMIT 1",
+            [checkout],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+        .parse()
+        .unwrap()
+    }
+
+    async fn workspace(
+        &self,
+        project: ProjectId,
+        kind: CheckoutKind,
+        key: &str,
+    ) -> (WorkspaceId, PathBuf, AgentId) {
+        let opened = self
+            .workspaces
+            .create(
+                &StoreCaller::Host,
+                project,
+                None,
+                kind,
+                None,
+                vec![],
+                key.into(),
+            )
+            .await
+            .unwrap();
+        let agent = self.agent(&opened.workspace.checkout_id.to_string());
+        (
+            opened.workspace.workspace_id,
+            PathBuf::from(&opened.workspace.root_path),
+            agent,
+        )
+    }
+}
+
+/// Everything a user can see of their repository's state.
+fn observable(root: &Path) -> (String, String, String, Vec<u8>, String) {
+    (
+        git(root, &["status", "--porcelain=v1", "-uall"]),
+        git(root, &["diff", "--cached"]),
+        git(root, &["rev-parse", "HEAD"]),
+        fs::read(root.join(".git/index")).unwrap(),
+        git(
+            root,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/heads",
+                "refs/tags",
+                "refs/remotes",
+            ],
+        ),
+    )
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap()
+}
+
+#[tokio::test]
+async fn checkpoint_capture_leaves_user_git_index_and_status_untouched() {
+    let s = space();
+    let root = repo(&s.dir, "app", &[("a.txt", "a"), ("b.txt", "b")]);
+    let project = s.project(&root, "app").await;
+    let (ws, _, agent) = s.workspace(project, CheckoutKind::LocalCheckout, "k").await;
+    // A partly staged change, an unstaged one and an untracked file.
+    fs::write(root.join("a.txt"), "staged").unwrap();
+    git(&root, &["add", "a.txt"]);
+    fs::write(root.join("a.txt"), "staged then edited").unwrap();
+    fs::write(root.join("b.txt"), "unstaged").unwrap();
+    fs::write(root.join("new.txt"), "untracked").unwrap();
+    let before = observable(&root);
+
+    let cp = s
+        .checkpoints()
+        .capture(ws, agent, CheckpointKind::Manual, None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        observable(&root),
+        before,
+        "status, staged diff, HEAD, index bytes and branches"
+    );
+    // The snapshot holds the work tree as it was, untracked file included.
+    let commit = cp.refs_json["repos"][0]["commit"].as_str().unwrap();
+    assert_eq!(
+        git(&root, &["show", &format!("{commit}:a.txt")]),
+        "staged then edited"
+    );
+    assert_eq!(
+        git(&root, &["show", &format!("{commit}:new.txt")]),
+        "untracked"
+    );
+    assert_eq!(
+        git(
+            &root,
+            &["rev-parse", &format!("refs/sei/checkpoints/{}", cp.id)]
+        ),
+        commit
+    );
+    let left: Vec<_> = fs::read_dir(root.join(".git"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("sei-checkpoint-")
+        })
+        .collect();
+    assert!(left.is_empty(), "the private index is removed");
+}
+
+#[tokio::test]
+async fn three_turn_rollback_creates_pre_rollback_and_is_itself_undoable() {
+    let s = space();
+    let root = repo(&s.dir, "app", &[("a.txt", "0")]);
+    let project = s.project(&root, "app").await;
+    let (ws, wt, agent) = s.workspace(project, CheckoutKind::Worktree, "k").await;
+    let cps = s.checkpoints();
+    cps.baseline(ws, agent).await.unwrap();
+    let mut turns = Vec::new();
+    for (n, extra) in [(1, "one.txt"), (2, "two.txt"), (3, "three.txt")] {
+        fs::write(wt.join("a.txt"), n.to_string()).unwrap();
+        fs::write(wt.join(extra), "x").unwrap();
+        turns.push(
+            cps.capture(ws, agent, CheckpointKind::TurnEnd, Some(format!("t{n}")))
+                .await
+                .unwrap(),
+        );
+    }
+    let head = git(&wt, &["rev-parse", "HEAD"]);
+
+    let back = cps.rollback(turns[1].id).await.unwrap();
+    assert_eq!(back["mode"], "in_place", "{back}");
+    assert_eq!(read(&wt.join("a.txt")), "2");
+    assert!(wt.join("two.txt").exists());
+    assert!(!wt.join("three.txt").exists(), "turn 3's new file is gone");
+    assert_eq!(
+        git(&wt, &["rev-parse", "HEAD"]),
+        head,
+        "history is not rewritten"
+    );
+
+    let pre: CheckpointId = back["protection_checkpoint_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let protection = s.store.find_checkpoint(pre).await.unwrap();
+    assert_eq!(protection.kind, CheckpointKind::PreRollback);
+    assert_eq!(protection.ordinal, 5, "after the baseline and three turns");
+    assert_eq!(
+        protection.refs_json["rollback"]["checkpoint_id"],
+        turns[1].id.to_string()
+    );
+
+    // The rollback is itself undoable: back to turn 3, in place.
+    let undo = cps.rollback(pre).await.unwrap();
+    assert_eq!(undo["mode"], "in_place", "{undo}");
+    assert_eq!(read(&wt.join("a.txt")), "3");
+    assert!(wt.join("three.txt").exists());
+
+    // Both rollbacks are on the agent's timeline.
+    let db = rusqlite::Connection::open(s.home.join("sei.db")).unwrap();
+    let facts: i64 = db
+        .query_row(
+            "SELECT count(*) FROM timeline_events e JOIN agents a ON a.head_segment_id=e.segment_id
+             WHERE a.id=? AND e.kind='checkpoint'",
+            [agent.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(facts, 2);
+}
+
+#[tokio::test]
+async fn rollback_preserves_gitignored_build_artifacts_while_cleaning_new_tracked_files() {
+    let s = space();
+    let root = repo(
+        &s.dir,
+        "app",
+        &[
+            ("src/main.rs", "fn main() {}"),
+            (".gitignore", "target/\nnode_modules/\n"),
+        ],
+    );
+    let project = s.project(&root, "app").await;
+    let (ws, wt, agent) = s.workspace(project, CheckoutKind::Worktree, "k").await;
+    let cps = s.checkpoints();
+    cps.baseline(ws, agent).await.unwrap();
+    let base = s.store.checkpoints(ws).await.unwrap()[0].id;
+
+    fs::create_dir_all(wt.join("src/gen")).unwrap();
+    fs::write(wt.join("src/gen/new.rs"), "// new").unwrap();
+    git(&wt, &["add", "src/gen/new.rs"]);
+    fs::write(wt.join("src/main.rs"), "fn main() { changed() }").unwrap();
+    for built in ["target/debug/app", "node_modules/pkg/index.js"] {
+        fs::create_dir_all(wt.join(built).parent().unwrap()).unwrap();
+        fs::write(wt.join(built), "built").unwrap();
+    }
+    cps.capture(ws, agent, CheckpointKind::TurnEnd, None)
+        .await
+        .unwrap();
+    let staged = git(&wt, &["diff", "--cached", "--name-only"]);
+
+    let back = cps.rollback(base).await.unwrap();
+    assert_eq!(back["mode"], "in_place", "{back}");
+    assert!(
+        !wt.join("src/gen/new.rs").exists(),
+        "new source file removed"
+    );
+    assert!(
+        !wt.join("src/gen").exists(),
+        "and the directory it left empty"
+    );
+    assert_eq!(read(&wt.join("src/main.rs")), "fn main() {}");
+    assert_eq!(
+        read(&wt.join("target/debug/app")),
+        "built",
+        "ignored build output kept"
+    );
+    assert_eq!(read(&wt.join("node_modules/pkg/index.js")), "built");
+    assert_eq!(
+        git(&wt, &["diff", "--cached", "--name-only"]),
+        staged,
+        "the user's staging area is untouched"
+    );
+}
+
+#[tokio::test]
+async fn multi_repo_rollback_recovers_atomically_if_second_repo_fails() {
+    let s = space();
+    let api = repo(&s.dir, "api", &[("a", "a0")]);
+    let web = repo(&s.dir, "web", &[("b", "b0")]);
+    let lead = s.project(&api, "api").await;
+    let second = s.project(&web, "web").await;
+    let opened = s
+        .workspaces
+        .create(
+            &StoreCaller::Host,
+            lead,
+            None,
+            CheckoutKind::TaskFolder,
+            None,
+            vec![lead, second],
+            "k".into(),
+        )
+        .await
+        .unwrap();
+    let ws = opened.workspace.workspace_id;
+    let agent = s.agent(&opened.workspace.checkout_id.to_string());
+    let members: Vec<PathBuf> = opened
+        .workspace
+        .repos
+        .as_ref()
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| PathBuf::from(m["worktreePath"].as_str().unwrap()))
+        .collect();
+    let cps = s.checkpoints();
+    cps.baseline(ws, agent).await.unwrap();
+    let base = s.store.checkpoints(ws).await.unwrap()[0].clone();
+    fs::write(members[0].join("a"), "a1").unwrap();
+    fs::write(members[1].join("b"), "b1").unwrap();
+    cps.capture(ws, agent, CheckpointKind::TurnEnd, None)
+        .await
+        .unwrap();
+
+    // Several repositories always restore into a separate directory; the originals stay.
+    let ok = cps.rollback(base.id).await.unwrap();
+    assert_eq!(ok["mode"], "isolated", "{ok}");
+    let dirs: Vec<PathBuf> = ok["dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_str().unwrap().into())
+        .collect();
+    assert_eq!(read(&dirs[0].join("a")), "a0");
+    assert_eq!(read(&dirs[1].join("b")), "b0");
+    assert_eq!(read(&members[0].join("a")), "a1");
+    assert_eq!(read(&members[1].join("b")), "b1");
+
+    // The second repository loses the snapshot; the first one's restore is undone.
+    let lost = base.refs_json["repos"][1]["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let web_main = PathBuf::from(base.refs_json["repos"][1]["repoPath"].as_str().unwrap());
+    // The user discards the successful restore first, so nothing else holds the commit.
+    let api_main = PathBuf::from(base.refs_json["repos"][0]["repoPath"].as_str().unwrap());
+    git(
+        &api_main,
+        &["worktree", "remove", "--force", &dirs[0].to_string_lossy()],
+    );
+    git(
+        &web_main,
+        &["worktree", "remove", "--force", &dirs[1].to_string_lossy()],
+    );
+    git(
+        &web_main,
+        &[
+            "update-ref",
+            "-d",
+            &format!("refs/sei/checkpoints/{}", base.id),
+        ],
+    );
+    git(&web_main, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&web_main, &["gc", "-q", "--prune=now"]);
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&web_main)
+            .args(["cat-file", "-e", &lost])
+            .status()
+            .unwrap()
+            .code()
+            != Some(0)
+    );
+    let before: Vec<_> = members.iter().map(|m| observable_worktree(m)).collect();
+
+    let e = cps.rollback(base.id).await.unwrap_err();
+    assert!(
+        e.message.contains("web"),
+        "names the failing repository: {}",
+        e.message
+    );
+    let details = e.details.unwrap();
+    let pre: CheckpointId = details["protection_checkpoint_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        !s.home.join("restores").join(pre.to_string()).exists(),
+        "nothing left of the attempt"
+    );
+    let after: Vec<_> = members.iter().map(|m| observable_worktree(m)).collect();
+    assert_eq!(after, before, "each original repository is unchanged");
+    let receipt = s.store.find_checkpoint(pre).await.unwrap();
+    assert!(
+        receipt.refs_json["rollback"]["error"].is_string(),
+        "the failure is recorded"
+    );
+    for m in &members {
+        let list = git(m, &["worktree", "list"]);
+        assert!(!list.contains(&pre.to_string()), "{list}");
+    }
+}
+
+fn observable_worktree(root: &Path) -> (String, String, String) {
+    (
+        git(root, &["status", "--porcelain=v1", "-uall"]),
+        git(root, &["rev-parse", "HEAD"]),
+        fs::read_dir(root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
+            .map(|e| read(&e.path()))
+            .collect(),
+    )
+}
+
+#[tokio::test]
+async fn rollback_rejects_when_another_session_holds_checkout_mutation_lock() {
+    let s = space();
+    let root = repo(&s.dir, "app", &[("a.txt", "0")]);
+    let project = s.project(&root, "app").await;
+    let (ws, wt, agent) = s.workspace(project, CheckoutKind::LocalCheckout, "k").await;
+    let cps = s.checkpoints();
+    cps.baseline(ws, agent).await.unwrap();
+    let base = s.store.checkpoints(ws).await.unwrap()[0].id;
+    fs::write(wt.join("a.txt"), "1").unwrap();
+    cps.capture(ws, agent, CheckpointKind::TurnEnd, None)
+        .await
+        .unwrap();
+    let checkout = s.store.workspace(ws).await.unwrap().checkout_id;
+
+    // Another Session's turn holds the shared checkout.
+    let turn = cps.hold(checkout).unwrap();
+    let e = cps.rollback(base).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::Conflict, "{}", e.message);
+    assert_eq!(read(&wt.join("a.txt")), "1");
+    drop(turn);
+
+    // A Git command outside Sei holds the index.
+    fs::write(root.join(".git/index.lock"), "").unwrap();
+    let e = cps.rollback(base).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::Conflict, "{}", e.message);
+    fs::remove_file(root.join(".git/index.lock")).unwrap();
+
+    // Neither refusal took a protection snapshot or touched the files.
+    assert_eq!(s.store.checkpoints(ws).await.unwrap().len(), 2);
+    assert_eq!(read(&wt.join("a.txt")), "1");
+    assert_eq!(cps.rollback(base).await.unwrap()["mode"], "in_place");
+    assert_eq!(read(&wt.join("a.txt")), "0");
+}
+
+#[tokio::test]
+async fn plain_directory_rolls_back_by_manifest_and_isolates_outside_changes() {
+    let s = space();
+    let root = s.dir.join("notes");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("sub/a.md"), "a0").unwrap();
+    std::os::unix::fs::symlink("sub/a.md", root.join("link")).unwrap();
+    let project = s
+        .store
+        .register_project(
+            &StoreCaller::Host,
+            &ProjectRegistration {
+                idempotency_key: "notes".into(),
+                canonical_key: "dir:test/notes".into(),
+                kind: ProjectKind::Folder,
+                title: "notes".into(),
+                root_path: root.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap()
+        .project_id;
+    let (ws, _, agent) = s.workspace(project, CheckoutKind::Directory, "k").await;
+    let cps = s.checkpoints();
+    cps.baseline(ws, agent).await.unwrap();
+    let base = s.store.checkpoints(ws).await.unwrap()[0].clone();
+    assert_eq!(base.refs_json["kind"], "fs_cas");
+
+    fs::write(root.join("sub/a.md"), "a1").unwrap();
+    fs::write(root.join("new.md"), "n").unwrap();
+    cps.capture(ws, agent, CheckpointKind::TurnEnd, None)
+        .await
+        .unwrap();
+    let back = cps.rollback(base.id).await.unwrap();
+    assert_eq!(back["mode"], "in_place", "{back}");
+    assert_eq!(read(&root.join("sub/a.md")), "a0");
+    assert!(!root.join("new.md").exists());
+    assert_eq!(
+        fs::read_link(root.join("link")).unwrap(),
+        Path::new("sub/a.md")
+    );
+
+    // An edit Sei never saw: restore beside the directory, not over it.
+    fs::write(root.join("sub/a.md"), "edited by hand").unwrap();
+    let side = cps.rollback(base.id).await.unwrap();
+    assert_eq!(side["mode"], "isolated", "{side}");
+    assert_eq!(read(&root.join("sub/a.md")), "edited by hand");
+    let dir = PathBuf::from(side["dirs"][0].as_str().unwrap());
+    assert_eq!(read(&dir.join("sub/a.md")), "a0");
+
+    // A link out of the directory is refused, and nothing is recorded.
+    std::os::unix::fs::symlink("../../etc/passwd", root.join("sub/out")).unwrap();
+    let count = s.store.checkpoints(ws).await.unwrap().len();
+    let e = cps
+        .capture(ws, agent, CheckpointKind::Manual, None)
+        .await
+        .unwrap_err();
+    assert!(e.message.contains("outside"), "{}", e.message);
+    assert_eq!(s.store.checkpoints(ws).await.unwrap().len(), count);
+}

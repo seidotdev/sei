@@ -39,6 +39,11 @@ enum Command_ {
         #[command(subcommand)]
         action: Workspace,
     },
+    /// List, take and roll back to snapshots of a workspace's code.
+    Checkpoint {
+        #[command(subcommand)]
+        action: Checkpoint,
+    },
     /// Delegate one Codex turn to a new Session of a project's coordinator and print the result.
     /// Exits 3 when Codex asks for something not authorized, since nobody can approve it here.
     Exec {
@@ -122,6 +127,22 @@ enum Workspace {
 }
 
 #[derive(Subcommand)]
+enum Checkpoint {
+    /// A workspace's snapshots, oldest first.
+    List { workspace_id: String },
+    /// Take a snapshot now.
+    Create {
+        workspace_id: String,
+        /// The agent whose series it joins. Defaults to the last one that worked here.
+        #[arg(long = "agent")]
+        agent_id: Option<String>,
+    },
+    /// Put the code back as it was. The current state is saved first, so this can be undone;
+    /// with several repositories or changes made outside Sei, it restores into a new directory.
+    Rollback { checkpoint_id: String },
+}
+
+#[derive(Subcommand)]
 enum Project {
     /// Register a folder or repository and create its Project Coordinator.
     Add { path: PathBuf },
@@ -201,6 +222,25 @@ fn main() -> ExitCode {
             Command_::Daemon { action } => action,
             Command_::Project { action } => return project(&home, action).await.map_err(fail),
             Command_::Workspace { action } => return workspace(&home, action).await.map_err(fail),
+            Command_::Checkpoint { action } => {
+                let (method, params) = match action {
+                    Checkpoint::List { workspace_id } => {
+                        ("checkpoint.list", json!({ "workspace_id": workspace_id }))
+                    }
+                    Checkpoint::Create {
+                        workspace_id,
+                        agent_id,
+                    } => (
+                        "checkpoint.create",
+                        json!({ "workspace_id": workspace_id, "agent_id": agent_id }),
+                    ),
+                    Checkpoint::Rollback { checkpoint_id } => (
+                        "checkpoint.rollback",
+                        json!({ "checkpoint_id": checkpoint_id }),
+                    ),
+                };
+                return send(&home, method, params, None).await.map_err(fail);
+            }
             Command_::Exec {
                 project,
                 workspace,

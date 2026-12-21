@@ -73,6 +73,22 @@ A link inside one of those files may point elsewhere in the project. Sei refuses
 
 Archiving never deletes your own folder, even with `--force`. A worktree Sei created is deleted only when no other workspace uses it, an agent or task worked in it, and it holds nothing unsaved. If it has uncommitted files or commits that exist nowhere else, archiving stops and lists them; `--force` deletes anyway after you have reviewed that list. A worktree whose origin Sei cannot confirm is kept on disk and listed for you to handle. Every cleanup records who asked for it and why.
 
+## Checkpoints
+
+| Command | Description |
+|---|---|
+| `sei checkpoint list <workspace-id>` | The workspace's snapshots, oldest first: a baseline before an agent's first turn there, one after each turn, the ones you take, and the protection snapshot taken before each rollback |
+| `sei checkpoint create <workspace-id> [--agent <agent-id>]` | Take a snapshot now. It joins the series of the agent that last worked there unless you name one |
+| `sei checkpoint rollback <checkpoint-id>` | Put the code back as it was at that snapshot |
+
+A snapshot covers tracked and untracked files and leaves out ignored ones. Taking one never changes your staging area, branch, commits or `git status`. A plain folder is snapshotted file by file into the Space's content store, without creating a `.git` folder; a link pointing out of the folder, or a device or socket file, is refused.
+
+Before a rollback, Sei snapshots what is there now. The rollback prints that snapshot's ID, so rolling back to it undoes the rollback. A single repository or folder that is still as Sei last recorded it is restored in place: files added since the snapshot are deleted, changed ones are written back, and ignored files such as `target/` or `node_modules/` stay. Your staging area, branch and commits are not touched. Restoring never runs anything again and cannot undo what already left the machine, such as a push or a sent message.
+
+Sei restores into a new directory under the Space's `restores/` folder instead, and leaves your files as they are, when the workspace spans several repositories, when the files changed outside Sei since the last snapshot, or when there is no earlier snapshot to compare with. If any repository fails, everything made for that attempt is removed and the originals stay as they were. Either way the outcome is recorded on the protection snapshot and on the agent's timeline.
+
+A rollback is refused while any session's turn is running in the same checkout, or while another Git command holds the repository's index lock; a turn cannot start while a rollback is under way.
+
 ## Agents
 
 | Command | Description |

@@ -4,6 +4,7 @@ mod cold;
 mod diary;
 mod dispatch;
 pub use diary::DiaryCursor;
+mod checkpoints;
 mod group_commit;
 mod maintenance;
 mod migrate;

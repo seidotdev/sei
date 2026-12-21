@@ -1,0 +1,363 @@
+//! Workspace snapshots on disk. A Git snapshot is a commit built in a private index and kept
+//! alive by a `refs/sei/checkpoints/*` ref, so the user's index, status, branch and history never
+//! change. A plain directory is a manifest of regular files and in-tree links; its bytes live in
+//! the Space's blob store, which the caller owns.
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    fs, io,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Component, Path, PathBuf},
+};
+
+/// `git -C dir args` with the base environment plus `extra`. Raw stdout, so `-z` paths survive.
+fn git(dir: &Path, extra: &[(&str, &OsString)], args: &[&str]) -> io::Result<Vec<u8>> {
+    let out = std::process::Command::new("git")
+        .env_clear()
+        .envs(crate::process::base_env())
+        .envs(extra.iter().map(|(k, v)| (k, v)))
+        // A snapshot commit needs an identity even where the user configured none.
+        .args([
+            "-c",
+            "user.name=Sei",
+            "-c",
+            "user.email=checkpoint@sei.invalid",
+        ])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(out.stdout)
+}
+
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8_lossy(&bytes).trim().to_owned()
+}
+
+/// A private index file in the repository's Git directory, removed when dropped.
+struct ScratchIndex(OsString);
+
+impl ScratchIndex {
+    fn new(repo: &Path) -> io::Result<Self> {
+        let name = format!("sei-checkpoint-{}.index", ulid::Ulid::generate());
+        let path = text(git(
+            repo,
+            &[],
+            &["rev-parse", "--path-format=absolute", "--git-path", &name],
+        )?);
+        Ok(Self(path.into()))
+    }
+    fn env(&self) -> [(&'static str, &OsString); 1] {
+        [("GIT_INDEX_FILE", &self.0)]
+    }
+}
+
+impl Drop for ScratchIndex {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// One repository's snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSnapshot {
+    pub repo_path: String,
+    pub commit: String,
+    pub tree: String,
+    /// The branch commit the snapshot was taken on, `None` before the first commit.
+    pub head: Option<String>,
+}
+
+/// The repository root containing `dir`.
+pub fn toplevel(dir: &Path) -> io::Result<PathBuf> {
+    Ok(text(git(dir, &[], &["rev-parse", "--show-toplevel"])?).into())
+}
+
+/// True while another Git process holds the user's index lock.
+pub fn index_locked(repo: &Path) -> io::Result<bool> {
+    let lock = text(git(
+        repo,
+        &[],
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "index.lock",
+        ],
+    )?);
+    Ok(Path::new(&lock).exists())
+}
+
+/// Snapshot the work tree, tracked and untracked files alike, minus ignored ones, and pin it
+/// under `refs/sei/checkpoints/<id>`.
+// shortcut: hashes every changed and untracked file on each capture; keep the scratch index
+// between captures (as t3code does) when large trees make this slow.
+pub fn capture(repo: &Path, id: &str) -> io::Result<GitSnapshot> {
+    let root = toplevel(repo)?;
+    let head = git(
+        &root,
+        &[],
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    )
+    .ok()
+    .map(text)
+    .filter(|h| !h.is_empty());
+    let index = ScratchIndex::new(&root)?;
+    match &head {
+        Some(h) => git(&root, &index.env(), &["read-tree", h])?,
+        None => git(&root, &index.env(), &["read-tree", "--empty"])?,
+    };
+    git(&root, &index.env(), &["add", "-A", "--", "."])?;
+    let tree = text(git(&root, &index.env(), &["write-tree"])?);
+    let message = format!("sei checkpoint {id}");
+    let mut args = vec!["commit-tree", tree.as_str(), "-m", message.as_str()];
+    if let Some(h) = &head {
+        args.extend(["-p", h.as_str()]);
+    }
+    let commit = text(git(&root, &[], &args)?);
+    git(
+        &root,
+        &[],
+        &["update-ref", &format!("refs/sei/checkpoints/{id}"), &commit],
+    )?;
+    Ok(GitSnapshot {
+        repo_path: root.to_string_lossy().into_owned(),
+        commit,
+        tree,
+        head,
+    })
+}
+
+/// Files a snapshot holds, by path relative to the repository root.
+fn files(root: &Path, commit: &str) -> io::Result<BTreeSet<Vec<u8>>> {
+    let out = git(root, &[], &["ls-tree", "-r", "-z", "--name-only", commit])?;
+    Ok(out
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+/// True when the commit is still in the repository.
+pub fn present(repo: &Path, commit: &str) -> bool {
+    git(
+        repo,
+        &[],
+        &["cat-file", "-e", &format!("{commit}^{{commit}}")],
+    )
+    .is_ok()
+}
+
+/// Put `target` back in place over a tree whose state is `current`. Files `target` lacks are
+/// deleted, every file it holds is written back, and ignored files, the user's index and
+/// `HEAD` stay as they are.
+pub fn restore_in_place(target: &GitSnapshot, current: &GitSnapshot) -> io::Result<()> {
+    let root = Path::new(&current.repo_path);
+    if !present(root, &target.commit) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("snapshot {} is gone", target.commit),
+        ));
+    }
+    let keep = files(root, &target.commit)?;
+    for path in files(root, &current.commit)?.difference(&keep) {
+        use std::os::unix::ffi::OsStrExt;
+        let path = root.join(std::ffi::OsStr::from_bytes(path));
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        // Directories the deleted files leave empty go too, up to the root.
+        let mut dir = path.parent();
+        while let Some(d) = dir.filter(|d| *d != root) {
+            if fs::remove_dir(d).is_err() {
+                break;
+            }
+            dir = d.parent();
+        }
+    }
+    let index = ScratchIndex::new(root)?;
+    git(root, &index.env(), &["read-tree", &target.commit])?;
+    git(root, &index.env(), &["checkout-index", "-a", "-f"])?;
+    Ok(())
+}
+
+/// Check `target` out into a new detached worktree at `dir`, leaving the original alone.
+pub fn restore_isolated(target: &GitSnapshot, dir: &Path) -> io::Result<()> {
+    let repo = Path::new(&target.repo_path);
+    git(
+        repo,
+        &[],
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &dir.to_string_lossy(),
+            &target.commit,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Remove a worktree `restore_isolated` made.
+pub fn remove_isolated(repo: &Path, dir: &Path) {
+    let _ = git(
+        repo,
+        &[],
+        &["worktree", "remove", "--force", &dir.to_string_lossy()],
+    );
+}
+
+/// One entry of a plain directory's manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Entry {
+    File {
+        mode: u32,
+        size: u64,
+        digest: String,
+    },
+    Link {
+        target: String,
+    },
+}
+
+pub type Manifest = BTreeMap<String, Entry>;
+
+/// Limits on what a plain-directory snapshot reads.
+pub const MAX_ENTRIES: usize = 100_000;
+pub const MAX_BYTES: u64 = 1 << 30;
+
+fn refuse(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// True when a link's text, read from `at` inside the root, stays inside the root.
+fn stays_inside(at: &Path, target: &Path) -> bool {
+    if target.is_absolute() {
+        return false;
+    }
+    let mut depth = at.components().count() as i64 - 1;
+    for c in target.components() {
+        match c {
+            Component::ParentDir => depth -= 1,
+            Component::Normal(_) => depth += 1,
+            _ => {}
+        }
+        if depth < 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Walk a plain directory. `put` stores a file's bytes and returns their digest. Links that
+/// leave the directory, devices, sockets and FIFOs are refused, as are trees over the limits.
+pub fn manifest(
+    root: &Path,
+    mut put: impl FnMut(Vec<u8>) -> io::Result<String>,
+) -> io::Result<Manifest> {
+    let mut out = Manifest::new();
+    let mut bytes = 0u64;
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        for entry in fs::read_dir(root.join(&rel))? {
+            let entry = entry?;
+            let rel = rel.join(entry.file_name());
+            let name = rel
+                .to_str()
+                .ok_or_else(|| refuse(format!("{} is not UTF-8", rel.display())))?
+                .to_owned();
+            let kind = entry.file_type()?;
+            if out.len() >= MAX_ENTRIES {
+                return Err(refuse(format!("more than {MAX_ENTRIES} entries")));
+            }
+            if kind.is_dir() {
+                stack.push(rel);
+            } else if kind.is_symlink() {
+                let target = fs::read_link(root.join(&rel))?;
+                if !stays_inside(&rel, &target) {
+                    return Err(refuse(format!("{name} links outside the directory")));
+                }
+                let target = target.to_string_lossy().into_owned();
+                out.insert(name, Entry::Link { target });
+            } else if kind.is_file() {
+                let meta = entry.metadata()?;
+                bytes += meta.len();
+                if bytes > MAX_BYTES {
+                    return Err(refuse(format!("more than {MAX_BYTES} bytes")));
+                }
+                let digest = put(fs::read(root.join(&rel))?)?;
+                out.insert(
+                    name,
+                    Entry::File {
+                        mode: meta.permissions().mode() & 0o777,
+                        size: meta.len(),
+                        digest,
+                    },
+                );
+            } else {
+                return Err(refuse(format!(
+                    "{name} is not a regular file, directory or link"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A digest of the manifest itself, to tell whether a directory still matches it.
+pub fn manifest_digest(manifest: &Manifest) -> String {
+    use sha2::Digest;
+    format!(
+        "{:x}",
+        sha2::Sha256::digest(serde_json::to_vec(manifest).unwrap_or_default())
+    )
+}
+
+/// Write `target` into `root`: entries `current` has and `target` lacks are deleted, and every
+/// entry of `target` is written. `get` returns a file's bytes by digest.
+pub fn write_manifest(
+    root: &Path,
+    target: &Manifest,
+    current: &Manifest,
+    mut get: impl FnMut(&str) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    for name in current.keys().filter(|n| !target.contains_key(*n)) {
+        match fs::remove_file(root.join(name)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    for (name, entry) in target {
+        if current.get(name) == Some(entry) {
+            continue;
+        }
+        let path = root.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => fs::remove_dir_all(&path)?,
+            Ok(_) => fs::remove_file(&path)?,
+            Err(_) => {}
+        }
+        match entry {
+            Entry::Link { target } => symlink(target, &path)?,
+            Entry::File { mode, digest, .. } => {
+                fs::write(&path, get(digest)?)?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(*mode))?;
+            }
+        }
+    }
+    Ok(())
+}

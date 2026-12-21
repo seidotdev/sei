@@ -1,7 +1,7 @@
 //! One daemon per Space directory: it holds the store's single-writer lock, publishes the
 //! local endpoint and stays up while any keep-alive condition holds.
 use sei_link::{frame, local::PROTOCOL_VERSION, uds};
-use sei_store::{ProjectStore, SessionStore, WorkspaceStore, sqlite::StorePool};
+use sei_store::{CheckpointStore, ProjectStore, SessionStore, WorkspaceStore, sqlite::StorePool};
 use sei_types::{
     envelope::{Envelope, Flag, Reply},
     error::{ErrorCode, SeiError},
@@ -80,6 +80,7 @@ struct Shared {
     /// Serializes read-modify-write of the approval file.
     trust: tokio::sync::Mutex<()>,
     workspaces: crate::workspace::Workspaces,
+    checkpoints: crate::checkpoint::Checkpoints,
     workers: crate::worker::Workers,
     /// Delegated turns, which outlive the request that started them until they are settled.
     turns: Mutex<tokio::task::JoinSet<()>>,
@@ -138,6 +139,11 @@ pub async fn run(
         host: space.host_id,
         trust: tokio::sync::Mutex::new(()),
         workspaces: crate::workspace::Workspaces::new(home.clone(), store.clone()),
+        checkpoints: crate::checkpoint::Checkpoints::new(
+            home.clone(),
+            store.clone(),
+            space.host_id,
+        ),
         workers: crate::worker::Workers::default(),
         turns: Mutex::default(),
         live: crate::live::Registry::default(),
@@ -371,6 +377,8 @@ struct Launch {
     session: sei_types::store::DelegatedSession,
     activity: Value,
     env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    /// The turn's share of the checkout lock; a rollback waits for every turn to release it.
+    hold: crate::checkpoint::TurnHold,
 }
 
 /// Start the turn in its own task. It holds a keep-alive slot until it is settled, and it
@@ -394,7 +402,19 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
         session,
         activity,
         env,
+        hold,
     } = launch;
+    // A series starts with a snapshot before the agent's first change here.
+    if let Err(e) = shared
+        .checkpoints
+        .baseline(session.workspace_id, session.session_id)
+        .await
+    {
+        eprintln!(
+            "sei: no baseline checkpoint for {}: {}",
+            session.workspace_id, e.message
+        );
+    }
     let mut host = crate::worker::TurnHost::new(&shared.store, &session, turn.clone());
     let report = crate::worker::run(
         activity,
@@ -411,6 +431,22 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
         .store
         .finish_session(&session, settlement.clone())
         .await;
+    if let Err(e) = shared
+        .checkpoints
+        .capture(
+            session.workspace_id,
+            session.session_id,
+            sei_types::schema::CheckpointKind::TurnEnd,
+            settlement.turn_id.clone(),
+        )
+        .await
+    {
+        eprintln!(
+            "sei: no checkpoint after the turn in {}: {}",
+            session.workspace_id, e.message
+        );
+    }
+    drop(hold);
     let result = match (finished, report) {
         (Err(e), _) | (_, Err(e)) => Err(e),
         (Ok(()), Ok(_)) if lost => Err(error(ErrorCode::Internal, &settlement.reason)),
@@ -657,6 +693,48 @@ async fn handle(
                 .await?;
             serde_json::to_value(archived).map_err(internal)
         }
+        "checkpoint.list" => {
+            let list = shared.store.checkpoints(workspace_id(params)?).await?;
+            serde_json::to_value(list).map_err(internal)
+        }
+        "checkpoint.create" => {
+            let workspace = workspace_id(params)?;
+            let agent = match params["agent_id"].as_str() {
+                Some(a) => a
+                    .parse()
+                    .map_err(|_| error(ErrorCode::InvalidParams, "agent_id is not an agent ID"))?,
+                // The agent whose series the workspace last added to.
+                None => shared
+                    .store
+                    .checkpoints(workspace)
+                    .await?
+                    .last()
+                    .map(|c| c.agent_id)
+                    .ok_or_else(|| {
+                        error(
+                            ErrorCode::InvalidParams,
+                            "no agent has worked here yet; pass --agent",
+                        )
+                    })?,
+            };
+            let made = shared
+                .checkpoints
+                .capture(
+                    workspace,
+                    agent,
+                    sei_types::schema::CheckpointKind::Manual,
+                    None,
+                )
+                .await?;
+            serde_json::to_value(made).map_err(internal)
+        }
+        "checkpoint.rollback" => {
+            let id = params["checkpoint_id"]
+                .as_str()
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(|| error(ErrorCode::InvalidParams, "checkpoint_id is required"))?;
+            shared.checkpoints.rollback(id).await
+        }
         _ => Err(error(ErrorCode::InvalidParams, "unknown method")),
     }
 }
@@ -722,6 +800,7 @@ async fn launch(
     cwd: &str,
     prompt: &str,
     requested: &[String],
+    hold: crate::checkpoint::TurnHold,
 ) -> Result<Launch, SeiError> {
     // Read after acceptance: the turn's `message.user` is already on the stream.
     let head = shared.store.stream_head(session.session_id).await?;
@@ -743,6 +822,7 @@ async fn launch(
         session,
         activity,
         env,
+        hold,
     })
 }
 
@@ -796,6 +876,8 @@ async fn accept_exec(
                 .workspace
         }
     };
+    // Refused while a rollback is changing the checkout, before the input is accepted.
+    let hold = shared.checkpoints.hold(workspace.checkout_id)?;
     let session = shared
         .store
         .delegate_session(
@@ -815,7 +897,15 @@ async fn accept_exec(
         // A retry never runs or sends anything again; the original outcome is where it ran.
         return Ok((result, None));
     }
-    let launch = launch(shared, session, &workspace.root_path, prompt, &requested).await?;
+    let launch = launch(
+        shared,
+        session,
+        &workspace.root_path,
+        prompt,
+        &requested,
+        hold,
+    )
+    .await?;
     Ok((result, Some(launch)))
 }
 
@@ -845,6 +935,7 @@ async fn accept_resume(
         )
         .await?;
     let (requested, redactor) = approved_env(shared, project, params).await?;
+    let hold = shared.checkpoints.hold(workspace.checkout_id)?;
     // Resuming only to watch is `attach`; a resumed turn always has something to send.
     let prompt = params["prompt"]
         .as_str()
@@ -875,7 +966,15 @@ async fn accept_resume(
     if !session.fresh {
         return Ok((result, None));
     }
-    let launch = launch(shared, session, &workspace.root_path, prompt, &requested).await?;
+    let launch = launch(
+        shared,
+        session,
+        &workspace.root_path,
+        prompt,
+        &requested,
+        hold,
+    )
+    .await?;
     Ok((result, Some(launch)))
 }
 

@@ -705,3 +705,37 @@ pub trait MirrorStore {
         time_zone: &str,
     ) -> StoreResult<()>;
 }
+
+/// A workspace snapshot to record. `refs_json` is the disk side's description of it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewCheckpoint {
+    pub id: crate::id::CheckpointId,
+    pub workspace_id: crate::id::WorkspaceId,
+    pub agent_id: AgentId,
+    pub turn_id: Option<String>,
+    pub kind: crate::schema::CheckpointKind,
+    pub refs_json: Value,
+}
+
+/// Snapshots of a workspace's code, one numbered series per workspace and agent.
+pub trait CheckpointStore {
+    /// Record a snapshot as the next in its series, after the one before it.
+    async fn record_checkpoint(&self, new: NewCheckpoint)
+    -> StoreResult<crate::schema::Checkpoint>;
+    async fn find_checkpoint(
+        &self,
+        id: crate::id::CheckpointId,
+    ) -> StoreResult<crate::schema::Checkpoint>;
+    /// A workspace's snapshots, oldest first.
+    async fn checkpoints(
+        &self,
+        workspace: crate::id::WorkspaceId,
+    ) -> StoreResult<Vec<crate::schema::Checkpoint>>;
+    /// Record how a rollback ended on its protection snapshot, and a `checkpoint` fact on the
+    /// agent's timeline in the same transaction.
+    async fn settle_rollback(
+        &self,
+        protection: crate::id::CheckpointId,
+        outcome: Value,
+    ) -> StoreResult<()>;
+}
