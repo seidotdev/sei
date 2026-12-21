@@ -137,6 +137,15 @@ pub(super) fn decode(row: &Row<'_>) -> Result<ReadEvent> {
                         return Err(StoreError::Reconcile);
                     }
                     serde_json::to_value(stored.observation)?
+                } else if version == sei_types::schema::RETRY_INTENT_VERSION
+                    && row.get::<_, String>("kind")? == "execution.observed"
+                {
+                    let stored = super::retry::StoredRetry::decode(
+                        &json,
+                        &row.get::<_, String>("content_sha256")?,
+                        &row.get::<_, String>("id")?,
+                    )?;
+                    serde_json::to_value(stored.intent)?
                 } else if version != 1 {
                     serde_json::from_str(&json)?
                 } else {

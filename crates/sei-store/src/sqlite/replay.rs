@@ -221,7 +221,26 @@ impl OperationProof<'_> {
         if agent != self.op.expected.agent_id.to_string() || kind != fact_kind(self.op.kind) {
             return Err(StoreError::KeyConflict);
         }
-        let proof: StoredProof = if self.op.kind == OperationKind::Dispatch {
+        let proof: StoredProof = if self.op.kind == OperationKind::RetryDispatch {
+            if version != sei_types::schema::RETRY_INTENT_VERSION {
+                return Err(StoreError::Reconcile);
+            }
+            let stored = super::retry::StoredRetry::decode(&json, &hash, &self.op.id.to_string())?;
+            if stored.store_operation.request_sha256 == self.digest {
+                let [StorageWrite::Request(_), StorageWrite::RetryDispatch(req)] = batch else {
+                    return Err(StoreError::Reconcile);
+                };
+                if stored.intent.target!=req.dispatch.target || stored.intent.input_id!=req.dispatch.input_id
+                    || stored.intent.previous_attempt!=req.previous_attempt || stored.evidence!=req.evidence
+                    || !tx.query_row("SELECT EXISTS(SELECT 1 FROM timeline_events WHERE id=? AND causation_event_id=?
+                         AND physical_session_id=? AND turn_id=? AND subagent_key IS NULL AND is_state_block=0)",
+                        (self.op.id.to_string(),req.dispatch.input_id.to_string(),req.dispatch.target.physical_session_id.to_string(),&req.dispatch.target.turn_id),
+                        |r| r.get::<_,bool>(0))? {
+                    return Err(StoreError::Reconcile);
+                }
+            }
+            stored.store_operation
+        } else if self.op.kind == OperationKind::Dispatch {
             if version != sei_types::schema::DISPATCH_INTENT_VERSION {
                 return Err(StoreError::Reconcile);
             }
@@ -329,7 +348,9 @@ impl OperationProof<'_> {
         let mut cause = None;
         let mut evidence = super::timeline::Evidence::Append(None);
         let content = match op.kind {
-            OperationKind::TerminalPause | OperationKind::Dispatch => {
+            OperationKind::RetryDispatch
+            | OperationKind::TerminalPause
+            | OperationKind::Dispatch => {
                 return Err(StoreError::InvalidEvent);
             }
             OperationKind::BranchCreated => EventContent::BranchCreated(legacy_fields()?),
@@ -369,7 +390,9 @@ pub(super) struct OperationProof<'a> {
 
 fn fact_kind(kind: OperationKind) -> &'static str {
     match kind {
-        OperationKind::TerminalPause | OperationKind::Dispatch => "execution.observed",
+        OperationKind::RetryDispatch | OperationKind::TerminalPause | OperationKind::Dispatch => {
+            "execution.observed"
+        }
         OperationKind::BranchCreated => "branch.created",
         OperationKind::GateResolved => "gate.resolved",
         OperationKind::Handoff => "handoff",

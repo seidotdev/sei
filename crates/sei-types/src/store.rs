@@ -57,6 +57,7 @@ pub enum OperationKind {
     Handoff,
     Dispatch,
     TerminalPause,
+    RetryDispatch,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -125,11 +126,27 @@ pub struct DispatchTarget {
     pub task: Option<DispatchTask>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DispatchRequest {
     pub input_id: EventId,
     pub origin_device: crate::id::DeviceId,
     pub target: DispatchTarget,
+}
+
+/// Content addresses of the verifier's immutable, attempt-scoped records.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetryEvidenceRefs {
+    pub nonconsumption: [u8; 32],
+    pub fence: [u8; 32],
+    pub inventory: [u8; 32],
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RetryRequest {
+    pub dispatch: DispatchRequest,
+    pub previous_attempt: EventId,
+    pub evidence: RetryEvidenceRefs,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -143,6 +160,7 @@ pub enum StorageWrite {
     /// Write this host operation fact in the same transaction as the associated changes.
     Request(HostOperation),
     Dispatch(Box<DispatchRequest>),
+    RetryDispatch(Box<RetryRequest>),
     ReviewPaused {
         expected: ExpectedHead,
         item: crate::id::QueueItemId,

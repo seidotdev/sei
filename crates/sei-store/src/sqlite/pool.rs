@@ -32,6 +32,7 @@ pub(super) fn private_file(path: &Path) -> Result<File> {
 pub struct StorePool {
     pub(super) path: PathBuf,
     pub(super) writer: std::sync::Arc<super::writer::Writer>,
+    pub(super) retry_source: Option<(String, std::sync::Arc<dyn super::RetryEvidenceSource>)>,
     readers: std::sync::Arc<std::sync::Mutex<Vec<Connection>>>,
 }
 
@@ -90,6 +91,7 @@ impl StorePool {
             path,
             writer: writer.into(),
             readers: Default::default(),
+            retry_source: None,
         };
         super::repos::agent::recover_deliveries(&pool)?;
         super::dispatch::pause_unconfirmed(&pool)?;

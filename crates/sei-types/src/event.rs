@@ -121,6 +121,28 @@ pub struct DispatchIntent {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetryIntent {
+    pub capture: DispatchCapture,
+    pub scope: TurnScope,
+    pub phase: DispatchPhase,
+    pub target: crate::store::DispatchTarget,
+    pub input_id: EventId,
+    pub previous_attempt: EventId,
+    pub attempt_id: EventId,
+}
+
+impl RetryIntent {
+    pub fn valid(&self, id: EventId) -> bool {
+        self.attempt_id == id
+            && self.previous_attempt != id
+            && self.input_id != id
+            && self.previous_attempt != self.input_id
+            && !self.target.turn_id.trim().is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Observation {
     #[serde(flatten)]
     pub subject: Subject,

@@ -74,23 +74,7 @@ pub(super) fn record(
         |r| r.get::<_, String>(0),
     ).optional()?;
     let content = row.ok_or(StoreError::Conflict)?;
-    if let Some(task) = &target.task {
-        let generation = i64::try_from(task.generation.get()).map_err(|_| StoreError::Conflict)?;
-        let attempt = i64::try_from(task.attempt_no.get()).map_err(|_| StoreError::Conflict)?;
-        let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM work_items w JOIN runs r ON r.task_id=w.id
-            JOIN run_attempts ra ON ra.run_id=r.id AND ra.attempt_no=r.attempt_no
-            WHERE NOT EXISTS (SELECT 1 FROM work_items goal WHERE goal.id=w.goal_id AND goal.estop_at IS NOT NULL)
-              AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.work_item_id=w.goal_id AND g.status='pending')
-              AND w.held_by_member_id IS NULL AND w.blocked_by IS NULL AND w.plan_status='ready'
-              AND w.id=?1 AND w.active_agent_id=?2 AND w.bound_agent_id=?2 AND w.lifecycle='open' AND r.agent_id=?2
-              AND r.id=?3 AND r.generation=?4 AND ra.generation=r.generation AND r.attempt_no=?5 AND ra.physical_session_id=?6
-              AND r.outcome IS NULL AND r.ended_at IS NULL AND ra.ended_at IS NULL
-              AND NOT EXISTS(SELECT 1 FROM work_items other WHERE other.active_agent_id=?2 AND other.id<>w.id))",
-            params![task.task_id.to_string(),agent,task.run_id,generation,attempt,binding], |r|r.get(0))?;
-        if !current {
-            return Err(StoreError::Conflict);
-        }
-    }
+    require_current_task(tx, &agent, target)?;
     let input_seq = head.stream_seq.checked_add(1).ok_or(StoreError::Conflict)?;
     let end = input_seq.checked_add(1).ok_or(StoreError::Conflict)?;
     let input = NewEvent {
@@ -153,18 +137,50 @@ pub(super) fn record(
     Ok(receipt)
 }
 
-// e is a candidate canonical input. The immutable batch end identifies its dispatch,
-// even after erasure removes the payload and a short-lived receipt expires.
-pub(super) const UNCONFIRMED_INPUT: &str = "e.kind='message.user' AND EXISTS (
-    SELECT 1 FROM timeline_events intent WHERE intent.segment_id=e.segment_id
-      AND intent.stream_seq=e.batch_end_stream_seq AND intent.schema_version=3
-      AND intent.kind='execution.observed' AND intent.causation_event_id=e.id
-      AND NOT EXISTS (SELECT 1 FROM timeline_events c
+pub(super) fn require_current_task(
+    tx: &Transaction<'_>,
+    agent: &str,
+    target: &sei_types::store::DispatchTarget,
+) -> Result<()> {
+    let binding = target.physical_session_id.to_string();
+    if let Some(task) = &target.task {
+        let generation = i64::try_from(task.generation.get()).map_err(|_| StoreError::Conflict)?;
+        let attempt = i64::try_from(task.attempt_no.get()).map_err(|_| StoreError::Conflict)?;
+        let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM work_items w JOIN runs r ON r.task_id=w.id
+            JOIN run_attempts ra ON ra.run_id=r.id AND ra.attempt_no=r.attempt_no
+            WHERE NOT EXISTS (SELECT 1 FROM work_items goal WHERE goal.id=w.goal_id AND goal.estop_at IS NOT NULL)
+              AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.work_item_id=w.goal_id AND g.status='pending')
+              AND w.held_by_member_id IS NULL AND w.blocked_by IS NULL AND w.plan_status='ready'
+              AND w.id=?1 AND w.active_agent_id=?2 AND w.bound_agent_id=?2 AND w.lifecycle='open' AND r.agent_id=?2
+              AND r.id=?3 AND r.generation=?4 AND ra.generation=r.generation AND r.attempt_no=?5 AND ra.physical_session_id=?6
+              AND r.outcome IS NULL AND r.ended_at IS NULL AND ra.ended_at IS NULL
+              AND NOT EXISTS(SELECT 1 FROM work_items other WHERE other.active_agent_id=?2 AND other.id<>w.id))",
+            params![task.task_id.to_string(),agent,task.run_id,generation,attempt,binding], |r|r.get(0))?;
+        if !current {
+            return Err(StoreError::Conflict);
+        }
+    }
+    Ok(())
+}
+
+// Both forms of dispatch reference the permanent input. The newest attempt owns its confirmation.
+macro_rules! latest_attempt {
+    () => {
+        "SELECT next.id FROM timeline_events next WHERE next.segment_id=e.segment_id
+         AND next.stream_seq>=e.batch_end_stream_seq AND next.agent_id=e.agent_id
+         AND next.kind='execution.observed' AND next.schema_version IN (3,5)
+         AND next.actor_kind='system' AND next.subagent_key IS NULL AND next.causation_event_id=e.id
+         ORDER BY next.stream_seq DESC LIMIT 1"
+    };
+}
+pub(super) const UNCONFIRMED_INPUT: &str = concat!("e.kind='message.user' AND EXISTS (
+    SELECT 1 FROM timeline_events intent WHERE intent.id=(",latest_attempt!(),")
+      AND (intent.codec<>0 OR NOT EXISTS (SELECT 1 FROM timeline_events c
         WHERE c.physical_session_id=intent.physical_session_id AND c.kind='native.confirmed'
           AND c.subagent_key IS NULL AND c.actor_kind='system' AND c.schema_version=1 AND c.codec=0
-          AND (c.causation_event_id IS NULL OR c.causation_event_id=intent.id)
+          AND ((intent.schema_version=3 AND c.causation_event_id IS NULL) OR c.causation_event_id=intent.id)
           AND c.agent_id=intent.agent_id AND c.seq>intent.seq AND c.turn_id=intent.turn_id
-          AND sei_confirms_input(c.payload_json,c.content_sha256,e.segment_id,e.stream_seq)))";
+          AND sei_confirms_input(c.payload_json,c.content_sha256,e.segment_id,e.stream_seq))))");
 
 pub(super) fn register_confirmation_check(db: &rusqlite::Connection) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
@@ -263,16 +279,16 @@ fn has_unconfirmed(db: &rusqlite::Connection, agent: &str) -> Result<bool> {
 
 // A native confirmation can precede settlement. It releases the input for context reads only.
 fn has_unsettled(db: &rusqlite::Connection, agent: &str) -> Result<bool> {
-    let mut query=db.prepare_cached("SELECT EXISTS(SELECT 1 FROM agent_queue_items q
+    let mut query=db.prepare_cached(concat!("SELECT EXISTS(SELECT 1 FROM agent_queue_items q
         JOIN timeline_events e ON e.id=q.input_event_id
-        JOIN timeline_events i ON i.segment_id=e.segment_id AND i.stream_seq=e.batch_end_stream_seq
+        JOIN timeline_events i ON i.id=(",latest_attempt!(),")
         WHERE q.agent_id=? AND q.status='dispatched' AND i.kind='execution.observed'
-          AND i.schema_version=3 AND i.causation_event_id=e.id
+          AND i.causation_event_id=e.id
           AND NOT EXISTS (SELECT 1 FROM timeline_events s
               WHERE s.segment_id=i.segment_id AND s.stream_seq>i.stream_seq AND s.kind='execution.observed'
                 AND s.schema_version IN (1,4) AND s.codec=0 AND s.actor_kind='system' AND s.subagent_key IS NULL
                 AND s.agent_id=i.agent_id AND s.physical_session_id=i.physical_session_id
-                AND s.causation_event_id=i.id AND s.turn_id=i.turn_id AND ((s.schema_version=1 AND sei_settled_turn(s.payload_json,s.content_sha256)) OR (s.schema_version=4 AND sei_verified_pause(s.payload_json,s.content_sha256,s.id,i.id,i.physical_session_id,i.turn_id)))))")?;
+                AND s.causation_event_id=i.id AND s.turn_id=i.turn_id AND ((s.schema_version=1 AND sei_settled_turn(s.payload_json,s.content_sha256)) OR (s.schema_version=4 AND sei_verified_pause(s.payload_json,s.content_sha256,s.id,i.id,i.physical_session_id,i.turn_id)))))"))?;
     Ok(query.query_row([agent], |r| r.get(0))?)
 }
 

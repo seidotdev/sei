@@ -64,10 +64,20 @@ fn streams(batch: &[StorageWrite]) -> HashSet<AgentId> {
 }
 
 fn operation(batch: &[StorageWrite]) -> Result<Option<HostOperation>> {
-    if batch.iter().any(|w| matches!(w, StorageWrite::Dispatch(_))) {
+    if batch.iter().any(|w| {
+        matches!(
+            w,
+            StorageWrite::Dispatch(_) | StorageWrite::RetryDispatch(_)
+        )
+    }) {
         return match batch {
             [StorageWrite::Request(op), StorageWrite::Dispatch(_)]
                 if op.kind == OperationKind::Dispatch && op.method == "queue.dispatch" =>
+            {
+                Ok(Some(op.clone()))
+            }
+            [StorageWrite::Request(op), StorageWrite::RetryDispatch(_)]
+                if op.kind == OperationKind::RetryDispatch && op.method == "queue.retry" =>
             {
                 Ok(Some(op.clone()))
             }
@@ -132,6 +142,7 @@ pub(super) fn apply(
     caller: &StoreCaller,
     batch: Vec<StorageWrite>,
     digest: &str,
+    evidence: Option<&super::ClosedAttempt>,
 ) -> Result<CommitReceipt> {
     let subject = super::authorization::authorize(tx, caller, &batch)?;
     if batch.len() != 1
@@ -215,6 +226,12 @@ pub(super) fn apply(
                 {
                     return Err(StoreError::Reconcile);
                 }
+                if let [StorageWrite::Request(op), StorageWrite::RetryDispatch(_)] =
+                    batch.as_slice()
+                    && (receipt.appended != [op.id] || !receipt.forks.is_empty())
+                {
+                    return Err(StoreError::Reconcile);
+                }
                 if op
                     .as_ref()
                     .is_some_and(|op| op.kind == OperationKind::TerminalPause)
@@ -243,6 +260,9 @@ pub(super) fn apply(
     }
 
     let receipt = match (batch.as_slice(), &proof) {
+        ([StorageWrite::Request(_), StorageWrite::RetryDispatch(req)], Some(proof)) => {
+            super::retry::record(tx, proof, req, evidence.ok_or(StoreError::Reconcile)?)?
+        }
         ([StorageWrite::Request(_), StorageWrite::Dispatch(request)], Some(proof)) => {
             super::dispatch::record(tx, proof, request)?
         }
@@ -270,7 +290,7 @@ fn apply_fresh(
 ) -> Result<CommitReceipt> {
     if let Some(fact) = &op {
         let matches_target = match fact.kind {
-            OperationKind::TerminalPause | OperationKind::Dispatch => return Err(StoreError::InvalidEvent),
+            OperationKind::RetryDispatch | OperationKind::TerminalPause | OperationKind::Dispatch => return Err(StoreError::InvalidEvent),
             OperationKind::Handoff => true,
             OperationKind::BranchCreated => batch.iter().any(|w| matches!(w, StorageWrite::Fork {expected,..}
                 if expected.agent_id == fact.expected.agent_id && expected.head_segment_id == fact.expected.head_segment_id)),
@@ -402,7 +422,9 @@ fn apply_fresh(
                     *change,
                 )?);
             }
-            StorageWrite::Dispatch(_) => return Err(StoreError::InvalidEvent),
+            StorageWrite::RetryDispatch(_) | StorageWrite::Dispatch(_) => {
+                return Err(StoreError::InvalidEvent);
+            }
             StorageWrite::Request(_) => {}
         }
     }
@@ -469,11 +491,14 @@ impl ControlStore for StorePool {
         for (index, batch) in batches.into_iter().enumerate() {
             let touched = streams(&batch);
             let result = if touched.is_disjoint(&rejected) {
-                let writer = self.writer.clone();
+                let pool = self.clone();
                 let caller = caller.clone();
                 blocking::unblock(move || {
                     let digest = batch_digest(&caller, &batch)?;
-                    writer.transaction(None, move |tx| apply(tx, &caller, batch, &digest))
+                    let evidence = pool.retry_evidence(&caller, &batch)?;
+                    pool.writer.transaction(None, move |tx| {
+                        apply(tx, &caller, batch, &digest, evidence.as_ref())
+                    })
                 })
                 .await
             } else {

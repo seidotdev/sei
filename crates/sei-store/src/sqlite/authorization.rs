@@ -255,7 +255,14 @@ pub(super) fn authorize(
         }) {
             return Err(StoreError::Forbidden);
         }
-        if let [StorageWrite::Request(op), StorageWrite::Dispatch(req)] = batch {
+        let dispatch = match batch {
+            [StorageWrite::Request(op), StorageWrite::Dispatch(req)] => Some((op, req.as_ref())),
+            [StorageWrite::Request(op), StorageWrite::RetryDispatch(req)] => {
+                Some((op, &req.dispatch))
+            }
+            _ => None,
+        };
+        if let Some((op, req)) = dispatch {
             let agent = op.expected.agent_id;
             let member: String = tx.query_row(
                 "SELECT d.member_id FROM agent_queue_items q JOIN paired_devices d ON d.id=q.origin_device_id
@@ -293,6 +300,7 @@ pub(super) fn authorize(
                     OperationKind::GateResolved => GateApprove,
                     OperationKind::TerminalPause
                     | OperationKind::Handoff
+                    | OperationKind::RetryDispatch
                     | OperationKind::Dispatch => {
                         return Err(StoreError::Forbidden);
                     }
@@ -376,7 +384,8 @@ pub(super) fn authorize(
                     auth.require(grant.permission, grant.target)?;
                 }
             }
-            StorageWrite::Dispatch(_)
+            StorageWrite::RetryDispatch(_)
+            | StorageWrite::Dispatch(_)
             | StorageWrite::RenewLease { .. }
             | StorageWrite::SwitchSession(_) => {
                 return Err(StoreError::Forbidden);

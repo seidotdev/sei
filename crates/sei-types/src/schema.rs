@@ -9,13 +9,14 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const HANDOFF_PROOF_VERSION: u32 = 2;
 pub const DISPATCH_INTENT_VERSION: u32 = 3;
 pub const TERMINAL_PAUSE_VERSION: u32 = 4;
-pub const SUPPORTED_MAX_SCHEMA_VERSION: u32 = TERMINAL_PAUSE_VERSION;
+pub const RETRY_INTENT_VERSION: u32 = 5;
+pub const SUPPORTED_MAX_SCHEMA_VERSION: u32 = RETRY_INTENT_VERSION;
 
 pub fn supports_event_version(kind: &str, version: u64) -> bool {
     match version {
         1 => TimelineEventKind::deserialize(serde_json::Value::String(kind.into())).is_ok(),
         2 => kind == "handoff",
-        3 | 4 => kind == "execution.observed",
+        3..=5 => kind == "execution.observed",
         _ => false,
     }
 }
@@ -890,6 +891,33 @@ impl<'de> Deserialize<'de> for ReadEvent {
                 }
                 254 if event.payload_json == serde_json::json!({}) => {}
                 _ => return Err(D::Error::custom("invalid dispatch encoding")),
+            }
+        }
+        if version == u64::from(RETRY_INTENT_VERSION) {
+            if event.actor_kind != ActorKind::System
+                || event.is_state_block
+                || event.subagent_key.is_some()
+                || event.turn_id.as_deref().is_none_or(|t| t.trim().is_empty())
+                || event.causation_event_id.is_none()
+                || event.physical_session_id.is_none()
+            {
+                return Err(D::Error::custom("invalid retry envelope"));
+            }
+            match event.codec {
+                0 => {
+                    let intent: crate::event::RetryIntent =
+                        serde_json::from_value(event.payload_json.clone())
+                            .map_err(D::Error::custom)?;
+                    if !intent.valid(event.id)
+                        || event.causation_event_id != Some(intent.input_id)
+                        || event.turn_id.as_ref() != Some(&intent.target.turn_id)
+                        || event.physical_session_id != Some(intent.target.physical_session_id)
+                    {
+                        return Err(D::Error::custom("invalid retry linkage"));
+                    }
+                }
+                254 if event.payload_json == serde_json::json!({}) => {}
+                _ => return Err(D::Error::custom("invalid retry encoding")),
             }
         }
         if version == u64::from(TERMINAL_PAUSE_VERSION) {

@@ -2787,3 +2787,246 @@ fn live_fork_protects_shared_hot_events_and_purge_hides_their_content() {
         ));
     }
 }
+
+#[test]
+fn unsupported_retry_requires_reconciliation_and_preserves_the_original_input() {
+    use sei_types::error::ErrorCode;
+    let (_dir, pool, db) = setup_with_projects();
+    create_dispatch_queue(&db, A);
+    let one = std::num::NonZeroU64::MIN;
+    submit(&pool, dispatch_batch(head(A, 1, 0), one)).unwrap();
+    let batch = retry_batch(301, 2);
+    assert_eq!(
+        submit(&pool, batch).unwrap_err().code,
+        ErrorCode::ResyncRequired
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM timeline_events", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+
+fn retry_batch(id: usize, seq: i64) -> Vec<StorageWrite> {
+    use sei_types::store::{OperationKind, RetryEvidenceRefs, RetryRequest};
+    let mut parts = dispatch_batch(head(A, 1, seq), std::num::NonZeroU64::MIN).into_iter();
+    let Some(StorageWrite::Request(mut op)) = parts.next() else {
+        unreachable!()
+    };
+    let Some(StorageWrite::Dispatch(request)) = parts.next() else {
+        unreachable!()
+    };
+    op.id = event(id).id;
+    op.kind = OperationKind::RetryDispatch;
+    op.method = "queue.retry".into();
+    vec![
+        StorageWrite::Request(op),
+        StorageWrite::RetryDispatch(Box::new(RetryRequest {
+            dispatch: *request,
+            previous_attempt: event(43).id,
+            evidence: RetryEvidenceRefs {
+                nonconsumption: [1; 32],
+                fence: [2; 32],
+                inventory: [3; 32],
+            },
+        })),
+    ]
+}
+
+// The provider journal fixture is independent of the submitted evidence references.
+struct FixtureJournal;
+impl sei_store::sqlite::RetryEvidenceSource for FixtureJournal {
+    fn closed_attempt(
+        &self,
+        space: sei_types::id::SpaceId,
+        agent: AgentId,
+        attempt: EventId,
+    ) -> Option<sei_store::sqlite::ClosedAttempt> {
+        use sei_store::sqlite::{ClosedAttempt, JournalRecord};
+        let recorded_space = "spc_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap();
+        if space != recorded_space || agent != A.parse().unwrap() || attempt != event(43).id {
+            return None;
+        }
+        Some(ClosedAttempt {
+            space: recorded_space,
+            agent: A.parse().unwrap(),
+            attempt: event(43).id,
+            input: event(42).id,
+            provider: "fixture".into(),
+            billing: sei_store::sqlite::RetryBilling::ApiKey {
+                account_ref: "fixture-key".into(),
+                fingerprint: "fixture-account".into(),
+            },
+            target: sei_types::store::DispatchTarget {
+                queue_item_id: DISPATCH_QUEUE.parse().unwrap(),
+                physical_session_id: DISPATCH_BINDING.parse().unwrap(),
+                turn_id: "turn-42".into(),
+                space_generation: std::num::NonZeroU64::MIN,
+                task: None,
+            },
+            fence: JournalRecord {
+                position: 1.try_into().unwrap(),
+                digest: [2; 32],
+            },
+            nonconsumption: JournalRecord {
+                position: 2.try_into().unwrap(),
+                digest: [1; 32],
+            },
+            inventory: JournalRecord {
+                position: 3.try_into().unwrap(),
+                digest: [3; 32],
+            },
+            effects: [("outbox-1".into(), "a".repeat(64))].into(),
+        })
+    }
+}
+
+#[test]
+fn verified_retries_have_one_successor_and_never_redeliver_on_replay() {
+    use sei_types::error::ErrorCode;
+    let (dir, pool, db) = setup_with_projects();
+    let pool = pool.with_retry_evidence("fixture".into(), std::sync::Arc::new(FixtureJournal));
+    create_dispatch_queue(&db, A);
+    db.execute(
+        "UPDATE physical_sessions SET account_ref='fixture-key' WHERE id=?",
+        [DISPATCH_BINDING],
+    )
+    .unwrap();
+    submit(
+        &pool,
+        dispatch_batch(head(A, 1, 0), std::num::NonZeroU64::MIN),
+    )
+    .unwrap();
+    let retry = |id| submit(&pool, retry_batch(id, 2));
+    assert_eq!(retry(301).unwrap_err().code, ErrorCode::ResyncRequired);
+    db.execute("INSERT INTO effect_receipts(id,operation_id,agent_id,action,destination,request_sha256,payload_json,state,created_at,updated_at)
+        VALUES('eff_1','outbox-1',?,'publish','channel',?,'{}','unknown','now','now')",(A,"a".repeat(64))).unwrap();
+    assert_eq!(retry(301).unwrap_err().code, ErrorCode::ResyncRequired);
+    db.execute("UPDATE effect_receipts SET state='withdrawn'", [])
+        .unwrap();
+    let mut tampered = retry_batch(301, 2);
+    if let StorageWrite::RetryDispatch(r) = &mut tampered[1] {
+        r.evidence.inventory = [7; 32];
+    }
+    assert_eq!(
+        submit(&pool, tampered).unwrap_err().code,
+        ErrorCode::ResyncRequired
+    );
+    db.execute(
+        "INSERT INTO budget_ledgers VALUES('api_key_daily','fixture-account',date('now'),2,2,0,'now')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(retry(301).unwrap_err().code, ErrorCode::BudgetExceeded);
+    db.execute("UPDATE budget_ledgers SET limit_microusd=3", [])
+        .unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let compete = |id| {
+        barrier.wait();
+        (id, retry(id))
+    };
+    let contenders = std::thread::scope(|s| {
+        let a = s.spawn(|| compete(301));
+        let b = compete(302);
+        [a.join().unwrap(), b]
+    });
+    let mut winners = Vec::new();
+    for (id, result) in contenders {
+        match result {
+            Ok(receipt) => {
+                assert_eq!(receipt.appended, [event(id).id]);
+                assert_eq!(receipt.delivery.as_deref(), Some("from queue"));
+                winners.push(id);
+            }
+            Err(err) => assert_eq!(err.code, ErrorCode::Conflict),
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    let id = winners[0];
+    let sic = pool
+        .read_event(A.parse().unwrap(), event(id).id)
+        .unwrap()
+        .unwrap();
+    let sei_types::schema::ReadEvent::Current(row) = sic else {
+        panic!("unknown retry")
+    };
+    assert_eq!(row.schema_version, 5);
+    assert_eq!(
+        row.payload_json["previous_attempt"],
+        event(43).id.to_string()
+    );
+    assert!(row.payload_json.get("store_operation").is_none());
+    assert!(retry(id).unwrap().delivery.is_none());
+    db.execute(
+        "UPDATE rpc_idempotency_receipts SET expires_at='2000-01-01'",
+        [],
+    )
+    .unwrap();
+    assert!(retry(id).unwrap().delivery.is_none());
+    let next = "que_01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    db.execute("INSERT INTO agent_queue_items(id,agent_id,position,channel,origin_device_id,content,created_at,updated_at)
+        VALUES(?,?,2,'cli',?,'next','now','now')",(next,A,DISPATCH_DEVICE)).unwrap();
+    let observation = |number, cause, terminal| {
+        let mut e = event(number);
+        e.actor_kind = ActorKind::System;
+        e.turn_id = Some("turn-42".into());
+        e.physical_session_id = Some(DISPATCH_BINDING.parse().unwrap());
+        e.causation_event_id = Some(event(cause).id);
+        e.content=serde_json::from_value(if terminal {serde_json::json!({"kind":"execution.observed","payload_json":{
+            "scope":"turn","phase":"settled","outcome":"failed","reason":"native terminal receipt","capture":{"source":"host","completeness":"complete"}}})}
+            else {serde_json::json!({"kind":"native.confirmed","payload_json":{"evidence":"turn_ack","ranges":[
+                {"segment_id":1,"from_stream_seq":1,"to_stream_seq":2,"mode":"native"}]}})}).unwrap();
+        e
+    };
+    let observe = |seq, e| {
+        vec![StorageWrite::Append {
+            expected: head(A, 1, seq),
+            events: vec![e],
+        }]
+    };
+    submit(&pool, observe(3, observation(304, 43, false))).unwrap();
+    assert_eq!(
+        submit(&pool, observe(4, observation(305, 43, true)))
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    drop(pool);
+    let pool = StorePool::open(&dir.path().join("space")).unwrap();
+    let status = || {
+        db.query_row(
+            "SELECT status FROM agent_queue_items WHERE id=?",
+            [next],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(status(), "paused");
+    db.execute(
+        "UPDATE agent_queue_items SET status='pending' WHERE id=?",
+        [next],
+    )
+    .unwrap();
+    submit(&pool, observe(4, observation(306, id, false))).unwrap();
+    submit(&pool, observe(5, observation(307, id, true))).unwrap();
+    assert_eq!(status(), "paused");
+    let replay = submit(&pool, retry_batch(id, 2)).unwrap();
+    assert_eq!(replay.appended, [event(id).id]);
+    assert!(replay.delivery.is_none());
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM timeline_events WHERE kind='message.user'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    db.execute("UPDATE paired_devices SET revoked_at='now'", [])
+        .unwrap();
+    assert_eq!(
+        submit(&pool, retry_batch(id, 2)).unwrap_err().code,
+        ErrorCode::DeviceRevoked
+    );
+}

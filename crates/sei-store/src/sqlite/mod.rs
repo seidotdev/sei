@@ -7,6 +7,8 @@ mod group_commit;
 mod maintenance;
 mod migrate;
 mod replay;
+mod retry;
+pub use retry::{ClosedAttempt, JournalRecord, RetryBilling, RetryEvidenceSource};
 mod repos;
 mod segment;
 mod settlement;
@@ -37,6 +39,8 @@ pub enum StoreError {
     BackupCancelled,
     #[error("insufficient free disk space for a durable write")]
     DiskPressure,
+    #[error("the current budget does not permit another attempt")]
+    BudgetExceeded,
     #[error("invalid event record")]
     InvalidEvent,
     #[error(transparent)]
@@ -69,6 +73,7 @@ impl StoreError {
             Self::Unknown => ErrorCode::StorageOutcomeUnknown,
             Self::BackupCancelled | Self::DiskPressure => ErrorCode::Internal,
             Self::WriterActive => ErrorCode::Conflict,
+            Self::BudgetExceeded => ErrorCode::BudgetExceeded,
             Self::InvalidEvent => ErrorCode::InvalidParams,
             Self::Json(_)
             | Self::ForeignDatabase

@@ -435,6 +435,6 @@ fn recover_one(tx: &Transaction<'_>, target: &str) -> Result<()> {
     ];
     let caller = StoreCaller::Host;
     let digest = super::super::group_commit::batch_digest(&caller, &batch)?;
-    super::super::group_commit::apply(tx, &caller, batch, &digest)?;
+    super::super::group_commit::apply(tx, &caller, batch, &digest, None)?;
     Ok(())
 }

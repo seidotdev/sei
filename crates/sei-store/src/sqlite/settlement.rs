@@ -1,4 +1,4 @@
-use super::{Result, StoreError, dispatch::StoredDispatch, replay, segment, timeline};
+use super::{Result, StoreError, replay, segment, timeline};
 use rusqlite::{OptionalExtension, Transaction, params};
 use sei_types::{
     event::{EventContent, ExecutionObservation},
@@ -51,7 +51,7 @@ pub(super) fn operation(
             if e.actor_kind != ActorKind::System || !obs.pauses_dispatch() {
                 continue;
             }
-            let dispatch:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM timeline_events WHERE id=? AND schema_version=3 AND kind='execution.observed')",
+            let dispatch:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM timeline_events WHERE id=? AND schema_version IN (3,5) AND kind='execution.observed')",
                 [cause.to_string()],|r|r.get(0))?;
             if !dispatch {
                 continue;
@@ -82,16 +82,17 @@ fn current_target(
         .ok_or(StoreError::InvalidEvent)?
         .to_string();
     let agent = op.expected.agent_id.to_string();
-    let (json,hash,input):(String,String,String)=tx.query_row("SELECT i.payload_json,i.content_sha256,i.causation_event_id
+    let (json,hash,input,version):(String,String,String,u32)=tx.query_row("SELECT i.payload_json,i.content_sha256,i.causation_event_id,i.schema_version
         FROM timeline_events i JOIN agents a ON a.id=i.agent_id JOIN physical_sessions p ON p.id=i.physical_session_id
         WHERE i.id=? AND i.agent_id=? AND i.segment_id=? AND i.physical_session_id=? AND i.turn_id=?
-          AND i.kind='execution.observed' AND i.schema_version=3 AND i.codec=0 AND i.actor_kind='system'
+          AND i.kind='execution.observed' AND i.schema_version IN (3,5) AND i.codec=0 AND i.actor_kind='system'
+          AND NOT EXISTS(SELECT 1 FROM timeline_events n WHERE n.segment_id=i.segment_id AND n.stream_seq>i.stream_seq
+              AND n.causation_event_id=i.causation_event_id AND n.schema_version=5 AND n.kind='execution.observed')
           AND i.channel=? AND a.active_physical_session_id=p.id AND p.agent_id=a.id AND p.status='active'",
         params![cause,agent,op.expected.head_segment_id,event.physical_session_id.map(|p|p.to_string()),event.turn_id,
-            serde_json::to_value(event.channel)?.as_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or(StoreError::Conflict)?;
-    let dispatch = StoredDispatch::decode(&json, &hash, &cause)?;
-    let target = dispatch.dispatch.target;
-    if dispatch.store_operation.result.appended[0].to_string() != input
+            serde_json::to_value(event.channel)?.as_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?.ok_or(StoreError::Conflict)?;
+    let (target, input_id) = super::retry::attempt_target(version, &json, &hash, &cause)?;
+    if input_id.to_string() != input
         || Some(target.physical_session_id) != event.physical_session_id
         || Some(&target.turn_id) != event.turn_id.as_ref()
         || event.subagent_key.is_some()
