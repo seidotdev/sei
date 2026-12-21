@@ -1,5 +1,5 @@
 use super::{Result, StoreError};
-use rusqlite::{Connection, OpenFlags, Transaction};
+use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 
@@ -8,9 +8,9 @@ const APPLICATION: i64 = 0x53454931;
 const DATABASE_VERSION: i64 = 5;
 const RUN_ENGINE: &str = include_str!("../../migrations/0002_run_engine.sql");
 
-fn validate_and_upgrade(tx: &Transaction<'_>, version: i64) -> Result<()> {
+fn legacy_needs_batch_proof(db: &Connection, version: i64) -> Result<bool> {
     // Hash the persisted DDL only. Statistics, root page numbers and user data can change.
-    let mut objects = tx.prepare(
+    let mut objects = db.prepare(
         "SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name",
     )?;
     let mut hash = Sha256::new();
@@ -20,23 +20,29 @@ fn validate_and_upgrade(tx: &Transaction<'_>, version: i64) -> Result<()> {
     }
     match format!("{:x}", hash.finalize()).as_str() {
         "6136a6c31c97a6389f9c5988d36a57a1df83f64d326d303d44a3281bd6c2ad28" if version == 1 => {
-            tx.execute_batch(include_str!(
-                "../../migrations/0001_upgrade_batch_proof.sql"
-            ))?;
+            Ok(true)
         }
         // Interim installations either created the proof inline or added it with ALTER TABLE.
         "f81597cdabcf7b1729b16b0fd00696749b95c0483c5d11813779029c35df6083"
         | "3365ad21218e6988a1e10247e8a8c47ac1c72d73d36ce76dcb4e89e2370d530a"
-            if version == 1 || version == 2 => {}
+            if version == 1 || version == 2 =>
+        {
+            Ok(false)
+        }
         "7c75acca6f465a0707cff431f9a84680a9e0629dd75c8b320a7e8ccae603c6ad"
         | "ee770836d6b7a227c9f8a1c52f1a26b708006dcef22db440d94a230b89bc4cc9"
-            if version == 3 => {}
+            if version == 3 =>
+        {
+            Ok(false)
+        }
         "77c4b168bebc8859b888acfefff4644627f991509661001b4a0be71419c9b860"
         | "1c9b92878c54a29a2e1554337e98ca5dc231091a983efeff2cede12faab0e25b"
-            if version == 4 => {}
-        _ => return Err(StoreError::ForeignDatabase),
+            if version == 4 =>
+        {
+            Ok(false)
+        }
+        _ => Err(StoreError::ForeignDatabase),
     }
-    Ok(())
 }
 
 pub(super) fn read_only(path: &Path) -> Result<Connection> {
@@ -155,6 +161,9 @@ pub(super) fn open(path: &Path) -> Result<Connection> {
     if version < 0 {
         return Err(StoreError::ForeignDatabase);
     }
+    if (1..DATABASE_VERSION).contains(&version) {
+        legacy_needs_batch_proof(&reader, version)?;
+    }
     // A restoring Space must remain isolated before migrations and dispatch recovery.
     if version > 0
         && reader
@@ -185,8 +194,10 @@ fn install_schema(db: &mut Connection, version: i64) -> Result<()> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if version == 0 {
         tx.execute_batch(INITIAL)?;
-    } else {
-        validate_and_upgrade(&tx, version)?;
+    } else if legacy_needs_batch_proof(&tx, version)? {
+        tx.execute_batch(include_str!(
+            "../../migrations/0001_upgrade_batch_proof.sql"
+        ))?;
     }
     if version < 3 {
         tx.execute_batch(RUN_ENGINE)?;

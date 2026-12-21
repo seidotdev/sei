@@ -415,8 +415,7 @@ fn assert_check_rejected(result: rusqlite::Result<usize>) {
     }
 }
 
-#[test]
-fn upgrading_a_populated_run_database_installs_seals_and_effect_constraints() {
+fn populated_run_database() -> (tempfile::TempDir, std::path::PathBuf, Connection) {
     let root = tempfile::tempdir().unwrap();
     let space = root.path().join("space");
     fs::create_dir(&space).unwrap();
@@ -435,6 +434,13 @@ fn upgrading_a_populated_run_database_installs_seals_and_effect_constraints() {
         .unwrap();
     db.execute_batch("PRAGMA application_id=0x53454931; PRAGMA user_version=3;")
         .unwrap();
+    (root, space, db)
+}
+
+#[test]
+fn upgrading_a_populated_run_database_installs_seals_and_effect_constraints() {
+    let (_root, space, db) = populated_run_database();
+    let path = space.join("sei.db");
     drop(db);
     for _ in 0..2 {
         let _store = StorePool::open(&space).unwrap();
@@ -476,7 +482,7 @@ fn upgrading_a_populated_run_database_installs_seals_and_effect_constraints() {
 
 #[test]
 fn a_space_in_recovery_cannot_open_for_service() {
-    let (_dir, path, pool, db) = fixture();
+    let (_dir, path, db) = populated_run_database();
     db.execute(
         "INSERT INTO space_state(singleton,space_id,transfer_state,updated_at)
          VALUES(1,'spc_01ARZ3NDEKTSV4RRFFQ69G5FAV','recovering','now')",
@@ -484,11 +490,17 @@ fn a_space_in_recovery_cannot_open_for_service() {
     )
     .unwrap();
     drop(db);
-    drop(pool);
     let before = fs::read(path.join("sei.db")).unwrap();
     assert!(matches!(
         StorePool::open(&path),
         Err(sei_store::sqlite::StoreError::Reconcile)
     ));
     assert_eq!(fs::read(path.join("sei.db")).unwrap(), before);
+    let db = Connection::open(path.join("sei.db")).unwrap();
+    db.execute_batch("DROP TABLE agent_queue_items").unwrap();
+    drop(db);
+    assert!(matches!(
+        StorePool::open(&path),
+        Err(sei_store::sqlite::StoreError::ForeignDatabase)
+    ));
 }
