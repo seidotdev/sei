@@ -311,14 +311,14 @@ pub(super) fn apply(
             StorageWrite::RenewLease {
                 run_id,
                 step_name,
-                expected_fencing_token,
+                fence,
                 lease_owner,
                 expires_at,
             } => super::repos::runtime::renew(
                 tx,
                 &run_id,
                 &step_name,
-                expected_fencing_token,
+                fence,
                 &lease_owner,
                 &expires_at,
             )?,

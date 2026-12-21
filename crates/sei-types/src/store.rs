@@ -95,6 +95,15 @@ pub struct SessionSwitch {
     pub handoff: crate::event::Handoff,
 }
 
+/// Coordinates captured when the daemon issues the step lease.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct LeaseFence {
+    pub space_generation: NonZeroU64,
+    pub run_generation: NonZeroU64,
+    pub attempt_no: NonZeroU64,
+    pub step_token: NonZeroU64,
+}
+
 #[derive(Debug, Serialize)]
 pub enum StorageWrite {
     /// Write this host operation fact in the same transaction as the associated changes.
@@ -133,7 +142,7 @@ pub enum StorageWrite {
     RenewLease {
         run_id: String,
         step_name: String,
-        expected_fencing_token: NonZeroU64,
+        fence: LeaseFence,
         lease_owner: String,
         expires_at: String,
     },

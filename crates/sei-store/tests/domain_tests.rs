@@ -2010,3 +2010,144 @@ fn diary_grants_isolate_tasks_sharing_a_session_and_turn() {
         legacy
     );
 }
+
+#[test]
+fn renewal_requires_the_current_space_run_attempt_and_step_lease() {
+    use sei_types::store::LeaseFence;
+    let (_dir, pool, db) = setup_with_projects();
+    db.execute_batch("INSERT INTO work_items(id,kind,origin_role,title,created_at,updated_at)
+        VALUES('wrk_lease','task','owner','lease','now','now');
+        INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,initiator_member_id,input_sha256,admitted_at)
+        VALUES('run_lease','wrk_lease',1,'{}','trigger','owner','digest','now');
+        INSERT INTO run_steps(run_id,step_name,kind,phase,lease_owner,lease_expires_at,fencing_token)
+        VALUES('run_lease','verify','verify','running','worker','2099-01-01',3);").unwrap();
+    let renew = |fence, at: &str| {
+        submit(
+            &pool,
+            vec![StorageWrite::RenewLease {
+                run_id: "run_lease".into(),
+                step_name: "verify".into(),
+                fence,
+                lease_owner: "worker".into(),
+                expires_at: at.into(),
+            }],
+        )
+    };
+    let one = std::num::NonZeroU64::MIN;
+    let two = 2.try_into().unwrap();
+    let original = LeaseFence {
+        space_generation: one,
+        run_generation: one,
+        attempt_no: one,
+        step_token: 3.try_into().unwrap(),
+    };
+    assert!(renew(original, "2099-02-01").is_err());
+    db.execute(
+        "INSERT INTO run_attempts(run_id,attempt_no,generation,reason,started_at)
+            VALUES('run_lease',1,1,'first','now')",
+        [],
+    )
+    .unwrap();
+    for invalid in ["2099-02-30T12:00:00Z", "2500000", "2099-01-01"] {
+        assert!(renew(original, invalid).is_err());
+    }
+    renew(original, "2099-02-01").unwrap();
+    db.execute("UPDATE space_state SET space_generation=2", [])
+        .unwrap();
+    assert!(renew(original, "2099-03-01").is_err());
+    let recovered = LeaseFence {
+        space_generation: two,
+        ..original
+    };
+    db.execute("UPDATE runs SET generation=2,attempt_no=2", [])
+        .unwrap();
+    assert!(renew(recovered, "2099-03-01").is_err());
+    assert!(
+        renew(
+            LeaseFence {
+                run_generation: two,
+                ..recovered
+            },
+            "2099-03-01"
+        )
+        .is_err()
+    );
+    let current = LeaseFence {
+        run_generation: two,
+        attempt_no: two,
+        ..recovered
+    };
+    db.execute(
+        "UPDATE run_attempts SET ended_at='now' WHERE attempt_no=1",
+        [],
+    )
+    .unwrap();
+    assert!(renew(current, "2099-03-01").is_err());
+    db.execute(
+        "INSERT INTO run_attempts(run_id,attempt_no,generation,reason,started_at)
+        VALUES('run_lease',2,2,'retry','now')",
+        [],
+    )
+    .unwrap();
+    assert!(
+        renew(
+            LeaseFence {
+                run_generation: one,
+                ..current
+            },
+            "2099-03-01"
+        )
+        .is_err()
+    );
+    assert!(
+        renew(
+            LeaseFence {
+                step_token: two,
+                ..current
+            },
+            "2099-03-01"
+        )
+        .is_err()
+    );
+    db.execute("UPDATE run_steps SET ended_at='now'", [])
+        .unwrap();
+    assert!(renew(current, "2099-03-01").is_err());
+    db.execute("UPDATE run_steps SET ended_at=NULL,lease_owner='other'", [])
+        .unwrap();
+    assert!(renew(current, "2099-03-01").is_err());
+    db.execute(
+        "UPDATE run_steps SET lease_owner='worker',lease_expires_at='2000-01-01'",
+        [],
+    )
+    .unwrap();
+    assert!(renew(current, "2099-03-01").is_err());
+    db.execute("UPDATE run_steps SET lease_expires_at='2099-02-01'", [])
+        .unwrap();
+    renew(current, "2099-03-01t15:00:00+15:00").unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT lease_expires_at FROM run_steps WHERE run_id='run_lease'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "2099-03-01T00:00:00.000Z"
+    );
+    db.execute(
+        "UPDATE run_attempts SET ended_at='now' WHERE attempt_no=2",
+        [],
+    )
+    .unwrap();
+    assert!(renew(current, "2099-04-01").is_err());
+    db.execute(
+        "UPDATE run_attempts SET ended_at=NULL WHERE attempt_no=2",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE runs SET outcome='completed',ended_at='now' WHERE id='run_lease'",
+        [],
+    )
+    .unwrap();
+    assert!(renew(current, "2099-04-01").is_err());
+}

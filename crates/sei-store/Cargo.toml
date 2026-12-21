@@ -17,6 +17,7 @@ rusqlite = { version = "0.41.1", features = ["bundled", "backup"] }
 sei-types = { path = "../sei-types" }
 tempfile = "3"
 thiserror.workspace = true
+time = { workspace = true, features = ["parsing", "formatting"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
