@@ -5,7 +5,8 @@ use sei_store::{ProjectStore, sqlite::StorePool};
 use sei_types::{
     envelope::{Envelope, Flag, Reply},
     error::{ErrorCode, SeiError},
-    id::{HostId, ProjectId},
+    id::{HostId, ProjectId, WorkspaceId},
+    schema::CheckoutKind,
     store::{ProjectRegistration, StoreCaller},
 };
 use serde_json::{Value, json};
@@ -49,7 +50,9 @@ impl DaemonError {
         match self {
             Self::Store(e) => e.code().exit_code(),
             Self::Init(e) => e.code.exit_code(),
-            Self::Incumbent | Self::Io(_) => 1,
+            // Temporary: the incumbent is often a daemon still shutting down.
+            Self::Incumbent => sei_link::local::EXIT_INCUMBENT,
+            Self::Io(_) => 1,
         }
     }
 }
@@ -74,6 +77,7 @@ struct Shared {
     host: HostId,
     /// Serializes read-modify-write of the approval file.
     trust: tokio::sync::Mutex<()>,
+    workspaces: crate::workspace::Workspaces,
 }
 
 impl Shared {
@@ -112,6 +116,7 @@ pub async fn run(home: &Path, explicit: bool) -> Result<(), DaemonError> {
         store: store.clone(),
         host: space.host_id,
         trust: tokio::sync::Mutex::new(()),
+        workspaces: crate::workspace::Workspaces::new(home.clone(), store.clone()),
     });
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(DaemonError::Io)?;
@@ -141,6 +146,8 @@ pub async fn run(home: &Path, explicit: bool) -> Result<(), DaemonError> {
     // Refuse new connections, close the open ones, then flush the single writer.
     drop(listener);
     connections.shutdown().await;
+    // Repository services never outlive the daemon that started them.
+    shared.workspaces.running.stop_all().await;
     let _ = store.checkpoint();
     drop(store);
     // The public endpoint is left in place. A successor replaces it; it is never unlinked here.
@@ -273,6 +280,19 @@ async fn handle(
                 .await?;
             Ok(serde_json::to_value(project).map_err(internal)?)
         }
+        // Both are state changes, so a retry converges without a receipt.
+        "project.remove" => {
+            let id = project_id(params)?;
+            shared.store.remove_project(&StoreCaller::Host, id).await?;
+            Ok(json!({ "project_id": id, "removed": true }))
+        }
+        "project.restore" => {
+            let project = shared
+                .store
+                .restore_project(&StoreCaller::Host, project_id(params)?)
+                .await?;
+            Ok(serde_json::to_value(project).map_err(internal)?)
+        }
         "project.inspect" => {
             let project = shared.store.project(project_id(params)?).await?;
             let path = shared.path.clone();
@@ -317,8 +337,77 @@ async fn handle(
                 Err(crate::trust::TrustError::Io(e)) => Err(refusal(e)),
             }
         }
+        "workspace.create" => {
+            let kind = match params["checkout"].as_str().unwrap_or("local") {
+                "local" => CheckoutKind::LocalCheckout,
+                "worktree" => CheckoutKind::Worktree,
+                "dir" => CheckoutKind::Directory,
+                "task_folder" => CheckoutKind::TaskFolder,
+                _ => {
+                    return Err(error(
+                        ErrorCode::InvalidParams,
+                        "checkout must be local, worktree, dir or task_folder",
+                    ));
+                }
+            };
+            let repos = params["repos"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|r| r.as_str().and_then(|r| r.parse().ok()))
+                .collect::<Option<Vec<ProjectId>>>()
+                .ok_or_else(|| error(ErrorCode::InvalidParams, "repos must be project IDs"))?;
+            let opened = shared
+                .workspaces
+                .create(
+                    &StoreCaller::Host,
+                    project_id(params)?,
+                    params["title"].as_str().map(str::to_owned),
+                    kind,
+                    params["base"].as_str().map(str::to_owned),
+                    repos,
+                    key.unwrap_or_else(|| ulid::Ulid::generate().to_string()),
+                )
+                .await?;
+            serde_json::to_value(opened).map_err(internal)
+        }
+        "workspace.inspect_hooks" => shared.workspaces.hooks_review(workspace_id(params)?).await,
+        "workspace.approve_hooks" => {
+            let reviewed = params["config_sha256"]
+                .as_str()
+                .ok_or_else(|| error(ErrorCode::InvalidParams, "config_sha256 is required"))?;
+            shared
+                .workspaces
+                .approve_hooks(workspace_id(params)?, reviewed.to_owned())
+                .await
+        }
+        "workspace.settle" => shared.workspaces.settle(workspace_id(params)?).await,
+        "workspace.archive" => {
+            let archived = shared
+                .workspaces
+                .archive(
+                    &StoreCaller::Host,
+                    workspace_id(params)?,
+                    // Every local connection passed the same-user check at accept.
+                    Some(LOCAL_OWNER),
+                    params["reason"].as_str().unwrap_or_default(),
+                    params["force"].as_bool().unwrap_or(false),
+                )
+                .await?;
+            serde_json::to_value(archived).map_err(internal)
+        }
         _ => Err(error(ErrorCode::InvalidParams, "unknown method")),
     }
+}
+
+/// The actor recorded for cleanup requested over the local, same-user socket.
+const LOCAL_OWNER: &str = "owner@local";
+
+fn workspace_id(params: &Value) -> Result<WorkspaceId, SeiError> {
+    params["workspace_id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| error(ErrorCode::InvalidParams, "workspace_id is required"))
 }
 
 fn project_id(params: &Value) -> Result<ProjectId, SeiError> {

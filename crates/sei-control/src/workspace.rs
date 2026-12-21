@@ -1,0 +1,598 @@
+//! Workspaces: create a checkout, run approved repository hooks, settle and archive.
+use crate::trust;
+use sei_store::{ProjectStore, WorkspaceStore, sqlite::StorePool};
+use sei_types::{
+    error::{ErrorCode, SeiError},
+    id::{ProjectId, WorkspaceId},
+    schema::CheckoutKind,
+    store::{RegisteredProject, StoreCaller, WorkspaceCreate, WorkspaceView},
+};
+use sei_worker::{
+    checkout::{self, Created, Member},
+    hooks::{HookRun, RepoConfig, Running},
+    loss::{self, Loss},
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs, io,
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const HOOK_TIMEOUT: Duration = Duration::from_secs(600);
+
+fn error(code: ErrorCode, message: impl Into<String>) -> SeiError {
+    SeiError {
+        code,
+        message: message.into(),
+        retryable: false,
+        details: None,
+    }
+}
+
+fn io_error(e: io::Error) -> SeiError {
+    match e.kind() {
+        io::ErrorKind::PermissionDenied => error(ErrorCode::ScopeForbidden, e.to_string()),
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => {
+            error(ErrorCode::InvalidParams, e.to_string())
+        }
+        _ => error(ErrorCode::Internal, e.to_string()),
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, SeiError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| error(ErrorCode::Internal, e.to_string()))?
+        .map_err(io_error)
+}
+
+/// What the repository's configuration allows in a checkout.
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum HookState {
+    /// The repository declares no hooks, services, MCP servers or skills.
+    None,
+    /// Declared but not approved for this exact content.
+    NeedsApproval { config_sha256: String },
+    Ran {
+        hooks: Vec<HookRun>,
+        services: Vec<String>,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct Opened {
+    pub workspace: WorkspaceView,
+    pub checkouts: Vec<Created>,
+    pub hooks: HookState,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Disk {
+    Deleted,
+    /// Kept: a user's own directory, another live workspace uses it, or nothing owns it.
+    Kept {
+        why: &'static str,
+    },
+    /// Kept and listed for a person to handle: Sei could not prove it made this directory.
+    Quarantined {
+        why: String,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct Archived {
+    pub workspace: WorkspaceView,
+    pub disk: Disk,
+    /// What the directory holds that is not saved elsewhere, when it was kept.
+    pub losses: Vec<Loss>,
+}
+
+pub struct Workspaces {
+    home: PathBuf,
+    store: StorePool,
+    pub running: Running,
+    /// Serializes appends to the audit and quarantine files.
+    files: tokio::sync::Mutex<()>,
+}
+
+fn key_hash(key: &str) -> String {
+    format!("{:x}", Sha256::digest(key.as_bytes()))[..16].to_owned()
+}
+
+fn slug(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out.trim_end_matches('-');
+    if out.is_empty() {
+        "work".into()
+    } else {
+        out.chars().take(40).collect()
+    }
+}
+
+fn repo_name(root: &str) -> String {
+    Path::new(root)
+        .file_name()
+        .map_or_else(|| "repo".into(), |n| n.to_string_lossy().into_owned())
+}
+
+impl Workspaces {
+    pub fn new(home: PathBuf, store: StorePool) -> Self {
+        Self {
+            home,
+            store,
+            running: Running::default(),
+            files: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn managed_root(&self) -> PathBuf {
+        self.home.join("worktrees")
+    }
+
+    /// The project as its checkout at `root` sees it: approval is per project and content.
+    async fn config_at(
+        &self,
+        project: &RegisteredProject,
+        root: &str,
+    ) -> Result<(trust::Review, Option<trust::Approved>), SeiError> {
+        let (home, mut at) = (self.home.clone(), project.clone());
+        at.root_path = root.to_owned();
+        blocking(move || {
+            Ok((
+                trust::review(Path::new(&at.root_path))?,
+                trust::approved(&home, &at)?,
+            ))
+        })
+        .await
+    }
+
+    /// The approved `sei.json`, or why hooks may not run.
+    async fn hooks_for(
+        &self,
+        project: &RegisteredProject,
+        root: &str,
+    ) -> Result<Result<RepoConfig, HookState>, SeiError> {
+        let (review, approved) = self.config_at(project, root).await?;
+        if review.sources.is_empty() {
+            return Ok(Err(HookState::None));
+        }
+        let Some(approved) = approved else {
+            return Ok(Err(HookState::NeedsApproval {
+                config_sha256: review.config_sha256,
+            }));
+        };
+        match approved.file("sei.json") {
+            Some(bytes) => RepoConfig::parse(bytes).map(Ok).map_err(io_error),
+            None => Ok(Ok(RepoConfig::default())),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)] // one argument per `workspace.create` field
+    pub async fn create(
+        &self,
+        caller: &StoreCaller,
+        project_id: ProjectId,
+        title: Option<String>,
+        kind: CheckoutKind,
+        base: Option<String>,
+        members: Vec<ProjectId>,
+        key: String,
+    ) -> Result<Opened, SeiError> {
+        let project = self.store.project(project_id).await?;
+        let hash = key_hash(&key);
+        let title = title.unwrap_or_else(|| repo_name(&project.root_path));
+        let branch = format!("sei/{}-{}", slug(&title), &hash[..8]);
+        let base = base.unwrap_or_else(|| "HEAD".into());
+        let dir = self.managed_root().join(project_id.to_string()).join(&hash);
+        let mut sources = Vec::new();
+        for member in &members {
+            let p = self.store.project(*member).await?;
+            sources.push((
+                repo_name(&p.root_path),
+                PathBuf::from(&p.root_path),
+                self.home.join("templates").join(member.to_string()),
+            ));
+        }
+        let (root, branch_field, base_field, managed, repos) = match kind {
+            CheckoutKind::LocalCheckout | CheckoutKind::Directory => {
+                (project.root_path.clone(), None, None, false, None)
+            }
+            CheckoutKind::Worktree => {
+                let wt = dir.join(repo_name(&project.root_path));
+                (
+                    wt.to_string_lossy().into_owned(),
+                    Some(branch.clone()),
+                    Some(base.clone()),
+                    true,
+                    None,
+                )
+            }
+            CheckoutKind::TaskFolder => {
+                if sources.is_empty() {
+                    return Err(error(
+                        ErrorCode::InvalidParams,
+                        "a task folder needs at least one repository",
+                    ));
+                }
+                let planned: Vec<Member> = sources
+                    .iter()
+                    .map(|(name, repo, _)| Member {
+                        name: name.clone(),
+                        repo_path: repo.to_string_lossy().into_owned(),
+                        worktree_path: dir.join(name).join(name).to_string_lossy().into_owned(),
+                        branch: branch.clone(),
+                    })
+                    .collect();
+                let repos = serde_json::to_value(planned)
+                    .map_err(|e| error(ErrorCode::Internal, e.to_string()))?;
+                (
+                    dir.to_string_lossy().into_owned(),
+                    Some(branch.clone()),
+                    Some(base.clone()),
+                    true,
+                    Some(repos),
+                )
+            }
+        };
+        let request = WorkspaceCreate {
+            idempotency_key: key,
+            project_id,
+            title,
+            kind,
+            root_path: root.clone(),
+            branch: branch_field,
+            base_ref: base_field,
+            managed,
+            repos,
+        };
+        if let Some(workspace) = self.store.workspace_replay(caller, &request).await? {
+            return Ok(Opened {
+                workspace,
+                checkouts: Vec::new(),
+                hooks: HookState::None,
+            });
+        }
+        // Disk first; a crash before the record is written leaves a worktree the retry adopts.
+        let template = self.home.join("templates").join(project_id.to_string());
+        let (repo, wt, b, bs) = (
+            PathBuf::from(&project.root_path),
+            PathBuf::from(&root),
+            branch.clone(),
+            base.clone(),
+        );
+        let checkouts = match kind {
+            CheckoutKind::Worktree => vec![
+                blocking(move || checkout::create_worktree(&repo, &template, &wt, &b, &bs)).await?,
+            ],
+            CheckoutKind::TaskFolder => {
+                let made =
+                    blocking(move || checkout::create_task_folder(&wt, &sources, &b, &bs)).await?;
+                made.into_iter().map(|(_, created)| created).collect()
+            }
+            _ => Vec::new(),
+        };
+        let workspace = match self.store.create_workspace(caller, &request).await {
+            Ok(workspace) => workspace,
+            Err(e) => {
+                if managed && !checkouts.contains(&Created::Adopted) {
+                    self.remove_disk(
+                        &project,
+                        &request.root_path,
+                        &branch,
+                        request.repos.as_ref(),
+                    )
+                    .await;
+                }
+                return Err(e);
+            }
+        };
+        let hooks = match self.hooks_for(&project, &workspace.root_path).await? {
+            Err(state) => state,
+            Ok(config) => {
+                let cwd = PathBuf::from(&workspace.root_path);
+                let id = workspace.workspace_id.to_string();
+                let hooks = self
+                    .running
+                    .run_hooks(&id, &config.hooks.setup, &cwd, HOOK_TIMEOUT)
+                    .await
+                    .map_err(io_error)?;
+                let mut services = Vec::new();
+                if hooks
+                    .iter()
+                    .all(|h| h.code.is_none_or(|c| c == 0) && !h.timed_out)
+                {
+                    self.running
+                        .start_services(&id, &config.services, &cwd)
+                        .await
+                        .map_err(io_error)?;
+                    services = config.services.iter().map(|s| s.name.clone()).collect();
+                }
+                HookState::Ran { hooks, services }
+            }
+        };
+        Ok(Opened {
+            workspace,
+            checkouts,
+            hooks,
+        })
+    }
+
+    async fn remove_disk(
+        &self,
+        project: &RegisteredProject,
+        root: &str,
+        branch: &str,
+        repos: Option<&Value>,
+    ) {
+        let members: Vec<Member> = repos
+            .and_then(|r| serde_json::from_value(r.clone()).ok())
+            .unwrap_or_default();
+        let (repo, root, branch) = (
+            PathBuf::from(&project.root_path),
+            PathBuf::from(root),
+            branch.to_owned(),
+        );
+        let _ = blocking(move || {
+            if members.is_empty() {
+                checkout::remove_worktree(&repo, &root, &branch)
+            } else {
+                for m in members.iter().rev() {
+                    checkout::remove_worktree(
+                        Path::new(&m.repo_path),
+                        Path::new(&m.worktree_path),
+                        &m.branch,
+                    )?;
+                }
+                fs::remove_dir_all(&root)
+            }
+        })
+        .await;
+    }
+
+    /// Review the configuration in this workspace's checkout.
+    pub async fn hooks_review(&self, id: WorkspaceId) -> Result<Value, SeiError> {
+        let workspace = self.store.workspace(id).await?;
+        let project = self.store.project(workspace.project_id).await?;
+        let (review, approved) = self.config_at(&project, &workspace.root_path).await?;
+        Ok(json!({ "config": review, "config_approved": approved.is_some() }))
+    }
+
+    /// Approve the configuration the Owner reviewed in this workspace's checkout. Approval never
+    /// runs anything; hooks run at the next create, settle or archive.
+    pub async fn approve_hooks(
+        &self,
+        id: WorkspaceId,
+        reviewed: String,
+    ) -> Result<Value, SeiError> {
+        let workspace = self.store.workspace(id).await?;
+        let mut project = self.store.project(workspace.project_id).await?;
+        project.root_path = workspace.root_path;
+        let _serial = self.files.lock().await;
+        let home = self.home.clone();
+        let outcome =
+            tokio::task::spawn_blocking(move || trust::approve(&home, &project, &reviewed))
+                .await
+                .map_err(|e| error(ErrorCode::Internal, e.to_string()))?;
+        match outcome {
+            Ok(review) => Ok(json!({ "config": review, "config_approved": true })),
+            Err(trust::TrustError::Changed(review)) => Err(SeiError {
+                details: Some(json!({ "config": review })),
+                ..error(
+                    ErrorCode::Conflict,
+                    "the configuration changed; review it again",
+                )
+            }),
+            Err(trust::TrustError::SelfGranting) => Err(error(
+                ErrorCode::ScopeForbidden,
+                "the Space directory is inside this project; a repository cannot approve itself",
+            )),
+            Err(trust::TrustError::Io(e)) => Err(io_error(e)),
+        }
+    }
+
+    pub async fn settle(&self, id: WorkspaceId) -> Result<Value, SeiError> {
+        let workspace = self.store.workspace(id).await?;
+        let project = self.store.project(workspace.project_id).await?;
+        let key = id.to_string();
+        let hooks = match self.hooks_for(&project, &workspace.root_path).await? {
+            Ok(config) => self
+                .running
+                .run_hooks(
+                    &key,
+                    &config.hooks.on_settle,
+                    Path::new(&workspace.root_path),
+                    HOOK_TIMEOUT,
+                )
+                .await
+                .map_err(io_error)?,
+            Err(_) => Vec::new(),
+        };
+        let stopped = self.running.stop(&key, true).await;
+        let workspace = self.store.settle_workspace(id).await?;
+        Ok(json!({ "workspace": workspace, "hooks": hooks, "stopped": stopped }))
+    }
+
+    async fn append(&self, file: &str, entry: Value) -> Result<(), SeiError> {
+        let _serial = self.files.lock().await;
+        let dir = self.home.join("audit");
+        let path = dir.join(file);
+        blocking(move || {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)?;
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(path)?;
+            let mut line = serde_json::to_vec(&entry).map_err(io::Error::other)?;
+            line.push(b'\n');
+            f.write_all(&line)?;
+            f.sync_all()
+        })
+        .await
+    }
+
+    /// Archive a workspace. The record is always archived unless deleting would lose work; the
+    /// directory goes only when Sei made it, nothing else uses it, someone owns the work, and
+    /// nothing unsaved is in it. `actor` is the verified caller, never a client claim.
+    pub async fn archive(
+        &self,
+        caller: &StoreCaller,
+        id: WorkspaceId,
+        actor: Option<&str>,
+        reason: &str,
+        force: bool,
+    ) -> Result<Archived, SeiError> {
+        let Some(actor) = actor.filter(|a| !a.trim().is_empty()) else {
+            return Err(error(
+                ErrorCode::Unauthorized,
+                "cleanup needs a verified actor",
+            ));
+        };
+        if reason.trim().is_empty() {
+            return Err(error(ErrorCode::InvalidParams, "cleanup needs a reason"));
+        }
+        let view = self.store.workspace(id).await?;
+        let project = self.store.project(view.project_id).await?;
+        let members: Vec<Member> = match (&view.kind, &view.repos) {
+            (CheckoutKind::TaskFolder, Some(repos)) => serde_json::from_value(repos.clone())
+                .map_err(|e| error(ErrorCode::Internal, e.to_string()))?,
+            (CheckoutKind::Worktree, _) => vec![Member {
+                name: repo_name(&project.root_path),
+                repo_path: project.root_path.clone(),
+                worktree_path: view.root_path.clone(),
+                branch: view.branch.clone().unwrap_or_default(),
+            }],
+            _ => Vec::new(),
+        };
+        let losses = if view.managed && !view.cleaned {
+            let list = members.clone();
+            blocking(move || {
+                Ok(list
+                    .iter()
+                    .map(|m| loss::inspect(Path::new(&m.worktree_path), &m.branch))
+                    .collect::<Vec<_>>())
+            })
+            .await?
+        } else {
+            Vec::new()
+        };
+        let lossy = losses.iter().any(|l| !l.is_empty());
+        let deleting = view.managed && !view.cleaned && view.other_refs == 0 && view.owners > 0;
+        if deleting && (view.running_agents > 0 || (lossy && !force)) {
+            return Err(SeiError {
+                details: Some(json!({ "losses": losses, "running_agents": view.running_agents })),
+                ..error(
+                    ErrorCode::DirtyWorktree,
+                    "deleting this checkout would lose work; confirm with the Owner",
+                )
+            });
+        }
+        let key = id.to_string();
+        self.running.stop(&key, false).await;
+        let disk = if !view.managed {
+            Disk::Kept {
+                why: "user_directory",
+            }
+        } else if view.cleaned {
+            Disk::Deleted
+        } else if view.other_refs > 0 {
+            Disk::Kept { why: "shared" }
+        } else if view.owners == 0 {
+            Disk::Kept {
+                why: "no_task_or_agent",
+            }
+        } else {
+            let root = self.managed_root();
+            let list = members.clone();
+            let proven = blocking(move || {
+                Ok(!list.is_empty()
+                    && list.iter().all(|m| {
+                        checkout::owned(
+                            Path::new(&m.repo_path),
+                            Path::new(&m.worktree_path),
+                            &m.branch,
+                            &root,
+                        )
+                    }))
+            })
+            .await?;
+            if proven {
+                if let Ok(config) = self.hooks_for(&project, &view.root_path).await? {
+                    let _ = self
+                        .running
+                        .run_hooks(
+                            &key,
+                            &config.hooks.teardown,
+                            Path::new(&view.root_path),
+                            HOOK_TIMEOUT,
+                        )
+                        .await;
+                }
+                self.remove_disk(
+                    &project,
+                    &view.root_path,
+                    view.branch.as_deref().unwrap_or_default(),
+                    view.repos.as_ref(),
+                )
+                .await;
+                if Path::new(&view.root_path).exists() {
+                    Disk::Quarantined {
+                        why: "removal did not finish".into(),
+                    }
+                } else {
+                    self.store.mark_checkout_cleaned(view.checkout_id).await?;
+                    Disk::Deleted
+                }
+            } else {
+                Disk::Quarantined {
+                    why: "ownership could not be proven".into(),
+                }
+            }
+        };
+        let workspace = self.store.archive_workspace(caller, id).await?;
+        let entry = json!({
+            "actor": actor, "reason": reason, "workspace_id": key, "checkout_id": view.checkout_id,
+            "path": view.root_path, "disk": disk, "losses": losses, "force": force,
+            "at_unix_ms": unix_ms(),
+        });
+        if matches!(disk, Disk::Quarantined { .. }) {
+            self.append("quarantine.jsonl", entry.clone()).await?;
+        }
+        self.append("cleanup.jsonl", entry).await?;
+        let losses = if matches!(disk, Disk::Deleted) {
+            Vec::new()
+        } else {
+            losses
+        };
+        Ok(Archived {
+            workspace,
+            disk,
+            losses,
+        })
+    }
+}
+
+fn unix_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}

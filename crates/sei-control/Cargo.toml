@@ -12,6 +12,7 @@ nix = { version = "0.31", features = ["dir", "fs", "user"] }
 sei-link = { path = "../sei-link" }
 sei-store = { path = "../sei-store" }
 sei-types = { path = "../sei-types" }
+sei-worker = { path = "../sei-worker" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -19,4 +20,6 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-threa
 ulid = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+rusqlite = "0.41.1"
+sei-worker = { path = "../sei-worker" }
 tempfile = "3"

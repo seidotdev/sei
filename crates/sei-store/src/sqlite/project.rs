@@ -12,9 +12,9 @@ use sei_types::{
 use serde_json::json;
 
 const METHOD: &str = "project.register";
-const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+pub(super) const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 
-fn new_id<T: std::str::FromStr>(prefix: &str) -> T {
+pub(super) fn new_id<T: std::str::FromStr>(prefix: &str) -> T {
     format!("{prefix}{}", ulid::Ulid::generate())
         .parse()
         .unwrap_or_else(|_| unreachable!("a fresh ULID always parses"))
@@ -134,19 +134,24 @@ fn load(tx: &rusqlite::Connection, id: &str) -> Result<RegisteredProject> {
     })
 }
 
-fn register(
-    tx: &Transaction<'_>,
-    caller: &StoreCaller,
-    req: &ProjectRegistration,
-) -> Result<RegisteredProject> {
-    let caller_key = match caller {
+/// Project changes need `workspace.manage` on the Space; returns the caller's receipt key.
+fn authorize(tx: &Transaction<'_>, caller: &StoreCaller) -> Result<String> {
+    Ok(match caller {
         StoreCaller::Host => "host".to_owned(),
         StoreCaller::Device { id, member_id } => {
             let auth = authorization::device_authority(tx, *id, member_id)?;
             auth.require(Permission::WorkspaceManage, GrantTarget::Space(auth.space))?;
             id.to_string()
         }
-    };
+    })
+}
+
+fn register(
+    tx: &Transaction<'_>,
+    caller: &StoreCaller,
+    req: &ProjectRegistration,
+) -> Result<RegisteredProject> {
+    let caller_key = authorize(tx, caller)?;
     let title = req.title.trim();
     if req.idempotency_key.trim().is_empty()
         || req.canonical_key.trim().is_empty()
@@ -192,12 +197,16 @@ fn register(
     )?;
     if inserted != 1 {
         // Another key already registered this source.
-        let existing: String = tx.query_row(
-            "SELECT id FROM projects WHERE canonical_key=?",
+        let (existing, removed): (String, bool) = tx.query_row(
+            "SELECT id, deleted_at IS NOT NULL FROM projects WHERE canonical_key=?",
             [&req.canonical_key],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        return Err(StoreError::AlreadyRegistered(existing));
+        return Err(if removed {
+            StoreError::ProjectRemoved(existing)
+        } else {
+            StoreError::AlreadyRegistered(existing)
+        });
     }
     let coordinator: AgentId = new_id("agt_");
     let head = root_segment(tx)?;
@@ -239,6 +248,57 @@ fn register(
     Ok(registered)
 }
 
+/// Tombstone the project and archive its coordinator in one transaction. Rows stay for history.
+fn remove(tx: &Transaction<'_>, caller: &StoreCaller, id: &str) -> Result<()> {
+    authorize(tx, caller)?;
+    let state: Option<bool> = tx
+        .query_row(
+            "SELECT deleted_at IS NOT NULL FROM projects WHERE id=?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match state {
+        None => return Err(StoreError::Conflict),
+        Some(true) => return Ok(()),
+        Some(false) => {}
+    }
+    // Live workspaces hold checkouts and running agents; archiving them runs the loss checks first.
+    let live: Vec<String> = tx
+        .prepare("SELECT id FROM workspaces WHERE project_id=? AND archived_at IS NULL AND deleted_at IS NULL ORDER BY id")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let busy: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE project_id=? AND deleted_at IS NULL
+           AND status IN ('running','waiting_gate'))",
+        [id],
+        |r| r.get(0),
+    )?;
+    if !live.is_empty() || busy {
+        return Err(StoreError::ProjectInUse(live));
+    }
+    tx.execute(
+        &format!("UPDATE projects SET deleted_at={NOW},updated_at={NOW} WHERE id=?"),
+        [id],
+    )?;
+    tx.execute(
+        &format!("UPDATE agents SET status='archived',updated_at={NOW} WHERE project_id=? AND bot_role='project_coordinator'"),
+        [id],
+    )?;
+    Ok(())
+}
+
+/// Clear the tombstone and bring the coordinator back under its original ID.
+fn restore(tx: &Transaction<'_>, caller: &StoreCaller, id: &str) -> Result<RegisteredProject> {
+    authorize(tx, caller)?;
+    tx.execute(&format!("UPDATE projects SET deleted_at=NULL,updated_at={NOW} WHERE id=? AND deleted_at IS NOT NULL"), [id])?;
+    tx.execute(
+        &format!("UPDATE agents SET status='idle',updated_at={NOW} WHERE project_id=? AND bot_role='project_coordinator' AND status='archived'"),
+        [id],
+    )?;
+    load(tx, id)
+}
+
 impl ProjectStore for StorePool {
     async fn init_space(&self) -> StoreResult<SpaceInit> {
         let writer = self.writer.clone();
@@ -255,6 +315,28 @@ impl ProjectStore for StorePool {
         let (writer, caller, request) = (self.writer.clone(), caller.clone(), request.clone());
         blocking::unblock(move || {
             writer.transaction(None, move |tx| register(tx, &caller, &request))
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    async fn remove_project(&self, caller: &StoreCaller, id: ProjectId) -> StoreResult<()> {
+        let (writer, caller) = (self.writer.clone(), caller.clone());
+        blocking::unblock(move || {
+            writer.transaction(None, move |tx| remove(tx, &caller, &id.to_string()))
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    async fn restore_project(
+        &self,
+        caller: &StoreCaller,
+        id: ProjectId,
+    ) -> StoreResult<RegisteredProject> {
+        let (writer, caller) = (self.writer.clone(), caller.clone());
+        blocking::unblock(move || {
+            writer.transaction(None, move |tx| restore(tx, &caller, &id.to_string()))
         })
         .await
         .map_err(Into::into)

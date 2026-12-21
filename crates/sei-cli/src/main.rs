@@ -33,6 +33,43 @@ enum Command_ {
         #[command(subcommand)]
         action: Project,
     },
+    /// Create, settle and archive workspaces.
+    Workspace {
+        #[command(subcommand)]
+        action: Workspace,
+    },
+}
+
+#[derive(Subcommand)]
+enum Workspace {
+    /// Create a workspace in a project.
+    New {
+        project_id: String,
+        #[arg(long)]
+        title: Option<String>,
+        /// local, worktree, dir or task_folder.
+        #[arg(long, default_value = "local")]
+        checkout: String,
+        /// Start point for a new branch.
+        #[arg(long)]
+        base: Option<String>,
+        /// A project to include in a task folder. Repeat for each repository.
+        #[arg(long = "repo")]
+        repos: Vec<String>,
+    },
+    /// Run the settle hooks and stop services marked to stop on settle.
+    Settle { workspace_id: String },
+    /// Archive a workspace. Its directory is deleted only when nothing unsaved would be lost.
+    Archive {
+        workspace_id: String,
+        /// Delete even with unsaved work, after reviewing what would be lost.
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value = "archived with sei workspace archive")]
+        reason: String,
+    },
+    /// Review and approve the repository configuration this workspace would run.
+    ApproveHooks { workspace_id: String },
 }
 
 #[derive(Subcommand)]
@@ -41,6 +78,10 @@ enum Project {
     Add { path: PathBuf },
     /// Show a project and the repository configuration waiting for approval.
     Inspect { project_id: String },
+    /// Remove a project and archive its coordinator. History is kept; `restore` undoes it.
+    Remove { project_id: String },
+    /// Bring back a removed project and its coordinator under the same IDs.
+    Restore { project_id: String },
 }
 
 #[derive(Subcommand)]
@@ -86,6 +127,7 @@ fn main() -> ExitCode {
         let action = match command {
             Command_::Daemon { action } => action,
             Command_::Project { action } => return project(&home, action).await.map_err(fail),
+            Command_::Workspace { action } => return workspace(&home, action).await.map_err(fail),
         };
         match action {
             Daemon::Run { explicit } => {
@@ -174,15 +216,45 @@ async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
             let path =
                 std::path::absolute(&path).map_err(|e| LinkError::Unreachable(e.to_string()))?;
             // One key per invocation, so the retry below cannot register twice.
-            let key = format!("cli_{}_{}", std::process::id(), now_nanos());
+            let key = new_key();
             ("project.register", json!({ "path": path }), Some(key))
         }
         Project::Inspect { project_id } => {
             ("project.inspect", json!({ "project_id": project_id }), None)
         }
+        Project::Remove { project_id } => {
+            ("project.remove", json!({ "project_id": project_id }), None)
+        }
+        Project::Restore { project_id } => {
+            ("project.restore", json!({ "project_id": project_id }), None)
+        }
     };
+    send(home, method, params, key).await
+}
+
+async fn send(
+    home: &Path,
+    method: &str,
+    params: serde_json::Value,
+    key: Option<String>,
+) -> Result<(), LinkError> {
+    let result = call(home, method, params, key).await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&result).unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// Call the daemon, starting it if needed. A keyed write is retried once with the same key.
+async fn call(
+    home: &Path,
+    method: &str,
+    params: serde_json::Value,
+    key: Option<String>,
+) -> Result<serde_json::Value, LinkError> {
     let mut retried = false;
-    let result = loop {
+    loop {
         let mut connection = local::connect(home, true, Some(&launch))
             .await?
             .expect("started");
@@ -191,14 +263,72 @@ async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
             .await
         {
             Err(LinkError::Unreachable(_)) if key.is_some() && !retried => retried = true,
-            other => break other?,
+            other => return other,
         }
-    };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&result).unwrap_or_default()
-    );
-    Ok(())
+    }
+}
+
+fn new_key() -> String {
+    format!("cli_{}_{}", std::process::id(), now_nanos())
+}
+
+async fn workspace(home: &Path, action: Workspace) -> Result<(), LinkError> {
+    match action {
+        Workspace::New {
+            project_id,
+            title,
+            checkout,
+            base,
+            repos,
+        } => {
+            let params = json!({ "project_id": project_id, "title": title, "checkout": checkout, "base": base, "repos": repos });
+            send(home, "workspace.create", params, Some(new_key())).await
+        }
+        Workspace::Settle { workspace_id } => {
+            send(
+                home,
+                "workspace.settle",
+                json!({ "workspace_id": workspace_id }),
+                None,
+            )
+            .await
+        }
+        Workspace::Archive {
+            workspace_id,
+            force,
+            reason,
+        } => {
+            let params = json!({ "workspace_id": workspace_id, "force": force, "reason": reason });
+            send(home, "workspace.archive", params, None).await
+        }
+        Workspace::ApproveHooks { workspace_id } => {
+            let review = call(
+                home,
+                "workspace.inspect_hooks",
+                json!({ "workspace_id": workspace_id }),
+                None,
+            )
+            .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&review["config"]).unwrap_or_default()
+            );
+            if review["config_approved"] == true {
+                println!("Already approved.");
+                return Ok(());
+            }
+            print!("Allow these files to run in this project? [y/N] ");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let mut answer = String::new();
+            let _ = std::io::stdin().read_line(&mut answer);
+            if !answer.trim().eq_ignore_ascii_case("y") {
+                println!("Not approved.");
+                return Ok(());
+            }
+            let params = json!({ "workspace_id": workspace_id, "config_sha256": review["config"]["config_sha256"] });
+            send(home, "workspace.approve_hooks", params, None).await
+        }
+    }
 }
 
 fn now_nanos() -> u128 {

@@ -1,9 +1,9 @@
 use futures_lite::future::block_on;
-use sei_store::{ProjectStore, sqlite::StorePool};
+use sei_store::{ProjectStore, WorkspaceStore, sqlite::StorePool};
 use sei_types::{
     error::ErrorCode,
-    schema::ProjectKind,
-    store::{ProjectRegistration, StoreCaller},
+    schema::{CheckoutKind, ProjectKind},
+    store::{ProjectRegistration, StoreCaller, WorkspaceCreate},
 };
 
 fn request(key: &str, canonical_key: &str, title: &str) -> ProjectRegistration {
@@ -78,4 +78,66 @@ fn write_rpc_idempotency_survives_daemon_restart_and_rejects_mismatched_params()
         1
     );
     assert!(rows.iter().all(|r| r.2.is_none() && r.3 == "idle"));
+}
+
+#[test]
+fn a_removed_project_keeps_its_history_and_restores_under_the_same_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let space = dir.path().join("space");
+    let host = StoreCaller::Host;
+    let pool = StorePool::open(&space).unwrap();
+    let demo =
+        block_on(pool.register_project(&host, &request("k1", "git:h/a/demo", "Demo"))).unwrap();
+    let ws = block_on(pool.create_workspace(
+        &host,
+        &WorkspaceCreate {
+            idempotency_key: "w1".into(),
+            project_id: demo.project_id,
+            title: "fix".into(),
+            kind: CheckoutKind::LocalCheckout,
+            root_path: "/work/demo".into(),
+            branch: None,
+            base_ref: None,
+            managed: false,
+            repos: None,
+        },
+    ))
+    .unwrap();
+
+    // A live workspace holds a checkout; removal waits until it is archived.
+    let busy = block_on(pool.remove_project(&host, demo.project_id)).unwrap_err();
+    assert_eq!(busy.code, ErrorCode::Conflict);
+    assert!(busy.message.contains(&ws.workspace_id.to_string()));
+    block_on(pool.archive_workspace(&host, ws.workspace_id)).unwrap();
+    block_on(pool.remove_project(&host, demo.project_id)).unwrap();
+    block_on(pool.remove_project(&host, demo.project_id)).unwrap();
+    assert!(block_on(pool.project(demo.project_id)).is_err());
+
+    // Adding the same source again points at the removed project instead of a duplicate.
+    let again =
+        block_on(pool.register_project(&host, &request("k2", "git:h/a/demo", "Demo"))).unwrap_err();
+    assert_eq!(again.code, ErrorCode::Conflict);
+    assert!(again.message.contains("restore"));
+    drop(pool);
+    let db = rusqlite::Connection::open(space.join("sei.db")).unwrap();
+    let coordinator: String = db
+        .query_row(
+            "SELECT status FROM agents WHERE id=?",
+            [demo.coordinator_id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(coordinator, "archived");
+    drop(db);
+
+    let pool = StorePool::open(&space).unwrap();
+    assert_eq!(
+        block_on(pool.restore_project(&host, demo.project_id)).unwrap(),
+        demo
+    );
+    assert_eq!(
+        block_on(pool.restore_project(&host, demo.project_id)).unwrap(),
+        demo
+    );
+    assert_eq!(block_on(pool.project(demo.project_id)).unwrap(), demo);
 }

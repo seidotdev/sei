@@ -1,0 +1,89 @@
+//! What deleting a checkout would lose. Ported from git-cow's cleanup checks, with Paseo's
+//! `--not --remotes` test for commits nobody else holds.
+use crate::checkout::git;
+use serde::Serialize;
+use std::path::Path;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Loss {
+    pub path: String,
+    /// Changed, staged, untracked, assume-unchanged and skip-worktree files.
+    pub uncommitted: Vec<String>,
+    /// Commits only this checkout's branch holds: on no remote, tag or other branch.
+    pub unpushed: Vec<String>,
+    /// Git could not answer, so nothing here is known to be safe.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<String>,
+}
+
+impl Loss {
+    pub fn is_empty(&self) -> bool {
+        self.uncommitted.is_empty() && self.unpushed.is_empty() && self.unreadable.is_none()
+    }
+}
+
+const LIMIT: usize = 50;
+
+/// Inspect `wt`, whose own branch is `branch`.
+pub fn inspect(wt: &Path, branch: &str) -> Loss {
+    let mut loss = Loss {
+        path: wt.to_string_lossy().into_owned(),
+        ..Loss::default()
+    };
+    if let Err(e) = fill(&mut loss, wt, branch) {
+        loss.unreadable = Some(e.to_string());
+    }
+    loss
+}
+
+fn fill(loss: &mut Loss, wt: &Path, branch: &str) -> std::io::Result<()> {
+    // Version 2 starts every line with its kind, so trimmed output keeps each path intact.
+    let status = git(
+        wt,
+        &[
+            "status",
+            "--porcelain=v2",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    for line in status.lines() {
+        let fields = match line.as_bytes().first() {
+            Some(b'1') => 9,
+            Some(b'2') => 10,
+            Some(b'u') => 11,
+            _ => 2,
+        };
+        loss.uncommitted
+            .push(line.splitn(fields, ' ').last().unwrap_or(line).to_owned());
+    }
+    // `ls-files -v` marks assume-unchanged with a lower-case tag and skip-worktree with `S`.
+    for line in git(wt, &["ls-files", "-v"])?.lines() {
+        if let Some((tag, file)) = line.split_once(' ')
+            && (tag == "S" || tag.chars().all(|c| c.is_ascii_lowercase()))
+        {
+            loss.uncommitted.push(file.to_owned());
+        }
+    }
+    let others: Vec<String> = git(wt, &["for-each-ref", "--format=%(refname)", "refs/heads"])?
+        .lines()
+        .filter(|r| *r != format!("refs/heads/{branch}"))
+        .map(str::to_owned)
+        .collect();
+    let mut args = vec![
+        "log".to_owned(),
+        format!("--max-count={LIMIT}"),
+        "--format=%h %s".to_owned(),
+        "HEAD".to_owned(),
+        "--not".to_owned(),
+        "--remotes".to_owned(),
+        "--tags".to_owned(),
+    ];
+    // Every name after `--not` is excluded: this branch's commits that no other ref holds.
+    args.extend(others);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    loss.unpushed
+        .extend(git(wt, &args)?.lines().map(str::to_owned));
+    loss.uncommitted.truncate(LIMIT);
+    Ok(())
+}

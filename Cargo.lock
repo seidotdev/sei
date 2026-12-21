@@ -392,6 +392,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "git-cow"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1309397f89fb2011bf6e7123d7e3fd96f08d36cc4e98ffb5a48e99cc0df9525c"
+
+[[package]]
 name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -735,9 +741,11 @@ name = "sei-control"
 version = "0.1.0"
 dependencies = [
  "nix",
+ "rusqlite",
  "sei-link",
  "sei-store",
  "sei-types",
+ "sei-worker",
  "serde",
  "serde_json",
  "sha2",
@@ -792,6 +800,18 @@ dependencies = [
  "time",
  "transcript-ir",
  "ulid",
+]
+
+[[package]]
+name = "sei-worker"
+version = "0.1.0"
+dependencies = [
+ "git-cow",
+ "nix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

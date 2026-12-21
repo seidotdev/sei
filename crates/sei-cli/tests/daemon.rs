@@ -259,3 +259,31 @@ fn a_socket_that_leads_to_another_space_is_refused() {
     assert!(sei(Some(&one), &one, &["daemon", "stop"]).status.success());
     wait_exit(&one);
 }
+
+#[test]
+fn back_to_back_commands_wait_for_the_previous_daemon_to_leave() {
+    let dir = tempfile::tempdir().unwrap();
+    let (home, folder) = (dir.path().join("space"), dir.path().join("notes"));
+    std::fs::create_dir_all(&folder).unwrap();
+    let added = sei(
+        Some(&home),
+        dir.path(),
+        &["project", "add", folder.to_str().unwrap()],
+    );
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let project: serde_json::Value = serde_json::from_slice(&added.stdout).unwrap();
+    let id = project["project_id"].as_str().unwrap();
+    // Each command starts right after the previous one's daemon begins to shut down.
+    for _ in 0..10 {
+        let out = sei(Some(&home), dir.path(), &["project", "inspect", id]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

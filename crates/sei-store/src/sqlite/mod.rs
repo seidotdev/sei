@@ -12,6 +12,7 @@ mod project;
 mod purge;
 mod replay;
 mod retry;
+mod workspaces;
 pub use retry::{ClosedAttempt, JournalRecord, RetryBilling, RetryEvidenceSource};
 mod repos;
 mod search;
@@ -57,6 +58,12 @@ pub enum StoreError {
     ScopeChanged,
     #[error("this source is already registered as {0}")]
     AlreadyRegistered(String),
+    #[error(
+        "this source belongs to removed project {0}; restore it with `sei project restore {0}`"
+    )]
+    ProjectRemoved(String),
+    #[error("archive the project's workspaces and stop its agents first: {0:?}")]
+    ProjectInUse(Vec<String>),
     #[error("invalid event record")]
     InvalidEvent,
     #[error(transparent)]
@@ -86,7 +93,9 @@ impl StoreError {
             Self::Conflict
             | Self::ReadChanged
             | Self::ScopeChanged
-            | Self::AlreadyRegistered(_) => ErrorCode::Conflict,
+            | Self::AlreadyRegistered(_)
+            | Self::ProjectRemoved(_)
+            | Self::ProjectInUse(_) => ErrorCode::Conflict,
             Self::KeyConflict => ErrorCode::ConflictIdempotency,
             Self::NewerSchema => ErrorCode::SchemaReadOnly,
             Self::Unknown => ErrorCode::StorageOutcomeUnknown,

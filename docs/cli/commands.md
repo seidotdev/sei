@@ -54,8 +54,23 @@ A new Space already has its built-in coordinator, `@sei`. Adding a project also 
 |---|---|
 | `sei project add <path>` | Register a repository, a subfolder of one, or a plain folder, and create its Project Coordinator. Running it again for a registered source reports the existing project. |
 | `sei project inspect <project-id>` | Show each repository file that can run code or extend an agent (`sei.json`, `.sei/`, `.mcp.json`, `.claude/`, `.cursor/mcp.json`), what it would enable, and whether you have approved it |
+| `sei project remove <project-id>` | Remove a project and archive its coordinator. Its history stays. Archive the project's workspaces first; a running agent blocks removal |
+| `sei project restore <project-id>` | Bring back a removed project and its coordinator under the same IDs. Adding a removed project's folder again points you here |
 
 Repository configuration stays disabled until you approve its exact content on this machine. Any change to those files, or to the project's identity, needs a new approval. Sei records approvals in your Space directory and never writes them into the repository.
+
+A link inside one of those files may point elsewhere in the project. Sei refuses to review a link that leads outside the project, a special file such as a pipe, or files too large to review. Hooks and services run from the exact content you approved; approving never runs anything by itself.
+
+## Workspaces
+
+| Command | Description |
+|---|---|
+| `sei workspace new <project-id> [--title "..."] [--checkout local\|worktree\|dir\|task_folder] [--base <ref>] [--repo <project-id>]...` | Work in the project folder itself (`local`, the default), in a plain folder (`dir`), on a new branch in a separate worktree (`worktree`), or across several repositories at once (`task_folder`, one `--repo` per repository). A new worktree starts from the committed state of `--base` and never carries your uncommitted changes. If any repository in a task folder fails, the ones already made are removed. |
+| `sei workspace approve-hooks <workspace-id>` | Show the repository files that would run and what they enable, then ask you to approve them |
+| `sei workspace settle <workspace-id>` | Run the settle hooks and stop services marked to stop on settle |
+| `sei workspace archive <workspace-id> [--force] [--reason "..."]` | Archive the workspace and, when safe, delete the worktree Sei created for it |
+
+Archiving never deletes your own folder, even with `--force`. A worktree Sei created is deleted only when no other workspace uses it, an agent or task worked in it, and it holds nothing unsaved. If it has uncommitted files or commits that exist nowhere else, archiving stops and lists them; `--force` deletes anyway after you have reviewed that list. A worktree whose origin Sei cannot confirm is kept on disk and listed for you to handle. Every cleanup records who asked for it and why.
 
 ## Agents
 

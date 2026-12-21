@@ -503,7 +503,83 @@ pub trait ProjectStore {
         caller: &StoreCaller,
         request: &ProjectRegistration,
     ) -> StoreResult<RegisteredProject>;
+    /// Tombstone a project and archive its coordinator together. Refused while workspaces or
+    /// agents are live. Removing a removed project succeeds.
+    async fn remove_project(
+        &self,
+        caller: &StoreCaller,
+        id: crate::id::ProjectId,
+    ) -> StoreResult<()>;
+    /// Undo a removal under the original project and coordinator IDs.
+    async fn restore_project(
+        &self,
+        caller: &StoreCaller,
+        id: crate::id::ProjectId,
+    ) -> StoreResult<RegisteredProject>;
     async fn project(&self, id: crate::id::ProjectId) -> StoreResult<RegisteredProject>;
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkspaceCreate {
+    pub idempotency_key: String,
+    pub project_id: crate::id::ProjectId,
+    pub title: String,
+    pub kind: crate::schema::CheckoutKind,
+    /// Absolute checkout root. For a new managed checkout it is derived from the key, so a retry
+    /// after a crash finds the same directory.
+    pub root_path: String,
+    pub branch: Option<String>,
+    pub base_ref: Option<String>,
+    pub managed: bool,
+    /// For a task folder: `[{ name, repoPath, worktreePath, branch }]`.
+    pub repos: Option<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceView {
+    pub workspace_id: crate::id::WorkspaceId,
+    pub project_id: crate::id::ProjectId,
+    pub checkout_id: crate::id::CheckoutId,
+    pub title: String,
+    pub triage_status: crate::schema::WorkspaceTriageStatus,
+    pub kind: crate::schema::CheckoutKind,
+    pub root_path: String,
+    pub branch: Option<String>,
+    pub base_ref: Option<String>,
+    pub managed: bool,
+    pub repos: Option<Value>,
+    pub cleaned: bool,
+    /// Other live workspaces on the same checkout.
+    pub other_refs: u64,
+    /// Agents on this workspace's checkout that are running now.
+    pub running_agents: u64,
+    /// Agents and tasks that own work in this workspace.
+    pub owners: u64,
+}
+
+/// Workspaces and the checkouts they use.
+pub trait WorkspaceStore {
+    /// The workspace an earlier call with this key created, if any. Different parameters
+    /// under the same key conflict.
+    async fn workspace_replay(
+        &self,
+        caller: &StoreCaller,
+        request: &WorkspaceCreate,
+    ) -> StoreResult<Option<WorkspaceView>>;
+    async fn create_workspace(
+        &self,
+        caller: &StoreCaller,
+        request: &WorkspaceCreate,
+    ) -> StoreResult<WorkspaceView>;
+    async fn workspace(&self, id: crate::id::WorkspaceId) -> StoreResult<WorkspaceView>;
+    async fn settle_workspace(&self, id: crate::id::WorkspaceId) -> StoreResult<WorkspaceView>;
+    /// Archive the record. Disk cleanup is a separate, later step. Archiving again is a no-op.
+    async fn archive_workspace(
+        &self,
+        caller: &StoreCaller,
+        id: crate::id::WorkspaceId,
+    ) -> StoreResult<WorkspaceView>;
+    async fn mark_checkout_cleaned(&self, id: crate::id::CheckoutId) -> StoreResult<()>;
 }
 
 /// Optional daily Markdown copy of a Bot's diary.

@@ -176,6 +176,9 @@ pub type Launcher = dyn Fn(&Path) -> io::Result<Child>;
 
 /// Connect to the Space's daemon. Without `start`, report `None` when no daemon runs.
 /// With `start`, one caller at a time may launch it under `run/start.lock`.
+/// Exit status of a daemon that found another one holding its Space (`EX_TEMPFAIL`).
+pub const EXIT_INCUMBENT: u8 = 75;
+
 pub async fn connect(
     home: &Path,
     keep_alive: bool,
@@ -205,9 +208,14 @@ pub async fn connect(
             Probe::Missing | Probe::Leaving => {}
         }
         if let Some(status) = child.as_mut().map(Child::try_wait).transpose()?.flatten() {
-            return Err(LinkError::Unreachable(format!(
-                "the daemon exited during start ({status})"
-            )));
+            if status.code() != Some(i32::from(EXIT_INCUMBENT)) {
+                return Err(LinkError::Unreachable(format!(
+                    "the daemon exited during start ({status})"
+                )));
+            }
+            // The previous daemon still held the Space while it shut down. Start again once
+            // it has gone.
+            child = None;
         }
         if Instant::now() >= deadline {
             return Err(LinkError::Unreachable(
