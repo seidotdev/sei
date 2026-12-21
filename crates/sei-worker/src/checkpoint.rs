@@ -70,10 +70,21 @@ impl Drop for ScratchIndex {
 #[serde(rename_all = "camelCase")]
 pub struct GitSnapshot {
     pub repo_path: String,
+    /// The ref that keeps the snapshot alive.
+    #[serde(default)]
+    pub git_ref: String,
     pub commit: String,
     pub tree: String,
     /// The branch commit the snapshot was taken on, `None` before the first commit.
-    pub head: Option<String>,
+    #[serde(alias = "head")]
+    pub head_sha: Option<String>,
+    /// Changes since the snapshot before it in the same series, or since `head_sha`.
+    #[serde(default)]
+    pub files_changed: u64,
+    #[serde(default)]
+    pub insertions: u64,
+    #[serde(default)]
+    pub deletions: u64,
 }
 
 /// The repository root containing `dir`.
@@ -100,40 +111,143 @@ pub fn index_locked(repo: &Path) -> io::Result<bool> {
 /// under `refs/sei/checkpoints/<id>`.
 // shortcut: hashes every changed and untracked file on each capture; keep the scratch index
 // between captures (as t3code does) when large trees make this slow.
-pub fn capture(repo: &Path, id: &str) -> io::Result<GitSnapshot> {
+pub fn capture(repo: &Path, id: &str, previous: Option<&str>) -> io::Result<GitSnapshot> {
     let root = toplevel(repo)?;
-    let head = git(
-        &root,
-        &[],
-        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-    )
-    .ok()
-    .map(text)
-    .filter(|h| !h.is_empty());
-    let index = ScratchIndex::new(&root)?;
-    match &head {
-        Some(h) => git(&root, &index.env(), &["read-tree", h])?,
-        None => git(&root, &index.env(), &["read-tree", "--empty"])?,
-    };
-    git(&root, &index.env(), &["add", "-A", "--", "."])?;
-    let tree = text(git(&root, &index.env(), &["write-tree"])?);
+    let head = head_of(&root);
+    let tree = tree_of(&root, head.as_deref())?;
     let message = format!("sei checkpoint {id}");
     let mut args = vec!["commit-tree", tree.as_str(), "-m", message.as_str()];
     if let Some(h) = &head {
         args.extend(["-p", h.as_str()]);
     }
     let commit = text(git(&root, &[], &args)?);
-    git(
-        &root,
-        &[],
-        &["update-ref", &format!("refs/sei/checkpoints/{id}"), &commit],
-    )?;
+    let git_ref = format!("refs/sei/checkpoints/{id}");
+    git(&root, &[], &["update-ref", &git_ref, &commit])?;
+    // A previous snapshot that is gone falls back to the branch commit.
+    let base = previous
+        .filter(|p| present(&root, p))
+        .map(str::to_owned)
+        .or_else(|| head.clone())
+        .unwrap_or_else(|| EMPTY_TREE.into());
+    let diff = changes(&root, &base, &commit)?;
     Ok(GitSnapshot {
         repo_path: root.to_string_lossy().into_owned(),
+        git_ref,
         commit,
         tree,
-        head,
+        head_sha: head,
+        files_changed: diff.len() as u64,
+        insertions: diff.iter().filter_map(|c| c.insertions).sum(),
+        deletions: diff.iter().filter_map(|c| c.deletions).sum(),
     })
+}
+
+fn head_of(root: &Path) -> Option<String> {
+    git(
+        root,
+        &[],
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    )
+    .ok()
+    .map(text)
+    .filter(|h| !h.is_empty())
+}
+
+fn tree_of(root: &Path, head: Option<&str>) -> io::Result<String> {
+    let index = ScratchIndex::new(root)?;
+    match head {
+        Some(h) => git(root, &index.env(), &["read-tree", h])?,
+        None => git(root, &index.env(), &["read-tree", "--empty"])?,
+    };
+    git(root, &index.env(), &["add", "-A", "--", "."])?;
+    Ok(text(git(root, &index.env(), &["write-tree"])?))
+}
+
+/// The tree of the work tree as it is now, built in a private index; nothing is pinned.
+pub fn current_tree(repo: &Path) -> io::Result<String> {
+    let root = toplevel(repo)?;
+    let head = head_of(&root);
+    tree_of(&root, head.as_deref())
+}
+
+/// Git's empty tree, the base of a repository with no commits.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// One path that differs between two snapshots.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Change {
+    pub path: String,
+    /// `added`, `deleted` or `modified`.
+    pub status: &'static str,
+    /// Line counts; `None` for binary files and plain-directory entries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insertions: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u64>,
+}
+
+/// The paths that differ between two trees or commits, with line counts.
+pub fn changes(repo: &Path, from: &str, to: &str) -> io::Result<Vec<Change>> {
+    let status = text(git(
+        repo,
+        &[],
+        &["diff", "--no-renames", "--name-status", from, to],
+    )?);
+    let counts = text(git(
+        repo,
+        &[],
+        &["diff", "--no-renames", "--numstat", from, to],
+    )?);
+    let mut lines = std::collections::HashMap::new();
+    for line in counts.lines() {
+        let mut parts = line.splitn(3, '\t');
+        if let (Some(i), Some(d), Some(path)) = (parts.next(), parts.next(), parts.next()) {
+            lines.insert(path.to_owned(), (i.parse().ok(), d.parse().ok()));
+        }
+    }
+    Ok(status
+        .lines()
+        .filter_map(|line| {
+            let (code, path) = line.split_once('\t')?;
+            let (insertions, deletions) = lines.get(path).copied().unwrap_or((None, None));
+            Some(Change {
+                path: path.to_owned(),
+                status: match code {
+                    "A" => "added",
+                    "D" => "deleted",
+                    _ => "modified",
+                },
+                insertions,
+                deletions,
+            })
+        })
+        .collect())
+}
+
+/// Entries that differ between two plain-directory manifests.
+pub fn manifest_changes(from: &Manifest, to: &Manifest) -> Vec<Change> {
+    let mut out = Vec::new();
+    for (path, entry) in to {
+        match from.get(path) {
+            None => out.push((path, "added")),
+            Some(old) if old != entry => out.push((path, "modified")),
+            _ => {}
+        }
+    }
+    out.extend(
+        from.keys()
+            .filter(|p| !to.contains_key(*p))
+            .map(|p| (p, "deleted")),
+    );
+    out.sort();
+    out.into_iter()
+        .map(|(path, status)| Change {
+            path: path.clone(),
+            status,
+            insertions: None,
+            deletions: None,
+        })
+        .collect()
 }
 
 /// Files a snapshot holds, by path relative to the repository root.

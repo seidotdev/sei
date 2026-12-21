@@ -798,7 +798,7 @@ fn a_turn_left_running_when_the_daemon_dies_is_settled_on_restart_without_rerunn
     // The Worker loses its link, cancels and stops its harness on its own.
     wait_for("the Worker to stop", || !alive(worker));
     wait_for("the harness and its tool to stop", || {
-        !alive(pids["tool"].as_i64().unwrap())
+        !alive(pids["codex"].as_i64().unwrap()) && !alive(pids["tool"].as_i64().unwrap())
     });
     wait_for("the lock to free", || daemon_gone(dir.path()));
     // A new daemon settles the abandoned turn before serving; nothing reruns it.
@@ -1384,4 +1384,74 @@ fn each_turn_leaves_a_checkpoint_the_owner_can_roll_back_to_and_undo() {
     );
     running.kill().unwrap();
     running.wait().unwrap();
+}
+
+#[test]
+fn services_a_killed_daemon_left_running_are_stopped_by_the_next_daemon() {
+    let (dir, repo, project) = space();
+    let marker = format!("sleep 37{}", std::process::id() % 1000);
+    fs::write(
+        repo.join("sei.json"),
+        format!(r#"{{"services": [{{"name": "web", "cmd": "exec {marker}"}}]}}"#),
+    )
+    .unwrap();
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let json = |out: Output| -> serde_json::Value {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let first = json(sei(dir.path(), "hang", &["workspace", "new", &project]));
+    let ws = first["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut approve = command(dir.path(), "hang", &["workspace", "approve-hooks", &ws])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(approve.stdin.as_mut().unwrap(), b"y\n").unwrap();
+    assert!(approve.wait().unwrap().success());
+    let second = json(sei(dir.path(), "hang", &["workspace", "new", &project]));
+    assert_eq!(second["hooks"]["services"][0], "web", "{second}");
+    let service = || {
+        !Command::new("pgrep")
+            .args(["-f", &marker])
+            .output()
+            .unwrap()
+            .stdout
+            .is_empty()
+    };
+    assert!(service());
+
+    // The daemon dies without stopping anything; its service is orphaned.
+    let space_home = dir.path().join("space").canonicalize().unwrap();
+    let pid = Command::new("pgrep")
+        .args(["-f", &format!("{} daemon run", space_home.display())])
+        .output()
+        .unwrap();
+    let pid: i32 = String::from_utf8_lossy(&pid.stdout)
+        .lines()
+        .next()
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    wait_for("the lock to free", || daemon_gone(dir.path()));
+    assert!(service(), "nothing stops it until a daemon starts again");
+
+    let _again = resident(dir.path(), &log);
+    wait_for("the next daemon to stop the orphaned service", || {
+        !service()
+    });
 }

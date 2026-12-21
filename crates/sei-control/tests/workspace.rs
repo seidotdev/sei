@@ -1134,3 +1134,261 @@ async fn plain_directory_rolls_back_by_manifest_and_isolates_outside_changes() {
     assert!(e.message.contains("outside"), "{}", e.message);
     assert_eq!(s.store.checkpoints(ws).await.unwrap().len(), count);
 }
+
+#[tokio::test]
+async fn approved_worktree_paths_are_shared_or_copied_and_previews_stay_on_loopback() {
+    let s = space();
+    let config = r#"{
+        "worktree": {"sharedPaths": [".vscode", "tracked.txt", "draft.txt", "missing", "../out", "escape"],
+                     "copyInclude": [".worktreeinclude"]},
+        "hooks": {"setup": [{"cmd": "cat .env.local > setup-saw"}]},
+        "services": [{"name": "web", "cmd": "exec sleep 313", "previewUrl": "http://localhost:3000", "autoOpenPreview": true},
+                     {"name": "api", "cmd": "exec sleep 314", "previewUrl": "http://evil.test/"}]
+    }"#;
+    let root = repo(
+        &s.dir,
+        "app",
+        &[
+            ("sei.json", config),
+            (
+                ".gitignore",
+                ".vscode/\n.env.local\n.cache/\nsecrets/\nescape\n",
+            ),
+            (
+                ".worktreeinclude",
+                "# private copies\n.env.local\n.cache\n*.key\n!x\nsecrets/../.git\n",
+            ),
+            ("tracked.txt", "t"),
+        ],
+    );
+    fs::create_dir_all(root.join(".vscode")).unwrap();
+    fs::write(root.join(".vscode/settings.json"), "{}").unwrap();
+    fs::write(root.join(".env.local"), "TOKEN=synthetic-marker").unwrap();
+    fs::create_dir_all(root.join(".cache/deep")).unwrap();
+    fs::write(root.join(".cache/deep/blob"), "c").unwrap();
+    std::os::unix::fs::symlink("/etc", root.join("escape")).unwrap();
+    // Untracked but not ignored: the user's work in progress, not shared state.
+    fs::write(root.join("draft.txt"), "wip").unwrap();
+    let project = s.project(&root, "app").await;
+    let open = |key: &'static str| {
+        s.workspaces.create(
+            &StoreCaller::Host,
+            project,
+            None,
+            CheckoutKind::Worktree,
+            None,
+            vec![],
+            key.into(),
+        )
+    };
+    // Nothing is shared or copied until the configuration, include list included, is approved.
+    let first = open("k1").await.unwrap();
+    let wt = PathBuf::from(&first.workspace.root_path);
+    assert!(first.paths.is_empty() && !wt.join(".env.local").exists());
+    let review = s
+        .workspaces
+        .hooks_review(first.workspace.workspace_id)
+        .await
+        .unwrap();
+    let shown = review.to_string();
+    assert!(
+        shown.contains("copy into new worktrees: .env.local"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("share with new worktrees: .vscode"),
+        "{shown}"
+    );
+    let HookState::NeedsApproval { config_sha256 } = first.hooks else {
+        panic!()
+    };
+    s.workspaces
+        .approve_hooks(first.workspace.workspace_id, config_sha256)
+        .await
+        .unwrap();
+
+    let second = open("k2").await.unwrap();
+    let wt = PathBuf::from(&second.workspace.root_path);
+    let action = |p: &str| {
+        second
+            .paths
+            .iter()
+            .find(|l| l.path == p)
+            .map(|l| l.action)
+            .unwrap_or("absent")
+    };
+    assert_eq!(action(".vscode"), "shared");
+    assert_eq!(
+        fs::read_link(wt.join(".vscode")).unwrap(),
+        root.join(".vscode").canonicalize().unwrap()
+    );
+    assert_eq!(action(".env.local"), "copied");
+    assert!(
+        !fs::symlink_metadata(wt.join(".env.local"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "a private copy"
+    );
+    assert_eq!(action(".cache"), "copied");
+    assert_eq!(read(&wt.join(".cache/deep/blob")), "c");
+    assert_eq!(
+        action("tracked.txt"),
+        "skipped",
+        "the checkout already has tracked files"
+    );
+    assert_eq!(
+        action("draft.txt"),
+        "skipped",
+        "only ignored entries are shared: {:?}",
+        second.paths
+    );
+    assert!(!wt.join("draft.txt").exists());
+    assert_eq!(action("missing"), "skipped");
+    assert_eq!(action("../out"), "skipped");
+    assert_eq!(
+        action("escape"),
+        "skipped",
+        "a link out of the source is never shared"
+    );
+    assert_eq!(action("*.key"), "absent", "globs are ignored");
+    assert!(!wt.join("escape").exists());
+    // Setup ran after the copies, and saw them.
+    assert_eq!(read(&wt.join("setup-saw")), "TOKEN=synthetic-marker");
+    let HookState::Ran { previews, .. } = &second.hooks else {
+        panic!("{:?}", second.hooks)
+    };
+    assert_eq!(previews.len(), 1, "{previews:?}");
+    assert_eq!(previews[0]["url"], "http://localhost:3000");
+    assert_eq!(previews[0]["auto_open"], true);
+
+    // The include list changing on disk after approval neither widens the copy nor runs.
+    fs::write(root.join(".worktreeinclude"), ".env.local\nsecrets\n").unwrap();
+    fs::create_dir_all(root.join("secrets")).unwrap();
+    fs::write(root.join("secrets/k"), "k").unwrap();
+    git(&root, &["add", ".worktreeinclude"]);
+    git(&root, &["commit", "-qm", "widen"]);
+    let third = open("k3").await.unwrap();
+    assert!(
+        matches!(third.hooks, HookState::NeedsApproval { .. }),
+        "{:?}",
+        third.hooks
+    );
+    assert!(
+        !PathBuf::from(&third.workspace.root_path)
+            .join("secrets")
+            .exists()
+    );
+    s.workspaces
+        .settle(second.workspace.workspace_id)
+        .await
+        .unwrap();
+    for w in [
+        first.workspace.workspace_id,
+        second.workspace.workspace_id,
+        third.workspace.workspace_id,
+    ] {
+        let _ = s
+            .workspaces
+            .archive(&StoreCaller::Host, w, ACTOR, "done", true)
+            .await;
+    }
+    let _ = Command::new("pkill").args(["-f", "sleep 31[34]"]).status();
+}
+
+#[tokio::test]
+async fn checkpoint_refs_follow_the_data_contract_and_diff_reads_without_recording() {
+    let s = space();
+    let root = repo(&s.dir, "app", &[("a.txt", "1\n2\n")]);
+    let project = s.project(&root, "app").await;
+    let (ws, wt, agent) = s.workspace(project, CheckoutKind::Worktree, "k").await;
+    let cps = s.checkpoints();
+    cps.baseline(ws, agent).await.unwrap();
+    let base = s.store.checkpoints(ws).await.unwrap()[0].clone();
+    fs::write(wt.join("a.txt"), "1\nchanged\nadded\n").unwrap();
+    fs::write(wt.join("b.txt"), "b\n").unwrap();
+    let turn = cps
+        .capture(ws, agent, CheckpointKind::TurnEnd, Some("t1".into()))
+        .await
+        .unwrap();
+
+    let r = &turn.refs_json;
+    assert_eq!(r["kind"], "git");
+    assert_eq!(r["gitRef"], format!("refs/sei/checkpoints/{}", turn.id));
+    assert_eq!(r["headSha"], git(&wt, &["rev-parse", "HEAD"]));
+    assert_eq!(
+        r["repoPath"],
+        wt.canonicalize().unwrap().to_string_lossy().as_ref()
+    );
+    // Against the baseline: a.txt changed (1 line out, 2 in) and b.txt was added.
+    assert_eq!(
+        (
+            r["filesChanged"].as_u64(),
+            r["insertions"].as_u64(),
+            r["deletions"].as_u64()
+        ),
+        (Some(2), Some(3), Some(1))
+    );
+    assert_eq!(r["repos"][0]["filesChanged"], 2);
+    assert_eq!(
+        (r["portable"].clone(), r["host_id"].is_string()),
+        (false.into(), true)
+    );
+
+    let noted = cps
+        .capture_noted(
+            ws,
+            agent,
+            CheckpointKind::Manual,
+            None,
+            Some("before the refactor".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(noted.refs_json["note"], "before the refactor");
+    assert_eq!(
+        noted.refs_json["filesChanged"], 0,
+        "nothing changed since the turn"
+    );
+
+    let between = cps.diff(base.id, Some(turn.id)).await.unwrap();
+    let files = &between["repos"][0]["files"];
+    assert_eq!(files.as_array().unwrap().len(), 2, "{between}");
+    assert!(
+        files
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "b.txt" && f["status"] == "added")
+    );
+    // Against the files now: reads only, records and pins nothing.
+    fs::remove_file(wt.join("b.txt")).unwrap();
+    let refs_before = git(&wt, &["for-each-ref", "refs/sei"]);
+    let count = s.store.checkpoints(ws).await.unwrap().len();
+    let now = cps.diff(turn.id, None).await.unwrap();
+    assert_eq!(now["repos"][0]["files"][0]["path"], "b.txt", "{now}");
+    assert_eq!(now["repos"][0]["files"][0]["status"], "deleted");
+    assert_eq!(s.store.checkpoints(ws).await.unwrap().len(), count);
+    assert_eq!(git(&wt, &["for-each-ref", "refs/sei"]), refs_before);
+
+    // A row in the earlier shape, `repos` with `head` and no change counts, still reads and restores.
+    let old = &base.refs_json["repos"][0];
+    let legacy = serde_json::json!({ "kind": "git", "repos": [{ "repoPath": old["repoPath"], "commit": old["commit"],
+        "tree": old["tree"], "head": old["headSha"] }], "portable": false });
+    let db = rusqlite::Connection::open(s.home.join("sei.db")).unwrap();
+    db.execute(
+        "INSERT INTO checkpoints(id,workspace_id,agent_id,ordinal,kind,refs_json,captured_at)
+         VALUES('cpk_01ARZ3NDEKTSV4RRFFQ69G5FAV',?,?,99,'manual',?,'2026-12-21T00:00:00Z')",
+        (ws.to_string(), agent.to_string(), legacy.to_string()),
+    )
+    .unwrap();
+    let legacy_id: CheckpointId = "cpk_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap();
+    assert!(cps.diff(legacy_id, Some(turn.id)).await.is_ok());
+    // b.txt was deleted outside Sei, so the restore goes beside the worktree.
+    let back = cps.rollback(legacy_id).await.unwrap();
+    assert_eq!(back["mode"], "isolated", "{back}");
+    assert_eq!(
+        read(&PathBuf::from(back["dirs"][0].as_str().unwrap()).join("a.txt")),
+        "1\n2\n"
+    );
+}

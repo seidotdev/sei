@@ -133,6 +133,9 @@ enum Checkpoint {
     /// Take a snapshot now.
     Create {
         workspace_id: String,
+        /// A note to keep with it.
+        #[arg(long)]
+        note: Option<String>,
         /// The agent whose series it joins. Defaults to the last one that worked here.
         #[arg(long = "agent")]
         agent_id: Option<String>,
@@ -140,6 +143,8 @@ enum Checkpoint {
     /// Put the code back as it was. The current state is saved first, so this can be undone;
     /// with several repositories or changes made outside Sei, it restores into a new directory.
     Rollback { checkpoint_id: String },
+    /// What changed between two snapshots, or between one and the files now.
+    Diff { from: String, to: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -230,10 +235,14 @@ fn main() -> ExitCode {
                     Checkpoint::Create {
                         workspace_id,
                         agent_id,
+                        note,
                     } => (
                         "checkpoint.create",
-                        json!({ "workspace_id": workspace_id, "agent_id": agent_id }),
+                        json!({ "workspace_id": workspace_id, "agent_id": agent_id, "note": note }),
                     ),
+                    Checkpoint::Diff { from, to } => {
+                        ("checkpoint.diff", json!({ "from": from, "to": to }))
+                    }
                     Checkpoint::Rollback { checkpoint_id } => (
                         "checkpoint.rollback",
                         json!({ "checkpoint_id": checkpoint_id }),

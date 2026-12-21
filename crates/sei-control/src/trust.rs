@@ -35,6 +35,34 @@ const SOURCES: &[(&str, &str)] = &[
     (".cursor/mcp.json", "Cursor MCP servers"),
 ];
 const FILE: &str = "trusted-repos.json";
+/// The summary of a `worktree.copyInclude` list, which names ignored files to copy.
+const INCLUDE: &str = "ignored files copied into new worktrees";
+
+/// The literal paths an include list names: one per line, `#` comments and blank lines
+/// skipped, globs and negations ignored, as Orca reads `.worktreeinclude`.
+pub fn include_paths(bytes: &[u8]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in String::from_utf8_lossy(bytes).lines() {
+        let path = line
+            .trim()
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_owned();
+        if path.is_empty()
+            || path.starts_with('#')
+            || path.contains(['*', '?'])
+            || path.starts_with('!')
+        {
+            continue;
+        }
+        let ok = sei_types::config::ProjectPath::try_from(path.clone()).is_ok()
+            && !path.split('/').any(|p| p == ".git");
+        if ok && !out.contains(&path) && out.len() < 1_000 {
+            out.push(path);
+        }
+    }
+    out
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
@@ -110,12 +138,41 @@ fn named(map: Option<&Value>, label: &str, detail: &str) -> Vec<String> {
 
 /// The concrete commands and servers a file declares, so the Owner sees what would run.
 fn grants(path: &str, bytes: &[u8], summary: &str) -> Vec<String> {
+    if summary == INCLUDE {
+        let paths = include_paths(bytes);
+        return if paths.is_empty() {
+            vec![summary.to_owned()]
+        } else {
+            paths
+                .iter()
+                .map(|p| format!("copy into new worktrees: {p}"))
+                .collect()
+        };
+    }
     let Ok(json) = serde_json::from_slice::<Value>(bytes) else {
         return vec![format!("{summary} (unparsed file)")];
     };
     let mut out = Vec::new();
     match path {
         "sei.json" => {
+            for shared in json["worktree"]["sharedPaths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                out.push(format!(
+                    "share with new worktrees: {}",
+                    shared.as_str().unwrap_or("?")
+                ));
+            }
+            for service in json["services"].as_array().into_iter().flatten() {
+                if let Some(url) = service["previewUrl"].as_str() {
+                    out.push(format!(
+                        "preview {}: {url}",
+                        service["name"].as_str().unwrap_or("?")
+                    ));
+                }
+            }
             for (phase, hooks) in json["hooks"].as_object().into_iter().flatten() {
                 for hook in hooks.as_array().into_iter().flatten() {
                     out.push(format!(
@@ -303,7 +360,7 @@ impl Walk {
             self.sources.push(Source {
                 path: shown.to_owned(),
                 sha256: format!("{:x}", digest.finalize()),
-                grants: if shown.ends_with(".json") {
+                grants: if shown.ends_with(".json") || summary == INCLUDE {
                     grants(shown, &bytes, summary)
                 } else {
                     vec![summary.to_owned()]
@@ -341,6 +398,29 @@ pub fn review(root: &Path) -> io::Result<Review> {
     for (rel, summary) in SOURCES {
         let parts = Path::new(rel).iter().map(OsStr::to_owned).collect();
         walk.collect(rel, parts, &[], summary, 0)?;
+    }
+    // The include lists `sei.json` names decide which ignored files reach a worktree, so
+    // their content is pinned by the same approval.
+    let lists: Vec<String> = walk
+        .snapshot
+        .get("sei.json")
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .map(|j| {
+            j["worktree"]["copyInclude"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.as_str().map(str::to_owned))
+                .filter(|p| sei_types::config::ProjectPath::try_from(p.clone()).is_ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    for rel in lists {
+        if walk.snapshot.contains_key(&rel) {
+            continue;
+        }
+        let parts = Path::new(&rel).iter().map(OsStr::to_owned).collect();
+        walk.collect(&rel, parts, &[], INCLUDE, 0)?;
     }
     let mut sources = walk.sources;
     sources.sort_by(|a, b| a.path.cmp(&b.path));

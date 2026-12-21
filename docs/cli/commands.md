@@ -71,6 +71,10 @@ A link inside one of those files may point elsewhere in the project. Sei refuses
 | `sei workspace settle <workspace-id>` | Run the settle hooks and stop services marked to stop on settle |
 | `sei workspace archive <workspace-id> [--force] [--reason "..."]` | Archive the workspace and, when safe, delete the worktree Sei created for it |
 
+When the repository's configuration is approved, a new worktree also gets the paths `sei.json` lists under `worktree`. Each `sharedPaths` entry becomes a link to the same file or directory in your project folder, so edits are shared. Each file named in `copyInclude`, such as `.worktreeinclude`, lists one path per line to copy privately into the worktree; blank lines, `#` comments, globs and `!` lines are skipped. Only entries that exist, are ignored by Git and stay inside your project are used, nothing already in the worktree is replaced, and copies stop at 50,000 entries or 2 GiB. The contents of those include files are part of what you approve, so a later edit to them needs approval again. A service's `previewUrl` is offered for opening only when it is `http` or `https` on `localhost`, `127.0.0.1` or `[::1]`.
+
+Services and background hooks run until the workspace settles or is archived, or the daemon stops. If the daemon is killed instead, the next daemon stops them when it starts, before it accepts requests, checking each process's start time so a process that merely reuses an old process ID is never touched.
+
 Archiving never deletes your own folder, even with `--force`. A worktree Sei created is deleted only when no other workspace uses it, an agent or task worked in it, and it holds nothing unsaved. If it has uncommitted files or commits that exist nowhere else, archiving stops and lists them; `--force` deletes anyway after you have reviewed that list. A worktree whose origin Sei cannot confirm is kept on disk and listed for you to handle. Every cleanup records who asked for it and why.
 
 ## Checkpoints
@@ -78,10 +82,11 @@ Archiving never deletes your own folder, even with `--force`. A worktree Sei cre
 | Command | Description |
 |---|---|
 | `sei checkpoint list <workspace-id>` | The workspace's snapshots, oldest first: a baseline before an agent's first turn there, one after each turn, the ones you take, and the protection snapshot taken before each rollback |
-| `sei checkpoint create <workspace-id> [--agent <agent-id>]` | Take a snapshot now. It joins the series of the agent that last worked there unless you name one |
+| `sei checkpoint create <workspace-id> [--agent <agent-id>] [--note "..."]` | Take a snapshot now, with an optional note. It joins the series of the agent that last worked there unless you name one |
+| `sei checkpoint diff <from-id> [to-id]` | The files that differ between two snapshots of a workspace, with added and removed line counts. Without `to-id`, compares with the files as they are now; this reads only and records nothing |
 | `sei checkpoint rollback <checkpoint-id>` | Put the code back as it was at that snapshot |
 
-A snapshot covers tracked and untracked files and leaves out ignored ones. Taking one never changes your staging area, branch, commits or `git status`. A plain folder is snapshotted file by file into the Space's content store, without creating a `.git` folder; a link pointing out of the folder, or a device or socket file, is refused.
+A snapshot covers tracked and untracked files and leaves out ignored ones. Each one records its Git ref, the commit it was taken on, and how many files and lines changed since the snapshot before it. Taking one never changes your staging area, branch, commits or `git status`. A plain folder is snapshotted file by file into the Space's content store, without creating a `.git` folder; a link pointing out of the folder, or a device or socket file, is refused.
 
 Before a rollback, Sei snapshots what is there now. The rollback prints that snapshot's ID, so rolling back to it undoes the rollback. A single repository or folder that is still as Sei last recorded it is restored in place: files added since the snapshot are deleted, changed ones are written back, and ignored files such as `target/` or `node_modules/` stay. Your staging area, branch and commits are not touched. Restoring never runs anything again and cannot undo what already left the machine, such as a push or a sent message.
 

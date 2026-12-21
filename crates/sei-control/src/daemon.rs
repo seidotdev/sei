@@ -118,6 +118,8 @@ pub async fn run(
         .await
         .map_err(DaemonError::Init)?;
     let home = home.canonicalize().map_err(DaemonError::Io)?;
+    // Services and background hooks a daemon that died could not stop.
+    sei_worker::hooks::reap_orphans(&home.join("run").join("children.json")).await;
     let listener = match uds::publish(&home) {
         Ok(listener) => listener,
         Err(uds::PublishError::Incumbent) => return Err(DaemonError::Incumbent),
@@ -717,16 +719,31 @@ async fn handle(
                         )
                     })?,
             };
+            let note = params["note"]
+                .as_str()
+                .map(|n| n.chars().take(1_000).collect());
             let made = shared
                 .checkpoints
-                .capture(
+                .capture_noted(
                     workspace,
                     agent,
                     sei_types::schema::CheckpointKind::Manual,
                     None,
+                    note,
                 )
                 .await?;
             serde_json::to_value(made).map_err(internal)
+        }
+        "checkpoint.diff" => {
+            let id = |key: &str| {
+                params[key].as_str().map(|id| {
+                    id.parse()
+                        .map_err(|_| error(ErrorCode::InvalidParams, "not a checkpoint ID"))
+                })
+            };
+            let from =
+                id("from").ok_or_else(|| error(ErrorCode::InvalidParams, "from is required"))??;
+            shared.checkpoints.diff(from, id("to").transpose()?).await
         }
         "checkpoint.rollback" => {
             let id = params["checkpoint_id"]

@@ -223,3 +223,153 @@ pub fn create_task_folder(
     }
     Err(e)
 }
+
+/// What happened to one `sharedPaths` or `copyInclude` entry in a new worktree.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Linked {
+    pub path: String,
+    /// `shared` (a link to the source), `copied` (a private copy), or `skipped`.
+    pub action: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Limits on what one worktree copies from `copyInclude`, measured before copying.
+pub const COPY_MAX_BYTES: u64 = 2 << 30;
+pub const COPY_MAX_ENTRIES: u64 = 50_000;
+
+fn skipped(path: &str, reason: impl Into<String>) -> Linked {
+    Linked {
+        path: path.to_owned(),
+        action: "skipped",
+        reason: Some(reason.into()),
+    }
+}
+
+/// The entries and bytes under `path`, without following links.
+fn measure(path: &Path) -> io::Result<(u64, u64)> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        return Ok((1, if meta.is_file() { meta.len() } else { 0 }));
+    }
+    let (mut entries, mut bytes) = (1, 0);
+    for entry in fs::read_dir(path)? {
+        let (e, b) = measure(&entry?.path())?;
+        entries += e;
+        bytes += b;
+    }
+    Ok((entries, bytes))
+}
+
+/// Copy without following links below the top: nested links stay links.
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    if meta.is_dir() {
+        fs::create_dir(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        fs::set_permissions(to, meta.permissions())
+    } else if meta.file_type().is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(from)?, to)
+    } else if meta.is_file() {
+        // On APFS this is a clone and takes no extra space.
+        fs::copy(from, to).map(|_| ())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a file, directory or link",
+        ))
+    }
+}
+
+/// Link `shared` and copy `include` from the source checkout into a new worktree, as Orca
+/// does: only existing, gitignored entries that stay inside the source, never over an
+/// existing destination, sharing first. Paths come from the approved configuration.
+pub fn link_paths(
+    source: &Path,
+    wt: &Path,
+    shared: &[String],
+    include: &[String],
+) -> io::Result<Vec<Linked>> {
+    let root = source.canonicalize()?;
+    let mut out = Vec::new();
+    let (mut entries, mut bytes) = (0u64, 0u64);
+    let jobs = shared
+        .iter()
+        .map(|p| (p, true))
+        .chain(include.iter().map(|p| (p, false)));
+    for (path, share) in jobs {
+        if path
+            .split('/')
+            .any(|p| matches!(p, "" | "." | ".." | ".git"))
+            || Path::new(path).is_absolute()
+        {
+            out.push(skipped(path, "not a plain relative path"));
+            continue;
+        }
+        let from = root.join(path);
+        let to = wt.join(path);
+        if fs::symlink_metadata(&to).is_ok() {
+            out.push(skipped(path, "already in the worktree"));
+            continue;
+        }
+        let Ok(real) = from.canonicalize() else {
+            out.push(skipped(path, "missing in the source checkout"));
+            continue;
+        };
+        if !real.starts_with(&root) {
+            out.push(skipped(path, "resolves outside the source checkout"));
+            continue;
+        }
+        let ignored = std::process::Command::new("git")
+            .env_clear()
+            .envs(crate::process::base_env())
+            .arg("-C")
+            .arg(&root)
+            .args(["check-ignore", "-q", "--", path])
+            .status()?
+            .success();
+        if !ignored {
+            out.push(skipped(
+                path,
+                "not ignored by Git, so the checkout already has it",
+            ));
+            continue;
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if share {
+            std::os::unix::fs::symlink(&real, &to)?;
+            out.push(Linked {
+                path: path.clone(),
+                action: "shared",
+                reason: None,
+            });
+            continue;
+        }
+        let (e, b) = measure(&real)?;
+        if entries + e > COPY_MAX_ENTRIES || bytes + b > COPY_MAX_BYTES {
+            out.push(skipped(
+                path,
+                "over the copy budget of 50,000 entries and 2 GiB",
+            ));
+            continue;
+        }
+        entries += e;
+        bytes += b;
+        if let Err(e) = copy_tree(&real, &to) {
+            let _ = fs::remove_dir_all(&to).or_else(|_| fs::remove_file(&to));
+            out.push(skipped(path, e.to_string()));
+            continue;
+        }
+        out.push(Linked {
+            path: path.clone(),
+            action: "copied",
+            reason: None,
+        });
+    }
+    Ok(out)
+}

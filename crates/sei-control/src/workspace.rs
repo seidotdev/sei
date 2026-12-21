@@ -64,6 +64,9 @@ pub enum HookState {
     Ran {
         hooks: Vec<HookRun>,
         services: Vec<String>,
+        /// Loopback preview addresses of the services that started, for the Deck to open.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        previews: Vec<Value>,
     },
 }
 
@@ -71,6 +74,9 @@ pub enum HookState {
 pub struct Opened {
     pub workspace: WorkspaceView,
     pub checkouts: Vec<Created>,
+    /// What happened to each approved `sharedPaths` and `copyInclude` entry.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<checkout::Linked>,
     pub hooks: HookState,
 }
 
@@ -133,10 +139,11 @@ fn repo_name(root: &str) -> String {
 
 impl Workspaces {
     pub fn new(home: PathBuf, store: StorePool) -> Self {
+        let ledger = home.join("run").join("children.json");
         Self {
             home,
             store,
-            running: Running::default(),
+            running: Running::with_ledger(ledger),
             files: tokio::sync::Mutex::new(()),
         }
     }
@@ -177,10 +184,19 @@ impl Workspaces {
                 config_sha256: review.config_sha256,
             }));
         };
-        match approved.file("sei.json") {
-            Some(bytes) => RepoConfig::parse(bytes).map(Ok).map_err(io_error),
-            None => Ok(Ok(RepoConfig::default())),
+        let mut config = match approved.file("sei.json") {
+            Some(bytes) => RepoConfig::parse(bytes).map_err(io_error)?,
+            None => RepoConfig::default(),
+        };
+        // Only the approved bytes of each include list, never the file on disk now.
+        for list in &config.worktree.copy_include {
+            for path in trust::include_paths(approved.file(list).unwrap_or_default()) {
+                if !config.include.contains(&path) {
+                    config.include.push(path);
+                }
+            }
         }
+        Ok(Ok(config))
     }
 
     #[allow(clippy::too_many_arguments)] // one argument per `workspace.create` field
@@ -265,6 +281,7 @@ impl Workspaces {
             return Ok(Opened {
                 workspace,
                 checkouts: Vec::new(),
+                paths: Vec::new(),
                 hooks: HookState::None,
             });
         }
@@ -302,17 +319,27 @@ impl Workspaces {
                 return Err(e);
             }
         };
+        let mut paths = Vec::new();
         let hooks = match self.hooks_for(&project, &workspace.root_path).await? {
             Err(state) => state,
             Ok(config) => {
                 let cwd = PathBuf::from(&workspace.root_path);
                 let id = workspace.workspace_id.to_string();
+                // Before setup, which may need the shared or copied files.
+                if kind == CheckoutKind::Worktree {
+                    let (source, wt) = (PathBuf::from(&project.root_path), cwd.clone());
+                    let (shared, include) =
+                        (config.worktree.shared_paths.clone(), config.include.clone());
+                    paths = blocking(move || checkout::link_paths(&source, &wt, &shared, &include))
+                        .await?;
+                }
                 let hooks = self
                     .running
                     .run_hooks(&id, &config.hooks.setup, &cwd, HOOK_TIMEOUT)
                     .await
                     .map_err(io_error)?;
                 let mut services = Vec::new();
+                let mut previews = Vec::new();
                 if hooks
                     .iter()
                     .all(|h| h.code.is_none_or(|c| c == 0) && !h.timed_out)
@@ -322,13 +349,27 @@ impl Workspaces {
                         .await
                         .map_err(io_error)?;
                     services = config.services.iter().map(|s| s.name.clone()).collect();
+                    previews = config
+                        .services
+                        .iter()
+                        .filter_map(|s| {
+                            s.preview().map(|url| {
+                                serde_json::json!({ "service": s.name, "url": url, "auto_open": s.auto_open_preview })
+                            })
+                        })
+                        .collect();
                 }
-                HookState::Ran { hooks, services }
+                HookState::Ran {
+                    hooks,
+                    services,
+                    previews,
+                }
             }
         };
         Ok(Opened {
             workspace,
             checkouts,
+            paths,
             hooks,
         })
     }

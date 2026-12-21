@@ -170,12 +170,21 @@ impl Checkpoints {
         &self,
         ws: &WorkspaceView,
         id: CheckpointId,
+        previous: HashMap<String, String>,
     ) -> Result<(Refs, Option<Manifest>), SeiError> {
         let (git, dirs) = Self::targets(ws)?;
         if git {
             let id = id.to_string();
-            let repos =
-                blocking(move || dirs.iter().map(|d| disk::capture(d, &id)).collect()).await?;
+            let repos = blocking(move || {
+                dirs.iter()
+                    .map(|d| {
+                        let root = disk::toplevel(d)?;
+                        let before = previous.get(&*root.to_string_lossy()).map(String::as_str);
+                        disk::capture(d, &id, before)
+                    })
+                    .collect()
+            })
+            .await?;
             return Ok((Refs::Git { repos }, None));
         }
         let root = dirs.into_iter().next().unwrap_or_default();
@@ -213,13 +222,45 @@ impl Checkpoints {
         agent: AgentId,
         kind: CheckpointKind,
         turn_id: Option<String>,
+        note: Option<String>,
     ) -> Result<Checkpoint, SeiError> {
         let id: CheckpointId = format!("cpk_{}", ulid::Ulid::generate())
             .parse()
             .map_err(|_| error(ErrorCode::Internal, "checkpoint id"))?;
-        let (refs, _) = self.snapshot(ws, id).await?;
+        // Change counts are against the series' previous snapshot of each repository.
+        let mut previous = HashMap::new();
+        let series = self.store.checkpoints(ws.workspace_id).await?;
+        if let Some(last) = series
+            .iter()
+            .filter(|c| c.agent_id == agent)
+            .max_by_key(|c| c.ordinal)
+            && let Ok(Refs::Git { repos }) = refs_of(last)
+        {
+            previous.extend(repos.into_iter().map(|r| (r.repo_path, r.commit)));
+        }
+        let (refs, _) = self.snapshot(ws, id, previous).await?;
         let mut refs_json =
-            serde_json::to_value(refs).map_err(|e| error(ErrorCode::Internal, e.to_string()))?;
+            serde_json::to_value(&refs).map_err(|e| error(ErrorCode::Internal, e.to_string()))?;
+        // The data contract's flat fields describe the lead repository; `repos` holds them all.
+        if let Refs::Git { repos } = &refs
+            && let Some(lead) = repos.first()
+        {
+            let flat = serde_json::to_value(lead)
+                .map_err(|e| error(ErrorCode::Internal, e.to_string()))?;
+            for key in [
+                "repoPath",
+                "gitRef",
+                "headSha",
+                "filesChanged",
+                "insertions",
+                "deletions",
+            ] {
+                refs_json[key] = flat[key].clone();
+            }
+        }
+        if let Some(note) = note {
+            refs_json["note"] = note.into();
+        }
         // Git refs and blob paths are this machine's; another host cannot restore from them.
         refs_json["portable"] = false.into();
         refs_json["host_id"] = self.host.to_string().into();
@@ -244,11 +285,112 @@ impl Checkpoints {
         kind: CheckpointKind,
         turn_id: Option<String>,
     ) -> Result<Checkpoint, SeiError> {
+        self.capture_noted(workspace, agent, kind, turn_id, None)
+            .await
+    }
+
+    /// [`Self::capture`] with the Owner's note on it.
+    pub async fn capture_noted(
+        &self,
+        workspace: WorkspaceId,
+        agent: AgentId,
+        kind: CheckpointKind,
+        turn_id: Option<String>,
+        note: Option<String>,
+    ) -> Result<Checkpoint, SeiError> {
         let ws = self.store.workspace(workspace).await?;
         let _hold = (kind == CheckpointKind::Manual)
             .then(|| self.hold(ws.checkout_id))
             .transpose()?;
-        self.record(&ws, agent, kind, turn_id).await
+        self.record(&ws, agent, kind, turn_id, note).await
+    }
+
+    /// What changed between two snapshots of one workspace, or between one and the files as
+    /// they are now. Reads only; nothing is recorded or pinned.
+    pub async fn diff(
+        &self,
+        from: CheckpointId,
+        to: Option<CheckpointId>,
+    ) -> Result<Value, SeiError> {
+        let a = self.store.find_checkpoint(from).await?;
+        let b = match to {
+            Some(id) => Some(self.store.find_checkpoint(id).await?),
+            None => None,
+        };
+        if b.as_ref().is_some_and(|b| b.workspace_id != a.workspace_id) {
+            return Err(error(
+                ErrorCode::InvalidParams,
+                "both checkpoints must be of one workspace",
+            ));
+        }
+        let (ra, rb) = (refs_of(&a)?, b.as_ref().map(refs_of).transpose()?);
+        let ws = self.store.workspace(a.workspace_id).await?;
+        let repos = match (&ra, &rb) {
+            (Refs::Git { repos: left }, Some(Refs::Git { repos: right })) => {
+                let pairs: Vec<_> = left.iter().cloned().zip(right.iter().cloned()).collect();
+                blocking(move || {
+                    pairs
+                        .iter()
+                        .map(|(l, r)| {
+                            let files = disk::changes(Path::new(&l.repo_path), &l.commit, &r.commit)?;
+                            Ok(json!({ "repoPath": l.repo_path, "from": l.commit, "to": r.commit, "files": files }))
+                        })
+                        .collect::<io::Result<Vec<_>>>()
+                })
+                .await?
+            }
+            (Refs::Git { repos: left }, None) => {
+                if ws.cleaned {
+                    return Err(error(
+                        ErrorCode::Conflict,
+                        "the workspace's directory is gone",
+                    ));
+                }
+                let left = left.clone();
+                blocking(move || {
+                    left.iter()
+                        .map(|l| {
+                            let root = Path::new(&l.repo_path);
+                            let now = disk::current_tree(root)?;
+                            let files = disk::changes(root, &l.commit, &now)?;
+                            Ok(json!({ "repoPath": l.repo_path, "from": l.commit, "to": "work tree", "files": files }))
+                        })
+                        .collect::<io::Result<Vec<_>>>()
+                })
+                .await?
+            }
+            (Refs::FsCas { root, .. }, rb) => {
+                let before = self.manifest(&ra).await?;
+                let after = match rb {
+                    Some(rb) => self.manifest(rb).await?,
+                    None => {
+                        let (store, handle, walk) = (
+                            self.store.clone(),
+                            tokio::runtime::Handle::current(),
+                            PathBuf::from(root),
+                        );
+                        // Hashing only; the bytes are stored as they would be by a snapshot.
+                        blocking(move || {
+                            disk::manifest(&walk, |bytes| {
+                                handle
+                                    .block_on(store.put(&bytes))
+                                    .map(hex)
+                                    .map_err(|e| io::Error::other(e.message))
+                            })
+                        })
+                        .await?
+                    }
+                };
+                vec![json!({ "root": root, "files": disk::manifest_changes(&before, &after) })]
+            }
+            _ => {
+                return Err(error(
+                    ErrorCode::InvalidParams,
+                    "the checkpoints hold different kinds of snapshot",
+                ));
+            }
+        };
+        Ok(json!({ "from": from.to_string(), "to": to.map(|t| t.to_string()), "repos": repos }))
     }
 
     /// The baseline a series starts from, taken once before the agent's first turn here.
@@ -354,7 +496,7 @@ impl Checkpoints {
             .max_by_key(|c| c.ordinal)
             .cloned();
         let pre = self
-            .record(&ws, goal.agent_id, CheckpointKind::PreRollback, None)
+            .record(&ws, goal.agent_id, CheckpointKind::PreRollback, None, None)
             .await?;
         let pre_refs = refs_of(&pre)?;
 
