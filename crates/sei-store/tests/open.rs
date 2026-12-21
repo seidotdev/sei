@@ -198,7 +198,10 @@ fn uncertain_commit_closes_the_pool_to_reads_and_writes() {
 
 #[test]
 fn initial_schema_guards_history_and_preserves_the_reset_boundary() {
-    let (_dir, _path, _pool, db) = fixture();
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../migrations/0001_initial.sql"))
+        .unwrap();
+    db.execute("INSERT INTO work_items(id,kind,origin_role,title,created_at,updated_at) VALUES(?,'task','member','test','now','now')", [ROOT]).unwrap();
     let count = |kind: &str| {
         db.query_row(
             "SELECT COUNT(*) FROM sqlite_schema WHERE type=? AND name NOT LIKE 'sqlite_%'",

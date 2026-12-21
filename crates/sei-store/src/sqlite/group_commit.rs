@@ -54,6 +54,7 @@ fn streams(batch: &[StorageWrite]) -> HashSet<AgentId> {
             StorageWrite::Fork {
                 expected, child_id, ..
             } => [Some(expected.agent_id), Some(*child_id)],
+            StorageWrite::SetDiaryReadGrants { reader, .. } => [Some(*reader), None],
             _ => [None, None],
         })
         .flatten()
@@ -121,6 +122,13 @@ pub(super) fn apply(
     digest: &str,
 ) -> Result<CommitReceipt> {
     let subject = super::authorization::authorize(tx, caller, &batch)?;
+    if batch.len() != 1
+        && batch
+            .iter()
+            .any(|w| matches!(w, StorageWrite::SetDiaryReadGrants { .. }))
+    {
+        return Err(StoreError::InvalidEvent);
+    }
     let op = operation(&batch)?;
     let proof = op.as_ref().map(|op| super::replay::OperationProof {
         op,
@@ -283,6 +291,11 @@ pub(super) fn apply(
             StorageWrite::ArchiveWorkspace { workspace_id } => {
                 super::repos::workspace::archive(tx, workspace_id)?
             }
+            StorageWrite::SetDiaryReadGrants {
+                reader,
+                expected_revision,
+                diary_read_grants,
+            } => super::diary::set_grants(tx, reader, expected_revision, &diary_read_grants)?,
             StorageWrite::PairDevice(device) => super::repos::topology::pair(tx, device)?,
             StorageWrite::RevokeDevice { device_id, reason } => {
                 super::repos::topology::revoke(tx, device_id, reason)?
@@ -353,6 +366,23 @@ fn write_error(error: StoreError) -> sei_types::error::SeiError {
 }
 
 impl ControlStore for StorePool {
+    async fn diary_read_policy(
+        &self,
+        caller: &StoreCaller,
+        reader: AgentId,
+    ) -> StoreResult<sei_types::policy::DiaryReadPolicy> {
+        let pool = self.clone();
+        let caller = caller.clone();
+        blocking::unblock(move || {
+            pool.read(|db| {
+                let tx = db.unchecked_transaction()?;
+                super::authorization::read_diary_policy(&tx, &caller, reader)
+            })
+        })
+        .await
+        .map_err(Into::into)
+    }
+
     async fn checkout_active_refs(&self, id: sei_types::id::CheckoutId) -> StoreResult<u64> {
         let pool = self.clone();
         blocking::unblock(move || super::repos::workspace::active_refs(&pool, id))

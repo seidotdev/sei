@@ -2,6 +2,8 @@
 use super::{Result, StoreError, StorePool, writer::Writer};
 use rusqlite::{OptionalExtension, named_params};
 use sei_types::{
+    id::{AgentId, ProjectId},
+    policy::{DiaryReadGrant, DiaryReadPolicy},
     schema::{DiaryChannel, TrustRole},
     store::{DiaryEntry, DiaryPage, DiaryQuery, ModelDiaryReader},
 };
@@ -31,8 +33,6 @@ pub(super) fn page(
     if reader.patrol
         || reader.role != TrustRole::Owner
         || !matches!(reader.channel, DiaryChannel::Cli | DiaryChannel::SeiUi)
-        || reader.bot != query.source
-        || query.task.is_some()
     {
         return Err(StoreError::Forbidden);
     }
@@ -57,21 +57,28 @@ fn read_snapshot(
     cursor: Option<DiaryCursor>,
     limit: NonZeroU32,
 ) -> Result<DiaryPage<DiaryCursor>> {
-    let bot = reader.bot.to_string();
-    let (path_version, reset): (i64, i64) = tx
-        .query_row(
-            "SELECT b.path_version,b.context_reset_seq FROM agents b LEFT JOIN projects p ON p.id=b.project_id
-             WHERE b.id=?1 AND b.kind='bot' AND b.deleted_at IS NULL AND b.status<>'archived'
-             AND NOT EXISTS(SELECT 1 FROM rpc_idempotency_receipts
-                 WHERE kind='purge_outbox' AND state='pending')
-             AND ((b.bot_role='project_coordinator' AND p.id IS NOT NULL
-                 AND p.archived_at IS NULL AND p.deleted_at IS NULL AND (?2 IS NULL OR p.id=?2))
-               OR (b.bot_role='specialist' AND ?2 IS NULL))",
-            (&bot, reader.project.map(|p| p.to_string())),
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-        .ok_or(StoreError::Forbidden)?;
+    let frozen: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rpc_idempotency_receipts WHERE kind='purge_outbox' AND state='pending')",
+        [], |row| row.get(0))?;
+    if frozen {
+        return Err(StoreError::Forbidden);
+    }
+    let (path_version, reset) = match (reader.bot == query.source, query.task) {
+        (true, None) => self_scope(tx, reader)?,
+        (false, Some(task_id)) => {
+            let grant = DiaryReadGrant {
+                source_session_id: query.source,
+                task_id,
+            };
+            let (path, reset) = task_scope(tx, reader.bot, reader.project, grant)?;
+            if !policy(tx, reader.bot)?.diary_read_grants.contains(&grant) {
+                return Err(StoreError::Forbidden);
+            }
+            (path, reset)
+        }
+        _ => return Err(StoreError::Forbidden),
+    };
+    let source = query.source.to_string();
     if cursor
         .as_ref()
         .is_some_and(|c| c.path_version != path_version)
@@ -88,6 +95,16 @@ fn read_snapshot(
             "e.subagent_key IS NULL AND :subagent IS NULL",
         )
     };
+    // A dispatched input records the exact event ID. A turn or physical Session can span Tasks.
+    let attribution = if query.task.is_some() {
+        "e.kind='message.user' AND e.actor_kind='user' AND e.acts_for_role<>'unknown'
+         AND EXISTS(SELECT 1 FROM agent_queue_items q WHERE q.input_event_id=e.id
+             AND q.agent_id=:source AND q.target_task_id=:task AND q.status='dispatched')
+         AND NOT EXISTS(SELECT 1 FROM agent_queue_items q WHERE q.input_event_id=e.id
+             AND (q.agent_id<>:source OR q.target_task_id IS NOT :task OR q.status<>'dispatched'))"
+    } else {
+        ":task IS NULL"
+    };
     let sql = format!(
         "SELECT e.seq,e.id,substr(e.occurred_at,1,64),e.kind,
              CASE e.kind WHEN 'tool.call' THEN substr(json_extract(e.payload_json,'$.tool_name'),1,161)
@@ -95,13 +112,13 @@ fn read_snapshot(
                 ELSE substr(json_extract(e.payload_json,'$.text'),1,1025) END,
              e.channel,e.acts_for_role,e.actor_kind,e.stream_seq
          FROM timeline_events e INDEXED BY {index}
-         WHERE e.segment_id=:segment AND e.stream_seq BETWEEN :first AND :end_seq AND e.agent_id=:bot
-           AND e.seq>:after AND (:before IS NULL OR e.seq<:before)
+         WHERE e.segment_id=:segment AND e.stream_seq BETWEEN :first AND :end_seq AND e.agent_id=:source
+           AND ({attribution}) AND e.seq>:after AND (:before IS NULL OR e.seq<:before)
            AND e.codec=0 AND e.schema_version=1 AND {stream}
            AND e.kind IN ('message.user','message.assistant','tool.call','tool.result')
            AND (:start IS NULL OR unixepoch(e.occurred_at)>=:start)
            AND (:end IS NULL OR unixepoch(e.occurred_at)<:end)
-           AND NOT EXISTS(SELECT 1 FROM agent_queue_items q WHERE q.agent_id=:bot
+           AND NOT EXISTS(SELECT 1 FROM agent_queue_items q WHERE q.agent_id=:source
                AND q.input_event_id=e.id AND q.status IN ('cancelled','recalled'))
          ORDER BY e.stream_seq DESC LIMIT :limit"
     );
@@ -111,7 +128,7 @@ fn read_snapshot(
         "SELECT p.member_id,p.end_seq FROM agents b JOIN segment_paths p ON p.segment_id=b.head_segment_id
          WHERE b.id=?1 AND p.member_id<=?2 ORDER BY p.member_id DESC"
     )?;
-    let mut segments = path.query((&bot, cursor.as_ref().map_or(i64::MAX, |c| c.segment)))?;
+    let mut segments = path.query((&source, cursor.as_ref().map_or(i64::MAX, |c| c.segment)))?;
     let mut bytes = 2; // JSON array delimiters
     let mut entries = Vec::new();
     let mut has_more = false;
@@ -127,7 +144,7 @@ fn read_snapshot(
             continue;
         };
         let mut rows = stmt.query(named_params! {
-            ":bot": bot, ":segment": segment, ":end_seq": end_seq,
+            ":source": source, ":task":query.task.map(|id| id.to_string()), ":segment": segment, ":end_seq": end_seq,
             ":first": first, ":after": after, ":before": query.before_seq,
             ":subagent": query.subagent_key, ":start": query.from_unix_seconds,
             ":end": query.until_unix_seconds, ":limit": count + 1
@@ -226,4 +243,93 @@ fn first_after(
         }
     }
     Ok(Some(low))
+}
+
+fn self_scope(tx: &rusqlite::Transaction<'_>, reader: ModelDiaryReader) -> Result<(i64, i64)> {
+    tx.query_row(
+        "SELECT b.path_version,b.context_reset_seq FROM agents b
+        LEFT JOIN projects p ON p.id=b.project_id
+        WHERE b.id=?1 AND b.kind='bot' AND b.deleted_at IS NULL AND b.status<>'archived'
+        AND ((b.bot_role='project_coordinator' AND p.id IS NOT NULL AND p.archived_at IS NULL
+          AND p.deleted_at IS NULL AND (?2 IS NULL OR p.id=?2))
+          OR (b.bot_role='specialist' AND ?2 IS NULL))",
+        (
+            reader.bot.to_string(),
+            reader.project.map(|p| p.to_string()),
+        ),
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()?
+    .ok_or(StoreError::Forbidden)
+}
+
+fn task_scope(
+    tx: &rusqlite::Transaction<'_>,
+    reader: AgentId,
+    project: Option<ProjectId>,
+    grant: DiaryReadGrant,
+) -> Result<(i64, i64)> {
+    tx.query_row("SELECT s.path_version,max(t.context_reset_seq,b.context_reset_seq)
+        FROM agents s JOIN workspaces w ON w.id=s.workspace_id JOIN projects p ON p.id=w.project_id
+        JOIN work_items t ON t.bound_agent_id=s.id JOIN agents b ON b.id=s.parent_agent_id
+        WHERE s.id=?1 AND s.kind='session' AND s.deleted_at IS NULL
+          AND (s.project_id IS NULL OR s.project_id=p.id) AND w.deleted_at IS NULL
+          AND p.deleted_at IS NULL AND p.archived_at IS NULL AND (?2 IS NULL OR p.id=?2)
+          AND t.id=?3 AND t.kind='task' AND t.project_id=p.id AND t.goal_id IS s.goal_id
+          AND (t.workspace_id IS NULL OR t.workspace_id=w.id) AND t.owner_agent_id=b.id
+          AND b.id=?4 AND b.kind='bot' AND b.deleted_at IS NULL AND b.status<>'archived'
+          AND ((b.bot_role='project_coordinator' AND b.project_id=p.id) OR
+            (b.bot_role='specialist' AND EXISTS(SELECT 1 FROM bot_projects m WHERE m.bot_id=b.id AND m.project_id=p.id)))",
+        (grant.source_session_id.to_string(),project.map(|p|p.to_string()),grant.task_id.to_string(),reader.to_string()),
+        |row| Ok((row.get(0)?,row.get(1)?))).optional()?.ok_or(StoreError::Forbidden)
+}
+
+pub(super) fn policy(tx: &rusqlite::Transaction<'_>, reader: AgentId) -> Result<DiaryReadPolicy> {
+    let json: Option<String> = tx.query_row(
+        "SELECT diary_read_grants_json FROM agents WHERE id=? AND kind='bot' AND deleted_at IS NULL
+         AND bot_role IN ('project_coordinator','specialist')",
+        [reader.to_string()], |r| r.get(0)).optional()?.ok_or(StoreError::Forbidden)?;
+    let Some(json) = json else {
+        return Ok(DiaryReadPolicy::default());
+    };
+    let policy: DiaryReadPolicy = serde_json::from_str(&json).map_err(|_| StoreError::Forbidden)?;
+    let unique: std::collections::HashSet<_> = policy.diary_read_grants.iter().collect();
+    if policy.revision == 0 || unique.len() != policy.diary_read_grants.len() {
+        return Err(StoreError::Forbidden);
+    }
+    Ok(policy)
+}
+
+pub(super) fn set_grants(
+    tx: &rusqlite::Transaction<'_>,
+    reader: AgentId,
+    expected: u64,
+    grants: &[DiaryReadGrant],
+) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for grant in grants {
+        if !seen.insert(*grant) {
+            return Err(StoreError::InvalidEvent);
+        }
+        task_scope(tx, reader, None, *grant)?;
+    }
+    let previous = policy(tx, reader)?;
+    if previous.revision != expected {
+        return Err(StoreError::Conflict);
+    }
+    // Keep the revision after revocation, so an old issuance cannot recreate a removed grant.
+    let next = DiaryReadPolicy {
+        revision: expected.checked_add(1).ok_or(StoreError::Conflict)?,
+        diary_read_grants: grants.to_vec(),
+    };
+    let changed = tx.execute(
+        "UPDATE agents SET diary_read_grants_json=?1
+        WHERE id=?2 AND deleted_at IS NULL AND status<>'archived'",
+        (serde_json::to_string(&next)?, reader.to_string()),
+    )?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::Conflict)
+    }
 }

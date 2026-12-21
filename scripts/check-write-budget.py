@@ -71,6 +71,9 @@ def main():
     migration = Path("crates/sei-store/migrations/0001_initial.sql")
     if hashlib.sha256(migration.read_bytes()).hexdigest() != "3c8493511f3b47926082551bb5348216f945c725862de379c628e43b85b11b17":
         sys.exit("the write-budget baseline requires its recorded initial migration")
+    run_schema = migration.with_name("0002_run_engine.sql")
+    if hashlib.sha256(run_schema.read_bytes()).hexdigest() != "cebdd297bb9a273940b38b86676434930e764d9a2b34d563cf6fa668fe49cdb8":
+        sys.exit("the write-budget baseline requires its recorded Run migration")
     environment = dict(os.environ, LIBSQLITE3_FLAGS="SQLITE_FORCE_OS_TRACE SQLITE_DEBUG_OS_TRACE=1")
     with subprocess.Popen(COMMAND, stdout=subprocess.PIPE, text=True, env=environment) as run:
         try:

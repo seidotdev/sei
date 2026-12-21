@@ -970,16 +970,12 @@ fn upgrading_the_previous_layout_preserves_history_and_rolls_back_failed_ddl() {
         1
     );
     db.execute_batch(&guard).unwrap();
-    for pass in 0..3 {
-        if pass == 1 {
-            // The interim writer also upgraded old files with ALTER TABLE while retaining version 1.
-            db.execute_batch("PRAGMA user_version=1").unwrap();
-        }
+    for _ in 0..2 {
         let pool = StorePool::open(&space).unwrap();
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            2
+            3
         );
         assert_eq!(
             db.query_row(
@@ -1067,14 +1063,41 @@ fn task_gate_records_and_replays_the_decision_on_its_owners_stream() {
 #[test]
 fn interim_inline_layout_keeps_the_original_proof_and_requires_its_guard() {
     let (dir, pool, db) = setup();
-    let space = dir.path().join("space");
+
     let batch = || vec![append(head(A, 1, 0), &[1])];
     let receipt = submit(&pool, batch()).unwrap();
+
+    // Keep the real writer's immutable envelope, but install it in the historical inline layout.
+    drop(pool);
+    let old = dir.path().join("inline");
+    std::fs::create_dir(&old).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    drop(db);
+    let db = Connection::open(old.join("sei.db")).unwrap();
+    db.execute_batch(include_str!("../migrations/0001_initial.sql"))
+        .unwrap();
+    db.execute(
+        "ATTACH ? AS populated",
+        [dir.path().join("space/sei.db").to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute_batch("PRAGMA application_id=0x53454931; PRAGMA user_version=1;
+      INSERT INTO segments SELECT * FROM populated.segments;
+      INSERT INTO segment_paths SELECT * FROM populated.segment_paths;
+      INSERT INTO agents(id,kind,head_segment_id,title,model_config_json,created_at,updated_at)
+        SELECT id,kind,head_segment_id,title,model_config_json,created_at,updated_at FROM populated.agents;
+      INSERT INTO timeline_events SELECT * FROM populated.timeline_events;
+      DETACH populated;").unwrap();
+    let space = old;
     let version = || {
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap()
     };
-    assert_eq!(version(), 2);
+    assert_eq!(version(), 1);
     let proof = || {
         db.query_row(
             "SELECT batch_request_sha256 FROM timeline_events",
@@ -1085,9 +1108,6 @@ fn interim_inline_layout_keeps_the_original_proof_and_requires_its_guard() {
     };
     let original = proof();
     assert_eq!(original.len(), 32);
-    drop(pool);
-    db.execute_batch("PRAGMA user_version=1; DELETE FROM rpc_idempotency_receipts")
-        .unwrap();
     let guard: String = db
         .query_row(
             "SELECT sql FROM sqlite_schema WHERE name='trg_timeline_events_no_update'",
@@ -1102,7 +1122,7 @@ fn interim_inline_layout_keeps_the_original_proof_and_requires_its_guard() {
     assert_eq!(proof(), original);
     db.execute_batch(&guard).unwrap();
     let pool = StorePool::open(&space).unwrap();
-    assert_eq!(version(), 2);
+    assert_eq!(version(), 3);
     assert_eq!(submit(&pool, batch()).unwrap(), receipt);
     assert_eq!(proof(), original);
 }
@@ -1755,4 +1775,238 @@ fn model_diary_rechecks_reader_reset_and_current_project_on_every_page() {
     db.execute("UPDATE projects SET archived_at='now'", [])
         .unwrap();
     assert!(read(&reader, &query, Some(cursor)).is_err());
+}
+
+#[test]
+fn diary_grants_isolate_tasks_sharing_a_session_and_turn() {
+    use sei_store::TimelineStore;
+    use sei_types::{
+        policy::DiaryReadGrant,
+        store::{DiaryQuery, ModelDiaryReader, StoreCaller},
+    };
+    use std::num::NonZeroU32;
+    let (dir, pool, db) = setup_with_projects();
+    let project = "prj_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let source = "agt_01ARZ3NDEKTSV4RRFFQ69G5FAX";
+    let first = "wrk_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let other = "wrk_01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    let device = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    db.execute_batch("UPDATE agents SET project_id=NULL,bot_role='specialist' WHERE head_segment_id=1;
+        INSERT INTO bot_projects SELECT id,'prj_01ARZ3NDEKTSV4RRFFQ69G5FAV','now' FROM agents WHERE bot_role='specialist';
+        INSERT INTO project_hosts(id,project_id,host_id,root_path,updated_at)
+          SELECT 'phs_p','prj_01ARZ3NDEKTSV4RRFFQ69G5FAV',id,'/','now' FROM hosts;
+        INSERT INTO checkouts(id,project_host_id,kind,root_path,created_at) VALUES('chk_p','phs_p','directory','/','now');
+        INSERT INTO workspaces(id,project_id,host_id,checkout_id,title,created_at,updated_at)
+          SELECT 'wks_p','prj_01ARZ3NDEKTSV4RRFFQ69G5FAV',id,'chk_p','w','now','now' FROM hosts;
+        INSERT INTO segments(segment_uuid,created_at) VALUES('delegated','now');
+        INSERT INTO segment_paths VALUES(3,3,NULL);").unwrap();
+    db.execute("INSERT INTO agents(id,kind,parent_agent_id,workspace_id,head_segment_id,title,model_config_json,created_at,updated_at)
+        VALUES(?,'session',?,'wks_p',3,'shared','{}','now','now')",(source,A)).unwrap();
+    for task in [first, other] {
+        db.execute("INSERT INTO work_items(id,kind,origin_role,owner_agent_id,project_id,bound_agent_id,title,created_at,updated_at)
+          VALUES(?,'task','owner',?,?,?,'task','now','now')",(task,A,project,source)).unwrap();
+    }
+    db.execute(
+        "INSERT INTO physical_sessions(id,agent_id,ordinal,provider,status,created_at,updated_at)
+        VALUES('psn_01ARZ3NDEKTSV4RRFFQ69G5FAV',?,1,'fixture','active','now','now')",
+        [source],
+    )
+    .unwrap();
+    for (run, task) in [("run_one", first), ("run_two", other)] {
+        db.execute("INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,admitted_at)
+          VALUES(?,?,1,'{}','start',?,'owner','fixture','now')",(run,task,source)).unwrap();
+        db.execute("INSERT INTO run_attempts(run_id,attempt_no,physical_session_id,generation,reason,started_at)
+          VALUES(?,1,'psn_01ARZ3NDEKTSV4RRFFQ69G5FAV',1,'first','now')",[run]).unwrap();
+        db.execute(
+            "INSERT INTO run_steps(run_id,step_name,kind,phase,agent_id,turn_id)
+          VALUES(?,'turn','agent_turn','completed',?,'shared-turn')",
+            (run, source),
+        )
+        .unwrap();
+    }
+    let grants = serde_json::json!([{"permission":"access.manage","target":{"space":"spc_01ARZ3NDEKTSV4RRFFQ69G5FAV"}},
+                                    {"permission":"workspace.read","target":{"space":"spc_01ARZ3NDEKTSV4RRFFQ69G5FAV"}}]);
+    db.execute("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+        SELECT ?,id,'owner','device','cli','key','owner',?,'local_approval','now' FROM hosts",(device,grants.to_string())).unwrap();
+    let grant = DiaryReadGrant {
+        source_session_id: source.parse().unwrap(),
+        task_id: first.parse().unwrap(),
+    };
+    let legacy =
+        serde_json::json!({"diaryReadGrants":[grant],"sharedResultReadProjects":[project]})
+            .to_string();
+    db.execute(
+        "UPDATE agents SET policy_json=?,linked_agent_ids_json=json_array(?) WHERE id=?",
+        (&legacy, source, A),
+    )
+    .unwrap();
+    let caller = StoreCaller::Device {
+        id: device.parse().unwrap(),
+        member_id: "owner".into(),
+    };
+    let do_set = |pool: &StorePool, grants, expected| {
+        let write = StorageWrite::SetDiaryReadGrants {
+            reader: A.parse().unwrap(),
+            expected_revision: expected,
+            diary_read_grants: grants,
+        };
+        let mut r = None;
+        block_on(pool.commit_as(&caller, vec![vec![write]], |_, v| r = Some(v))).unwrap();
+        r.unwrap()
+    };
+    let reader = ModelDiaryReader {
+        bot: A.parse().unwrap(),
+        channel: DiaryChannel::Cli,
+        role: TrustRole::Owner,
+        patrol: false,
+        project: Some(project.parse().unwrap()),
+    };
+    let query = DiaryQuery {
+        source: source.parse().unwrap(),
+        task: Some(grant.task_id),
+        subagent_key: None,
+        after_seq: None,
+        before_seq: None,
+        from_unix_seconds: None,
+        until_unix_seconds: None,
+    };
+    for (i, task) in [
+        (1, first),
+        (2, other),
+        (3, first),
+        (4, first),
+        (5, other),
+        (6, first),
+    ] {
+        let mut e = event(i);
+        e.turn_id = Some("shared-turn".into());
+        e.physical_session_id = Some("psn_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap());
+        submit(
+            &pool,
+            vec![StorageWrite::Append {
+                expected: head(source, 3, i as i64 - 1),
+                events: vec![e],
+            }],
+        )
+        .unwrap();
+        db.execute("INSERT INTO agent_queue_items(id,agent_id,position,input_event_id,target_task_id,status,created_at,updated_at)
+            VALUES(?,?,?,?,?,'dispatched','now','now')",(format!("que_{i}"),source,i as i64,event(i).id.to_string(),task)).unwrap();
+    }
+    // Matching a known turn and physical binding is insufficient for an output event.
+    let mut unassigned = event(7);
+    unassigned.actor_kind = ActorKind::Agent;
+    unassigned.turn_id = Some("shared-turn".into());
+    unassigned.physical_session_id = Some("psn_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap());
+    unassigned.content = serde_json::from_value(serde_json::json!({
+        "kind":"message.assistant","payload_json":{"text":"unattributed","content_blocks":[],
+        "producer":{"provider":null,"api":null,"model":null}}}))
+    .unwrap();
+    submit(
+        &pool,
+        vec![StorageWrite::Append {
+            expected: head(source, 3, 6),
+            events: vec![unassigned],
+        }],
+    )
+    .unwrap();
+    // Two dispatch records claim the same event for different Tasks.
+    db.execute("INSERT INTO agent_queue_items(id,agent_id,position,input_event_id,target_task_id,status,created_at,updated_at)
+        VALUES('que_ambiguous',?,8,?,?,'dispatched','now','now')",(source,event(4).id.to_string(),other)).unwrap();
+    assert!(block_on(pool.diary_page(&reader, &query, None, NonZeroU32::MIN)).is_err());
+    let host_write = StorageWrite::SetDiaryReadGrants {
+        reader: reader.bot,
+        expected_revision: 0,
+        diary_read_grants: vec![grant],
+    };
+    assert_eq!(
+        submit(&pool, vec![host_write]).unwrap_err().code,
+        sei_types::error::ErrorCode::ScopeForbidden
+    );
+    let limited =
+        serde_json::json!([{"permission":"access.manage","target":{"agent":A}}]).to_string();
+    db.execute(
+        "UPDATE paired_devices SET scopes_json=? WHERE id=?",
+        (&limited, device),
+    )
+    .unwrap();
+    assert!(do_set(&pool, vec![grant], 0).is_err());
+    let manage_only = serde_json::json!([{"permission":"access.manage","target":{"space":"spc_01ARZ3NDEKTSV4RRFFQ69G5FAV"}}]);
+    db.execute(
+        "UPDATE paired_devices SET scopes_json=? WHERE id=?",
+        (manage_only.to_string(), device),
+    )
+    .unwrap();
+    assert_eq!(
+        do_set(&pool, vec![grant], 0).unwrap_err().code,
+        sei_types::error::ErrorCode::ScopeForbidden
+    );
+    db.execute(
+        "UPDATE paired_devices SET scopes_json=? WHERE id=?",
+        (grants.to_string(), device),
+    )
+    .unwrap();
+    do_set(&pool, vec![grant], 0).unwrap();
+    drop(pool);
+    let pool = StorePool::open(&dir.path().join("space")).unwrap();
+    let read = |cursor| block_on(pool.diary_page(&reader, &query, cursor, NonZeroU32::MIN));
+    let page = read(None).unwrap();
+    assert_eq!(page.entries[0].id, event(6).id);
+    let cursor = page.earlier.as_ref().unwrap();
+    let wrong = DiaryQuery {
+        task: Some(other.parse().unwrap()),
+        ..query.clone()
+    };
+    assert!(block_on(pool.diary_page(&reader, &wrong, Some(cursor), NonZeroU32::MIN)).is_err());
+    db.execute(
+        "UPDATE work_items SET context_reset_seq=2 WHERE id=?",
+        [first],
+    )
+    .unwrap();
+    let next = read(Some(cursor)).unwrap();
+    assert_eq!(next.entries[0].id, event(3).id);
+    assert!(next.earlier.is_none());
+    db.execute("DELETE FROM bot_projects WHERE bot_id=?", [A])
+        .unwrap();
+    assert!(read(Some(cursor)).is_err());
+    db.execute("INSERT INTO bot_projects VALUES(?,?,'now')", (A, project))
+        .unwrap();
+    let policy = block_on(pool.diary_read_policy(&caller, reader.bot)).unwrap();
+    assert_eq!(policy.diary_read_grants, [grant]);
+    db.execute(
+        "UPDATE paired_devices SET scopes_json=? WHERE id=?",
+        (&limited, device),
+    )
+    .unwrap();
+    assert!(do_set(&pool, vec![], policy.revision).is_err());
+    assert!(block_on(pool.diary_read_policy(&caller, reader.bot)).is_err());
+    assert!(read(Some(cursor)).is_ok());
+    db.execute(
+        "UPDATE paired_devices SET scopes_json=? WHERE id=?",
+        (grants.to_string(), device),
+    )
+    .unwrap();
+    do_set(&pool, vec![], policy.revision).unwrap();
+    assert!(do_set(&pool, vec![grant], 0).is_err());
+    assert!(read(Some(cursor)).is_err());
+    do_set(&pool, vec![grant], 2).unwrap();
+    db.execute("UPDATE agents SET deleted_at='now' WHERE id=?", [source])
+        .unwrap();
+    let manage_deleted = serde_json::json!([
+        {"permission":"access.manage","target":{"agent":A}},
+        {"permission":"access.manage","target":{"agent":source}}
+    ]);
+    db.execute(
+        "UPDATE paired_devices SET scopes_json=? WHERE id=?",
+        (manage_deleted.to_string(), device),
+    )
+    .unwrap();
+    do_set(&pool, vec![], 3).unwrap();
+    assert_eq!(
+        db.query_row("SELECT policy_json FROM agents WHERE id=?", [A], |r| r
+            .get::<_, String>(
+            0
+        ))
+        .unwrap(),
+        legacy
+    );
 }

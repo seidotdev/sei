@@ -113,6 +113,12 @@ pub enum StorageWrite {
     ArchiveWorkspace {
         workspace_id: crate::id::WorkspaceId,
     },
+    SetDiaryReadGrants {
+        reader: AgentId,
+        expected_revision: u64,
+        #[serde(rename = "diaryReadGrants")]
+        diary_read_grants: Vec<crate::policy::DiaryReadGrant>,
+    },
     PairDevice(crate::schema::PairedDevice),
     RevokeDevice {
         device_id: crate::id::DeviceId,
@@ -150,6 +156,12 @@ pub struct CommitReceipt {
 }
 
 pub trait ControlStore {
+    async fn diary_read_policy(
+        &self,
+        caller: &StoreCaller,
+        reader: AgentId,
+    ) -> StoreResult<crate::policy::DiaryReadPolicy>;
+
     async fn checkout_active_refs(&self, id: crate::id::CheckoutId) -> StoreResult<u64>;
 
     /// Each inner batch is atomic. Report confirmed outcomes in submission order after lock release.

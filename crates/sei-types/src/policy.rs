@@ -1,4 +1,4 @@
-use crate::id::ProjectId;
+use crate::id::{AgentId, ProjectId, WorkItemId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::num::NonZeroU64;
@@ -69,6 +69,40 @@ pub struct RunawayLimits {
     pub circuit_breaker_after: Option<NonZeroU64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiaryReadGrant {
+    pub source_session_id: AgentId,
+    pub task_id: WorkItemId,
+}
+
+/// Current Owner-managed policy. Revision zero denotes a reader with no issued policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiaryReadPolicy {
+    pub revision: u64,
+    pub diary_read_grants: Vec<DiaryReadGrant>,
+}
+
+fn read_settings<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Map<String, Value>, D::Error> {
+    let mut settings = Map::deserialize(input)?;
+    settings.remove("diaryReadGrants");
+    Ok(settings)
+}
+
+fn write_settings<S: serde::Serializer>(
+    settings: &Map<String, Value>,
+    out: S,
+) -> Result<S::Ok, S::Error> {
+    out.collect_map(
+        settings
+            .iter()
+            .filter(|(key, _)| key.as_str() != "diaryReadGrants"),
+    )
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Policy {
@@ -76,6 +110,10 @@ pub struct Policy {
     pub runaway: RunawayLimits,
     pub outbound_grants: Vec<OutboundGrant>,
     pub shared_result_read_projects: Vec<ProjectId>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        deserialize_with = "read_settings",
+        serialize_with = "write_settings"
+    )]
     pub settings: Map<String, Value>,
 }

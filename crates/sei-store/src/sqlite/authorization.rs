@@ -47,6 +47,18 @@ impl Authority<'_> {
         }
     }
 
+    // A Space manager or a direct Agent manager can remove a stale grant even after deletion.
+    fn manage_existing_source(&self, source: AgentId) -> Result<()> {
+        if self.grants.iter().any(|grant| {
+            grant.permission == Permission::AccessManage
+                && (grant.target == GrantTarget::Space(self.space)
+                    || grant.target == GrantTarget::Agent(source))
+        }) {
+            return Ok(());
+        }
+        self.require(Permission::AccessManage, GrantTarget::Agent(source))
+    }
+
     fn agent_project(&self, id: AgentId) -> Result<Option<ProjectId>> {
         // A session belongs to its workspace. Reject inconsistent project links.
         let project: Option<String> = self
@@ -187,14 +199,11 @@ pub(in crate::sqlite) fn check_owner(db: &Connection, member: &str) -> Result<()
     }
 }
 
-pub(super) fn authorize(
-    tx: &Transaction<'_>,
-    caller: &StoreCaller,
-    batch: &[StorageWrite],
-) -> Result<String> {
-    let StoreCaller::Device { id, member_id } = caller else {
-        return Ok("host".into());
-    };
+fn device_authority<'a>(
+    tx: &'a Connection,
+    id: sei_types::id::DeviceId,
+    member_id: &str,
+) -> Result<Authority<'a>> {
     let (role, scopes, revoked): (String, Option<String>, Option<String>) = tx
         .query_row(
             "SELECT role,scopes_json,revoked_at FROM paired_devices WHERE id=? AND member_id=?",
@@ -212,7 +221,41 @@ pub(super) fn authorize(
     check_owner(tx, member_id)?;
     let grants = serde_json::from_str(scopes.as_deref().ok_or(StoreError::Forbidden)?)
         .map_err(|_| StoreError::Forbidden)?;
-    let auth = authority(tx, grants)?;
+    authority(tx, grants)
+}
+
+pub(super) fn read_diary_policy(
+    db: &Transaction<'_>,
+    caller: &StoreCaller,
+    reader: AgentId,
+) -> Result<sei_types::policy::DiaryReadPolicy> {
+    let StoreCaller::Device { id, member_id } = caller else {
+        return Err(StoreError::Forbidden);
+    };
+    let auth = device_authority(db, *id, member_id)?;
+    auth.require(Permission::AccessManage, GrantTarget::Agent(reader))?;
+    let policy = super::diary::policy(db, reader)?;
+    for grant in &policy.diary_read_grants {
+        auth.manage_existing_source(grant.source_session_id)?;
+    }
+    Ok(policy)
+}
+
+pub(super) fn authorize(
+    tx: &Transaction<'_>,
+    caller: &StoreCaller,
+    batch: &[StorageWrite],
+) -> Result<String> {
+    let StoreCaller::Device { id, member_id } = caller else {
+        if batch
+            .iter()
+            .any(|w| matches!(w, StorageWrite::SetDiaryReadGrants { .. }))
+        {
+            return Err(StoreError::Forbidden);
+        }
+        return Ok("host".into());
+    };
+    let auth = device_authority(tx, *id, member_id)?;
     use GrantTarget::{Agent, Space};
     use Permission::*;
     for write in batch {
@@ -259,6 +302,22 @@ pub(super) fn authorize(
                 )?;
                 if !exists {
                     return Err(StoreError::Forbidden);
+                }
+            }
+            StorageWrite::SetDiaryReadGrants {
+                reader,
+                diary_read_grants,
+                ..
+            } => {
+                auth.require(AccessManage, Agent(*reader))?;
+                for old in super::diary::policy(tx, *reader)?.diary_read_grants {
+                    if !diary_read_grants.contains(&old) {
+                        auth.manage_existing_source(old.source_session_id)?;
+                    }
+                }
+                for grant in diary_read_grants {
+                    auth.require(AccessManage, Agent(grant.source_session_id))?;
+                    auth.require(WorkspaceRead, Agent(grant.source_session_id))?;
                 }
             }
             StorageWrite::PairDevice(device) => {

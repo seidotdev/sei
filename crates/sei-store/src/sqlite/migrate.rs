@@ -5,9 +5,10 @@ use std::{fs, path::Path};
 
 pub(super) const INITIAL: &str = include_str!("../../migrations/0001_initial.sql");
 const APPLICATION: i64 = 0x53454931;
-const DATABASE_VERSION: i64 = 2;
+const DATABASE_VERSION: i64 = 3;
+const RUN_ENGINE: &str = include_str!("../../migrations/0002_run_engine.sql");
 
-fn upgrade_v1(tx: &Transaction<'_>) -> Result<()> {
+fn upgrade_legacy(tx: &Transaction<'_>, version: i64) -> Result<()> {
     // Hash the persisted DDL only. Statistics, root page numbers and user data can change.
     let mut objects = tx.prepare(
         "SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name",
@@ -18,7 +19,7 @@ fn upgrade_v1(tx: &Transaction<'_>) -> Result<()> {
         hash.update([0]);
     }
     match format!("{:x}", hash.finalize()).as_str() {
-        "6136a6c31c97a6389f9c5988d36a57a1df83f64d326d303d44a3281bd6c2ad28" => {
+        "6136a6c31c97a6389f9c5988d36a57a1df83f64d326d303d44a3281bd6c2ad28" if version == 1 => {
             tx.execute_batch(include_str!(
                 "../../migrations/0001_upgrade_batch_proof.sql"
             ))?;
@@ -169,8 +170,9 @@ fn install_schema(db: &mut Connection, version: i64) -> Result<()> {
     if version == 0 {
         tx.execute_batch(INITIAL)?;
     } else {
-        upgrade_v1(&tx)?;
+        upgrade_legacy(&tx, version)?;
     }
+    tx.execute_batch(RUN_ENGINE)?;
     tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -197,6 +199,41 @@ fn check_sidecars(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grant_upgrade_is_atomic_and_preserves_legacy_policy_bytes() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(INITIAL).unwrap();
+        db.execute_batch(include_str!("../../tests/fixtures/legacy_append.sql"))
+            .unwrap();
+        let legacy = r#"{ "diaryReadGrants": [{"sourceSessionId":"agt_01ARZ3NDEKTSV4RRFFQ69G5FAV","taskId":"wrk_01ARZ3NDEKTSV4RRFFQ69G5FAV"}] }"#;
+        db.execute("UPDATE agents SET policy_json=?", [legacy])
+            .unwrap();
+        db.execute_batch("PRAGMA user_version=2").unwrap();
+        db.commit_hook(Some(|| true)).unwrap();
+        assert!(install_schema(&mut db, 2).is_err());
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert!(
+            db.prepare("SELECT diary_read_grants_json FROM agents")
+                .is_err()
+        );
+        assert!(db.prepare("SELECT * FROM runs").is_err());
+        db.commit_hook(None::<fn() -> bool>).unwrap();
+        install_schema(&mut db, 2).unwrap();
+        let saved: (String,Option<String>,i64) = db.query_row(
+            "SELECT policy_json,diary_read_grants_json,(SELECT count(*) FROM timeline_events) FROM agents",
+            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(saved, (legacy.into(), None, 1));
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+    }
 
     #[test]
     fn refusing_the_migration_commit_restores_history_guard_and_version() {
