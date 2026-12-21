@@ -4,9 +4,13 @@ Every runtime role and day-to-day command lives inside the single `sei` binary.
 
 ## Daemon & Worker
 
+You rarely start the daemon yourself. The first local command that needs it starts one in the background, and every terminal on the machine shares it. A daemon started this way exits once no client, task or other reason keeps it running. `sei --help` and `sei --version` never start or contact it.
+
 | Command | Description |
 |---|---|
-| `sei daemon` | Start Sei in single-machine mode (control server + local Worker) |
+| `sei daemon start` | Start the daemon, or keep an already running one, until you stop it |
+| `sei daemon stop` | Stop the daemon of the selected Space |
+| `sei daemon status` | Report whether the daemon runs, without starting it |
 | `sei daemon --no-worker` | Start a control-only server for multi-machine setups |
 | `sei daemon --offline` | Run strictly offline with zero external network access |
 | `sei daemon install-service` | Install `sei daemon` as an OS background service |
@@ -16,6 +20,13 @@ Every runtime role and day-to-day command lives inside the single `sei` binary.
 | `sei worker install-service` | Install `sei worker` as an OS background service |
 
 ## Spaces & Pairing
+
+Each Space keeps its data in one directory, and one machine can run several Spaces side by side. Sei uses `--home <path>` when given, then the `SEI_HOME` environment variable, then `~/.sei`. An explicit directory that cannot be used is an error; Sei does not fall back to the default.
+
+```sh
+sei --home ~/.sei-work daemon start
+sei --home ~/.sei-work daemon status
+```
 
 | Command | Description |
 |---|---|

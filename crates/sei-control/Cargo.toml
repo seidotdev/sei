@@ -1,0 +1,17 @@
+[package]
+name = "sei-control"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nix = { version = "0.31", features = ["user"] }
+sei-link = { path = "../sei-link" }
+sei-store = { path = "../sei-store" }
+sei-types = { path = "../sei-types" }
+serde_json.workspace = true
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+ulid = { workspace = true, features = ["std"] }

@@ -1,0 +1,249 @@
+//! One daemon per Space directory: it holds the store's single-writer lock, publishes the
+//! local endpoint and stays up while any keep-alive condition holds.
+use sei_link::{frame, local::PROTOCOL_VERSION, uds};
+use sei_store::sqlite::StorePool;
+use sei_types::{
+    envelope::{Envelope, Flag, Reply},
+    error::{ErrorCode, SeiError},
+};
+use serde_json::{Value, json};
+use std::{
+    io,
+    os::unix::fs::MetadataExt,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{net::UnixStream, sync::Notify};
+
+/// How long a cold-started daemon waits for its launcher's first connection.
+// shortcut: fixed bound; measure cold start before tuning (auto-daemon §6).
+const FIRST_CLIENT: Duration = Duration::from_secs(10);
+const HELLO: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+pub enum DaemonError {
+    /// Another daemon already serves this Space.
+    Incumbent,
+    Store(sei_store::sqlite::StoreError),
+    Io(io::Error),
+}
+
+impl std::fmt::Display for DaemonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Incumbent => f.write_str("another Sei daemon already serves this Space"),
+            Self::Store(e) => write!(f, "{e}"),
+            Self::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl DaemonError {
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Store(e) => e.code().exit_code(),
+            Self::Incumbent | Self::Io(_) => 1,
+        }
+    }
+}
+
+/// Keep-alive state. Admission and the final check share this lock, so a new request is
+/// either admitted before shutdown begins or refused after it.
+#[derive(Default)]
+struct Life {
+    clients: usize,
+    resident: bool,
+    stopping: bool,
+    seen_client: bool,
+}
+
+struct Shared {
+    life: Mutex<Life>,
+    changed: Notify,
+    generation: String,
+    home: Value,
+}
+
+impl Shared {
+    fn update(&self, f: impl FnOnce(&mut Life)) {
+        f(&mut self.life.lock().unwrap());
+        self.changed.notify_one();
+    }
+}
+
+/// Serve the Space at `home` until stopped. `explicit` marks a daemon the user started on purpose.
+pub async fn run(home: &Path, explicit: bool) -> Result<(), DaemonError> {
+    let store = StorePool::open(home).map_err(|e| match e {
+        sei_store::sqlite::StoreError::WriterActive => DaemonError::Incumbent,
+        e => DaemonError::Store(e),
+    })?;
+    let home = home.canonicalize().map_err(DaemonError::Io)?;
+    let listener = match uds::publish(&home) {
+        Ok(listener) => listener,
+        Err(uds::PublishError::Incumbent) => return Err(DaemonError::Incumbent),
+        Err(uds::PublishError::Io(e)) => return Err(DaemonError::Io(e)),
+    };
+    listener.set_nonblocking(true).map_err(DaemonError::Io)?;
+    let listener = tokio::net::UnixListener::from_std(listener).map_err(DaemonError::Io)?;
+    let meta = std::fs::metadata(&home).map_err(DaemonError::Io)?;
+    let shared = Arc::new(Shared {
+        life: Mutex::new(Life {
+            resident: explicit,
+            ..Life::default()
+        }),
+        changed: Notify::new(),
+        generation: ulid::Ulid::generate().to_string(),
+        home: json!({ "dev": meta.dev(), "ino": meta.ino() }),
+    });
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(DaemonError::Io)?;
+    let grace = tokio::time::sleep(FIRST_CLIENT);
+    tokio::pin!(grace);
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = uds::accept(&listener) => {
+                if let Ok(Some(stream)) = accepted {
+                    connections.spawn(serve(stream, shared.clone()));
+                }
+            }
+            _ = shared.changed.notified() => {}
+            _ = &mut grace => shared.update(|life| life.seen_client = true),
+            _ = terminate.recv() => shared.update(|life| life.stopping = true),
+            Some(_) = connections.join_next() => {}
+        }
+        let mut life = shared.life.lock().unwrap();
+        if !life.stopping && life.seen_client && life.clients == 0 && !life.resident {
+            life.stopping = true;
+        }
+        if life.stopping {
+            break;
+        }
+    }
+    // Refuse new connections, close the open ones, then flush the single writer.
+    drop(listener);
+    connections.shutdown().await;
+    let _ = store.checkpoint();
+    drop(store);
+    // The public endpoint is left in place. A successor replaces it; it is never unlinked here.
+    Ok(())
+}
+
+async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
+    let Ok(Ok(Some(Envelope::Request {
+        id, method, params, ..
+    }))) = tokio::time::timeout(HELLO, frame::read(&mut stream)).await
+    else {
+        return;
+    };
+    if method != "session.hello" {
+        let _ = reply(
+            &mut stream,
+            id,
+            Err(error(ErrorCode::Unauthorized, "send session.hello first")),
+        )
+        .await;
+        return;
+    }
+    let keep_alive = params["keep_alive"].as_bool().unwrap_or(false);
+    let admitted = {
+        let mut life = shared.life.lock().unwrap();
+        if !life.stopping && keep_alive {
+            life.clients += 1;
+            life.seen_client = true;
+        }
+        !life.stopping
+    };
+    if !admitted {
+        let _ = reply(
+            &mut stream,
+            id,
+            Err(error(
+                ErrorCode::DaemonShuttingDown,
+                "the daemon is shutting down",
+            )),
+        )
+        .await;
+        return;
+    }
+    let _guard = keep_alive.then(|| Departure(shared.clone()));
+    let ready = json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "daemon_version": env!("CARGO_PKG_VERSION"),
+        "launch_generation": shared.generation,
+        "home": shared.home,
+        "server_capabilities": [],
+    });
+    if reply(&mut stream, id, Ok(ready)).await.is_err() {
+        return;
+    }
+    while let Ok(Some(Envelope::Request {
+        id, method, params, ..
+    })) = frame::read(&mut stream).await
+    {
+        let result = handle(&shared, &method, &params);
+        let stop = method == "daemon.stop" && result.is_ok();
+        if reply(&mut stream, id, result).await.is_err() {
+            return;
+        }
+        if stop {
+            shared.update(|life| life.stopping = true);
+        }
+    }
+}
+
+/// Counts a keep-alive client out when its connection ends, however it ends.
+struct Departure(Arc<Shared>);
+
+impl Drop for Departure {
+    fn drop(&mut self) {
+        self.0.update(|life| life.clients -= 1);
+    }
+}
+
+fn handle(shared: &Shared, method: &str, params: &Value) -> Result<Value, SeiError> {
+    // Explicit start and stop apply only to the launch the caller observed.
+    let current = || params["generation"].as_str() == Some(shared.generation.as_str());
+    match method {
+        "session.ping" => Ok(json!({})),
+        "daemon.status" => {
+            let life = shared.life.lock().unwrap();
+            Ok(
+                json!({ "launch_generation": shared.generation, "resident": life.resident, "clients": life.clients }),
+            )
+        }
+        "daemon.start" if current() => {
+            shared.update(|life| life.resident = true);
+            Ok(json!({ "launch_generation": shared.generation, "resident": true }))
+        }
+        // Shutdown begins once the reply is sent, in `serve`.
+        "daemon.stop" if current() => Ok(json!({ "launch_generation": shared.generation })),
+        "daemon.start" | "daemon.stop" => Err(error(
+            ErrorCode::Conflict,
+            "the daemon was restarted; check its status again",
+        )),
+        _ => Err(error(ErrorCode::InvalidParams, "unknown method")),
+    }
+}
+
+fn error(code: ErrorCode, message: &str) -> SeiError {
+    SeiError {
+        code,
+        message: message.into(),
+        retryable: code == ErrorCode::DaemonShuttingDown,
+        details: None,
+    }
+}
+
+async fn reply(
+    stream: &mut UnixStream,
+    id: String,
+    result: Result<Value, SeiError>,
+) -> io::Result<()> {
+    let reply = match result {
+        Ok(result) => Reply::Success { ok: Flag, result },
+        Err(error) => Reply::Failure { ok: Flag, error },
+    };
+    frame::write(stream, &Envelope::Response { id, reply }).await
+}
