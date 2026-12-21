@@ -29,8 +29,8 @@ pub(super) fn private_file(path: &Path) -> Result<File> {
 }
 
 pub struct StorePool {
-    path: PathBuf,
-    writer: super::writer::Writer,
+    pub(super) path: PathBuf,
+    pub(super) writer: super::writer::Writer,
     readers: std::sync::Mutex<Vec<Connection>>,
 }
 

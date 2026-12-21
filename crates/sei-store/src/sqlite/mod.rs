@@ -1,3 +1,4 @@
+mod blob_fs;
 mod maintenance;
 mod migrate;
 pub use maintenance::WalStatus;

@@ -8,6 +8,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+blocking = "1.6"
+sha2.workspace = true
 fs2 = "0.4.3"
 serde_json.workspace = true
 rusqlite = { version = "0.41.1", features = ["bundled", "backup"] }
@@ -20,7 +22,7 @@ libc = "0.2"
 nix = { version = "0.31", features = ["fs", "mount"] }
 
 [dev-dependencies]
-sha2.workspace = true
+futures-lite = "2"
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.31", features = ["resource"] }
