@@ -163,6 +163,13 @@ impl StorePool {
                 tx.prepare_cached("SELECT * FROM agent_events WHERE agent_id=? AND id=?")?;
             let mut rows = query.query((agent.to_string(), id.to_string()))?;
             if let Some(row) = rows.next()? {
+                let purged = tx.prepare_cached(
+                    "SELECT 1 FROM session_seals WHERE segment_id=? AND ? BETWEEN first_seq AND last_seq
+                     AND purged_at IS NOT NULL LIMIT 1",
+                )?.exists((row.get::<_, i64>("segment_id")?, row.get::<_, i64>("seq")?))?;
+                if purged {
+                    return Err(StoreError::Forbidden);
+                }
                 return Ok(Some(super::upcast::decode(row)?));
             }
             super::segment::require_hot_history(&tx, agent)?;

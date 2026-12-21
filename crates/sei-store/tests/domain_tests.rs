@@ -2702,10 +2702,7 @@ fn a_pruned_session_root_cannot_be_read_as_empty_or_reused() {
     let agent = source.parse().unwrap();
     create_delegated_session(&db, source);
     submit(&pool, vec![append(head(source, 3, 0), &[310])]).unwrap();
-    db.execute("INSERT INTO session_seals(seal_id,agent_id,segment_id,first_seq,last_seq,last_stream_seq,
-        event_count,step_count,signal_count,blob_key,byte_len,sha256,title,outcome,usage_json,sealed_at)
-        SELECT 'sel_session',agent_id,segment_id,seq,seq,stream_seq,1,0,0,'missing-object',1,content_sha256,
-               'archived','completed','{}','now' FROM timeline_events WHERE segment_id=3", []).unwrap();
+    catalog_first_session_event(&db);
     assert!(
         db.execute("DELETE FROM timeline_events WHERE segment_id=3", [])
             .is_err()
@@ -2741,4 +2738,52 @@ fn a_pruned_session_root_cannot_be_read_as_empty_or_reused() {
         .is_err()
     );
     submit(&pool, vec![append(head(B, 2, 0), &[313])]).unwrap();
+}
+
+fn catalog_first_session_event(db: &Connection) {
+    db.execute("INSERT INTO session_seals(seal_id,agent_id,segment_id,first_seq,last_seq,last_stream_seq,
+        event_count,step_count,signal_count,blob_key,byte_len,sha256,title,outcome,usage_json,sealed_at)
+        SELECT 'sel_session',agent_id,segment_id,seq,seq,stream_seq,1,0,0,'missing-object',1,content_sha256,
+               'archived','completed','{}','now' FROM timeline_events WHERE segment_id=3 AND stream_seq=1", []).unwrap();
+}
+
+#[test]
+fn live_fork_protects_shared_hot_events_and_purge_hides_their_content() {
+    let (_dir, pool, db) = setup_with_projects();
+    let source = "agt_01ARZ3NDEKTSV4RRFFQ69G5FAX";
+    create_delegated_session(&db, source);
+    let agent = source.parse().unwrap();
+    let child = B.parse().unwrap();
+    submit(&pool, vec![append(head(source, 3, 0), &[314])]).unwrap();
+    submit(
+        &pool,
+        fork_batch(
+            StorageWrite::Fork {
+                expected: head(source, 3, 1),
+                child_id: child,
+                through_stream_seq: 1,
+            },
+            315,
+        ),
+    )
+    .unwrap();
+    catalog_first_session_event(&db);
+    db.execute("UPDATE agents SET status='archived' WHERE id=?", [source])
+        .unwrap();
+    assert!(
+        db.execute(
+            "DELETE FROM timeline_events WHERE id=?",
+            [event(314).id.to_string()]
+        )
+        .is_err()
+    );
+    assert!(pool.read_event(child, event(314).id).unwrap().is_some());
+    db.execute("UPDATE session_seals SET title='',purged_at='now'", [])
+        .unwrap();
+    for reader in [agent, child] {
+        assert!(matches!(
+            pool.read_event(reader, event(314).id),
+            Err(sei_store::sqlite::StoreError::Forbidden)
+        ));
+    }
 }

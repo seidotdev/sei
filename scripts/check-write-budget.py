@@ -76,7 +76,7 @@ def main():
         sys.exit("the write-budget baseline requires its recorded Run migration")
     for name, expected in {
         "0003_session_seals.sql": "dd1a953b2de352d421979e32418672c88ecf7410f0fb9abf4c3bbb05b65170fd",
-        "0004_governance_ledgers.sql": "967f1aa67a2b01b5a34254dca65df55ec272ee066e708c95f43e903e41a365be",
+        "0004_governance_ledgers.sql": "3604b024b49a17c7f2e3958e42fba0998fd0bd9ce0fe60fd4bdf436a3002999b",
     }.items():
         if hashlib.sha256(migration.with_name(name).read_bytes()).hexdigest() != expected:
             sys.exit(f"the write-budget baseline requires its recorded {name}")

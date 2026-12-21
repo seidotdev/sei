@@ -140,6 +140,12 @@ WHEN NOT EXISTS (
     WHERE a.id = OLD.agent_id AND a.kind = 'session' AND a.status = 'archived'
       AND a.head_segment_id = OLD.segment_id AND s.segment_id = OLD.segment_id
       AND OLD.seq BETWEEN s.first_seq AND s.last_seq AND OLD.stream_seq <= s.last_stream_seq
+      AND NOT EXISTS (SELECT 1 FROM segments own WHERE own.segment_id = OLD.segment_id AND own.parent_id IS NOT NULL)
+      AND NOT EXISTS (
+          SELECT 1 FROM segment_paths p JOIN agents child ON child.head_segment_id = p.segment_id
+          WHERE p.member_id = OLD.segment_id AND child.id <> a.id AND child.deleted_at IS NULL
+            AND (p.end_seq IS NULL OR p.end_seq > 0)
+      )
       AND s.purged_at IS NULL
 )
 BEGIN
