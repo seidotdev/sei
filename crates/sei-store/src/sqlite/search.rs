@@ -451,8 +451,12 @@ impl SearchDb {
 
     fn search_now(&self, agent: AgentId, query: &str, limit: NonZeroU32) -> Result<Vec<SearchHit>> {
         let (agent, limit) = (agent.to_string(), i64::from(limit.get()));
+        // `CROSS` keeps the index on the outside, newest first, so a full page ends the scan.
+        // Otherwise SQLite reads and sorts all of the agent's events for a term under three
+        // characters.
+        // shortcut: a rare one still scans every agent's rows, until short terms have an index.
         let mut hits = self.query(
-            "SELECT e.id FROM diary_fts f JOIN src.agent_events e ON e.agent_id=?1 AND e.seq=f.rowid AND e.codec=0
+            "SELECT e.id FROM diary_fts f CROSS JOIN src.agent_events e ON e.agent_id=?1 AND e.seq=f.rowid AND e.codec=0
              WHERE {match} AND f.result_ref IS NULL AND f.rowid>0 ORDER BY f.rowid DESC LIMIT ?2",
             query,
             &[&agent, &limit],
