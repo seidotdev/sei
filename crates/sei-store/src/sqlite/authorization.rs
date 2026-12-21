@@ -221,6 +221,7 @@ pub(super) fn authorize(
                 match op.kind {
                     OperationKind::BranchCreated => WorkspaceWrite,
                     OperationKind::GateResolved => GateApprove,
+                    OperationKind::Handoff => return Err(StoreError::Forbidden),
                 },
                 Agent(op.expected.agent_id),
             )?,
@@ -269,7 +270,9 @@ pub(super) fn authorize(
                     auth.require(grant.permission, grant.target)?;
                 }
             }
-            StorageWrite::RenewLease { .. } => return Err(StoreError::Forbidden),
+            StorageWrite::RenewLease { .. } | StorageWrite::SwitchSession(_) => {
+                return Err(StoreError::Forbidden);
+            }
         }
     }
     Ok(format!("device/{id}/{member_id}"))

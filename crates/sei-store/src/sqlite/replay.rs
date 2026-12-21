@@ -131,40 +131,103 @@ use sei_types::{
     store::{HostOperation, OperationKind},
 };
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StoredHandoff {
+    pub handoff: sei_types::event::Handoff,
+    pub store_operation: StoredProof,
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StoredProof {
+    pub caller: String,
+    pub method: String,
+    pub operation_id: sei_types::id::EventId,
+    pub request_sha256: String,
+    pub result: CommitReceipt,
+}
+
+impl StoredHandoff {
+    pub(super) fn decode(json: &str, hash: &str, id: &str) -> Result<Self> {
+        let payload: serde_json::Value =
+            serde_json::from_str(json).map_err(|_| StoreError::Reconcile)?;
+        if canonical_content_sha256(&payload)? != hash {
+            return Err(StoreError::Reconcile);
+        }
+        let stored: Self = serde_json::from_str(json).map_err(|_| StoreError::Reconcile)?;
+        // Only the writer creates this format. A nested decoder must not discard extra fields.
+        if serde_json::to_value(&stored)? != payload {
+            return Err(StoreError::Reconcile);
+        }
+        let proof = &stored.store_operation;
+        if proof.operation_id.to_string() != id
+            || proof.result.appended.last() != Some(&proof.operation_id)
+            || proof.caller.trim().is_empty()
+            || proof.method.trim().is_empty()
+            || proof.request_sha256.len() != 64
+            || !proof
+                .request_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(StoreError::Reconcile);
+        }
+        Ok(stored)
+    }
+}
+
 impl OperationProof<'_> {
     pub(super) fn lookup(&self, tx: &Transaction<'_>) -> Result<Option<CommitReceipt>> {
         // The operation ID is the unique immutable event ID, also after erasure.
-        let row: Option<(String, String, String, u32, String, String)> = tx.query_row(
-            "SELECT agent_id,kind,actor_kind,codec,payload_json,content_sha256 FROM timeline_events WHERE id=?",
-            [self.op.id.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))
+        let row: Option<(String, String, String, u32, String, String, u32)> = tx.query_row(
+            "SELECT agent_id,kind,actor_kind,codec,payload_json,content_sha256,schema_version FROM timeline_events WHERE id=?",
+            [self.op.id.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))
         ).optional()?;
-        let Some((agent, kind, actor, codec, json, hash)) = row else {
+        let Some((agent, kind, actor, codec, json, hash, version)) = row else {
             return Ok(None);
         };
         if codec != 0 {
             return Err(StoreError::Reconcile);
         }
-        let payload: serde_json::Value =
-            serde_json::from_str(&json).map_err(|_| StoreError::Reconcile)?;
-        if canonical_content_sha256(&payload)? != hash || actor != "system" {
+        if actor != "system" {
             return Err(StoreError::Reconcile);
         }
-        let proof = payload
-            .get("store_operation")
-            .ok_or(StoreError::KeyConflict)?;
-        if proof["caller"] != self.caller {
+        if !sei_types::schema::supports_event_version(&kind, version.into()) {
+            return Err(StoreError::Reconcile);
+        }
+        if agent != self.op.expected.agent_id.to_string() || kind != fact_kind(self.op.kind) {
+            return Err(StoreError::KeyConflict);
+        }
+        let proof: StoredProof = if self.op.kind == OperationKind::Handoff {
+            if version != sei_types::schema::HANDOFF_PROOF_VERSION {
+                return Err(StoreError::Reconcile);
+            }
+            StoredHandoff::decode(&json, &hash, &self.op.id.to_string())?.store_operation
+        } else {
+            let payload: serde_json::Value =
+                serde_json::from_str(&json).map_err(|_| StoreError::Reconcile)?;
+            if canonical_content_sha256(&payload)? != hash {
+                return Err(StoreError::Reconcile);
+            }
+            serde_json::from_value(
+                payload
+                    .get("store_operation")
+                    .ok_or(StoreError::KeyConflict)?
+                    .clone(),
+            )
+            .map_err(|_| StoreError::Reconcile)?
+        };
+        if proof.caller != self.caller {
             return Err(StoreError::Forbidden);
         }
-        if agent != self.op.expected.agent_id.to_string()
-            || kind != fact_kind(self.op.kind)
-            || proof["method"] != self.op.method
-            || proof["operation_id"] != self.op.id.to_string()
-            || proof["request_sha256"] != self.digest
+        if proof.method != self.op.method
+            || proof.operation_id != self.op.id
+            || proof.request_sha256 != self.digest
         {
             return Err(StoreError::KeyConflict);
         }
-        let receipt =
-            serde_json::from_value(proof["result"].clone()).map_err(|_| StoreError::Reconcile)?;
+        let receipt = proof.result;
         Ok(Some(receipt))
     }
 
@@ -173,14 +236,35 @@ impl OperationProof<'_> {
         tx: &Transaction<'_>,
         end: i64,
         receipt: &CommitReceipt,
+        transition: Option<super::repos::agent::HandoffFact>,
     ) -> Result<()> {
         let op = self.op;
-        let proof = serde_json::json!({"caller":self.caller, "method":op.method, "operation_id":op.id,
-            "request_sha256":self.digest, "result":receipt});
-        let fields = serde_json::Map::from_iter([("store_operation".into(), proof)]);
+        let proof = StoredProof {
+            caller: self.caller.into(),
+            method: op.method.clone(),
+            operation_id: op.id,
+            request_sha256: self.digest.into(),
+            result: receipt.clone(),
+        };
+        let legacy_fields = || -> Result<_> {
+            Ok(serde_json::Map::from_iter([(
+                "store_operation".into(),
+                serde_json::to_value(&proof)?,
+            )]))
+        };
+        let mut binding = None;
+        let mut cause = None;
+        let mut evidence = super::timeline::Evidence::Append(None);
         let content = match op.kind {
-            OperationKind::BranchCreated => EventContent::BranchCreated(fields),
-            OperationKind::GateResolved => EventContent::GateResolved(fields),
+            OperationKind::BranchCreated => EventContent::BranchCreated(legacy_fields()?),
+            OperationKind::GateResolved => EventContent::GateResolved(legacy_fields()?),
+            OperationKind::Handoff => {
+                let fact = transition.ok_or(StoreError::InvalidEvent)?;
+                binding = Some(fact.target);
+                cause = fact.intent;
+                evidence = super::timeline::Evidence::Handoff(&proof);
+                EventContent::Handoff(fact.handoff)
+            }
         };
         let event = NewEvent {
             id: op.id,
@@ -188,16 +272,16 @@ impl OperationProof<'_> {
             subagent_key: None,
             acts_for_role: TrustRole::Owner,
             turn_id: None,
-            causation_event_id: None,
+            causation_event_id: cause,
             trace_id: None,
-            physical_session_id: None,
+            physical_session_id: binding,
             raw_event_id: None,
             actor_kind: ActorKind::System,
             is_state_block: false,
             content,
             occurred_at: op.occurred_at.clone(),
         };
-        super::timeline::insert(tx, &op.expected, end, end, &event, None)
+        super::timeline::insert(tx, &op.expected, end, end, &event, evidence)
     }
 }
 
@@ -211,5 +295,6 @@ fn fact_kind(kind: OperationKind) -> &'static str {
     match kind {
         OperationKind::BranchCreated => "branch.created",
         OperationKind::GateResolved => "gate.resolved",
+        OperationKind::Handoff => "handoff",
     }
 }

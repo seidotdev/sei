@@ -1177,3 +1177,430 @@ fn restarting_prunes_only_completed_short_lived_receipts() {
         ["current", "paid", "purge", "task", "unknown", "unresolved"]
     );
 }
+
+#[test]
+fn handoff_version_is_specific_to_its_kind_and_stream() {
+    use sei_types::schema::ReadEvent;
+    let (_dir, pool, db) = setup();
+    let agent = A.parse().unwrap();
+    let mut seq = 0_i64;
+    for (n, version, kind) in [
+        (1, 1, "handoff"),
+        (2, 2, "handoff"),
+        (3, 2, "message.user"),
+        (4, 3, "handoff"),
+    ] {
+        seq += 1;
+        let id = event(n).id;
+        let handoff =
+            serde_json::json!({"phase":"unknown","target_native_id":null,"handoff_id":"switch"});
+        let payload = if n == 2 {
+            serde_json::json!({"handoff":handoff, "store_operation":{"caller":"host","operation_id":id,"request_sha256":"a".repeat(64),
+                "method":"session.switch","result":{"appended":[id]}}})
+        } else {
+            handoff.clone()
+        };
+        db.execute("INSERT INTO timeline_events (id,schema_version,segment_id,stream_seq,batch_end_stream_seq,agent_id,channel,acts_for_role,actor_kind,kind,payload_json,content_sha256,occurred_at)
+            VALUES(?,?,1,?,?,?,'cli','owner','system',?,?,?,'now')", (id.to_string(),version,seq,seq,A,kind,payload.to_string(),sei_types::sanitize::canonical_content_sha256(&payload).unwrap())).unwrap();
+        let record = pool.read_event(agent, id).unwrap().unwrap();
+        if n <= 2 {
+            let ReadEvent::Current(row) = record else {
+                panic!("expected supported handoff")
+            };
+            assert_eq!(row.payload_json, handoff);
+        } else {
+            assert!(matches!(record, ReadEvent::Newer(_)));
+        }
+        assert_eq!(pool.require_writable_stream(agent).is_ok(), n <= 2);
+        let result = submit(&pool, vec![append(head(A, 1, seq), &[100 + n])]);
+        if n <= 2 {
+            result.unwrap();
+            seq += 1;
+        } else {
+            assert_eq!(
+                result.unwrap_err().code,
+                sei_types::error::ErrorCode::SchemaReadOnly
+            );
+        }
+    }
+    pool.require_writable_stream(B.parse().unwrap()).unwrap();
+}
+
+fn switch_batch(finish: bool) -> Vec<StorageWrite> {
+    use sei_types::{
+        event::Handoff,
+        store::{BindingAction, HostOperation, NativeHandleKind, OperationKind, SessionSwitch},
+    };
+    let target = "psn_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let old = "psn_01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    let n = if finish { 2 } else { 1 };
+    let handoff: Handoff = serde_json::from_value(if finish {
+            serde_json::json!({"phase":"delivered","handoff_id":"h","target_native_id":"native"})
+        } else {
+            serde_json::json!({"phase":"intent","handoff_id":"h","target_physical_session_id":target,"delivery_mode":"injected",
+                "ranges":[],"projection_version":1,"projection_digest":"b".repeat(64)})
+        }).unwrap();
+    vec![
+        StorageWrite::Request(HostOperation {
+            kind: OperationKind::Handoff,
+            id: event(n).id,
+            method: "session.switch".into(),
+            expected: head(A, 1, (n - 1) as i64),
+            channel: DiaryChannel::Cli,
+            occurred_at: "now".into(),
+        }),
+        StorageWrite::SwitchSession(Box::new(SessionSwitch {
+            previous: Some(old.parse().unwrap()),
+            handoff,
+            handle_kind: NativeHandleKind::Thread,
+            action: if finish {
+                BindingAction::Finish {
+                    intent: event(1).id,
+                }
+            } else {
+                BindingAction::Begin {
+                    provider: "two".into(),
+                    model: None,
+                    account_ref: None,
+                    host_id: None,
+                    strategy: None,
+                }
+            },
+        })),
+    ]
+}
+
+#[test]
+fn handoff_switch_replays_without_leaking_proof_or_switching_twice() {
+    use sei_types::schema::ReadEvent;
+    let (dir, pool, db) = setup();
+    let target: sei_types::id::PhysicalSessionId =
+        "psn_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap();
+    let old = "psn_01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    db.execute("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,status,created_at,updated_at) VALUES(?,?,1,'one','active','now','now')",(old,A)).unwrap();
+    db.execute(
+        "UPDATE agents SET active_physical_session_id=? WHERE id=?",
+        (old, A),
+    )
+    .unwrap();
+    let active = || {
+        db.query_row(
+            "SELECT active_physical_session_id FROM agents WHERE id=?",
+            [A],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let intent = submit(&pool, switch_batch(false)).unwrap();
+    assert_eq!(active(), old);
+    db.execute_batch("CREATE TRIGGER reject_terminal BEFORE INSERT ON timeline_events WHEN NEW.stream_seq=2 BEGIN SELECT RAISE(ABORT,'fixture'); END").unwrap();
+    assert!(submit(&pool, switch_batch(true)).is_err());
+    assert_eq!(active(), old);
+    db.execute_batch("DROP TRIGGER reject_terminal").unwrap();
+    let delivered = submit(&pool, switch_batch(true)).unwrap();
+    assert_eq!(active(), target.to_string());
+    assert_eq!(
+        db.query_row(
+            "SELECT status FROM physical_sessions WHERE id=?",
+            [old],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "closed"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT native_thread_id FROM physical_sessions WHERE id=?",
+            [target.to_string()],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "native"
+    );
+    let Some(ReadEvent::Current(row)) = pool.read_event(A.parse().unwrap(), event(1).id).unwrap()
+    else {
+        panic!("missing intent")
+    };
+    assert_eq!(row.schema_version, 2);
+    assert_eq!(row.payload_json["projection_digest"], "b".repeat(64));
+    assert!(row.payload_json.get("store_operation").is_none());
+    drop(pool);
+    db.execute_batch("UPDATE rpc_idempotency_receipts SET expires_at='2000-01-01'")
+        .unwrap();
+    let pool = StorePool::open(&dir.path().join("space")).unwrap();
+    assert_eq!(submit(&pool, switch_batch(false)).unwrap(), intent);
+    assert_eq!(submit(&pool, switch_batch(true)).unwrap(), delivered);
+    db.execute_batch("DELETE FROM rpc_idempotency_receipts; UPDATE timeline_events SET codec=254,payload_json='{}' WHERE stream_seq=2").unwrap();
+    assert_eq!(
+        submit(&pool, switch_batch(true)).unwrap_err().code,
+        sei_types::error::ErrorCode::ResyncRequired
+    );
+    assert_eq!(active(), target.to_string());
+}
+
+#[test]
+fn malformed_handoff_proof_cannot_project_or_authorize_a_retry() {
+    use sei_types::store::{
+        BindingAction, HostOperation, NativeHandleKind, OperationKind, SessionSwitch,
+    };
+    let (_dir, pool, db) = setup();
+    let id = event(1).id;
+    let handoff = serde_json::json!({"phase":"unknown","handoff_id":"h","target_native_id":null});
+    let proof = serde_json::json!({"caller":"host","method":"switch","operation_id":id,"request_sha256":"0".repeat(64),
+        "result":{"appended":[id],"transcript":"extra data"}});
+    let payload = serde_json::json!({"handoff":handoff,"store_operation":proof});
+    db.execute("INSERT INTO timeline_events(id,schema_version,segment_id,stream_seq,batch_end_stream_seq,agent_id,channel,acts_for_role,actor_kind,kind,payload_json,content_sha256,occurred_at)
+        VALUES(?,2,1,1,1,?,'cli','owner','system','handoff',?,?,'now')", (id.to_string(),A,payload.to_string(),sei_types::sanitize::canonical_content_sha256(&payload).unwrap())).unwrap();
+    assert!(pool.read_event(A.parse().unwrap(), id).is_err());
+    let batch = vec![
+        StorageWrite::Request(HostOperation {
+            id,
+            kind: OperationKind::Handoff,
+            method: "switch".into(),
+            expected: head(A, 1, 0),
+            channel: DiaryChannel::Cli,
+            occurred_at: "now".into(),
+        }),
+        StorageWrite::SwitchSession(Box::new(SessionSwitch {
+            previous: None,
+            action: BindingAction::Finish {
+                intent: event(2).id,
+            },
+            handle_kind: NativeHandleKind::Session,
+            handoff: serde_json::from_value(handoff).unwrap(),
+        })),
+    ];
+    assert_eq!(
+        submit(&pool, batch).unwrap_err().code,
+        sei_types::error::ErrorCode::ResyncRequired
+    );
+}
+
+#[test]
+fn restart_quarantines_an_unfinished_handoff_once() {
+    let (dir, pool, db) = setup();
+    let mut begin = switch_batch(false);
+    let StorageWrite::SwitchSession(change) = &mut begin[1] else {
+        unreachable!()
+    };
+    change.previous = None;
+    submit(&pool, begin).unwrap();
+    drop(pool);
+    for _ in 0..2 {
+        let pool = StorePool::open(&dir.path().join("space")).unwrap();
+        let facts: (String,i64,Option<String>)=db.query_row("SELECT p.status, (SELECT count(*) FROM timeline_events
+            WHERE kind='handoff' AND causation_event_id=? AND json_extract(payload_json,'$.handoff.phase')='unknown'),
+            a.active_physical_session_id FROM physical_sessions p JOIN agents a ON a.id=p.agent_id", [event(1).id.to_string()],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(facts, ("failed".into(), 1, None));
+        drop(pool);
+    }
+}
+
+#[test]
+fn only_a_live_proven_intent_can_activate_a_compatible_handle() {
+    use sei_types::store::BindingAction;
+    let (_dir, pool, db) = setup();
+    let mut begin = switch_batch(false);
+    let StorageWrite::SwitchSession(change) = &mut begin[1] else {
+        unreachable!()
+    };
+    change.previous = None;
+    let mut fake = event(90);
+    fake.content = EventContent::Handoff(change.handoff.clone());
+    if let sei_types::event::Handoff::Intent {
+        target_physical_session_id,
+        ..
+    } = &change.handoff
+    {
+        fake.physical_session_id = Some(*target_physical_session_id);
+    }
+    fake.actor_kind = ActorKind::System;
+    submit(&pool, begin).unwrap();
+    submit(
+        &pool,
+        vec![StorageWrite::Append {
+            expected: head(A, 1, 1),
+            events: vec![fake],
+        }],
+    )
+    .unwrap();
+    let finish = |cause| {
+        let mut batch = switch_batch(true);
+        let StorageWrite::Request(op) = &mut batch[0] else {
+            unreachable!()
+        };
+        op.expected = head(A, 1, 2);
+        let StorageWrite::SwitchSession(change) = &mut batch[1] else {
+            unreachable!()
+        };
+        change.previous = None;
+        change.action = BindingAction::Finish {
+            intent: event(cause).id,
+        };
+        batch
+    };
+    assert!(submit(&pool, finish(90)).is_err());
+    db.execute("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,status,native_thread_id,created_at,updated_at)
+        VALUES('psn_expired',?,1,'two','expired','native','now','now')",[B]).unwrap();
+    assert!(submit(&pool, finish(1)).is_err());
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM physical_sessions WHERE status='delivering'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn a_failed_delivery_only_expires_prior_handles_when_consumption_is_unknown() {
+    use sei_types::{event::Handoff, schema::PhysicalSessionHandoffStrategy};
+    for phase in ["unknown", "unsent"] {
+        let (_dir, pool, db) = setup();
+        let host = "hst_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        db.execute(
+            "INSERT INTO hosts(id,name,kind,created_at) VALUES(?,'local','local','now')",
+            [host],
+        )
+        .unwrap();
+        db.execute("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,status,native_thread_id,model,account_ref,host_id,created_at,updated_at)
+            VALUES('psn_prior',?,1,'two','closed','native','m','account',?,'now','now')",(A,host)).unwrap();
+        let mut begin = switch_batch(false);
+        let StorageWrite::SwitchSession(change) = &mut begin[1] else {
+            unreachable!()
+        };
+        change.previous = None;
+        let sei_types::store::BindingAction::Begin {
+            strategy,
+            host_id,
+            model,
+            account_ref,
+            ..
+        } = &mut change.action
+        else {
+            unreachable!()
+        };
+        *strategy = Some(PhysicalSessionHandoffStrategy::DeltaSinceLastSeen);
+        *host_id = Some(host.parse().unwrap());
+        *model = Some("m".into());
+        *account_ref = Some("account".into());
+        let Handoff::Intent {
+            target_native_id, ..
+        } = &mut change.handoff
+        else {
+            unreachable!()
+        };
+        *target_native_id = Some("native".to_owned().try_into().unwrap());
+        submit(&pool, begin).unwrap();
+        let mut finish = switch_batch(true);
+        let StorageWrite::SwitchSession(change) = &mut finish[1] else {
+            unreachable!()
+        };
+        change.previous = None;
+        change.handoff = serde_json::from_value(
+            serde_json::json!({"phase":phase,"handoff_id":"h","target_native_id":null}),
+        )
+        .unwrap();
+        submit(&pool, finish).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT status FROM physical_sessions WHERE id='psn_prior'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            if phase == "unknown" {
+                "expired"
+            } else {
+                "closed"
+            }
+        );
+    }
+}
+
+#[test]
+fn recovery_retires_a_reset_binding_and_leaves_unrelated_agents_available() {
+    for deleted in [false, true] {
+        let (dir, pool, db) = setup();
+        let mut begin = switch_batch(false);
+        let StorageWrite::SwitchSession(change) = &mut begin[1] else {
+            unreachable!()
+        };
+        change.previous = None;
+        submit(&pool, begin).unwrap();
+        drop(pool);
+        if deleted {
+            db.execute("UPDATE agents SET deleted_at='now' WHERE id=?", [A])
+                .unwrap();
+        } else {
+            db.execute("UPDATE agents SET context_reset_seq=1 WHERE id=?", [A])
+                .unwrap();
+        }
+        let pool = StorePool::open(&dir.path().join("space")).unwrap();
+        submit(&pool, vec![append(head(B, 2, 0), &[42])]).unwrap();
+        if !deleted {
+            let status: String = db
+                .query_row(
+                    "SELECT status FROM physical_sessions WHERE agent_id=?",
+                    [A],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "expired");
+        }
+    }
+}
+
+#[test]
+fn handoff_rechecks_the_retained_batch_before_activation() {
+    use sei_types::event::Handoff;
+    let (_dir, pool, db) = setup();
+    submit(&pool, vec![append(head(A, 1, 0), &[71, 72])]).unwrap();
+    let mut begin = switch_batch(false);
+    let StorageWrite::Request(op) = &mut begin[0] else {
+        unreachable!()
+    };
+    op.expected = head(A, 1, 2);
+    let StorageWrite::SwitchSession(change) = &mut begin[1] else {
+        unreachable!()
+    };
+    change.previous = None;
+    let Handoff::Intent { ranges, .. } = &mut change.handoff else {
+        unreachable!()
+    };
+    *ranges = serde_json::from_value(
+        serde_json::json!([{"segment_id":1,"from_stream_seq":1,"to_stream_seq":2,"mode":"direct"}]),
+    )
+    .unwrap();
+    submit(&pool, begin).unwrap();
+    db.execute(
+        "UPDATE timeline_events SET codec=254,payload_json='{}' WHERE id=?",
+        [event(71).id.to_string()],
+    )
+    .unwrap();
+    let mut finish = switch_batch(true);
+    let StorageWrite::Request(op) = &mut finish[0] else {
+        unreachable!()
+    };
+    op.expected = head(A, 1, 3);
+    let StorageWrite::SwitchSession(change) = &mut finish[1] else {
+        unreachable!()
+    };
+    change.previous = None;
+    assert_eq!(
+        submit(&pool, finish).unwrap_err().code,
+        sei_types::error::ErrorCode::Conflict
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM timeline_events WHERE kind='handoff'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}

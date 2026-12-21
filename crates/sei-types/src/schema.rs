@@ -4,8 +4,18 @@ use crate::{id::*, policy::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Ordinary events retain this write format until their own payload contract changes.
 pub const SCHEMA_VERSION: u32 = 1;
-pub const SUPPORTED_MAX_SCHEMA_VERSION: u32 = SCHEMA_VERSION;
+pub const HANDOFF_PROOF_VERSION: u32 = 2;
+pub const SUPPORTED_MAX_SCHEMA_VERSION: u32 = HANDOFF_PROOF_VERSION;
+
+pub fn supports_event_version(kind: &str, version: u64) -> bool {
+    match version {
+        1 => TimelineEventKind::deserialize(serde_json::Value::String(kind.into())).is_ok(),
+        2 => kind == "handoff",
+        _ => false,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -830,8 +840,24 @@ impl<'de> Deserialize<'de> for ReadEvent {
             .get("schema_version")
             .and_then(Value::as_u64)
             .ok_or_else(|| D::Error::custom("missing or invalid event schema version"))?;
-        if version > u64::from(SUPPORTED_MAX_SCHEMA_VERSION) {
+        let kind = object.get("kind").and_then(Value::as_str).unwrap_or("");
+        if !supports_event_version(kind, version) {
+            if version == 1 {
+                return Err(D::Error::custom("invalid kind in version 1 event"));
+            }
             return Ok(Self::Newer(object));
+        }
+        if version == u64::from(HANDOFF_PROOF_VERSION) {
+            let payload = object
+                .get("payload_json")
+                .ok_or_else(|| D::Error::custom("missing handoff"))?;
+            match object.get("codec").and_then(Value::as_u64) {
+                Some(0) => {
+                    crate::event::Handoff::deserialize(payload).map_err(D::Error::custom)?;
+                }
+                Some(254) if payload.as_object().is_some_and(|o| o.is_empty()) => {}
+                _ => return Err(D::Error::custom("invalid handoff encoding")),
+            }
         }
         serde_json::from_value(Value::Object(object))
             .map(Self::Current)

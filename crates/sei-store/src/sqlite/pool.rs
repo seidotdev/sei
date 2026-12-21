@@ -86,11 +86,13 @@ impl StorePool {
             )),
             write_timeout,
         )?;
-        Ok(Self {
+        let pool = Self {
             path,
             writer: writer.into(),
             readers: Default::default(),
-        })
+        };
+        super::repos::agent::recover_deliveries(&pool)?;
+        Ok(pool)
     }
 
     pub(super) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {

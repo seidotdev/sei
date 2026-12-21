@@ -12,17 +12,36 @@ fn tag(value: serde_json::Value) -> Result<String> {
         .ok_or(StoreError::InvalidEvent)
 }
 
+pub(super) enum Evidence<'a> {
+    Append(Option<&'a str>),
+    Handoff(&'a super::replay::StoredProof),
+}
+
 pub(super) fn insert(
     tx: &Transaction<'_>,
     head: &ExpectedHead,
     seq: i64,
     end: i64,
     e: &NewEvent,
-    batch_hash: Option<&str>,
+    evidence: Evidence,
 ) -> Result<()> {
     let content = serde_json::to_value(&e.content)?;
     let kind = content["kind"].as_str().ok_or(StoreError::InvalidEvent)?;
     let payload = &content["payload_json"];
+    let wrapped;
+    let (version, payload, batch_hash) = match evidence {
+        Evidence::Append(hash) => (sei_types::schema::SCHEMA_VERSION, payload, hash),
+        Evidence::Handoff(proof) => {
+            let sei_types::event::EventContent::Handoff(handoff) = &e.content else {
+                return Err(StoreError::InvalidEvent);
+            };
+            wrapped = serde_json::to_value(super::replay::StoredHandoff {
+                handoff: handoff.clone(),
+                store_operation: proof.clone(),
+            })?;
+            (sei_types::schema::HANDOFF_PROOF_VERSION, &wrapped, None)
+        }
+    };
     if let Some(session) = e.physical_session_id {
         let bound: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM physical_sessions WHERE id=? AND agent_id=?)",
@@ -34,12 +53,12 @@ pub(super) fn insert(
         }
     }
     tx.prepare_cached("INSERT INTO timeline_events(id,segment_id,stream_seq,batch_end_stream_seq,agent_id,channel,
-        subagent_key,acts_for_role,turn_id,causation_event_id,trace_id,physical_session_id,raw_event_id,actor_kind,kind,is_state_block,payload_json,content_sha256,occurred_at,batch_request_sha256)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,unhex(?))")?.execute(rusqlite::params![
+        subagent_key,acts_for_role,turn_id,causation_event_id,trace_id,physical_session_id,raw_event_id,actor_kind,kind,is_state_block,payload_json,content_sha256,occurred_at,batch_request_sha256,schema_version)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,unhex(?),?)")?.execute(rusqlite::params![
             e.id.to_string(),head.head_segment_id,seq,end,head.agent_id.to_string(),tag(serde_json::to_value(e.channel)?)?,
             e.subagent_key,tag(serde_json::to_value(e.acts_for_role)?)?,e.turn_id,e.causation_event_id.map(|v|v.to_string()),e.trace_id,
             e.physical_session_id.map(|v|v.to_string()),e.raw_event_id,tag(serde_json::to_value(e.actor_kind)?)?,kind,e.is_state_block,
-            serde_json::to_string(payload)?,canonical_content_sha256(payload)?,e.occurred_at,batch_hash])?;
+            serde_json::to_string(payload)?,canonical_content_sha256(payload)?,e.occurred_at,batch_hash,version])?;
     Ok(())
 }
 
@@ -51,35 +70,38 @@ use sei_types::{
 };
 use std::num::NonZeroU32;
 
-impl TimelineStore for StorePool {
-    async fn segments(&self, agent: AgentId) -> StoreResult<Vec<FrozenSegment>> {
-        let pool = self.clone();
-        blocking::unblock(move || {
-            pool.read(|db| {
-                let mut query = db.prepare_cached(
-                    "SELECT a.path_version, p.member_id, coalesce(p.end_seq,
+pub(super) fn visible_segments(
+    db: &rusqlite::Connection,
+    agent: AgentId,
+) -> Result<Vec<FrozenSegment>> {
+    let mut query = db.prepare_cached(
+        "SELECT a.path_version, p.member_id, coalesce(p.end_seq,
                     (SELECT max(stream_seq) FROM timeline_events WHERE segment_id=p.member_id),0)
                  FROM agents a JOIN segment_paths p ON p.segment_id=a.head_segment_id
                  WHERE a.id=? AND a.deleted_at IS NULL ORDER BY p.member_id",
-                )?;
-                let rows = query.query_and_then([agent.to_string()], |row| {
-                    Ok(FrozenSegment {
-                        agent_id: agent,
-                        path_version: row.get(0)?,
-                        bounds: ReadSegment {
-                            segment_id: u64::try_from(row.get::<_, i64>(1)?)
-                                .map_err(|_| StoreError::InvalidEvent)?,
-                            after_stream_seq: 0,
-                            through_stream_seq: u64::try_from(row.get::<_, i64>(2)?)
-                                .map_err(|_| StoreError::InvalidEvent)?,
-                        },
-                    })
-                })?;
-                rows.collect()
-            })
+    )?;
+    let rows = query.query_and_then([agent.to_string()], |row| {
+        Ok(FrozenSegment {
+            agent_id: agent,
+            path_version: row.get(0)?,
+            bounds: ReadSegment {
+                segment_id: u64::try_from(row.get::<_, i64>(1)?)
+                    .map_err(|_| StoreError::InvalidEvent)?,
+                after_stream_seq: 0,
+                through_stream_seq: u64::try_from(row.get::<_, i64>(2)?)
+                    .map_err(|_| StoreError::InvalidEvent)?,
+            },
         })
-        .await
-        .map_err(Into::into)
+    })?;
+    rows.collect()
+}
+
+impl TimelineStore for StorePool {
+    async fn segments(&self, agent: AgentId) -> StoreResult<Vec<FrozenSegment>> {
+        let pool = self.clone();
+        blocking::unblock(move || pool.read(|db| visible_segments(db, agent)))
+            .await
+            .map_err(Into::into)
     }
 
     async fn read_page(

@@ -114,6 +114,9 @@ impl Writer {
         maintenance: Arc<Maintenance>,
         hard_limit: Duration,
     ) -> Result<Self> {
+        db.execute_batch("CREATE TEMP TABLE checked_prefix(segment_id INTEGER PRIMARY KEY,through_seq INTEGER NOT NULL);
+            CREATE TEMP TABLE live_handoffs(intent_id TEXT PRIMARY KEY, path_version INTEGER NOT NULL,
+                previous TEXT, reset_seq INTEGER NOT NULL, thread INTEGER NOT NULL)")?;
         let writer_maintenance = maintenance.clone();
         let (sender, rx) = mpsc::channel::<Job>();
         let health = Arc::new(Health {
@@ -222,7 +225,7 @@ impl Writer {
             .send(Box::new(move |db, health| {
                 let result = run_transaction(db, health, &maintenance, |tx| {
                     if let Some(agent) = stream {
-                        super::upcast::require_writable(tx, agent)?;
+                        super::upcast::fence_writer(tx, agent)?;
                     }
                     f(tx)
                 });

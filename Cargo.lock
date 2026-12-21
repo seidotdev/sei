@@ -473,6 +473,7 @@ dependencies = [
  "nix",
  "rusqlite",
  "sei-types",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",

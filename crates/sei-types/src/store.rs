@@ -54,6 +54,7 @@ pub enum StoreCaller {
 pub enum OperationKind {
     BranchCreated,
     GateResolved,
+    Handoff,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -66,10 +67,39 @@ pub struct HostOperation {
     pub occurred_at: String,
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+pub enum NativeHandleKind {
+    Session,
+    Thread,
+}
+
+#[derive(Debug, Serialize)]
+pub enum BindingAction {
+    Begin {
+        provider: String,
+        model: Option<String>,
+        account_ref: Option<String>,
+        host_id: Option<crate::id::HostId>,
+        strategy: Option<crate::schema::PhysicalSessionHandoffStrategy>,
+    },
+    Finish {
+        intent: EventId,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionSwitch {
+    pub previous: Option<PhysicalSessionId>,
+    pub handle_kind: NativeHandleKind,
+    pub action: BindingAction,
+    pub handoff: crate::event::Handoff,
+}
+
 #[derive(Debug, Serialize)]
 pub enum StorageWrite {
     /// Write this host operation fact in the same transaction as the associated changes.
     Request(HostOperation),
+    SwitchSession(Box<SessionSwitch>),
 
     Append {
         expected: ExpectedHead,

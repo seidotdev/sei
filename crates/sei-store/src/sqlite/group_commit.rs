@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 pub(super) const MAX_BATCH_EVENTS: usize = 256;
 const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
 
-fn batch_digest(caller: &StoreCaller, batch: &[StorageWrite]) -> Result<String> {
+pub(super) fn batch_digest(caller: &StoreCaller, batch: &[StorageWrite]) -> Result<String> {
     let count: usize = batch
         .iter()
         .map(|op| match op {
@@ -70,7 +70,16 @@ fn operation(batch: &[StorageWrite]) -> Result<Option<HostOperation>> {
         return Err(StoreError::InvalidEvent);
     }
     let has_fork = batch.iter().any(|w| matches!(w, StorageWrite::Fork { .. }));
-    let expected_kind = if has_fork {
+    let switches = batch
+        .iter()
+        .filter(|w| matches!(w, StorageWrite::SwitchSession(_)))
+        .count();
+    if switches > 1 || (switches == 1 && has_fork) {
+        return Err(StoreError::InvalidEvent);
+    }
+    let expected_kind = if switches == 1 {
+        Some(OperationKind::Handoff)
+    } else if has_fork {
         Some(OperationKind::BranchCreated)
     } else if batch
         .iter()
@@ -83,7 +92,7 @@ fn operation(batch: &[StorageWrite]) -> Result<Option<HostOperation>> {
     if fact
         .as_ref()
         .is_some_and(|op| Some(op.kind) != expected_kind)
-        || (has_fork && fact.is_none())
+        || ((has_fork || switches != 0) && fact.is_none())
     {
         return Err(StoreError::InvalidEvent);
     }
@@ -105,7 +114,7 @@ fn operation(batch: &[StorageWrite]) -> Result<Option<HostOperation>> {
     Ok(fact)
 }
 
-fn apply(
+pub(super) fn apply(
     tx: &Transaction<'_>,
     caller: &StoreCaller,
     batch: Vec<StorageWrite>,
@@ -185,11 +194,12 @@ fn apply(
         return Err(StoreError::Reconcile);
     }
     for stream in streams(&batch) {
-        upcast::require_writable(tx, stream)?;
+        upcast::fence_writer(tx, stream)?;
     }
 
     if let Some(fact) = &op {
         let matches_target = match fact.kind {
+            OperationKind::Handoff => true,
             OperationKind::BranchCreated => batch.iter().any(|w| matches!(w, StorageWrite::Fork {expected,..}
                 if expected.agent_id == fact.expected.agent_id && expected.head_segment_id == fact.expected.head_segment_id)),
             OperationKind::GateResolved => {
@@ -231,8 +241,9 @@ fn apply(
     };
     let mut end_by_segment = HashMap::new();
     let mut receipt = CommitReceipt::default();
-    for op in batch {
-        match op {
+    let mut handoff = None;
+    for write in batch {
+        match write {
             StorageWrite::Append { expected, events } => {
                 segment::check_head(tx, &expected)?;
                 let end = *end_by_segment.entry(expected.head_segment_id).or_insert(
@@ -251,7 +262,14 @@ fn apply(
                     }
                     let batch_hash =
                         (proof.is_none() && receipt.appended.is_empty()).then_some(digest);
-                    timeline::insert(tx, &expected, seq, end, &event, batch_hash)?;
+                    timeline::insert(
+                        tx,
+                        &expected,
+                        seq,
+                        end,
+                        &event,
+                        timeline::Evidence::Append(batch_hash),
+                    )?;
                     receipt.appended.push(event.id);
                 }
             }
@@ -291,12 +309,19 @@ fn apply(
                 &lease_owner,
                 &expires_at,
             )?,
+            StorageWrite::SwitchSession(change) => {
+                handoff = Some(super::repos::agent::switch_session(
+                    tx,
+                    op.as_ref().ok_or(StoreError::InvalidEvent)?,
+                    *change,
+                )?);
+            }
             StorageWrite::Request(_) => {}
         }
     }
     if let (Some(proof), Some(end)) = (proof, fact_end) {
         receipt.appended.push(proof.op.id);
-        proof.record(tx, end, &receipt)?;
+        proof.record(tx, end, &receipt, handoff)?;
     }
     if let Some((caller, id, method)) = key {
         tx.execute("INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json,expires_at)

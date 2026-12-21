@@ -2,21 +2,60 @@ use super::{Result, StoreError};
 use rusqlite::{Connection, Row, types::ValueRef};
 use sei_types::{
     id::AgentId,
-    schema::{ReadEvent, SUPPORTED_MAX_SCHEMA_VERSION},
+    schema::{HANDOFF_PROOF_VERSION, ReadEvent, supports_event_version},
 };
 use serde_json::{Map, Value};
 
 pub(super) fn require_writable(db: &Connection, agent: AgentId) -> Result<()> {
-    let newer: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_events WHERE agent_id=? AND schema_version>?)",
-        (agent.to_string(), SUPPORTED_MAX_SCHEMA_VERSION),
-        |r| r.get(0),
-    )?;
-    if newer {
-        Err(StoreError::NewerSchema)
-    } else {
-        Ok(())
+    let mut kinds = db
+        .prepare_cached("SELECT DISTINCT kind,schema_version FROM agent_events WHERE agent_id=?")?;
+    let mut rows = kinds.query([agent.to_string()])?;
+    while let Some(row) = rows.next()? {
+        let version: i64 = row.get(1)?;
+        if !supports_event_version(&row.get::<_, String>(0)?, version as u64) {
+            return Err(StoreError::NewerSchema);
+        }
     }
+    Ok(())
+}
+
+/// Cache only contiguous, immutable positions. A rollback also rolls back the checked prefix.
+/// Each fork checks its own visible upper bound, including a cut before an unknown event.
+pub(super) fn fence_writer(tx: &rusqlite::Transaction<'_>, agent: AgentId) -> Result<()> {
+    let mut path = tx.prepare_cached("SELECT p.member_id,coalesce(p.end_seq,
+        (SELECT max(stream_seq) FROM timeline_events WHERE segment_id=p.member_id),0),coalesce(c.through_seq,0)
+        FROM agents a JOIN segment_paths p ON p.segment_id=a.head_segment_id
+        LEFT JOIN temp.checked_prefix c ON c.segment_id=p.member_id WHERE a.id=?")?;
+    let mut bounds = path.query([agent.to_string()])?;
+    while let Some(row) = bounds.next()? {
+        let (segment, end, start): (i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        if start >= end {
+            continue;
+        }
+        let mut q = tx.prepare_cached(
+            "SELECT stream_seq,kind,schema_version FROM timeline_events
+            WHERE segment_id=? AND stream_seq>? AND stream_seq<=? ORDER BY stream_seq",
+        )?;
+        let mut events = q.query((segment, start, end))?;
+        let mut prefix = start;
+        while let Some(event) = events.next()? {
+            let version: i64 = event.get(2)?;
+            if !supports_event_version(&event.get::<_, String>(1)?, version as u64) {
+                return Err(StoreError::NewerSchema);
+            }
+            if prefix.checked_add(1) == Some(event.get(0)?) {
+                prefix += 1;
+            }
+        }
+        if prefix > start {
+            tx.execute(
+                "INSERT INTO temp.checked_prefix VALUES(?,?) ON CONFLICT(segment_id)
+                DO UPDATE SET through_seq=excluded.through_seq",
+                (segment, prefix),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 type Upgrade = fn(&mut Value) -> Result<()>;
@@ -42,11 +81,27 @@ pub(super) fn decode(row: &Row<'_>) -> Result<ReadEvent> {
         let value = match name {
             "is_state_block" => Value::Bool(row.get(i)?),
             "payload_json" => {
-                let payload = serde_json::from_str(&row.get::<_, String>(i)?)?;
-                if version > SUPPORTED_MAX_SCHEMA_VERSION || row.get::<_, u32>("codec")? == 254 {
-                    payload
+                let json: String = row.get(i)?;
+                if row.get::<_, u32>("codec")? == 254 {
+                    serde_json::from_str(&json)?
+                } else if version == HANDOFF_PROOF_VERSION
+                    && row.get::<_, String>("kind")? == "handoff"
+                {
+                    if row.get::<_, String>("actor_kind")? != "system"
+                        || row.get::<_, u32>("codec")? != 0
+                    {
+                        return Err(StoreError::InvalidEvent);
+                    }
+                    let stored = super::replay::StoredHandoff::decode(
+                        &json,
+                        &row.get::<_, String>("content_sha256")?,
+                        &row.get::<_, String>("id")?,
+                    )?;
+                    serde_json::to_value(stored.handoff)?
+                } else if version != 1 {
+                    serde_json::from_str(&json)?
                 } else {
-                    projected_payload(payload, version, UPGRADES)?
+                    projected_payload(serde_json::from_str(&json)?, version, UPGRADES)?
                 }
             }
             _ => match row.get_ref(i)? {
