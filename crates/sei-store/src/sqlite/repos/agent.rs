@@ -292,11 +292,17 @@ fn check_native_handle(
         return Err(StoreError::Conflict);
     }
     if resume {
-        let latest: bool=tx.query_row("SELECT coalesce((SELECT p.status='closed' AND length(trim(t.account_ref))>0 AND p.account_ref=t.account_ref
-            AND p.host_id=t.host_id AND length(trim(t.model))>0 AND p.model=t.model AND (p.native_session_id IS NOT NULL AND p.native_session_id=?2
-            OR p.native_thread_id IS NOT NULL AND p.native_thread_id=?3)
-            FROM physical_sessions p WHERE p.agent_id=t.agent_id AND p.provider=t.provider AND p.id<>t.id
-            ORDER BY ordinal DESC LIMIT 1),0) FROM physical_sessions t WHERE t.id=?1",(&id,session,thread),|r|r.get(0))?;
+        let latest: bool = tx.query_row(
+            "SELECT t.account_ref,t.model,coalesce((SELECT p.status='closed' AND p.account_ref=t.account_ref
+             AND p.host_id=t.host_id AND p.model=t.model AND (p.native_session_id=?2 OR p.native_thread_id=?3)
+             FROM physical_sessions p WHERE p.agent_id=t.agent_id AND p.provider=t.provider AND p.id<>t.id
+             ORDER BY ordinal DESC LIMIT 1),0) FROM physical_sessions t WHERE t.id=?1",
+            (&id,session,thread), |row| {
+                let account:Option<String>=row.get(0)?;
+                let model:Option<String>=row.get(1)?;
+                Ok(account.is_some_and(|s|!s.trim().is_empty())
+                    && model.is_some_and(|s|!s.trim().is_empty()) && row.get::<_,bool>(2)?)
+            })?;
         if !latest {
             return Err(StoreError::Conflict);
         }

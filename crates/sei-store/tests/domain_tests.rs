@@ -1458,7 +1458,7 @@ fn only_a_live_proven_intent_can_activate_a_compatible_handle() {
 #[test]
 fn a_failed_delivery_only_expires_prior_handles_when_consumption_is_unknown() {
     use sei_types::{event::Handoff, schema::PhysicalSessionHandoffStrategy};
-    for phase in ["unknown", "unsent"] {
+    for phase in ["unknown", "unsent", "unidentified"] {
         let (_dir, pool, db) = setup();
         let host = "hst_01ARZ3NDEKTSV4RRFFQ69G5FAV";
         db.execute(
@@ -1494,6 +1494,14 @@ fn a_failed_delivery_only_expires_prior_handles_when_consumption_is_unknown() {
             unreachable!()
         };
         *target_native_id = Some("native".to_owned().try_into().unwrap());
+        if phase == "unidentified" {
+            let blank = "\t\n\u{a0}";
+            db.execute("UPDATE physical_sessions SET account_ref=?", [blank])
+                .unwrap();
+            *account_ref = Some(blank.into());
+            assert!(submit(&pool, begin).is_err());
+            continue;
+        }
         submit(&pool, begin).unwrap();
         let mut finish = switch_batch(true);
         let StorageWrite::SwitchSession(change) = &mut finish[1] else {
