@@ -5,9 +5,10 @@ approval), noisy (flood stderr, start a grandchild, then never finish), crash (f
 and exit before the handshake), stream (stream a message with SYNTH_SECRET split across
 deltas, run a command, then finish with a shorter final text), hang (start a command and a
 message, then wait to be interrupted), count (write how many turns ran to answer.txt), cheat
-(delete tests/strict.sh). With FAKE_TURNS_LOG set, every turn/start appends a
+(delete tests/strict.sh), leave (finish the turn with a command still running, which ends once
+$FAKE_TURNS_LOG.go exists). With FAKE_TURNS_LOG set, every turn/start appends a
 line to that file, outside the workspace."""
-import json, os, subprocess, sys, time
+import json, os, subprocess, sys, threading, time
 
 mode = os.environ.get("FAKE_CODEX", "edit")
 cwd = os.getcwd()
@@ -92,11 +93,27 @@ def hang():
     send({"method": "item/agentMessage/delta",
           "params": {"threadId": "t1", "turnId": "u1", "itemId": "m9", "delta": "Applying migration 3"}})
 
+def leave():
+    item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": "t1", "turnId": "u1", "item": i}}
+    command = {"type": "commandExecution", "id": "b1", "command": "make watch"}
+    send(item("started", dict(command, status="inProgress")))
+    send(item("completed", {"type": "agentMessage", "id": "m1", "text": "left it running"}))
+    finish("completed")
+    def later():
+        while not os.path.exists(os.environ["FAKE_TURNS_LOG"] + ".go"):
+            time.sleep(0.02)
+        send(item("completed", dict(command, aggregatedOutput="built\n", exitCode=0, status="completed")))
+    threading.Thread(target=later, daemon=True).start()
+
 def sent(what):
     # Every thread action and every prompt Codex was given, so tests can count them.
     if os.environ.get("FAKE_TURNS_LOG"):
         with open(os.environ["FAKE_TURNS_LOG"] + ".sent", "a") as f:
             f.write(what.replace("\n", " ") + "\n")
+
+if os.environ.get("FAKE_TURNS_LOG"):
+    with open(os.environ["FAKE_TURNS_LOG"] + ".codex", "a") as f:
+        f.write("%d\n" % os.getpid())
 
 for line in sys.stdin:
     message = json.loads(line)
@@ -127,8 +144,8 @@ for line in sys.stdin:
         # A prompt of `fake:<mode>` picks this turn's behavior, for a daemon already running.
         prompt = (message.get("params", {}).get("input") or [{}])[0].get("text", "")
         sent("prompt:" + prompt)
-        if prompt.startswith("fake:"):
-            mode = prompt[5:].split()[0]
+        if "fake:" in prompt:
+            mode = prompt.rsplit("fake:", 1)[1].split()[0]
         if prompt.startswith("The acceptance check failed"):
             mode = "count"
         send({"id": ident, "result": {"turn": {"id": "u1", "status": "inProgress", "items": []}}})
@@ -152,6 +169,8 @@ for line in sys.stdin:
             hang()
         elif mode == "flood":
             flood()
+        elif mode == "leave":
+            leave()
         elif mode == "ask":
             send({"id": "s1", "method": "item/commandExecution/requestApproval",
                   "params": {"threadId": "t1", "turnId": "u1", "itemId": "i1", "command": "touch ran.txt", "cwd": "/"}})

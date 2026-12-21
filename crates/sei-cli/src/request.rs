@@ -36,6 +36,10 @@ pub struct Request {
     /// Resume a Session by its full ID or its exact name.
     #[arg(short = 'r', long = "resume", num_args = 0..=1, default_missing_value = "", value_name = "ID|NAME")]
     pub resume: Option<String>,
+    /// With --resume: go on in a new Codex thread, because the old one is gone. It starts
+    /// from the end of the stored history.
+    #[arg(long, requires = "resume")]
+    pub rebuild: bool,
     #[arg(long = "output-format", value_enum, conflicts_with = "background")]
     pub output_format: Option<Format>,
     /// With --bg: print the acceptance as one JSON object.
@@ -130,7 +134,10 @@ pub async fn run(home: &Path, request: Request) -> Result<(), (u8, String)> {
         return follow(&mut connection, &target, true, &cwd).await;
     };
     let (method, mut params) = match &target {
-        Some(target) => ("session.resume", json!({ "target": target })),
+        Some(target) => (
+            "session.resume",
+            json!({ "target": target, "rebuild": request.rebuild }),
+        ),
         None => {
             if request.project.is_none() == request.workspace.is_none() {
                 return Err((2, "pass exactly one of --project or --workspace".into()));

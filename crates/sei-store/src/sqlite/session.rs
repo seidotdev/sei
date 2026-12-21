@@ -209,31 +209,39 @@ fn resume(
     {
         return Err(StoreError::InvalidEvent);
     }
-    let digest = canonical_content_sha256(&json!({
+    let mut request = json!({
         "session_id": req.session_id, "provider": req.provider, "prompt": req.prompt,
-    }))?;
+    });
+    // Added only when asked for, so older receipts keep their digest.
+    if req.rebuild {
+        request["rebuild"] = json!(true);
+    }
+    let digest = canonical_content_sha256(&request)?;
     if let Some(original) = replayed(tx, &caller_key, &req.idempotency_key, RESUME, &digest)? {
         return Ok(original);
     }
-    // Only an idle Session whose latest vendor session closed with a thread can continue it.
-    let (workspace, coordinator, ordinal, thread, host): (String, String, i64, String, Option<String>) = tx
+    // An idle Session whose latest vendor session closed with a thread continues it. Any other
+    // Session at rest needs a new one, and only when that was asked for.
+    let (workspace, coordinator, ordinal, thread, host): (String, String, i64, Option<String>, Option<String>) = tx
         .query_row(
             "SELECT a.workspace_id,a.parent_agent_id,p.ordinal,p.native_thread_id,p.host_id
              FROM agents a JOIN physical_sessions p ON p.agent_id=a.id
              JOIN workspaces w ON w.id=a.workspace_id AND w.archived_at IS NULL AND w.deleted_at IS NULL
-             WHERE a.id=? AND a.kind='session' AND a.status='idle' AND a.deleted_at IS NULL
-               AND p.provider=? AND p.status='closed' AND p.native_thread_id IS NOT NULL
+             WHERE a.id=? AND a.kind='session' AND a.status IN ('idle','error') AND a.deleted_at IS NULL
+               AND p.provider=? AND (a.status='idle' AND p.status='closed' AND p.native_thread_id IS NOT NULL)<>?
                AND p.ordinal=(SELECT max(ordinal) FROM physical_sessions WHERE agent_id=a.id)",
-            (req.session_id.to_string(), &req.provider),
+            (req.session_id.to_string(), &req.provider, req.rebuild),
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?
         .ok_or(StoreError::Conflict)?;
     let physical: PhysicalSessionId = new_id("psn_");
     tx.execute(
-        &format!("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,host_id,status,created_at,updated_at)
-         VALUES(?,?,?,?,?,'delivering',{NOW},{NOW})"),
-        (physical.to_string(), req.session_id.to_string(), ordinal + 1, &req.provider, host),
+        &format!("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,host_id,handoff_strategy,status,created_at,updated_at)
+         VALUES(?,?,?,?,?,?,'delivering',{NOW},{NOW})"),
+        (physical.to_string(), req.session_id.to_string(), ordinal + 1, &req.provider, host,
+         // Only how it was handed over: a copy of the text would outlive a purge.
+         req.rebuild.then_some("full_recent_budget")),
     )?;
     tx.execute(
         &format!("UPDATE agents SET status='running',active_physical_session_id=?,updated_at={NOW} WHERE id=?"),
@@ -251,7 +259,7 @@ fn resume(
         fresh: true,
         status: "running".into(),
         prompt_event_id,
-        resume_thread_id: Some(thread),
+        resume_thread_id: thread.filter(|_| !req.rebuild),
     };
     receipt(
         tx,
@@ -426,14 +434,21 @@ fn finish(
         });
     }
     append(tx, head(tx, session)?, facts)?;
-    // A cancelled or interrupted vendor thread can still be resumed; a lost or failed one cannot.
+    // A cancelled or interrupted vendor thread can still be resumed, and so can one a prompt
+    // never reached unless the vendor said it is gone. A lost or failed one cannot.
+    let unsent = end.outcome == Outcome::NotRun;
     let resumable = matches!(
         end.outcome,
         Outcome::Succeeded | Outcome::Cancelled | Outcome::Interrupted
-    );
+    ) || (unsent && end.native_thread_id.is_some());
+    let ended = match (resumable, unsent) {
+        (true, _) => "closed",
+        (false, true) => "expired",
+        (false, false) => "failed",
+    };
     tx.execute(
         &format!("UPDATE physical_sessions SET native_thread_id=coalesce(?,native_thread_id),status=?,updated_at={NOW} WHERE id=?"),
-        (end.native_thread_id.as_deref(), if resumable { "closed" } else { "failed" }, physical.to_string()),
+        (end.native_thread_id.as_deref(), ended, physical.to_string()),
     )?;
     tx.execute(
         &format!("UPDATE agents SET status=?,updated_at={NOW} WHERE id=? AND status='running'"),
@@ -541,6 +556,33 @@ impl SessionStore for StorePool {
         blocking::unblock(move || writer.transaction(None, move |tx| resume(tx, &caller, &request)))
             .await
             .map_err(Into::into)
+    }
+
+    async fn append_late(
+        &self,
+        session: &DelegatedSession,
+        events: Vec<NewEvent>,
+    ) -> StoreResult<()> {
+        let writer = self.writer.clone();
+        let (agent, physical) = (session.session_id, session.physical_session_id);
+        blocking::unblock(move || {
+            writer.transaction(None, move |tx| {
+                // While a turn is delivering, only that turn's Worker appends.
+                let settled: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM physical_sessions p JOIN agents a ON a.id=p.agent_id
+                     WHERE p.id=? AND a.id=? AND p.status<>'delivering' AND a.deleted_at IS NULL
+                       AND a.status<>'running')",
+                    (physical.to_string(), agent.to_string()),
+                    |r| r.get(0),
+                )?;
+                if !settled {
+                    return Err(StoreError::Fenced);
+                }
+                append(tx, head(tx, agent)?, events).map(drop)
+            })
+        })
+        .await
+        .map_err(Into::into)
     }
 
     async fn list_sessions(&self) -> StoreResult<Vec<SessionSummary>> {

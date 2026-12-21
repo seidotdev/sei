@@ -6,10 +6,11 @@ use sei_types::{
     envelope::{Envelope, Flag, Position, Reply},
     error::{ErrorCode, SeiError},
     event::{EventContent, Outcome, Phase, Source, Subject},
-    id::EventId,
+    id::{EventId, ProjectId},
     schema::{ActorKind, DiaryChannel, TrustRole},
     store::{DelegatedSession, ExpectedHead, NewEvent, TurnSettlement},
 };
+use sei_worker::session::Hold;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -21,7 +22,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::watch,
+    sync::{mpsc, watch},
 };
 
 /// How long a Worker gets to cancel its turn and stop its harness before it is killed.
@@ -35,7 +36,7 @@ pub(crate) type Workers = Arc<Mutex<HashSet<u32>>>;
 fn admit(method: &str) -> Result<(), SeiError> {
     match method {
         "worker.claim" | "worker.report" | "worker.events" | "worker.delta" | "worker.blob"
-        | "worker.process" | "worker.candidate" => Ok(()),
+        | "worker.process" | "worker.check" | "worker.candidate" => Ok(()),
         _ => Err(SeiError {
             code: ErrorCode::ScopeForbidden,
             message: format!("a Worker connection cannot call {method}"),
@@ -45,68 +46,321 @@ fn admit(method: &str) -> Result<(), SeiError> {
     }
 }
 
-/// Serve one Worker link: hand out `activity`, pass what the Worker reports during the turn
-/// to `host`, return the final report. `None` when the Worker left without reporting.
-pub(crate) async fn serve_link<R, W>(
-    mut reader: R,
-    mut writer: W,
-    activity: Value,
-    mut host: Option<&mut TurnHost<'_>>,
-) -> io::Result<Option<Value>>
+/// Read a Worker's frames for as long as the link lasts. What runs without a turn is noted on
+/// `hold` as it arrives; everything else waits for the next turn or sweep.
+///
+/// Unbounded, so a full queue never hides a changed count. During a turn a Worker waits for
+/// each reply, so little can queue up.
+fn read_link<R>(mut reader: R, hold: Arc<Hold>) -> mpsc::UnboundedReceiver<Envelope>
 where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin + Send + 'static,
 {
-    while let Some(Envelope::Request {
-        id, method, params, ..
-    }) = frame::read(&mut reader).await?
-    {
-        let result = match admit(&method) {
-            Err(e) => Err(e),
-            Ok(()) => match method.as_str() {
-                "worker.claim" => Ok(activity.clone()),
-                "worker.report" => Ok(json!({})),
-                _ => match host.as_deref_mut() {
-                    Some(host) => host.handle(&method, params.clone()).await,
-                    None => Ok(json!({})),
-                },
-            },
-        };
-        let report = (result.is_ok() && method == "worker.report").then_some(params);
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok(Some(frame)) = frame::read(&mut reader).await {
+            if let Envelope::Event { data, .. } = &frame {
+                hold.set(data["count"].as_u64().unwrap_or_default() as usize);
+                if data["facts"].as_array().is_none_or(Vec::is_empty) {
+                    continue;
+                }
+            }
+            if tx.send(frame).is_err() {
+                break;
+            }
+        }
+        // The Worker is gone, and its work with it.
+        hold.set(0);
+    });
+    rx
+}
+
+/// The facts a background event carries.
+fn facts(mut data: Value) -> Vec<Value> {
+    match data["facts"].take() {
+        Value::Array(facts) => facts,
+        _ => Vec::new(),
+    }
+}
+
+/// The daemon's end of one Worker link.
+struct Link<W> {
+    frames: mpsc::UnboundedReceiver<Envelope>,
+    writer: W,
+    /// A claim the Worker made that has no activity yet.
+    claim: Option<String>,
+    /// Facts about work that ended without a turn, not yet stored.
+    late: Vec<Value>,
+}
+
+impl<W: AsyncWrite + Unpin> Link<W> {
+    /// Take in what arrived without a turn. `false` when the Worker is gone.
+    fn drain(&mut self) -> bool {
+        loop {
+            match self.frames.try_recv() {
+                Ok(Envelope::Event { data, .. }) => self.late(data),
+                Ok(Envelope::Request { id, method, .. }) if method == "worker.claim" => {
+                    self.claim = Some(id);
+                }
+                // An idle Worker has nothing else to ask.
+                Ok(_) => return false,
+                Err(mpsc::error::TryRecvError::Empty) => return true,
+                Err(mpsc::error::TryRecvError::Disconnected) => return false,
+            }
+        }
+    }
+
+    fn late(&mut self, data: Value) {
+        self.late.extend(facts(data));
+    }
+
+    async fn reply(&mut self, id: String, result: Result<Value, SeiError>) -> io::Result<()> {
         let reply = match result {
             Ok(result) => Reply::Success { ok: Flag, result },
             Err(error) => Reply::Failure { ok: Flag, error },
         };
-        let written = frame::write(&mut writer, &Envelope::Response { id, reply }).await;
-        if report.is_some() {
-            return Ok(report);
-        }
-        written?;
+        frame::write(&mut self.writer, &Envelope::Response { id, reply }).await
     }
-    Ok(None)
-}
 
-/// Removes the Worker from the registry once its group is gone, waiting for a graceful stop
-/// first. Runs on every exit path, including a cancelled request.
-struct Reap {
-    pid: u32,
-    child: Option<tokio::process::Child>,
-    workers: Workers,
-}
-
-impl Drop for Reap {
-    fn drop(&mut self) {
-        let (pid, mut child, workers) = (self.pid, self.child.take(), self.workers.clone());
-        tokio::spawn(async move {
-            if let Some(child) = child.as_mut()
-                && tokio::time::timeout(STOP_GRACE, child.wait())
-                    .await
-                    .is_err()
-            {
-                sei_worker::process::stop_group(pid, Duration::from_secs(1)).await;
+    /// Hand out `activity`, pass what the Worker reports during the turn to `host`, return the
+    /// final report. `None` when the Worker left without reporting; `given` says whether it
+    /// had taken the activity by then.
+    async fn serve(
+        &mut self,
+        activity: Value,
+        mut host: Option<&mut TurnHost<'_>>,
+        given: &mut bool,
+    ) -> io::Result<Option<Value>> {
+        if let Some(id) = self.claim.take() {
+            *given = true;
+            self.reply(id, Ok(activity.clone())).await?;
+        }
+        while let Some(frame) = self.frames.recv().await {
+            let (id, method, params) = match frame {
+                Envelope::Request {
+                    id, method, params, ..
+                } => (id, method, params),
+                Envelope::Event { data, .. } => {
+                    self.late(data);
+                    continue;
+                }
+                _ => return Ok(None),
+            };
+            let result = match admit(&method) {
+                Err(e) => Err(e),
+                Ok(()) => match method.as_str() {
+                    "worker.claim" => {
+                        *given = true;
+                        Ok(activity.clone())
+                    }
+                    "worker.report" => Ok(json!({})),
+                    _ => match host.as_deref_mut() {
+                        Some(host) => host.handle(&method, params.clone()).await,
+                        None => Ok(json!({})),
+                    },
+                },
+            };
+            let report = (result.is_ok() && method == "worker.report").then_some(params);
+            let written = self.reply(id, result).await;
+            if report.is_some() {
+                return Ok(report);
             }
-            workers.lock().unwrap().remove(&pid);
-        });
+            written?;
+        }
+        Ok(None)
+    }
+}
+
+/// A Worker with its vendor process loaded, serving one Session's turns.
+pub(crate) struct Runtime {
+    /// The last turn it was given.
+    pub session: DelegatedSession,
+    pub project: ProjectId,
+    /// The approved variables it was started with.
+    pub env: Vec<String>,
+    running: Option<Running>,
+}
+
+struct Running {
+    pid: u32,
+    child: tokio::process::Child,
+    link: Link<tokio::process::ChildStdin>,
+    workers: Workers,
+    /// The process groups the Worker started, stopped here if it dies before it can.
+    groups: Groups,
+}
+
+/// The vendor's process group and the running check's.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Groups {
+    harness: Option<u32>,
+    check: Option<u32>,
+}
+
+impl Running {
+    /// Close the link, which asks the Worker to stop its vendor process and leave. Returns
+    /// the facts not stored yet, including what it said on the way out.
+    async fn stop(self) -> Vec<Value> {
+        let Self {
+            pid,
+            mut child,
+            mut link,
+            workers,
+            groups,
+        } = self;
+        link.drain();
+        let Link {
+            mut frames,
+            writer,
+            mut late,
+            ..
+        } = link;
+        drop(writer);
+        let left = tokio::time::timeout(STOP_GRACE, child.wait()).await;
+        if left.is_err() {
+            sei_worker::process::stop_group(pid, Duration::from_secs(1)).await;
+        }
+        if !matches!(left, Ok(Ok(status)) if status.success()) {
+            // shortcut: the group ID could be reused once its leader is reaped; check the
+            // process identity when processes are registered.
+            for group in [groups.harness, groups.check].into_iter().flatten() {
+                sei_worker::process::stop_group(group, Duration::from_secs(1)).await;
+            }
+        }
+        workers.lock().unwrap().remove(&pid);
+        while let Ok(frame) = frames.try_recv() {
+            if let Envelope::Event { data, .. } = frame {
+                late.extend(facts(data));
+            }
+        }
+        late
+    }
+}
+
+impl Drop for Runtime {
+    /// Covers every path that does not wait for the stop, including a cancelled request.
+    fn drop(&mut self) {
+        if let Some(running) = self.running.take() {
+            tokio::spawn(running.stop());
+        }
+    }
+}
+
+impl Runtime {
+    /// Start a Worker. It sees the base environment plus `values`, the approved variables for
+    /// this Session, and nothing else.
+    pub(crate) fn start(
+        session: &DelegatedSession,
+        project: ProjectId,
+        env: Vec<String>,
+        values: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+        workers: &Workers,
+    ) -> io::Result<sei_worker::session::Loaded<Self>> {
+        let mut child = tokio::process::Command::new(std::env::current_exe()?)
+            .arg("worker")
+            .env_clear()
+            .envs(sei_worker::process::base_env())
+            .envs(values)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()?;
+        let pid = child
+            .id()
+            .ok_or_else(|| io::Error::other("the Worker exited at start"))?;
+        workers.lock().unwrap().insert(pid);
+        let hold = Arc::<Hold>::default();
+        let link = Link {
+            frames: read_link(child.stdout.take().expect("piped"), hold.clone()),
+            writer: child.stdin.take().expect("piped"),
+            claim: None,
+            late: Vec::new(),
+        };
+        Ok(sei_worker::session::Loaded {
+            runtime: Self {
+                session: session.clone(),
+                project,
+                env,
+                running: Some(Running {
+                    pid,
+                    child,
+                    link,
+                    workers: workers.clone(),
+                    groups: Groups::default(),
+                }),
+            },
+            hold,
+        })
+    }
+
+    /// Give the Worker one turn and return its report, `None` if it died first. `cancel` asks
+    /// it to stop the turn; it still reports. `given` is false when it never got the turn.
+    pub(crate) async fn turn(
+        &mut self,
+        activity: Value,
+        host: &mut TurnHost<'_>,
+        mut cancel: watch::Receiver<bool>,
+        given: &mut bool,
+    ) -> io::Result<Option<Value>> {
+        let running = self.running.as_mut().expect("not stopped");
+        self.session = host.session.clone();
+        host.groups = Groups {
+            check: None,
+            ..running.groups
+        };
+        let pid = running.pid;
+        let cancelling = async {
+            let _ = cancel.wait_for(|c| *c).await;
+            // The Worker treats SIGTERM as a cancel, freezes what streamed and reports.
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid as i32),
+                nix::sys::signal::Signal::SIGTERM,
+            );
+            std::future::pending::<()>().await;
+        };
+        let report = tokio::select! {
+            report = running.link.serve(activity, Some(host), given) => report,
+            () = cancelling => unreachable!(),
+        };
+        running.groups = host.groups;
+        report
+    }
+
+    /// Take in and store what happened without a turn. `false` when the Worker is gone.
+    pub(crate) async fn settle(&mut self, store: &StorePool) -> Result<bool, SeiError> {
+        let alive = self.alive();
+        let link = &self.running.as_ref().expect("not stopped").link;
+        let events = self.late_events(&link.late);
+        if !events.is_empty() {
+            store.append_late(&self.session, events).await?;
+        }
+        let link = &mut self.running.as_mut().expect("not stopped").link;
+        link.late.clear();
+        Ok(alive)
+    }
+
+    /// Whether the Worker is still there. What it said stays queued for [`Self::settle`].
+    pub(crate) fn alive(&mut self) -> bool {
+        self.running.as_mut().is_some_and(|r| r.link.drain())
+    }
+
+    /// Stop the Worker and everything it started, and wait until it is gone. Returns the
+    /// events it left to store.
+    pub(crate) async fn shutdown(mut self) -> Vec<NewEvent> {
+        match self.running.take() {
+            Some(running) => self.late_events(&running.stop().await),
+            None => Vec::new(),
+        }
+    }
+
+    /// Facts about work that ended without a turn, as events.
+    fn late_events(&self, facts: &[Value]) -> Vec<NewEvent> {
+        facts
+            .iter()
+            // One malformed fact does not hold back the rest.
+            .filter_map(|fact| new_event(&self.session, fact, &HashSet::new()).ok())
+            .filter(|event| matches!(event.content, EventContent::ExecutionObserved(_)))
+            .collect()
     }
 }
 
@@ -121,9 +375,7 @@ pub(crate) struct TurnHost<'a> {
     pub turn: Arc<crate::live::Turn>,
     blobs: HashMap<String, String>,
     uploaded: HashSet<String>,
-    /// The running process group, the vendor's or the check's, stopped here if the Worker
-    /// dies before it can.
-    harness: Option<u32>,
+    groups: Groups,
     checkpoints: Option<&'a crate::checkpoint::Checkpoints>,
     /// The code the turn left, captured before its check ran.
     pub candidate: Option<sei_types::id::CheckpointId>,
@@ -151,7 +403,7 @@ impl<'a> TurnHost<'a> {
             turn,
             blobs: HashMap::new(),
             uploaded: HashSet::new(),
-            harness: None,
+            groups: Groups::default(),
             checkpoints,
             candidate: None,
         }
@@ -159,8 +411,13 @@ impl<'a> TurnHost<'a> {
 
     pub(crate) async fn handle(&mut self, method: &str, params: Value) -> Result<Value, SeiError> {
         match method {
-            "worker.process" => {
-                self.harness = params["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+            "worker.process" | "worker.check" => {
+                let pid = params["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+                if method == "worker.check" {
+                    self.groups.check = pid;
+                } else {
+                    self.groups.harness = pid;
+                }
                 Ok(json!({}))
             }
             "worker.delta" => {
@@ -244,56 +501,7 @@ impl<'a> TurnHost<'a> {
             .ok_or_else(|| invalid("facts are required"))?;
         let mut events = Vec::with_capacity(facts.len());
         for fact in facts {
-            let text = |name: &str| fact[name].as_str().map(str::to_owned);
-            let id: EventId = text("id")
-                .and_then(|id| id.parse().ok())
-                .ok_or_else(|| invalid("a fact needs an event ID"))?;
-            let occurred_at = text("occurred_at")
-                .filter(|t| t.parse::<jiff::Timestamp>().is_ok())
-                .ok_or_else(|| invalid("a fact needs a timestamp"))?;
-            let content: EventContent = serde_json::from_value(fact["content"].clone())
-                .map_err(|e| invalid(&format!("invalid fact: {e}")))?;
-            let actor_kind = match &content {
-                EventContent::Assistant { .. } | EventContent::ToolCall(_) => ActorKind::Agent,
-                EventContent::ToolResult { result, .. } => {
-                    if let Some(sha) = &result.content.blob_sha256
-                        && !self.uploaded.contains(sha)
-                    {
-                        return Err(invalid("a result cites an object that was not uploaded"));
-                    }
-                    ActorKind::Tool
-                }
-                EventContent::ExecutionObserved(o)
-                    if matches!(o.observation().capture.source, Source::Harness)
-                        && !matches!(o.observation().subject, Subject::Turn)
-                        && o.observation().phase == Phase::ObservationLost =>
-                {
-                    ActorKind::Tool
-                }
-                _ => {
-                    return Err(SeiError {
-                        code: ErrorCode::ScopeForbidden,
-                        message: "a Worker cannot report this kind of fact".into(),
-                        retryable: false,
-                        details: None,
-                    });
-                }
-            };
-            events.push(NewEvent {
-                id,
-                channel: DiaryChannel::Cli,
-                subagent_key: None,
-                acts_for_role: TrustRole::Owner,
-                turn_id: text("turn_id"),
-                causation_event_id: None,
-                trace_id: None,
-                physical_session_id: Some(self.session.physical_session_id),
-                raw_event_id: text("raw_event_id"),
-                actor_kind,
-                is_state_block: false,
-                content,
-                occurred_at,
-            });
+            events.push(new_event(self.session, fact, &self.uploaded)?);
         }
         let receipt = self
             .store
@@ -340,9 +548,87 @@ impl<'a> TurnHost<'a> {
     }
 }
 
+/// A Worker's fact as an event of `session`'s vendor session. The kinds that are the host's to
+/// state are refused.
+fn new_event(
+    session: &DelegatedSession,
+    fact: &Value,
+    uploaded: &HashSet<String>,
+) -> Result<NewEvent, SeiError> {
+    let text = |name: &str| fact[name].as_str().map(str::to_owned);
+    let id: EventId = text("id")
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| invalid("a fact needs an event ID"))?;
+    let occurred_at = text("occurred_at")
+        .filter(|t| t.parse::<jiff::Timestamp>().is_ok())
+        .ok_or_else(|| invalid("a fact needs a timestamp"))?;
+    let content: EventContent = serde_json::from_value(fact["content"].clone())
+        .map_err(|e| invalid(&format!("invalid fact: {e}")))?;
+    let actor_kind = match &content {
+        EventContent::Assistant { .. } | EventContent::ToolCall(_) => ActorKind::Agent,
+        EventContent::ToolResult { result, .. } => {
+            if let Some(sha) = &result.content.blob_sha256
+                && !uploaded.contains(sha)
+            {
+                return Err(invalid("a result cites an object that was not uploaded"));
+            }
+            ActorKind::Tool
+        }
+        EventContent::ExecutionObserved(o)
+            if matches!(o.observation().capture.source, Source::Harness)
+                && !matches!(o.observation().subject, Subject::Turn)
+                && matches!(
+                    o.observation().phase,
+                    Phase::ObservationLost | Phase::Progress | Phase::Settled
+                ) =>
+        {
+            ActorKind::Tool
+        }
+        _ => {
+            return Err(SeiError {
+                code: ErrorCode::ScopeForbidden,
+                message: "a Worker cannot report this kind of fact".into(),
+                retryable: false,
+                details: None,
+            });
+        }
+    };
+    Ok(NewEvent {
+        id,
+        channel: DiaryChannel::Cli,
+        subagent_key: None,
+        acts_for_role: TrustRole::Owner,
+        turn_id: text("turn_id"),
+        causation_event_id: None,
+        trace_id: None,
+        physical_session_id: Some(session.physical_session_id),
+        raw_event_id: text("raw_event_id"),
+        actor_kind,
+        is_state_block: false,
+        content,
+        occurred_at,
+    })
+}
+
 /// How the host settles a turn from the Worker's report, or from its absence.
-pub(crate) fn settlement(report: Option<&Value>) -> TurnSettlement {
+pub(crate) fn settlement(report: Option<&Value>, session: &DelegatedSession) -> TurnSettlement {
     let outcome = report.map(|r| &r["outcome"]);
+    if let Some(why) = outcome.and_then(|o| o["not_sent"].as_str()) {
+        return TurnSettlement {
+            outcome: Outcome::NotRun,
+            reason: outcome
+                .and_then(|o| o["end"]["reason"].as_str())
+                .unwrap_or("the prompt was not sent")
+                .to_owned(),
+            // Kept unless the vendor said the thread is gone, so a later try can continue it.
+            native_thread_id: session
+                .resume_thread_id
+                .clone()
+                .filter(|_| why == "unavailable"),
+            turn_id: None,
+            verification: None,
+        };
+    }
     let end = outcome.map(|o| &o["end"]);
     let (outcome_kind, reason) = match end.and_then(|e| e["status"].as_str()) {
         Some("completed") => (
@@ -382,72 +668,6 @@ pub(crate) fn settlement(report: Option<&Value>) -> TurnSettlement {
     }
 }
 
-/// Run `activity` in a new Worker process and return its report, `None` if the Worker died
-/// first. The Worker sees the base environment plus `env`, the approved variables for this
-/// activity, and nothing else. `cancel` asks the Worker to stop its turn; it still reports.
-pub(crate) async fn run(
-    activity: Value,
-    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
-    workers: &Workers,
-    host: &mut TurnHost<'_>,
-    mut cancel: watch::Receiver<bool>,
-) -> Result<Option<Value>, SeiError> {
-    let fail = |e: io::Error| SeiError {
-        code: ErrorCode::Internal,
-        message: e.to_string(),
-        retryable: false,
-        details: None,
-    };
-    let mut child = tokio::process::Command::new(std::env::current_exe().map_err(fail)?)
-        .arg("worker")
-        .env_clear()
-        .envs(sei_worker::process::base_env())
-        .envs(env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(fail)?;
-    let pid = child
-        .id()
-        .ok_or_else(|| fail(io::Error::other("the Worker exited at start")))?;
-    workers.lock().unwrap().insert(pid);
-    let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
-    let _reap = Reap {
-        pid,
-        child: Some(child),
-        workers: workers.clone(),
-    };
-    let cancelling = async {
-        let _ = cancel.wait_for(|c| *c).await;
-        // The Worker treats SIGTERM as a cancel, freezes what streamed and reports.
-        let _ = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid as i32),
-            nix::sys::signal::Signal::SIGTERM,
-        );
-        std::future::pending::<()>().await;
-    };
-    let served = serve_link(
-        stdout.expect("piped"),
-        stdin.expect("piped"),
-        activity,
-        Some(host),
-    );
-    let report = tokio::select! {
-        report = served => report,
-        () = cancelling => unreachable!(),
-    };
-    if !matches!(report, Ok(Some(_)))
-        && let Some(harness) = host.harness
-    {
-        // shortcut: the group ID could be reused once its leader is reaped; check the process
-        // identity when processes are registered.
-        sei_worker::process::stop_group(harness, Duration::from_secs(1)).await;
-    }
-    report.map_err(fail)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,12 +677,16 @@ mod tests {
     async fn worker_role_connection_is_confined_to_worker_only_methods() {
         let (daemon, worker) = tokio::io::duplex(64 * 1024);
         let (daemon_r, daemon_w) = tokio::io::split(daemon);
-        let served = tokio::spawn(serve_link(
-            daemon_r,
-            daemon_w,
-            json!({ "prompt": "p" }),
-            None,
-        ));
+        let served = tokio::spawn(async move {
+            let mut link = Link {
+                frames: read_link(daemon_r, Arc::default()),
+                writer: daemon_w,
+                claim: None,
+                late: Vec::new(),
+            };
+            let mut given = false;
+            link.serve(json!({ "prompt": "p" }), None, &mut given).await
+        });
         let (mut r, mut w) = tokio::io::split(worker);
         let mut ask = async |method: &str| {
             let request = Envelope::Request {

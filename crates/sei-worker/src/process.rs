@@ -38,6 +38,15 @@ pub fn base_env() -> Vec<(OsString, OsString)> {
         .collect()
 }
 
+/// What this process was given besides the base variables. For a Worker, the variables an
+/// Owner approved for its project.
+pub fn granted() -> impl Iterator<Item = (String, String)> {
+    std::env::vars_os().filter_map(|(k, v)| {
+        let (k, v) = (k.into_string().ok()?, v.into_string().ok()?);
+        (!BASE_ENV.contains(&k.as_str())).then_some((k, v))
+    })
+}
+
 /// A piped command in its own process group with exactly `env`. The child dies with its handle.
 pub fn command(program: &Path, args: &[&str], cwd: &Path, env: &[(OsString, OsString)]) -> Command {
     let mut command = Command::new(program);

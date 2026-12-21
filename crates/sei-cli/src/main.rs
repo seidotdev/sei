@@ -88,6 +88,10 @@ enum Command_ {
     Resume {
         session_id: String,
         prompt: String,
+        /// Go on in a new Codex thread, because the old one is gone. It starts from the end
+        /// of the stored history.
+        #[arg(long)]
+        rebuild: bool,
         #[arg(long = "pass-env", value_name = "NAME")]
         pass_env: Vec<String>,
     },
@@ -284,6 +288,7 @@ fn main() -> ExitCode {
             Command_::Resume {
                 session_id,
                 prompt,
+                rebuild,
                 pass_env,
             } => {
                 let request = request::Request {
@@ -292,6 +297,7 @@ fn main() -> ExitCode {
                     background: false,
                     continue_: false,
                     resume: Some(session_id),
+                    rebuild,
                     output_format: Some(request::Format::Json),
                     json: false,
                     project: None,
@@ -386,6 +392,22 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
         Some("cancelled") => Err((130, "the turn was cancelled".into())),
         // A retried key reports the original turn, which is not run again.
         None if result["session"]["fresh"] == false => Ok(()),
+        _ if result["outcome"]["not_sent"] == "thread_gone" => Err((
+            1,
+            "Codex no longer has this thread, so the prompt was not sent. The Session's history \
+             is kept. `sei resume --rebuild` goes on in a new Codex thread that starts from the \
+             end of that history, 32 KiB at most; everything else Codex knew is lost"
+                .into(),
+        )),
+        _ if result["outcome"]["not_sent"] == "unavailable" => Err((
+            1,
+            format!(
+                "{}. The Codex thread is kept; fix the cause and resume again",
+                result["outcome"]["end"]["reason"]
+                    .as_str()
+                    .unwrap_or_default()
+            ),
+        )),
         _ => Err((1, "the turn did not complete".into())),
     }
 }

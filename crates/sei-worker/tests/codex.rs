@@ -66,7 +66,7 @@ fn drain(mut outs: tokio::sync::mpsc::Receiver<Out>) -> Vec<Out> {
 async fn streamed_output_never_shows_a_secret_split_across_frames_and_the_final_text_wins() {
     let dir = tempfile::tempdir().unwrap();
     let (spec, outs) = spec_with(dir.path(), "stream");
-    let outcome = run_turn(spec, pending()).await.unwrap();
+    let outcome = run_turn(&mut None, spec, pending()).await.unwrap();
     assert_eq!(outcome.end, TurnEnd::Completed);
     let outs = drain(outs);
     let mut live = String::new();
@@ -125,9 +125,13 @@ async fn an_interrupted_turn_freezes_its_partial_output_and_never_reports_an_unf
  {
     let dir = tempfile::tempdir().unwrap();
     let (spec, outs) = spec_with(dir.path(), "hang");
-    let outcome = run_turn(spec, tokio::time::sleep(Duration::from_millis(400)))
-        .await
-        .unwrap();
+    let outcome = run_turn(
+        &mut None,
+        spec,
+        tokio::time::sleep(Duration::from_millis(400)),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome.end, TurnEnd::Cancelled);
     let batches: Vec<Vec<serde_json::Value>> = drain(outs)
         .into_iter()
@@ -170,7 +174,9 @@ async fn an_interrupted_turn_freezes_its_partial_output_and_never_reports_an_unf
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_edits_the_workspace_with_only_the_allowed_environment() {
     let dir = tempfile::tempdir().unwrap();
-    let outcome = run_turn(spec(dir.path(), "env"), pending()).await.unwrap();
+    let outcome = run_turn(&mut None, spec(dir.path(), "env"), pending())
+        .await
+        .unwrap();
     assert_eq!(outcome.end, TurnEnd::Completed);
     assert_eq!(
         (outcome.thread_id.as_deref(), outcome.turn_id.as_deref()),
@@ -194,7 +200,9 @@ async fn a_turn_edits_the_workspace_with_only_the_allowed_environment() {
 async fn an_unauthorized_command_fails_closed_at_once_without_running() {
     let dir = tempfile::tempdir().unwrap();
     let started = Instant::now();
-    let outcome = run_turn(spec(dir.path(), "ask"), pending()).await.unwrap();
+    let outcome = run_turn(&mut None, spec(dir.path(), "ask"), pending())
+        .await
+        .unwrap();
     let TurnEnd::Blocked { requests } = outcome.end else {
         panic!("expected a blocked turn, got {:?}", outcome.end);
     };
@@ -218,7 +226,7 @@ async fn process_group_kills_grandchild_tree_and_drains_128kb_stderr_without_dea
     let cancel = tokio::time::sleep(Duration::from_millis(500));
     let outcome = tokio::time::timeout(
         Duration::from_secs(15),
-        run_turn(spec(dir.path(), "noisy"), cancel),
+        run_turn(&mut None, spec(dir.path(), "noisy"), cancel),
     )
     .await
     .expect("200 KB of stderr must not stall the turn")
@@ -237,7 +245,7 @@ async fn process_group_kills_grandchild_tree_and_drains_128kb_stderr_without_dea
 
     // A process that dies early keeps a 64 KiB head and tail of stderr (plus the omission
     // marker between them), never in `Display`.
-    let error = run_turn(spec(dir.path(), "crash"), pending())
+    let error = run_turn(&mut None, spec(dir.path(), "crash"), pending())
         .await
         .unwrap_err();
     let client = error

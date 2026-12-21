@@ -1,14 +1,15 @@
 //! Codex through `codex app-server`. The Worker starts the one process, hands its stdio to the
 //! client with `from_child_parts`, answers its approval requests from the policy, and stops the
 //! whole process group when the turn ends; the client never starts or retries a process.
-use super::{Out, TurnEnd, TurnOutcome};
+use super::{NotSent, Out, TurnEnd, TurnOutcome};
 use crate::{
     policy::{Access, Decision, Policy},
     process,
     stream::{self, Block, Redactor},
 };
 use sei_codex_app_server_client::{
-    ChildParts, ConnectionBuilder, ServerRequestConfig, ServerRequestContext, ServerRequestHandler,
+    ChildParts, ClientError, Connection, ConnectionBuilder, ServerRequestConfig,
+    ServerRequestContext, ServerRequestHandler, ThreadHandle,
     protocol::{
         InboundNotification, InboundServerRequest, Notification, ServerRequest,
         codex_codes::{ClientInfo, JsonRpcErrorData},
@@ -17,11 +18,11 @@ use sei_codex_app_server_client::{
 use serde_json::{Value, json};
 use sha2::Digest;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     future::Future,
     io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -50,49 +51,112 @@ pub struct TurnSpec {
     pub out: mpsc::Sender<Out>,
 }
 
-/// Run one turn. `cancel` resolving interrupts it; either way the process group is gone when
-/// this returns.
-pub async fn run_turn(spec: TurnSpec, cancel: impl Future<Output = ()>) -> io::Result<TurnOutcome> {
-    let child = process::command(
-        &spec.program,
-        &["app-server", "--listen", "stdio://"],
-        &spec.cwd,
-        &spec.env,
-    )
-    .spawn()?;
-    let pid = child
-        .id()
-        .ok_or_else(|| io::Error::other("codex exited at start"))?;
-    // The daemon stops this group if the Worker dies before it can.
-    let _ = spec.out.send(Out::Process(pid)).await;
-    let approvals = Arc::new(Approvals {
-        policy: spec.policy,
-        cwd: spec.cwd.clone(),
-        blocked: Mutex::default(),
-        changed: Notify::new(),
-    });
-    let mut capture = Capture {
-        policy: spec.capture,
-        redactor: spec.redactor,
-        out: spec.out,
-        started: Instant::now(),
-        blocks: HashMap::new(),
-        tools: HashMap::new(),
-        turn_id: None,
-    };
-    let result = drive(
-        child,
-        &spec.cwd,
-        &spec.prompt,
-        spec.resume_thread_id.as_deref(),
-        approvals.clone(),
-        &mut capture,
-        cancel,
-    )
-    .await;
-    // Whatever was still open when the turn stopped is frozen as partial, in one batch.
-    capture.close().await;
-    // Closing stdin asks Codex to leave; give it a second, then stop the whole group.
+/// One loaded `codex app-server` with its thread. It serves turn after turn until stopped.
+pub struct Runtime {
+    pid: u32,
+    connection: Connection,
+    thread: ThreadHandle,
+    approvals: Arc<Approvals>,
+    /// Commands that have started and not yet reported a result: their redacted command lines.
+    tools: HashMap<String, String>,
+    /// Subagent threads with a turn in progress.
+    subagents: HashSet<String>,
+}
+
+impl Runtime {
+    /// Start Codex and open its thread. Nothing of the process is left when this fails.
+    async fn start(spec: &TurnSpec) -> Result<Self, (NotSent, io::Error)> {
+        let child = process::command(
+            &spec.program,
+            &["app-server", "--listen", "stdio://"],
+            &spec.cwd,
+            &spec.env,
+        )
+        .spawn()
+        .map_err(unavailable)?;
+        let pid = child
+            .id()
+            .ok_or_else(|| unavailable("codex exited at start"))?;
+        // The daemon stops this group if the Worker dies before it can.
+        let _ = spec.out.send(Out::Process(pid)).await;
+        let approvals = Arc::new(Approvals {
+            policy: spec.policy.clone(),
+            cwd: spec.cwd.clone(),
+            blocked: Mutex::default(),
+            changed: Notify::new(),
+        });
+        match open(child, spec, approvals.clone()).await {
+            Ok((connection, thread)) => Ok(Self {
+                pid,
+                connection,
+                thread,
+                approvals,
+                tools: HashMap::new(),
+                subagents: HashSet::new(),
+            }),
+            Err(e) => {
+                stop(pid).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Work that goes on although no turn is running.
+    pub fn background(&self) -> usize {
+        self.tools.len() + self.subagents.len()
+    }
+
+    /// Wait for background work to change; its facts, if any, are safe to send. `None` when
+    /// Codex is gone. Cancel safe.
+    pub async fn idle(&mut self, redactor: &Arc<Redactor>) -> Option<Vec<Value>> {
+        loop {
+            let event = self.thread.next_event().await?;
+            if let Some(subagent) = event.subagent_thread_id {
+                let before = self.subagents.len();
+                track(&mut self.subagents, &subagent.to_string(), event.event);
+                if self.subagents.len() != before {
+                    return Some(Vec::new());
+                }
+                continue;
+            }
+            let Some((method, params)) = read(event.event) else {
+                continue;
+            };
+            let item = &params["item"];
+            if method != "item/completed" || item["type"] != "commandExecution" {
+                continue;
+            }
+            let id = item["id"].as_str().unwrap_or_default();
+            if self.tools.remove(id).is_none() {
+                continue;
+            }
+            let output = item["aggregatedOutput"].as_str().unwrap_or_default();
+            let (result, _) = stream::tool_output(output, redactor, &Default::default());
+            let exit = item["exitCode"].as_i64();
+            let failed = exit.is_some_and(|c| c != 0) || item["status"] == "failed";
+            return Some(vec![tool_fact(
+                id,
+                json!({ "phase": "settled", "outcome": if failed { "failed" } else { "succeeded" },
+                    "reason": exit.map_or("finished after its turn ended".to_owned(),
+                        |c| format!("finished after its turn ended, with exit code {c}")),
+                    "content_blocks": [{ "type": "text", "text": result["text"] }] }),
+            )]);
+        }
+    }
+
+    /// Stop Codex and everything it started. Returns the facts about work this cuts short.
+    pub async fn stop(mut self) -> Vec<Value> {
+        let lost = lost(std::mem::take(&mut self.tools));
+        let pid = self.pid;
+        // Closing stdin asks Codex to leave.
+        drop(self);
+        stop(pid).await;
+        lost
+    }
+}
+
+/// Give a process group whose stdin is closed a second to leave, then stop the whole group.
+async fn stop(pid: u32) {
     // shortcut: the group is signalled after the leader is reaped, so a reused group ID could
     // be hit in that window; check start time and the run marker when processes are registered.
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -100,66 +164,159 @@ pub async fn run_turn(spec: TurnSpec, cancel: impl Future<Output = ()>) -> io::R
         tokio::time::sleep(Duration::from_secs(1)).await;
         process::stop_group(pid, Duration::from_secs(3)).await;
     }
+}
+
+fn tool_fact(id: &str, state: Value) -> Value {
+    let mut payload = json!({ "scope": "tool", "tool_call_id": id,
+        "capture": { "source": "harness", "completeness": "complete" } });
+    for (key, value) in state.as_object().into_iter().flatten() {
+        payload[key] = value.clone();
+    }
+    json!({
+        "id": format!("evt_{}", ulid::Ulid::generate()),
+        "occurred_at": jiff::Timestamp::now().to_string(),
+        "content": { "kind": "execution.observed", "payload_json": payload },
+    })
+}
+
+fn lost(tools: HashMap<String, String>) -> Vec<Value> {
+    tools
+        .into_keys()
+        .map(|id| {
+            tool_fact(
+                &id,
+                json!({ "phase": "observation_lost", "outcome": "unknown",
+                    "reason": "Codex was stopped before the command reported a result",
+                    "capture": { "source": "harness", "completeness": "unknown" } }),
+            )
+        })
+        .collect()
+}
+
+/// Run one turn on `runtime`, starting it first when there is none. The runtime stays only
+/// after a turn that completed; after any other end its process group is gone when this
+/// returns. `cancel` resolving interrupts the turn.
+pub async fn run_turn(
+    runtime: &mut Option<Runtime>,
+    spec: TurnSpec,
+    cancel: impl Future<Output = ()>,
+) -> io::Result<TurnOutcome> {
+    let mut loaded = match runtime.take() {
+        Some(loaded) => loaded,
+        None => match Runtime::start(&spec).await {
+            Ok(loaded) => loaded,
+            Err((why, reason)) if spec.resume_thread_id.is_some() => {
+                let mut outcome = TurnOutcome::failed(format!(
+                    "the vendor thread could not be resumed, so the prompt was not sent: {reason}"
+                ));
+                outcome.not_sent = Some(why);
+                return Ok(outcome);
+            }
+            Err((_, e)) => return Err(e),
+        },
+    };
+    let mut capture = Capture {
+        policy: spec.capture,
+        redactor: spec.redactor,
+        out: spec.out,
+        started: Instant::now(),
+        blocks: HashMap::new(),
+        tools: std::mem::take(&mut loaded.tools),
+        turn_id: None,
+    };
+    let result = drive(&mut loaded, &spec.prompt, &mut capture, cancel).await;
+    let stays = matches!(&result, Ok(outcome) if outcome.end == TurnEnd::Completed);
+    // Whatever was still open when the turn stopped is frozen, in one batch.
+    loaded.tools = capture.close(stays).await;
+    if stays {
+        *runtime = Some(loaded);
+    } else {
+        loaded.stop().await;
+    }
     result
+}
+
+/// A failure that says nothing about whether the vendor still has the thread.
+fn unavailable(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> (NotSent, io::Error) {
+    (NotSent::Unavailable, io::Error::other(e))
 }
 
 fn params<T: serde::de::DeserializeOwned>(v: Value) -> io::Result<T> {
     serde_json::from_value(v).map_err(io::Error::other)
 }
 
-async fn drive(
+async fn open(
     child: tokio::process::Child,
-    cwd: &Path,
-    prompt: &str,
-    resume: Option<&str>,
+    spec: &TurnSpec,
     approvals: Arc<Approvals>,
-    capture: &mut Capture,
-    cancel: impl Future<Output = ()>,
-) -> io::Result<TurnOutcome> {
+) -> Result<(Connection, ThreadHandle), (NotSent, io::Error)> {
     let parts =
-        ChildParts::from_child(child).ok_or_else(|| io::Error::other("codex stdio not piped"))?;
+        ChildParts::from_child(child).ok_or_else(|| unavailable("codex stdio not piped"))?;
     let info = ClientInfo {
         name: "sei".into(),
         title: None,
         version: env!("CARGO_PKG_VERSION").into(),
     };
-    let connection = ConnectionBuilder::new(info, ServerRequestConfig::Handler(approvals.clone()))
+    let connection = ConnectionBuilder::new(info, ServerRequestConfig::Handler(approvals))
         .from_child_parts(parts)
         .await
-        .map_err(io::Error::other)?;
-    let settings =
-        json!({ "cwd": cwd, "approvalPolicy": "on-request", "sandbox": "workspace-write" });
-    let mut thread = match resume {
+        .map_err(unavailable)?;
+    let mut settings =
+        json!({ "cwd": spec.cwd, "approvalPolicy": "on-request", "sandbox": "workspace-write" });
+    let thread = match &spec.resume_thread_id {
         None => {
+            let settings = params(settings).map_err(unavailable)?;
             connection
-                .thread_start(params(settings)?)
+                .thread_start(settings)
                 .await
-                .map_err(io::Error::other)?
+                .map_err(unavailable)?
                 .handle
         }
         Some(id) => {
-            let mut settings = settings;
             settings["threadId"] = json!(id);
+            let settings = params(settings).map_err(unavailable)?;
             connection
-                .thread_resume(params(settings)?)
+                .thread_resume(settings)
                 .await
-                .map_err(|e| {
-                    io::Error::other(format!(
-                        "the vendor thread could not be resumed, so the prompt was not sent: {e}"
-                    ))
+                .map_err(|e| match &e {
+                    // Only Codex's own word that the thread is missing ends it.
+                    ClientError::RpcRefusal { message, .. }
+                        if ["no rollout found", "thread not found"]
+                            .iter()
+                            .any(|gone| message.to_lowercase().contains(gone)) =>
+                    {
+                        (
+                            NotSent::ThreadGone,
+                            io::Error::other("Codex no longer has it"),
+                        )
+                    }
+                    _ => unavailable(e),
                 })?
                 .handle
         }
     };
+    Ok((connection, thread))
+}
+
+async fn drive(
+    runtime: &mut Runtime,
+    prompt: &str,
+    capture: &mut Capture,
+    cancel: impl Future<Output = ()>,
+) -> io::Result<TurnOutcome> {
+    let Runtime {
+        connection,
+        thread,
+        approvals,
+        subagents,
+        ..
+    } = runtime;
+    // A request refused while no turn was running does not block this one.
+    approvals.blocked.lock().unwrap().clear();
     let mut outcome = TurnOutcome {
         end: TurnEnd::Interrupted,
         thread_id: Some(thread.thread_id().to_owned()),
-        turn_id: None,
-        message: String::new(),
-        changed_files: Vec::new(),
-        workspace_changes: None,
-        workspace_check_error: None,
-        observed_tools: Vec::new(),
+        ..TurnOutcome::failed(String::new())
     };
     // Raw, so a reply that drifted from the pinned schema still yields the turn ID.
     let started = connection
@@ -184,7 +341,8 @@ async fn drive(
                     outcome.end = TurnEnd::Failed { reason: "codex closed the connection".into() };
                     break;
                 };
-                if event.subagent_thread_id.is_some() {
+                if let Some(subagent) = event.subagent_thread_id {
+                    track(subagents, &subagent.to_string(), event.event);
                     continue;
                 }
                 if let Some(end) = capture.observe(&mut outcome, event.event).await {
@@ -194,6 +352,9 @@ async fn drive(
             }
             _ = window.tick() => capture.flush().await,
             () = approvals.changed.notified() => {
+                if approvals.blocked.lock().unwrap().is_empty() {
+                    continue;
+                }
                 // Refused without anyone to ask: stop now rather than wait for the turn to end.
                 let _ = tokio::time::timeout(Duration::from_secs(1), thread.turn_interrupt(&turn_id)).await;
                 outcome.end = TurnEnd::Blocked { requests: approvals.blocked.lock().unwrap().clone() };
@@ -207,6 +368,44 @@ async fn drive(
         }
     }
     Ok(outcome)
+}
+
+/// Whether a subagent thread is working, from its own turn notifications.
+fn track(subagents: &mut HashSet<String>, thread: &str, event: InboundNotification) {
+    match read(event) {
+        Some((method, _)) if method == "turn/started" => {
+            subagents.insert(thread.to_owned());
+        }
+        Some((method, _)) if method == "turn/completed" || method == "thread/closed" => {
+            subagents.remove(thread);
+        }
+        _ => {}
+    }
+}
+
+/// A notification as its method and JSON payload, so a schema drift still settles a turn.
+fn read(event: InboundNotification) -> Option<(String, Value)> {
+    let (method, params) = match event {
+        InboundNotification::Typed(typed) => match *typed {
+            Notification::ItemStarted(n) => ("item/started", serde_json::to_value(n)),
+            Notification::ItemCompleted(n) => ("item/completed", serde_json::to_value(n)),
+            Notification::AgentMessageDelta(n) => {
+                ("item/agentMessage/delta", serde_json::to_value(n))
+            }
+            Notification::TurnStarted(n) => ("turn/started", serde_json::to_value(n)),
+            Notification::TurnCompleted(n) => ("turn/completed", serde_json::to_value(n)),
+            Notification::ThreadClosed(n) => ("thread/closed", serde_json::to_value(n)),
+            _ => return None,
+        },
+        InboundNotification::MalformedKnown {
+            method, raw_params, ..
+        }
+        | InboundNotification::Unknown { method, raw_params } => {
+            return Some((method, raw_params.unwrap_or_default()));
+        }
+        _ => return None,
+    };
+    Some((method.to_owned(), params.unwrap_or_default()))
 }
 
 /// What the turn has streamed so far and where its facts go.
@@ -253,30 +452,7 @@ impl Capture {
         outcome: &mut TurnOutcome,
         event: InboundNotification,
     ) -> Option<TurnEnd> {
-        let (method, params) = match event {
-            InboundNotification::Typed(typed) => match *typed {
-                Notification::ItemStarted(n) => {
-                    ("item/started".to_owned(), serde_json::to_value(n).ok())
-                }
-                Notification::ItemCompleted(n) => {
-                    ("item/completed".to_owned(), serde_json::to_value(n).ok())
-                }
-                Notification::AgentMessageDelta(n) => (
-                    "item/agentMessage/delta".to_owned(),
-                    serde_json::to_value(n).ok(),
-                ),
-                Notification::TurnCompleted(n) => {
-                    ("turn/completed".to_owned(), serde_json::to_value(n).ok())
-                }
-                _ => return None,
-            },
-            InboundNotification::MalformedKnown {
-                method, raw_params, ..
-            }
-            | InboundNotification::Unknown { method, raw_params } => (method, raw_params),
-            _ => return None,
-        };
-        let params = params.unwrap_or_default();
+        let (method, params) = read(event)?;
         let item = &params["item"];
         let id = item["id"].as_str().unwrap_or_default().to_owned();
         let now = Instant::now();
@@ -385,26 +561,33 @@ impl Capture {
         None
     }
 
-    /// Freeze every open message as partial and record every unfinished command as lost, in
-    /// one batch, so the turn's end is atomic in the history.
-    async fn close(&mut self) {
+    /// Freeze every open message as partial, in one batch, so the turn's end is atomic in the
+    /// history. Unfinished commands are recorded as running on when Codex stays, and are
+    /// returned; otherwise they are recorded as lost.
+    async fn close(&mut self, stays: bool) -> HashMap<String, String> {
         let now = Instant::now();
         let mut facts = Vec::new();
         for (id, block) in std::mem::take(&mut self.blocks) {
             let frozen = block.interrupt(&self.redactor, now);
             facts.push(self.fact(Some(format!("{id}#partial")), frozen));
         }
-        for id in std::mem::take(&mut self.tools).into_keys() {
-            let lost = json!({ "kind": "execution.observed", "payload_json": {
-                "scope": "tool", "tool_call_id": id, "phase": "observation_lost", "outcome": "unknown",
-                "reason": "the turn ended before the command reported a result",
-                "capture": { "source": "harness", "completeness": "unknown" },
-            } });
-            facts.push(self.fact(Some(format!("{id}#lost")), lost));
+        let mut tools = std::mem::take(&mut self.tools);
+        if stays {
+            facts.extend(tools.keys().map(|id| {
+                let running = json!({ "phase": "progress",
+                    "reason": "still running when the turn ended" });
+                tool_fact(id, running)
+            }));
+        } else {
+            facts.extend(lost(std::mem::take(&mut tools)));
+        }
+        for fact in &mut facts {
+            fact["turn_id"] = json!(self.turn_id);
         }
         if !facts.is_empty() {
             self.send(Out::Facts(facts)).await;
         }
+        tools
     }
 }
 

@@ -964,6 +964,17 @@ fn background_work_outlives_its_terminal_and_any_client_can_follow_detach_and_st
     assert!(!live(dir.path(), &session));
 }
 
+/// `sei stop`, which also releases a loaded process that has no turn.
+fn run_stop(dir: &Path, session: &str) -> serde_json::Value {
+    let out = sei(dir, "hang", &["stop", session]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
 #[test]
 fn resume_sends_its_prompt_once_and_never_after_the_vendor_refuses() {
     let (dir, repo, project) = space();
@@ -1001,12 +1012,7 @@ fn resume_sends_its_prompt_once_and_never_after_the_vendor_refuses() {
     assert_eq!(second["outcome"]["end"]["status"], "completed");
     assert_eq!(
         sent(&log),
-        [
-            "start",
-            "prompt:fake:edit first",
-            "resume:t1",
-            "prompt:fake:edit second"
-        ]
+        ["start", "prompt:fake:edit first", "prompt:fake:edit second"]
     );
     // Another directory has nothing to continue; nothing is sent.
     let out = run(dir.path(), &["-c", "-p", "fake:edit stray"]);
@@ -1038,7 +1044,10 @@ fn resume_sends_its_prompt_once_and_never_after_the_vendor_refuses() {
             .count(),
         1
     );
-    // The vendor refuses to resume: the prompt is never sent and the history says why.
+    // Once its process is gone, the thread has to be resumed. The vendor refuses: the prompt
+    // is never sent and the history says why.
+    let out = run_stop(dir.path(), &session);
+    assert_eq!(out["stopped"], false);
     fs::write(log.with_extension("log.refuse"), "").unwrap();
     let out = run(&repo, &["-p", "-r", &session, "fake:edit fourth"]);
     assert_eq!(
@@ -1059,7 +1068,7 @@ fn resume_sends_its_prompt_once_and_never_after_the_vendor_refuses() {
         (tail[1].0.as_str(), tail[1].1["text"].as_str()),
         ("message.user", Some("fake:edit fourth"))
     );
-    assert_eq!(tail[0].1["outcome"], "failed");
+    assert_eq!(tail[0].1["outcome"], "not_run");
     assert!(
         tail[0].1["reason"]
             .as_str()
@@ -1536,7 +1545,8 @@ fn exec_verify_repairs_on_failure_and_stops_at_repair_attempts_budget() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(prompts(&sent), 3);
-    assert_eq!(sent.iter().filter(|s| *s == "resume:t1").count(), 2);
+    // The repairs go to the same process, so nothing had to be resumed.
+    assert_eq!(sent.iter().filter(|s| *s == "resume:t1").count(), 0);
     assert!(sent.iter().all(|s| !s.contains("MARKER")), "{sent:?}");
     let runs = result["verification"]["runs"].as_array().unwrap();
     let statuses: Vec<_> = runs.iter().map(|r| r["status"].as_str().unwrap()).collect();
@@ -1734,4 +1744,179 @@ fn a_follower_sees_every_check_and_repair_once_and_stop_ends_a_running_check() {
         (&"verification".into(), &"cancelled".into())
     );
     assert_eq!(events.iter().filter(|e| e.0 == "message.user").count(), 1);
+}
+
+/// The processes the fake Codex ran as, in order.
+fn codexes(log: &Path) -> Vec<i64> {
+    turns(&log.with_extension("log.codex"))
+        .iter()
+        .map(|pid| pid.parse().unwrap())
+        .collect()
+}
+
+const PASS: [&str; 4] = ["--pass-env", "FAKE_CODEX", "--pass-env", "FAKE_TURNS_LOG"];
+
+/// Run one turn and return its Session.
+fn turn(dir: &Path, args: &[&str]) -> String {
+    let mut all = args.to_vec();
+    all.extend(PASS);
+    let out = sei(dir, "hang", &all);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    result["session"]["session_id"].as_str().unwrap().to_owned()
+}
+
+/// A resident daemon that releases a vendor process after one idle second.
+fn quick_idle(dir: &Path, log: &Path) -> Resident {
+    let out = command(dir, "hang", &["daemon", "start"])
+        .env("FAKE_TURNS_LOG", log)
+        .env("SEI_IDLE_UNLOAD_SECS", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Resident(dir.to_owned())
+}
+
+#[test]
+fn an_idle_session_loses_its_process_keeps_its_history_and_goes_on_when_asked() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = quick_idle(dir.path(), &log);
+    let session = turn(
+        dir.path(),
+        &["exec", "--project", &project, "fake:edit one"],
+    );
+    // The next turn uses the same process and thread.
+    turn(dir.path(), &["resume", &session, "fake:edit two"]);
+    let first = codexes(&log);
+    assert_eq!(first.len(), 1);
+    wait_for("the idle process to be released", || !alive(first[0]));
+    // Reading the history starts nothing.
+    let out = sei(dir.path(), "hang", &["logs", &session]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("> fake:edit two"));
+    sei(dir.path(), "hang", &["agents"]);
+    assert_eq!(codexes(&log).len(), 1);
+    // Being idle is not an end: the Session is not closed and nothing was added to it.
+    let (status, _, events) = session_stream(dir.path(), 0);
+    assert_eq!((status.as_str(), events.len()), ("idle", 6));
+    turn(dir.path(), &["resume", &session, "fake:edit three"]);
+    assert_eq!(
+        sent(&log),
+        [
+            "start",
+            "prompt:fake:edit one",
+            "prompt:fake:edit two",
+            "resume:t1",
+            "prompt:fake:edit three"
+        ]
+    );
+    // Withdrawing an approval ends the process that still holds the value.
+    let last = codexes(&log)[1];
+    assert!(alive(last));
+    allow(dir.path(), &project, &["FAKE_CODEX"]);
+    assert!(!alive(last));
+}
+
+#[test]
+fn a_command_left_running_keeps_its_process_until_it_ends_or_is_stopped() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = quick_idle(dir.path(), &log);
+    let settled = |nth: i64| {
+        let (_, _, events) = session_stream(dir.path(), nth);
+        events
+            .iter()
+            .filter(|(_, p, _)| p["scope"] == "tool" && p["tool_call_id"] == "b1")
+            .map(|(_, p, _)| p["phase"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    turn(
+        dir.path(),
+        &["exec", "--project", &project, "fake:leave it"],
+    );
+    let codex = codexes(&log)[0];
+    // Several idle periods pass and no client is connected.
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert!(alive(codex));
+    assert_eq!(settled(0), ["progress"]);
+    // Its result is recorded although no turn is running; then the process may go.
+    fs::write(log.with_extension("log.go"), "").unwrap();
+    wait_for("the process to be released", || !alive(codex));
+    assert_eq!(settled(0), ["progress", "settled"]);
+    // Stopping the Session ends such work, and the history says its result is unknown.
+    fs::remove_file(log.with_extension("log.go")).unwrap();
+    let session = turn(
+        dir.path(),
+        &["exec", "--project", &project, "fake:leave again"],
+    );
+    let codex = codexes(&log)[1];
+    let stopped = run_stop(dir.path(), &session);
+    assert_eq!(stopped["background_stopped"], 1);
+    assert!(!alive(codex));
+    assert_eq!(settled(1), ["progress", "observation_lost"]);
+}
+
+#[test]
+fn a_lost_thread_is_explained_and_rebuilt_only_when_asked() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let session = turn(
+        dir.path(),
+        &["exec", "--project", &project, "fake:edit one"],
+    );
+    let resume = |prompt: &str, more: &[&str]| {
+        let mut args = vec!["resume", &session, prompt];
+        args.extend(more);
+        args.extend(PASS);
+        let out = sei(dir.path(), "hang", &args);
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code().unwrap(), said)
+    };
+    // A thread that can go on is not thrown away.
+    assert_eq!(resume("fake:edit no", &["--rebuild"]).0, 1);
+    run_stop(dir.path(), &session);
+    fs::write(log.with_extension("log.refuse"), "").unwrap();
+    let (code, said) = resume("fake:edit two", &[]);
+    assert_eq!(code, 1);
+    assert!(
+        said.contains("--rebuild") && said.contains("is lost"),
+        "{said}"
+    );
+    // Declining leaves the history as it is, and another try sends nothing either.
+    let before = sent(&log);
+    let (code, said) = resume("fake:edit three", &[]);
+    assert_eq!(code, 1);
+    assert!(said.contains("--rebuild"), "{said}");
+    assert_eq!(sent(&log), before);
+    // Asked for, a new thread starts from the stored conversation, which stays as it was.
+    let (code, said) = resume("fake:edit four", &["--rebuild"]);
+    assert_eq!(code, 0, "{said}");
+    let log_now = sent(&log);
+    let [start, prompt] = &log_now[before.len()..] else {
+        panic!("{log_now:?}")
+    };
+    assert_eq!(start, "start");
+    for part in ["User: fake:edit one", "Assistant: done", "fake:edit four"] {
+        assert!(prompt.contains(part), "{part} is missing from {prompt}");
+    }
+    let (status, _, events) = session_stream(dir.path(), 0);
+    assert_eq!(status, "idle");
+    let asked: Vec<_> = events
+        .iter()
+        .filter(|(kind, _, _)| kind == "message.user")
+        .map(|(_, p, _)| p["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(asked, ["fake:edit one", "fake:edit two", "fake:edit four"]);
 }

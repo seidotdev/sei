@@ -25,4 +25,4 @@ sei-types = { path = "../sei-types" }
 nix = { version = "0.31", features = ["signal"] }
 serde_json.workspace = true
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }

@@ -592,6 +592,10 @@ pub struct SessionResumption {
     pub prompt: Option<String>,
     /// Who wrote the prompt: the user, or the system asking for a repair.
     pub author: crate::schema::ActorKind,
+    /// Start a new vendor session, because the last one cannot be continued. Refused while
+    /// it still can.
+    #[serde(default)]
+    pub rebuild: bool,
 }
 
 /// One delegated Session as `sei agents` lists it.
@@ -689,6 +693,13 @@ pub trait SessionStore {
     ) -> StoreResult<DelegatedSession>;
     /// Delegated Sessions, most recently active first.
     async fn list_sessions(&self) -> StoreResult<Vec<SessionSummary>>;
+
+    /// Record facts about work a turn left running, after that turn was settled.
+    async fn append_late(
+        &self,
+        session: &DelegatedSession,
+        events: Vec<NewEvent>,
+    ) -> StoreResult<()>;
 }
 
 /// Workspaces and the checkouts they use.

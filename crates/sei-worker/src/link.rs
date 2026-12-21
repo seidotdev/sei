@@ -5,6 +5,7 @@ use crate::{
     policy::Policy,
     process::clean_env,
     stream::Redactor,
+    verify::{Status, Verification},
 };
 use sei_link::frame;
 use sei_types::{
@@ -60,7 +61,7 @@ struct Link<W> {
 }
 
 impl<W: AsyncWrite + Unpin> Link<W> {
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value, Option<SeiError>> {
+    async fn send(&mut self, method: &str, params: Value) -> io::Result<String> {
         self.next += 1;
         let id = self.next.to_string();
         let request = Envelope::Request {
@@ -70,9 +71,26 @@ impl<W: AsyncWrite + Unpin> Link<W> {
             traceparent: None,
             params,
         };
-        frame::write(&mut self.writer, &request)
-            .await
-            .map_err(|_| None)?;
+        frame::write(&mut self.writer, &request).await?;
+        Ok(id)
+    }
+
+    /// Say how much work goes on without a turn, with facts about work that ended. An event,
+    /// so it can cross with the reply to a waiting claim.
+    async fn background(&mut self, count: usize, facts: Vec<Value>) -> io::Result<()> {
+        let event = Envelope::Event {
+            sub_id: String::new(),
+            topic: "worker.background".into(),
+            position: sei_types::envelope::Position::Live {
+                ephemeral: sei_types::envelope::Flag,
+            },
+            data: json!({ "count": count, "facts": facts }),
+        };
+        frame::write(&mut self.writer, &event).await
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, Option<SeiError>> {
+        let id = self.send(method, params).await.map_err(|_| None)?;
         match self.replies.recv().await {
             Some(Envelope::Response {
                 id: got,
@@ -136,25 +154,17 @@ fn changed(
     paths
 }
 
-/// Serve one activity. The run is cancelled when the daemon closes the link, `stop` resolves,
-/// or the daemon refuses a batch because this Worker no longer holds the write.
+/// Serve activities until the daemon closes the link, `stop` resolves, a turn does not
+/// complete, or the daemon refuses a batch because this Worker no longer holds the write.
+/// Between turns the vendor process stays loaded. A running turn is cancelled first.
 pub async fn serve<R, W>(mut reader: R, writer: W, stop: impl Future<Output = ()>) -> io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
 {
     let (reply_tx, replies) = mpsc::channel(4);
-    let (cancel_tx, mut cancel_rx) = watch::channel(false);
-    let mut verify_cancel = cancel_rx.clone();
-    // A stop is turned into the cancel flag and never completes, so every phase can wait on it.
-    let stopper = cancel_tx.clone();
-    let stop = async move {
-        stop.await;
-        let _ = stopper.send(true);
-        std::future::pending::<()>().await
-    };
-    let mut stop = std::pin::pin!(stop);
-    let link_closed = cancel_tx.clone();
+    let (cancel, _) = watch::channel(false);
+    let link_closed = cancel.clone();
     let reading = tokio::spawn(async move {
         while let Ok(Some(frame)) = frame::read(&mut reader).await {
             if reply_tx.send(frame).await.is_err() {
@@ -169,18 +179,102 @@ where
         replies,
         next: 0,
     };
-    let activity: Activity =
-        serde_json::from_value(link.call("worker.claim", json!({})).await.map_err(|e| {
-            io::Error::other(e.map_or("the daemon closed the link".into(), |e| e.message))
-        })?)
-        .map_err(io::Error::other)?;
+    let working = async {
+        let mut runtime = None;
+        let mut served = false;
+        let end = loop {
+            match claim(&mut link, &mut runtime, &cancel).await {
+                Ok(Some(activity)) => {
+                    served = true;
+                    if let Err(e) = work(&mut link, &mut runtime, &cancel, activity).await {
+                        break Err(e);
+                    }
+                    if runtime.is_none() {
+                        break Ok(());
+                    }
+                }
+                Ok(None) if served => break Ok(()),
+                Ok(None) => break Err(io::Error::other("the daemon closed the link")),
+                Err(e) => break Err(e),
+            }
+        };
+        if let Some(runtime) = runtime {
+            let lost = runtime.stop().await;
+            let _ = link.background(0, lost).await;
+        }
+        end
+    };
+    tokio::pin!(working);
+    let end = tokio::select! {
+        end = &mut working => end,
+        () = stop => {
+            let _ = cancel.send(true);
+            working.await
+        }
+    };
+    reading.abort();
+    end
+}
+
+/// Wait for the next activity, reporting meanwhile how the runtime's background work goes on.
+/// `None` when there will be none.
+async fn claim<W: AsyncWrite + Unpin>(
+    link: &mut Link<W>,
+    runtime: &mut Option<codex::Runtime>,
+    cancel: &watch::Sender<bool>,
+) -> io::Result<Option<Activity>> {
+    let mut cancelled = cancel.subscribe();
+    let Ok(id) = link.send("worker.claim", json!({})).await else {
+        return Ok(None);
+    };
+    // This process was given the same variables for its whole life.
+    let redactor = Redactor::new(crate::process::granted().map(|(_, value)| value));
+    loop {
+        let changed = async {
+            match runtime.as_mut() {
+                Some(loaded) => (loaded.idle(&redactor).await, loaded.background()),
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = cancelled.wait_for(|c| *c) => return Ok(None),
+            reply = link.replies.recv() => return match reply {
+                Some(Envelope::Response { id: got, reply: Reply::Success { result, .. } })
+                    if got == id =>
+                {
+                    serde_json::from_value(result).map(Some).map_err(io::Error::other)
+                }
+                Some(Envelope::Response { reply: Reply::Failure { error, .. }, .. }) => {
+                    Err(io::Error::other(error.message))
+                }
+                _ => Ok(None),
+            },
+            (facts, count) = changed => {
+                // Codex left by itself: nothing to keep, and the next turn needs a new one.
+                let Some(facts) = facts else { return Ok(None) };
+                if link.background(count, facts).await.is_err() {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
+/// Run one activity and report it.
+async fn work<W: AsyncWrite + Unpin>(
+    link: &mut Link<W>,
+    runtime: &mut Option<codex::Runtime>,
+    cancel: &watch::Sender<bool>,
+    activity: Activity,
+) -> io::Result<()> {
+    let cancelled = async || {
+        let _ = cancel.subscribe().wait_for(|c| *c).await;
+    };
     let before = snapshot(&activity.cwd);
     let cwd = activity.cwd.clone();
-    let check = activity.verify.clone();
-    // The approved variables are for the harness; the check gets none of them.
-    let check_env = clean_env(std::env::vars_os(), &[], &activity.run_marker);
     // The values of the approved variables are the secrets this turn must never show.
-    let redactor: std::sync::Arc<Redactor> = Redactor::new(
+    let redactor = Redactor::new(
         activity
             .pass_env
             .iter()
@@ -206,13 +300,7 @@ where
         redactor: redactor.clone(),
         out,
     };
-    let cancelled = async {
-        tokio::select! {
-            _ = cancel_rx.wait_for(|c| *c) => {}
-            () = stop.as_mut() => {}
-        }
-    };
-    let turn = codex::run_turn(spec, cancelled);
+    let turn = codex::run_turn(runtime, spec, cancelled());
     // Send everything the turn reports, in order, until the turn drops its sender.
     let report_link = async {
         let mut head = activity.head;
@@ -225,7 +313,7 @@ where
                     .call("worker.delta", json!({ "block": d.block, "revision": d.revision, "offset": d.offset, "text": d.text }))
                     .await
                     .map(drop),
-                Out::Blob { sha256, text } => upload(&mut link, &sha256, &text).await,
+                Out::Blob { sha256, text } => upload(link, &sha256, &text).await,
                 Out::Facts(facts) => {
                     let count = facts.len() as i64;
                     let sent = link.call("worker.events", json!({ "head": head, "facts": facts })).await;
@@ -238,74 +326,77 @@ where
             if let Err(refused) = sent {
                 // Fail-stop: a closed link or a refused batch ends the turn; nothing more is sent.
                 fenced = Some(refused.map_or("the daemon closed the link".into(), |e| e.message));
-                let _ = cancel_tx.send(true);
+                let _ = cancel.send(true);
             }
         }
         fenced
     };
     let (outcome, fenced) = tokio::join!(turn, report_link);
-    let report = match outcome {
-        Ok(mut outcome) => {
-            if let Some(reason) = fenced {
-                outcome.end = TurnEnd::Failed { reason };
-            }
-            match (before, snapshot(&cwd)) {
-                (Ok(before), Ok(after)) => {
-                    outcome.workspace_changes = Some(changed(&before, &after))
-                }
-                (Err(e), _) | (_, Err(e)) => outcome.workspace_check_error = Some(e.to_string()),
-            }
-            let verification = match (&check, &outcome.end) {
-                (None, _) => None,
-                (Some(check), TurnEnd::Completed) => {
-                    // The daemon captures the code as it is now; that revision is what is judged.
-                    let captured = link
-                        .call("worker.candidate", json!({ "turn_id": outcome.turn_id }))
-                        .await;
-                    Some(match captured {
-                        Err(e) => crate::verify::Verification::not_run(
-                            crate::verify::Status::Unverified,
-                            e.map_or("the daemon closed the link".into(), |e| {
-                                format!("the candidate was not captured: {}", e.message)
-                            }),
-                        ),
-                        Ok(_) => {
-                            let started = async |pid: u32| {
-                                let _ = link.call("worker.process", json!({ "pid": pid })).await;
-                            };
-                            let cancel = async {
-                                tokio::select! {
-                                    _ = verify_cancel.wait_for(|c| *c) => {}
-                                    () = stop.as_mut() => {}
-                                }
-                            };
-                            crate::verify::run(check, &cwd, &check_env, &redactor, started, cancel)
-                                .await
-                        }
-                    })
-                }
-                (Some(_), TurnEnd::Cancelled) => Some(crate::verify::Verification::not_run(
-                    crate::verify::Status::Cancelled,
-                    "the turn was cancelled before the check ran",
-                )),
-                (Some(_), _) => Some(crate::verify::Verification::not_run(
-                    crate::verify::Status::Unverified,
-                    "the turn did not complete, so the check was not run",
-                )),
-            };
-            json!({ "outcome": outcome, "verification": verification })
+    let mut outcome = outcome.unwrap_or_else(|e| TurnOutcome::failed(e.to_string()));
+    if let Some(reason) = fenced {
+        outcome.end = TurnEnd::Failed { reason };
+        if let Some(runtime) = runtime.take() {
+            runtime.stop().await;
         }
-        Err(e) => json!({ "outcome": TurnOutcome {
-            end: TurnEnd::Failed { reason: e.to_string() },
-            thread_id: None, turn_id: None, message: String::new(),
-            changed_files: Vec::new(), workspace_changes: None,
-            workspace_check_error: None, observed_tools: Vec::new(),
-        } }),
+    }
+    match (before, snapshot(&cwd)) {
+        (Ok(before), Ok(after)) => outcome.workspace_changes = Some(changed(&before, &after)),
+        (Err(e), _) | (_, Err(e)) => outcome.workspace_check_error = Some(e.to_string()),
+    }
+    let verification = match &activity.verify {
+        None => None,
+        Some(check) => Some(match &outcome.end {
+            TurnEnd::Completed => {
+                // The approved variables are for the harness; the check gets none of them.
+                let env = clean_env(std::env::vars_os(), &[], &activity.run_marker);
+                verify(link, check, &cwd, &env, &redactor, &outcome, cancelled()).await
+            }
+            TurnEnd::Cancelled => Verification::not_run(
+                Status::Cancelled,
+                "the turn was cancelled before the check ran",
+            ),
+            _ => Verification::not_run(
+                Status::Unverified,
+                "the turn did not complete, so the check was not run",
+            ),
+        }),
     };
+    if let Some(runtime) = runtime.as_ref() {
+        // Before the report: the daemon must know what is still running when the turn ends.
+        let _ = link.background(runtime.background(), Vec::new()).await;
+    }
+    let report = json!({ "outcome": outcome, "verification": verification,
+        "stays": runtime.is_some() });
     // The link may already be gone after a cancel; the daemon then settles the turn itself.
     let _ = link.call("worker.report", report).await;
-    reading.abort();
     Ok(())
+}
+
+async fn verify<W: AsyncWrite + Unpin>(
+    link: &mut Link<W>,
+    check: &crate::verify::Check,
+    cwd: &std::path::Path,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    redactor: &std::sync::Arc<Redactor>,
+    outcome: &TurnOutcome,
+    cancel: impl Future<Output = ()>,
+) -> Verification {
+    // The daemon captures the code as it is now; that revision is what is judged.
+    let captured = link
+        .call("worker.candidate", json!({ "turn_id": outcome.turn_id }))
+        .await;
+    if let Err(e) = captured {
+        return Verification::not_run(
+            Status::Unverified,
+            e.map_or("the daemon closed the link".into(), |e| {
+                format!("the candidate was not captured: {}", e.message)
+            }),
+        );
+    }
+    let started = async |pid: u32| {
+        let _ = link.call("worker.check", json!({ "pid": pid })).await;
+    };
+    crate::verify::run(check, cwd, env, redactor, started, cancel).await
 }
 
 /// Send a blob in chunks that fit a frame, cut at character boundaries.
