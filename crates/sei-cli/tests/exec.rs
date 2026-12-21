@@ -686,6 +686,11 @@ struct Resident(PathBuf);
 impl Drop for Resident {
     fn drop(&mut self) {
         let _ = sei(&self.0, "hang", &["daemon", "stop"]);
+        // The command returns while the daemon still holds the Space.
+        let start = Instant::now();
+        while !daemon_gone(&self.0) && start.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 

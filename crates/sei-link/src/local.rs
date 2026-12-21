@@ -181,8 +181,17 @@ async fn probe(home: &Path, keep_alive: bool) -> Result<Probe, LinkError> {
         Err(LinkError::Refused(e)) if e.code == ErrorCode::DaemonShuttingDown => {
             return Ok(Probe::Leaving);
         }
-        // The daemon may exit between accepting and answering.
+        // The daemon may exit between accepting and answering. Linux reports a reset when it
+        // had not read the greeting, which changes nothing and can be sent again.
         Err(LinkError::Unreachable(_)) => return Ok(Probe::Leaving),
+        Err(LinkError::Io(e))
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            return Ok(Probe::Leaving);
+        }
         Err(e) => return Err(e),
     }
     // A path alias or a moved socket must not reach another Space.
@@ -274,5 +283,36 @@ async fn start_lock(home: &Path, deadline: Instant) -> Result<fs::File, LinkErro
             }
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_daemon_that_leaves_before_reading_the_greeting_is_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = prepare_home(dir.path()).unwrap();
+        let listener = tokio::net::UnixListener::bind(home.join(uds::SOCKET)).unwrap();
+        let meta = fs::metadata(&home).unwrap();
+        let daemon = async {
+            let (leaving, _) = listener.accept().await.unwrap();
+            leaving.readable().await.unwrap();
+            drop(leaving);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let Some(Envelope::Request { id, .. }) = frame::read(&mut stream).await.unwrap() else {
+                panic!("expected a greeting");
+            };
+            let result = json!({ "home": { "dev": meta.dev(), "ino": meta.ino() } });
+            let reply = json!({ "t": "res", "id": id, "ok": true, "result": result });
+            frame::write(&mut stream, &serde_json::from_value(reply).unwrap())
+                .await
+                .unwrap();
+            stream
+        };
+        let client = async { connect(&home, false, None).await.unwrap() };
+        let (found, _stream) = tokio::join!(client, daemon);
+        assert!(found.is_some());
     }
 }
