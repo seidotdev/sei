@@ -38,6 +38,24 @@ enum Command_ {
         #[command(subcommand)]
         action: Workspace,
     },
+    /// Delegate one Codex turn to a new Session of a project's coordinator and print the result.
+    /// Exits 3 when Codex asks for something not authorized, since nobody can approve it here.
+    Exec {
+        /// The project whose coordinator delegates the turn.
+        #[arg(long)]
+        project: Option<String>,
+        /// Work in this workspace instead of the project's own checkout.
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Let Codex see this environment variable, such as the credential its own
+        /// configuration names. Repeat for each.
+        #[arg(long = "pass-env", value_name = "NAME")]
+        pass_env: Vec<String>,
+        prompt: String,
+    },
+    /// Run one Worker over stdin and stdout. Started by the daemon.
+    #[command(hide = true)]
+    Worker,
 }
 
 #[derive(Subcommand)]
@@ -128,6 +146,25 @@ fn main() -> ExitCode {
             Command_::Daemon { action } => action,
             Command_::Project { action } => return project(&home, action).await.map_err(fail),
             Command_::Workspace { action } => return workspace(&home, action).await.map_err(fail),
+            Command_::Exec {
+                project,
+                workspace,
+                pass_env,
+                prompt,
+            } => {
+                return exec(&home, project, workspace, pass_env, prompt).await;
+            }
+            Command_::Worker => {
+                let mut terminate =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .map_err(|e| (1, e.to_string()))?;
+                let stop = async move {
+                    terminate.recv().await;
+                };
+                return sei_worker::link::serve(tokio::io::stdin(), tokio::io::stdout(), stop)
+                    .await
+                    .map_err(|e| (1, e.to_string()));
+            }
         };
         match action {
             Daemon::Run { explicit } => {
@@ -147,6 +184,67 @@ fn main() -> ExitCode {
         Err((code, message)) => {
             eprintln!("error: {message}");
             ExitCode::from(code)
+        }
+    }
+}
+
+/// Exit code of a delegated turn: 0 completed, 3 blocked on an approval, 130 cancelled, 1 else.
+async fn exec(
+    home: &Path,
+    project: Option<String>,
+    workspace: Option<String>,
+    pass_env: Vec<String>,
+    prompt: String,
+) -> Result<(), (u8, String)> {
+    if project.is_none() == workspace.is_none() {
+        return Err((2, "pass exactly one of --project or --workspace".into()));
+    }
+    let mut connection = local::connect(home, true, Some(&launch))
+        .await
+        .map_err(fail)?
+        .expect("started");
+    let params = json!({ "project_id": project, "workspace_id": workspace, "prompt": prompt, "pass_env": pass_env });
+    let result = connection
+        .call_keyed("session.exec", params, Some(new_key()))
+        .await;
+    let launched = connection.launched.take();
+    // Release the connection before confirming that the daemon this command started is gone.
+    drop(connection);
+    if let Some(daemon) = launched {
+        confirm_exit(daemon).await?;
+    }
+    let result = result.map_err(fail)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&result).unwrap_or_default()
+    );
+    match result["outcome"]["end"]["status"].as_str() {
+        Some("completed") => Ok(()),
+        Some("blocked") => Err((
+            3,
+            "Codex asked for something not authorized; nobody can approve it here".into(),
+        )),
+        Some("cancelled") => Err((130, "the turn was cancelled".into())),
+        None if result["session"]["fresh"] == false => Ok(()),
+        _ => Err((1, "the turn did not complete".into())),
+    }
+}
+
+/// Wait for a daemon this command cold-started to exit, with its Workers and their harnesses.
+async fn confirm_exit(mut daemon: Child) -> Result<(), (u8, String)> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match daemon.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            _ => {
+                return Err((
+                    1,
+                    "could not confirm that the daemon this command started has exited".into(),
+                ));
+            }
         }
     }
 }

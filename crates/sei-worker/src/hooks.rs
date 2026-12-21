@@ -1,9 +1,6 @@
 //! Repository hooks and services from `sei.json`. The caller parses the bytes the Owner
 //! approved; nothing here reads the repository's configuration from disk.
-use nix::{
-    sys::signal::{Signal, killpg},
-    unistd::Pid,
-};
+use crate::process::stop_group;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, io, path::Path, process::Stdio, time::Duration};
 use tokio::{
@@ -75,26 +72,6 @@ fn command(cmd: &str, cwd: &Path) -> Command {
         // Its own group, so stopping it also stops everything it started.
         .process_group(0);
     command
-}
-
-/// Ask a process group to stop, then kill whatever is left after `grace`.
-async fn stop_group(pid: u32, grace: Duration) {
-    let Ok(raw) = i32::try_from(pid) else {
-        return;
-    };
-    let group = Pid::from_raw(raw);
-    if killpg(group, Signal::SIGTERM).is_err() {
-        return;
-    }
-    let deadline = tokio::time::Instant::now() + grace;
-    while tokio::time::Instant::now() < deadline {
-        // Signal 0 only checks that some member of the group still exists.
-        if killpg(group, None).is_err() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let _ = killpg(group, Signal::SIGKILL);
 }
 
 struct Tracked {

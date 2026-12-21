@@ -64,6 +64,8 @@ pub struct Connection {
     next: u64,
     /// The `session.ready` result.
     pub ready: Value,
+    /// The daemon this connection cold-started, if it did.
+    pub launched: Option<Child>,
 }
 
 impl Connection {
@@ -147,6 +149,7 @@ async fn probe(home: &Path, keep_alive: bool) -> Result<Probe, LinkError> {
         stream,
         next: 0,
         ready: Value::Null,
+        launched: None,
     };
     let hello = json!({
         "protocol_version": PROTOCOL_VERSION,
@@ -197,7 +200,10 @@ pub async fn connect(
     let mut child: Option<Child> = None;
     loop {
         match probe(&home, keep_alive).await? {
-            Probe::Ready(connection) => return Ok(Some(connection)),
+            Probe::Ready(mut connection) => {
+                connection.launched = child;
+                return Ok(Some(connection));
+            }
             Probe::Missing if start.is_none() => return Ok(None),
             Probe::Missing if lock.is_none() => {
                 // Probe again under the lock: another caller may have started it meanwhile.

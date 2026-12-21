@@ -10,10 +10,15 @@ workspace = true
 [dependencies]
 git-cow = "0.7.1"
 nix = { version = "0.31", features = ["signal"] }
+sei-codex-app-server-client = "1.1.0"
+sei-link = { path = "../sei-link" }
+sei-types = { path = "../sei-types" }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { version = "1", features = ["process", "sync", "time", "rt"] }
+tokio = { version = "1", features = ["macros", "process", "sync", "time", "rt"] }
 
 [dev-dependencies]
+nix = { version = "0.31", features = ["signal"] }
+serde_json.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

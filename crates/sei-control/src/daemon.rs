@@ -1,13 +1,13 @@
 //! One daemon per Space directory: it holds the store's single-writer lock, publishes the
 //! local endpoint and stays up while any keep-alive condition holds.
 use sei_link::{frame, local::PROTOCOL_VERSION, uds};
-use sei_store::{ProjectStore, sqlite::StorePool};
+use sei_store::{ProjectStore, SessionStore, WorkspaceStore, sqlite::StorePool};
 use sei_types::{
     envelope::{Envelope, Flag, Reply},
     error::{ErrorCode, SeiError},
     id::{HostId, ProjectId, WorkspaceId},
     schema::CheckoutKind,
-    store::{ProjectRegistration, StoreCaller},
+    store::{ProjectRegistration, SessionDelegation, StoreCaller},
 };
 use serde_json::{Value, json};
 use std::{
@@ -78,6 +78,7 @@ struct Shared {
     /// Serializes read-modify-write of the approval file.
     trust: tokio::sync::Mutex<()>,
     workspaces: crate::workspace::Workspaces,
+    workers: crate::worker::Workers,
 }
 
 impl Shared {
@@ -117,6 +118,7 @@ pub async fn run(home: &Path, explicit: bool) -> Result<(), DaemonError> {
         host: space.host_id,
         trust: tokio::sync::Mutex::new(()),
         workspaces: crate::workspace::Workspaces::new(home.clone(), store.clone()),
+        workers: crate::worker::Workers::default(),
     });
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(DaemonError::Io)?;
@@ -146,7 +148,12 @@ pub async fn run(home: &Path, explicit: bool) -> Result<(), DaemonError> {
     // Refuse new connections, close the open ones, then flush the single writer.
     drop(listener);
     connections.shutdown().await;
-    // Repository services never outlive the daemon that started them.
+    // Workers and repository services never outlive the daemon that started them. A Worker
+    // treats SIGTERM as a cancel and stops its harness first.
+    let workers: Vec<u32> = shared.workers.lock().unwrap().iter().copied().collect();
+    for pid in workers {
+        sei_worker::process::stop_group(pid, crate::worker::STOP_GRACE).await;
+    }
     shared.workspaces.running.stop_all().await;
     let _ = store.checkpoint();
     drop(store);
@@ -210,7 +217,16 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
         ..
     })) = frame::read(&mut stream).await
     {
-        let result = handle(&shared, &method, &params, idempotency_key).await;
+        let work = handle(&shared, &method, &params, idempotency_key);
+        // A delegated turn is cancelled when its client goes away; other calls run to the end.
+        let result = if method == "session.exec" {
+            tokio::select! {
+                result = work => result,
+                () = closed(&stream) => return,
+            }
+        } else {
+            work.await
+        };
         let stop = method == "daemon.stop" && result.is_ok();
         if reply(&mut stream, id, result).await.is_err() {
             return;
@@ -293,6 +309,7 @@ async fn handle(
                 .await?;
             Ok(serde_json::to_value(project).map_err(internal)?)
         }
+        "session.exec" => exec(shared, params, key).await,
         "project.inspect" => {
             let project = shared.store.project(project_id(params)?).await?;
             let path = shared.path.clone();
@@ -410,6 +427,85 @@ fn workspace_id(params: &Value) -> Result<WorkspaceId, SeiError> {
         .ok_or_else(|| error(ErrorCode::InvalidParams, "workspace_id is required"))
 }
 
+/// Delegate one Codex turn to a new Session of the project's coordinator.
+async fn exec(shared: &Shared, params: &Value, key: Option<String>) -> Result<Value, SeiError> {
+    let key = key.ok_or_else(|| {
+        error(
+            ErrorCode::InvalidParams,
+            "session.exec needs an idempotency key",
+        )
+    })?;
+    let prompt = params["prompt"]
+        .as_str()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| error(ErrorCode::InvalidParams, "prompt is required"))?;
+    let title: String = prompt.chars().take(60).collect();
+    let workspace = match params["workspace_id"].as_str() {
+        Some(_) => shared.store.workspace(workspace_id(params)?).await?,
+        // The project's own checkout, the default local isolation.
+        None => {
+            shared
+                .workspaces
+                .create(
+                    &StoreCaller::Host,
+                    project_id(params)?,
+                    Some(title.clone()),
+                    CheckoutKind::LocalCheckout,
+                    None,
+                    Vec::new(),
+                    format!("{key}/workspace"),
+                )
+                .await?
+                .workspace
+        }
+    };
+    let session = shared
+        .store
+        .delegate_session(
+            &StoreCaller::Host,
+            &SessionDelegation {
+                idempotency_key: key,
+                workspace_id: workspace.workspace_id,
+                title,
+                provider: "codex".into(),
+            },
+        )
+        .await?;
+    let mut result = json!({ "session": session, "workspace_id": workspace.workspace_id });
+    if !session.fresh {
+        // A retry never runs the turn again; the original outcome is reported where it ran.
+        return Ok(result);
+    }
+    let pass_env: Vec<&str> = params["pass_env"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let activity = json!({
+        "cwd": workspace.root_path, "prompt": prompt, "pass_env": pass_env,
+        "run_marker": session.physical_session_id,
+    });
+    let report = crate::worker::run(activity, &shared.workers).await;
+    let outcome = report
+        .as_ref()
+        .map(|r| r["outcome"].clone())
+        .unwrap_or(Value::Null);
+    let completed = outcome["end"]["status"] == "completed";
+    shared
+        .store
+        .finish_session(
+            &session,
+            outcome["thread_id"].as_str().map(str::to_owned),
+            completed,
+        )
+        .await?;
+    report?;
+    result["outcome"] = outcome;
+    Ok(result)
+}
+
 fn project_id(params: &Value) -> Result<ProjectId, SeiError> {
     params["project_id"]
         .as_str()
@@ -435,6 +531,21 @@ fn error(code: ErrorCode, message: &str) -> SeiError {
         message: message.into(),
         retryable: code == ErrorCode::DaemonShuttingDown,
         details: None,
+    }
+}
+
+/// Resolves when the peer closes the connection. Clients wait for each reply, so any data
+/// arriving meanwhile is a protocol error and also ends the call.
+async fn closed(stream: &UnixStream) {
+    let mut probe = [0u8; 1];
+    loop {
+        if stream.readable().await.is_err() {
+            return;
+        }
+        match stream.try_read(&mut probe) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            _ => return,
+        }
     }
 }
 

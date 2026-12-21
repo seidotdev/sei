@@ -1,5 +1,9 @@
-//! The execution plane: managed checkouts on disk and the repository hooks and services that
-//! run in them. It never touches the store.
+//! The execution plane: managed checkouts on disk, the repository hooks and services that run
+//! in them, and the vendor harnesses that do the work. It never touches the store.
 pub mod checkout;
+pub mod harness;
 pub mod hooks;
+pub mod link;
 pub mod loss;
+pub mod policy;
+pub mod process;

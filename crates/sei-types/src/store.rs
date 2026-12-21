@@ -557,6 +557,46 @@ pub struct WorkspaceView {
     pub owners: u64,
 }
 
+/// A turn delegated to a fresh Session under the project's coordinator.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionDelegation {
+    pub idempotency_key: String,
+    pub workspace_id: crate::id::WorkspaceId,
+    pub title: String,
+    /// Harness ID, such as `codex`.
+    pub provider: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegatedSession {
+    pub session_id: AgentId,
+    pub physical_session_id: crate::id::PhysicalSessionId,
+    pub coordinator_id: AgentId,
+    pub workspace_id: crate::id::WorkspaceId,
+    /// `false` when the key replays an earlier delegation, whose turn is never run again.
+    pub fresh: bool,
+    /// The Session's current status.
+    pub status: String,
+}
+
+/// Delegated Sessions and their vendor sessions.
+pub trait SessionStore {
+    /// Create the Session and its first vendor session in one transaction. The same key
+    /// returns the original Session with `fresh = false`, across restarts.
+    async fn delegate_session(
+        &self,
+        caller: &StoreCaller,
+        request: &SessionDelegation,
+    ) -> StoreResult<DelegatedSession>;
+    /// Record how the vendor session ended and the vendor's own thread ID for resuming it.
+    async fn finish_session(
+        &self,
+        session: &DelegatedSession,
+        native_thread_id: Option<String>,
+        succeeded: bool,
+    ) -> StoreResult<()>;
+}
+
 /// Workspaces and the checkouts they use.
 pub trait WorkspaceStore {
     /// The workspace an earlier call with this key created, if any. Different parameters

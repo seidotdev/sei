@@ -12,6 +12,7 @@ mod project;
 mod purge;
 mod replay;
 mod retry;
+mod session;
 mod workspaces;
 pub use retry::{ClosedAttempt, JournalRecord, RetryBilling, RetryEvidenceSource};
 mod repos;

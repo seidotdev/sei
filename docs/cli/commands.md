@@ -104,6 +104,6 @@ Use `sei tasks create --kind goal --from-task <task-id>` with a standalone root 
 
 | Command | Description |
 |---|---|
-| `sei exec [--bot <slug>] "<prompt>"` | Run a one-shot task or verification loop through a Bot (defaults to the current project's Project Coordinator, or `@sei` outside a project; supports `--ephemeral` for memory-only read-only questions) |
+| `sei exec --project <project-id> [--pass-env <NAME>] "<prompt>"` | Delegate one Codex turn to a new Session of the project's coordinator, in the project's own checkout, or in a workspace with `--workspace <id>`. Prints the Session, Codex's thread and turn IDs, its final message, and the files `git status` shows it changed. Codex sees a minimal environment plus the variables you name with `--pass-env`, such as the credential its own configuration uses. Exits `3` when Codex asks for something you have not authorized, since nobody can approve it from here, and `130` when cancelled. When the command started the daemon, it returns only after that daemon has exited. Choosing a Bot with `--bot`, defaulting to the current directory's project, and `--ephemeral` are planned |
 | `sei acp` | Expose Sei over the Agent Client Protocol (ACP) for compatible editors and tools |
 | `sei mcp` | Expose explicitly allowlisted Bot capabilities over local stdio or owner-only socket with per-client capability tokens, budget limits, data-destination checks, and draft backlog-task proposals (returns a stable task ID immediately; strict conflict rejection on same-key different-params) *(planned)* |

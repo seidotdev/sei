@@ -36,8 +36,10 @@ pub fn inspect(wt: &Path, branch: &str) -> Loss {
     loss
 }
 
-fn fill(loss: &mut Loss, wt: &Path, branch: &str) -> std::io::Result<()> {
+/// Changed, staged and untracked paths in `wt`, as `git status` reports them.
+pub fn uncommitted(wt: &Path) -> std::io::Result<Vec<String>> {
     // Version 2 starts every line with its kind, so trimmed output keeps each path intact.
+    let mut paths = Vec::new();
     let status = git(
         wt,
         &[
@@ -54,9 +56,13 @@ fn fill(loss: &mut Loss, wt: &Path, branch: &str) -> std::io::Result<()> {
             Some(b'u') => 11,
             _ => 2,
         };
-        loss.uncommitted
-            .push(line.splitn(fields, ' ').last().unwrap_or(line).to_owned());
+        paths.push(line.splitn(fields, ' ').last().unwrap_or(line).to_owned());
     }
+    Ok(paths)
+}
+
+fn fill(loss: &mut Loss, wt: &Path, branch: &str) -> std::io::Result<()> {
+    loss.uncommitted = uncommitted(wt)?;
     // `ls-files -v` marks assume-unchanged with a lower-case tag and skip-worktree with `S`.
     for line in git(wt, &["ls-files", "-v"])?.lines() {
         if let Some((tag, file)) = line.split_once(' ')
