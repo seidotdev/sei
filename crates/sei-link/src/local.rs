@@ -72,6 +72,16 @@ impl Connection {
     }
 
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, LinkError> {
+        self.call_keyed(method, params, None).await
+    }
+
+    /// Send a write with a stable key. A retry after a lost reply reuses the same key.
+    pub async fn call_keyed(
+        &mut self,
+        method: &str,
+        params: Value,
+        idempotency_key: Option<String>,
+    ) -> Result<Value, LinkError> {
         self.next += 1;
         let id = self.next.to_string();
         frame::write(
@@ -79,7 +89,7 @@ impl Connection {
             &Envelope::Request {
                 id: id.clone(),
                 method: method.into(),
-                idempotency_key: None,
+                idempotency_key,
                 traceparent: None,
                 params,
             },

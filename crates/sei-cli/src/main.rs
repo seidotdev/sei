@@ -28,6 +28,19 @@ enum Command_ {
         #[command(subcommand)]
         action: Daemon,
     },
+    /// Register and inspect projects.
+    Project {
+        #[command(subcommand)]
+        action: Project,
+    },
+}
+
+#[derive(Subcommand)]
+enum Project {
+    /// Register a folder or repository and create its Project Coordinator.
+    Add { path: PathBuf },
+    /// Show a project and the repository configuration waiting for approval.
+    Inspect { project_id: String },
 }
 
 #[derive(Subcommand)]
@@ -57,7 +70,7 @@ fn main() -> ExitCode {
         println!("sei {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    let Some(Command_::Daemon { action }) = cli.command else {
+    let Some(command) = cli.command else {
         eprintln!("error: no command given; see `sei --help`");
         return ExitCode::from(2);
     };
@@ -70,6 +83,10 @@ fn main() -> ExitCode {
     };
     let runtime = tokio::runtime::Runtime::new().expect("start the async runtime");
     let result = runtime.block_on(async {
+        let action = match command {
+            Command_::Daemon { action } => action,
+            Command_::Project { action } => return project(&home, action).await.map_err(fail),
+        };
         match action {
             Daemon::Run { explicit } => {
                 // Detach from the launching terminal's session.
@@ -149,4 +166,44 @@ async fn status(home: &Path) -> Result<(), LinkError> {
     let status = connection.call("daemon.status", json!({})).await?;
     println!("Sei daemon running: {status}");
     Ok(())
+}
+
+async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
+    let (method, params, key) = match action {
+        Project::Add { path } => {
+            let path =
+                std::path::absolute(&path).map_err(|e| LinkError::Unreachable(e.to_string()))?;
+            // One key per invocation, so the retry below cannot register twice.
+            let key = format!("cli_{}_{}", std::process::id(), now_nanos());
+            ("project.register", json!({ "path": path }), Some(key))
+        }
+        Project::Inspect { project_id } => {
+            ("project.inspect", json!({ "project_id": project_id }), None)
+        }
+    };
+    let mut retried = false;
+    let result = loop {
+        let mut connection = local::connect(home, true, Some(&launch))
+            .await?
+            .expect("started");
+        match connection
+            .call_keyed(method, params.clone(), key.clone())
+            .await
+        {
+            Err(LinkError::Unreachable(_)) if key.is_some() && !retried => retried = true,
+            other => break other?,
+        }
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&result).unwrap_or_default()
+    );
+    Ok(())
+}
+
+fn now_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default()
 }

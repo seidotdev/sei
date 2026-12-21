@@ -46,6 +46,17 @@ sei --home ~/.sei-work daemon status
 | `sei space export <file>` | Save an encrypted copy. Possession of the file does not authorize a takeover. |
 | `sei space import <file>` | Stage a copy in isolation. Check which [recovery options](../guide/security.md#restoring-or-copying-a-space) are available before proceeding. |
 
+## Projects
+
+A new Space already has its built-in coordinator, `@sei`. Adding a project also creates that project's own coordinator, which uses no process until it has work.
+
+| Command | Description |
+|---|---|
+| `sei project add <path>` | Register a repository, a subfolder of one, or a plain folder, and create its Project Coordinator. Running it again for a registered source reports the existing project. |
+| `sei project inspect <project-id>` | Show each repository file that can run code or extend an agent (`sei.json`, `.sei/`, `.mcp.json`, `.claude/`, `.cursor/mcp.json`), what it would enable, and whether you have approved it |
+
+Repository configuration stays disabled until you approve its exact content on this machine. Any change to those files, or to the project's identity, needs a new approval. Sei records approvals in your Space directory and never writes them into the repository.
+
 ## Agents
 
 | Command | Description |

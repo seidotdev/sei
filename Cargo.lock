@@ -738,7 +738,10 @@ dependencies = [
  "sei-link",
  "sei-store",
  "sei-types",
+ "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
  "ulid",
 ]
@@ -773,6 +776,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "time",
+ "ulid",
  "zstd",
 ]
 

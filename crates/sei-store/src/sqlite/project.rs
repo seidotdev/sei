@@ -1,0 +1,269 @@
+//! Space initialization and project registration.
+use super::{Result, StoreError, StorePool, authorization};
+use rusqlite::{OptionalExtension, Transaction};
+use sei_types::{
+    id::{AgentId, HostId, ProjectHostId, ProjectId},
+    sanitize::canonical_content_sha256,
+    schema::{GrantTarget, Permission},
+    store::{
+        ProjectRegistration, ProjectStore, RegisteredProject, SpaceInit, StoreCaller, StoreResult,
+    },
+};
+use serde_json::json;
+
+const METHOD: &str = "project.register";
+const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+
+fn new_id<T: std::str::FromStr>(prefix: &str) -> T {
+    format!("{prefix}{}", ulid::Ulid::generate())
+        .parse()
+        .unwrap_or_else(|_| unreachable!("a fresh ULID always parses"))
+}
+
+fn root_segment(tx: &Transaction<'_>) -> Result<i64> {
+    let segment: i64 = tx.query_row(
+        &format!("INSERT INTO segments(segment_uuid,created_at) VALUES(lower(hex(randomblob(16))),{NOW}) RETURNING segment_id"),
+        [],
+        |r| r.get(0),
+    )?;
+    tx.execute("INSERT INTO segment_paths VALUES(?1,?1,NULL)", [segment])?;
+    Ok(segment)
+}
+
+fn ensure_space(tx: &Transaction<'_>) -> Result<SpaceInit> {
+    let coordinator: Option<String> = tx
+        .query_row(
+            "SELECT id FROM agents WHERE bot_role='space_coordinator'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let coordinator_id = match coordinator {
+        Some(id) => id.parse().map_err(|_| StoreError::Reconcile)?,
+        None => {
+            let id: AgentId = new_id("agt_");
+            let head = root_segment(tx)?;
+            tx.execute(
+                &format!("INSERT INTO agents(id,kind,bot_role,head_segment_id,slug,title,model_config_json,created_at,updated_at)
+                 VALUES(?,'bot','space_coordinator',?,'sei','Sei','{{}}',{NOW},{NOW})"),
+                (id.to_string(), head),
+            )?;
+            id
+        }
+    };
+    let host: Option<String> = tx
+        .query_row(
+            "SELECT id FROM hosts WHERE kind='local' AND deleted_at IS NULL ORDER BY created_at LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let host_id = match host {
+        Some(id) => id.parse().map_err(|_| StoreError::Reconcile)?,
+        None => {
+            let id: HostId = new_id("hst_");
+            tx.execute(
+                &format!("INSERT INTO hosts(id,name,kind,status,active_transport,created_at) VALUES(?,'local','local','online','local',{NOW})"),
+                [id.to_string()],
+            )?;
+            id
+        }
+    };
+    Ok(SpaceInit {
+        coordinator_id,
+        host_id,
+    })
+}
+
+/// `<project-slug>`, then `-coord` and a number until no Agent holds it. `sei` stays with `@sei`.
+fn coordinator_slug(tx: &Transaction<'_>, title: &str) -> Result<String> {
+    let mut base = String::new();
+    for c in title.trim().to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            base.push(c);
+        } else if !base.ends_with('-') && !base.is_empty() {
+            base.push('-');
+        }
+    }
+    let base = match base.trim_end_matches('-') {
+        "" => "project",
+        b => b,
+    };
+    let mut taken = tx.prepare("SELECT EXISTS(SELECT 1 FROM agents WHERE slug=?)")?;
+    for n in 0.. {
+        let slug = match n {
+            0 => base.to_owned(),
+            1 => format!("{base}-coord"),
+            n => format!("{base}-coord-{n}"),
+        };
+        if slug != "sei" && !taken.query_row([&slug], |r| r.get::<_, bool>(0))? {
+            return Ok(slug);
+        }
+    }
+    unreachable!()
+}
+
+fn load(tx: &rusqlite::Connection, id: &str) -> Result<RegisteredProject> {
+    tx.query_row(
+        "SELECT p.id,a.id,a.slug,p.canonical_key,ph.root_path FROM projects p
+         JOIN agents a ON a.project_id=p.id AND a.bot_role='project_coordinator'
+         JOIN project_hosts ph ON ph.project_id=p.id
+         JOIN hosts h ON h.id=ph.host_id AND h.kind='local'
+         WHERE p.id=? AND p.deleted_at IS NULL",
+        [id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+            ))
+        },
+    )
+    .optional()?
+    .ok_or(StoreError::Conflict)
+    .and_then(|(p, a, coordinator_slug, canonical_key, root_path)| {
+        Ok(RegisteredProject {
+            project_id: p.parse().map_err(|_| StoreError::Reconcile)?,
+            coordinator_id: a.parse().map_err(|_| StoreError::Reconcile)?,
+            coordinator_slug,
+            canonical_key,
+            root_path,
+        })
+    })
+}
+
+fn register(
+    tx: &Transaction<'_>,
+    caller: &StoreCaller,
+    req: &ProjectRegistration,
+) -> Result<RegisteredProject> {
+    let caller_key = match caller {
+        StoreCaller::Host => "host".to_owned(),
+        StoreCaller::Device { id, member_id } => {
+            let auth = authorization::device_authority(tx, *id, member_id)?;
+            auth.require(Permission::WorkspaceManage, GrantTarget::Space(auth.space))?;
+            id.to_string()
+        }
+    };
+    let title = req.title.trim();
+    if req.idempotency_key.trim().is_empty()
+        || req.canonical_key.trim().is_empty()
+        || title.is_empty()
+        || !std::path::Path::new(&req.root_path).is_absolute()
+    {
+        return Err(StoreError::InvalidEvent);
+    }
+    let digest = canonical_content_sha256(&json!({
+        "canonical_key": req.canonical_key, "kind": req.kind, "title": title, "root_path": req.root_path,
+    }))?;
+    let prior: Option<(String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT method,payload_sha256,response_json FROM rpc_idempotency_receipts
+             WHERE kind='rpc' AND caller_key=? AND idempotency_key=? AND julianday(expires_at)>julianday('now')",
+            (&caller_key, &req.idempotency_key),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((method, hash, json)) = prior {
+        if method != METHOD || hash != digest {
+            return Err(StoreError::KeyConflict);
+        }
+        let original: RegisteredProject =
+            serde_json::from_str(json.as_deref().ok_or(StoreError::Reconcile)?)
+                .map_err(|_| StoreError::Reconcile)?;
+        // The receipt names the project; its current state is read fresh.
+        return load(tx, &original.project_id.to_string());
+    }
+    let space = ensure_space(tx)?;
+    let project: ProjectId = new_id("prj_");
+    let inserted = tx.execute(
+        &format!(
+            "INSERT INTO projects(id,canonical_key,kind,title,created_at,updated_at)
+         VALUES(?,?,?,?,{NOW},{NOW}) ON CONFLICT(canonical_key) DO NOTHING"
+        ),
+        (
+            project.to_string(),
+            &req.canonical_key,
+            serde_json::to_value(req.kind)?.as_str(),
+            title,
+        ),
+    )?;
+    if inserted != 1 {
+        // Another key already registered this source.
+        let existing: String = tx.query_row(
+            "SELECT id FROM projects WHERE canonical_key=?",
+            [&req.canonical_key],
+            |r| r.get(0),
+        )?;
+        return Err(StoreError::AlreadyRegistered(existing));
+    }
+    let coordinator: AgentId = new_id("agt_");
+    let head = root_segment(tx)?;
+    tx.execute(
+        &format!("INSERT INTO agents(id,kind,project_id,bot_role,head_segment_id,slug,title,model_config_json,created_at,updated_at)
+         VALUES(?,'bot',?,'project_coordinator',?,?,?,'{{}}',{NOW},{NOW})"),
+        (
+            coordinator.to_string(),
+            project.to_string(),
+            head,
+            coordinator_slug(tx, title)?,
+            title,
+        ),
+    )?;
+    let host_row: ProjectHostId = new_id("phs_");
+    tx.execute(
+        &format!("INSERT INTO project_hosts(id,project_id,host_id,root_path,updated_at) VALUES(?,?,?,?,{NOW})"),
+        (
+            host_row.to_string(),
+            project.to_string(),
+            space.host_id.to_string(),
+            &req.root_path,
+        ),
+    )?;
+    let registered = load(tx, &project.to_string())?;
+    tx.execute(
+        "INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json,expires_at)
+         VALUES('rpc',?,?,?,?,'completed',?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day'))
+         ON CONFLICT(kind,caller_key,idempotency_key) DO UPDATE SET method=excluded.method,
+           payload_sha256=excluded.payload_sha256,response_json=excluded.response_json,expires_at=excluded.expires_at",
+        (
+            &caller_key,
+            &req.idempotency_key,
+            METHOD,
+            &digest,
+            serde_json::to_string(&registered)?,
+        ),
+    )?;
+    Ok(registered)
+}
+
+impl ProjectStore for StorePool {
+    async fn init_space(&self) -> StoreResult<SpaceInit> {
+        let writer = self.writer.clone();
+        blocking::unblock(move || writer.transaction(None, ensure_space))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn register_project(
+        &self,
+        caller: &StoreCaller,
+        request: &ProjectRegistration,
+    ) -> StoreResult<RegisteredProject> {
+        let (writer, caller, request) = (self.writer.clone(), caller.clone(), request.clone());
+        blocking::unblock(move || {
+            writer.transaction(None, move |tx| register(tx, &caller, &request))
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    async fn project(&self, id: ProjectId) -> StoreResult<RegisteredProject> {
+        let pool = self.clone();
+        blocking::unblock(move || pool.read(|db| load(db, &id.to_string())))
+            .await
+            .map_err(Into::into)
+    }
+}

@@ -1,10 +1,12 @@
 //! One daemon per Space directory: it holds the store's single-writer lock, publishes the
 //! local endpoint and stays up while any keep-alive condition holds.
 use sei_link::{frame, local::PROTOCOL_VERSION, uds};
-use sei_store::sqlite::StorePool;
+use sei_store::{ProjectStore, sqlite::StorePool};
 use sei_types::{
     envelope::{Envelope, Flag, Reply},
     error::{ErrorCode, SeiError},
+    id::{HostId, ProjectId},
+    store::{ProjectRegistration, StoreCaller},
 };
 use serde_json::{Value, json};
 use std::{
@@ -26,6 +28,8 @@ pub enum DaemonError {
     /// Another daemon already serves this Space.
     Incumbent,
     Store(sei_store::sqlite::StoreError),
+    /// Space initialization failed after the store opened.
+    Init(SeiError),
     Io(io::Error),
 }
 
@@ -34,6 +38,7 @@ impl std::fmt::Display for DaemonError {
         match self {
             Self::Incumbent => f.write_str("another Sei daemon already serves this Space"),
             Self::Store(e) => write!(f, "{e}"),
+            Self::Init(e) => write!(f, "{}", e.message),
             Self::Io(e) => write!(f, "{e}"),
         }
     }
@@ -43,6 +48,7 @@ impl DaemonError {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Store(e) => e.code().exit_code(),
+            Self::Init(e) => e.code.exit_code(),
             Self::Incumbent | Self::Io(_) => 1,
         }
     }
@@ -63,6 +69,11 @@ struct Shared {
     changed: Notify,
     generation: String,
     home: Value,
+    path: std::path::PathBuf,
+    store: StorePool,
+    host: HostId,
+    /// Serializes read-modify-write of the approval file.
+    trust: tokio::sync::Mutex<()>,
 }
 
 impl Shared {
@@ -78,6 +89,8 @@ pub async fn run(home: &Path, explicit: bool) -> Result<(), DaemonError> {
         sei_store::sqlite::StoreError::WriterActive => DaemonError::Incumbent,
         e => DaemonError::Store(e),
     })?;
+    // Every Space has its `@sei` from the start.
+    let space = store.init_space().await.map_err(DaemonError::Init)?;
     let home = home.canonicalize().map_err(DaemonError::Io)?;
     let listener = match uds::publish(&home) {
         Ok(listener) => listener,
@@ -95,6 +108,10 @@ pub async fn run(home: &Path, explicit: bool) -> Result<(), DaemonError> {
         changed: Notify::new(),
         generation: ulid::Ulid::generate().to_string(),
         home: json!({ "dev": meta.dev(), "ino": meta.ino() }),
+        path: home.clone(),
+        store: store.clone(),
+        host: space.host_id,
+        trust: tokio::sync::Mutex::new(()),
     });
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(DaemonError::Io)?;
@@ -179,10 +196,14 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
         return;
     }
     while let Ok(Some(Envelope::Request {
-        id, method, params, ..
+        id,
+        method,
+        params,
+        idempotency_key,
+        ..
     })) = frame::read(&mut stream).await
     {
-        let result = handle(&shared, &method, &params);
+        let result = handle(&shared, &method, &params, idempotency_key).await;
         let stop = method == "daemon.stop" && result.is_ok();
         if reply(&mut stream, id, result).await.is_err() {
             return;
@@ -202,7 +223,12 @@ impl Drop for Departure {
     }
 }
 
-fn handle(shared: &Shared, method: &str, params: &Value) -> Result<Value, SeiError> {
+async fn handle(
+    shared: &Shared,
+    method: &str,
+    params: &Value,
+    key: Option<String>,
+) -> Result<Value, SeiError> {
     // Explicit start and stop apply only to the launch the caller observed.
     let current = || params["generation"].as_str() == Some(shared.generation.as_str());
     match method {
@@ -223,8 +249,87 @@ fn handle(shared: &Shared, method: &str, params: &Value) -> Result<Value, SeiErr
             ErrorCode::Conflict,
             "the daemon was restarted; check its status again",
         )),
+        "project.register" => {
+            let path = params["path"]
+                .as_str()
+                .ok_or_else(|| error(ErrorCode::InvalidParams, "path is required"))?;
+            let (path, host) = (std::path::PathBuf::from(path), shared.host);
+            let identity =
+                tokio::task::spawn_blocking(move || crate::project::identify(&path, host))
+                    .await
+                    .map_err(internal)?
+                    .map_err(|e| error(ErrorCode::InvalidParams, &e.to_string()))?;
+            let request = ProjectRegistration {
+                // Without a key the call cannot be retried safely; it still registers once.
+                idempotency_key: key.unwrap_or_else(|| ulid::Ulid::generate().to_string()),
+                canonical_key: identity.canonical_key,
+                kind: identity.kind,
+                title: identity.title,
+                root_path: identity.root_path,
+            };
+            let project = shared
+                .store
+                .register_project(&StoreCaller::Host, &request)
+                .await?;
+            Ok(serde_json::to_value(project).map_err(internal)?)
+        }
+        "project.inspect" => {
+            let project = shared.store.project(project_id(params)?).await?;
+            let path = shared.path.clone();
+            let root = std::path::PathBuf::from(&project.root_path);
+            let (review, approved) = tokio::task::spawn_blocking(move || {
+                Ok::<_, io::Error>((
+                    crate::trust::review(&root)?,
+                    crate::trust::approved(&path, &project)?.is_some(),
+                ))
+            })
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
+            Ok(json!({ "config": review, "config_approved": approved }))
+        }
+        "project.approve_config" => {
+            let project = shared.store.project(project_id(params)?).await?;
+            let reviewed = params["config_sha256"]
+                .as_str()
+                .ok_or_else(|| error(ErrorCode::InvalidParams, "config_sha256 is required"))?
+                .to_owned();
+            let _serial = shared.trust.lock().await;
+            let path = shared.path.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                crate::trust::approve(&path, &project, &reviewed)
+            })
+            .await
+            .map_err(internal)?;
+            match outcome {
+                Ok(review) => Ok(json!({ "config": review, "config_approved": true })),
+                Err(crate::trust::TrustError::Changed(review)) => Err(SeiError {
+                    details: Some(json!({ "config": review })),
+                    ..error(
+                        ErrorCode::Conflict,
+                        "the configuration changed; review it again",
+                    )
+                }),
+                Err(crate::trust::TrustError::SelfGranting) => Err(error(
+                    ErrorCode::ScopeForbidden,
+                    "the Space directory is inside this project; a repository cannot approve itself",
+                )),
+                Err(crate::trust::TrustError::Io(e)) => Err(internal(e)),
+            }
+        }
         _ => Err(error(ErrorCode::InvalidParams, "unknown method")),
     }
+}
+
+fn project_id(params: &Value) -> Result<ProjectId, SeiError> {
+    params["project_id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| error(ErrorCode::InvalidParams, "project_id is required"))
+}
+
+fn internal(e: impl std::fmt::Display) -> SeiError {
+    error(ErrorCode::Internal, &e.to_string())
 }
 
 fn error(code: ErrorCode, message: &str) -> SeiError {

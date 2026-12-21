@@ -465,6 +465,47 @@ pub trait PurgeStore {
     async fn collect_purges(&self) -> StoreResult<bool>;
 }
 
+/// The Space's built-in Coordinator and its local host, created once at initialization.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceInit {
+    pub coordinator_id: AgentId,
+    pub host_id: crate::id::HostId,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProjectRegistration {
+    pub idempotency_key: String,
+    /// `git:<host/path>`, optionally with `#subdir:<rel>`, or `dir:<host>:<hash>`.
+    pub canonical_key: String,
+    pub kind: crate::schema::ProjectKind,
+    pub title: String,
+    /// Absolute root on the local host.
+    pub root_path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredProject {
+    pub project_id: crate::id::ProjectId,
+    pub coordinator_id: AgentId,
+    pub coordinator_slug: String,
+    pub canonical_key: String,
+    pub root_path: String,
+}
+
+/// Space initialization and project registration.
+pub trait ProjectStore {
+    /// Create `@sei` and the local host on first use. Later calls return the same records.
+    async fn init_space(&self) -> StoreResult<SpaceInit>;
+    /// Create the project and its one Project Coordinator in a single transaction. A retry with
+    /// the same key returns the original result, across restarts; different parameters conflict.
+    async fn register_project(
+        &self,
+        caller: &StoreCaller,
+        request: &ProjectRegistration,
+    ) -> StoreResult<RegisteredProject>;
+    async fn project(&self, id: crate::id::ProjectId) -> StoreResult<RegisteredProject>;
+}
+
 /// Optional daily Markdown copy of a Bot's diary.
 pub trait MirrorStore {
     /// Rebuild one calendar day in the user's IANA time zone, such as `Europe/Paris`.

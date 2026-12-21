@@ -8,6 +8,7 @@ mod group_commit;
 mod maintenance;
 mod migrate;
 mod mirror;
+mod project;
 mod purge;
 mod replay;
 mod retry;
@@ -54,6 +55,8 @@ pub enum StoreError {
     SealedEvent,
     #[error("the purge scope changed after review; confirm the new scope")]
     ScopeChanged,
+    #[error("this source is already registered as {0}")]
+    AlreadyRegistered(String),
     #[error("invalid event record")]
     InvalidEvent,
     #[error(transparent)]
@@ -80,7 +83,10 @@ impl StoreError {
             Self::Revoked => ErrorCode::DeviceRevoked,
             Self::Forbidden => ErrorCode::ScopeForbidden,
             Self::Reconcile | Self::SealedHistoryUnavailable => ErrorCode::ResyncRequired,
-            Self::Conflict | Self::ReadChanged | Self::ScopeChanged => ErrorCode::Conflict,
+            Self::Conflict
+            | Self::ReadChanged
+            | Self::ScopeChanged
+            | Self::AlreadyRegistered(_) => ErrorCode::Conflict,
             Self::KeyConflict => ErrorCode::ConflictIdempotency,
             Self::NewerSchema => ErrorCode::SchemaReadOnly,
             Self::Unknown => ErrorCode::StorageOutcomeUnknown,
