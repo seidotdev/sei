@@ -285,7 +285,7 @@ async fn handle(
             })
             .await
             .map_err(internal)?
-            .map_err(internal)?;
+            .map_err(refusal)?;
             Ok(json!({ "config": review, "config_approved": approved }))
         }
         "project.approve_config" => {
@@ -314,7 +314,7 @@ async fn handle(
                     ErrorCode::ScopeForbidden,
                     "the Space directory is inside this project; a repository cannot approve itself",
                 )),
-                Err(crate::trust::TrustError::Io(e)) => Err(internal(e)),
+                Err(crate::trust::TrustError::Io(e)) => Err(refusal(e)),
             }
         }
         _ => Err(error(ErrorCode::InvalidParams, "unknown method")),
@@ -326,6 +326,14 @@ fn project_id(params: &Value) -> Result<ProjectId, SeiError> {
         .as_str()
         .and_then(|id| id.parse().ok())
         .ok_or_else(|| error(ErrorCode::InvalidParams, "project_id is required"))
+}
+
+/// A repository the review refuses to read is the caller's problem to fix, not a daemon fault.
+fn refusal(e: io::Error) -> SeiError {
+    match e.kind() {
+        io::ErrorKind::PermissionDenied => error(ErrorCode::ScopeForbidden, &e.to_string()),
+        _ => internal(e),
+    }
 }
 
 fn internal(e: impl std::fmt::Display) -> SeiError {

@@ -76,7 +76,8 @@ fn untrusted_repo_blocks_sei_json_hooks_services_tasks_until_approved() {
         Err(TrustError::Changed(_))
     ));
     trust::approve(&home, &demo, &review.config_sha256).unwrap();
-    assert_eq!(trust::approved(&home, &demo).unwrap(), Some(review.clone()));
+    let approved = trust::approved(&home, &demo).unwrap().unwrap();
+    assert_eq!(approved.review(), &review);
     assert!(
         trust::approved(&home, &project(&root, "git:h/a/other"))
             .unwrap()
@@ -112,18 +113,6 @@ fn untrusted_repo_blocks_sei_json_hooks_services_tasks_until_approved() {
     fs::write(root.join(".claude/skills/lint/extra.md"), "more").unwrap();
     assert!(trust::approved(&home, &demo).unwrap().is_none());
 
-    // Content behind a link is pinned too, and a link cycle ends the walk.
-    let outside = dir.path().join("shared-skills");
-    fs::create_dir_all(&outside).unwrap();
-    fs::write(outside.join("SKILL.md"), "v1").unwrap();
-    std::os::unix::fs::symlink(&outside, root.join(".sei")).unwrap();
-    std::os::unix::fs::symlink(&outside, outside.join("loop")).unwrap();
-    let linked = trust::review(&root).unwrap();
-    trust::approve(&home, &demo, &linked.config_sha256).unwrap();
-    assert!(trust::approved(&home, &demo).unwrap().is_some());
-    fs::write(outside.join("SKILL.md"), "v2").unwrap();
-    assert!(trust::approved(&home, &demo).unwrap().is_none());
-
     // A repository cannot approve itself by holding the Space directory and its approval file.
     let inside = root.join(".sei-home");
     fs::create_dir_all(&inside).unwrap();
@@ -138,4 +127,77 @@ fn untrusted_repo_blocks_sei_json_hooks_services_tasks_until_approved() {
         Err(TrustError::SelfGranting)
     ));
     assert!(trust::approved(&inside, &demo).unwrap().is_none());
+}
+
+fn refused(root: &Path) -> String {
+    let e = trust::review(root).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+    e.to_string()
+}
+
+#[test]
+fn review_stays_inside_the_project_and_fails_closed() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, root) = (dir.path().join("space"), dir.path().join("repo"));
+    let outside = dir.path().join("outside");
+    for d in [
+        &home,
+        &outside,
+        &root.join(".agents/skills/a"),
+        &root.join(".agents/other/a"),
+        &root.join(".claude"),
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(outside.join("SKILL.md"), "secret").unwrap();
+    fs::write(root.join(".agents/skills/a/SKILL.md"), "v1").unwrap();
+    fs::write(root.join(".agents/other/a/SKILL.md"), "v1").unwrap();
+    let demo = project(&root, "git:h/a/demo");
+
+    // A link inside the project is followed and pinned by its text and its content.
+    symlink("../.agents/skills", root.join(".claude/skills")).unwrap();
+    symlink("..", root.join(".agents/skills/a/up")).unwrap();
+    let review = trust::review(&root).unwrap();
+    assert!(
+        review
+            .sources
+            .iter()
+            .any(|s| s.path == ".claude/skills/a/SKILL.md")
+    );
+    trust::approve(&home, &demo, &review.config_sha256).unwrap();
+    let approved = trust::approved(&home, &demo).unwrap().unwrap();
+    fs::write(root.join(".agents/skills/a/SKILL.md"), "v2").unwrap();
+    assert!(trust::approved(&home, &demo).unwrap().is_none());
+    // The approved bytes stay as checked even after the file on disk changes.
+    assert_eq!(approved.file(".claude/skills/a/SKILL.md"), Some(&b"v1"[..]));
+    fs::write(root.join(".agents/skills/a/SKILL.md"), "v1").unwrap();
+    assert!(trust::approved(&home, &demo).unwrap().is_some());
+    // Retargeting to a copy with the same bytes still needs a new approval.
+    fs::remove_file(root.join(".claude/skills")).unwrap();
+    symlink("../.agents/other", root.join(".claude/skills")).unwrap();
+    assert!(trust::approved(&home, &demo).unwrap().is_none());
+
+    // Links that leave the project fail closed, relative or absolute, and so does approval.
+    fs::remove_file(root.join(".claude/skills")).unwrap();
+    symlink("../../outside", root.join(".claude/skills")).unwrap();
+    assert!(refused(&root).contains("outside the project"));
+    assert!(trust::approved(&home, &demo).is_err());
+    fs::remove_file(root.join(".claude/skills")).unwrap();
+    symlink(&outside, root.join(".claude/skills")).unwrap();
+    assert!(refused(&root).contains("outside the project"));
+    fs::remove_file(root.join(".claude/skills")).unwrap();
+
+    // A FIFO would block a plain read; it is refused without opening a reader.
+    nix::unistd::mkfifo(&root.join("sei.json"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+    assert!(refused(&root).contains("not a regular file"));
+    fs::remove_file(root.join("sei.json")).unwrap();
+
+    // Reads are bounded.
+    fs::write(root.join("sei.json"), vec![b' '; (1 << 20) + 1]).unwrap();
+    assert!(refused(&root).contains("too large"));
+    fs::remove_file(root.join("sei.json")).unwrap();
+    symlink("sei.json", root.join(".mcp.json")).unwrap();
+    symlink(".mcp.json", root.join("sei.json")).unwrap();
+    assert!(refused(&root).contains("too many links"));
 }

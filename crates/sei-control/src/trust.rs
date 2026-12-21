@@ -1,15 +1,25 @@
 //! Repository configuration stays disabled until the Owner approves its exact content on this
 //! machine. Approvals live in `$SEI_HOME/trusted-repos.json`, never in the repository.
+use nix::{
+    dir::Dir,
+    errno::Errno,
+    fcntl::{AT_FDCWD, OFlag, openat, readlinkat},
+    sys::stat::{FileStat, Mode, SFlag, fstat},
+};
 use sei_types::store::RegisteredProject;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
+    ffi::{OsStr, OsString},
     fs, io,
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    io::{Read, Write},
+    os::{
+        fd::OwnedFd,
+        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    },
+    path::{Component, Path, PathBuf},
 };
 
 /// Files a repository can use to run code or extend an agent, and what each one can do.
@@ -40,6 +50,25 @@ pub struct Review {
     /// Digest of every source path and content. Approval pins this value.
     pub config_sha256: String,
     pub sources: Vec<Source>,
+    /// The exact bytes behind `config_sha256`, by path.
+    #[serde(skip)]
+    snapshot: BTreeMap<String, Vec<u8>>,
+}
+
+/// Configuration the Owner approved, as read during the check. Only [`approved`] creates one,
+/// and runners take nothing else, so approving and executing stay separate steps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Approved(Review);
+
+impl Approved {
+    pub fn review(&self) -> &Review {
+        &self.0
+    }
+
+    /// The approved bytes of one source. Never reread from disk.
+    pub fn file(&self, path: &str) -> Option<&[u8]> {
+        self.0.snapshot.get(path).map(Vec::as_slice)
+    }
 }
 
 #[derive(Debug)]
@@ -117,84 +146,203 @@ fn grants(path: &str, bytes: &[u8], summary: &str) -> Vec<String> {
     out
 }
 
-fn file_source(rel: &str, prefix: &[u8], bytes: &[u8], summary: &str) -> Source {
-    let mut digest = Sha256::new();
-    digest.update(prefix);
-    digest.update(bytes);
-    Source {
-        path: rel.to_owned(),
-        sha256: format!("{:x}", digest.finalize()),
-        grants: if rel.ends_with(".json") {
-            grants(rel, bytes, summary)
-        } else {
-            vec![summary.to_owned()]
-        },
-    }
+// Limits on what a repository can make the review read. Exceeding one fails closed.
+const MAX_DEPTH: usize = 16;
+const MAX_ENTRIES: usize = 2_000;
+const MAX_LINKS: usize = 8;
+const MAX_FILE: u64 = 1 << 20;
+const MAX_TOTAL: u64 = 8 << 20;
+
+fn refuse(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
 
-/// Collect `path`, shown as `rel`. Links are followed, so content behind a link is pinned too;
-/// `seen` stops a link cycle.
-fn collect(
-    path: &Path,
-    rel: &str,
-    summary: &str,
-    out: &mut Vec<Source>,
-    seen: &mut HashSet<PathBuf>,
-) -> io::Result<()> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let mut prefix = Vec::new();
-    let (path, meta) = if meta.is_symlink() {
-        // Retargeting a link changes the digest even when both targets hold the same bytes.
-        let target = fs::read_link(path)?;
-        prefix.extend_from_slice(b"link\0");
-        prefix.extend_from_slice(target.as_os_str().as_encoded_bytes());
-        prefix.push(0);
-        match path.canonicalize() {
-            Ok(resolved) => {
-                let meta = fs::metadata(&resolved)?;
-                (resolved, meta)
+/// Resolve `.` and `..` without leaving the project root.
+fn normalize(parts: impl IntoIterator<Item = OsString>, shown: &str) -> io::Result<Vec<OsString>> {
+    let mut out: Vec<OsString> = Vec::new();
+    for part in parts {
+        match Path::new(&part).components().next() {
+            Some(Component::Normal(_)) => out.push(part),
+            Some(Component::ParentDir) => {
+                out.pop()
+                    .ok_or_else(|| refuse(format!("{shown} points outside the project")))?;
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                out.push(file_source(rel, &prefix, b"", summary));
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// One read of the repository's configuration, from a handle on the project root.
+struct Walk {
+    root: OwnedFd,
+    root_path: PathBuf,
+    entries: usize,
+    bytes: u64,
+    seen: HashSet<(u64, u64)>,
+    sources: Vec<Source>,
+    snapshot: BTreeMap<String, Vec<u8>>,
+}
+
+impl Walk {
+    /// Open `parts` one component at a time and never follow a link in the kernel. A link is
+    /// resolved by text inside the project, pinned in `links`, and the walk restarts from the
+    /// root, so a path swapped between check and read cannot lead outside the project.
+    fn open(
+        &self,
+        shown: &str,
+        parts: &mut Vec<OsString>,
+        links: &mut Vec<u8>,
+    ) -> io::Result<Option<(OwnedFd, FileStat)>> {
+        let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+        let mut hops = 0;
+        'walk: loop {
+            let mut fd = self.root.try_clone()?;
+            for i in 0..parts.len() {
+                match openat(&fd, parts[i].as_os_str(), flags, Mode::empty()) {
+                    Ok(next) => fd = next,
+                    Err(Errno::ENOENT | Errno::ENOTDIR) => return Ok(None),
+                    Err(Errno::ELOOP) => {
+                        hops += 1;
+                        if hops > MAX_LINKS {
+                            return Err(refuse(format!("{shown} has too many links")));
+                        }
+                        let target = PathBuf::from(readlinkat(&fd, parts[i].as_os_str())?);
+                        links.extend_from_slice(b"link\0");
+                        links.extend_from_slice(
+                            Path::new(&parts[..=i].join(OsStr::new("/")))
+                                .as_os_str()
+                                .as_bytes(),
+                        );
+                        links.push(0);
+                        links.extend_from_slice(target.as_os_str().as_bytes());
+                        links.push(0);
+                        let base: Vec<OsString> = if target.is_absolute() {
+                            let inside = target.strip_prefix(&self.root_path).map_err(|_| {
+                                refuse(format!("{shown} links outside the project"))
+                            })?;
+                            inside.iter().map(OsStr::to_owned).collect()
+                        } else {
+                            parts[..i]
+                                .iter()
+                                .cloned()
+                                .chain(target.iter().map(OsStr::to_owned))
+                                .collect()
+                        };
+                        *parts = normalize(
+                            base.into_iter().chain(parts[i + 1..].iter().cloned()),
+                            shown,
+                        )?;
+                        continue 'walk;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let stat = fstat(&fd)?;
+            return Ok(Some((fd, stat)));
+        }
+    }
+
+    fn collect(
+        &mut self,
+        shown: &str,
+        mut parts: Vec<OsString>,
+        prefix: &[u8],
+        summary: &str,
+        depth: usize,
+    ) -> io::Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(refuse(format!("{shown} is nested too deeply")));
+        }
+        let mut links = prefix.to_vec();
+        let Some((fd, stat)) = self.open(shown, &mut parts, &mut links)? else {
+            return Ok(());
+        };
+        self.entries += 1;
+        if self.entries > MAX_ENTRIES {
+            return Err(refuse(
+                "the repository configuration has too many files".into(),
+            ));
+        }
+        let kind = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
+        if kind == SFlag::S_IFDIR {
+            // A link cycle reaches a directory twice; list it once.
+            #[allow(
+                clippy::unnecessary_cast,
+                reason = "the field types differ by platform"
+            )]
+            if !self.seen.insert((stat.st_dev as u64, stat.st_ino as u64)) {
                 return Ok(());
             }
-            Err(e) => return Err(e),
+            let mut names = Vec::new();
+            for entry in Dir::from_fd(fd)? {
+                let name = OsStr::from_bytes(entry?.file_name().to_bytes()).to_owned();
+                if name != "." && name != ".." {
+                    names.push(name);
+                }
+            }
+            names.sort();
+            for name in names {
+                let child = format!("{shown}/{}", name.to_string_lossy());
+                let mut next = parts.clone();
+                next.push(name);
+                self.collect(&child, next, &links, summary, depth + 1)?;
+            }
+        } else if kind == SFlag::S_IFREG {
+            let mut bytes = Vec::new();
+            fs::File::from(fd)
+                .take(MAX_FILE + 1)
+                .read_to_end(&mut bytes)?;
+            self.bytes += bytes.len() as u64;
+            if bytes.len() as u64 > MAX_FILE || self.bytes > MAX_TOTAL {
+                return Err(refuse(format!("{shown} is too large to review")));
+            }
+            let mut digest = Sha256::new();
+            digest.update(&links);
+            digest.update(&bytes);
+            self.sources.push(Source {
+                path: shown.to_owned(),
+                sha256: format!("{:x}", digest.finalize()),
+                grants: if shown.ends_with(".json") {
+                    grants(shown, &bytes, summary)
+                } else {
+                    vec![summary.to_owned()]
+                },
+            });
+            self.snapshot.insert(shown.to_owned(), bytes);
+        } else {
+            return Err(refuse(format!(
+                "{shown} is not a regular file or directory"
+            )));
         }
-    } else {
-        (path.to_owned(), meta)
-    };
-    if meta.is_dir() {
-        if !prefix.is_empty() {
-            out.push(file_source(rel, &prefix, b"", summary));
-        }
-        if !seen.insert(path.canonicalize()?) {
-            return Ok(());
-        }
-        let mut names: Vec<_> = fs::read_dir(&path)?
-            .map(|e| e.map(|e| e.file_name()))
-            .collect::<io::Result<_>>()?;
-        names.sort();
-        for name in names {
-            let child = format!("{rel}/{}", name.to_string_lossy());
-            collect(&path.join(&name), &child, summary, out, seen)?;
-        }
-    } else {
-        out.push(file_source(rel, &prefix, &fs::read(&path)?, summary));
+        Ok(())
     }
-    Ok(())
 }
 
-/// Read the repository's configuration without changing it.
+/// Read the repository's configuration once, without changing it. The review keeps the bytes it
+/// hashed, so whatever runs later uses exactly what was approved.
 pub fn review(root: &Path) -> io::Result<Review> {
-    let mut sources = Vec::new();
-    let mut seen = HashSet::new();
+    let root_path = root.canonicalize()?;
+    let root = openat(
+        AT_FDCWD,
+        &root_path,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut walk = Walk {
+        root,
+        root_path,
+        entries: 0,
+        bytes: 0,
+        seen: HashSet::new(),
+        sources: Vec::new(),
+        snapshot: BTreeMap::new(),
+    };
     for (rel, summary) in SOURCES {
-        collect(&root.join(rel), rel, summary, &mut sources, &mut seen)?;
+        let parts = Path::new(rel).iter().map(OsStr::to_owned).collect();
+        walk.collect(rel, parts, &[], summary, 0)?;
     }
+    let mut sources = walk.sources;
     sources.sort_by(|a, b| a.path.cmp(&b.path));
     let mut digest = Sha256::new();
     for source in &sources {
@@ -203,6 +351,7 @@ pub fn review(root: &Path) -> io::Result<Review> {
     Ok(Review {
         config_sha256: format!("{:x}", digest.finalize()),
         sources,
+        snapshot: walk.snapshot,
     })
 }
 
@@ -243,7 +392,7 @@ fn save(home: &Path, approvals: &Approvals) -> io::Result<()> {
 /// The configuration that may run now, or `None` while it lacks an approval for this exact
 /// project identity and content. Hooks, services, automations, MCP servers and skills from the
 /// repository load only through this check.
-pub fn approved(home: &Path, project: &RegisteredProject) -> io::Result<Option<Review>> {
+pub fn approved(home: &Path, project: &RegisteredProject) -> io::Result<Option<Approved>> {
     if self_granting(home, project)? {
         return Ok(None);
     }
@@ -253,7 +402,7 @@ pub fn approved(home: &Path, project: &RegisteredProject) -> io::Result<Option<R
             && a.canonical_key == project.canonical_key
             && a.config_sha256 == current.config_sha256
     });
-    Ok(ok.then_some(current))
+    Ok(ok.then_some(Approved(current)))
 }
 
 /// Approve the configuration the Owner reviewed. Fails if it changed since that review.
