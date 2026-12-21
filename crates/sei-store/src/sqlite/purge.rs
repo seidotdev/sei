@@ -53,6 +53,27 @@ impl Manifest {
     }
 }
 
+/// Applied purges after `after`, in order. Derived stores replay them before trusting older reads.
+pub(super) fn applied_since(
+    db: &rusqlite::Connection,
+    after: u64,
+) -> Result<Vec<(u64, PurgeScope)>> {
+    let mut query = db.prepare_cached(
+        "SELECT response_json FROM rpc_idempotency_receipts
+         WHERE kind='purge_outbox' AND caller_key LIKE 'purge/%' AND caller_key>?
+           AND response_json IS NOT NULL ORDER BY caller_key",
+    )?;
+    let rows = query
+        .query_map([format!("purge/{after:020}")], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|json| {
+            let manifest = Manifest::decode(json.as_bytes())?;
+            Ok((manifest.order, manifest.scope))
+        })
+        .collect()
+}
+
 fn valid_key(key: &str) -> bool {
     (1..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic())
 }

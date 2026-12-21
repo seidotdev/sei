@@ -214,7 +214,7 @@ fn install_schema(db: &mut Connection, version: i64) -> Result<()> {
     Ok(())
 }
 
-fn check_sidecars(_path: &Path) -> Result<()> {
+pub(super) fn check_sidecars(_path: &Path) -> Result<()> {
     #[cfg(unix)]
     for ext in ["db-wal", "db-shm"] {
         use std::os::unix::fs::PermissionsExt;

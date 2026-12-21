@@ -7,7 +7,7 @@
 use crate::{
     error::SeiError,
     id::{AgentId, EventId, GateId, PhysicalSessionId},
-    schema::{ActorKind, DiaryChannel, GateStatus, TimelineEvent, TrustRole},
+    schema::{ActorKind, DiaryChannel, GateStatus, TrustRole},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -339,16 +339,37 @@ pub trait BlobStore {
     async fn get(&self, digest: &[u8; 32]) -> StoreResult<Option<Vec<u8>>>;
 }
 
+/// One diary search hit. The caller checks visibility against primary storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchHit {
+    Event(EventId),
+    /// The title or final report of a sealed Session.
+    Seal(String),
+}
+
+/// Rebuildable full-text index. It trails primary storage and never takes its write lock.
 pub trait SearchIndex {
-    /// Search yields candidate IDs. The caller checks visibility against primary storage.
+    /// Diary hits visible to one Session or Bot, newest first. Project results never match here.
     async fn search(
         &self,
         agent: AgentId,
         query: &str,
         limit: NonZeroU32,
-    ) -> StoreResult<Vec<EventId>>;
-    async fn index(&self, events: &[TimelineEvent], observed_purge_seq: i64) -> StoreResult<()>;
-    async fn purge(&self, ids: &[EventId], purge_seq: i64) -> StoreResult<()>;
+    ) -> StoreResult<Vec<SearchHit>>;
+    /// Shared project results as `result_ref` JSON, newest first. Diary entries never match here.
+    /// Primary storage authorizes each reference before it is shown.
+    async fn search_results(
+        &self,
+        project: crate::id::ProjectId,
+        query: &str,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<String>>;
+    /// Catch up with primary storage: applied purges first, then new history and results.
+    async fn flush(&self) -> StoreResult<()>;
+    /// Drop every row and index primary storage again.
+    async fn rebuild(&self) -> StoreResult<()>;
+    /// Flush, then truncate the index WAL. Return false while a reader blocks truncation.
+    async fn collect_purges(&self) -> StoreResult<bool>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

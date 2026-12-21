@@ -3696,6 +3696,18 @@ mod purge {
         );
         assert_eq!(fs::read(&object).unwrap(), packed);
 
+        // The index holds the seal's title until the whole archive is purged.
+        use sei_store::SearchIndex;
+        let index = sei_store::sqlite::SearchDb::open(&pool, "UTC").unwrap();
+        let hits = |query: &str| {
+            block_on(index.flush()).unwrap();
+            block_on(index.search(source.parse().unwrap(), query, std::num::NonZeroU32::MIN))
+                .unwrap()
+        };
+        assert_eq!(
+            hits("test"),
+            vec![sei_types::store::SearchHit::Seal("sel_test".into())]
+        );
         let whole = PurgeTarget::Seal {
             seal_id: "sel_test".into(),
         };
@@ -3719,6 +3731,13 @@ mod purge {
             .unwrap(),
             (String::new(), true)
         );
+        assert!(hits("test").is_empty());
+        // The row itself is gone, not only filtered out at read time.
+        let rows: i64 = Connection::open(dir.path().join("space/search.db"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM diary_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
         assert!(object.exists());
         assert!(collect(&pool));
         assert!(!object.exists());

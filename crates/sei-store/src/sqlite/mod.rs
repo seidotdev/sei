@@ -13,6 +13,8 @@ mod replay;
 mod retry;
 pub use retry::{ClosedAttempt, JournalRecord, RetryBilling, RetryEvidenceSource};
 mod repos;
+mod search;
+pub use search::SearchDb;
 mod segment;
 mod settlement;
 mod timeline;
