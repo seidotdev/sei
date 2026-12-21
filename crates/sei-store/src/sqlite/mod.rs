@@ -9,7 +9,6 @@ mod maintenance;
 mod migrate;
 mod mirror;
 mod purge;
-pub use purge::{PurgeReceipt, PurgeRequest, PurgeReview, PurgeScope, PurgeTarget};
 mod replay;
 mod retry;
 pub use retry::{ClosedAttempt, JournalRecord, RetryBilling, RetryEvidenceSource};

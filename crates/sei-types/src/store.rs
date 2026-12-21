@@ -350,3 +350,102 @@ pub trait SearchIndex {
     async fn index(&self, events: &[TimelineEvent], observed_purge_seq: i64) -> StoreResult<()>;
     async fn purge(&self, ids: &[EventId], purge_seq: i64) -> StoreResult<()>;
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PurgeTarget {
+    /// One hot event, chosen through a Session or Bot that can see it.
+    Event { agent: AgentId, event: EventId },
+    /// A whole sealed archive. A sealed event is never erased alone.
+    Seal { seal_id: String },
+}
+
+/// Stable identifiers that locate a purge in any snapshot. Never contains content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PurgeScope {
+    Event {
+        event_id: EventId,
+        writer: AgentId,
+        segment: String,
+        stream_seq: i64,
+        /// Every live Session or Bot whose visible history includes the event, shared forks included.
+        readers: Vec<AgentId>,
+        /// Content addresses the event referenced. Each is removed once nothing else holds it.
+        blobs: Vec<String>,
+    },
+    Seal {
+        seal_id: String,
+        agent: AgentId,
+        segment: String,
+        first_seq: i64,
+        last_seq: i64,
+        blob_key: String,
+        sha256: String,
+        readers: Vec<AgentId>,
+        blobs: Vec<String>,
+    },
+}
+
+impl PurgeScope {
+    pub fn readers(&self) -> &[AgentId] {
+        match self {
+            Self::Event { readers, .. } | Self::Seal { readers, .. } => readers,
+        }
+    }
+
+    pub fn blobs(&self) -> &[String] {
+        match self {
+            Self::Event { blobs, .. } | Self::Seal { blobs, .. } => blobs,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeReview {
+    pub scope: PurgeScope,
+    /// The confirmation must quote this digest. Any change to the scope needs a new review.
+    pub scope_sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PurgeRequest {
+    pub target: PurgeTarget,
+    pub idempotency_key: String,
+    pub confirmed_scope_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeReceipt {
+    pub order: u64,
+    pub scope_sha256: String,
+}
+
+/// Owner-confirmed permanent purge of history.
+pub trait PurgeStore {
+    /// Resolve the exact scope from trusted records. The Owner confirms its digest.
+    async fn purge_preview(
+        &self,
+        caller: &StoreCaller,
+        target: &PurgeTarget,
+    ) -> StoreResult<PurgeReview>;
+    /// Record the confirmed intent durably, then purge. Retries recheck authority and scope.
+    async fn purge(
+        &self,
+        caller: &StoreCaller,
+        request: &PurgeRequest,
+    ) -> StoreResult<PurgeReceipt>;
+    /// Finish local cleanup. Return false while cleanup is still blocked.
+    async fn collect_purges(&self) -> StoreResult<bool>;
+}
+
+/// Optional daily Markdown copy of a Bot's diary.
+pub trait MirrorStore {
+    /// Rebuild one calendar day in the user's IANA time zone, such as `Europe/Paris`.
+    async fn write_mirror_day(
+        &self,
+        agent: AgentId,
+        date: &str,
+        time_zone: &str,
+    ) -> StoreResult<()>;
+}

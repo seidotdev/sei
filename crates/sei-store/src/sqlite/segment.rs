@@ -46,6 +46,16 @@ pub(super) fn fork(
     cut: i64,
 ) -> Result<ForkResult> {
     check_head(tx, head)?;
+    // A purge between reservation and commit covers only its confirmed readers.
+    if tx
+        .prepare_cached(
+            "SELECT 1 FROM rpc_idempotency_receipts
+             WHERE kind='purge_outbox' AND caller_key LIKE 'purge/%' AND response_json IS NULL",
+        )?
+        .exists([])?
+    {
+        return Err(StoreError::Conflict);
+    }
     if child == head.agent_id || cut < 0 || cut > head.stream_seq {
         return Err(StoreError::Conflict);
     }

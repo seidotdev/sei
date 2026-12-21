@@ -18,6 +18,7 @@ sei-types = { path = "../sei-types" }
 tempfile = "3"
 thiserror.workspace = true
 time = { workspace = true, features = ["parsing", "formatting"] }
+jiff = "1.0.3"
 zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(unix)'.dependencies]

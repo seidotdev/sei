@@ -3348,8 +3348,31 @@ fn an_inconsistent_purged_catalog_cannot_expose_a_surviving_hot_row() {
 
 mod purge {
     use super::*;
-    use sei_store::sqlite::{PurgeRequest, PurgeTarget};
-    use sei_types::{error::ErrorCode, store::StoreCaller};
+    use sei_store::PurgeStore;
+    use sei_types::{
+        error::{ErrorCode, SeiError},
+        store::{PurgeReceipt, PurgeRequest, PurgeReview, PurgeTarget, StoreCaller},
+    };
+
+    fn preview(
+        pool: &StorePool,
+        caller: &StoreCaller,
+        target: &PurgeTarget,
+    ) -> Result<PurgeReview, SeiError> {
+        block_on(pool.purge_preview(caller, target))
+    }
+
+    fn purge(
+        pool: &StorePool,
+        caller: &StoreCaller,
+        request: &PurgeRequest,
+    ) -> Result<PurgeReceipt, SeiError> {
+        block_on(pool.purge(caller, request))
+    }
+
+    fn collect(pool: &StorePool) -> bool {
+        block_on(pool.collect_purges()).unwrap()
+    }
     use std::fs;
 
     const DEVICE: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -3419,8 +3442,8 @@ mod purge {
         .unwrap()
     }
 
-    fn code<T: std::fmt::Debug>(r: Result<T, sei_store::sqlite::StoreError>) -> ErrorCode {
-        r.unwrap_err().code()
+    fn code<T: std::fmt::Debug>(r: Result<T, SeiError>) -> ErrorCode {
+        r.unwrap_err().code
     }
 
     fn contains(path: &std::path::Path, marker: &str) -> bool {
@@ -3441,34 +3464,32 @@ mod purge {
             serde_json::json!([{"permission":"workspace.manage","target":{"agent":A}},{"permission":"workspace.write","target":{"agent":A}}]),
         );
         assert_eq!(
-            code(pool.purge_preview(&owner(), &target)),
+            code(preview(&pool, &owner(), &target)),
             ErrorCode::ScopeForbidden
         );
         grant(&db, purge_grants(&[A]));
         assert_eq!(
-            code(pool.purge_preview(&owner(), &target)),
+            code(preview(&pool, &owner(), &target)),
             ErrorCode::ScopeForbidden
         );
         assert_eq!(
-            code(pool.purge_preview(&StoreCaller::Host, &target)),
+            code(preview(&pool, &StoreCaller::Host, &target)),
             ErrorCode::ScopeForbidden
         );
         grant(&db, purge_grants(&[A, B]));
-        let review = pool.purge_preview(&owner(), &target).unwrap();
+        let review = preview(&pool, &owner(), &target).unwrap();
         let request = |key: &str, digest: &str| PurgeRequest {
             target: target.clone(),
             idempotency_key: key.into(),
             confirmed_scope_sha256: digest.into(),
         };
         assert_eq!(
-            code(pool.purge(&owner(), &request("k1", "stale"))),
+            code(purge(&pool, &owner(), &request("k1", "stale"))),
             ErrorCode::Conflict
         );
         assert_eq!(payload(&db, id).0, 0);
 
-        let receipt = pool
-            .purge(&owner(), &request("k1", &review.scope_sha256))
-            .unwrap();
+        let receipt = purge(&pool, &owner(), &request("k1", &review.scope_sha256)).unwrap();
         assert_eq!(receipt.order, 1);
         assert_eq!(payload(&db, id), (254, "{}".into()));
         let manifest = dir.path().join("space/purge/00000000000000000001.json");
@@ -3482,8 +3503,7 @@ mod purge {
             );
         }
         assert_eq!(
-            pool.purge(&owner(), &request("k1", &review.scope_sha256))
-                .unwrap(),
+            purge(&pool, &owner(), &request("k1", &review.scope_sha256)).unwrap(),
             receipt
         );
 
@@ -3493,24 +3513,28 @@ mod purge {
             INSERT INTO agents(id,kind,head_segment_id,path_version,title,model_config_json,created_at,updated_at)
             VALUES('agt_01ARZ3NDEKTSV4RRFFQ69G5FB0','bot',9,1,'c','{}','now','now');").unwrap();
         assert_eq!(
-            code(pool.purge(&owner(), &request("k1", &review.scope_sha256))),
+            code(purge(&pool, &owner(), &request("k1", &review.scope_sha256))),
             ErrorCode::ScopeForbidden
         );
         grant(&db, purge_grants(&[A, B, "agt_01ARZ3NDEKTSV4RRFFQ69G5FB0"]));
         assert_eq!(
-            code(pool.purge(&owner(), &request("k1", &review.scope_sha256))),
+            code(purge(&pool, &owner(), &request("k1", &review.scope_sha256))),
             ErrorCode::Conflict
         );
-        let changed = pool.purge_preview(&owner(), &target).unwrap();
+        let changed = preview(&pool, &owner(), &target).unwrap();
         assert_ne!(changed.scope_sha256, review.scope_sha256);
         assert_eq!(
-            code(pool.purge(&owner(), &request("k1", &changed.scope_sha256))),
+            code(purge(
+                &pool,
+                &owner(),
+                &request("k1", &changed.scope_sha256)
+            )),
             ErrorCode::ConflictIdempotency
         );
         db.execute("UPDATE paired_devices SET revoked_at='now'", [])
             .unwrap();
         assert_eq!(
-            code(pool.purge(&owner(), &request("k1", &review.scope_sha256))),
+            code(purge(&pool, &owner(), &request("k1", &review.scope_sha256))),
             ErrorCode::DeviceRevoked
         );
     }
@@ -3526,8 +3550,9 @@ mod purge {
             agent: B.parse().unwrap(),
             event: id,
         };
-        let digest = pool.purge_preview(&owner(), &target).unwrap().scope_sha256;
-        pool.purge(
+        let digest = preview(&pool, &owner(), &target).unwrap().scope_sha256;
+        purge(
+            &pool,
             &owner(),
             &PurgeRequest {
                 target,
@@ -3564,9 +3589,9 @@ mod purge {
         reader
             .execute_batch("BEGIN; SELECT count(*) FROM timeline_events;")
             .unwrap();
-        assert!(!pool.collect_purges().unwrap());
+        assert!(!collect(&pool));
         reader.execute_batch("COMMIT").unwrap();
-        assert!(pool.collect_purges().unwrap());
+        assert!(collect(&pool));
         assert!(!contains(&space.join("sei.db"), MARKER));
         assert!(!contains(&space.join("sei.db-wal"), MARKER));
         assert_eq!(
@@ -3588,8 +3613,9 @@ mod purge {
             agent: A.parse().unwrap(),
             event: id,
         };
-        let digest = pool.purge_preview(&owner(), &target).unwrap().scope_sha256;
-        pool.purge(
+        let digest = preview(&pool, &owner(), &target).unwrap().scope_sha256;
+        purge(
+            &pool,
             &owner(),
             &PurgeRequest {
                 target,
@@ -3665,7 +3691,7 @@ mod purge {
             event: event(410).id,
         };
         assert_eq!(
-            pool.purge_preview(&owner(), &one).unwrap_err().code(),
+            preview(&pool, &owner(), &one).unwrap_err().code,
             ErrorCode::InvalidParams
         );
         assert_eq!(fs::read(&object).unwrap(), packed);
@@ -3673,8 +3699,9 @@ mod purge {
         let whole = PurgeTarget::Seal {
             seal_id: "sel_test".into(),
         };
-        let digest = pool.purge_preview(&owner(), &whole).unwrap().scope_sha256;
-        pool.purge(
+        let digest = preview(&pool, &owner(), &whole).unwrap().scope_sha256;
+        purge(
+            &pool,
             &owner(),
             &PurgeRequest {
                 target: whole,
@@ -3693,7 +3720,83 @@ mod purge {
             (String::new(), true)
         );
         assert!(object.exists());
-        assert!(pool.collect_purges().unwrap());
+        assert!(collect(&pool));
         assert!(!object.exists());
+    }
+
+    #[test]
+    fn a_purged_attachment_is_released_only_when_no_other_record_holds_it() {
+        use sei_store::BlobStore;
+        let (dir, pool, db, _) = shared_secret();
+        grant(&db, purge_grants(&[A, B]));
+        let hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let shared = block_on(pool.put(b"shared attachment")).unwrap();
+        let only = block_on(pool.put(b"PURGE-MARKER attachment")).unwrap();
+        let (shared_hex, only_hex) = (hex(shared), hex(only));
+        // After the fork fact at position 3, event 3 references both objects and event 4 the shared one.
+        for (n, payload) in [
+            (
+                3,
+                serde_json::json!({"text":"see files","blob_sha256":shared_hex,"attachments":[{"blob_sha256":only_hex}]}),
+            ),
+            (
+                4,
+                serde_json::json!({"text":"again","blob_sha256":shared_hex}),
+            ),
+        ] {
+            db.execute("INSERT INTO timeline_events(id,segment_id,stream_seq,batch_end_stream_seq,agent_id,channel,acts_for_role,actor_kind,kind,payload_json,content_sha256,occurred_at)
+                VALUES(?,1,?,?,?,'cli','owner','user','message.user',?,'x','now')",
+                (event(n).id.to_string(), n as i64 + 1, n as i64 + 1, A, payload.to_string())).unwrap();
+        }
+        let target = PurgeTarget::Event {
+            agent: A.parse().unwrap(),
+            event: event(3).id,
+        };
+        let review = preview(&pool, &owner(), &target).unwrap();
+        let mut expected = vec![shared_hex.clone(), only_hex.clone()];
+        expected.sort();
+        assert_eq!(review.scope.blobs(), expected);
+        purge(
+            &pool,
+            &owner(),
+            &PurgeRequest {
+                target,
+                idempotency_key: "files".into(),
+                confirmed_scope_sha256: review.scope_sha256,
+            },
+        )
+        .unwrap();
+
+        let object = |h: &str| {
+            dir.path()
+                .join("space/blobs")
+                .join(&h[..2])
+                .join(&h[2..4])
+                .join(h)
+        };
+        // A fresh object may be about to gain a reference. Collection waits for the grace period.
+        assert!(!collect(&pool));
+        assert!(object(&only_hex).exists());
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for h in [&shared_hex, &only_hex] {
+            fs::File::options()
+                .write(true)
+                .open(object(h))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        assert!(collect(&pool));
+        assert!(!object(&only_hex).exists());
+        assert_eq!(
+            block_on(pool.get(&shared)).unwrap().unwrap(),
+            b"shared attachment"
+        );
+        // Storing the same bytes again recreates a released object.
+        assert_eq!(
+            block_on(pool.put(b"PURGE-MARKER attachment")).unwrap(),
+            only
+        );
+        assert!(object(&only_hex).exists());
     }
 }

@@ -94,26 +94,70 @@ fn read_verified(path: &Path, digest: &[u8; 32]) -> io::Result<Vec<u8>> {
     Ok(content)
 }
 
+/// Restart the collection grace period of an object that a new record may reference.
+fn touch(path: &Path) -> io::Result<()> {
+    let mut options = File::options();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options
+        .open(path)?
+        .set_modified(std::time::SystemTime::now())
+}
+
+/// Remove an unreferenced object once it has been untouched for `grace`.
+/// Return false while the grace period still runs.
+pub(super) fn release(home: &Path, name: &str, grace: std::time::Duration) -> io::Result<bool> {
+    let dir = match shard(home, name, false) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    let path = dir.join(name);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid blob object",
+        ));
+    }
+    if meta.modified()?.elapsed().unwrap_or_default() < grace {
+        return Ok(false);
+    }
+    fs::remove_file(&path)?;
+    File::open(&dir)?.sync_all()?;
+    Ok(true)
+}
+
 fn put(home: &Path, bytes: &[u8]) -> io::Result<[u8; 32]> {
     let hash = Sha256::digest(bytes);
     let name = format!("{hash:x}");
     let digest = hash.into();
     let dir = shard(home, &name, true)?;
     let path = dir.join(name);
-    match read_verified(&path, &digest) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-            file.write_all(bytes)?;
-            file.as_file().sync_all()?;
-            match file.persist_noclobber(&path) {
-                Ok(_) => {}
-                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
-                    read_verified(&path, &digest)?;
-                }
-                Err(e) => return Err(e.error),
+    let create = || -> io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        file.write_all(bytes)?;
+        file.as_file().sync_all()?;
+        match file.persist_noclobber(&path) {
+            Ok(_) => Ok(()),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+                read_verified(&path, &digest).map(drop)
             }
+            Err(e) => Err(e.error),
         }
+    };
+    match read_verified(&path, &digest).and_then(|_| touch(&path)) {
+        Ok(()) => {}
+        // Collection may remove an unreferenced object at any time. Write it again.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => create()?,
         Err(e) => return Err(e),
     }
     #[cfg(unix)]
