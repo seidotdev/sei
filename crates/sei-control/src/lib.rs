@@ -3,6 +3,8 @@ pub mod checkpoint;
 pub mod daemon;
 pub(crate) mod live;
 pub mod project;
+mod provider;
+pub use provider::Config;
 pub mod trust;
 mod verify;
 mod worker;

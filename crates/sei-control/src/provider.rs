@@ -1,0 +1,227 @@
+//! The vendor CLIs on this machine: what is installed, and changing that only when asked.
+use sei_types::error::{ErrorCode, SeiError};
+use sei_worker::harness::installer::{self, Harness, NATIVE};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::{
+    collections::HashMap,
+    fs, io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+/// The Space's `config.toml`. The user writes it; Sei only reads it, at start. A key Sei does
+/// not know stops the start, so a misspelled restriction is never silently ignored.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Never use the public network: no installs, updates or version checks.
+    pub offline: bool,
+}
+
+impl Config {
+    pub fn read(home: &Path) -> io::Result<Self> {
+        let path = home.join("config.toml");
+        let text = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            text => text?,
+        };
+        toml::from_str(&text).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {}", path.display(), e.message()),
+            )
+        })
+    }
+}
+
+/// A file's identity: a changed CLI is asked for its version again.
+type Stamp = (u64, u64, i64, i64);
+
+pub struct Providers {
+    home: PathBuf,
+    offline: AtomicBool,
+    versions: Mutex<HashMap<PathBuf, (Stamp, String)>>,
+    /// One install or update at a time.
+    changing: tokio::sync::Mutex<()>,
+}
+
+/// Machine state, kept apart from the user's `config.toml`.
+const STATE: &str = "state.json";
+
+fn refuse(code: ErrorCode, message: impl Into<String>) -> SeiError {
+    SeiError {
+        code,
+        message: message.into(),
+        retryable: false,
+        details: None,
+    }
+}
+
+impl Providers {
+    pub fn new(home: PathBuf, offline: bool) -> Self {
+        Self {
+            home,
+            offline: offline.into(),
+            versions: Mutex::default(),
+            changing: tokio::sync::Mutex::default(),
+        }
+    }
+
+    pub fn offline(&self) -> bool {
+        self.offline.load(Ordering::Relaxed)
+    }
+
+    /// Until this daemon stops; nothing puts it back online by itself.
+    pub fn go_offline(&self) {
+        self.offline.store(true, Ordering::Relaxed);
+    }
+
+    fn online(&self) -> Result<(), SeiError> {
+        if self.offline() {
+            return Err(refuse(
+                ErrorCode::OfflineModeBlocked,
+                "this Space is offline, so Sei does not download or look up versions",
+            ));
+        }
+        Ok(())
+    }
+
+    fn state(&self) -> Map<String, Value> {
+        fs::read(self.home.join(STATE))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// Remember that Sei had the vendor's installer put this CLI here. Best effort: losing it
+    /// only makes the CLI count as the user's own.
+    fn record(&self, name: &str, path: &Path) {
+        let mut state = self.state();
+        let installs = state.entry("installs").or_insert_with(|| json!({}));
+        installs[name] = json!({ "path": path });
+        let staged = self.home.join(format!("{STATE}.{}", std::process::id()));
+        if fs::write(&staged, Value::Object(state).to_string()).is_ok() {
+            let _ = fs::rename(&staged, self.home.join(STATE));
+        }
+    }
+
+    fn view(&self, harness: &Harness, found: Option<installer::Found>) -> Value {
+        let Some(found) = found else {
+            return json!({ "name": harness.name, "installed": false,
+                "installer": harness.installer });
+        };
+        let by_sei = self
+            .state()
+            .get("installs")
+            .and_then(|i| i[harness.name]["path"].as_str().map(PathBuf::from))
+            == Some(found.path.clone());
+        let mut view = json!({ "name": harness.name, "installed": true,
+            "installed_by": if by_sei { "sei" } else { "user" } });
+        if let (Value::Object(view), Ok(Value::Object(found))) =
+            (&mut view, serde_json::to_value(found))
+        {
+            view.extend(found);
+        }
+        view
+    }
+
+    /// Every native harness. `latest` also asks the vendors' registry for the newest versions.
+    pub async fn list(&self, latest: bool) -> Result<Value, SeiError> {
+        if latest {
+            self.online()?;
+        }
+        let mut views = Vec::new();
+        for harness in &NATIVE {
+            let mut view = self.view(harness, harness.find().await);
+            if latest {
+                match harness.latest().await {
+                    Ok(version) => view["latest_version"] = json!(version),
+                    Err(e) => view["latest_version_error"] = json!(e.message),
+                }
+            }
+            views.push(view);
+        }
+        Ok(json!({ "offline": self.offline(), "providers": views }))
+    }
+
+    /// Install through the vendor's own installer. One that is already here is reported as it
+    /// is, offline too, and never touched.
+    pub async fn install(&self, name: &str) -> Result<Value, SeiError> {
+        let harness = installer::named(name)?;
+        let _one = self.changing.lock().await;
+        if let Some(found) = harness.find().await {
+            let mut view = self.view(harness, Some(found));
+            view["changed"] = json!(false);
+            return Ok(view);
+        }
+        self.online()?;
+        let scratch = self
+            .home
+            .join(crate::daemon::TMP)
+            .join(ulid::Ulid::generate().to_string());
+        let made = fs::create_dir_all(&scratch);
+        let installed = match made {
+            Ok(()) => harness.install(&scratch).await,
+            Err(e) => Err(refuse(ErrorCode::Internal, e.to_string())),
+        };
+        let _ = fs::remove_dir_all(&scratch);
+        let found = installed?;
+        self.record(harness.name, &found.path);
+        let mut view = self.view(harness, Some(found));
+        view["changed"] = json!(true);
+        Ok(view)
+    }
+
+    pub async fn update(&self, name: &str) -> Result<Value, SeiError> {
+        let harness = installer::named(name)?;
+        self.online()?;
+        let _one = self.changing.lock().await;
+        let before = harness.find().await.and_then(|f| f.installed_version);
+        let found = harness.update().await?;
+        let mut view = self.view(harness, Some(found));
+        view["changed"] = json!(view["installed_version"] != json!(before));
+        view["previous_version"] = json!(before);
+        Ok(view)
+    }
+
+    /// The CLI to run `name`'s work with, or why there is none. Asked before a request changes
+    /// anything, so a missing or unsuitable CLI leaves Sessions and their bindings as they were.
+    pub async fn ready(&self, name: &str, told: Option<&String>) -> Result<PathBuf, SeiError> {
+        let harness = installer::named(name)?;
+        let unready = |why: String| refuse(ErrorCode::ProviderPreflightFailed, why);
+        let path = match told {
+            Some(path) => path.into(),
+            None => harness.path().ok_or_else(|| {
+                unready(format!(
+                    "{name} is not installed; add it with `sei provider install {name}`"
+                ))
+            })?,
+        };
+        let stamp = fs::metadata(&path)
+            .map(|m| (m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
+            .map_err(|e| unready(format!("{}: {e}", path.display())))?;
+        let known = self.versions.lock().unwrap().get(&path).cloned();
+        let version = match known {
+            Some((at, version)) if at == stamp => version,
+            _ => {
+                let version = installer::version(&path)
+                    .await
+                    .map_err(|why| unready(format!("{}: {why}", path.display())))?;
+                self.versions
+                    .lock()
+                    .unwrap()
+                    .insert(path.clone(), (stamp, version.clone()));
+                version
+            }
+        };
+        match harness.refuses(&version) {
+            Some(why) => Err(unready(why)),
+            None => Ok(path),
+        }
+    }
+}

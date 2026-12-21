@@ -82,7 +82,7 @@ Explicit grants are always the sole source of execution authority — standing a
 Sei ships with **zero default telemetry** — nothing is ever sent to vendor servers — and never shows startup ads or promotional prompts. You can run completely air-gapped or offline with local models:
 
 ```bash
-sei daemon --offline
+sei daemon start --offline
 ```
 
 When operating larger fleets, you can optionally enable **user-owned observability** pointing to your own local or private OpenTelemetry (`OTLP`) collector and low-cardinality Prometheus `/metrics` endpoint (including in `--offline` mode for loopback or declared private collectors). Traces follow every hop from app to Worker to model call, attributing exact cost, token, cache-hit, and latency metrics per task and Goal; you can replay active or sealed sessions deterministically offline with `sei debug replay`, and export anonymized, redacted evaluation or fine-tuning datasets locally with `sei corpus export`.

@@ -1,5 +1,6 @@
 //! Vendor harness drivers. Each one owns its vendor process and reports what the vendor did.
 pub mod codex;
+pub mod installer;
 
 use serde::{Deserialize, Serialize};
 

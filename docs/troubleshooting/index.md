@@ -68,5 +68,5 @@ sei mcp trust <server-name>   # Re-approve after reviewing the diff
 ## Tracing Costs, Stalls & Offline Replay
 
 - **Inspect execution traces & spend**: Run `sei usage` or inspect the task's timeline to see end-to-end cost, token, cache-hit, and latency attribution (including conflict resolution, review, and background sub-tasks).
-- **Export to your own stack**: Enable opt-in local or private OpenTelemetry (`OTLP`) and Prometheus `/metrics` export in **Settings › Observability** — works even with `sei daemon --offline` when targeting loopback or a declared private collector.
+- **Export to your own stack**: Enable opt-in local or private OpenTelemetry (`OTLP`) and Prometheus `/metrics` export in **Settings › Observability** — works even with `sei daemon start --offline` when targeting loopback or a declared private collector.
 - **Reproduce a failure without spending credits**: Run `sei debug replay <session-id>` to step through recorded events offline.

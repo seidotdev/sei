@@ -10,6 +10,10 @@ $FAKE_TURNS_LOG.go exists). With FAKE_TURNS_LOG set, every turn/start appends a
 line to that file, outside the workspace."""
 import json, os, subprocess, sys, threading, time
 
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.179.0")
+    sys.exit()
+
 mode = os.environ.get("FAKE_CODEX", "edit")
 cwd = os.getcwd()
 

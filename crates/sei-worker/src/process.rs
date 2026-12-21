@@ -32,10 +32,26 @@ pub fn clean_env(
 }
 
 /// The base variables of this process's environment, for a child that needs no credentials.
+/// `PATH` also gets the directories vendors install into, last, because a daemon started from
+/// the desktop or a service manager has none of the user's shell setup.
 pub fn base_env() -> Vec<(OsString, OsString)> {
-    std::env::vars_os()
-        .filter(|(k, _)| k.to_str().is_some_and(|k| BASE_ENV.contains(&k)))
-        .collect()
+    let mut env: Vec<_> = std::env::vars_os()
+        .filter(|(k, _)| k != "PATH" && k.to_str().is_some_and(|k| BASE_ENV.contains(&k)))
+        .collect();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<_> = std::env::split_paths(&path).collect();
+    let usual = std::env::home_dir()
+        .map(|home| home.join(".local/bin"))
+        .into_iter()
+        .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(Into::into));
+    for dir in usual {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    // Only a directory name with a colon cannot be joined, and `PATH` cannot hold one.
+    env.push(("PATH".into(), std::env::join_paths(dirs).unwrap_or(path)));
+    env
 }
 
 /// What this process was given besides the base variables. For a Worker, the variables an

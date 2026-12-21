@@ -39,9 +39,8 @@ struct Activity {
     #[serde(default)]
     pass_env: Vec<String>,
     run_marker: String,
-    /// The `codex` binary, when the daemon was told one; else the first on `PATH`.
-    #[serde(default)]
-    program: Option<PathBuf>,
+    /// The `codex` the daemon checked when it accepted the turn.
+    program: PathBuf,
     head: Head,
     #[serde(default)]
     capture: sei_types::event::CapturePolicy,
@@ -104,16 +103,6 @@ impl<W: AsyncWrite + Unpin> Link<W> {
             _ => Err(None),
         }
     }
-}
-
-/// The first `codex` on `PATH`.
-fn codex_on_path() -> io::Result<PathBuf> {
-    std::env::var_os("PATH")
-        .iter()
-        .flat_map(std::env::split_paths)
-        .map(|dir| dir.join("codex"))
-        .find(|candidate| candidate.is_file())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "codex is not installed on PATH"))
 }
 
 /// Each path `git status` lists, with a hash of its content (`None` when it is not a file).
@@ -282,10 +271,7 @@ async fn work<W: AsyncWrite + Unpin>(
     );
     let (out, mut outs) = mpsc::channel(64);
     let spec = codex::TurnSpec {
-        program: match activity.program.clone() {
-            Some(program) => program,
-            None => codex_on_path()?,
-        },
+        program: activity.program.clone(),
         env: clean_env(
             std::env::vars_os(),
             &activity.pass_env,

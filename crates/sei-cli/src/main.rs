@@ -29,6 +29,11 @@ enum Command_ {
         #[command(subcommand)]
         action: Daemon,
     },
+    /// See, install and update the coding CLIs on this machine.
+    Provider {
+        #[command(subcommand)]
+        action: Provider,
+    },
     /// Register and inspect projects.
     Project {
         #[command(subcommand)]
@@ -166,6 +171,26 @@ enum Checkpoint {
 }
 
 #[derive(Subcommand)]
+enum Provider {
+    /// Show where each CLI is, its version, whether it is signed in, and whether Sei can use it.
+    List {
+        /// Also ask the vendors' registry for the newest versions.
+        #[arg(long)]
+        check_updates: bool,
+    },
+    /// Run the vendor's official installer for each CLI that is not here yet.
+    Install {
+        /// `claude`, `codex` or `pi`.
+        names: Vec<String>,
+        /// All three.
+        #[arg(long)]
+        top3: bool,
+    },
+    /// Update a CLI with its own update command.
+    Update { name: String },
+}
+
+#[derive(Subcommand)]
 enum Project {
     /// Register a folder or repository and create its Project Coordinator.
     Add { path: PathBuf },
@@ -191,7 +216,12 @@ enum Project {
 #[derive(Subcommand)]
 enum Daemon {
     /// Start the service and keep it running until stopped.
-    Start,
+    Start {
+        /// Never use the public network: no installs, updates or version checks. Holds until
+        /// the service stops; `offline = true` in `config.toml` makes it permanent.
+        #[arg(long)]
+        offline: bool,
+    },
     /// Stop the service.
     Stop,
     /// Report whether the service runs.
@@ -243,6 +273,7 @@ fn main() -> ExitCode {
     let result = runtime.block_on(async {
         let action = match command {
             Command_::Daemon { action } => action,
+            Command_::Provider { action } => return provider(&home, action).await,
             Command_::Project { action } => return project(&home, action).await.map_err(fail),
             Command_::Workspace { action } => return workspace(&home, action).await.map_err(fail),
             Command_::Checkpoint { action } => {
@@ -332,7 +363,7 @@ fn main() -> ExitCode {
                     .await
                     .map_err(|e| (e.exit_code(), e.to_string()))
             }
-            Daemon::Start => start(&home).await.map_err(fail),
+            Daemon::Start { offline } => start(&home, offline).await.map_err(fail),
             Daemon::Stop => stop(&home).await.map_err(fail),
             Daemon::Status => status(&home).await.map_err(fail),
         }
@@ -636,6 +667,8 @@ fn space_home(flag: Option<PathBuf>) -> Option<PathBuf> {
 /// over stdin into its memory, for the variables an Owner approves per project.
 fn launch(home: &Path) -> std::io::Result<Child> {
     use std::io::Write;
+    // The daemon has no terminal to explain a bad configuration on.
+    sei_control::Config::read(home)?;
     let ambient: std::collections::BTreeMap<String, String> = std::env::vars()
         .filter(|(k, _)| !sei_worker::process::BASE_ENV.contains(&k.as_str()))
         .collect();
@@ -656,13 +689,16 @@ fn launch(home: &Path) -> std::io::Result<Child> {
     Ok(child)
 }
 
-async fn start(home: &Path) -> Result<(), LinkError> {
+async fn start(home: &Path, offline: bool) -> Result<(), LinkError> {
     let mut connection = local::connect(home, false, Some(&launch))
         .await?
         .expect("started");
     let generation = connection.generation().to_owned();
     connection
-        .call("daemon.start", json!({ "generation": generation }))
+        .call(
+            "daemon.start",
+            json!({ "generation": generation, "offline": offline }),
+        )
         .await?;
     println!("Sei daemon running (launch {generation}).");
     Ok(())
@@ -689,6 +725,51 @@ async fn status(home: &Path) -> Result<(), LinkError> {
     let status = connection.call("daemon.status", json!({})).await?;
     println!("Sei daemon running: {status}");
     Ok(())
+}
+
+/// Each harness is reported by itself, and one that fails does not stop the next.
+async fn provider(home: &Path, action: Provider) -> Result<(), (u8, String)> {
+    let mut connection = local::connect(home, true, Some(&launch))
+        .await
+        .map_err(fail)?
+        .expect("started");
+    let (method, names) = match action {
+        Provider::List { check_updates } => {
+            let method = match check_updates {
+                true => "provider.check_updates",
+                false => "provider.list",
+            };
+            let listed = connection.call(method, json!({})).await.map_err(fail)?;
+            println!("{listed:#}");
+            return Ok(());
+        }
+        Provider::Install { names, top3 } if names.is_empty() == top3 => (
+            "provider.install",
+            match top3 {
+                true => ["claude", "codex", "pi"].map(String::from).into(),
+                false => names,
+            },
+        ),
+        Provider::Install { .. } => {
+            return Err((2, "name what to install, or pass --top3".into()));
+        }
+        Provider::Update { name } => ("provider.update", vec![name]),
+    };
+    let mut worst = 0;
+    for name in names {
+        match connection.call(method, json!({ "name": name })).await {
+            Ok(done) => println!("{done:#}"),
+            Err(e) => {
+                let (code, why) = fail(e);
+                eprintln!("{name}: {why}");
+                worst = worst.max(code);
+            }
+        }
+    }
+    match worst {
+        0 => Ok(()),
+        code => Err((code, "not every harness is ready".into())),
+    }
 }
 
 async fn project(home: &Path, action: Project) -> Result<(), LinkError> {

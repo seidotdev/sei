@@ -12,7 +12,7 @@ You rarely start the daemon yourself. The first local command that needs it star
 | `sei daemon stop` | Stop the daemon of the selected Space |
 | `sei daemon status` | Report whether the daemon runs, without starting it |
 | `sei daemon --no-worker` | Start a control-only server for multi-machine setups |
-| `sei daemon --offline` | Run strictly offline with zero external network access |
+| `sei daemon start --offline` | Keep Sei off the public network until the daemon stops: it installs, updates and looks up nothing. To make it permanent, put `offline = true` in `config.toml` in the Space directory. Sei never writes that file, and does not start while it holds a setting it does not know. A coding CLI still contacts its own model provider |
 | `sei daemon install-service` | Install `sei daemon` as an OS background service |
 | `sei worker join <token>` | Connect this machine as a remote Worker to one Space (supports `--state-dir`, `--max-cpus`, `--max-ram`, `--gpus` for isolated multi-Space slices on one host) |
 | `sei worker join <token> --ephemeral` | Run a one-shot Worker that exits after its job (keeps its identity in memory only) |
@@ -98,7 +98,9 @@ A rollback is refused while any session's turn is running in the same checkout, 
 
 | Command | Description |
 |---|---|
-| `sei agents setup` | Detect or install supported coding CLIs |
+| `sei provider list [--check-updates]` | Show where Claude Code, Codex and Pi are on this machine, their versions, whether you are signed in, and why Sei cannot use one if it cannot. `--check-updates` also asks the public npm registry for the newest versions |
+| `sei provider install <name>...` | Run the vendor's official installer for a CLI that is not here yet; `--top3` does all three. Anything already here is reported and left alone, even if it is broken. The installer decides where the CLI goes and may add that directory to your shell profile |
+| `sei provider update <name>` | Update a CLI with its own update command. One from Homebrew is left to `brew upgrade` |
 | `sei agents [--json]` | List your delegated Sessions with their status and whether a turn is running now. Read-only; it never wakes anything |
 | `sei usage` | Check provider usage, budget windows, and account pool status |
 | `sei mcp pins` | Inspect pinned MCP tool hashes and quarantined drift |

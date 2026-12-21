@@ -32,6 +32,8 @@ pub enum DaemonError {
     /// Space initialization failed after the store opened.
     Init(SeiError),
     Io(io::Error),
+    /// The Space's `config.toml` cannot be used.
+    Config(io::Error),
     /// The daemon stopped, but could not see every process it was responsible for gone.
     Cleanup,
 }
@@ -42,7 +44,7 @@ impl std::fmt::Display for DaemonError {
             Self::Incumbent => f.write_str("another Sei daemon already serves this Space"),
             Self::Store(e) => write!(f, "{e}"),
             Self::Init(e) => write!(f, "{}", e.message),
-            Self::Io(e) => write!(f, "{e}"),
+            Self::Io(e) | Self::Config(e) => write!(f, "{e}"),
             Self::Cleanup => f.write_str("some processes may still be running"),
         }
     }
@@ -55,13 +57,14 @@ impl DaemonError {
             Self::Init(e) => e.code.exit_code(),
             // Temporary: the incumbent is often a daemon still shutting down.
             Self::Incumbent => sei_link::local::EXIT_INCUMBENT,
+            Self::Config(_) => 2,
             Self::Io(_) | Self::Cleanup => 1,
         }
     }
 }
 
 /// Temporary directories of loaded Workers, in the Space.
-const TMP: &str = "run/tmp";
+pub(crate) const TMP: &str = "run/tmp";
 
 /// Keep-alive state. Admission and the final check share this lock, so a new request is
 /// either admitted before shutdown begins or refused after it.
@@ -83,6 +86,7 @@ struct Shared {
     path: std::path::PathBuf,
     store: StorePool,
     host: HostId,
+    providers: crate::provider::Providers,
     /// Serializes read-modify-write of the approval file.
     trust: tokio::sync::Mutex<()>,
     workspaces: crate::workspace::Workspaces,
@@ -117,6 +121,7 @@ pub async fn run(
     explicit: bool,
     ambient: std::collections::HashMap<String, String>,
 ) -> Result<(), DaemonError> {
+    let config = crate::provider::Config::read(home).map_err(DaemonError::Config)?;
     let store = StorePool::open(home).map_err(|e| match e {
         sei_store::sqlite::StoreError::WriterActive => DaemonError::Incumbent,
         e => DaemonError::Store(e),
@@ -162,6 +167,7 @@ pub async fn run(
         store: store.clone(),
         host: space.host_id,
         trust: tokio::sync::Mutex::new(()),
+        providers: crate::provider::Providers::new(home.clone(), config.offline),
         workspaces: crate::workspace::Workspaces::new(home.clone(), store.clone()),
         checkpoints: crate::checkpoint::Checkpoints::new(
             home.clone(),
@@ -428,6 +434,8 @@ struct Place {
     cwd: String,
     /// Names of the approved variables the turn was given.
     requested: Vec<String>,
+    /// The vendor CLI, checked when the request was accepted.
+    program: std::path::PathBuf,
 }
 
 /// Start the turn in its own task. It holds a keep-alive slot until it is settled, and it
@@ -642,7 +650,7 @@ async fn run_turn(
         let activity = json!({
             "cwd": place.cwd, "prompt": prompt, "pass_env": place.requested,
             "resume_thread_id": session.resume_thread_id,
-            "program": shared.ambient.get("SEI_CODEX_BIN"),
+            "program": place.program,
             "run_marker": session.physical_session_id,
             "head": { "segment_id": head.head_segment_id, "path_version": head.path_version,
                       "expected_end_seq": head.stream_seq },
@@ -874,10 +882,14 @@ async fn handle(
         "daemon.status" => {
             let life = shared.life.lock().unwrap();
             Ok(
-                json!({ "launch_generation": shared.generation, "resident": life.resident, "clients": life.clients }),
+                json!({ "launch_generation": shared.generation, "resident": life.resident, "clients": life.clients,
+                        "offline": shared.providers.offline() }),
             )
         }
         "daemon.start" if current() => {
+            if params["offline"] == true {
+                shared.providers.go_offline();
+            }
             shared.update(|life| life.resident = true);
             Ok(json!({ "launch_generation": shared.generation, "resident": true }))
         }
@@ -887,6 +899,10 @@ async fn handle(
             ErrorCode::Conflict,
             "the daemon was restarted; check its status again",
         )),
+        "provider.list" => shared.providers.list(false).await,
+        "provider.check_updates" => shared.providers.list(true).await,
+        "provider.install" => shared.providers.install(name(params)?).await,
+        "provider.update" => shared.providers.update(name(params)?).await,
         "project.register" => {
             let path = params["path"]
                 .as_str()
@@ -1184,6 +1200,12 @@ fn clean_prompt(prompt: &str, redactor: &Arc<sei_worker::stream::Redactor>) -> S
     redactor.all(prompt).text.trim().to_owned()
 }
 
+/// The Codex to run, before anything about the request is stored.
+async fn codex(shared: &Shared) -> Result<std::path::PathBuf, SeiError> {
+    let told = shared.ambient.get("SEI_CODEX_BIN");
+    shared.providers.ready("codex", told).await
+}
+
 /// Accept one Codex turn on a new Session of the project's coordinator.
 async fn accept_exec(
     shared: &Shared,
@@ -1215,6 +1237,7 @@ async fn accept_exec(
         return Err(error(ErrorCode::InvalidParams, "prompt is required"));
     }
     let title: String = stored.chars().take(60).collect();
+    let program = codex(shared).await?;
     let workspace = match existing {
         Some(workspace) => workspace,
         // The project's own checkout, the default local isolation.
@@ -1269,6 +1292,7 @@ async fn accept_exec(
                 checkout: workspace.checkout_id,
                 cwd: workspace.root_path,
                 requested,
+                program,
             },
         }),
     ))
@@ -1300,6 +1324,7 @@ async fn accept_resume(
         )
         .await?;
     let (requested, redactor) = approved_env(shared, project, params).await?;
+    let program = codex(shared).await?;
     let hold = shared.checkpoints.hold(workspace.checkout_id)?;
     // Resuming only to watch is `attach`; a resumed turn always has something to send.
     let prompt = params["prompt"]
@@ -1355,6 +1380,7 @@ async fn accept_resume(
                 checkout: workspace.checkout_id,
                 cwd: workspace.root_path,
                 requested,
+                program,
             },
         }),
     ))
@@ -1763,6 +1789,12 @@ async fn check_cursor(
         return Err(stale());
     }
     Ok(cursor)
+}
+
+fn name(params: &Value) -> Result<&str, SeiError> {
+    params["name"]
+        .as_str()
+        .ok_or_else(|| error(ErrorCode::InvalidParams, "name is required"))
 }
 
 fn project_id(params: &Value) -> Result<ProjectId, SeiError> {

@@ -17,6 +17,7 @@ sei-worker = { path = "../sei-worker" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 ulid = { workspace = true, features = ["std"] }
 

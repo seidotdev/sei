@@ -1,0 +1,371 @@
+//! Which vendor CLIs this machine has, and the vendor's own way to add or update one. A CLI
+//! that is already there is never replaced: Sei looks first, and nothing here deletes a file
+//! it did not create.
+use crate::process::{Guard, base_env, command};
+use sei_types::error::{ErrorCode, SeiError};
+use serde::Serialize;
+use std::{
+    ffi::OsStr,
+    fs, io,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// Longest a local question to a CLI, such as its version, may take.
+const ASK: Duration = Duration::from_secs(10);
+/// Longest a vendor's installer or updater may run.
+const RUN: Duration = Duration::from_secs(600);
+
+#[derive(Debug)]
+pub struct Harness {
+    pub name: &'static str,
+    pub program: &'static str,
+    /// The vendor's official installer. It decides where the CLI goes.
+    pub installer: &'static str,
+    package: &'static str,
+    /// Asks whether an account is signed in, by exit code, without changing anything.
+    account: Option<&'static [&'static str]>,
+    /// The oldest version a driver here works with. `None`: no driver yet.
+    minimum: Option<&'static str>,
+}
+
+pub const NATIVE: [Harness; 3] = [
+    Harness {
+        name: "claude",
+        program: "claude",
+        installer: "https://claude.ai/install.sh",
+        package: "@anthropic-ai/claude-code",
+        account: Some(&["auth", "status"]),
+        minimum: None,
+    },
+    Harness {
+        name: "codex",
+        program: "codex",
+        installer: "https://chatgpt.com/codex/install.sh",
+        package: "@openai/codex",
+        account: Some(&["login", "status"]),
+        // What the client library was tested against; older servers may lack methods it calls.
+        minimum: Some(sei_codex_app_server_client::TESTED_CODEX_CLI_VERSION),
+    },
+    Harness {
+        name: "pi",
+        program: "pi",
+        installer: "https://pi.dev/install.sh",
+        package: "@earendil-works/pi-coding-agent",
+        account: None,
+        minimum: None,
+    },
+];
+
+pub fn named(name: &str) -> Result<&'static Harness, SeiError> {
+    NATIVE.iter().find(|h| h.name == name).ok_or_else(|| {
+        let known: Vec<_> = NATIVE.iter().map(|h| h.name).collect();
+        error(
+            ErrorCode::InvalidParams,
+            format!("unknown harness {name}; choose one of {}", known.join(", ")),
+        )
+    })
+}
+
+/// An installed CLI, as found. Nothing here is guessed: what could not be read is `None`.
+#[derive(Clone, Debug, Serialize)]
+pub struct Found {
+    pub path: PathBuf,
+    pub installed_version: Option<String>,
+    /// Whether an account is signed in. `None`: the CLI did not say.
+    pub signed_in: Option<bool>,
+    /// Why Sei cannot give it work, if it cannot.
+    pub unusable: Option<String>,
+}
+
+fn error(code: ErrorCode, message: impl Into<String>) -> SeiError {
+    SeiError {
+        code,
+        message: message.into(),
+        retryable: false,
+        details: None,
+    }
+}
+
+fn internal(e: io::Error) -> SeiError {
+    error(ErrorCode::Internal, e.to_string())
+}
+
+/// Everything called `program` on the controlled `PATH`, the runnable first. A broken link or a
+/// file without the execute bit counts: an installer must not write over that either.
+fn locate(program: &str) -> Option<(PathBuf, bool)> {
+    let env = base_env();
+    let path = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v)?;
+    let there: Vec<PathBuf> = std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(program))
+        .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir()))
+        .collect();
+    let runs = |p: &PathBuf| {
+        fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    match there.iter().find(|p| runs(p)) {
+        Some(p) => Some((p.clone(), true)),
+        None => there.into_iter().next().map(|p| (p, false)),
+    }
+}
+
+async fn ask(program: &Path, args: &[&str]) -> io::Result<std::process::Output> {
+    let child = command(program, args, Path::new("/"), &base_env()).spawn()?;
+    tokio::time::timeout(ASK, child.wait_with_output())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "it did not answer in time"))?
+}
+
+/// The first `1.2.3` in `text`, with any pre-release suffix.
+fn version_in(text: &str) -> Option<String> {
+    text.split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+        .map(|word| word.trim_start_matches('v'))
+        .find(|word| numbers(word).is_some())
+        .map(str::to_owned)
+}
+
+fn numbers(version: &str) -> Option<[u64; 3]> {
+    let core = version.split(['-', '+']).next()?;
+    let parts: Vec<u64> = core
+        .split('.')
+        .map(|n| n.parse().ok())
+        .collect::<Option<_>>()?;
+    parts.try_into().ok()
+}
+
+/// The version `program` reports.
+pub async fn version(program: &Path) -> Result<String, String> {
+    match ask(program, &["--version"]).await {
+        Ok(out) if out.status.success() => version_in(&String::from_utf8_lossy(&out.stdout))
+            .ok_or_else(|| "it reports no version".into()),
+        Ok(out) => Err(format!("`--version` failed: {}", out.status)),
+        Err(e) => Err(format!("`--version` failed: {e}")),
+    }
+}
+
+impl Harness {
+    /// Where it is on this machine, without running it.
+    pub fn path(&self) -> Option<PathBuf> {
+        locate(self.program).map(|(path, _)| path)
+    }
+
+    /// Why a CLI reporting `version` cannot be given work, if it cannot. A pre-release of the
+    /// minimum passes: it is what the minimum was tested with.
+    pub fn refuses(&self, version: &str) -> Option<String> {
+        let Some(minimum) = self.minimum else {
+            return Some(format!("Sei cannot run {} yet", self.name));
+        };
+        (numbers(version) < numbers(minimum)).then(|| {
+            format!(
+                "{} {version} is older than {minimum}, the oldest version Sei works with; \
+                 update it with `sei provider update {}`",
+                self.name, self.name
+            )
+        })
+    }
+
+    pub async fn find(&self) -> Option<Found> {
+        let (path, runs) = locate(self.program)?;
+        if !runs {
+            return Some(Found {
+                path,
+                installed_version: None,
+                signed_in: None,
+                unusable: Some("the file there cannot be run".into()),
+            });
+        }
+        let (version, signed_in) = tokio::join!(version(&path), async {
+            match ask(&path, self.account?).await.ok()?.status.code()? {
+                0 => Some(true),
+                1 => Some(false),
+                _ => None,
+            }
+        });
+        Some(Found {
+            unusable: match &version {
+                Ok(version) => self.refuses(version),
+                Err(why) => Some(why.clone()),
+            },
+            path,
+            installed_version: version.ok(),
+            signed_in,
+        })
+    }
+
+    /// The newest published version, asked for only when the user asks.
+    pub async fn latest(&self) -> Result<String, SeiError> {
+        let url = format!("https://registry.npmjs.org/{}/latest", self.package);
+        let body = download(&url).await?;
+        serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| version_in(v["version"].as_str()?))
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::HostUnreachable,
+                    format!("{url} did not name a version"),
+                )
+            })
+    }
+
+    /// Run the vendor's installer, unless anything by that name is already here. `scratch` is a
+    /// private directory for the download.
+    pub async fn install(&self, scratch: &Path) -> Result<Found, SeiError> {
+        if let Some(path) = self.path() {
+            return Err(error(
+                ErrorCode::Conflict,
+                format!("{} is already at {}", self.name, path.display()),
+            ));
+        }
+        let script = download(self.installer).await?;
+        if !script.starts_with(b"#!") {
+            return Err(error(
+                ErrorCode::HostUnreachable,
+                format!("{} did not return an installer", self.installer),
+            ));
+        }
+        let file = scratch.join(format!("install-{}.sh", self.name));
+        fs::write(&file, &script).map_err(internal)?;
+        // The vendors' scripts name `sh` or `bash` themselves; both take the file as is.
+        let shell = match script.split(|b| *b == b'\n').next() {
+            Some(first) if first.ends_with(b"bash") => "bash",
+            _ => "sh",
+        };
+        let ran = run(Path::new("/usr/bin/env"), &[shell.as_ref(), file.as_ref()]).await;
+        let _ = fs::remove_file(&file);
+        ran?;
+        self.find().await.ok_or_else(|| {
+            error(
+                ErrorCode::ProviderPreflightFailed,
+                format!(
+                    "the installer finished, but {} is not on PATH, in ~/.local/bin or in a \
+                     Homebrew directory",
+                    self.program
+                ),
+            )
+        })
+    }
+
+    /// Update through the CLI's own command, which knows how it was installed.
+    pub async fn update(&self) -> Result<Found, SeiError> {
+        let Some((path, true)) = locate(self.program) else {
+            return Err(error(
+                ErrorCode::Conflict,
+                format!(
+                    "{} is not installed; add it with `sei provider install {}`",
+                    self.name, self.name
+                ),
+            ));
+        };
+        let real = fs::canonicalize(&path).map_err(internal)?;
+        if let Some(keg) = brewed(&real) {
+            return Err(error(
+                ErrorCode::Conflict,
+                format!("Homebrew installed it; run `brew upgrade {keg}`"),
+            ));
+        }
+        run(&path, &["update".as_ref()]).await?;
+        self.find()
+            .await
+            .ok_or_else(|| error(ErrorCode::Internal, "the CLI is gone after its update"))
+    }
+}
+
+/// The formula or cask a path belongs to.
+fn brewed(real: &Path) -> Option<String> {
+    let mut parts = real.iter();
+    parts.find(|p| *p == "Cellar" || *p == "Caskroom")?;
+    parts.next().map(|keg| keg.to_string_lossy().into_owned())
+}
+
+// shortcut: no proxy settings reach `curl` or an installer; pass them once `config.toml` has a
+// proxy entry.
+async fn download(url: &str) -> Result<Vec<u8>, SeiError> {
+    let args = [
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-time",
+        "60",
+        "--max-filesize",
+        "4194304",
+        url,
+    ];
+    let out = command(Path::new("curl"), &args, Path::new("/"), &base_env())
+        .output()
+        .await
+        .map_err(internal)?;
+    if !out.status.success() {
+        return Err(error(
+            ErrorCode::HostUnreachable,
+            format!(
+                "could not fetch {url}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// Run a vendor's own program to its end, in a group that never outlives this call.
+async fn run(program: &Path, args: &[&OsStr]) -> Result<(), SeiError> {
+    let mut command = command(program, &[], Path::new("/"), &base_env());
+    let child = command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .map_err(internal)?;
+    let guard = Guard::new(&child).map_err(internal)?;
+    let ended = tokio::time::timeout(RUN, child.wait_with_output()).await;
+    guard.stop(Duration::ZERO, Duration::from_secs(1)).await;
+    let failed = |why: String| error(ErrorCode::ProviderPreflightFailed, why);
+    match ended {
+        Err(_) => Err(failed(
+            "it did not finish in 10 minutes and was stopped".into(),
+        )),
+        Ok(Err(e)) => Err(internal(e)),
+        Ok(Ok(out)) if out.status.success() => Ok(()),
+        Ok(Ok(out)) => {
+            let said = [out.stdout, out.stderr].concat();
+            let said = String::from_utf8_lossy(&said).trim().to_owned();
+            let from = said.char_indices().rev().nth(1999).map_or(0, |(i, _)| i);
+            Err(failed(format!(
+                "it failed ({}): {}",
+                out.status,
+                &said[from..]
+            )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_are_read_from_what_each_cli_prints_and_compared_by_number() {
+        let read = |s: &str| version_in(s).unwrap();
+        assert_eq!(read("codex-cli 0.179.0-alpha.5.1\n"), "0.179.0-alpha.5.1");
+        assert_eq!(read("2.1.354 (Claude Code)"), "2.1.354");
+        assert_eq!(read("v1.0.0"), "1.0.0");
+        assert_eq!(version_in("codex 0.x"), None);
+        let codex = named("codex").unwrap();
+        assert!(codex.refuses("0.99.0").is_some());
+        assert_eq!(codex.refuses("0.179.0-alpha.5.1"), None);
+        assert_eq!(codex.refuses("1.0.0"), None);
+        assert!(named("pi").unwrap().refuses("9.9.9").is_some());
+    }
+
+    #[test]
+    fn homebrew_installs_are_recognized_by_their_real_path() {
+        let keg = |p: &str| brewed(Path::new(p));
+        assert_eq!(
+            keg("/opt/homebrew/Caskroom/codex/0.1.0/codex").as_deref(),
+            Some("codex")
+        );
+        assert_eq!(keg("/Users/me/.local/share/claude/versions/2.1.0"), None);
+    }
+}

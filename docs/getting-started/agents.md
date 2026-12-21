@@ -18,8 +18,9 @@ When you first open Sei, the onboarding flow scans your machine for installed co
 You can manage agents anytime in **Settings › Agents** or from the terminal:
 
 ```bash
-sei agents list
-sei agents doctor
+sei provider list --check-updates
+sei provider install codex
+sei provider update codex
 ```
 
 From **Settings › Agents**, you can:
