@@ -362,3 +362,52 @@ fn cancelled_snapshot_leaves_no_destination() {
     ));
     assert!(!path.exists());
 }
+
+#[test]
+fn root_and_subagent_inserts_agree_with_the_root_cursor() {
+    let (_dir, _path, _pool, db) = fixture();
+    db.execute_batch(
+        "INSERT INTO segments(segment_uuid,created_at) VALUES ('root','now');
+        INSERT INTO agents(id,kind,head_segment_id,title,model_config_json,created_at,updated_at)
+        VALUES ('agt_fixture','bot',1,'test','{}','now','now');",
+    )
+    .unwrap();
+    let mut accepted_roots = Vec::new();
+    let mut seq = 0;
+    for channel in ["cli", "email", "subagent"] {
+        for key in [None, Some(""), Some("call_a"), Some("call_a/call_b")] {
+            seq += 1;
+            let id = format!("evt_{seq}");
+            let result = db.execute("INSERT INTO timeline_events(id,agent_id,segment_id,stream_seq,batch_end_stream_seq,
+                channel,subagent_key,acts_for_role,actor_kind,kind,payload_json,content_sha256,occurred_at)
+                VALUES (?1,'agt_fixture',1,?2,?2,?3,?4,'member','user','message.user','{}','fixture','now')",
+                (&id,seq,channel,key));
+            match (channel, key) {
+                ("subagent", None | Some("")) => assert_check_rejected(result),
+                ("subagent", Some(_)) => assert_eq!(result.unwrap(), 1),
+                (_, None) => {
+                    assert_eq!(result.unwrap(), 1);
+                    accepted_roots.push(id);
+                }
+                (_, Some(_)) => assert_check_rejected(result),
+            }
+        }
+    }
+    let mut roots = db.prepare("SELECT id FROM timeline_events WHERE segment_id=1 AND subagent_key IS NULL ORDER BY stream_seq").unwrap();
+    let found = roots
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(found, accepted_roots);
+}
+
+fn assert_check_rejected(result: rusqlite::Result<usize>) {
+    match result.unwrap_err() {
+        rusqlite::Error::SqliteFailure(code, Some(message)) => {
+            assert_eq!(code.extended_code, rusqlite::ffi::SQLITE_CONSTRAINT_CHECK);
+            assert!(message.contains("ck_timeline_subagent_key"), "{message}");
+        }
+        other => panic!("expected the subagent key constraint, got {other}"),
+    }
+}

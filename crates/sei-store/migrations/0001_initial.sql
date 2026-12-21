@@ -314,7 +314,10 @@ CREATE TABLE timeline_events (
     content_sha256        TEXT NOT NULL,
     occurred_at           TEXT NOT NULL,
     UNIQUE (segment_id, stream_seq),
-    CONSTRAINT ck_timeline_subagent_key CHECK ((channel = 'subagent') = (subagent_key IS NOT NULL AND length(subagent_key) > 0)),
+    CONSTRAINT ck_timeline_subagent_key CHECK (
+        (channel <> 'subagent' AND subagent_key IS NULL)
+        OR (channel = 'subagent' AND subagent_key IS NOT NULL AND length(subagent_key) > 0)
+    ),
     CHECK (codec <> 254 OR payload_json = '{}')
 ) STRICT;
 
