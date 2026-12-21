@@ -33,7 +33,7 @@ pub enum RetryBilling {
     Subscription {
         account_ref: String,
         window_key: String,
-        ends_at: String,
+        ends_at: time::OffsetDateTime,
     },
 }
 
@@ -145,7 +145,8 @@ pub(super) fn record(
         || closed.input != input
         || closed.agent != agent
         || closed.target.queue_item_id != target.queue_item_id
-        || closed.target.task.as_ref().map(|t| t.task_id) != target.task.as_ref().map(|t| t.task_id)
+        || closed.target.task.as_ref().map(|t| (t.task_id, &t.run_id))
+            != target.task.as_ref().map(|t| (t.task_id, &t.run_id))
         || closed.fence.position > closed.nonconsumption.position
         || closed.inventory.position <= closed.nonconsumption.position
         || req.evidence.fence != closed.fence.digest
@@ -156,30 +157,15 @@ pub(super) fn record(
     }
     super::segment::check_head(tx, &op.expected)?;
     let agent = agent.to_string();
-    let prior=tx.query_row("SELECT i.id,i.schema_version,i.codec,i.payload_json,i.content_sha256,i.physical_session_id,i.turn_id
-        FROM timeline_events i WHERE i.agent_id=? AND i.segment_id=? AND i.kind='execution.observed'
-        AND i.schema_version IN (3,5) AND i.causation_event_id=? ORDER BY i.stream_seq DESC LIMIT 1",
-        params![agent,op.expected.head_segment_id,input.to_string()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,
-            r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?))).optional()?.ok_or(StoreError::Reconcile)?;
-    let (id, version, codec, json, hash, binding, turn) = prior;
-    if id != req.previous_attempt.to_string() {
-        return Err(StoreError::Conflict);
-    }
-    if codec != 0
-        || binding != closed.target.physical_session_id.to_string()
-        || turn != closed.target.turn_id
-    {
-        return Err(StoreError::Reconcile);
-    }
-    let (prior_target, prior_input) = attempt_target(version, &json, &hash, &id)?;
-    if prior_target != closed.target || prior_input != input {
-        return Err(StoreError::Reconcile);
-    }
+    verify_chain(tx, op, req, closed)?;
+    let binding = closed.target.physical_session_id.to_string();
     let row=tx.query_row("SELECT e.payload_json,e.content_sha256 FROM agent_queue_items q
         JOIN agents a ON a.id=q.agent_id JOIN space_state s ON s.singleton=1
         JOIN physical_sessions p ON p.id=a.active_physical_session_id AND p.agent_id=a.id
         JOIN physical_sessions old ON old.id=? AND old.agent_id=a.id
         JOIN timeline_events e ON e.id=q.input_event_id AND e.agent_id=a.id
+        LEFT JOIN agents owner ON owner.id=a.parent_agent_id
+        LEFT JOIN work_items task ON task.id=q.target_task_id
         WHERE s.space_id=? AND s.space_generation=? AND s.transfer_state='normal' AND s.estop_at IS NULL
         AND p.id=? AND p.status='active' AND p.provider=old.provider AND old.provider=? AND p.account_ref IS old.account_ref
         AND (p.native_session_id IS NOT NULL OR p.native_thread_id IS NOT NULL)
@@ -187,6 +173,7 @@ pub(super) fn record(
         AND q.input_event_id=? AND q.target_task_id IS ? AND q.content IS NULL AND q.channel=?
         AND e.kind='message.user' AND e.actor_kind='user' AND e.codec=0 AND e.schema_version=1
         AND e.channel=q.channel AND e.subagent_key IS NULL AND e.segment_id=?
+        AND e.seq>max(a.context_reset_seq,coalesce(owner.context_reset_seq,0),coalesce(task.context_reset_seq,0))
         AND NOT EXISTS(SELECT 1 FROM gates g WHERE g.status='pending' AND (g.agent_id=q.agent_id OR g.work_item_id=q.target_task_id))
         AND NOT EXISTS(SELECT 1 FROM rpc_idempotency_receipts WHERE kind='purge_outbox' AND state='pending')",
         params![binding,closed.space.to_string(),i64::try_from(target.space_generation.get()).map_err(|_|StoreError::Conflict)?,
@@ -194,11 +181,16 @@ pub(super) fn record(
         target.task.as_ref().map(|t|t.task_id.to_string()),serde_json::to_value(op.channel)?.as_str(),op.expected.head_segment_id],
         |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?.ok_or(StoreError::Reconcile)?;
     super::dispatch::require_current_task(tx, &agent, target)?;
-    let contradiction=tx.query_row("SELECT EXISTS(SELECT 1 FROM timeline_events e JOIN timeline_events i ON i.id=?
-        WHERE e.agent_id=i.agent_id AND e.seq>i.seq AND (e.causation_event_id=i.id OR
-            (e.physical_session_id=i.physical_session_id AND e.turn_id=i.turn_id))
-          AND e.kind IN ('native.confirmed','execution.observed','tool.call','tool.result','message.assistant'))",
-        [&id],|r|r.get::<_,bool>(0))?;
+    // A later acknowledgment may contradict the closure of any earlier attempt of this input.
+    let contradiction=tx.query_row("SELECT EXISTS(SELECT 1 FROM timeline_events i JOIN timeline_events e
+        ON e.segment_id=i.segment_id AND e.stream_seq>i.stream_seq AND e.agent_id=i.agent_id
+        WHERE i.segment_id=?1 AND i.causation_event_id=?2 AND i.schema_version IN (3,5) AND i.kind='execution.observed'
+          AND (e.causation_event_id=i.id OR (e.physical_session_id=i.physical_session_id AND e.turn_id=i.turn_id))
+          AND (e.kind IN ('native.confirmed','tool.call','tool.result','message.assistant')
+               OR (e.kind='execution.observed' AND e.schema_version NOT IN (3,5)
+                   AND NOT (e.schema_version=1 AND e.codec=0 AND e.actor_kind='system'
+                       AND sei_not_run(e.payload_json,e.content_sha256)))))",
+        (op.expected.head_segment_id,input.to_string()),|r|r.get::<_,bool>(0))?;
     if contradiction {
         return Err(StoreError::Reconcile);
     }
@@ -235,6 +227,72 @@ pub(super) fn record(
     Ok(receipt)
 }
 
+fn verify_chain(
+    tx: &Transaction<'_>,
+    op: &sei_types::store::HostOperation,
+    req: &RetryRequest,
+    closed: &ClosedAttempt,
+) -> Result<()> {
+    let input = req.dispatch.input_id;
+    let mut query=tx.prepare_cached("SELECT i.id,i.schema_version,i.codec,i.payload_json,i.content_sha256,
+        i.physical_session_id,i.turn_id,i.stream_seq,e.batch_end_stream_seq
+        FROM timeline_events e JOIN timeline_events i ON i.segment_id=e.segment_id AND i.stream_seq>=e.batch_end_stream_seq
+        WHERE e.id=? AND e.segment_id=? AND i.agent_id=e.agent_id AND i.kind='execution.observed'
+         AND i.schema_version IN (3,5) AND i.actor_kind='system' AND i.subagent_key IS NULL
+         AND i.causation_event_id=e.id ORDER BY i.stream_seq")?;
+    let mut rows = query.query((input.to_string(), op.expected.head_segment_id))?;
+    let mut previous = None;
+    let mut latest = None;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if row.get::<_, i64>(2)? != 0 {
+            return Err(StoreError::Reconcile);
+        }
+        let json: String = row.get(3)?;
+        let hash: String = row.get(4)?;
+        let (target, bound_input) = match (row.get::<_, u32>(1)?, previous) {
+            (sei_types::schema::DISPATCH_INTENT_VERSION, None)
+                if row.get::<_, i64>(7)? == row.get::<_, i64>(8)? =>
+            {
+                attempt_target(
+                    sei_types::schema::DISPATCH_INTENT_VERSION,
+                    &json,
+                    &hash,
+                    &id,
+                )?
+            }
+            (sei_types::schema::RETRY_INTENT_VERSION, Some(parent)) => {
+                let stored = StoredRetry::decode(&json, &hash, &id)?;
+                if stored.intent.previous_attempt != parent
+                    || stored.evidence.fence == req.evidence.fence
+                    || stored.evidence.nonconsumption == req.evidence.nonconsumption
+                    || stored.evidence.inventory == req.evidence.inventory
+                {
+                    return Err(StoreError::Reconcile);
+                }
+                (stored.intent.target, stored.intent.input_id)
+            }
+            _ => return Err(StoreError::Reconcile),
+        };
+        if input != bound_input
+            || target.physical_session_id.to_string() != row.get::<_, String>(5)?
+            || target.turn_id != row.get::<_, String>(6)?
+            || target.queue_item_id != req.dispatch.target.queue_item_id
+        {
+            return Err(StoreError::Reconcile);
+        }
+        previous = Some(id.parse().map_err(|_| StoreError::Reconcile)?);
+        latest = Some(target);
+    }
+    if previous != Some(req.previous_attempt) {
+        return Err(StoreError::Conflict);
+    }
+    if latest.as_ref() != Some(&closed.target) {
+        return Err(StoreError::Reconcile);
+    }
+    Ok(())
+}
+
 pub(super) fn attempt_target(
     version: u32,
     json: &str,
@@ -259,27 +317,28 @@ pub(super) fn attempt_target(
 
 fn check_inventory(tx: &Transaction<'_>, closed: &ClosedAttempt) -> Result<()> {
     let task = closed.target.task.as_ref();
-    let mut q=tx.prepare_cached("SELECT operation_id,request_sha256,state FROM effect_receipts
-        WHERE agent_id=? OR work_item_id=? OR run_id=? OR (agent_id IS NULL AND work_item_id IS NULL AND run_id IS NULL)")?;
-    let mut rows = q.query(params![
-        closed.agent.to_string(),
-        task.map(|t| t.task_id.to_string()),
-        task.map(|t| &t.run_id)
-    ])?;
-    let mut count = 0;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let hash: String = row.get(1)?;
-        let state: String = row.get(2)?;
-        if closed.effects.get(&id) != Some(&hash)
-            || !matches!(state.as_str(), "withdrawn" | "dropped")
-        {
+    let agent = closed.agent.to_string();
+    let task_id = task.map(|t| t.task_id.to_string());
+    let run = task.map(|t| &t.run_id);
+    let unresolved: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM effect_receipts
+        WHERE state IN ('pending','sending','unknown') AND (agent_id=?1 OR agent_id IS NULL)
+          AND (work_item_id IS ?2 OR work_item_id IS NULL) AND (run_id IS ?3 OR run_id IS NULL))",
+        params![agent, task_id, run],
+        |r| r.get(0),
+    )?;
+    if unresolved {
+        return Err(StoreError::Reconcile);
+    }
+    let mut verify = tx.prepare_cached(
+        "SELECT 1 FROM effect_receipts WHERE operation_id=? AND request_sha256=?
+        AND state IN ('withdrawn','dropped') AND (agent_id=? OR agent_id IS NULL)
+        AND (work_item_id IS ? OR work_item_id IS NULL) AND (run_id IS ? OR run_id IS NULL)",
+    )?;
+    for (id, hash) in &closed.effects {
+        if !verify.exists(params![id, hash, agent, task_id, run])? {
             return Err(StoreError::Reconcile);
         }
-        count += 1;
-    }
-    if count != closed.effects.len() {
-        return Err(StoreError::Reconcile);
     }
     Ok(())
 }
@@ -329,8 +388,8 @@ fn check_budget(
             && !account_ref.is_empty()
             && !window_key.is_empty()
             && tx.query_row(
-                "SELECT coalesce(julianday(?)>julianday('now'),0)",
-                [ends_at],
+                "SELECT ?>unixepoch('now')",
+                [ends_at.unix_timestamp()],
                 |r| r.get::<_, bool>(0),
             )? =>
         {

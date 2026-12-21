@@ -140,7 +140,6 @@ impl TimelineStore for StorePool {
         let segment = segment.clone();
         blocking::unblock(move || pool.read(|db| {
             let tx = db.unchecked_transaction()?;
-            super::segment::require_hot_history(&tx, agent)?;
             let agent = agent.to_string();
             let bounds = segment.bounds;
             let id = i64::try_from(bounds.segment_id).map_err(|_| StoreError::InvalidEvent)?;
@@ -154,6 +153,20 @@ impl TimelineStore for StorePool {
             )?;
             if cursor > end || !visible {
                 return Err(StoreError::Conflict);
+            }
+            // The cursor itself must be a verified batch end. A strictly later hot cursor
+            // lets this page proceed without reading a previous archive.
+            let seal: Option<bool> = tx.query_row(
+                "SELECT max(purged_at IS NOT NULL) FROM session_seals
+                 WHERE segment_id=?1 AND last_stream_seq>=?2
+                   AND first_seq<=coalesce((SELECT seq FROM timeline_events
+                       WHERE segment_id=?1 AND stream_seq=?3),9223372036854775807)",
+                (id,cursor,end), |r|r.get(0),
+            )?;
+            match seal {
+                Some(true)=>return Err(StoreError::Forbidden),
+                Some(false)=>return Err(StoreError::SealedHistoryUnavailable),
+                None=>{}
             }
             for bound in [cursor, end] {
                 if bound == 0 { continue; }

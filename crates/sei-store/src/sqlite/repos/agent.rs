@@ -41,7 +41,8 @@ fn check_coverage(
         let last =
             i64::try_from(range.to_stream_seq.get()).map_err(|_| StoreError::InvalidEvent)?;
         let unconfirmed = super::super::dispatch::UNCONFIRMED_INPUT;
-        let mut q = tx.prepare_cached(&format!("SELECT e.stream_seq,e.batch_end_stream_seq,e.kind,
+        let positions = super::super::dispatch::retry_positions("SELECT ?2");
+        let mut q = tx.prepare_cached(&format!("{positions} SELECT e.stream_seq,e.batch_end_stream_seq,e.kind,
             e.subagent_key IS NULL AND e.codec=0 AND NOT ({unconfirmed}) AND e.seq>a.context_reset_seq
             AND e.id NOT IN (SELECT input_event_id FROM agent_queue_items WHERE agent_id=?1
                 AND status IN ('recalled','cancelled') AND input_event_id IS NOT NULL) AS retained

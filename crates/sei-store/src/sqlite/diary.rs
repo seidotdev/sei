@@ -107,8 +107,9 @@ fn read_snapshot(
         ":task IS NULL"
     };
     let unconfirmed = super::dispatch::UNCONFIRMED_INPUT;
+    let positions = super::dispatch::retry_positions("SELECT :segment");
     let sql = format!(
-        "SELECT e.seq,e.id,substr(e.occurred_at,1,64),e.kind,
+        "{positions} SELECT e.seq,e.id,substr(e.occurred_at,1,64),e.kind,
              CASE e.kind WHEN 'tool.call' THEN substr(json_extract(e.payload_json,'$.tool_name'),1,161)
                 WHEN 'tool.result' THEN CASE json_extract(e.payload_json,'$.is_error') WHEN 1 THEN 'failed' ELSE 'finished' END
                 ELSE substr(json_extract(e.payload_json,'$.text'),1,1025) END,

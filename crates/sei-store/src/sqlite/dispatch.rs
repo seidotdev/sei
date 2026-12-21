@@ -163,17 +163,32 @@ pub(super) fn require_current_task(
     Ok(())
 }
 
+// Resolve retry positions once per statement. The original intent already has an indexed batch end.
+pub(super) fn retry_positions(segments: &str) -> String {
+    format!(
+        "WITH retry_positions AS MATERIALIZED (
+        SELECT causation_event_id AS input_id,max(stream_seq) AS last_seq FROM timeline_events
+        WHERE segment_id IN ({segments}) AND kind='execution.observed' AND schema_version=5
+          AND actor_kind='system' AND subagent_key IS NULL GROUP BY causation_event_id)"
+    )
+}
+
+const QUEUE_SEGMENTS: &str = "SELECT DISTINCT e.segment_id FROM agent_queue_items q
+    JOIN timeline_events e ON e.id=q.input_event_id WHERE q.agent_id=?1 AND q.status='dispatched'";
+
 // Both forms of dispatch reference the permanent input. The newest attempt owns its confirmation.
 macro_rules! latest_attempt {
     () => {
         "SELECT next.id FROM timeline_events next WHERE next.segment_id=e.segment_id
-         AND next.stream_seq>=e.batch_end_stream_seq AND next.agent_id=e.agent_id
+         AND next.stream_seq=coalesce((SELECT last_seq FROM retry_positions WHERE input_id=e.id),e.batch_end_stream_seq)
+         AND next.agent_id=e.agent_id
          AND next.kind='execution.observed' AND next.schema_version IN (3,5)
-         AND next.actor_kind='system' AND next.subagent_key IS NULL AND next.causation_event_id=e.id
-         ORDER BY next.stream_seq DESC LIMIT 1"
+         AND next.actor_kind='system' AND next.subagent_key IS NULL AND next.causation_event_id=e.id"
     };
 }
 pub(super) const UNCONFIRMED_INPUT: &str = concat!("e.kind='message.user' AND EXISTS (
+    SELECT 1 FROM timeline_events first WHERE first.segment_id=e.segment_id AND first.stream_seq=e.batch_end_stream_seq
+      AND first.kind='execution.observed' AND first.schema_version=3 AND first.causation_event_id=e.id) AND EXISTS (
     SELECT 1 FROM timeline_events intent WHERE intent.id=(",latest_attempt!(),")
       AND (intent.codec<>0 OR NOT EXISTS (SELECT 1 FROM timeline_events c
         WHERE c.physical_session_id=intent.physical_session_id AND c.kind='native.confirmed'
@@ -241,6 +256,33 @@ pub(super) fn register_confirmation_check(db: &rusqlite::Connection) -> Result<(
         },
     )?;
     db.create_scalar_function(
+        "sei_not_run",
+        2,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_DIRECTONLY,
+        |ctx| {
+            let json: String = ctx.get(0)?;
+            let hash: String = ctx.get(1)?;
+            let Ok(payload) = serde_json::from_str::<serde_json::Value>(&json) else {
+                return Ok(false);
+            };
+            if canonical_content_sha256(&payload).ok().as_ref() != Some(&hash) {
+                return Ok(false);
+            }
+            use sei_types::event::{ExecutionObservation, Outcome, Phase, Source, Subject};
+            Ok(
+                serde_json::from_value::<ExecutionObservation>(payload).is_ok_and(|o| {
+                    let obs = o.observation();
+                    matches!(obs.subject, Subject::Turn)
+                        && matches!(obs.capture.source, Source::Host | Source::Verifier)
+                        && obs.phase == Phase::Reconciled
+                        && matches!(obs.outcome, Some(Outcome::NotRun))
+                }),
+            )
+        },
+    )?;
+    db.create_scalar_function(
         "sei_verified_pause",
         6,
         FunctionFlags::SQLITE_UTF8
@@ -273,22 +315,27 @@ fn unconfirmed_queue(scope: &str) -> String {
 }
 
 fn has_unconfirmed(db: &rusqlite::Connection, agent: &str) -> Result<bool> {
-    let mut query = db.prepare_cached(&format!("SELECT {}", unconfirmed_queue("q.agent_id=?")))?;
+    let mut query = db.prepare_cached(&format!(
+        "{} SELECT {}",
+        retry_positions(QUEUE_SEGMENTS),
+        unconfirmed_queue("q.agent_id=?1")
+    ))?;
     Ok(query.query_row([agent], |r| r.get(0))?)
 }
 
 // A native confirmation can precede settlement. It releases the input for context reads only.
 fn has_unsettled(db: &rusqlite::Connection, agent: &str) -> Result<bool> {
-    let mut query=db.prepare_cached(concat!("SELECT EXISTS(SELECT 1 FROM agent_queue_items q
+    let sql=concat!("SELECT EXISTS(SELECT 1 FROM agent_queue_items q
         JOIN timeline_events e ON e.id=q.input_event_id
         JOIN timeline_events i ON i.id=(",latest_attempt!(),")
-        WHERE q.agent_id=? AND q.status='dispatched' AND i.kind='execution.observed'
+        WHERE q.agent_id=?1 AND q.status='dispatched' AND i.kind='execution.observed'
           AND i.causation_event_id=e.id
           AND NOT EXISTS (SELECT 1 FROM timeline_events s
               WHERE s.segment_id=i.segment_id AND s.stream_seq>i.stream_seq AND s.kind='execution.observed'
                 AND s.schema_version IN (1,4) AND s.codec=0 AND s.actor_kind='system' AND s.subagent_key IS NULL
                 AND s.agent_id=i.agent_id AND s.physical_session_id=i.physical_session_id
-                AND s.causation_event_id=i.id AND s.turn_id=i.turn_id AND ((s.schema_version=1 AND sei_settled_turn(s.payload_json,s.content_sha256)) OR (s.schema_version=4 AND sei_verified_pause(s.payload_json,s.content_sha256,s.id,i.id,i.physical_session_id,i.turn_id)))))"))?;
+                AND s.causation_event_id=i.id AND s.turn_id=i.turn_id AND ((s.schema_version=1 AND sei_settled_turn(s.payload_json,s.content_sha256)) OR (s.schema_version=4 AND sei_verified_pause(s.payload_json,s.content_sha256,s.id,i.id,i.physical_session_id,i.turn_id)))))");
+    let mut query = db.prepare_cached(&format!("{} {sql}", retry_positions(QUEUE_SEGMENTS)))?;
     Ok(query.query_row([agent], |r| r.get(0))?)
 }
 
@@ -308,10 +355,11 @@ pub(super) fn pause_unconfirmed(pool: &super::StorePool) -> Result<()> {
         loop {
             let agent = agent.clone();
             let changed = pool.writer.transaction(None, move |tx| {
+                let positions=retry_positions(QUEUE_SEGMENTS);
                 let unresolved=unconfirmed_queue("q.agent_id=pending.agent_id AND q.target_task_id IS pending.target_task_id");
                 Ok(tx.execute(
-                    &format!("UPDATE agent_queue_items SET status='paused',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                     WHERE id IN (SELECT id FROM agent_queue_items pending WHERE agent_id=? AND status='pending'
+                    &format!("{positions} UPDATE agent_queue_items SET status='paused',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                     WHERE id IN (SELECT id FROM agent_queue_items pending WHERE agent_id=?1 AND status='pending'
                          AND {unresolved} ORDER BY position LIMIT 256)"),
                     [agent],
                 )?)
