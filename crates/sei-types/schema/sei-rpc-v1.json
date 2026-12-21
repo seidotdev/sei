@@ -1,0 +1,211 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sei RPC version 1",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "req"
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "idempotency_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "traceparent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "params": {}
+      },
+      "required": [
+        "t",
+        "id",
+        "method",
+        "params"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "res"
+        },
+        "id": {
+          "type": "string"
+        },
+        "ok": {
+          "const": true
+        },
+        "result": {}
+      },
+      "required": [
+        "t",
+        "id",
+        "ok",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "res"
+        },
+        "id": {
+          "type": "string"
+        },
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "$ref": "#/$defs/error"
+        }
+      },
+      "required": [
+        "t",
+        "id",
+        "ok",
+        "error"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "evt"
+        },
+        "sub_id": {
+          "type": "string"
+        },
+        "topic": {
+          "type": "string"
+        },
+        "data": {},
+        "ephemeral": {
+          "const": true
+        }
+      },
+      "required": [
+        "t",
+        "sub_id",
+        "topic",
+        "data",
+        "ephemeral"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "evt"
+        },
+        "sub_id": {
+          "type": "string"
+        },
+        "topic": {
+          "type": "string"
+        },
+        "data": {},
+        "ephemeral": {
+          "const": false
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "cursor": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "sub_id",
+        "topic",
+        "data",
+        "ephemeral",
+        "seq",
+        "cursor"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "t": {
+          "const": "cancel"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "t",
+        "id"
+      ]
+    }
+  ],
+  "$defs": {
+    "error": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "enum": [
+            "INTERNAL",
+            "INVALID_PARAMS",
+            "CONFLICT",
+            "CONFLICT_IDEMPOTENCY",
+            "UNAUTHORIZED",
+            "DEVICE_REVOKED",
+            "FINGERPRINT_MISMATCH",
+            "SCOPE_FORBIDDEN",
+            "SSRF_BLOCKED",
+            "GATE_REQUIRED",
+            "BUDGET_EXCEEDED",
+            "RUNAWAY_CIRCUIT_OPEN",
+            "SCHEMA_READ_ONLY",
+            "STORAGE_OUTCOME_UNKNOWN",
+            "MIGRATION_FAILED",
+            "HOST_UNREACHABLE",
+            "SWITCH_IN_PROGRESS",
+            "PROVIDER_PREFLIGHT_FAILED",
+            "OFFLINE_MODE_BLOCKED",
+            "DIRTY_WORKTREE",
+            "QUEUE_PAUSED",
+            "RESYNC_REQUIRED",
+            "SLOW_CONSUMER",
+            "DAEMON_DRAINING",
+            "DAEMON_SHUTTING_DOWN",
+            "RATE_LIMITED"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "details": {}
+      },
+      "required": [
+        "code",
+        "message",
+        "retryable"
+      ]
+    }
+  }
+}

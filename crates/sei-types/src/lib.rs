@@ -1,0 +1,12 @@
+//! Shared data contracts for Sei.
+
+pub mod config;
+pub mod envelope;
+pub mod error;
+pub mod event;
+pub mod gate;
+pub mod id;
+pub mod policy;
+pub mod sanitize;
+pub mod schema;
+pub mod store;
