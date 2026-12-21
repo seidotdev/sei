@@ -2,8 +2,11 @@
 """A stand-in for `codex app-server` over stdio. FAKE_CODEX picks the behavior:
 edit (write hello.txt), env (dump the environment, then edit), ask (request a command
 approval), noisy (flood stderr, start a grandchild, then never finish), crash (flood stderr
-and exit before the handshake)."""
-import json, os, subprocess, sys
+and exit before the handshake), stream (stream a message with SYNTH_SECRET split across
+deltas, run a command, then finish with a shorter final text), hang (start a command and a
+message, then wait to be interrupted). With FAKE_TURNS_LOG set, every turn/start appends a
+line to that file, outside the workspace."""
+import json, os, subprocess, sys, time
 
 mode = os.environ.get("FAKE_CODEX", "edit")
 cwd = os.getcwd()
@@ -31,6 +34,34 @@ def edit():
     send(item({"type": "agentMessage", "id": "i2", "text": "done"}))
     finish("completed")
 
+def stream():
+    secret = os.environ.get("SYNTH_SECRET", "")
+    item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": "t1", "turnId": "u1", "item": i}}
+    delta = lambda text: send({"method": "item/agentMessage/delta",
+                               "params": {"threadId": "t1", "turnId": "u1", "itemId": "m1", "delta": text}})
+    send(item("started", {"type": "commandExecution", "id": "c1", "command": "echo " + secret, "status": "inProgress"}))
+    send(item("completed", {"type": "commandExecution", "id": "c1", "command": "echo " + secret,
+                            "aggregatedOutput": secret + "\n" + "y" * 300_000, "exitCode": 0, "status": "completed"}))
+    half = len(secret) // 2
+    for text in ["Token: ", secret[:half], secret[half:], " and a long draft that the final text replaces"]:
+        delta(text)
+        # Longer than the Worker's 50 ms merge window, so each delta is its own live frame.
+        time.sleep(0.08)
+    send(item("completed", {"type": "agentMessage", "id": "m1", "text": "Final: " + secret + "."}))
+    finish("completed")
+
+def hang():
+    # Tell the crash tests which processes to look for: the Worker is this process's parent.
+    # The running "migration": a tool process that outlives this one unless its group is stopped.
+    tool = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if os.environ.get("FAKE_TURNS_LOG"):
+        with open(os.environ["FAKE_TURNS_LOG"] + ".pids", "w") as f:
+            json.dump({"worker": os.getppid(), "codex": os.getpid(), "tool": tool.pid}, f)
+    item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": "t1", "turnId": "u1", "item": i}}
+    send(item("started", {"type": "commandExecution", "id": "c9", "command": "make migrate", "status": "inProgress"}))
+    send({"method": "item/agentMessage/delta",
+          "params": {"threadId": "t1", "turnId": "u1", "itemId": "m9", "delta": "Applying migration 3"}})
+
 for line in sys.stdin:
     message = json.loads(line)
     method, ident = message.get("method"), message.get("id")
@@ -47,7 +78,14 @@ for line in sys.stdin:
     elif method == "thread/start":
         send({"id": ident, "result": {"thread": {"id": "t1"}}})
     elif method == "turn/start":
+        # A prompt of `fake:<mode>` picks this turn's behavior, for a daemon already running.
+        prompt = (message.get("params", {}).get("input") or [{}])[0].get("text", "")
+        if prompt.startswith("fake:"):
+            mode = prompt[5:].split()[0]
         send({"id": ident, "result": {"turn": {"id": "u1", "status": "inProgress", "items": []}}})
+        if os.environ.get("FAKE_TURNS_LOG"):
+            with open(os.environ["FAKE_TURNS_LOG"], "a") as f:
+                f.write(mode + "\n")
         sys.stderr.write("log line on stderr only\n")
         sys.stderr.flush()
         if mode == "env":
@@ -55,6 +93,10 @@ for line in sys.stdin:
             edit()
         elif mode == "edit":
             edit()
+        elif mode == "stream":
+            stream()
+        elif mode == "hang":
+            hang()
         elif mode == "ask":
             send({"id": "s1", "method": "item/commandExecution/requestApproval",
                   "params": {"threadId": "t1", "turnId": "u1", "itemId": "i1", "command": "touch ran.txt", "cwd": "/"}})

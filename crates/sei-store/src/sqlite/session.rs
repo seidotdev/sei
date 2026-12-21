@@ -1,14 +1,18 @@
 //! Sessions a project's coordinator delegates a turn to.
 use super::{
-    Result, StoreError, StorePool, authorization,
+    Result, StoreError, StorePool, authorization, group_commit,
     project::{NOW, new_id},
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
+    event::{Capture, Completeness, EventContent, Observation, Outcome, Phase, Source, Subject},
     id::{AgentId, PhysicalSessionId},
     sanitize::canonical_content_sha256,
-    schema::{GrantTarget, Permission},
-    store::{DelegatedSession, SessionDelegation, SessionStore, StoreCaller, StoreResult},
+    schema::{ActorKind, DiaryChannel, GrantTarget, Permission, TrustRole},
+    store::{
+        CommitReceipt, DelegatedSession, ExpectedHead, NewEvent, SessionDelegation, SessionStore,
+        StorageWrite, StoreCaller, StoreResult, TurnSettlement,
+    },
 };
 use serde_json::json;
 
@@ -107,24 +111,133 @@ fn delegate(
     Ok(delegated)
 }
 
+fn head(tx: &Transaction<'_>, agent: AgentId) -> Result<ExpectedHead> {
+    Ok(tx.query_row(
+        "SELECT head_segment_id,path_version,
+           coalesce((SELECT max(stream_seq) FROM timeline_events WHERE segment_id=a.head_segment_id),0)
+         FROM agents a WHERE id=? AND deleted_at IS NULL",
+        [agent.to_string()],
+        |r| {
+            Ok(ExpectedHead {
+                agent_id: agent,
+                head_segment_id: r.get(0)?,
+                path_version: r.get(1)?,
+                stream_seq: r.get(2)?,
+            })
+        },
+    )?)
+}
+
+/// Commit one append batch as the host, through the same checks as `ControlStore::commit`.
+fn append(
+    tx: &Transaction<'_>,
+    expected: ExpectedHead,
+    events: Vec<NewEvent>,
+) -> Result<CommitReceipt> {
+    let batch = vec![StorageWrite::Append { expected, events }];
+    let digest = group_commit::batch_digest(&StoreCaller::Host, &batch)?;
+    group_commit::apply(tx, &StoreCaller::Host, batch, &digest, None)
+}
+
+fn fenced(tx: &Transaction<'_>, fence: PhysicalSessionId, agent: AgentId) -> Result<()> {
+    let open: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM physical_sessions p JOIN agents a ON a.active_physical_session_id=p.id
+         WHERE p.id=? AND p.agent_id=? AND p.status='delivering' AND a.deleted_at IS NULL)",
+        (fence.to_string(), agent.to_string()),
+        |r| r.get(0),
+    )?;
+    if open {
+        Ok(())
+    } else {
+        Err(StoreError::Fenced)
+    }
+}
+
 fn finish(
     tx: &Transaction<'_>,
-    session: &DelegatedSession,
-    thread: Option<&str>,
-    succeeded: bool,
+    session: AgentId,
+    physical: PhysicalSessionId,
+    end: &TurnSettlement,
 ) -> Result<()> {
+    // Only the turn's own vendor session settles it, once.
+    fenced(tx, physical, session)?;
+    let lost = end.outcome == Outcome::Unknown;
+    let fact = NewEvent {
+        id: new_id("evt_"),
+        channel: DiaryChannel::Cli,
+        subagent_key: None,
+        acts_for_role: TrustRole::Owner,
+        turn_id: end.turn_id.clone(),
+        causation_event_id: None,
+        trace_id: None,
+        physical_session_id: Some(physical),
+        raw_event_id: None,
+        actor_kind: ActorKind::System,
+        is_state_block: false,
+        content: EventContent::ExecutionObserved(
+            Observation {
+                subject: Subject::Turn,
+                phase: if lost {
+                    Phase::ObservationLost
+                } else {
+                    Phase::Settled
+                },
+                capture: Capture {
+                    source: Source::Host,
+                    completeness: Completeness::Complete,
+                    losses: Vec::new(),
+                },
+                outcome: Some(end.outcome),
+                reason: Some(end.reason.clone()),
+                content_blocks: Vec::new(),
+            }
+            .try_into()
+            .map_err(|_| StoreError::InvalidEvent)?,
+        ),
+        occurred_at: jiff::Timestamp::now().to_string(),
+    };
+    append(tx, head(tx, session)?, vec![fact])?;
+    // A cancelled or interrupted vendor thread can still be resumed; a lost or failed one cannot.
+    let resumable = matches!(
+        end.outcome,
+        Outcome::Succeeded | Outcome::Cancelled | Outcome::Interrupted
+    );
     tx.execute(
         &format!("UPDATE physical_sessions SET native_thread_id=coalesce(?,native_thread_id),status=?,updated_at={NOW} WHERE id=?"),
-        (thread, if succeeded { "closed" } else { "failed" }, session.physical_session_id.to_string()),
+        (end.native_thread_id.as_deref(), if resumable { "closed" } else { "failed" }, physical.to_string()),
     )?;
     tx.execute(
         &format!("UPDATE agents SET status=?,updated_at={NOW} WHERE id=? AND status='running'"),
         (
-            if succeeded { "idle" } else { "error" },
-            session.session_id.to_string(),
+            if resumable { "idle" } else { "error" },
+            session.to_string(),
         ),
     )?;
     Ok(())
+}
+
+fn reconcile(tx: &Transaction<'_>) -> Result<Vec<AgentId>> {
+    let open: Vec<(String, String)> = tx
+        .prepare(
+            "SELECT a.id,p.id FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
+             WHERE a.kind='session' AND a.status='running' AND p.status='delivering' AND a.deleted_at IS NULL",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let lost = TurnSettlement {
+        outcome: Outcome::Unknown,
+        reason: "the daemon stopped during the turn; nothing was run again".into(),
+        native_thread_id: None,
+        turn_id: None,
+    };
+    open.into_iter()
+        .map(|(agent, physical)| {
+            let agent: AgentId = agent.parse().map_err(|_| StoreError::Reconcile)?;
+            let physical = physical.parse().map_err(|_| StoreError::Reconcile)?;
+            finish(tx, agent, physical, &lost)?;
+            Ok(agent)
+        })
+        .collect()
 }
 
 impl SessionStore for StorePool {
@@ -144,16 +257,48 @@ impl SessionStore for StorePool {
     async fn finish_session(
         &self,
         session: &DelegatedSession,
-        native_thread_id: Option<String>,
-        succeeded: bool,
+        settlement: TurnSettlement,
     ) -> StoreResult<()> {
-        let (writer, session) = (self.writer.clone(), session.clone());
+        let (writer, agent, physical) = (
+            self.writer.clone(),
+            session.session_id,
+            session.physical_session_id,
+        );
+        blocking::unblock(move || {
+            writer.transaction(None, move |tx| finish(tx, agent, physical, &settlement))
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    async fn stream_head(&self, agent: AgentId) -> StoreResult<ExpectedHead> {
+        let writer = self.writer.clone();
+        blocking::unblock(move || writer.transaction(None, move |tx| head(tx, agent)))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn append_turn(
+        &self,
+        fence: PhysicalSessionId,
+        expected: ExpectedHead,
+        events: Vec<NewEvent>,
+    ) -> StoreResult<CommitReceipt> {
+        let writer = self.writer.clone();
         blocking::unblock(move || {
             writer.transaction(None, move |tx| {
-                finish(tx, &session, native_thread_id.as_deref(), succeeded)
+                fenced(tx, fence, expected.agent_id)?;
+                append(tx, expected, events)
             })
         })
         .await
         .map_err(Into::into)
+    }
+
+    async fn reconcile_sessions(&self) -> StoreResult<Vec<AgentId>> {
+        let writer = self.writer.clone();
+        blocking::unblock(move || writer.transaction(None, reconcile))
+            .await
+            .map_err(Into::into)
     }
 }

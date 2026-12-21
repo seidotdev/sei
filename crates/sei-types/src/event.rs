@@ -362,6 +362,53 @@ pub use transcript_ir::{
 
 type Fields = serde_json::Map<String, serde_json::Value>;
 
+/// Timings observed while one block streamed, counted on the vendor's own deltas before any
+/// merging. A missing observation stays empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct StreamStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gap_ms: Option<u64>,
+}
+
+/// Per vendor delta: milliseconds since the previous one and its length in bytes. Never text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CompactStreamTrace {
+    pub points: Vec<[u64; 2]>,
+    /// More deltas arrived than the policy allows to keep.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// What one turn may capture. The daemon sets it at admission; the Worker never exceeds it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CapturePolicy {
+    /// Keep a compact stream trace. Off unless a Run explicitly allows it.
+    pub trace: bool,
+    pub trace_points: usize,
+    /// Larger outputs move to the blob store, leaving a preview in the event.
+    pub inline_bytes: usize,
+    /// Larger outputs are not stored at all; the event records the loss.
+    pub max_object_bytes: usize,
+}
+
+impl Default for CapturePolicy {
+    fn default() -> Self {
+        Self {
+            trace: false,
+            trace_points: 4096,
+            // shortcut: the low end of the 256 KiB to 2 MiB inline budget; measure before raising.
+            inline_bytes: 256 * 1024,
+            max_object_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
 /// Content admitted for a new timeline append. The discriminator selects the payload type.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", content = "payload_json")]
@@ -373,6 +420,13 @@ pub enum EventContent {
         #[serde(flatten)]
         message: Sourced<Message>,
         producer: Producer,
+        /// Absent for a complete message; `partial` with the losses when a turn ended mid-stream.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture: Option<Capture>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stats: Option<StreamStats>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace: Option<CompactStreamTrace>,
     },
     #[serde(rename = "message.system")]
     System {
@@ -385,7 +439,15 @@ pub enum EventContent {
     #[serde(rename = "tool.call")]
     ToolCall(Sourced<ToolCall>),
     #[serde(rename = "tool.result")]
-    ToolResult(Sourced<ToolResult>),
+    ToolResult {
+        #[serde(flatten)]
+        result: Sourced<ToolResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture: Option<Capture>,
+        /// Size of the whole output when `blob_sha256` holds it and the blocks are a preview.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        byte_length: Option<u64>,
+    },
     #[serde(rename = "execution.observed")]
     ExecutionObserved(ExecutionObservation),
     #[serde(rename = "handoff")]

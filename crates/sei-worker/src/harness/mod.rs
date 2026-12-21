@@ -3,6 +3,19 @@ pub mod codex;
 
 use serde::{Deserialize, Serialize};
 
+/// What a harness driver reports to the daemon, in order.
+#[derive(Debug)]
+pub enum Out {
+    /// The vendor's process group, for the daemon to stop if the Worker dies first.
+    Process(u32),
+    /// Safe live text. Never stored.
+    Delta(crate::stream::Delta),
+    /// Redacted text an event about to be sent refers to by SHA-256.
+    Blob { sha256: String, text: String },
+    /// One atomic batch of facts, each `{id, turn_id, raw_event_id, occurred_at, content}`.
+    Facts(Vec<serde_json::Value>),
+}
+
 /// How a turn ended, as the vendor or the Worker observed it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "status")]

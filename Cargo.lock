@@ -791,6 +791,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "nix",
+ "rusqlite",
  "sei-control",
  "sei-link",
  "sei-types",
@@ -822,6 +823,7 @@ dependencies = [
 name = "sei-control"
 version = "0.1.0"
 dependencies = [
+ "jiff",
  "nix",
  "rusqlite",
  "sei-link",
@@ -889,6 +891,7 @@ name = "sei-worker"
 version = "0.1.0"
 dependencies = [
  "git-cow",
+ "jiff",
  "nix",
  "sei-codex-app-server-client",
  "sei-link",
@@ -898,6 +901,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "ulid",
 ]
 
 [[package]]

@@ -3,11 +3,12 @@
 use sei_codex_app_server_client::ClientError;
 use sei_worker::{
     harness::{
-        TurnEnd,
+        Out, TurnEnd,
         codex::{TurnSpec, run_turn},
     },
     policy::Policy,
     process::clean_env,
+    stream::Redactor,
 };
 use std::{
     ffi::OsString,
@@ -20,21 +21,148 @@ fn fake() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-codex.py")
 }
 
+const SECRET: &str = "SYNTH-MARKER-7f3a9c";
+
 fn spec(dir: &Path, mode: &str) -> TurnSpec {
+    spec_with(dir, mode).0
+}
+
+/// The spec and everything the turn reports.
+fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, tokio::sync::mpsc::Receiver<Out>) {
+    let (out, outs) = tokio::sync::mpsc::channel(1024);
     let host = [
         ("HOME", std::env::var("HOME").unwrap()),
         ("PATH", std::env::var("PATH").unwrap()),
         ("CLAUDE_CODE_ENTRYPOINT", "cli".into()),
         ("OPENAI_API_KEY", "sk-not-for-codex".into()),
         ("FAKE_CODEX", mode.into()),
+        ("SYNTH_SECRET", SECRET.into()),
     ]
     .map(|(k, v)| (OsString::from(k), OsString::from(v)));
-    TurnSpec {
+    let spec = TurnSpec {
         program: fake(),
         cwd: dir.to_path_buf(),
         prompt: "create hello.txt".into(),
-        env: clean_env(host, &["FAKE_CODEX".into()], "run-1"),
+        env: clean_env(host, &["FAKE_CODEX".into(), "SYNTH_SECRET".into()], "run-1"),
         policy: Policy::default(),
+        capture: Default::default(),
+        redactor: Redactor::new([SECRET.to_owned()]),
+        out,
+    };
+    (spec, outs)
+}
+
+/// Everything the turn reported, once it has ended.
+fn drain(mut outs: tokio::sync::mpsc::Receiver<Out>) -> Vec<Out> {
+    let mut all = Vec::new();
+    while let Ok(out) = outs.try_recv() {
+        all.push(out);
+    }
+    all
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streamed_output_never_shows_a_secret_split_across_frames_and_the_final_text_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, outs) = spec_with(dir.path(), "stream");
+    let outcome = run_turn(spec, pending()).await.unwrap();
+    assert_eq!(outcome.end, TurnEnd::Completed);
+    let outs = drain(outs);
+    let mut live = String::new();
+    let mut facts = Vec::new();
+    let mut blobs = Vec::new();
+    for out in &outs {
+        match out {
+            Out::Delta(d) => {
+                assert_eq!(d.offset, live.len(), "live text is contiguous");
+                live.push_str(&d.text);
+            }
+            Out::Facts(batch) => facts.extend(batch.iter().cloned()),
+            Out::Blob { sha256, text } => blobs.push((sha256.clone(), text.clone())),
+            Out::Process(_) => {}
+        }
+    }
+    // The 300 KB output was redacted before it moved to a blob; the result keeps a preview.
+    assert_eq!(blobs.len(), 1);
+    assert!(blobs[0].1.starts_with("[REDACTED]\nyyy"));
+    let everything = format!(
+        "{live}{}{}",
+        serde_json::to_string(&facts).unwrap(),
+        blobs[0].1
+    );
+    assert!(!everything.contains("MARKER"), "{everything}");
+    assert!(
+        live.starts_with("Token: [REDACTED] and a long draft"),
+        "{live}"
+    );
+    let kinds: Vec<&str> = facts
+        .iter()
+        .map(|f| f["content"]["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["tool.call", "tool.result", "message.assistant"]);
+    let result = &facts[1]["content"]["payload_json"];
+    assert_eq!(result["blob_sha256"], blobs[0].0);
+    assert_eq!(result["byte_length"], blobs[0].1.len());
+    // The final frame replaces the streamed draft, though shorter, and carries vendor stats.
+    let message = &facts[2]["content"]["payload_json"];
+    assert_eq!(message["text"], "Final: [REDACTED].");
+    assert_eq!(message["stats"]["delta_count"], 4);
+    assert_eq!(message["capture"]["losses"][0]["reason"], "redacted");
+    assert!(
+        message.get("trace").is_none(),
+        "the trace is off by default"
+    );
+    assert_eq!(outcome.message, "Final: [REDACTED].");
+    for fact in &facts {
+        let _: sei_types::event::EventContent =
+            serde_json::from_value(fact["content"].clone()).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_turn_freezes_its_partial_output_and_never_reports_an_unfinished_tool_as_called()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, outs) = spec_with(dir.path(), "hang");
+    let outcome = run_turn(spec, tokio::time::sleep(Duration::from_millis(400)))
+        .await
+        .unwrap();
+    assert_eq!(outcome.end, TurnEnd::Cancelled);
+    let batches: Vec<Vec<serde_json::Value>> = drain(outs)
+        .into_iter()
+        .filter_map(|o| match o {
+            Out::Facts(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(batches.len(), 1, "the frozen end is one atomic batch");
+    let kinds: Vec<&str> = batches[0]
+        .iter()
+        .map(|f| f["content"]["kind"].as_str().unwrap())
+        .collect();
+    assert!(
+        !kinds.contains(&"tool.call") && !kinds.contains(&"tool.result"),
+        "{kinds:?}"
+    );
+    let partial = batches[0]
+        .iter()
+        .find(|f| f["content"]["kind"] == "message.assistant")
+        .unwrap();
+    let payload = &partial["content"]["payload_json"];
+    assert_eq!(payload["text"], "Applying migration 3");
+    assert_eq!(payload["capture"]["completeness"], "partial");
+    assert_eq!(
+        payload["capture"]["losses"][0]["reason"],
+        "stream_interrupted"
+    );
+    let lost = batches[0]
+        .iter()
+        .find(|f| f["content"]["kind"] == "execution.observed")
+        .unwrap();
+    assert_eq!(lost["content"]["payload_json"]["outcome"], "unknown");
+    for fact in &batches[0] {
+        let _: sei_types::event::EventContent =
+            serde_json::from_value(fact["content"].clone()).unwrap();
     }
 }
 

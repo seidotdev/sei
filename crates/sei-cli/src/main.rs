@@ -222,8 +222,18 @@ async fn exec(
         .map_err(fail)?
         .expect("started");
     let params = json!({ "project_id": project, "workspace_id": workspace, "prompt": prompt, "pass_env": pass_env });
+    // Live text goes to stderr as it streams; stdout carries only the final JSON.
     let result = connection
-        .call_keyed("session.exec", params, Some(new_key()))
+        .call_streaming("session.exec", params, Some(new_key()), |topic, data| {
+            if topic == "agent.delta"
+                && let Some(text) = data["text"].as_str()
+            {
+                use std::io::Write;
+                let mut err = std::io::stderr().lock();
+                let _ = err.write_all(text.as_bytes());
+                let _ = err.flush();
+            }
+        })
         .await;
     let launched = connection.launched.take();
     // Release the connection before confirming that the daemon this command started is gone.

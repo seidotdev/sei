@@ -22,6 +22,7 @@ tokio = { version = "1", features = ["io-std", "rt-multi-thread", "signal", "tim
 
 [dev-dependencies]
 nix = { version = "0.31", features = ["process", "signal"] }
+rusqlite = "0.41.1"
 tempfile = "3"
 sei-types = { path = "../sei-types" }
 tokio = { version = "1", features = ["rt", "macros", "net", "io-util"] }

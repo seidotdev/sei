@@ -79,6 +79,8 @@ struct Shared {
     trust: tokio::sync::Mutex<()>,
     workspaces: crate::workspace::Workspaces,
     workers: crate::worker::Workers,
+    /// Delegated turns, which outlive the request that started them until they are settled.
+    turns: Mutex<tokio::task::JoinSet<()>>,
     ambient: std::collections::HashMap<String, String>,
 }
 
@@ -103,6 +105,11 @@ pub async fn run(
     })?;
     // Every Space has its `@sei` from the start.
     let space = store.init_space().await.map_err(DaemonError::Init)?;
+    // A turn the previous daemon left running is settled as lost before anyone can connect.
+    store
+        .reconcile_sessions()
+        .await
+        .map_err(DaemonError::Init)?;
     let home = home.canonicalize().map_err(DaemonError::Io)?;
     let listener = match uds::publish(&home) {
         Ok(listener) => listener,
@@ -126,6 +133,7 @@ pub async fn run(
         trust: tokio::sync::Mutex::new(()),
         workspaces: crate::workspace::Workspaces::new(home.clone(), store.clone()),
         workers: crate::worker::Workers::default(),
+        turns: Mutex::default(),
         ambient,
     });
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -162,6 +170,12 @@ pub async fn run(
     for pid in workers {
         sei_worker::process::stop_group(pid, crate::worker::STOP_GRACE).await;
     }
+    // Each stopped Worker has reported or died; let its turn settle before the store closes.
+    let mut turns = std::mem::take(&mut *shared.turns.lock().unwrap());
+    let _ = tokio::time::timeout(crate::worker::STOP_GRACE, async {
+        while turns.join_next().await.is_some() {}
+    })
+    .await;
     shared.workspaces.running.stop_all().await;
     let _ = store.checkpoint();
     drop(store);
@@ -225,16 +239,13 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
         ..
     })) = frame::read(&mut stream).await
     {
-        let work = handle(&shared, &method, &params, idempotency_key);
-        // A delegated turn is cancelled when its client goes away; other calls run to the end.
-        let result = if method == "session.exec" {
-            tokio::select! {
-                result = work => result,
-                () = closed(&stream) => return,
+        if method == "session.exec" {
+            if !exec_turn(&mut stream, &shared, id, params, idempotency_key).await {
+                return;
             }
-        } else {
-            work.await
-        };
+            continue;
+        }
+        let result = handle(&shared, &method, &params, idempotency_key).await;
         let stop = method == "daemon.stop" && result.is_ok();
         if reply(&mut stream, id, result).await.is_err() {
             return;
@@ -243,6 +254,68 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
             shared.update(|life| life.stopping = true);
         }
     }
+}
+
+/// Run a delegated turn in its own task, streaming its live text and committed facts to the
+/// client. When the client goes away the turn is cancelled, but it is still settled. Returns
+/// `false` when the connection is gone.
+async fn exec_turn(
+    stream: &mut UnixStream,
+    shared: &Arc<Shared>,
+    id: String,
+    params: Value,
+    key: Option<String>,
+) -> bool {
+    let (live_tx, mut live) = tokio::sync::mpsc::unbounded_channel();
+    let (cancel, cancelled) = tokio::sync::watch::channel(false);
+    let (done_tx, mut done) = tokio::sync::oneshot::channel();
+    shared.turns.lock().unwrap().spawn(settle_turn(
+        shared.clone(),
+        params,
+        key,
+        id.clone(),
+        live_tx,
+        cancelled,
+        done_tx,
+    ));
+    let (read, mut write) = stream.split();
+    let result = loop {
+        tokio::select! {
+            biased;
+            Some(event) = live.recv() => {
+                if frame::write(&mut write, &event).await.is_err() {
+                    let _ = cancel.send(true);
+                    return false;
+                }
+            }
+            result = &mut done => {
+                break result.unwrap_or_else(|_| Err(internal("the turn ended without a result")));
+            }
+            () = closed(&read) => {
+                let _ = cancel.send(true);
+                return false;
+            }
+        }
+    };
+    // Frames sent before the result keep their order.
+    while let Ok(event) = live.try_recv() {
+        if frame::write(&mut write, &event).await.is_err() {
+            return false;
+        }
+    }
+    reply(&mut write, id, result).await.is_ok()
+}
+
+async fn settle_turn(
+    shared: Arc<Shared>,
+    params: Value,
+    key: Option<String>,
+    sub_id: String,
+    live: tokio::sync::mpsc::UnboundedSender<Envelope>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+    done: tokio::sync::oneshot::Sender<Result<Value, SeiError>>,
+) {
+    let _ = done.send(exec(&shared, &params, key, sub_id, live, cancel).await);
 }
 
 /// Counts a keep-alive client out when its connection ends, however it ends.
@@ -317,7 +390,6 @@ async fn handle(
                 .await?;
             Ok(serde_json::to_value(project).map_err(internal)?)
         }
-        "session.exec" => exec(shared, params, key).await,
         "project.harness_env" => {
             let id = project_id(params)?;
             let names = match params.get("allow") {
@@ -452,7 +524,14 @@ fn workspace_id(params: &Value) -> Result<WorkspaceId, SeiError> {
 }
 
 /// Delegate one Codex turn to a new Session of the project's coordinator.
-async fn exec(shared: &Shared, params: &Value, key: Option<String>) -> Result<Value, SeiError> {
+async fn exec(
+    shared: &Shared,
+    params: &Value,
+    key: Option<String>,
+    sub_id: String,
+    live: tokio::sync::mpsc::UnboundedSender<Envelope>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+) -> Result<Value, SeiError> {
     let key = key.ok_or_else(|| {
         error(
             ErrorCode::InvalidParams,
@@ -540,27 +619,29 @@ async fn exec(shared: &Shared, params: &Value, key: Option<String>) -> Result<Va
         .iter()
         .filter_map(|n| shared.ambient.get(n).map(|v| (n.into(), v.into())))
         .collect();
+    let head = shared.store.stream_head(session.session_id).await?;
     let activity = json!({
         "cwd": workspace.root_path, "prompt": prompt, "pass_env": requested,
         "program": shared.ambient.get("SEI_CODEX_BIN"),
         "run_marker": session.physical_session_id,
+        "head": { "segment_id": head.head_segment_id, "path_version": head.path_version,
+                  "expected_end_seq": head.stream_seq },
+        "capture": sei_types::event::CapturePolicy::default(),
     });
-    let report = crate::worker::run(activity, env, &shared.workers).await;
-    let outcome = report
-        .as_ref()
-        .map(|r| r["outcome"].clone())
-        .unwrap_or(Value::Null);
-    let completed = outcome["end"]["status"] == "completed";
+    let mut host = crate::worker::TurnHost::new(&shared.store, &session, live, sub_id);
+    let report = crate::worker::run(activity, env, &shared.workers, &mut host, cancel).await;
+    // The host settles every turn exactly once, whether the Worker reported, failed or died.
+    let settlement = crate::worker::settlement(report.as_ref().ok().and_then(Option::as_ref));
+    let lost = settlement.outcome == sei_types::event::Outcome::Unknown;
     shared
         .store
-        .finish_session(
-            &session,
-            outcome["thread_id"].as_str().map(str::to_owned),
-            completed,
-        )
+        .finish_session(&session, settlement.clone())
         .await?;
-    report?;
-    result["outcome"] = outcome;
+    let report = report?;
+    if lost {
+        return Err(error(ErrorCode::Internal, &settlement.reason));
+    }
+    result["outcome"] = report.map_or(Value::Null, |r| r["outcome"].clone());
     Ok(result)
 }
 
@@ -594,7 +675,7 @@ fn error(code: ErrorCode, message: &str) -> SeiError {
 
 /// Resolves when the peer closes the connection. Clients wait for each reply, so any data
 /// arriving meanwhile is a protocol error and also ends the call.
-async fn closed(stream: &UnixStream) {
+async fn closed(stream: &tokio::net::unix::ReadHalf<'_>) {
     let mut probe = [0u8; 1];
     loop {
         if stream.readable().await.is_err() {
@@ -608,7 +689,7 @@ async fn closed(stream: &UnixStream) {
 }
 
 async fn reply(
-    stream: &mut UnixStream,
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
     id: String,
     result: Result<Value, SeiError>,
 ) -> io::Result<()> {

@@ -589,6 +589,18 @@ pub struct DelegatedSession {
     pub status: String,
 }
 
+/// How a delegated turn ended, as the host records it. `Unknown` means the host lost sight of
+/// the turn, not that it failed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TurnSettlement {
+    pub outcome: crate::event::Outcome,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+}
+
 /// Delegated Sessions and their vendor sessions.
 pub trait SessionStore {
     /// Create the Session and its first vendor session in one transaction. The same key
@@ -598,13 +610,26 @@ pub trait SessionStore {
         caller: &StoreCaller,
         request: &SessionDelegation,
     ) -> StoreResult<DelegatedSession>;
-    /// Record how the vendor session ended and the vendor's own thread ID for resuming it.
+    /// Close the turn: append the host's settlement fact and end the vendor session in one
+    /// transaction. This also closes the fence, so a late Worker batch is refused.
     async fn finish_session(
         &self,
         session: &DelegatedSession,
-        native_thread_id: Option<String>,
-        succeeded: bool,
+        settlement: TurnSettlement,
     ) -> StoreResult<()>;
+    /// The stream position a Worker appends after.
+    async fn stream_head(&self, agent: AgentId) -> StoreResult<ExpectedHead>;
+    /// Append a Worker's batch. Refused unless `fence` is still the Session's active vendor
+    /// session and still delivering. A retransmitted batch returns its original receipt.
+    async fn append_turn(
+        &self,
+        fence: PhysicalSessionId,
+        expected: ExpectedHead,
+        events: Vec<NewEvent>,
+    ) -> StoreResult<CommitReceipt>;
+    /// Settle every turn a previous daemon left running, as lost. Nothing is run again.
+    /// Returns the Sessions settled.
+    async fn reconcile_sessions(&self) -> StoreResult<Vec<AgentId>>;
 }
 
 /// Workspaces and the checkouts they use.

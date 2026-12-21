@@ -445,3 +445,371 @@ fn reported_changes_are_verified_and_never_guessed() {
             .is_some()
     );
 }
+
+const SECRET: &str = "SYNTH-MARKER-7f3a9c";
+
+/// After the daemon has exited: the only delegated Session's status, its vendor session's
+/// status, and its stream as `(kind, payload, batch end)`, oldest first.
+fn session_stream(dir: &Path, nth: i64) -> (String, String, Vec<(String, serde_json::Value, i64)>) {
+    let db = rusqlite::Connection::open(dir.join("space/sei.db")).unwrap();
+    let (agent, status, physical): (String, String, String) = db
+        .query_row(
+            "SELECT a.id,a.status,p.status FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
+             WHERE a.kind='session' ORDER BY a.created_at, a.id LIMIT 1 OFFSET ?",
+            [nth],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    let mut query = db
+        .prepare("SELECT kind,payload_json,batch_end_stream_seq FROM timeline_events WHERE agent_id=? ORDER BY stream_seq")
+        .unwrap();
+    let events = query
+        .query_map([agent], |r| {
+            let payload: String = r.get(1)?;
+            Ok((
+                r.get(0)?,
+                serde_json::from_str(&payload).unwrap(),
+                r.get(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    (status, physical, events)
+}
+
+/// Collect a child's stderr as it arrives.
+fn watch_stderr(child: &mut std::process::Child) -> std::sync::Arc<std::sync::Mutex<String>> {
+    use std::io::Read;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let (mut pipe, shared) = (child.stderr.take().unwrap(), seen.clone());
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = pipe.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            shared
+                .lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    });
+    seen
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn alive(pid: i64) -> bool {
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok()
+}
+
+#[test]
+fn a_streamed_secret_never_reaches_the_terminal_or_the_history() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "SYNTH_SECRET"]);
+    let out = command(
+        dir.path(),
+        "stream",
+        &[
+            "exec",
+            "--project",
+            &project,
+            "--pass-env",
+            "FAKE_CODEX",
+            "--pass-env",
+            "SYNTH_SECRET",
+            "go",
+        ],
+    )
+    .env("SYNTH_SECRET", SECRET)
+    .output()
+    .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stderr}");
+    // The live text reached the terminal as it streamed, redacted across frame boundaries.
+    assert!(
+        stderr.contains("Token: [REDACTED] and a long draft"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("MARKER") && !stderr.contains("MARKER"));
+    let (status, physical, events) = session_stream(dir.path(), 0);
+    assert_eq!((status.as_str(), physical.as_str()), ("idle", "closed"));
+    let kinds: Vec<&str> = events.iter().map(|e| e.0.as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "tool.call",
+            "tool.result",
+            "message.assistant",
+            "execution.observed"
+        ]
+    );
+    for (_, payload, _) in &events {
+        assert!(!payload.to_string().contains("MARKER"), "{payload}");
+    }
+    // The final frame replaced the streamed draft in the history.
+    assert_eq!(events[2].1["text"], "Final: [REDACTED].");
+    // The large output was stored redacted, under the digest the result cites.
+    let sha = events[1].1["blob_sha256"].as_str().unwrap();
+    let stored = fs::read(
+        dir.path()
+            .join("space/blobs")
+            .join(&sha[..2])
+            .join(&sha[2..4])
+            .join(sha),
+    )
+    .expect("the cited blob is stored");
+    assert!(!String::from_utf8_lossy(&stored).contains("MARKER"));
+    assert_eq!(
+        (
+            events[3].1["phase"].as_str(),
+            events[3].1["outcome"].as_str()
+        ),
+        (Some("settled"), Some("succeeded"))
+    );
+}
+
+#[test]
+fn turn_interrupt_preserves_streamed_partial_output_in_timeline_and_diary() {
+    let (dir, _repo, project) = space();
+    let mut child = command(
+        dir.path(),
+        "hang",
+        &[
+            "exec",
+            "--project",
+            &project,
+            "--pass-env",
+            "FAKE_CODEX",
+            "migrate",
+        ],
+    )
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let seen = watch_stderr(&mut child);
+    wait_for("the live partial output", || {
+        seen.lock().unwrap().contains("Applying migration 3")
+    });
+    // The caller goes away, as on Ctrl-C: the turn is cancelled, and still settled.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    wait_for("the daemon to exit", || daemon_gone(dir.path()));
+    let (status, physical, events) = session_stream(dir.path(), 0);
+    assert_eq!((status.as_str(), physical.as_str()), ("idle", "closed"));
+    let kinds: Vec<&str> = events.iter().map(|e| e.0.as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "message.assistant",
+            "execution.observed",
+            "execution.observed"
+        ]
+    );
+    let (_, partial, partial_end) = &events[0];
+    assert_eq!(partial["text"], "Applying migration 3");
+    assert_eq!(partial["capture"]["completeness"], "partial");
+    // The frozen output and the unfinished command land in one batch; no tool was called.
+    let (_, lost, lost_end) = &events[1];
+    assert_eq!(partial_end, lost_end);
+    assert_eq!(
+        (lost["scope"].as_str(), lost["outcome"].as_str()),
+        (Some("tool"), Some("unknown"))
+    );
+    let settled = &events[2].1;
+    assert_eq!(
+        (settled["phase"].as_str(), settled["outcome"].as_str()),
+        (Some("settled"), Some("cancelled"))
+    );
+    assert_eq!(settled["capture"]["source"], "host");
+    // The partial is a root-stream message row, the rows the diary reads.
+    let db = rusqlite::Connection::open(dir.path().join("space/sei.db")).unwrap();
+    let diary: i64 = db
+        .query_row(
+            "SELECT count(*) FROM timeline_events WHERE kind='message.assistant' AND subagent_key IS NULL
+             AND codec=0 AND schema_version=1 AND json_extract(payload_json,'$.text')='Applying migration 3'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(diary, 1);
+}
+
+/// A resident daemon started with `env`, so its launching environment is fixed.
+fn resident(dir: &Path, log: &Path) {
+    let out = command(dir, "hang", &["daemon", "start"])
+        .env("FAKE_TURNS_LOG", log)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn turns(log: &Path) -> Vec<String> {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn hanging_exec(dir: &Path, project: &str, log: &Path) -> (std::process::Child, serde_json::Value) {
+    let mut child = command(
+        dir,
+        "hang",
+        &[
+            "exec",
+            "--project",
+            project,
+            "--pass-env",
+            "FAKE_CODEX",
+            "--pass-env",
+            "FAKE_TURNS_LOG",
+            "migrate",
+        ],
+    )
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let seen = watch_stderr(&mut child);
+    wait_for("the live partial output", || {
+        seen.lock().unwrap().contains("Applying migration 3")
+    });
+    let pids = fs::read_to_string(log.with_extension("log.pids")).unwrap();
+    (child, serde_json::from_str(&pids).unwrap())
+}
+
+#[test]
+fn worker_crash_leaves_daemon_serving_and_marks_turn_interrupted_without_rerunning_tools() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    resident(dir.path(), &log);
+    let (child, pids) = hanging_exec(dir.path(), &project, &log);
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pids["worker"].as_i64().unwrap() as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    // The daemon stops the dead Worker's harness, with the tool it was running, and keeps serving.
+    let tool = pids["tool"].as_i64().unwrap();
+    wait_for("the orphaned harness and its tool to stop", || !alive(tool));
+    let status = sei(dir.path(), "hang", &["daemon", "status"]);
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    // The next turn gets a new Worker.
+    let next = sei(
+        dir.path(),
+        "hang",
+        &[
+            "exec",
+            "--project",
+            &project,
+            "--pass-env",
+            "FAKE_CODEX",
+            "--pass-env",
+            "FAKE_TURNS_LOG",
+            "fake:edit",
+        ],
+    );
+    assert!(
+        next.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next.stderr)
+    );
+    assert!(
+        sei(dir.path(), "hang", &["daemon", "stop"])
+            .status
+            .success()
+    );
+    wait_for("the daemon to exit", || daemon_gone(dir.path()));
+    // The crashed turn ran its tools once and was never rerun.
+    assert_eq!(turns(&log), ["hang", "edit"]);
+    let (status, physical, events) = session_stream(dir.path(), 0);
+    assert_eq!((status.as_str(), physical.as_str()), ("error", "failed"));
+    let last = &events.last().unwrap().1;
+    assert_eq!(
+        (last["phase"].as_str(), last["outcome"].as_str()),
+        (Some("observation_lost"), Some("unknown"))
+    );
+    assert!(last["reason"].as_str().unwrap().contains("Worker exited"));
+}
+
+#[test]
+fn a_turn_left_running_when_the_daemon_dies_is_settled_on_restart_without_rerunning() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    resident(dir.path(), &log);
+    let (child, pids) = hanging_exec(dir.path(), &project, &log);
+    let worker = pids["worker"].as_i64().unwrap();
+    let ps = Command::new("ps")
+        .args(["-o", "ppid=", "-p", &worker.to_string()])
+        .output()
+        .unwrap();
+    let daemon: i32 = String::from_utf8_lossy(&ps.stdout).trim().parse().unwrap();
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(daemon),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    let _ = child.wait_with_output().unwrap();
+    // The Worker loses its link, cancels and stops its harness on its own.
+    wait_for("the Worker to stop", || !alive(worker));
+    wait_for("the harness and its tool to stop", || {
+        !alive(pids["tool"].as_i64().unwrap())
+    });
+    wait_for("the lock to free", || daemon_gone(dir.path()));
+    // A new daemon settles the abandoned turn before serving; nothing reruns it.
+    let next = command(
+        dir.path(),
+        "hang",
+        &[
+            "exec",
+            "--project",
+            &project,
+            "--pass-env",
+            "FAKE_CODEX",
+            "--pass-env",
+            "FAKE_TURNS_LOG",
+            "fake:edit",
+        ],
+    )
+    .env("FAKE_TURNS_LOG", &log)
+    .output()
+    .unwrap();
+    assert!(
+        next.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next.stderr)
+    );
+    assert_eq!(turns(&log), ["hang", "edit"]);
+    let (status, physical, events) = session_stream(dir.path(), 0);
+    assert_eq!((status.as_str(), physical.as_str()), ("error", "failed"));
+    let last = &events.last().unwrap().1;
+    assert_eq!(last["phase"], "observation_lost");
+    assert!(
+        last["reason"].as_str().unwrap().contains("daemon stopped"),
+        "{last}"
+    );
+}

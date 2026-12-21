@@ -31,6 +31,9 @@ pub fn import(event: Event) -> Result<Host, LossManifest> {
         Content::Message(Dialogue::Assistant { message, producer }) => Host::Assistant {
             message: sourced!(message),
             producer,
+            capture: None,
+            stats: None,
+            trace: None,
         },
         Content::Message(Dialogue::System(m)) => Host::System {
             message: sourced!(m),
@@ -38,7 +41,11 @@ pub fn import(event: Event) -> Result<Host, LossManifest> {
         },
         Content::Message(Dialogue::Tool(_)) => return Err(dropped("unpaired_tool_message")),
         Content::ToolCall(c) => Host::ToolCall(sourced!(c)),
-        Content::ToolResult(r) => Host::ToolResult(sourced!(r)),
+        Content::ToolResult(r) => Host::ToolResult {
+            result: sourced!(r),
+            capture: None,
+            byte_length: None,
+        },
         Content::Thinking(t) => Host::Thinking(sourced!(t)),
         Content::Compaction(c) => Host::Compaction(sourced!(c)),
         Content::Context(c) => Host::Context(sourced!(c)),
@@ -59,7 +66,9 @@ pub fn project(host: &Host, target: Target) -> Result<Event, LossManifest> {
             &m.provenance,
             Content::Message(Dialogue::User(m.content.clone())),
         ),
-        Host::Assistant { message, producer } => (
+        Host::Assistant {
+            message, producer, ..
+        } => (
             &message.provenance,
             Content::Message(Dialogue::Assistant {
                 message: message.content.clone(),
@@ -78,11 +87,13 @@ pub fn project(host: &Host, target: Target) -> Result<Event, LossManifest> {
         }
         Host::Context(c) => (&c.provenance, Content::Context(c.content.clone())),
         Host::Compaction(c) => (&c.provenance, Content::Compaction(c.content.clone())),
-        Host::ToolCall(_) | Host::ToolResult(_) if target == Target::Handoff => {
+        Host::ToolCall(_) | Host::ToolResult { .. } if target == Target::Handoff => {
             return Err(dropped("tool_history"));
         }
         Host::ToolCall(c) => (&c.provenance, Content::ToolCall(c.content.clone())),
-        Host::ToolResult(r) => (&r.provenance, Content::ToolResult(r.content.clone())),
+        Host::ToolResult { result: r, .. } => {
+            (&r.provenance, Content::ToolResult(r.content.clone()))
+        }
         Host::ProviderUnhandled(_) if target == Target::Handoff => return Err(dropped("opaque")),
         Host::ProviderUnhandled(fields) => {
             let value = serde_json::Value::Object(fields.clone());

@@ -65,6 +65,8 @@ pub enum StoreError {
     ProjectRemoved(String),
     #[error("archive the project's workspaces and stop its agents first: {0:?}")]
     ProjectInUse(Vec<String>),
+    #[error("this vendor session no longer holds the write; stop")]
+    Fenced,
     #[error("invalid event record")]
     InvalidEvent,
     #[error(transparent)]
@@ -96,7 +98,8 @@ impl StoreError {
             | Self::ScopeChanged
             | Self::AlreadyRegistered(_)
             | Self::ProjectRemoved(_)
-            | Self::ProjectInUse(_) => ErrorCode::Conflict,
+            | Self::ProjectInUse(_)
+            | Self::Fenced => ErrorCode::Conflict,
             Self::KeyConflict => ErrorCode::ConflictIdempotency,
             Self::NewerSchema => ErrorCode::SchemaReadOnly,
             Self::Unknown => ErrorCode::StorageOutcomeUnknown,

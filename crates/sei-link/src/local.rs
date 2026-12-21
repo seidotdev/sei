@@ -84,6 +84,19 @@ impl Connection {
         params: Value,
         idempotency_key: Option<String>,
     ) -> Result<Value, LinkError> {
+        self.call_streaming(method, params, idempotency_key, |_, _| {})
+            .await
+    }
+
+    /// Like `call_keyed`, passing each event the call streams, by topic, to `on_event` until
+    /// the reply arrives.
+    pub async fn call_streaming(
+        &mut self,
+        method: &str,
+        params: Value,
+        idempotency_key: Option<String>,
+        mut on_event: impl FnMut(&str, &Value),
+    ) -> Result<Value, LinkError> {
         self.next += 1;
         let id = self.next.to_string();
         frame::write(
@@ -105,6 +118,12 @@ impl Connection {
                         Reply::Failure { error, .. } => Err(LinkError::Refused(error)),
                     };
                 }
+                Some(Envelope::Event {
+                    sub_id,
+                    topic,
+                    data,
+                    ..
+                }) if sub_id == id => on_event(&topic, &data),
                 Some(_) => {}
                 None => {
                     return Err(LinkError::Unreachable(

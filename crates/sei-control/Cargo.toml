@@ -8,7 +8,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-nix = { version = "0.31", features = ["dir", "fs", "user"] }
+jiff = "1.0.3"
+nix = { version = "0.31", features = ["dir", "fs", "signal", "user"] }
 sei-link = { path = "../sei-link" }
 sei-store = { path = "../sei-store" }
 sei-types = { path = "../sei-types" }
