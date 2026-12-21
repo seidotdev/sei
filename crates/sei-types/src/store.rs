@@ -7,7 +7,7 @@
 use crate::{
     error::SeiError,
     id::{AgentId, EventId, GateId, PhysicalSessionId},
-    schema::{ActorKind, DiaryChannel, GateStatus, TimelineEvent, TimelineEventKind, TrustRole},
+    schema::{ActorKind, DiaryChannel, GateStatus, TimelineEvent, TrustRole},
 };
 use serde_json::Value;
 use std::num::{NonZeroU32, NonZeroU64};
@@ -34,9 +34,8 @@ pub struct NewEvent {
     pub physical_session_id: Option<PhysicalSessionId>,
     pub raw_event_id: Option<String>,
     pub actor_kind: ActorKind,
-    pub kind: TimelineEventKind,
     pub is_state_block: bool,
-    pub payload: Value,
+    pub content: crate::event::EventContent,
     pub occurred_at: String,
 }
 
@@ -82,9 +81,9 @@ pub trait ControlStore {
 
 #[derive(Clone, Debug)]
 pub struct ReadSegment {
-    pub segment_id: i64,
-    pub after_stream_seq: i64,
-    pub through_stream_seq: i64,
+    pub segment_id: u64,
+    pub after_stream_seq: u64,
+    pub through_stream_seq: u64,
 }
 
 pub trait TimelineStore {
@@ -95,9 +94,9 @@ pub trait TimelineStore {
         &self,
         agent: AgentId,
         segment: &ReadSegment,
-        after: i64,
+        after: u64,
         limit: NonZeroU32,
-    ) -> StoreResult<Vec<TimelineEvent>>;
+    ) -> StoreResult<Vec<crate::schema::ReadEvent>>;
 }
 
 pub trait BlobStore {

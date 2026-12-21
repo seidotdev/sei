@@ -680,7 +680,7 @@ pub struct Gate {
     pub kind: GateKind,
     pub triggered_by_role: TrustRole,
     pub title: String,
-    pub payload_json: Value,
+    pub payload_json: crate::gate::GateCard,
     pub status: GateStatus,
     pub resolution_json: Option<Value>,
     pub created_at: String,
@@ -775,4 +775,29 @@ pub struct RpcIdempotencyReceipt {
     pub state: RpcIdempotencyReceiptState,
     pub response_json: Option<Value>,
     pub expires_at: Option<String>,
+}
+
+/// Events from a newer stream can be inspected as data without interpreting their fields.
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+pub enum ReadEvent {
+    Current(Box<TimelineEvent>),
+    Newer(serde_json::Map<String, Value>),
+}
+
+impl<'de> Deserialize<'de> for ReadEvent {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let object = serde_json::Map::<String, Value>::deserialize(input)?;
+        let version = object
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| D::Error::custom("missing or invalid event schema version"))?;
+        if version > u64::from(SUPPORTED_MAX_SCHEMA_VERSION) {
+            return Ok(Self::Newer(object));
+        }
+        serde_json::from_value(Value::Object(object))
+            .map(Self::Current)
+            .map_err(D::Error::custom)
+    }
 }

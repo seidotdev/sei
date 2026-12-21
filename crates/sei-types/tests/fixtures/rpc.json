@@ -1,0 +1,85 @@
+{
+  "valid": [
+    {
+      "t": "req",
+      "id": "r_1",
+      "method": "agent.send",
+      "params": {
+        "text": "Hi"
+      }
+    },
+    {
+      "t": "res",
+      "id": "r_1",
+      "ok": true,
+      "result": null
+    },
+    {
+      "t": "res",
+      "id": "r_1",
+      "ok": false,
+      "error": {
+        "code": "GATE_REQUIRED",
+        "message": "approval required",
+        "retryable": false
+      }
+    },
+    {
+      "t": "evt",
+      "sub_id": "sub_1",
+      "topic": "agent.timeline",
+      "ephemeral": false,
+      "seq": 2,
+      "cursor": "offset",
+      "data": {}
+    },
+    {
+      "t": "evt",
+      "sub_id": "sub_1",
+      "topic": "agent.delta",
+      "ephemeral": true,
+      "data": {}
+    },
+    {
+      "t": "cancel",
+      "id": "r_2"
+    }
+  ],
+  "invalid": [
+    {
+      "t": "res",
+      "id": "r_1",
+      "ok": true
+    },
+    {
+      "t": "res",
+      "id": "r_1",
+      "ok": true,
+      "result": null,
+      "error": {
+        "code": "INTERNAL",
+        "message": "unknown",
+        "retryable": false
+      }
+    },
+    {
+      "t": "res",
+      "id": "r_1",
+      "ok": false,
+      "result": null
+    },
+    {
+      "t": "res",
+      "id": "r_1",
+      "ok": true,
+      "error": {}
+    },
+    {
+      "t": "evt",
+      "sub_id": "s",
+      "topic": "agent.timeline",
+      "ephemeral": false,
+      "data": null
+    }
+  ]
+}
