@@ -137,11 +137,30 @@ fn uds_socket_enforces_0600_permissions_hello_first_and_frame_cap() {
         assert_eq!(stream.read_to_end(&mut rest).await.unwrap(), 0);
     });
     assert!(running(&home), "bad peers do not take the daemon down");
-    assert!(
-        sei(Some(&home), &home, &["daemon", "stop"])
-            .status
-            .success()
-    );
+    // A client that waits between two requests is told that the next one will not run.
+    runtime().block_on(async {
+        let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let hello = Envelope::Request {
+            id: "1".into(),
+            method: "session.hello".into(),
+            idempotency_key: None,
+            traceparent: None,
+            params: json!({ "protocol_version": local::PROTOCOL_VERSION, "keep_alive": true }),
+        };
+        frame::write(&mut stream, &hello).await.unwrap();
+        let ready = serde_json::to_value(frame::read(&mut stream).await.unwrap()).unwrap();
+        assert_eq!(ready["ok"], true, "{ready}");
+        assert!(
+            sei(Some(&home), &home, &["daemon", "stop"])
+                .status
+                .success()
+        );
+        let last = serde_json::to_value(frame::read(&mut stream).await.unwrap()).unwrap();
+        assert_eq!(
+            (&last["id"], &last["error"]["code"]),
+            (&json!(""), &json!("DAEMON_SHUTTING_DOWN"))
+        );
+    });
     wait_exit(&home);
 }
 

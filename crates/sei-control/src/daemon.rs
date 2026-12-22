@@ -95,11 +95,26 @@ struct Life {
     watching: usize,
 }
 
+impl Life {
+    fn stop_if_unused(&mut self) {
+        if self.phase < Phase::Closed
+            && self.seen_client
+            && self.clients == 0
+            && self.turns == 0
+            && !self.resident
+        {
+            self.phase = Phase::Stopping;
+        }
+    }
+}
+
 struct Shared {
     life: Mutex<Life>,
     changed: Notify,
     /// Set when a successor takes over: turns are left to it.
     leaving: tokio::sync::watch::Sender<bool>,
+    /// Set at the end: connections read no further request.
+    closing: tokio::sync::watch::Sender<bool>,
     /// The file this daemon's endpoint is, and a new listener when that had to be put back.
     endpoint: Mutex<(u64, u64)>,
     relisten: Mutex<Option<tokio::net::UnixListener>>,
@@ -273,6 +288,7 @@ pub async fn run(
         }),
         changed: Notify::new(),
         leaving: Default::default(),
+        closing: Default::default(),
         endpoint: Mutex::new(endpoint),
         relisten: Mutex::default(),
         generation: ulid::Ulid::generate().to_string(),
@@ -333,14 +349,7 @@ pub async fn run(
             listener = back;
         }
         let mut life = shared.life.lock().unwrap();
-        if life.phase < Phase::Closed
-            && life.seen_client
-            && life.clients == 0
-            && life.turns == 0
-            && !life.resident
-        {
-            life.phase = Phase::Stopping;
-        }
+        life.stop_if_unused();
         if life.phase == Phase::Stopping {
             break;
         }
@@ -375,6 +384,9 @@ pub async fn run(
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
+    let _ = tokio::time::timeout(Duration::from_secs(1), told).await;
+    shared.closing.send_replace(true);
+    let told = async { while connections.join_next().await.is_some() {} };
     let _ = tokio::time::timeout(Duration::from_secs(1), told).await;
     connections.shutdown().await;
     if leaving {
@@ -497,15 +509,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
         open
     };
     if !admitted {
-        let _ = reply(
-            &mut stream,
-            id,
-            Err(error(
-                ErrorCode::DaemonShuttingDown,
-                "the daemon is shutting down",
-            )),
-        )
-        .await;
+        let _ = reply(&mut stream, id, Err(shutting_down())).await;
         return;
     }
     let _guard = keep_alive.then(|| Departure(shared.clone()));
@@ -519,14 +523,27 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
     if reply(&mut stream, id, Ok(ready)).await.is_err() {
         return;
     }
-    while let Ok(Some(Envelope::Request {
-        id,
-        method,
-        params,
-        idempotency_key,
-        ..
-    })) = frame::read(&mut stream).await
-    {
+    let mut closing = shared.closing.subscribe();
+    loop {
+        let asked = tokio::select! {
+            biased;
+            asked = frame::read(&mut stream) => asked,
+            () = async { let _ = closing.wait_for(|c| *c).await; } => {
+                // It names no request: whatever this client still sends was not run.
+                let _ = reply(&mut stream, String::new(), Err(shutting_down())).await;
+                return;
+            }
+        };
+        let Ok(Some(Envelope::Request {
+            id,
+            method,
+            params,
+            idempotency_key,
+            ..
+        })) = asked
+        else {
+            return;
+        };
         // Watching changes nothing, so it holds nothing up.
         let watching = method == "session.attach" || params["wait"] == true;
         let mut request = match admit(&shared, &method) {
@@ -610,10 +627,7 @@ fn admit(shared: &Arc<Shared>, method: &str) -> Result<Request, SeiError> {
     let mut life = shared.life.lock().unwrap();
     match life.phase {
         Phase::Closed | Phase::Stopping => {
-            return Err(error(
-                ErrorCode::DaemonShuttingDown,
-                "the daemon is shutting down",
-            ));
+            return Err(shutting_down());
         }
         Phase::Draining if matches!(method, "session.exec" | "session.resume") => {
             return Err(error(
@@ -633,6 +647,10 @@ fn admit(shared: &Arc<Shared>, method: &str) -> Result<Request, SeiError> {
 
 /// How long commands under way may take once an upgrade refuses new ones.
 const FINISH: Duration = Duration::from_secs(5);
+
+fn shutting_down() -> SeiError {
+    error(ErrorCode::DaemonShuttingDown, "the daemon is shutting down")
+}
 
 fn moved_on() -> SeiError {
     error(
@@ -1131,6 +1149,20 @@ async fn run_turn(
         }
         let reused = slot.is_some();
         if slot.is_none() {
+            let missing: Vec<&str> = (place.requested.iter().map(String::as_str))
+                .filter(|n| !shared.ambient.contains_key(*n))
+                .collect();
+            if !missing.is_empty() {
+                let reason = format!(
+                    "the running daemon was started without {}. Run `sei daemon stop`, then send \
+                     the prompt again from where that is set",
+                    missing.join(", ")
+                );
+                let end = json!({ "status": "failed", "reason": reason });
+                return Ok(crate::worker::Ended::Reported(
+                    json!({ "outcome": { "not_sent": "unavailable", "end": end } }),
+                ));
+            }
             let values = place
                 .requested
                 .iter()
@@ -1319,7 +1351,12 @@ struct Departure(Arc<Shared>);
 
 impl Drop for Departure {
     fn drop(&mut self) {
-        self.0.update(|life| life.clients -= 1);
+        // Decided before this client sees its connection close, so that its next command gets a
+        // new daemon and not this one on its way out.
+        self.0.update(|life| {
+            life.clients -= 1;
+            life.stop_if_unused();
+        });
     }
 }
 

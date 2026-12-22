@@ -685,10 +685,12 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
                 }
             ),
         )),
-        _ if not_sent == "unavailable" => Err((
-            1,
-            format!("{reason}. The {vendor} thread is kept; fix the cause and resume again"),
-        )),
+        _ if not_sent == "unavailable" && result["session"]["resume_thread_id"].is_string() => {
+            Err((
+                1,
+                format!("{reason}. The {vendor} thread is kept; fix the cause and resume again"),
+            ))
+        }
         _ if !not_sent.is_empty() => Err((1, format!("the prompt was not sent: {reason}"))),
         _ => Err((1, "the turn did not complete".into())),
     }

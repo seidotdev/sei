@@ -7,7 +7,10 @@ use sei_types::{
 use serde_json::{Value, json};
 use std::{
     fs, io,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::{
+        fd::AsFd,
+        unix::fs::{DirBuilderExt, MetadataExt},
+    },
     path::{Path, PathBuf},
     process::Child,
     time::Duration,
@@ -19,6 +22,8 @@ pub const PROTOCOL_VERSION: u64 = 1;
 // migration. The bound leaves room for slow disks and large upgrades.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(25);
+/// How long a client that leaves waits for the daemon to notice.
+const DEPARTURE: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub enum LinkError {
@@ -68,6 +73,21 @@ pub struct Connection {
     pub launched: Option<Child>,
     /// How to reach the next daemon, for a caller that may start one.
     again: Option<(PathBuf, bool, &'static Launcher)>,
+}
+
+/// Leave only once the daemon has taken note. An on-demand daemon has then decided whether it
+/// exits, and the next command does not catch it, and its older environment, on the way out.
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let Ok(fd) = self.stream.as_fd().try_clone_to_owned() else {
+            return;
+        };
+        let mut stream = std::os::unix::net::UnixStream::from(fd);
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(DEPARTURE));
+        let _ = io::copy(&mut stream, &mut io::sink());
+    }
 }
 
 impl Connection {
@@ -144,19 +164,33 @@ impl Connection {
     ) -> Result<Value, LinkError> {
         self.next += 1;
         let id = self.next.to_string();
-        frame::write(
-            &mut self.stream,
-            &Envelope::Request {
-                id: id.clone(),
-                method: method.into(),
-                idempotency_key,
-                traceparent: None,
-                params,
-            },
-        )
-        .await?;
+        let request = Envelope::Request {
+            id: id.clone(),
+            method: method.into(),
+            idempotency_key,
+            traceparent: None,
+            params,
+        };
+        let sent = frame::write(&mut self.stream, &request).await;
+        // Not all of it got through, so nothing ran.
+        sent.map_err(|e| match e.kind() {
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => {
+                LinkError::Refused(SeiError {
+                    code: ErrorCode::DaemonShuttingDown,
+                    message: "the daemon closed the connection".into(),
+                    retryable: true,
+                    details: None,
+                })
+            }
+            _ => LinkError::Io(e),
+        })?;
         loop {
             match frame::read(&mut self.stream).await? {
+                // It names no request: the daemon closes, and read nothing more.
+                Some(Envelope::Response {
+                    id,
+                    reply: Reply::Failure { error, .. },
+                }) if id.is_empty() => return Err(LinkError::Refused(error)),
                 Some(Envelope::Response { id: got, reply }) if got == id => {
                     return match reply {
                         Reply::Success { result, .. } => Ok(result),
@@ -207,6 +241,8 @@ async fn probe(home: &Path, keep_alive: bool) -> Result<Probe, LinkError> {
         {
             return Ok(Probe::Missing);
         }
+        // Linux says so when the listener closed with this client still in its queue.
+        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(Probe::Leaving),
         Err(e) => return Err(LinkError::Unreachable(e.to_string())),
     };
     let mut connection = Connection {
@@ -457,16 +493,25 @@ mod tests {
             answer(&mut closing, id, json!({ "ok": false, "error": refused })).await;
             let (mut next, _) = listener.accept().await.unwrap();
             greet(&mut next, &home).await;
-            let (id, second) = asked(&mut next).await;
-            assert_eq!(first, second);
-            answer(&mut next, id, json!({ "ok": true, "result": 7 })).await;
-            (closing, next)
+            let (_, second) = asked(&mut next).await;
+            // This one closes without having read the request.
+            answer(
+                &mut next,
+                String::new(),
+                json!({ "ok": false, "error": refused }),
+            )
+            .await;
+            let (mut last, _) = listener.accept().await.unwrap();
+            greet(&mut last, &home).await;
+            let (id, third) = asked(&mut last).await;
+            assert_eq!([&first, &first], [&second, &third]);
+            answer(&mut last, id, json!({ "ok": true, "result": 7 })).await;
+            (closing, next, last)
         };
         let client = async {
             let start: &'static Launcher = &|_| unreachable!("one answers already");
             let mut connection = connect(&home, false, Some(start)).await.unwrap().unwrap();
-            let key = Some("k".to_owned());
-            connection.call_keyed("m", json!({ "a": 1 }), key).await
+            connection.call("m", json!({ "a": 1 })).await
         };
         let both = async { tokio::join!(client, daemon) };
         let both = tokio::time::timeout(Duration::from_secs(5), both).await;
@@ -506,6 +551,30 @@ mod tests {
             };
             assert_eq!(got.is_ok(), keyed, "{got:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_client_leaves_only_after_the_daemon_saw_it_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = prepare_home(dir.path()).unwrap();
+        let listener = tokio::net::UnixListener::bind(home.join(uds::SOCKET)).unwrap();
+        let client = async { connect(&home, false, None).await.unwrap().unwrap() };
+        let daemon = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            greet(&mut stream, &home).await;
+            stream
+        };
+        let (connection, stream) = tokio::join!(client, daemon);
+        let stream = stream.into_std().unwrap();
+        stream.set_nonblocking(false).unwrap();
+        let (tell, noted) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            io::copy(&mut &stream, &mut io::sink()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            tell.send(()).unwrap();
+        });
+        drop(connection);
+        assert!(noted.try_recv().is_ok());
     }
 
     #[tokio::test]

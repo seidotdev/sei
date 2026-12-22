@@ -206,7 +206,8 @@ pub(super) async fn wait(
             if !waits {
                 return Ok(json!(entry));
             }
-            if shared.life.lock().unwrap().phase == super::Phase::Stopping {
+            let stopping = shared.life.lock().unwrap().phase == super::Phase::Stopping;
+            if stopping && !*shared.leaving.borrow() {
                 let why = "the daemon was stopped; the input still waits";
                 return Err(error(ErrorCode::HostUnreachable, why));
             }
