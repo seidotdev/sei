@@ -98,7 +98,7 @@ A rollback is refused while any session's turn is running in the same checkout, 
 
 | Command | Description |
 |---|---|
-| `sei provider list [--check-updates]` | Show where Claude Code, Codex and Pi are on this machine, their versions, whether you are signed in, and why Sei cannot use one if it cannot. `--check-updates` also asks the public npm registry for the newest versions |
+| `sei provider list [--check-updates]` | Show where Claude Code, Codex and Pi are on this machine, their versions, whether you are signed in, and why Sei cannot use one if it cannot. `--check-updates` also asks the public npm registry for the newest versions, and looks up the public list of engines that speak the Agent Client Protocol. Sei keeps that list, shows it offline too, and runs none of them yet: such an engine runs its own tools without asking, and Sei cannot put it in a sandbox. `sei exec --harness` with one of them exits `3`, and the engine is not started |
 | `sei provider install <name>...` | Run the vendor's official installer for a CLI that is not here yet; `--top3` does all three. Anything already here is reported and left alone, even if it is broken. The installer decides where the CLI goes and may add that directory to your shell profile |
 | `sei provider update <name>` | Update a CLI with its own update command. One from Homebrew is left to `brew upgrade` |
 | `sei agents [--json]` | List your delegated Sessions with their status and whether a turn is running now. `pending` means the reply came but a command or subagent it started is still running. Read-only; it never wakes anything |

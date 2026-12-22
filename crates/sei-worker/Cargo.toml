@@ -8,8 +8,9 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+agent-client-protocol = "5.9.0"
 async-trait = "0.1"
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 git-cow = "0.7.1"
 jiff = "1.0.3"
 nix = { version = "0.31", features = ["dir", "fs", "signal"] }

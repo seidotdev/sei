@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""A stand-in for an engine that speaks the Agent Client Protocol, version 1. The prompt picks the
+behavior with `fake:<mode>`; see `turn` below. `<log>` (FAKE_TURNS_LOG) gets every line it
+receives. FAKE_ACP lists, separated by commas, what it is like: `load`, `resume` and `system` are
+capabilities; `v2`, `auth`, `lost` and `silent` are ways to start wrong."""
+import json, os, sys
+
+log = os.environ["FAKE_TURNS_LOG"]
+like = os.environ.get("FAKE_ACP", "resume,system").split(",")
+session, work = "ses-1", os.getcwd()
+count = [0]
+
+
+def record(line):
+    with open(log, "a") as f:
+        f.write(line + "\n")
+
+
+def send(**frame):
+    print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
+
+
+def update(what, **fields):
+    send(method="session/update",
+         params={"sessionId": session, "update": {"sessionUpdate": what, **fields}})
+
+
+def say(text, message=None):
+    named = {"messageId": message} if message else {}
+    update("agent_message_chunk", content={"type": "text", "text": text}, **named)
+
+
+def read():
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit()
+    record(line.strip())
+    return json.loads(line)
+
+
+def until_cancel():
+    while read().get("method") != "session/cancel":
+        pass
+
+
+def may(call, options=("allow_once", "reject_once"), **fields):
+    """Ask for permission and return the outcome."""
+    count[0] += 1
+    asked = "ask-%d" % count[0]
+    send(id=asked, method="session/request_permission", params={
+        "sessionId": session, "toolCall": {"toolCallId": call, **fields},
+        "options": [{"optionId": "opt-" + o, "name": o, "kind": o} for o in options]})
+    while True:
+        answer = read()
+        if answer.get("id") == asked:
+            return answer["result"]["outcome"]
+
+
+def edit(call, path, **more):
+    update("tool_call", toolCallId=call, title="Edit a file", name="edit", kind="edit",
+           status="pending", rawInput={"path": path}, locations=[{"path": path}])
+    outcome = may(call, **more)
+    ok = outcome.get("optionId") == "opt-allow_once"
+    if ok:
+        open(path, "w").write("edited\n")
+    update("tool_call_update", toolCallId=call, status="completed" if ok else "failed",
+           content=[{"type": "content", "content": {"type": "text", "text": "done" if ok else "no"}}])
+    return ok
+
+
+def turn(text):
+    """What ends the prompt: a stop reason, or an error's code and message."""
+    mode = text.partition("fake:")[2].split(" ")[0]
+    if mode == "edit":
+        say("I will ", "m1")
+        say("edit.", "m1")
+        edit("call-1", work + "/hello.txt")
+        say("Edited.", "m2")
+        update("something_new_in_a_later_version", detail=1)
+        update("usage_update", used=10, size=100, cost={"amount": 0.25, "currency": "USD"})
+    elif mode == "command":
+        update("tool_call", toolCallId="call-x", title="Run it", kind="execute", status="pending",
+               rawInput={"command": "touch ran"})
+        if may("call-x").get("optionId") == "opt-allow_once":
+            open("ran", "w").close()
+    elif mode == "outside":
+        edit("call-o", text.split(" ")[1])
+    elif mode == "always-only":
+        edit("call-a", work + "/hello.txt", options=("allow_always",))
+    elif mode == "limited":
+        say("Half an ans")
+        return -32603, "429 Too Many Requests: rate limit"
+    elif mode == "cut":
+        say("Half an ans")
+        return "max_tokens"
+    elif mode == "cancel":
+        say("Working")
+        update("tool_call", toolCallId="call-1", title="Edit a file", kind="edit",
+               status="pending", locations=[{"path": work + "/hello.txt"}])
+        until_cancel()
+        record("after cancel: " + may("call-1")["outcome"])
+        update("tool_call_update", toolCallId="call-1", status="failed")
+        return "cancelled"
+    elif mode == "cancel-error":
+        until_cancel()
+        return -32603, "aborted"
+    elif mode == "late":
+        # About the call of an earlier turn, and an answer to a prompt long since answered.
+        record("late request: " + may("call-1", kind="edit")["outcome"])
+        update("tool_call_update", toolCallId="call-1", status="completed")
+        send(id="nobody-asked", result={"stopReason": "refusal"})
+        say("Fine.")
+    elif mode == "garbage":
+        say("Half an ans")
+        print("Segmentation fault", flush=True)
+        sys.stdin.read()
+    elif mode == "gone":
+        say("Half an ans")
+        sys.exit()
+    else:
+        say("Hello.")
+    return "end_turn"
+
+
+while True:
+    asks = read()
+    method, params = asks.get("method"), asks.get("params")
+    if method == "initialize":
+        if "silent" in like:
+            sys.exit()
+        can = {name: {} for name in ("resume", "systemPrompt")
+               if {"resume": "resume", "systemPrompt": "system"}[name] in like}
+        send(id=asks["id"], result={
+            "protocolVersion": 2 if "v2" in like else 1,
+            "agentCapabilities": {"loadSession": "load" in like, "sessionCapabilities": can},
+            "agentInfo": {"name": "fake", "version": "1.2.3"}})
+    elif method == "session/new" and "auth" in like:
+        send(id=asks["id"], error={"code": -32000, "message": "Authentication required"})
+    elif method in ("session/resume", "session/load") and "lost" in like:
+        send(id=asks["id"], error={"code": -32002, "message": "Resource not found"})
+    elif method == "session/new":
+        send(id=asks["id"], result={"sessionId": session})
+    elif method in ("session/resume", "session/load"):
+        session = params["sessionId"]
+        if method == "session/load":
+            say("An answer from before.")
+        send(id=asks["id"], result={})
+    elif method == "session/prompt":
+        end = turn(params["prompt"][0]["text"])
+        if isinstance(end, str):
+            send(id=asks["id"], result={"stopReason": end})
+        else:
+            send(id=asks["id"], error={"code": end[0], "message": end[1]})

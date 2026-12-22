@@ -29,6 +29,7 @@ impl Machine {
 echo "$url" >> "$HOME/curl.log"
 case "$url" in
 */latest) echo '{"version":"9.9.9"}' ;;
+*/registry.json) echo '{"agents":[{"id":"opencode","name":"OpenCode","version":"1.4.0"}]}' ;;
 *claude*) echo 'not found'; exit 0 ;;
 *) cat <<'EOF'
 #!/bin/sh
@@ -193,4 +194,40 @@ fn a_missing_or_unsuitable_cli_is_refused_before_a_session_changes() {
         )
         .unwrap();
     assert_eq!(rows, 0);
+}
+
+#[test]
+fn an_acp_engine_is_listed_from_the_kept_registry_but_never_started() {
+    let m = Machine::new();
+    script(&m.at("bin/opencode"), "touch \"$HOME/ran\"");
+    assert!(m.json(&["provider", "list"])["acp_engines"].is_null());
+    assert_eq!(m.fetched(), "", "nothing is looked up unasked");
+    m.json(&["provider", "list", "--check-updates"]);
+    assert!(m.sei(&["daemon", "stop"]).status.success());
+    assert!(m.sei(&["daemon", "start", "--offline"]).status.success());
+    let looked_up = m.fetched();
+    let known = &m.json(&["provider", "list"])["acp_engines"];
+    assert_eq!(known["engines"][0]["name"], "opencode");
+    assert!(known["unusable"].as_str().unwrap().contains("sandbox"));
+    assert_eq!(m.fetched(), looked_up);
+
+    let repo = m.at("repo");
+    fs::create_dir(&repo).unwrap();
+    let project = m.json(&["project", "add", repo.to_str().unwrap()]);
+    let project = project["project_id"].as_str().unwrap();
+    let exec = |harness| {
+        let args = ["exec", "--project", project, "--harness", harness, "go"];
+        let out = m.sei(&args);
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), said)
+    };
+    let (code, said) = exec("opencode");
+    assert_eq!(code, Some(3), "{said}");
+    assert!(
+        said.contains("OpenCode") && said.contains("sandbox"),
+        "{said}"
+    );
+    assert_eq!(exec("acp").0, Some(2));
+    assert!(!m.sei(&["provider", "install", "opencode"]).status.success());
+    assert!(!m.at("ran").exists());
 }

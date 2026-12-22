@@ -1,17 +1,20 @@
 //! Vendor harnesses. Each has a driver that translates its protocol; what a turn is, when it
 //! ends, and what becomes of its process is decided here, once for all of them.
+mod acp;
 mod capture;
 mod claude;
 mod codex;
 pub mod installer;
 mod lines;
 mod pi;
+pub mod registry;
 
 use crate::{
     policy::{Access, Decision, Policy},
     process::{self, Guard},
     stream::Redactor,
 };
+pub use acp::UNCONTAINED;
 use capture::Capture;
 pub use capture::{Pending, PendingKind};
 use serde::{Deserialize, Serialize};
@@ -123,6 +126,8 @@ pub enum Engine {
     Codex,
     Claude,
     Pi,
+    /// An engine reached over the Agent Client Protocol.
+    Acp,
 }
 
 pub struct TurnSpec {
@@ -174,12 +179,14 @@ enum Session {
     Codex(codex::Session),
     Claude(claude::Session),
     Pi(pi::Session),
+    Acp(acp::Session),
 }
 
 enum Frame {
     Codex(sei_codex_app_server_client::ThreadEnvelope),
     Claude(serde_json::Value),
     Pi(serde_json::Value),
+    Acp(Box<acp::Event>),
 }
 
 impl Session {
@@ -188,6 +195,7 @@ impl Session {
             Self::Codex(s) => s.thread_id(),
             Self::Claude(s) => s.thread_id(),
             Self::Pi(s) => s.thread_id(),
+            Self::Acp(s) => s.thread_id(),
         }
     }
 
@@ -197,6 +205,7 @@ impl Session {
             Self::Codex(s) => s.send(prompt).await,
             Self::Claude(s) => s.send(prompt).await,
             Self::Pi(s) => s.send(prompt).await,
+            Self::Acp(s) => s.send(prompt).await,
         }
     }
 
@@ -206,6 +215,7 @@ impl Session {
             Self::Codex(s) => s.next().await.map(Frame::Codex),
             Self::Claude(s) => s.next().await.map(Frame::Claude),
             Self::Pi(s) => s.next().await.map(Frame::Pi),
+            Self::Acp(s) => s.next().await.map(|event| Frame::Acp(Box::new(event))),
         }
     }
 
@@ -220,6 +230,7 @@ impl Session {
             (Self::Codex(s), Frame::Codex(frame)) => s.observe(frame, capture, outcome),
             (Self::Claude(s), Frame::Claude(frame)) => s.observe(&frame, capture, outcome),
             (Self::Pi(s), Frame::Pi(frame)) => s.observe(&frame, capture, outcome),
+            (Self::Acp(s), Frame::Acp(event)) => s.observe(*event, capture, outcome),
             _ => None,
         }
     }
@@ -230,6 +241,7 @@ impl Session {
             Self::Codex(s) => s.interrupt(turn),
             Self::Claude(s) => s.interrupt(),
             Self::Pi(s) => s.interrupt(),
+            Self::Acp(s) => s.interrupt(),
         }
     }
 
@@ -262,6 +274,10 @@ impl Runtime {
                 let setup = setup.insert(pi::Setup::new(spec).map_err(unavailable)?);
                 (setup.arguments(&thread), Vec::new())
             }
+            Engine::Acp => {
+                acp::contained(&spec.program).map_err(unavailable)?;
+                (Vec::new(), Vec::new())
+            }
         };
         env.extend(spec.env.iter().cloned());
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -285,6 +301,9 @@ impl Runtime {
                     .await
                     .map(|s| (Session::Pi(s), "Pi"))
             }
+            Engine::Acp => acp::Session::open(child, spec, approvals.clone())
+                .await
+                .map(|s| (Session::Acp(s), "the engine")),
         };
         match opened {
             Ok((session, vendor)) => Ok(Self {

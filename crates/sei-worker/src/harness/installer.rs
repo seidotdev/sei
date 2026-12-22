@@ -82,7 +82,7 @@ pub struct Found {
     pub unusable: Option<String>,
 }
 
-fn error(code: ErrorCode, message: impl Into<String>) -> SeiError {
+pub(super) fn error(code: ErrorCode, message: impl Into<String>) -> SeiError {
     SeiError {
         code,
         message: message.into(),
@@ -282,7 +282,7 @@ fn brewed(real: &Path) -> Option<String> {
 
 // shortcut: no proxy settings reach `curl` or an installer; pass them once `config.toml` has a
 // proxy entry.
-async fn download(url: &str) -> Result<Vec<u8>, SeiError> {
+pub(super) async fn download(url: &str) -> Result<Vec<u8>, SeiError> {
     let args = [
         "-fsSL",
         "--proto",

@@ -1,6 +1,10 @@
 //! The vendor CLIs on this machine: what is installed, and changing that only when asked.
 use sei_types::error::{ErrorCode, SeiError};
-use sei_worker::harness::installer::{self, Harness, NATIVE};
+use sei_worker::harness::{
+    UNCONTAINED,
+    installer::{self, Harness, NATIVE},
+    registry::{self, Engine},
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
@@ -59,6 +63,8 @@ pub struct Providers {
 
 /// Machine state, kept apart from the user's `config.toml`.
 const STATE: &str = "state.json";
+/// The public list of ACP engines as last looked up, so it can be read offline.
+const REGISTRY: &str = "acp-registry.json";
 
 fn refuse(code: ErrorCode, message: impl Into<String>) -> SeiError {
     SeiError {
@@ -111,10 +117,27 @@ impl Providers {
         let mut state = self.state();
         let installs = state.entry("installs").or_insert_with(|| json!({}));
         installs[name] = json!({ "path": path });
-        let staged = self.home.join(format!("{STATE}.{}", std::process::id()));
-        if fs::write(&staged, Value::Object(state).to_string()).is_ok() {
-            let _ = fs::rename(&staged, self.home.join(STATE));
-        }
+        let _ = self.replace(STATE, &Value::Object(state));
+    }
+
+    fn replace(&self, name: &str, value: &Value) -> io::Result<()> {
+        let staged = self.home.join(format!("{name}.{}", std::process::id()));
+        fs::write(&staged, value.to_string())?;
+        fs::rename(&staged, self.home.join(name))
+    }
+
+    /// The ACP engines known here; none until the user first asks for updates.
+    fn engines(&self) -> Vec<Engine> {
+        let file = fs::read(self.home.join(REGISTRY)).ok();
+        file.and_then(|file| serde_json::from_slice(&file).ok())
+            .unwrap_or_default()
+    }
+
+    /// Why `name` gets no work although it is a known engine.
+    pub fn uncontained(&self, name: &str) -> Option<String> {
+        let mut engines = self.engines().into_iter();
+        let engine = engines.find(|engine| engine.name == name)?;
+        Some(format!("{}: {UNCONTAINED}", engine.title))
     }
 
     fn view(&self, harness: &Harness, found: Option<installer::Found>) -> Value {
@@ -153,7 +176,21 @@ impl Providers {
             }
             views.push(view);
         }
-        Ok(json!({ "offline": self.offline(), "providers": views }))
+        let mut listed = json!({ "offline": self.offline(), "providers": views });
+        if latest {
+            let looked_up = registry::fetch().await.and_then(|engines| {
+                self.replace(REGISTRY, &json!(engines))
+                    .map_err(|e| refuse(ErrorCode::Internal, e.to_string()))
+            });
+            if let Err(e) = looked_up {
+                listed["acp_engines_error"] = json!(e.message);
+            }
+        }
+        let engines = self.engines();
+        if !engines.is_empty() {
+            listed["acp_engines"] = json!({ "unusable": UNCONTAINED, "engines": engines });
+        }
+        Ok(listed)
     }
 
     /// Install through the vendor's own installer. One that is already here is reported as it

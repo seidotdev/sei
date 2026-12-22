@@ -1278,10 +1278,13 @@ async fn prepare(
         "claude" => "SEI_CLAUDE_BIN",
         "pi" => "SEI_PI_BIN",
         _ => {
-            return Err(error(
-                ErrorCode::InvalidParams,
-                &format!("no turn can run on {harness}; use codex, claude or pi"),
-            ));
+            return Err(match shared.providers.uncontained(harness) {
+                Some(why) => error(ErrorCode::ScopeForbidden, &why),
+                None => error(
+                    ErrorCode::InvalidParams,
+                    &format!("no turn can run on {harness}; use codex, claude or pi"),
+                ),
+            });
         }
     };
     let root = shared.store.project(project).await?.root_path;
