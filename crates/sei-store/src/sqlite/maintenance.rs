@@ -107,6 +107,14 @@ impl Maintenance {
         }
         Ok(())
     }
+    /// Whether the database can be rewritten: once beside it, once through its WAL.
+    pub fn check_rewrite(&self) -> Result<()> {
+        let size = fs::metadata(&self.path)?.len();
+        if fs2::available_space(&self.path)? < self.reserve + 2 * size {
+            return Err(StoreError::DiskPressure);
+        }
+        Ok(())
+    }
     pub fn checkpoint(&self) -> Result<()> {
         let db =
             Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;

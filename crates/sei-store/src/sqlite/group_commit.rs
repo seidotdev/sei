@@ -174,6 +174,7 @@ pub(super) fn apply(
         let first = events.first().ok_or(StoreError::InvalidEvent)?;
         Some((
             match caller {
+                StoreCaller::Local { .. } => return Err(StoreError::Forbidden),
                 StoreCaller::Host => expected.agent_id.to_string(),
                 StoreCaller::Device { .. } => subject.clone(),
             },

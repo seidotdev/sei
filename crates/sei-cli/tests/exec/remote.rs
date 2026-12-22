@@ -437,6 +437,18 @@ fn a_device_cannot_pass_for_somebody_at_the_terminal() {
                 "session.exec",
                 serde_json::json!({ "project_id": project, "harness": "pi", "prompt": write, "interactive": true }),
             ),
+            (
+                "agent.purge",
+                serde_json::json!({ "target": on_codex, "step": "review" }),
+            ),
+            (
+                "agent.purge",
+                serde_json::json!({ "target": on_codex, "step": "allow", "interactive": true }),
+            ),
+            (
+                "diary.erase_event",
+                serde_json::json!({ "event_id": "evt_01ARZ3NDEKTSV4RRFFQ69G5FAV", "step": "run", "interactive": true }),
+            ),
         ]
         .into_iter()
         .enumerate()

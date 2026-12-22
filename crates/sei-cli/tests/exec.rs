@@ -90,9 +90,24 @@ fn command(dir: &Path, mode: &str, args: &[&str]) -> Command {
         .env("CODEX_HOME", dir.join("codex"))
         .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
         .env("PI_CODING_AGENT_DIR", dir.join("pi"))
+        .env("HOME", dir)
         // Set by the runner of these tests; a job of its own must be isolated.
         .env_remove("CI")
         .env("OPENAI_API_KEY", "sk-must-not-reach-codex");
+    // These tests stand in for a person, whoever runs them.
+    for agent in [
+        "SEI_CLI_RUN",
+        "CLAUDECODE",
+        "CODEX_SANDBOX",
+        "CODEX_SANDBOX_NETWORK_DISABLED",
+        "CODEX_THREAD_ID",
+        "CURSOR_AGENT",
+        "GEMINI_CLI",
+        "OPENCODE",
+        "PI_CODING_AGENT",
+    ] {
+        command.env_remove(agent);
+    }
     command
 }
 
@@ -1431,6 +1446,8 @@ fn purge(home: &Path, session: &str, event: &str) {
                 target,
                 idempotency_key: format!("erase-{event}"),
                 confirmed_scope_sha256: review.scope_sha256,
+                grant: None,
+                vendor_copies: false,
             };
             store.purge(&caller, &request).await.unwrap();
         });
@@ -2501,11 +2518,16 @@ fn a_finished_turn_is_searchable_at_once_and_a_bots_mirror_is_written_by_the_dae
 }
 
 /// Run `sei` at a terminal of its own; returns its exit code and everything shown there.
-fn at_terminal(mut command: Command) -> (i32, String) {
+fn at_terminal(command: Command) -> (i32, String) {
+    typing(command, "")
+}
+
+/// The same, with somebody who types this.
+fn typing(mut command: Command, typed: &str) -> (i32, String) {
     let spawn = "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))";
     let mut python = Command::new("python3");
     python.args(["-c", spawn]).arg(command.get_program());
-    python.args(command.get_args()).stdin(Stdio::null());
+    python.args(command.get_args()).stdin(Stdio::piped());
     for (key, value) in command.get_envs() {
         match value {
             Some(value) => python.env(key, value),
@@ -2513,7 +2535,12 @@ fn at_terminal(mut command: Command) -> (i32, String) {
         };
     }
     command = python;
-    let out = command.output().unwrap();
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut keys = child.stdin.take().unwrap();
+    std::io::Write::write_all(&mut keys, typed.as_bytes()).unwrap();
+    drop(keys);
+    let out = child.wait_with_output().unwrap();
     let shown = String::from_utf8_lossy(&out.stdout).into_owned();
     (out.status.code().unwrap(), shown)
 }
@@ -4119,6 +4146,12 @@ fn told(dir: &Path, id: &str) -> Vec<String> {
     let lines = positions(dir, id).into_iter().map(|(_, _, line)| line);
     lines
         .filter(|line| !line.contains("branch.created"))
+        // Each Session has events of its own.
+        .map(|line| {
+            let mut parts = line.splitn(3, "  ");
+            let (kind, _id) = (parts.next().unwrap(), parts.next().unwrap());
+            format!("{kind}  {}", parts.next().unwrap())
+        })
         .collect()
 }
 
@@ -4515,6 +4548,9 @@ fn mid_stream_failure_reconciles_effects_before_any_continuation() {
     let (code, _, given) = go_on(dir.path(), &log, &id, "fake:edit three", &[]);
     assert_eq!((code, given.len()), (1, 0), "{given:?}");
 }
+
+#[path = "exec/purge.rs"]
+mod purging;
 
 #[path = "exec/remote.rs"]
 mod remote;

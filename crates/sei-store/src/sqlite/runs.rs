@@ -419,7 +419,7 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
     let run_id = (req.retry.clone()).unwrap_or_else(|| format!("run_{}", ulid::Ulid::generate()));
     let prompt = task.prompt();
     let member = match caller {
-        StoreCaller::Host => handoff::LOCAL_OWNER,
+        StoreCaller::Host | StoreCaller::Local { .. } => handoff::LOCAL_OWNER,
         StoreCaller::Device { member_id, .. } => member_id,
     };
     let admit = |agent: &str| {

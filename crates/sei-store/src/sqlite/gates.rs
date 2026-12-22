@@ -102,6 +102,7 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
     }
     let id = said.gate_id.to_string();
     let device = match caller {
+        StoreCaller::Local { .. } => return Err(StoreError::Forbidden),
         StoreCaller::Host => None,
         StoreCaller::Device { id, member_id } => {
             let auth = authorization::device_authority(tx, *id, member_id)?;

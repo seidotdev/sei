@@ -6,7 +6,10 @@ use jiff::{Timestamp, tz::TimeZone};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use sei_types::{
     id::{AgentId, ProjectId},
-    store::{DiaryMatch, DiarySearch, PurgeScope, SearchHit, SearchIndex, StoreResult},
+    store::{
+        DiaryMatch, DiarySearch, PurgeScope, PurgedRange, PurgedSeal, SearchHit, SearchIndex,
+        StoreResult,
+    },
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -156,34 +159,45 @@ impl SearchDb {
             let tx = db.unchecked_transaction()?;
             let mut out = Vec::new();
             for (order, scope) in applied_since(&tx, done.unsigned_abs())? {
-                let ranges = match scope {
-                    PurgeScope::Event { event_id, .. } => tx
+                let mut ranges = Vec::new();
+                if let PurgeScope::Event { event_id, .. } = &scope {
+                    let seq: Option<i64> = tx
                         .query_row(
                             "SELECT seq FROM timeline_events WHERE id=?",
                             [event_id.to_string()],
-                            |r| r.get::<_, i64>(0),
+                            |r| r.get(0),
                         )
-                        .optional()?
-                        .map(|seq| vec![(seq, seq, None)])
-                        .unwrap_or_default(),
-                    PurgeScope::Seal {
-                        seal_id,
-                        first_seq,
-                        last_seq,
-                        ..
-                    } => tx
+                        .optional()?;
+                    ranges.extend(seq.map(|seq| (seq, seq, None)));
+                }
+                for PurgedSeal { seal_id, first_seq, last_seq, .. } in scope.seals() {
+                    let found: Option<(i64, i64)> = tx
                         .query_row(
                             "SELECT rowid,segment_id FROM session_seals WHERE seal_id=?",
-                            [&seal_id],
-                            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                            [seal_id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
                         )
-                        .optional()?
-                        .map(|(rowid, segment)| {
-                            let seal = SEAL_TOP - rowid;
-                            vec![(seal, seal, None), (first_seq, last_seq, Some(segment))]
-                        })
-                        .unwrap_or_default(),
-                };
+                        .optional()?;
+                    if let Some((rowid, segment)) = found {
+                        let seal = SEAL_TOP - rowid;
+                        ranges.extend([(seal, seal, None), (*first_seq, *last_seq, Some(segment))]);
+                    }
+                }
+                if let PurgeScope::Session { ranges: hot, .. } = &scope {
+                    for PurgedRange { segment, from, through } in hot {
+                        let found: Option<(Option<i64>, Option<i64>, i64)> = tx
+                            .query_row(
+                                "SELECT min(e.seq),max(e.seq),g.segment_id FROM segments g JOIN timeline_events e ON e.segment_id=g.segment_id
+                                 WHERE g.segment_uuid=? AND e.stream_seq BETWEEN ? AND ? GROUP BY g.segment_id",
+                                (segment, from, through),
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            )
+                            .optional()?;
+                        if let Some((Some(first), Some(last), segment)) = found {
+                            ranges.push((first, last, Some(segment)));
+                        }
+                    }
+                }
                 out.push((order, ranges));
             }
             Ok(out)
@@ -418,6 +432,25 @@ impl SearchDb {
     fn collect_now(&self) -> Result<bool> {
         self.flush_with(|| {})?;
         let writer = self.inner.writer.lock().unwrap();
+        let purged = Self::meta(&writer, "last_purge_seq")?;
+        if !Self::truncate(&writer)? {
+            return Ok(false);
+        }
+        if purged > Self::meta(&writer, "last_rewritten_purge_seq")? {
+            // As in the primary store, a page may keep old bytes in its unused part.
+            writer.execute_batch("VACUUM")?;
+            if !Self::truncate(&writer)? {
+                return Ok(false);
+            }
+            writer.execute(
+                "INSERT OR REPLACE INTO search_meta VALUES('last_rewritten_purge_seq',?)",
+                [purged.to_string()],
+            )?;
+        }
+        Ok(true)
+    }
+
+    fn truncate(writer: &Connection) -> Result<bool> {
         writer.busy_timeout(Duration::ZERO)?;
         let result = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
             Ok((
@@ -814,6 +847,8 @@ mod tests {
             target,
             idempotency_key: key.into(),
             confirmed_scope_sha256: review.scope_sha256,
+            grant: None,
+            vendor_copies: false,
         };
         block_on(pool.purge(&caller, &request)).unwrap();
     }
@@ -1056,6 +1091,68 @@ mod tests {
             .unwrap();
         assert_eq!(secure, 1);
         assert!(find(&db, MARKER).is_empty());
+    }
+
+    #[test]
+    fn a_finished_purge_leaves_nothing_in_the_unused_part_of_a_page() {
+        let (_dir, pool) = setup();
+        let home = pool.path.parent().unwrap().to_owned();
+        let ids = append(&pool, &[MARKER]);
+        let index = SearchDb::open(&pool, "UTC").unwrap();
+        block_on(index.flush()).unwrap();
+        // Rows of changing size, as titles and waiting inputs are, that all go in the end.
+        let crowd = |db: &Connection| -> rusqlite::Result<Vec<(i64, i64)>> {
+            db.execute_batch(
+                "CREATE TABLE crowd(k TEXT PRIMARY KEY, n INTEGER, v TEXT) STRICT; CREATE INDEX crowd_v ON crowd(v);",
+            )?;
+            let mut seed = 7_u64;
+            let mut next = |below: u64| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 33) % below
+            };
+            for n in 0..400_i64 {
+                let v = format!("{MARKER}{}", "x".repeat(next(700) as usize));
+                db.execute(
+                    "INSERT INTO crowd VALUES(?,?,?)",
+                    (format!("{:08}", next(99_999_999)), n, v),
+                )?;
+                let v = format!("{MARKER}{}", "y".repeat(next(1500) as usize));
+                db.execute(
+                    "UPDATE crowd SET v=? WHERE n=? AND n%3=0",
+                    (v, next(n as u64 + 1) as i64),
+                )?;
+            }
+            db.execute_batch("DELETE FROM crowd WHERE n%5=1; UPDATE crowd SET v='';")?;
+            db.prepare("SELECT rowid,n FROM crowd ORDER BY rowid")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        };
+        let before = pool
+            .writer
+            .transaction(None, move |tx| Ok(crowd(tx)?))
+            .unwrap();
+        crowd(&index.inner.writer.lock().unwrap()).unwrap();
+        assert!(pool.writer.maintenance.truncate().unwrap());
+        assert!(SearchDb::truncate(&index.inner.writer.lock().unwrap()).unwrap());
+        purge(&pool, &ids[0], "k1");
+        // No row has it any more, and both files still do: `secure_delete` alone is not enough.
+        assert!(pool.writer.maintenance.truncate().unwrap());
+        let files = ["sei.db", "search.db", "sei.db-wal", "search.db-wal"].map(|f| home.join(f));
+        assert!(files[..2].iter().all(|file| holds(file, MARKER)));
+        assert!(block_on(pool.collect_purges()).unwrap());
+        assert!(block_on(index.collect_purges()).unwrap());
+        for file in &files {
+            assert!(!holds(file, MARKER), "{file:?}");
+        }
+        // The index finds archives by row ID, so those must not change.
+        let after = pool.read(|db| {
+            let mut query = db.prepare("SELECT rowid,n FROM crowd ORDER BY rowid")?;
+            let rows = query.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        });
+        assert_eq!(after.unwrap(), before);
     }
 
     #[test]

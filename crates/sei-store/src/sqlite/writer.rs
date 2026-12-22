@@ -248,6 +248,26 @@ impl Writer {
             }
         }
     }
+
+    /// Write the whole database anew. `secure_delete` clears what is deleted, but not the old bytes
+    /// that a page keeps in its unused part after SQLite moved rows to another page.
+    // shortcut: writes wait about 4 s per GB; measure before a Space is expected to hold tens of GB.
+    pub fn rewrite(&self) -> Result<()> {
+        self.health.check()?;
+        let maintenance = self.maintenance.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.sender
+            .as_ref()
+            .unwrap()
+            .send(Box::new(move |db, health| {
+                // This takes as long as the database is large; it is not a write that is stuck.
+                *health.active_since.lock().unwrap() = None;
+                let done = maintenance.check_rewrite();
+                let _ = tx.send(done.and_then(|()| Ok(db.execute_batch("VACUUM")?)));
+            }))
+            .map_err(|_| self.health.poison())?;
+        rx.recv().map_err(|_| self.health.poison())?
+    }
 }
 
 /// The writer as one caller may use it.

@@ -32,6 +32,7 @@ fn caller_key(
 ) -> Result<String> {
     match caller {
         StoreCaller::Host => Ok("host".into()),
+        StoreCaller::Local { .. } => Err(StoreError::Forbidden),
         StoreCaller::Device { id, member_id } => {
             let auth = authorization::device_authority(db, *id, member_id)?;
             let target =

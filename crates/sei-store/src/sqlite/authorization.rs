@@ -325,12 +325,14 @@ pub(super) fn authorize(
     batch: &[StorageWrite],
 ) -> Result<String> {
     let StoreCaller::Device { id, member_id } = caller else {
-        if batch.iter().any(|w| {
-            matches!(
-                w,
-                StorageWrite::SetDiaryReadGrants { .. } | StorageWrite::ReviewPaused { .. }
-            )
-        }) {
+        if matches!(caller, StoreCaller::Local { .. })
+            || batch.iter().any(|w| {
+                matches!(
+                    w,
+                    StorageWrite::SetDiaryReadGrants { .. } | StorageWrite::ReviewPaused { .. }
+                )
+            })
+        {
             return Err(StoreError::Forbidden);
         }
         let dispatch = match batch {

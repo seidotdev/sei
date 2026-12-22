@@ -377,10 +377,11 @@ impl Printer {
             let start: String = text.chars().take(60).collect();
             let _ = writeln!(
                 out,
-                "{}{}  {}  {}",
+                "{}{}  {}  {}  {}",
                 event["seq"],
                 if whole { "*" } else { "" },
                 event["kind"].as_str().unwrap_or_default(),
+                event["id"].as_str().unwrap_or_default(),
                 crate::line(&start)
             );
             return;

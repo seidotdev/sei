@@ -29,6 +29,7 @@ const SWITCH: &str = "session.switch";
 pub(super) fn caller_key(tx: &Transaction<'_>, caller: &StoreCaller) -> Result<String> {
     Ok(match caller {
         StoreCaller::Host => "host".to_owned(),
+        StoreCaller::Local { .. } => return Err(StoreError::Forbidden),
         StoreCaller::Device { id, member_id } => {
             let auth = authorization::device_authority(tx, *id, member_id)?;
             auth.require(Permission::WorkspaceManage, GrantTarget::Space(auth.space))?;
@@ -387,6 +388,10 @@ pub(super) fn reopen(
         )
         .optional()?
         .ok_or(StoreError::Conflict)?;
+    // It would be told what goes at this moment.
+    if super::purge::publishing(tx)? {
+        return Err(StoreError::Conflict);
+    }
     if rebuild.is_some_and(|asked| asked == goes_on && !(asked && last.is_none())) {
         return Err(StoreError::Conflict);
     }

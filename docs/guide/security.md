@@ -29,25 +29,43 @@ API keys, OAuth tokens, and authorized provider subscriptions stay on your `sei 
 - **Agents cannot impersonate each other**: When one agent steers, stops, or reconfigures another, Sei checks a permission issued by your Space. The name an agent claims for itself is never trusted as proof.
 - **Allowlisted Bot capabilities & draft task proposals**: When external editors or tools call a Bot over local `sei mcp`, they can only invoke explicitly exported capabilities or submit a bounded task proposal that lands as a **draft task** awaiting your approval gate and immediately returns a stable task ID. Callers never get raw access to internal Sessions, terminals, or the Owner's implicit privileges. Every call checks the intersection of caller grant, exported capability, Bot policy, and Space policy, enforces caller budgets and data-destination rules, deduplicates permanently by idempotency key, and rejects retries that reuse a key with different parameters. Approving the gate promotes the same draft task to ready without issuing a second ID.
 
+#### Purging
+
+A purge empties text for good. `sei diary erase-event <event-id>` empties one event that is not archived. `sei session purge <session-id>` empties everything a Session wrote itself, archived or not. An archived event can only go with its whole Session. The time, the order, the kind and a digest of each event stay.
+
+It takes three steps, and Sei never does one for you:
+
+1. **Look.** Without an option, the command shows what would go, who can read it now, and what it does not reach. It changes nothing.
+2. **Permit.** `--allow` permits exactly what is shown. The permission works once, within 15 minutes, and only for that content. If anything about it changes, for example because somebody forks the Session, look and permit again.
+3. **Confirm.** `--grant <permission-id>` purges it. If the answer gets lost, run the same command again: it tells you how the purge ended and purges nothing more.
+
+Steps 2 and 3 need somebody at a terminal of this machine who types what the command asks for. Scripts, pipes, paired devices and commands run by a coding agent are refused. This protects you from accidents, not from a hostile program: whatever runs under your user account can pretend to be you at a terminal, and could delete the files of the Space as well.
+
+Forks share history with their source. Without `--shared`, what a fork still reads stays, and the command names those forks. A Session that is working is never purged; stop it first.
+
+Sei can also delete the harnesses' own records of these conversations, whole, if you add `--vendor-transcripts` when you permit the purge. It then tells you for each file whether that worked.
+
+A purge writes the database anew, so for a short time it needs free disk space of twice the database's size.
+
 #### After a purge
 
-Before confirming, check which forks share the history. The Owner can erase one event while it remains in active storage with `sei diary erase-event <event-id>`. If the event has been sealed, Sei rejects the request and shows which archive contains it. Removing that archive requires separate confirmation and erases all its contents. After an event is erased, the next turn starts a fresh provider session so the provider cannot reintroduce the text from its local transcript. Sei blocks access first, then clears derived copies including saved run inputs, queued text and search results. A minimal audit record remains. A fork needs its complete, authorized history. If a required segment is missing, the fork stops.
+The next turn of every Session that could read the text starts in a new harness thread, which never knew it. Clients that show the history load it again. Queued inputs, saved run inputs, titles made of the text, search results and the daily Markdown files are cleared too.
 
 **Retry** closes for runs that need purged input. **Run Again** can use a complete, independent current task definition. Supply missing input yourself. Sei will not recover it from an old provider conversation.
 
-Sei withdraws unsent requests and checks uncertain deliveries without resending them. Purging cannot recall messages already delivered. Content previously read with authorization into another independent Session belongs to that Session's own lifecycle: purging the source Session cuts future references without rewriting other Sessions' history or archived objects, and the confirmation dialog lists any linked Sessions so you can purge them too.
+Sei withdraws unsent requests and checks uncertain deliveries without resending them. Purging cannot recall messages already delivered. Content previously read with authorization into another independent Session belongs to that Session's own lifecycle: purging the source Session cuts future references without rewriting other Sessions' history or archived objects. The text of a Task stays too when you purge its Session.
 
 After you confirm, Sei saves the scope of the purge outside the database so it can finish after an interruption. You cannot roll back to a point before the purge.
 
 - **Access blocked** means you can no longer open, search or resume the affected content. Local cleanup continues in the background.
-- **Action needed** shows what is blocking cleanup. If the disk is full, free space. Sei retries automatically and keeps older automatic backups until it verifies a new one.
-- **Local purge complete** means Sei has cleared the affected local copies it manages, verified a fresh backup and removed the older automatic backups. Offline devices still need to reconnect.
+- **Action needed** shows what is blocking cleanup. If the disk is full, free space. Sei retries automatically.
+- **Purged** means Sei has cleared the affected local copies it manages. Backups that you made are not among them. Offline devices still need to reconnect.
 
 When you restore a backup, Sei reapplies purge records before allowing access. If it cannot verify that those records are complete and current, the restored data stays isolated.
 
 The confirmation also names two limits:
 
-- **Independent copies stay.** Results that were shared, provider transcripts, clones of the Space, and backups or exports you made yourself may still hold the text. Review the separate transcript deletion option before confirming.
+- **Independent copies stay.** Results that were shared, provider transcripts, clones of the Space, and backups or exports you made yourself may still hold the text. Review `--vendor-transcripts` before you permit the purge.
 - **A whole disk that silently goes back in time.** If a disk or virtual machine is put back to an earlier state, Sei's records of the purge go back with it. Sei may be unable to notice, and the purged text may be readable there again.
 
 #### Restoring or copying a Space

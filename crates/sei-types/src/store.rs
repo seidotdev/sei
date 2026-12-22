@@ -44,6 +44,11 @@ pub struct NewEvent {
 #[derive(Clone, Debug, Serialize)]
 pub enum StoreCaller {
     Host,
+    /// The person at this machine, by the user ID that the socket proves. Known apart from the
+    /// host only where that is not enough: to purge.
+    Local {
+        uid: u32,
+    },
     Device {
         id: crate::id::DeviceId,
         member_id: String,
@@ -460,6 +465,30 @@ pub enum PurgeTarget {
     Event { agent: AgentId, event: EventId },
     /// A whole sealed archive. A sealed event is never erased alone.
     Seal { seal_id: String },
+    /// Everything a Session itself wrote, archived or not. What forks of it still read stays,
+    /// unless `shared` says that it goes there too.
+    Session { session: AgentId, shared: bool },
+}
+
+/// One sealed archive, as its record names it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PurgedSeal {
+    pub seal_id: String,
+    pub segment: String,
+    pub first_seq: i64,
+    pub last_seq: i64,
+    pub blob_key: String,
+    pub sha256: String,
+}
+
+/// Stored events of one segment, both ends included.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PurgedRange {
+    pub segment: String,
+    pub from: i64,
+    pub through: i64,
 }
 
 /// Stable identifiers that locate a purge in any snapshot. Never contains content.
@@ -477,13 +506,17 @@ pub enum PurgeScope {
         blobs: Vec<String>,
     },
     Seal {
-        seal_id: String,
         agent: AgentId,
-        segment: String,
-        first_seq: i64,
-        last_seq: i64,
-        blob_key: String,
-        sha256: String,
+        seal: PurgedSeal,
+        readers: Vec<AgentId>,
+        blobs: Vec<String>,
+    },
+    Session {
+        agent: AgentId,
+        ranges: Vec<PurgedRange>,
+        seals: Vec<PurgedSeal>,
+        /// Forks that go on reading what they share with it, which therefore stays.
+        kept_for: Vec<AgentId>,
         readers: Vec<AgentId>,
         blobs: Vec<String>,
     },
@@ -492,13 +525,25 @@ pub enum PurgeScope {
 impl PurgeScope {
     pub fn readers(&self) -> &[AgentId] {
         match self {
-            Self::Event { readers, .. } | Self::Seal { readers, .. } => readers,
+            Self::Event { readers, .. }
+            | Self::Seal { readers, .. }
+            | Self::Session { readers, .. } => readers,
         }
     }
 
     pub fn blobs(&self) -> &[String] {
         match self {
-            Self::Event { blobs, .. } | Self::Seal { blobs, .. } => blobs,
+            Self::Event { blobs, .. } | Self::Seal { blobs, .. } | Self::Session { blobs, .. } => {
+                blobs
+            }
+        }
+    }
+
+    pub fn seals(&self) -> &[PurgedSeal] {
+        match self {
+            Self::Event { .. } => &[],
+            Self::Seal { seal, .. } => std::slice::from_ref(seal),
+            Self::Session { seals, .. } => seals,
         }
     }
 }
@@ -508,6 +553,18 @@ pub struct PurgeReview {
     pub scope: PurgeScope,
     /// The confirmation must quote this digest. Any change to the scope needs a new review.
     pub scope_sha256: String,
+    /// How many events still have their text, without those in archives.
+    pub events: u64,
+    /// The harnesses' own threads that were given it. Purging does not reach what they keep.
+    pub copies: Vec<VendorCopy>,
+}
+
+/// A harness's own record of a conversation, by the ID it gave.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VendorCopy {
+    pub agent: AgentId,
+    pub provider: String,
+    pub native_id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -515,6 +572,24 @@ pub struct PurgeRequest {
     pub target: PurgeTarget,
     pub idempotency_key: String,
     pub confirmed_scope_sha256: String,
+    /// What a local caller needs, and a device does not: its own rights cover a purge or do not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<String>,
+    /// Whether the harnesses' own records go too. The caller does that once the purge is done.
+    #[serde(default)]
+    pub vendor_copies: bool,
+}
+
+/// Permission of the person at this machine for one purge of exactly what they looked at.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeGrant {
+    pub id: String,
+    pub scope_sha256: String,
+    /// Whether the harnesses' own records may go too.
+    pub vendor_copies: bool,
+    pub expires_at: String,
+    /// Whether a purge was asked for with it. That one alone can be asked for again.
+    pub used: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -531,6 +606,19 @@ pub trait PurgeStore {
         caller: &StoreCaller,
         target: &PurgeTarget,
     ) -> StoreResult<PurgeReview>;
+    /// Permit one purge of exactly this scope, for a few minutes. Only the person at this machine
+    /// can, and nothing does it for them.
+    async fn allow_purge(
+        &self,
+        caller: &StoreCaller,
+        target: &PurgeTarget,
+        confirmed_scope_sha256: &str,
+        vendor_copies: bool,
+    ) -> StoreResult<PurgeGrant>;
+    /// A permission this caller gave.
+    async fn purge_grant(&self, caller: &StoreCaller, id: &str) -> StoreResult<PurgeGrant>;
+    /// Who wrote an event that is not archived.
+    async fn writer_of(&self, event: EventId) -> StoreResult<Option<AgentId>>;
     /// Record the confirmed intent durably, then purge. Retries recheck authority and scope.
     async fn purge(
         &self,

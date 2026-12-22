@@ -241,6 +241,25 @@ impl StorePool {
         })
     }
 
+    /// Whether what `agent` was shown under this history version is all still there.
+    pub fn still_shown(&self, agent: sei_types::id::AgentId, version: &str) -> Result<bool> {
+        let now = self.history_version()?;
+        let parts = |text: &str| {
+            let (generation, purges) = text.split_once('.')?;
+            Some((generation.to_owned(), purges.parse::<u64>().ok()?))
+        };
+        let (Some((then, seen)), Some((generation, _))) = (parts(version), parts(&now)) else {
+            return Ok(version == now);
+        };
+        if version == now || then != generation {
+            return Ok(version == now);
+        }
+        let since = self.read(|db| super::purge::applied_since(db, seen))?;
+        Ok(since
+            .iter()
+            .all(|(_, scope)| !scope.readers().contains(&agent)))
+    }
+
     pub fn wal_status(&self) -> Result<super::WalStatus> {
         self.writer.maintenance.status()
     }

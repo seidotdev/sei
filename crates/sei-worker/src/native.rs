@@ -114,6 +114,38 @@ impl Format {
         })
     }
 
+    /// Everything the CLI has under that ID where it keeps its sessions. `env` says where that is.
+    pub fn records(
+        self,
+        env: impl Fn(&str) -> Option<String>,
+        id: &Uuid,
+    ) -> std::io::Result<Vec<PathBuf>> {
+        let (name, below, places) = match self {
+            Self::Claude => ("CLAUDE_CONFIG_DIR", ".claude", &["projects"][..]),
+            Self::Codex => (
+                "CODEX_HOME",
+                ".codex",
+                &["sessions", "archived_sessions"][..],
+            ),
+            Self::Pi => ("PI_CODING_AGENT_DIR", ".pi/agent", &["sessions"][..]),
+        };
+        // A harness is told of another place only in projects that approved the variable.
+        let homes = [
+            env(name).filter(|dir| !dir.is_empty()).map(PathBuf::from),
+            env("HOME").map(|home| Path::new(&home).join(below)),
+        ];
+        let id = id.to_string();
+        let mut found = Vec::new();
+        for home in homes.into_iter().flatten() {
+            for place in places {
+                find(&home.join(place), &id, 4, &mut found)?;
+            }
+        }
+        found.sort();
+        found.dedup();
+        Ok(found)
+    }
+
     pub fn resume(self, id: &Uuid) -> String {
         match self {
             Self::Claude => format!("claude --resume {id}"),
@@ -121,6 +153,29 @@ impl Format {
             Self::Pi => format!("pi --session {id}"),
         }
     }
+}
+
+/// Files and folders named after `id`, without following links.
+fn find(dir: &Path, id: &str, deeper: u8, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let named = ["", ".jsonl", ".jsonl.zst"]
+            .iter()
+            .filter_map(|end| name.strip_suffix(end)?.strip_suffix(id))
+            .any(|before| before.is_empty() || before.ends_with(['-', '_']));
+        if named {
+            found.push(entry.path());
+        } else if deeper > 0 && entry.file_type()?.is_dir() {
+            find(&entry.path(), id, deeper - 1, found)?;
+        }
+    }
+    Ok(())
 }
 
 /// A conversation as a file holds it.

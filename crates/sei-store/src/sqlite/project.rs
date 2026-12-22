@@ -149,6 +149,7 @@ fn load(tx: &rusqlite::Connection, id: &str) -> Result<RegisteredProject> {
 fn authorize(tx: &Transaction<'_>, caller: &StoreCaller) -> Result<String> {
     Ok(match caller {
         StoreCaller::Host => "host".to_owned(),
+        StoreCaller::Local { .. } => return Err(StoreError::Forbidden),
         StoreCaller::Device { id, member_id } => {
             let auth = authorization::device_authority(tx, *id, member_id)?;
             auth.require(Permission::WorkspaceManage, GrantTarget::Space(auth.space))?;

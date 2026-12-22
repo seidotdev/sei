@@ -982,7 +982,7 @@ fn upgrading_the_previous_layout_preserves_history_and_rolls_back_failed_ddl() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            10
+            11
         );
         assert_eq!(
             db.query_row(
@@ -1129,7 +1129,7 @@ fn interim_inline_layout_keeps_the_original_proof_and_requires_its_guard() {
     assert_eq!(proof(), original);
     db.execute_batch(&guard).unwrap();
     let pool = StorePool::open(&space).unwrap();
-    assert_eq!(version(), 10);
+    assert_eq!(version(), 11);
     assert_eq!(submit(&pool, batch()).unwrap(), receipt);
     assert_eq!(proof(), original);
 }
@@ -3506,6 +3506,8 @@ mod purge {
             target: target.clone(),
             idempotency_key: key.into(),
             confirmed_scope_sha256: digest.into(),
+            grant: None,
+            vendor_copies: false,
         };
         assert_eq!(
             code(purge(&pool, &owner(), &request("k1", "stale"))),
@@ -3564,6 +3566,123 @@ mod purge {
     }
 
     #[test]
+    fn the_person_at_this_machine_purges_with_a_permission_for_exactly_that_and_once() {
+        let (dir, pool, db, id) = shared_secret();
+        // Without any device to ask.
+        db.execute("DELETE FROM paired_devices", []).unwrap();
+        let uid = nix::unistd::geteuid().as_raw();
+        let me = StoreCaller::Local { uid };
+        let of = |event| PurgeTarget::Event {
+            agent: A.parse().unwrap(),
+            event,
+        };
+        let target = of(id);
+        let allow = |who: &StoreCaller, digest: &str| {
+            block_on(pool.allow_purge(who, &target, digest, false))
+        };
+        let review = preview(&pool, &me, &target).unwrap();
+        let digest = review.scope_sha256.as_str();
+        let other = StoreCaller::Local { uid: uid + 1 };
+        assert_eq!(
+            code(preview(&pool, &other, &target)),
+            ErrorCode::ScopeForbidden
+        );
+        // Neither the host itself, nor a device, nor another person can permit it.
+        for who in [&StoreCaller::Host, &owner(), &other] {
+            assert_eq!(code(allow(who, digest)), ErrorCode::ScopeForbidden);
+        }
+        assert_eq!(code(allow(&me, "stale")), ErrorCode::Conflict);
+        let request = |key: &str, grant: Option<&str>| PurgeRequest {
+            target: target.clone(),
+            idempotency_key: key.into(),
+            confirmed_scope_sha256: digest.into(),
+            grant: grant.map(str::to_owned),
+            vendor_copies: false,
+        };
+        let refused = |request: &PurgeRequest| {
+            let e = purge(&pool, &me, request).unwrap_err();
+            assert_eq!(e.code, ErrorCode::ScopeForbidden, "{e:?}");
+            assert_eq!(payload(&db, id).0, 0);
+        };
+        // To look and to confirm is not to permit.
+        refused(&request("k", None));
+        let first = event(1).id;
+        let seen = preview(&pool, &me, &of(first)).unwrap().scope_sha256;
+        let elsewhere = block_on(pool.allow_purge(&me, &of(first), &seen, false)).unwrap();
+        refused(&request("k", Some(&elsewhere.id)));
+        let grant = allow(&me, digest).unwrap();
+        for (set, back) in [
+            ("expires_at='2026-01-01T00:00:00.000Z'", "expires_at='9'"),
+            (
+                "space_id='another'",
+                "space_id=(SELECT space_id FROM space_state)",
+            ),
+            ("local_uid=local_uid+1", "local_uid=local_uid-1"),
+        ] {
+            let change = |what: &str| {
+                db.execute(
+                    &format!("UPDATE purge_grants SET {what} WHERE id=?"),
+                    [&grant.id],
+                )
+                .unwrap()
+            };
+            change(set);
+            refused(&request("k", Some(&grant.id)));
+            change(back);
+        }
+        // Somebody can read it now who could not when it was permitted.
+        db.execute_batch("INSERT INTO segments(segment_id,segment_uuid,parent_id,base_seq,created_at) VALUES(9,'nine',1,2,'now');
+            INSERT INTO segment_paths VALUES(9,1,2),(9,9,NULL);
+            INSERT INTO agents(id,kind,head_segment_id,path_version,title,model_config_json,created_at,updated_at)
+            VALUES('agt_01ARZ3NDEKTSV4RRFFQ69G5FB0','bot',9,1,'c','{}','now','now');").unwrap();
+        let asked = request("k", Some(&grant.id));
+        assert_eq!(code(purge(&pool, &me, &asked)), ErrorCode::Conflict);
+        let gone = |gone: &str| {
+            db.execute(
+                &format!(
+                    "UPDATE agents SET deleted_at={gone} WHERE id='agt_01ARZ3NDEKTSV4RRFFQ69G5FB0'"
+                ),
+                [],
+            )
+            .unwrap()
+        };
+        gone("'now'");
+        let receipt = purge(&pool, &me, &asked).unwrap();
+        assert_eq!(payload(&db, id), (254, "{}".into()));
+        // The answer is found again, also later, but only by this request, and by nobody new.
+        db.execute("UPDATE purge_grants SET expires_at='2026'", [])
+            .unwrap();
+        assert_eq!(purge(&pool, &me, &asked).unwrap(), receipt);
+        for again in [
+            request("k", None),
+            request("k", Some(&elsewhere.id)),
+            request("k2", Some(&grant.id)),
+        ] {
+            assert_eq!(code(purge(&pool, &me, &again)), ErrorCode::ScopeForbidden);
+        }
+        gone("NULL");
+        assert_eq!(code(purge(&pool, &me, &asked)), ErrorCode::Conflict);
+        assert_eq!(
+            fs::read_dir(dir.path().join("space/purge"))
+                .unwrap()
+                .count(),
+            1
+        );
+        // The history says that something was there, and not what.
+        let (kind, said): (String, String) = db
+            .query_row(
+                "SELECT kind,payload_json->>'$.text' FROM timeline_events WHERE agent_id=? ORDER BY seq DESC LIMIT 1",
+                [A],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (kind.as_str(), said),
+            ("message.system", format!("event_erased {id}"))
+        );
+    }
+
+    #[test]
     fn a_restored_snapshot_reapplies_a_durable_purge_after_revocation() {
         let (dir, pool, db, id) = shared_secret();
         grant(&db, purge_grants(&[A, B]));
@@ -3582,6 +3701,8 @@ mod purge {
                 target,
                 idempotency_key: "k".into(),
                 confirmed_scope_sha256: digest,
+                grant: None,
+                vendor_copies: false,
             },
         )
         .unwrap();
@@ -3655,6 +3776,8 @@ mod purge {
                 target,
                 idempotency_key: "k".into(),
                 confirmed_scope_sha256: digest,
+                grant: None,
+                vendor_copies: false,
             },
         )
         .unwrap();
@@ -3756,6 +3879,8 @@ mod purge {
                 target: whole,
                 idempotency_key: "seal".into(),
                 confirmed_scope_sha256: digest,
+                grant: None,
+                vendor_copies: false,
             },
         )
         .unwrap();
@@ -3818,16 +3943,16 @@ mod purge {
         let mut expected = vec![shared_hex.clone(), only_hex.clone()];
         expected.sort();
         assert_eq!(review.scope.blobs(), expected);
-        purge(
-            &pool,
-            &owner(),
-            &PurgeRequest {
-                target,
-                idempotency_key: "files".into(),
-                confirmed_scope_sha256: review.scope_sha256,
-            },
-        )
-        .unwrap();
+        let request = PurgeRequest {
+            target,
+            idempotency_key: "files".into(),
+            confirmed_scope_sha256: review.scope_sha256,
+            grant: None,
+            vendor_copies: false,
+        };
+        let receipt = purge(&pool, &owner(), &request).unwrap();
+        // Its text no longer names the files, and yet a lost answer is found again.
+        assert_eq!(purge(&pool, &owner(), &request).unwrap(), receipt);
 
         let object = |h: &str| {
             dir.path()

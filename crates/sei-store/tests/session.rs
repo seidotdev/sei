@@ -60,6 +60,8 @@ fn erase_target(
         target,
         idempotency_key: review.scope_sha256.clone(),
         confirmed_scope_sha256: review.scope_sha256,
+        grant: None,
+        vendor_copies: false,
     };
     block_on(pool.purge(&caller, &request)).unwrap();
     while !block_on(pool.collect_purges()).unwrap() {}
@@ -5596,6 +5598,311 @@ mod handover {
                 assert_eq!(archive(&pool), 0);
                 assert_eq!(pages(&pool, id), before);
                 assert!(partly > 0, "every kill came too early");
+            }
+
+            mod whole {
+                use super::*;
+                use sei_store::PurgeStore;
+                use sei_types::store::{PurgeReceipt, PurgeRequest, PurgeReview, PurgeScope};
+
+                fn me() -> StoreCaller {
+                    StoreCaller::Local {
+                        uid: nix::unistd::geteuid().as_raw(),
+                    }
+                }
+
+                fn look(pool: &StorePool, session: AgentId, shared: bool) -> Answer<PurgeReview> {
+                    let target = PurgeTarget::Session { session, shared };
+                    block_on(pool.purge_preview(&me(), &target))
+                }
+
+                /// Purge what was looked at, with a permission for just that.
+                fn purge(
+                    pool: &StorePool,
+                    session: AgentId,
+                    shared: bool,
+                    review: &PurgeReview,
+                ) -> Answer<PurgeReceipt> {
+                    let target = PurgeTarget::Session { session, shared };
+                    let digest = &review.scope_sha256;
+                    let grant = block_on(pool.allow_purge(&me(), &target, digest, false))?;
+                    let request = PurgeRequest {
+                        target,
+                        idempotency_key: grant.id.clone(),
+                        confirmed_scope_sha256: digest.clone(),
+                        grant: Some(grant.id),
+                        vendor_copies: false,
+                    };
+                    let done = block_on(pool.purge(&me(), &request))?;
+                    while !block_on(pool.collect_purges()).unwrap() {}
+                    // An answer that got lost is found again.
+                    assert_eq!(block_on(pool.purge(&me(), &request))?, done);
+                    Ok(done)
+                }
+
+                /// Whether any file of the Space has this text in it.
+                fn holds(dir: &Path, word: &str) -> bool {
+                    fs::read_dir(dir).unwrap().any(|entry| {
+                        let path = entry.unwrap().path();
+                        if path.is_dir() {
+                            return holds(&path, word);
+                        }
+                        let bytes = fs::read(&path).unwrap();
+                        let bytes = match path.extension().is_some_and(|e| e == "zst") {
+                            true => zstd::decode_all(&bytes[..]).unwrap(),
+                            false => bytes,
+                        };
+                        bytes.windows(word.len()).any(|at| at == word.as_bytes())
+                    })
+                }
+
+                fn last(db: &Connection, id: AgentId) -> String {
+                    let sql = "SELECT payload_json->>'$.text' FROM agent_events WHERE agent_id=? ORDER BY seq DESC LIMIT 1";
+                    db.query_row(sql, [id.to_string()], |r| r.get(0)).unwrap()
+                }
+
+                /// "SHARED" up to E1, and "SECRET" after it.
+                fn spoken(space: &Path) -> (StorePool, WorkItemId, RunStarted) {
+                    let (pool, task, first) = started(space);
+                    let turn = &first.session;
+                    given(&pool, turn, true);
+                    say(&pool, turn, vec![message(turn, E1, "SHARED one")]);
+                    say(&pool, turn, vec![message(turn, E2, "SECRET two")]);
+                    end(&pool, turn, Outcome::Succeeded, "t1");
+                    (pool, task, first)
+                }
+
+                #[test]
+                fn a_session_goes_as_a_whole_but_not_what_a_fork_still_reads() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let space = dir.path().join("space");
+                    let (pool, task, first) = spoken(&space);
+                    let (db, id) = (db(&dir), first.session.session_id);
+                    let one = after(&db, id, E1);
+                    let early = fork(&pool, id, "early", one).unwrap().session_id;
+                    let waits = QueueInput {
+                        content: "SECRET three".into(),
+                        ..input(&first.session)
+                    };
+                    let waits = block_on(pool.enqueue(&waits)).unwrap().queue_item_id;
+                    for (n, state) in [(0, "pending"), (1, "sent")] {
+                        db.execute(
+                            "INSERT INTO effect_receipts(id,operation_id,request_sha256,action,destination,payload_json,state,agent_id,created_at,updated_at)
+                             VALUES('eff_'||?1,'op_'||?1,printf('%064d',?1),'mail','x','{\"say\":\"SECRET four\"}',?2,?3,'now','now')",
+                            (n, state, id.to_string()),
+                        )
+                        .unwrap();
+                    }
+                    let titled = |of: AgentId, title: &str| {
+                        db.execute(
+                            "UPDATE agents SET title=? WHERE id=?",
+                            (title, of.to_string()),
+                        )
+                        .unwrap()
+                    };
+                    titled(id, "SECRET title");
+                    titled(early, "SHARED title (fork)");
+                    let review = look(&pool, id, false).unwrap();
+                    let PurgeScope::Session {
+                        kept_for, readers, ..
+                    } = &review.scope
+                    else {
+                        panic!("{review:?}");
+                    };
+                    assert_eq!((&kept_for[..], &readers[..]), (&[early][..], &[id][..]));
+                    assert!(review.events > 0);
+                    let theirs: Vec<_> =
+                        review.copies.iter().map(|c| c.native_id.as_str()).collect();
+                    assert_eq!(theirs, ["t1"]);
+                    // Another fork that reads on needs a new look.
+                    let late = fork(&pool, id, "late", after(&db, id, E2))
+                        .unwrap()
+                        .session_id;
+                    assert_eq!(
+                        purge(&pool, id, false, &review).unwrap_err().code,
+                        ErrorCode::Conflict
+                    );
+                    db.execute(
+                        "UPDATE agents SET deleted_at='now' WHERE id=?",
+                        [late.to_string()],
+                    )
+                    .unwrap();
+                    titled(late, "");
+                    purge(&pool, id, false, &review).unwrap();
+                    assert!(!holds(&space, "SECRET"));
+                    assert_eq!(all(&pool, early).last().unwrap(), "SHARED one");
+                    assert_eq!(last(&db, id), "session_purged");
+                    let item = block_on(pool.queue_item(waits)).unwrap();
+                    assert_eq!(json!(item)["status"], "cancelled");
+                    let states = "SELECT group_concat(state) FROM (SELECT state FROM effect_receipts ORDER BY id)";
+                    let states: String = db.query_row(states, [], |r| r.get(0)).unwrap();
+                    assert_eq!(states, "withdrawn,sent");
+                    // The next turn starts from nothing, and it works.
+                    let again = run(&pool, &request(task, "again", None)).unwrap();
+                    assert_eq!(again.session.resume_thread_id, None);
+                    let told = texts(&given(&pool, &again.session, true)).join("\n");
+                    assert!(!told.contains("SECRET"), "{told}");
+                    say(
+                        &pool,
+                        &again.session,
+                        vec![message(&again.session, E3, "three")],
+                    );
+                    end(&pool, &again.session, Outcome::Succeeded, "t2");
+                    // And what they share goes only when that is asked for.
+                    let review = look(&pool, id, true).unwrap();
+                    let mut both = vec![id, early];
+                    both.sort_by_key(ToString::to_string);
+                    assert_eq!(review.scope.readers(), both);
+                    purge(&pool, id, true, &review).unwrap();
+                    assert!(!holds(&space, "SHARED"));
+                    assert!(!all(&pool, early).contains(&"SHARED one".to_owned()));
+                }
+
+                #[test]
+                fn archived_and_live_history_go_together_but_an_archive_goes_whole() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let space = dir.path().join("space");
+                    let (pool, task, first) = spoken(&space);
+                    let (db, id) = (db(&dir), first.session.session_id);
+                    let one = after(&db, id, E1);
+                    archive(&pool);
+                    let again = run(&pool, &request(task, "again", None)).unwrap();
+                    let turn = &again.session;
+                    given(&pool, turn, true);
+                    say(&pool, turn, vec![message(turn, E3, "LATER three")]);
+                    end(&pool, turn, Outcome::Succeeded, "t2");
+                    let early = fork(&pool, id, "early", one).unwrap().session_id;
+                    let review = look(&pool, id, false).unwrap();
+                    assert!(review.scope.seals().is_empty());
+                    purge(&pool, id, false, &review).unwrap();
+                    assert!(!holds(&space, "LATER"));
+                    assert_eq!(all(&pool, early).last().unwrap(), "SHARED one");
+                    assert_eq!(files(&space).len(), 1);
+                    let review = look(&pool, id, true).unwrap();
+                    assert_eq!(review.scope.seals().len(), 1);
+                    purge(&pool, id, true, &review).unwrap();
+                    assert!(!holds(&space, "SECRET") && !holds(&space, "SHARED"));
+                    assert!(files(&space).is_empty());
+                    assert!(all(&pool, early).is_empty());
+                    // One that is wholly archived, purged at rest, still takes a new run.
+                    let turn = run(&pool, &request(task, "third", None)).unwrap().session;
+                    given(&pool, &turn, true);
+                    end(&pool, &turn, Outcome::Succeeded, "t3");
+                    archive(&pool);
+                    let review = look(&pool, id, false).unwrap();
+                    purge(&pool, id, false, &review).unwrap();
+                    assert_eq!(last(&db, id), "session_purged");
+                    let turn = run(&pool, &request(task, "fourth", None)).unwrap().session;
+                    given(&pool, &turn, true);
+                    say(
+                        &pool,
+                        &turn,
+                        vec![message(&turn, &super::super::super::id(7), "four")],
+                    );
+                    end(&pool, &turn, Outcome::Succeeded, "t4");
+                    assert_eq!(all(&pool, id).last().unwrap(), "four");
+                }
+
+                #[test]
+                fn what_a_session_went_back_past_goes_with_it() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let space = dir.path().join("space");
+                    let (pool, turn) = open(&space);
+                    given(&pool, &turn, true);
+                    say(&pool, &turn, vec![message(&turn, E1, "SHARED one")]);
+                    end(&pool, &turn, Outcome::Succeeded, "t1");
+                    let id = turn.session_id;
+                    let one = block_on(pool.preview_cut(id, CutPoint::Latest)).unwrap();
+                    let turn = resume(&pool, &turn, "codex", "more").unwrap();
+                    given(&pool, &turn, true);
+                    say(&pool, &turn, vec![message(&turn, E2, "SECRET two")]);
+                    end(&pool, &turn, Outcome::Succeeded, "t1");
+                    let point = CutPoint::At(one.at_seq);
+                    let cut = block_on(pool.preview_cut(id, point)).unwrap();
+                    let back = SessionRewind {
+                        idempotency_key: "back".into(),
+                        session_id: id,
+                        point,
+                        path_version: cut.path_version,
+                        last_seq: cut.last_seq,
+                        chat: true,
+                        code: None,
+                        with_code: false,
+                    };
+                    block_on(pool.rewind_session(&StoreCaller::Host, &back)).unwrap();
+                    assert!(!all(&pool, id).contains(&"SECRET two".to_owned()));
+                    assert!(holds(&space, "SECRET"));
+                    let review = look(&pool, id, false).unwrap();
+                    purge(&pool, id, false, &review).unwrap();
+                    assert!(!holds(&space, "SECRET") && !holds(&space, "SHARED"));
+                }
+
+                #[test]
+                fn nothing_is_purged_while_someone_who_reads_it_is_at_work() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let space = dir.path().join("space");
+                    let (pool, task, first) = spoken(&space);
+                    let (db, id) = (db(&dir), first.session.session_id);
+                    let turn = run(&pool, &request(task, "again", None)).unwrap().session;
+                    let review = look(&pool, id, false).unwrap();
+                    let refused = purge(&pool, id, false, &review).unwrap_err();
+                    assert_eq!(refused.code, ErrorCode::Conflict);
+                    assert!(refused.message.contains("sei stop"), "{}", refused.message);
+                    assert!(holds(&space, "SECRET"));
+                    given(&pool, &turn, true);
+                    end(&pool, &turn, Outcome::Succeeded, "t2");
+                    // Nor does anyone start while a confirmed purge is not in the database yet.
+                    db.execute(
+                        "INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state)
+                         VALUES('purge_outbox','purge/00000000000000000001','k','history.purge','x','pending')",
+                        [],
+                    )
+                    .unwrap();
+                    run(&pool, &request(task, "third", None)).unwrap_err();
+                    fork(&pool, id, "f", after(&db, id, E1)).unwrap_err();
+                    // A Bot has no end, so it is never purged as a whole.
+                    let bot: String = db
+                        .query_row("SELECT id FROM agents WHERE kind='bot' LIMIT 1", [], |r| {
+                            r.get(0)
+                        })
+                        .unwrap();
+                    let refused = look(&pool, bot.parse().unwrap(), false).unwrap_err();
+                    assert!(refused.message.contains("Bot"), "{}", refused.message);
+                }
+
+                #[test]
+                #[cfg(unix)]
+                fn an_older_copy_put_back_loses_a_long_session_again() {
+                    let dir = tempfile::tempdir().unwrap();
+                    let (space, old) = (dir.path().join("space"), dir.path().join("old"));
+                    let (pool, _, first) = started(&space);
+                    let turn = &first.session;
+                    given(&pool, turn, true);
+                    long(&pool, turn, 4500);
+                    say(&pool, turn, vec![message(turn, E1, "SECRET end")]);
+                    end(&pool, turn, Outcome::Succeeded, "t1");
+                    drop(pool);
+                    copy(&space, &old);
+                    let pool = StorePool::open(&space).unwrap();
+                    let id = turn.session_id;
+                    let review = look(&pool, id, false).unwrap();
+                    assert!(review.events > 4500, "{}", review.events);
+                    purge(&pool, id, false, &review).unwrap();
+                    let left = format!(
+                        "SELECT count(*) FROM timeline_events WHERE codec<>254 AND agent_id='{id}'"
+                    );
+                    assert_eq!(count(&db(&dir), &left), 1);
+                    drop(pool);
+                    copy(&space.join("purge"), &old.join("purge"));
+                    let pool = StorePool::open(&old).unwrap();
+                    texts_of(&pool, SliceReader::Owner, id).unwrap_err();
+                    while !block_on(pool.collect_purges()).unwrap() {}
+                    assert!(!all(&pool, id).iter().any(|text| text.contains("line")));
+                    drop(pool);
+                    for space in [&space, &old] {
+                        assert!(!holds(space, "SECRET") && !holds(space, "line 44"));
+                    }
+                }
             }
         }
     }

@@ -73,6 +73,12 @@ pub enum StoreError {
     SealedEvent,
     #[error("the purge scope changed after review; confirm the new scope")]
     ScopeChanged,
+    #[error("{0} is working and can read this; stop it with `sei stop {0}` first, then look again")]
+    Working(String),
+    #[error(
+        "this needs permission for exactly this purge, given on this machine within the last 15 minutes and not used yet"
+    )]
+    PurgeNotAllowed,
     #[error("this source is already registered as {0}")]
     AlreadyRegistered(String),
     #[error(
@@ -141,9 +147,12 @@ impl StoreError {
     pub fn code(&self) -> ErrorCode {
         match self {
             Self::Revoked => ErrorCode::DeviceRevoked,
-            Self::Forbidden | Self::Purged | Self::NotHeld => ErrorCode::ScopeForbidden,
+            Self::Forbidden | Self::Purged | Self::NotHeld | Self::PurgeNotAllowed => {
+                ErrorCode::ScopeForbidden
+            }
             Self::Reconcile | Self::SealedHistoryUnavailable => ErrorCode::ResyncRequired,
             Self::Conflict
+            | Self::Working(_)
             | Self::ReadChanged
             | Self::ScopeChanged
             | Self::AlreadyRegistered(_)

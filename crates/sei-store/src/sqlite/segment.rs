@@ -107,13 +107,7 @@ pub(super) fn branch(
     archives: Archives,
 ) -> Result<i64> {
     // A purge between reservation and commit covers only its confirmed readers.
-    if tx
-        .prepare_cached(
-            "SELECT 1 FROM rpc_idempotency_receipts
-             WHERE kind='purge_outbox' AND caller_key LIKE 'purge/%' AND response_json IS NULL",
-        )?
-        .exists([])?
-    {
+    if super::purge::publishing(tx)? {
         return Err(StoreError::Conflict);
     }
     // The cut must lie on the path: in its last segment, or inside an ancestor's inherited range.

@@ -34,6 +34,7 @@ use tokio::{
 mod branch;
 mod native;
 mod network;
+mod purge;
 mod queue;
 mod tasks;
 mod terminal;
@@ -1697,11 +1698,12 @@ async fn release(shared: &Shared, matches: impl Fn(&Loaded) -> bool) {
 
 /// History stays closed until every copy of purged text is gone, so keep trying: a reader or an
 /// attachment's grace period can hold it up.
-async fn finish_purges(store: &StorePool) {
+async fn finish_purges(store: &StorePool) -> bool {
     use sei_store::PurgeStore;
-    if let Err(e) = store.collect_purges().await {
+    store.collect_purges().await.unwrap_or_else(|e| {
         eprintln!("sei: a purge is not finished yet: {}", e.message);
-    }
+        false
+    })
 }
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -2068,6 +2070,7 @@ async fn handle(
         }
         "gate.list" => tasks::gates(shared, params).await,
         "gate.resolve" => tasks::answer(shared, params, key).await,
+        "diary.erase_event" | "agent.purge" => purge::ask(shared, method, params).await,
         "project.register" => {
             let path = params["path"]
                 .as_str()
@@ -3007,6 +3010,12 @@ async fn history(
             told.map_err(internal)?;
         }
         loop {
+            // What it was sent so far may be purged by now.
+            let (pool, seen) = (store.clone(), view.clone());
+            let shown = tokio::task::spawn_blocking(move || pool.still_shown(session, &seen));
+            if !shown.await.map_err(internal)?? {
+                return Err(stale());
+            }
             let page = store
                 .read_page(
                     session,
@@ -3080,6 +3089,13 @@ async fn history(
     Ok(last)
 }
 
+fn stale() -> SeiError {
+    error(
+        ErrorCode::ResyncRequired,
+        "this view changed; subscribe again without a cursor",
+    )
+}
+
 /// A cursor resumes only the view it was issued for: the same Session, path and batch. Any
 /// change (another head, a rewind, a purge, a restored backup) needs a fresh snapshot.
 async fn check_cursor(
@@ -3088,12 +3104,6 @@ async fn check_cursor(
     text: &str,
 ) -> Result<crate::live::Cursor, SeiError> {
     use sei_store::TimelineStore;
-    let stale = || {
-        error(
-            ErrorCode::ResyncRequired,
-            "this view changed; subscribe again without a cursor",
-        )
-    };
     let cursor = crate::live::Cursor::decode(text).ok_or_else(stale)?;
     if cursor.session != session || cursor.view != crate::live::view(store).await? {
         return Err(stale());

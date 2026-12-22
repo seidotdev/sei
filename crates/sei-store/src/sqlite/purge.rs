@@ -1,14 +1,16 @@
 //! Owner-confirmed permanent purge. Each purge first publishes an immutable out-of-database
 //! manifest, so restoring an older database snapshot cannot resurrect the purged content.
-use super::{Result, StoreError, StorePool, authorization, gates, segment};
+use super::{
+    Result, StoreError, StorePool, authorization, branch, gates, project, segment, session, steps,
+};
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
     id::{AgentId, EventId},
     sanitize::canonical_content_sha256,
-    schema::{GrantTarget, Permission},
+    schema::{ActorKind, GrantTarget, Permission},
     store::{
-        PurgeReceipt, PurgeRequest, PurgeReview, PurgeScope, PurgeStore, PurgeTarget, StoreCaller,
-        StoreResult,
+        PurgeGrant, PurgeReceipt, PurgeRequest, PurgeReview, PurgeScope, PurgeStore, PurgeTarget,
+        PurgedRange, PurgedSeal, StoreCaller, StoreResult, VendorCopy,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -91,10 +93,10 @@ fn is_digest(text: &str) -> bool {
 }
 
 /// Valid content addresses named by `sql`, sorted and unique.
-fn blob_refs(tx: &Transaction<'_>, sql: &str, key: &str) -> Result<Vec<String>> {
+fn blob_refs(tx: &Transaction<'_>, sql: &str, key: impl rusqlite::Params) -> Result<Vec<String>> {
     let mut query = tx.prepare_cached(sql)?;
     let mut refs = query
-        .query_map([key], |r| r.get::<_, String>(0))?
+        .query_map(key, |r| r.get::<_, String>(0))?
         .filter(|r| r.as_ref().map_or(true, |d| is_digest(d)))
         .collect::<rusqlite::Result<Vec<_>>>()?;
     refs.sort();
@@ -102,16 +104,147 @@ fn blob_refs(tx: &Transaction<'_>, sql: &str, key: &str) -> Result<Vec<String>> 
     Ok(refs)
 }
 
-/// Live agents whose path reads the segment at or beyond this stream position.
+/// Whether a purge is confirmed but not in the database yet. Its scope must not change meanwhile.
+pub(super) fn publishing(tx: &Transaction<'_>) -> Result<bool> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT 1 FROM rpc_idempotency_receipts
+             WHERE kind='purge_outbox' AND caller_key LIKE 'purge/%' AND response_json IS NULL",
+        )?
+        .exists([])?)
+}
+
+/// Live agents that read a segment, and how far. Also those that went back past it: they wrote
+/// where it can be read from, and can return there.
+const READ_BY: &str =
+    "FROM segment_paths p JOIN agents a ON a.deleted_at IS NULL AND (a.head_segment_id=p.segment_id
+       OR a.id=(SELECT e.agent_id FROM timeline_events e WHERE e.segment_id=p.segment_id LIMIT 1))
+     WHERE p.member_id=?1";
+
+/// Live agents that read the segment at or beyond this stream position.
 fn readers(tx: &Transaction<'_>, segment: i64, stream_seq: i64) -> Result<Vec<AgentId>> {
-    let mut query = tx.prepare_cached(
-        "SELECT DISTINCT a.id FROM segment_paths p JOIN agents a ON a.head_segment_id=p.segment_id
-         WHERE p.member_id=? AND (p.end_seq IS NULL OR p.end_seq>=?) AND a.deleted_at IS NULL ORDER BY a.id",
-    )?;
+    let mut query = tx.prepare_cached(&format!(
+        "SELECT DISTINCT a.id {READ_BY} AND (p.end_seq IS NULL OR p.end_seq>=?2) ORDER BY a.id"
+    ))?;
     let ids = query
         .query_map((segment, stream_seq), |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     ids.into_iter().map(parse).collect()
+}
+
+fn add(all: &mut Vec<AgentId>, more: Vec<AgentId>) {
+    all.extend(more);
+    all.sort_by_key(ToString::to_string);
+    all.dedup();
+}
+
+const SEAL: &str =
+    "SELECT s.agent_id,s.segment_id,s.seal_id,g.segment_uuid,s.first_seq,s.last_seq,s.blob_key,s.sha256
+     FROM session_seals s JOIN segments g ON g.segment_id=s.segment_id";
+
+fn seal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, i64, PurgedSeal)> {
+    let seal = PurgedSeal {
+        seal_id: r.get(2)?,
+        segment: r.get(3)?,
+        first_seq: r.get(4)?,
+        last_seq: r.get(5)?,
+        blob_key: r.get(6)?,
+        sha256: r.get(7)?,
+    };
+    Ok((r.get(0)?, r.get(1)?, seal))
+}
+
+fn seal_blobs(tx: &Transaction<'_>, seal: &str) -> Result<Vec<String>> {
+    blob_refs(
+        tx,
+        "SELECT j.value FROM session_seals s, json_each(s.blob_refs_json) j WHERE s.seal_id=? AND j.type='text'",
+        [seal],
+    )
+}
+
+/// All that `session` wrote itself. History it took over from its own source belongs to that.
+fn whole(tx: &Transaction<'_>, session: AgentId, shared: bool) -> Result<PurgeScope> {
+    let me = session.to_string();
+    let kind: Option<String> = tx
+        .query_row(
+            "SELECT kind FROM agents WHERE id=? AND deleted_at IS NULL",
+            [&me],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if kind.ok_or(StoreError::Forbidden)? != "session" {
+        return Err(StoreError::CannotRun(
+            "only a Session can be purged as a whole; a Bot's history goes event by event",
+        ));
+    }
+    let (mut all, mut kept, mut blobs) = (vec![session], Vec::new(), Vec::new());
+    let (mut ranges, mut seals) = (Vec::new(), Vec::new());
+    let found = tx
+        .prepare(&format!(
+            "{SEAL} WHERE s.agent_id=? AND s.purged_at IS NULL ORDER BY s.first_seq"
+        ))?
+        .query_map([&me], seal_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (_, segment, seal) in found {
+        let mut others = readers(tx, segment, 1)?;
+        others.retain(|other| *other != session);
+        if !shared && !others.is_empty() {
+            // An archive goes whole or not at all.
+            add(&mut kept, others);
+            continue;
+        }
+        add(&mut all, others);
+        blobs.extend(seal_blobs(tx, &seal.seal_id)?);
+        seals.push(seal);
+    }
+    // shortcut: looks at every segment, once per purge; index events by agent if that gets slow.
+    let mine = tx
+        .prepare(
+            "SELECT g.segment_id,g.segment_uuid FROM segments g
+             WHERE (SELECT e.agent_id FROM timeline_events e WHERE e.segment_id=g.segment_id LIMIT 1)=? ORDER BY 1",
+        )?
+        .query_map([&me], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+    for (id, segment) in mine {
+        let read = tx
+            .prepare_cached(&format!("SELECT a.id,p.end_seq {READ_BY} AND a.id<>?2"))?
+            .query_map((id, &me), |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(String, Option<i64>)>>>()?;
+        let mut from = 1;
+        for (other, end) in read.into_iter().filter(|_| !shared) {
+            from = from.max(end.ok_or(StoreError::Reconcile)?.saturating_add(1));
+            add(&mut kept, vec![parse(other)?]);
+        }
+        let through: Option<i64> = tx.query_row(
+            "SELECT max(stream_seq) FROM timeline_events WHERE segment_id=? AND stream_seq>=? AND codec<>254",
+            (id, from),
+            |r| r.get(0),
+        )?;
+        let Some(through) = through else { continue };
+        add(&mut all, readers(tx, id, from)?);
+        blobs.extend(blob_refs(
+            tx,
+            "SELECT j.value FROM timeline_events e, json_tree(e.payload_json) j
+             WHERE e.segment_id=? AND e.stream_seq BETWEEN ? AND ? AND instr(e.payload_json,'blob_sha256')
+               AND j.key='blob_sha256' AND j.type='text'",
+            (id, from, through),
+        )?);
+        ranges.push(PurgedRange {
+            segment,
+            from,
+            through,
+        });
+    }
+    blobs.sort();
+    blobs.dedup();
+    Ok(PurgeScope::Session {
+        agent: session,
+        ranges,
+        seals,
+        kept_for: kept,
+        readers: all,
+        blobs,
+    })
 }
 
 fn resolve(tx: &Transaction<'_>, target: &PurgeTarget) -> Result<PurgeScope> {
@@ -126,10 +259,9 @@ fn resolve(tx: &Transaction<'_>, target: &PurgeTarget) -> Result<PurgeScope> {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            // What the Session itself wrote and then rewound past is still stored.
-            let left = row.is_none();
             let row = match row {
                 Some(row) => Some(row),
+                // What the Session itself wrote and then went back past is still stored.
                 None => tx
                     .query_row(
                         "SELECT e.agent_id,e.segment_id,e.stream_seq,e.seq,s.segment_uuid FROM timeline_events e
@@ -156,82 +288,222 @@ fn resolve(tx: &Transaction<'_>, target: &PurgeTarget) -> Result<PurgeScope> {
             if sealed {
                 return Err(StoreError::SealedEvent);
             }
-            let mut readers = readers(tx, segment_id, stream_seq)?;
-            if left {
-                // It can go back there, so it needs the same permission as a reader.
-                readers.push(*agent);
-                readers.sort_by_key(ToString::to_string);
-            }
             Ok(PurgeScope::Event {
                 event_id: *event,
                 writer: parse(writer)?,
                 segment,
                 stream_seq,
-                readers,
+                readers: readers(tx, segment_id, stream_seq)?,
                 blobs: blob_refs(
                     tx,
                     "SELECT j.value FROM timeline_events e, json_tree(e.payload_json) j
                      WHERE e.id=? AND j.key='blob_sha256' AND j.type='text'",
-                    &event.to_string(),
+                    [event.to_string()],
                 )?,
             })
         }
         PurgeTarget::Seal { seal_id } => {
-            let row: Option<(String, i64, String, i64, i64, String, String)> = tx
-                .query_row(
-                    "SELECT s.agent_id,s.segment_id,g.segment_uuid,s.first_seq,s.last_seq,s.blob_key,s.sha256
-                     FROM session_seals s JOIN segments g ON g.segment_id=s.segment_id WHERE s.seal_id=?",
-                    [seal_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
-                )
-                .optional()?;
-            let (agent, segment_id, segment, first_seq, last_seq, blob_key, sha256) =
-                row.ok_or(StoreError::Forbidden)?;
+            let (agent, segment, seal) = tx
+                .query_row(&format!("{SEAL} WHERE s.seal_id=?"), [seal_id], seal_row)
+                .optional()?
+                .ok_or(StoreError::Forbidden)?;
             Ok(PurgeScope::Seal {
-                seal_id: seal_id.clone(),
                 agent: parse(agent)?,
-                segment,
-                first_seq,
-                last_seq,
-                blob_key,
-                sha256,
-                readers: readers(tx, segment_id, 1)?,
-                blobs: blob_refs(
-                    tx,
-                    "SELECT j.value FROM session_seals s, json_each(s.blob_refs_json) j
-                     WHERE s.seal_id=? AND j.type='text'",
-                    seal_id,
-                )?,
+                readers: readers(tx, segment, 1)?,
+                blobs: seal_blobs(tx, seal_id)?,
+                seal,
             })
+        }
+        PurgeTarget::Session { session, shared } => whole(tx, *session, *shared),
+    }
+}
+
+/// Everybody who can read what `scope` names now, after its text went as well as before.
+fn present_readers(tx: &Transaction<'_>, scope: &PurgeScope) -> Result<Vec<AgentId>> {
+    let mut places: Vec<(&String, i64)> = scope
+        .seals()
+        .iter()
+        .map(|seal| (&seal.segment, 1))
+        .collect();
+    match scope {
+        PurgeScope::Event {
+            segment,
+            stream_seq,
+            ..
+        } => places.push((segment, *stream_seq)),
+        PurgeScope::Seal { .. } => {}
+        PurgeScope::Session { ranges, .. } => {
+            places.extend(ranges.iter().map(|range| (&range.segment, range.from)));
+        }
+    }
+    let mut all = Vec::new();
+    for (segment, from) in places {
+        let id: Option<i64> = tx
+            .query_row(
+                "SELECT segment_id FROM segments WHERE segment_uuid=?",
+                [segment],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = id {
+            add(&mut all, readers(tx, id, from)?);
+        }
+    }
+    Ok(all)
+}
+
+/// A device needs an explicit grant that covers every reader. The person at this machine may
+/// look; to purge takes a permission of its own, see `take_grant`.
+fn authorize(tx: &Transaction<'_>, caller: &StoreCaller, readers: &[AgentId]) -> Result<()> {
+    match caller {
+        StoreCaller::Host => Err(StoreError::Forbidden),
+        StoreCaller::Local { uid } if *uid == nix::unistd::geteuid().as_raw() => Ok(()),
+        StoreCaller::Local { .. } => Err(StoreError::Forbidden),
+        StoreCaller::Device { id, member_id } => {
+            let auth = authorization::device_authority(tx, *id, member_id)?;
+            if readers.is_empty() {
+                auth.require(Permission::HistoryPurge, GrantTarget::Space(auth.space))?;
+            }
+            for reader in readers {
+                auth.require(Permission::HistoryPurge, GrantTarget::Agent(*reader))?;
+            }
+            Ok(())
         }
     }
 }
 
-/// Only an authenticated Owner device with an explicit grant covering every reader may purge.
-fn review(
-    tx: &Transaction<'_>,
-    caller: &StoreCaller,
-    target: &PurgeTarget,
-) -> Result<(String, PurgeReview)> {
-    let StoreCaller::Device { id, member_id } = caller else {
-        return Err(StoreError::Forbidden);
-    };
-    let auth = authorization::device_authority(tx, *id, member_id)?;
-    let scope = resolve(tx, target)?;
-    if scope.readers().is_empty() {
-        auth.require(Permission::HistoryPurge, GrantTarget::Space(auth.space))?;
+fn review(tx: &Transaction<'_>, caller: &StoreCaller, target: &PurgeTarget) -> Result<PurgeReview> {
+    // Whoever may not purge at all is not told what there is.
+    if let StoreCaller::Device { id, member_id } = caller {
+        authorization::device_authority(tx, *id, member_id)?;
     }
+    let scope = resolve(tx, target)?;
+    authorize(tx, caller, scope.readers())?;
+    let mut events = u64::from(matches!(scope, PurgeScope::Event { .. }));
+    if let PurgeScope::Session { ranges, .. } = &scope {
+        for PurgedRange {
+            segment,
+            from,
+            through,
+        } in ranges
+        {
+            let left: i64 = tx.query_row(
+                "SELECT count(*) FROM timeline_events WHERE codec<>254 AND stream_seq BETWEEN ?2 AND ?3
+                 AND segment_id=(SELECT segment_id FROM segments WHERE segment_uuid=?1)",
+                (segment, from, through),
+                |r| r.get(0),
+            )?;
+            events += left.unsigned_abs();
+        }
+    }
+    let mut copies = Vec::new();
     for reader in scope.readers() {
-        auth.require(Permission::HistoryPurge, GrantTarget::Agent(*reader))?;
+        let mut query = tx.prepare_cached(
+            "SELECT DISTINCT provider,coalesce(native_thread_id,native_session_id) FROM physical_sessions
+             WHERE agent_id=? AND coalesce(native_thread_id,native_session_id) IS NOT NULL ORDER BY 1,2",
+        )?;
+        let rows = query.query_map([reader.to_string()], |r| {
+            Ok(VendorCopy {
+                agent: *reader,
+                provider: r.get(0)?,
+                native_id: r.get(1)?,
+            })
+        })?;
+        for row in rows {
+            copies.push(row?);
+        }
     }
     let scope_sha256 = digest(&scope)?;
-    Ok((
-        auth.space.to_string(),
-        PurgeReview {
-            scope,
-            scope_sha256,
-        },
-    ))
+    Ok(PurgeReview {
+        scope,
+        scope_sha256,
+        events,
+        copies,
+    })
+}
+
+/// How long a permission waits for the purge it is for.
+const GRANT: &str = "+15 minutes";
+
+/// Bind the local caller's permission to this request, or check that it is bound to it. One that
+/// was for other text, another person or another Space, or was used, permits nothing.
+fn take_grant(
+    tx: &Transaction<'_>,
+    caller: &StoreCaller,
+    req: &PurgeRequest,
+    space: &str,
+    again: bool,
+) -> Result<()> {
+    let StoreCaller::Local { uid } = caller else {
+        return Ok(());
+    };
+    let grant = req.grant.as_deref().ok_or(StoreError::PurgeNotAllowed)?;
+    let taken = tx.execute(
+        "UPDATE purge_grants SET used_by_key=?1 WHERE id=?2 AND space_id=?3 AND local_uid=?4 AND scope_sha256=?5 AND vendor_copies=?7
+           AND CASE WHEN ?6 THEN used_by_key IS ?1
+             ELSE used_by_key IS NULL AND expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') END",
+        (
+            &req.idempotency_key,
+            grant,
+            space,
+            uid,
+            &req.confirmed_scope_sha256,
+            again,
+            req.vendor_copies,
+        ),
+    )?;
+    if taken == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::PurgeNotAllowed)
+    }
+}
+
+/// Take back a request that never took effect, so that its permission can still be used.
+fn withdraw(tx: &Transaction<'_>, key: &str) -> Result<()> {
+    let gone = tx.execute(
+        "DELETE FROM rpc_idempotency_receipts WHERE kind='purge_outbox' AND idempotency_key=? AND response_json IS NULL",
+        [key],
+    )?;
+    if gone > 0 {
+        tx.execute(
+            "UPDATE purge_grants SET used_by_key=NULL WHERE used_by_key=?",
+            [key],
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether the confirmed record is of what this request names.
+fn is_of(target: &PurgeTarget, scope: &PurgeScope) -> bool {
+    match (target, scope) {
+        (PurgeTarget::Event { event, .. }, PurgeScope::Event { event_id, .. }) => event == event_id,
+        (PurgeTarget::Seal { seal_id }, PurgeScope::Seal { seal, .. }) => *seal_id == seal.seal_id,
+        (
+            PurgeTarget::Session { session, shared },
+            PurgeScope::Session {
+                agent, kept_for, ..
+            },
+        ) => session == agent && !(*shared && !kept_for.is_empty()),
+        _ => false,
+    }
+}
+
+/// Say in the history that something was purged there, and nothing of what it was.
+fn leave_trace(tx: &Transaction<'_>, writer: &AgentId, note: &str) -> Result<()> {
+    let kept: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND deleted_at IS NULL)",
+        [writer.to_string()],
+        |r| r.get(0),
+    )?;
+    if kept {
+        let what = serde_json::json!({ "kind": "message.system", "payload_json": {
+            "text": note, "content_blocks": [], "privileged": true,
+        }});
+        let event = branch::fact(project::new_id("evt_"), ActorKind::System, what)?;
+        session::append(tx, session::head(tx, *writer)?, vec![event])?;
+    }
+    Ok(())
 }
 
 pub(super) fn invalidate_bindings(tx: &Transaction<'_>, agents: &[AgentId]) -> Result<()> {
@@ -250,8 +522,32 @@ pub(super) fn invalidate_bindings(tx: &Transaction<'_>, agents: &[AgentId]) -> R
     Ok(())
 }
 
+const FORGOTTEN: &str = "what it was to do was purged";
+
+/// Titles are the first words of a prompt, and a fork's starts with its source's. A workspace made
+/// for the prompt has the same.
+fn forget_title(tx: &Transaction<'_>, agents: &[AgentId], said: &str) -> Result<()> {
+    for agent in agents {
+        tx.execute(
+            "UPDATE workspaces SET title='(purged)'||substr(title,length(?2)+1)
+             WHERE id=(SELECT workspace_id FROM agents WHERE id=?1) AND ?2<>'' AND substr(title,1,length(?2))=?2",
+            (agent.to_string(), said),
+        )?;
+        tx.execute(
+            "UPDATE agents SET title='(purged)'||substr(title,length(?2)+1) WHERE id=?1 AND ?2<>'' AND substr(title,1,length(?2))=?2",
+            (agent.to_string(), said),
+        )?;
+    }
+    Ok(())
+}
+
 /// A run that was given this very text no longer shows it, and cannot be retried.
-fn forget_run(tx: &Transaction<'_>, writer: &str, event: &EventId) -> Result<()> {
+fn forget_run(
+    tx: &Transaction<'_>,
+    writer: &str,
+    event: &EventId,
+    readers: &[AgentId],
+) -> Result<()> {
     let text: Option<Option<String>> = tx
         .query_row(
             "SELECT CASE codec WHEN 0 THEN payload_json->>'$.text' END FROM timeline_events
@@ -261,12 +557,108 @@ fn forget_run(tx: &Transaction<'_>, writer: &str, event: &EventId) -> Result<()>
         )
         .optional()?;
     let Some(text) = text else { return Ok(()) };
+    let words: Option<String> = match &text {
+        Some(text) => Some(text.chars().take(60).collect()),
+        // Kept apart, and what the title was made of if it was the first.
+        None => tx
+            .query_row(
+                "SELECT title FROM agents WHERE id=?1 AND ?2=(SELECT e.id FROM agent_events e
+                 WHERE e.agent_id=?1 AND e.kind='message.user' ORDER BY e.seq LIMIT 1)",
+                (writer, event.to_string()),
+                |r| r.get(0),
+            )
+            .optional()?,
+    };
+    if let Some(words) = words {
+        forget_title(tx, readers, words.trim())?;
+    }
     // Text that is not at hand could be of any of them.
     let input =
         (text.map(|text| canonical_content_sha256(&serde_json::json!(text)))).transpose()?;
-    tx.execute(
+    let runs = tx.execute(
         "UPDATE runs SET definition_snapshot_json='{\"purged\":true}' WHERE agent_id=?1 AND input_sha256=coalesce(?2,input_sha256)",
         (writer, input),
+    )?;
+    if runs > 0 {
+        // One that waits would be told it again.
+        steps::abandon(tx, writer, "failed", FORGOTTEN)?;
+    }
+    Ok(())
+}
+
+/// Rows emptied in one go, so that nothing else waits long for the write lock.
+const ROWS: i64 = 2_000;
+
+/// Empty some of the rows. Returns whether there were any.
+fn empty_some(tx: &Transaction<'_>, ranges: &[PurgedRange]) -> Result<bool> {
+    for PurgedRange {
+        segment,
+        from,
+        through,
+    } in ranges
+    {
+        let emptied = tx.execute(
+            "UPDATE timeline_events SET codec=254,payload_json='{}' WHERE seq IN (SELECT seq FROM timeline_events
+             WHERE segment_id=(SELECT segment_id FROM segments WHERE segment_uuid=?) AND stream_seq BETWEEN ? AND ? AND codec<>254 LIMIT ?)",
+            (segment, from, through, ROWS),
+        )?;
+        if emptied > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn forget_archive(tx: &Transaction<'_>, agent: AgentId, seal: &PurgedSeal) -> Result<()> {
+    let found = tx
+        .query_row(
+            &format!("{SEAL} WHERE s.seal_id=?"),
+            [&seal.seal_id],
+            seal_row,
+        )
+        .optional()?;
+    if let Some((of, _, found)) = found {
+        if of != agent.to_string() || found != *seal {
+            return Err(StoreError::Reconcile);
+        }
+        tx.execute(
+            "UPDATE session_seals SET purged_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),title='',final_report_md=NULL
+             WHERE seal_id=? AND purged_at IS NULL",
+            [&seal.seal_id],
+        )?;
+    }
+    // Rows still hot, or a snapshot taken before sealing, hold the same range.
+    tx.execute(
+        "UPDATE timeline_events SET codec=254,payload_json='{}' WHERE codec<>254 AND seq BETWEEN ?2 AND ?3
+         AND segment_id=(SELECT segment_id FROM segments WHERE segment_uuid=?1)",
+        (&seal.segment, seal.first_seq, seal.last_seq),
+    )?;
+    Ok(())
+}
+
+/// What else holds text of the Session: approvals, results, what its runs were given, what
+/// waits and what was to be sent.
+fn forget_session(tx: &Transaction<'_>, agent: AgentId) -> Result<()> {
+    let agent = agent.to_string();
+    gates::forget(tx, &agent, None)?;
+    steps::abandon(tx, &agent, "failed", FORGOTTEN)?;
+    tx.execute(
+        "UPDATE work_items SET result_report_md=NULL,result_summary=NULL,artifacts_json=NULL WHERE bound_agent_id=?",
+        [&agent],
+    )?;
+    tx.execute(
+        "UPDATE runs SET definition_snapshot_json='{\"purged\":true}' WHERE agent_id=?",
+        [&agent],
+    )?;
+    tx.execute(
+        "UPDATE agent_queue_items SET content=NULL,
+         status=CASE WHEN status IN ('pending','paused') THEN 'cancelled' ELSE status END WHERE agent_id=?",
+        [&agent],
+    )?;
+    tx.execute(
+        "UPDATE effect_receipts SET payload_json='{}',
+         state=CASE state WHEN 'pending' THEN 'withdrawn' ELSE state END WHERE agent_id=?",
+        [&agent],
     )?;
     Ok(())
 }
@@ -295,7 +687,7 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
                 if agent != writer.to_string() || uuid != *segment || position != *stream_seq {
                     return Err(StoreError::Reconcile);
                 }
-                forget_run(tx, &agent, event_id)?;
+                forget_run(tx, &agent, event_id, confirmed)?;
                 let turn: Option<String> = tx.query_row(
                     "SELECT physical_session_id FROM timeline_events WHERE id=?",
                     [event_id.to_string()],
@@ -338,76 +730,57 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
             invalidate_bindings(tx, &affected)?;
         }
         PurgeScope::Seal {
-            seal_id,
             agent,
-            segment,
-            first_seq,
-            last_seq,
-            blob_key,
-            sha256,
+            seal,
             readers: confirmed,
             ..
         } => {
-            let row: Option<(String, String, i64, i64, String, String)> = tx
-                .query_row(
-                    "SELECT l.agent_id,s.segment_uuid,l.first_seq,l.last_seq,l.blob_key,l.sha256 FROM session_seals l
-                     JOIN segments s ON s.segment_id=l.segment_id WHERE l.seal_id=?",
-                    [seal_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-                )
-                .optional()?;
-            if let Some(found) = row {
-                if found
-                    != (
-                        agent.to_string(),
-                        segment.clone(),
-                        *first_seq,
-                        *last_seq,
-                        blob_key.clone(),
-                        sha256.clone(),
-                    )
-                {
-                    return Err(StoreError::Reconcile);
-                }
+            forget_archive(tx, *agent, seal)?;
+            forget_session(tx, *agent)?;
+            let mut affected = confirmed.clone();
+            affected.push(*agent);
+            invalidate_bindings(tx, &affected)?;
+        }
+        PurgeScope::Session {
+            agent,
+            ranges,
+            seals,
+            readers,
+            ..
+        } => {
+            for seal in seals {
+                forget_archive(tx, *agent, seal)?;
+            }
+            // Most of a long history is empty by now.
+            while empty_some(tx, ranges)? {}
+            forget_session(tx, *agent)?;
+            for reader in readers {
+                // A title is the first words of a prompt, and a fork has its source's.
                 tx.execute(
-                    "UPDATE session_seals SET purged_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),title='',final_report_md=NULL
-                     WHERE seal_id=? AND purged_at IS NULL",
-                    [seal_id],
+                    "UPDATE workspaces SET title='(purged)' WHERE EXISTS(SELECT 1 FROM agents a
+                     WHERE a.id=? AND a.workspace_id=workspaces.id AND a.title=workspaces.title)",
+                    [reader.to_string()],
+                )?;
+                tx.execute(
+                    "UPDATE agents SET title='(purged)' WHERE id=?",
+                    [reader.to_string()],
                 )?;
             }
-            // Rows still hot, or a snapshot taken before sealing, hold the same range.
-            tx.execute(
-                "UPDATE timeline_events SET codec=254,payload_json='{}' WHERE codec<>254 AND seq BETWEEN ?2 AND ?3
-                 AND segment_id=(SELECT segment_id FROM segments WHERE segment_uuid=?1)",
-                (segment, first_seq, last_seq),
-            )?;
-            let agent = agent.to_string();
-            gates::forget(tx, &agent, None)?;
-            tx.execute("UPDATE work_items SET result_report_md=NULL,result_summary=NULL WHERE bound_agent_id=?", [&agent])?;
-            tx.execute(
-                "UPDATE runs SET definition_snapshot_json='{\"purged\":true}' WHERE agent_id=?",
-                [&agent],
-            )?;
-            tx.execute(
-                "UPDATE agent_queue_items SET content=NULL,
-                 status=CASE WHEN status IN ('pending','paused') THEN 'cancelled' ELSE status END WHERE agent_id=?",
-                [&agent],
-            )?;
-            tx.execute(
-                "UPDATE effect_receipts SET payload_json='{}',
-                 state=CASE state WHEN 'pending' THEN 'withdrawn' ELSE state END WHERE agent_id=?",
-                [&agent],
-            )?;
-            let mut affected = confirmed.clone();
-            affected.push(parse(agent)?);
-            invalidate_bindings(tx, &affected)?;
+            invalidate_bindings(tx, readers)?;
         }
     }
     tx.execute(
         "UPDATE rpc_idempotency_receipts SET response_json=? WHERE kind='purge_outbox' AND idempotency_key=? AND response_json IS NULL",
         (String::from_utf8(manifest.encode()?).map_err(|_| StoreError::Reconcile)?, &manifest.idempotency_key),
     )?;
-    Ok(())
+    match &manifest.scope {
+        PurgeScope::Event {
+            event_id, writer, ..
+        } => leave_trace(tx, writer, &format!("event_erased {event_id}")),
+        // An archive has a record of its own.
+        PurgeScope::Seal { .. } => Ok(()),
+        PurgeScope::Session { agent, .. } => leave_trace(tx, agent, "session_purged"),
+    }
 }
 
 const PURGE: &str = "purge";
@@ -521,6 +894,66 @@ impl PurgeStore for StorePool {
             .map_err(Into::into)
     }
 
+    async fn allow_purge(
+        &self,
+        caller: &StoreCaller,
+        target: &PurgeTarget,
+        confirmed_scope_sha256: &str,
+        vendor_copies: bool,
+    ) -> StoreResult<PurgeGrant> {
+        let (pool, caller, target) = (self.clone(), caller.clone(), target.clone());
+        let confirmed = confirmed_scope_sha256.to_owned();
+        blocking::unblock(move || pool.allow_now(caller, target, confirmed, vendor_copies))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn purge_grant(&self, caller: &StoreCaller, id: &str) -> StoreResult<PurgeGrant> {
+        let (pool, caller, id) = (self.clone(), caller.clone(), id.to_owned());
+        blocking::unblock(move || {
+            let StoreCaller::Local { uid } = caller else {
+                return Err(StoreError::Forbidden);
+            };
+            pool.read(|db| {
+                db.query_row(
+                    "SELECT scope_sha256,vendor_copies,expires_at,used_by_key IS NOT NULL FROM purge_grants WHERE id=? AND local_uid=?",
+                    (&id, uid),
+                    |r| {
+                        Ok(PurgeGrant {
+                            id: id.clone(),
+                            scope_sha256: r.get(0)?,
+                            vendor_copies: r.get(1)?,
+                            expires_at: r.get(2)?,
+                            used: r.get(3)?,
+                        })
+                    },
+                )
+                .optional()?
+                .ok_or(StoreError::PurgeNotAllowed)
+            })
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    async fn writer_of(&self, event: EventId) -> StoreResult<Option<AgentId>> {
+        let pool = self.clone();
+        blocking::unblock(move || {
+            pool.read(|db| {
+                let writer: Option<String> = db
+                    .query_row(
+                        "SELECT agent_id FROM timeline_events WHERE id=?",
+                        [event.to_string()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                writer.map(parse).transpose()
+            })
+        })
+        .await
+        .map_err(Into::into)
+    }
+
     async fn purge(
         &self,
         caller: &StoreCaller,
@@ -549,7 +982,35 @@ impl StorePool {
     fn preview_now(&self, caller: &StoreCaller, target: &PurgeTarget) -> Result<PurgeReview> {
         let (caller, target) = (caller.clone(), target.clone());
         self.writer
-            .transaction(None, move |tx| Ok(review(tx, &caller, &target)?.1))
+            .transaction(None, move |tx| review(tx, &caller, &target))
+    }
+
+    fn allow_now(
+        &self,
+        caller: StoreCaller,
+        target: PurgeTarget,
+        confirmed: String,
+        vendor_copies: bool,
+    ) -> Result<PurgeGrant> {
+        self.writer.transaction(None, move |tx| {
+            // A device has the rights it was paired with, and gives none here.
+            let StoreCaller::Local { uid } = caller else {
+                return Err(StoreError::Forbidden);
+            };
+            let review = review(tx, &caller, &target)?;
+            if review.scope_sha256 != confirmed {
+                return Err(StoreError::ScopeChanged);
+            }
+            let space = space_id(tx)?.ok_or(StoreError::Forbidden)?;
+            let id = format!("prg_{}", ulid::Ulid::generate());
+            let expires_at = tx.query_row(
+                "INSERT INTO purge_grants(id,space_id,local_uid,scope_sha256,vendor_copies,created_at,expires_at)
+                 VALUES(?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now',?)) RETURNING expires_at",
+                (&id, space, uid, &confirmed, vendor_copies, GRANT),
+                |r| r.get(0),
+            )?;
+            Ok(PurgeGrant { id, scope_sha256: confirmed, vendor_copies, expires_at, used: false })
+        })
     }
 
     /// Publish the confirmed intent outside the database, then commit the purge.
@@ -564,27 +1025,60 @@ impl StorePool {
         }
         let _serial = self.purge_lock.lock().unwrap();
         let (caller, req) = (caller.clone(), request.clone());
+        let maintenance = self.writer.maintenance.clone();
         let reserved = self.writer.transaction(None, move |tx| {
-            // Recheck authority, revocation and scope on every request, retries included.
-            let (space, review) = review(tx, &caller, &req.target)?;
+            let space = space_id(tx)?.ok_or(StoreError::Forbidden)?;
+            let prior: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT payload_sha256,response_json FROM rpc_idempotency_receipts
+                     WHERE kind='purge_outbox' AND idempotency_key=?",
+                    [&req.idempotency_key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((hash, json)) = prior {
+                let manifest = Manifest::decode(json.ok_or(StoreError::Reconcile)?.as_bytes())?;
+                // Recheck authority and readers before saying anything. The text itself is gone, so
+                // what was confirmed is in the record only.
+                let present = present_readers(tx, &manifest.scope)?;
+                let mut all = present.clone();
+                for reader in manifest.scope.readers() {
+                    let kept: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND deleted_at IS NULL)",
+                        [reader.to_string()],
+                        |r| r.get(0),
+                    )?;
+                    if kept && !all.contains(reader) {
+                        all.push(*reader);
+                    }
+                }
+                authorize(tx, &caller, &all)?;
+                if hash != req.confirmed_scope_sha256 || !is_of(&req.target, &manifest.scope) {
+                    return Err(StoreError::KeyConflict);
+                }
+                take_grant(tx, &caller, &req, &space, true)?;
+                if present.iter().any(|r| !manifest.scope.readers().contains(r)) {
+                    return Err(StoreError::ScopeChanged);
+                }
+                return Ok(Reserved::Done(PurgeReceipt { order: manifest.order, scope_sha256: hash }));
+            }
+            let review = review(tx, &caller, &req.target)?;
             if review.scope_sha256 != req.confirmed_scope_sha256 {
                 return Err(StoreError::ScopeChanged);
             }
-            let prior: Option<(String, String, Option<String>)> = tx
-                .query_row(
-                    "SELECT caller_key,payload_sha256,response_json FROM rpc_idempotency_receipts
-                     WHERE kind='purge_outbox' AND idempotency_key=?",
-                    [&req.idempotency_key],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            if let Some((_, hash, json)) = prior {
-                if hash != review.scope_sha256 {
-                    return Err(StoreError::KeyConflict);
+            // Once begun it keeps history closed until it can finish.
+            maintenance.check_rewrite()?;
+            for reader in review.scope.readers() {
+                let working: bool = tx.query_row(
+                    "SELECT status='running' FROM agents WHERE id=?",
+                    [reader.to_string()],
+                    |r| r.get(0),
+                )?;
+                if working {
+                    return Err(StoreError::Working(reader.to_string()));
                 }
-                let manifest = Manifest::decode(json.ok_or(StoreError::Reconcile)?.as_bytes())?;
-                return Ok(Reserved::Done(PurgeReceipt { order: manifest.order, scope_sha256: hash }));
             }
+            take_grant(tx, &caller, &req, &space, false)?;
             let (count, unresolved): (i64, bool) = tx.query_row(
                 "SELECT count(*),coalesce(max(response_json IS NULL),0) FROM rpc_idempotency_receipts
                  WHERE kind='purge_outbox' AND caller_key LIKE 'purge/%'",
@@ -625,16 +1119,21 @@ impl StorePool {
         match publish(&home, &manifest) {
             Published::No(error) => {
                 let key = manifest.idempotency_key;
-                self.writer.transaction(None, move |tx| {
-                    tx.execute(
-                        "DELETE FROM rpc_idempotency_receipts WHERE kind='purge_outbox' AND idempotency_key=? AND response_json IS NULL",
-                        [key],
-                    )?;
-                    Ok(())
-                })?;
+                self.writer
+                    .transaction(None, move |tx| withdraw(tx, &key))?;
                 Err(error)
             }
             Published::Yes => {
+                if let PurgeScope::Session { ranges, .. } = &manifest.scope {
+                    // Nothing goes on with it meanwhile, and nobody is told that it is done.
+                    let ranges = std::sync::Arc::new(ranges.clone());
+                    loop {
+                        let ranges = ranges.clone();
+                        if !(self.writer).transaction(None, move |tx| empty_some(tx, &ranges))? {
+                            break;
+                        }
+                    }
+                }
                 self.writer
                     .transaction(None, move |tx| apply(tx, &manifest))?;
                 Ok(receipt)
@@ -670,9 +1169,9 @@ impl StorePool {
         let home = self.path.parent().unwrap();
         let mut blocked = false;
         for (_, manifest) in &pending {
-            if let PurgeScope::Seal {
+            for PurgedSeal {
                 blob_key, sha256, ..
-            } = &manifest.scope
+            } in manifest.scope.seals()
             {
                 // The archive object belongs to exactly one seal (blob_key is unique).
                 if sha256.len() != 64
@@ -705,8 +1204,14 @@ impl StorePool {
         if blocked {
             return Ok(false);
         }
-        // Old page images stay in the WAL until it is checkpointed and truncated.
-        if !self.writer.maintenance.truncate()? {
+        // Old page images stay in the WAL until it is checkpointed and truncated. That comes first
+        // too, so that a reader who holds this up does not make each new try add to the WAL.
+        let clear = || self.writer.maintenance.truncate();
+        if !clear()? {
+            return Ok(false);
+        }
+        self.writer.rewrite()?;
+        if !clear()? {
             return Ok(false);
         }
         let done: Vec<i64> = pending.iter().map(|(seq, _)| *seq).collect();
@@ -799,12 +1304,10 @@ pub(super) fn recover(pool: &StorePool) -> Result<()> {
                     // The database records a purge whose manifest is missing.
                     return Err(StoreError::Reconcile);
                 }
-                tx.execute(
-                    "DELETE FROM rpc_idempotency_receipts WHERE kind='purge_outbox' AND idempotency_key=?",
-                    [key],
-                )?;
+                withdraw(tx, key)?;
             }
         }
+        let mut older = false;
         for manifest in &manifests {
             if space.as_deref() != Some(manifest.space_id.as_str()) {
                 return Err(StoreError::Reconcile);
@@ -820,7 +1323,7 @@ pub(super) fn recover(pool: &StorePool) -> Result<()> {
                     apply(tx, manifest)?;
                     // Its row is committed before the record is made, so this database is older than
                     // the record. What else is missing from it cannot be known.
-                    super::transfer::set_frozen(tx, true)?;
+                    older = true;
                 }
                 Some((found, key, hash, json)) => {
                     if *found != order || *key != manifest.idempotency_key || *hash != manifest.scope_sha256 {
@@ -833,6 +1336,9 @@ pub(super) fn recover(pool: &StorePool) -> Result<()> {
                     }
                 }
             }
+        }
+        if older {
+            super::transfer::set_frozen(tx, true)?;
         }
         Ok(())
     })
@@ -855,12 +1361,13 @@ mod tests {
         pool: &StorePool,
         child: &str,
         op: u32,
+        at: i64,
     ) -> StoreResult<sei_types::store::CommitReceipt> {
         let expected = ExpectedHead {
             agent_id: A.parse().unwrap(),
             head_segment_id: 1,
             path_version: 0,
-            stream_seq: 1,
+            stream_seq: at,
         };
         let batch = vec![
             StorageWrite::Request(HostOperation {
@@ -919,10 +1426,12 @@ mod tests {
             target,
             idempotency_key: "k".into(),
             confirmed_scope_sha256: review.scope_sha256,
+            grant: None,
+            vendor_copies: false,
         };
         let mut raced = None;
         // The fork runs on the sole writer while the manifest is being published.
-        pool.purge_now(&caller, &request, || raced = Some(fork(&pool, B, 90)))
+        pool.purge_now(&caller, &request, || raced = Some(fork(&pool, B, 90, 1)))
             .unwrap();
         assert_eq!(
             raced.unwrap().unwrap_err().code,
@@ -938,7 +1447,7 @@ mod tests {
             1
         );
         // After the commit the fork proceeds and only reads the erased placeholder.
-        fork(&pool, C, 91).unwrap();
+        fork(&pool, C, 91, 2).unwrap();
         let codec: i64 = pool
             .read(|db| Ok(db.query_row("SELECT codec FROM agent_events WHERE agent_id=? AND id='evt_01ARZ3NDEKTSV4RRFFQ69G5FAV'", [C], |r| r.get(0))?))
             .unwrap();

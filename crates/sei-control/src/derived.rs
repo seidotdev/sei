@@ -50,20 +50,26 @@ impl Derived {
     }
 
     /// Follow history. Call it after a purge is finished in the store: the index drops the
-    /// purged text and truncates its own WAL.
-    pub async fn catch_up(&self) {
-        match self.with(async |db| db.collect_purges().await).await {
-            // `false`: someone reads the index, so the next round truncates its WAL.
-            Ok(_) => {}
-            Err(e) => eprintln!("sei: the search index is behind: {}", e.message),
-        }
+    /// purged text and truncates its own WAL. Returns whether nothing is left to do.
+    pub async fn catch_up(&self) -> bool {
+        // `false`: someone reads the index, so the next round clears what was purged from it.
+        let indexed = self.with(async |db| db.collect_purges().await).await;
+        let indexed = indexed.unwrap_or_else(|e| {
+            eprintln!("sei: the search index is behind: {}", e.message);
+            false
+        });
         match self.store.catch_up_mirrors(&self.zone).await {
             Ok(failed) => {
+                let all = failed.is_empty();
                 for (bot, e) in failed {
                     eprintln!("sei: the diary mirror of {bot} is behind: {}", e.message);
                 }
+                indexed && all
             }
-            Err(e) => eprintln!("sei: diary mirrors are behind: {}", e.message),
+            Err(e) => {
+                eprintln!("sei: diary mirrors are behind: {}", e.message);
+                false
+            }
         }
     }
 

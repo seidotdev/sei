@@ -1,4 +1,5 @@
 //! The `sei` command.
+mod purge;
 mod remote;
 mod request;
 mod tasks;
@@ -384,6 +385,17 @@ enum Session {
         #[arg(long)]
         json: bool,
     },
+    /// Permanently empty all that a Session itself wrote, archived or not. Without an option it
+    /// only shows what would go, what stays, and what it cannot reach.
+    Purge {
+        /// The full Session ID.
+        session_id: String,
+        /// Also empty what forks of it still read. Without this, that part stays.
+        #[arg(long)]
+        shared: bool,
+        #[command(flatten)]
+        step: purge::Step,
+    },
     /// Show what the running turn is doing, as far as its harness reported it.
     Status {
         /// Full Session ID or exact name.
@@ -460,6 +472,14 @@ enum Diary {
         limit: u32,
         #[arg(long)]
         json: bool,
+    },
+    /// Permanently empty one event that is not archived. Without an option it only shows what
+    /// would go and what it cannot reach.
+    EraseEvent {
+        /// The event's ID, as `sei logs --positions` lists it.
+        event_id: String,
+        #[command(flatten)]
+        step: purge::Step,
     },
     /// Find text in what you and your agents said, newest first.
     Search {
@@ -817,13 +837,26 @@ fn finish(result: Result<(), (u8, String)>) -> ExitCode {
     }
 }
 
-/// Whether a person started this command at a terminal and can see what it does. A harness's
-/// own commands carry its run marker, also when it gives them a terminal.
+/// What coding agents set for the commands they run.
+const AGENTS: [&str; 9] = [
+    "SEI_CLI_RUN",
+    "CLAUDECODE",
+    "CODEX_SANDBOX",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+    "CODEX_THREAD_ID",
+    "CURSOR_AGENT",
+    "GEMINI_CLI",
+    "OPENCODE",
+    "PI_CODING_AGENT",
+];
+
+/// Whether a person started this command at a terminal and can see what it does. An agent's own
+/// commands carry its marker, also when it gives them a terminal.
 pub fn attended() -> bool {
     use std::io::IsTerminal;
     std::io::stdin().is_terminal()
         && std::io::stderr().is_terminal()
-        && std::env::var_os("SEI_CLI_RUN").is_none()
+        && AGENTS.iter().all(|name| std::env::var_os(name).is_none())
 }
 
 /// A completed turn succeeds only when the check it was asked to pass did pass.
@@ -978,6 +1011,10 @@ async fn agents(home: &Path, as_json: bool, copied: bool) -> Result<(), (u8, Str
 
 async fn diary(home: &Path, action: Diary) -> Result<(), (u8, String)> {
     let (method, params, json) = match action {
+        Diary::EraseEvent { event_id, step } => {
+            let params = json!({ "event_id": event_id });
+            return purge::run(home, "diary.erase_event", params, &event_id, step).await;
+        }
         Diary::Search {
             query,
             agent,
@@ -1176,6 +1213,14 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             yes,
             json,
         } => return rewind(home, target, at_seq, undo, mode, yes, json).await,
+        Session::Purge {
+            session_id,
+            shared,
+            step,
+        } => {
+            let params = json!({ "target": session_id, "shared": shared });
+            return purge::run(home, "agent.purge", params, &session_id, step).await;
+        }
         Session::Status { target, json } => {
             let params = json!({ "target": target });
             let found = (call(home, "agent.get", params, None).await).map_err(fail)?;
