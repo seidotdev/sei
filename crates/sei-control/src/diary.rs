@@ -113,6 +113,9 @@ pub async fn read(
     if let Some(last) = page.entries.last().filter(|_| page.more) {
         answer["before_seq"] = json!(last.seq);
     }
+    if page.purged {
+        answer["purged"] = json!("What came before was purged.");
+    }
     Ok(answer)
 }
 

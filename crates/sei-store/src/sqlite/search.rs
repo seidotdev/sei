@@ -71,6 +71,8 @@ struct Batch {
     rows: Vec<Row>,
     last_event: i64,
     last_seal: i64,
+    /// The rows that archives took over: first, last, segment.
+    archived: Vec<(i64, i64, i64)>,
     /// The full set of shared results, read only on the batch that drains history.
     results: Option<Vec<Row>>,
 }
@@ -260,14 +262,16 @@ impl SearchDb {
             drop(events);
             let mut last_seal = after_seal;
             let mut seals = tx.prepare_cached(
-                "SELECT rowid,agent_id,segment_id,sealed_at,title,coalesce(final_report_md,''),purged_at IS NULL
-                 FROM session_seals WHERE rowid>? ORDER BY rowid LIMIT ?",
+                "SELECT rowid,agent_id,segment_id,sealed_at,title,coalesce(final_report_md,''),purged_at IS NULL,
+                        first_seq,last_seq FROM session_seals WHERE rowid>? ORDER BY rowid LIMIT ?",
             )?;
             let mut scan = seals.query((after_seal, BATCH))?;
             let mut seal_count = 0;
+            let mut archived = Vec::new();
             while let Some(r) = scan.next()? {
                 seal_count += 1;
                 last_seal = r.get(0)?;
+                archived.push((r.get(7)?, r.get(8)?, r.get(2)?));
                 if !r.get::<_, bool>(6)? {
                     continue;
                 }
@@ -294,6 +298,7 @@ impl SearchDb {
                 rows,
                 last_event,
                 last_seal,
+                archived,
                 results,
             })
         })
@@ -322,6 +327,13 @@ impl SearchDb {
                 &row.body,
                 &row.label,
             ))?;
+        }
+        // Archived text is found by its title and last report only.
+        for range in &batch.archived {
+            tx.execute(
+                "DELETE FROM diary_fts WHERE rowid BETWEEN ? AND ? AND segment_id=?",
+                *range,
+            )?;
         }
         if let Some(results) = &batch.results {
             let mut current = BTreeMap::new();
@@ -466,6 +478,7 @@ impl SearchDb {
             hits.extend(self.query(
                 "SELECT s.seal_id FROM diary_fts f JOIN src.session_seals s ON s.rowid=?3-f.rowid AND s.purged_at IS NULL
                  JOIN src.agents a ON a.id=?1 JOIN src.segment_paths p ON p.segment_id=a.head_segment_id AND p.member_id=s.segment_id
+                   AND s.last_stream_seq<=coalesce(p.end_seq,s.last_stream_seq)
                  WHERE {match} AND f.result_ref IS NULL AND f.rowid<?3 ORDER BY f.rowid DESC LIMIT ?2",
                 query,
                 &[&agent, &(limit - hits.len() as i64), &SEAL_TOP],
@@ -480,35 +493,53 @@ impl SearchDb {
             return Ok(Vec::new());
         };
         let first = search.query.split_whitespace().next().unwrap_or_default();
-        // shortcut: finds events only; sealed Sessions join here once the daemon seals any.
-        let sql = format!(
-            "SELECT e.agent_id,e.id,e.seq,f.diary_date,f.sender_label,
-                    substr(f.body_markdown,max(1,instr(lower(f.body_markdown),lower(?{}))-60),240)
-             FROM diary_fts f JOIN src.timeline_events e ON e.seq=f.rowid AND e.codec=0
-             WHERE {condition} AND f.result_ref IS NULL AND f.rowid>0
-               AND (?1 IS NULL OR EXISTS(SELECT 1 FROM src.agent_events v WHERE v.agent_id=?1 AND v.seq=e.seq))
-               AND (?2 IS NULL OR f.diary_date>=?2) AND (?3 IS NULL OR f.diary_date<=?3)
-             ORDER BY f.rowid DESC LIMIT {}",
-            terms.len() + 4,
-            search.limit
-        );
         let agent = search.agent.map(|a| a.to_string());
         let mut params: Vec<&dyn rusqlite::ToSql> = vec![&agent, &search.from, &search.to];
         params.extend(terms.iter().map(|t| t as &dyn rusqlite::ToSql));
         params.push(&first);
         let reader = self.inner.reader.lock().unwrap();
-        let mut statement = reader.prepare(&sql)?;
-        let found = statement.query_map(params.as_slice(), |r| {
-            Ok(DiaryMatch {
-                agent_id: r.get(0)?,
-                event_id: r.get(1)?,
-                seq: r.get(2)?,
-                date: r.get(3)?,
-                sender: r.get(4)?,
-                excerpt: r.get(5)?,
-            })
-        })?;
-        Ok(found.collect::<rusqlite::Result<_>>()?)
+        let mut found = Vec::new();
+        // An archived stretch comes after everything that is not archived, newest first.
+        let events = (
+            "e.agent_id,e.id,e.seq",
+            "src.timeline_events e ON e.seq=f.rowid AND e.codec=0".to_owned(),
+            "f.rowid>0",
+            "EXISTS(SELECT 1 FROM src.agent_events v WHERE v.agent_id=?1 AND v.seq=e.seq)",
+        );
+        let seals = (
+            "s.agent_id,s.seal_id,s.last_seq",
+            format!("src.session_seals s ON s.rowid={SEAL_TOP}-f.rowid AND s.purged_at IS NULL"),
+            "f.rowid<0",
+            // Its report may be younger than the point where a fork left.
+            "EXISTS(SELECT 1 FROM src.agents a JOIN src.segment_paths p ON p.segment_id=a.head_segment_id
+               WHERE a.id=?1 AND p.member_id=s.segment_id AND s.last_stream_seq<=coalesce(p.end_seq,s.last_stream_seq))",
+        );
+        for (columns, source, rows, seen) in [events, seals] {
+            let mut statement = reader.prepare(&format!(
+                "SELECT {columns},f.diary_date,f.sender_label,
+                        substr(f.body_markdown,max(1,instr(lower(f.body_markdown),lower(?{}))-60),240)
+                 FROM diary_fts f JOIN {source}
+                 WHERE {condition} AND f.result_ref IS NULL AND {rows} AND (?1 IS NULL OR {seen})
+                   AND (?2 IS NULL OR f.diary_date>=?2) AND (?3 IS NULL OR f.diary_date<=?3)
+                 ORDER BY f.rowid DESC LIMIT {}",
+                terms.len() + 4,
+                search.limit as usize - found.len()
+            ))?;
+            let matches = statement.query_map(params.as_slice(), |r| {
+                Ok(DiaryMatch {
+                    agent_id: r.get(0)?,
+                    event_id: r.get(1)?,
+                    seq: r.get(2)?,
+                    date: r.get(3)?,
+                    sender: r.get(4)?,
+                    excerpt: r.get(5)?,
+                })
+            })?;
+            for m in matches {
+                found.push(m?);
+            }
+        }
+        Ok(found)
     }
 
     fn search_results_now(

@@ -50,6 +50,13 @@ fn check_coverage(
             FROM agent_events e JOIN agents a ON a.id=e.agent_id
             WHERE e.agent_id=?1 AND e.segment_id=?2 AND e.stream_seq BETWEEN ?3 AND ?4 ORDER BY e.stream_seq"))?;
         let mut rows = q.query((&agent, segment, first - 1, last))?;
+        // An archive ends with a whole batch, so what follows it starts with one.
+        if tx
+            .prepare_cached("SELECT 1 FROM session_seals WHERE segment_id=? AND last_stream_seq=?")?
+            .exists((segment, first - 1))?
+        {
+            ends.insert((segment as u64, (first - 1) as u64));
+        }
         let mut count = 0;
         while let Some(row) = rows.next()? {
             let seq = row.get::<_, i64>(0)?;
@@ -467,12 +474,12 @@ fn recover_one(tx: &Transaction<'_>, target: &str) -> Result<()> {
     if target_physical_session_id.to_string() != target {
         return Err(StoreError::Reconcile);
     }
-    let mut head = tx.prepare_cached(
-        "SELECT a.head_segment_id,a.path_version,
-            coalesce((SELECT max(stream_seq) FROM timeline_events WHERE segment_id=a.head_segment_id),0),
+    let mut head = tx.prepare_cached(&format!(
+        "SELECT a.head_segment_id,a.path_version,{},
             a.active_physical_session_id,p.native_thread_id IS NOT NULL
          FROM agents a JOIN physical_sessions p ON p.agent_id=a.id WHERE p.id=?",
-    )?;
+        super::super::seal::end_of("a.head_segment_id")
+    ))?;
     let (expected, previous, is_thread) = head.query_row([target], |r| {
         Ok((
             ExpectedHead {

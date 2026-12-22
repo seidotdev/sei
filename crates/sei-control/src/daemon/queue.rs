@@ -147,8 +147,7 @@ pub(super) async fn send(
             ErrorCode::Conflict,
             "that turn is over, so nothing was sent; it is not given to another turn",
         ),
-        ErrorCode::Conflict => error(ErrorCode::Conflict, CANNOT_CONTINUE),
-        _ => e,
+        _ => explain(e, CANNOT_CONTINUE),
     })?;
     remember(shared, params, session);
     let now = entry.urgency == QueueItemUrgency::Steer;
@@ -315,10 +314,8 @@ pub(super) async fn resume(shared: &View, params: &Value) -> Result<Value, SeiEr
     if let Some(first) = queue.iter().find(waiting) {
         ready(shared, session, first).await?;
     }
-    let items = (shared.store.resume_queue(session).await).map_err(|e| match e.code {
-        ErrorCode::Conflict => error(ErrorCode::Conflict, CANNOT_CONTINUE),
-        _ => e,
-    })?;
+    let items =
+        (shared.store.resume_queue(session).await).map_err(|e| explain(e, CANNOT_CONTINUE))?;
     nudge(shared, session);
     pump(shared, session);
     Ok(json!({ "session_id": session, "items": items }))

@@ -30,6 +30,8 @@ pub struct Config {
     /// Start a new vendor thread once a turn ends with this many tokens in the model's context,
     /// such as where its price goes up.
     pub context_limit_tokens: Option<u32>,
+    /// Archive the history of a Task's Session this long after its last run, 30 days by default.
+    pub archive_after_days: Option<std::num::NonZeroU32>,
     /// Where paired devices can connect. Only this machine itself can unless another of its
     /// private addresses is named here, or `0.0.0.0` for all of them.
     pub listen: Option<std::net::SocketAddr>,

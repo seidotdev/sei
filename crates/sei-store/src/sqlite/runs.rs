@@ -2,7 +2,7 @@
 use super::{
     Result, StoreError, StorePool, branch, dispatch, duties, effects, graph, handoff,
     project::{NOW, new_id},
-    session, steps,
+    seal, session, steps,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -297,8 +297,17 @@ fn runnable(tx: &Transaction<'_>, task: WorkItemId) -> Result<Runnable> {
     )?)
 }
 
-/// A bound Session that can take another turn now.
-fn at_rest(tx: &Transaction<'_>, agent: &str, reviewed: bool) -> Result<()> {
+/// A bound Session that can take another turn now. A new run opens one that was archived again.
+fn at_rest(tx: &Transaction<'_>, agent: &str, req: &RunRequest) -> Result<()> {
+    if req.retry.is_some() && seal::not_archived(tx, agent).is_err() {
+        return Err(StoreError::CannotRun(
+            "the history of this run was archived; run the Task again instead",
+        ));
+    }
+    tx.execute(
+        "UPDATE agents SET status='idle' WHERE id=? AND kind='session' AND status='archived'",
+        [agent],
+    )?;
     let busy: bool = tx.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM agents WHERE id=?1 AND deleted_at IS NULL AND status IN ('idle','error'))
            OR EXISTS(SELECT 1 FROM physical_sessions WHERE agent_id=?1 AND status='delivering')
@@ -312,7 +321,7 @@ fn at_rest(tx: &Transaction<'_>, agent: &str, reviewed: bool) -> Result<()> {
     if dispatch::unresolved(tx, agent)? {
         return Err(StoreError::QueuePaused);
     }
-    if !reviewed && branch::unseen(tx, agent)? {
+    if !req.reviewed && branch::unseen(tx, agent)? {
         return Err(StoreError::CannotRun(
             "nobody saw how the Session's last turn ended; check what it left behind, then run \
              the Task again with `--reviewed`",
@@ -434,7 +443,7 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
     };
     let mut session = match &task.bound {
         Some(agent) => {
-            at_rest(tx, agent, req.reviewed)?;
+            at_rest(tx, agent, req)?;
             admit(agent)?;
             let agent: AgentId = agent.parse().map_err(|_| StoreError::Reconcile)?;
             if let Some(reason) = &req.fresh_context {

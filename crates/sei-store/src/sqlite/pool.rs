@@ -122,6 +122,7 @@ impl StorePool {
         // Apply durable purge records before any recovery path can read or deliver history.
         super::purge::recover(&pool)?;
         super::transfer::recover(&pool)?;
+        pool.drop_unnamed_archive()?;
         // A copy shows its queue and its turns as they were.
         if !pool.frozen()? {
             super::repos::agent::recover_deliveries(&pool)?;

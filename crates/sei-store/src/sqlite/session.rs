@@ -2,7 +2,7 @@
 use super::{
     Result, StoreError, StorePool, authorization, duties, group_commit, handoff,
     project::{NOW, new_id},
-    steps,
+    seal, steps,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
@@ -274,6 +274,7 @@ fn resume(
     if let Some(original) = replayed(tx, &caller_key, &req.idempotency_key, RESUME, &digest)? {
         return Ok(original);
     }
+    seal::not_archived(tx, &req.session_id.to_string())?;
     if req.author == ActorKind::User {
         if super::runs::open(tx, req.session_id)? {
             return Err(StoreError::Conflict);
@@ -308,6 +309,7 @@ fn resume(
 /// What the next inputs run on. The turn that runs and inputs that wait keep their own.
 fn choose(tx: &Transaction<'_>, session: AgentId, choice: &Choice) -> Result<()> {
     let id = session.to_string();
+    seal::not_archived(tx, &id)?;
     if handoff::choice(tx, &id)? == *choice {
         return Ok(());
     }
@@ -550,9 +552,10 @@ fn list(db: &rusqlite::Connection) -> Result<Vec<SessionSummary>> {
 
 pub(super) fn head(tx: &Transaction<'_>, agent: AgentId) -> Result<ExpectedHead> {
     Ok(tx.query_row(
-        "SELECT head_segment_id,path_version,
-           coalesce((SELECT max(stream_seq) FROM timeline_events WHERE segment_id=a.head_segment_id),0)
-         FROM agents a WHERE id=? AND deleted_at IS NULL",
+        &format!(
+            "SELECT head_segment_id,path_version,{} FROM agents a WHERE id=? AND deleted_at IS NULL",
+            seal::end_of("a.head_segment_id")
+        ),
         [agent.to_string()],
         |r| {
             Ok(ExpectedHead {

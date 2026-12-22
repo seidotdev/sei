@@ -3,11 +3,11 @@
 //! cut, and what came after stays readable and can be returned to. A reset moves nothing: it
 //! sets the point from which on models are given the history.
 use super::{
-    Result, StoreError, StorePool, dispatch, handoff,
+    Result, StoreError, StorePool, cold, dispatch, handoff,
     project::{NOW, new_id},
     purge, queue, segment, session,
 };
-use rusqlite::{OptionalExtension, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     event::EventContent,
     id::{AgentId, CheckpointId, EventId},
@@ -41,6 +41,29 @@ struct Place {
     /// The path the cut was found on: the Session's own, or the one an undo returns to.
     path: i64,
     undoes: Option<(EventId, Value)>,
+}
+
+/// Whether an archive holds part of what the Session shows.
+fn archived(tx: &Connection, agent: &str) -> Result<bool> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT 1 FROM agents a JOIN segment_paths p ON p.segment_id=a.head_segment_id
+             JOIN session_seals s ON s.segment_id=p.member_id
+             WHERE a.id=? AND (p.end_seq IS NULL OR p.end_seq>0)",
+        )?
+        .exists([agent])?)
+}
+
+/// Look at what the Session shows, with its archives if it has any.
+fn look<T>(
+    pool: &StorePool,
+    agent: AgentId,
+    at: impl Fn(&Transaction<'_>) -> Result<T>,
+) -> Result<Option<T>> {
+    if !pool.read(|db| archived(db, &agent.to_string()))? {
+        return Ok(None);
+    }
+    cold::read(pool, agent, cold::Selection::All, |tx, _| at(tx)).map(Some)
 }
 
 fn locate(tx: &Transaction<'_>, agent: AgentId, point: CutPoint) -> Result<Place> {
@@ -218,6 +241,9 @@ fn code_at(
 /// Why the Session cannot go back there itself, if it cannot.
 fn fork_only(tx: &Transaction<'_>, agent: AgentId, place: &Place) -> Result<Option<&'static str>> {
     let id = agent.to_string();
+    if archived(tx, &id)? {
+        return Ok(Some("part of its history was archived"));
+    }
     match handoff::controlled(tx, &id) {
         Err(StoreError::NotHeld) => {
             return Ok(Some("a Task runs this Session for somebody else"));
@@ -362,14 +388,32 @@ pub(super) fn done<T: serde::de::DeserializeOwned>(
     Ok((digest, prior.map_err(|_| StoreError::Reconcile)?))
 }
 
-fn fork(tx: &Transaction<'_>, caller: &StoreCaller, req: &SessionFork) -> Result<Forked> {
+/// `found` is where the cut lies and the tools it leaves open, looked up in the archives.
+fn fork(
+    tx: &Transaction<'_>,
+    caller: &StoreCaller,
+    req: &SessionFork,
+    found: Result<Option<(Place, Vec<String>)>>,
+) -> Result<Forked> {
     let caller = session::caller_key(tx, caller)?;
     let (digest, prior) = done(tx, &caller, &req.idempotency_key, FORK, &req.identity())?;
     if let Some(original) = prior {
         return Ok(original);
     }
     let source = req.session_id.to_string();
-    let place = locate(tx, req.session_id, CutPoint::At(req.at_seq))?;
+    let (place, mut open, read) = match found? {
+        Some((place, open)) => (place, open, segment::Archives::Read),
+        None => {
+            let place = locate(tx, req.session_id, CutPoint::At(req.at_seq))?;
+            let open = open_tools(tx, &place)?;
+            (place, open, segment::Archives::Unread)
+        }
+    };
+    // Moved since it was looked up. `segment::branch` refuses what was archived or purged since.
+    let head = session::head(tx, req.session_id)?;
+    if place.path != head.head_segment_id {
+        return Err(StoreError::Conflict);
+    }
     if place.at_seq == 0 {
         return Err(StoreError::Conflict);
     }
@@ -384,7 +428,6 @@ fn fork(tx: &Transaction<'_>, caller: &StoreCaller, req: &SessionFork) -> Result
         )
         .optional()?
         .ok_or(StoreError::Conflict)?;
-    let mut open = open_tools(tx, &place)?;
     // They matter only to a cut inside the turn that runs them.
     let inside: bool = tx.query_row(
         &format!(
@@ -430,10 +473,11 @@ fn fork(tx: &Transaction<'_>, caller: &StoreCaller, req: &SessionFork) -> Result
     )?;
     let made = segment::fork(
         tx,
-        &session::head(tx, req.session_id)?,
+        &head,
         child,
         Some(place.segment),
         place.stream_seq,
+        read,
     )?;
     // On the new Session only: a turn may be running on the source, whose stream stays as it is.
     let operation = record(
@@ -466,6 +510,11 @@ fn rewind(tx: &Transaction<'_>, caller: &StoreCaller, req: &SessionRewind) -> Re
         return Ok(original);
     }
     let id = req.session_id.to_string();
+    if archived(tx, &id)? {
+        return Err(StoreError::ForkOnly(
+            "part of its history was archived".into(),
+        ));
+    }
     let cut = preview(tx, req.session_id, req.point)?;
     let still: bool = tx.query_row(
         "SELECT status IN ('idle','error') AND path_version=? FROM agents WHERE id=? AND deleted_at IS NULL",
@@ -482,7 +531,13 @@ fn rewind(tx: &Transaction<'_>, caller: &StoreCaller, req: &SessionRewind) -> Re
     if req.chat {
         let place = locate(tx, req.session_id, req.point)?;
         let from = session::head(tx, req.session_id)?;
-        let new = segment::branch(tx, place.path, place.segment, place.stream_seq)?;
+        let new = segment::branch(
+            tx,
+            place.path,
+            place.segment,
+            place.stream_seq,
+            segment::Archives::Unread,
+        )?;
         let moved = tx.execute(
             &format!(
                 "UPDATE agents SET head_segment_id=?,path_version=path_version+1,status='idle',updated_at={NOW}
@@ -567,7 +622,7 @@ fn reset(tx: &Transaction<'_>, caller: &StoreCaller, req: &ContextReset) -> Resu
 
 /// Whether nobody saw how the Session's last turn ended. One that came through no queue leaves
 /// nothing there to review.
-pub(super) fn unseen(tx: &Transaction<'_>, agent: &str) -> Result<bool> {
+pub(super) fn unseen(tx: &Connection, agent: &str) -> Result<bool> {
     Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agents a JOIN timeline_events s ON s.physical_session_id=a.active_physical_session_id
            JOIN timeline_events i ON i.id=s.causation_event_id AND i.kind='message.user'
@@ -697,10 +752,15 @@ fn operations(db: &rusqlite::Connection, agent: AgentId) -> Result<Vec<Operation
 
 impl BranchStore for StorePool {
     async fn preview_cut(&self, session: AgentId, point: CutPoint) -> StoreResult<Cut> {
-        let writer = self.writer.clone();
-        blocking::unblock(move || writer.transaction(None, move |tx| preview(tx, session, point)))
-            .await
-            .map_err(Into::into)
+        let pool = self.clone();
+        blocking::unblock(move || {
+            if let Some(cut) = look(&pool, session, |tx| preview(tx, session, point))? {
+                return Ok(cut);
+            }
+            (pool.writer).transaction(None, move |tx| preview(tx, session, point))
+        })
+        .await
+        .map_err(Into::into)
     }
 
     async fn forked(
@@ -740,10 +800,17 @@ impl BranchStore for StorePool {
         caller: &StoreCaller,
         request: &SessionFork,
     ) -> StoreResult<Forked> {
-        let (writer, caller, req) = (self.writer.clone(), caller.clone(), request.clone());
-        blocking::unblock(move || writer.transaction(None, move |tx| fork(tx, &caller, &req)))
-            .await
-            .map_err(Into::into)
+        let (pool, caller, req) = (self.clone(), caller.clone(), request.clone());
+        blocking::unblock(move || {
+            let found = look(&pool, req.session_id, |tx| {
+                let place = locate(tx, req.session_id, CutPoint::At(req.at_seq))?;
+                let open = open_tools(tx, &place)?;
+                Ok((place, open))
+            });
+            (pool.writer).transaction(None, move |tx| fork(tx, &caller, &req, found))
+        })
+        .await
+        .map_err(Into::into)
     }
 
     async fn rewind_session(

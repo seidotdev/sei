@@ -316,6 +316,9 @@ impl Printer {
         match topic {
             "agent.delta" => self.delta(data, out),
             "agent.event" => self.event(&data["event"], out),
+            "stream.purged" => {
+                let _ = writeln!(out, "[part of the history was purged here]");
+            }
             _ => {}
         }
     }

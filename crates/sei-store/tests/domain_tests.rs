@@ -2827,7 +2827,7 @@ fn live_fork_protects_shared_hot_events_and_purge_hides_their_content() {
     for reader in [agent, child] {
         assert!(matches!(
             pool.read_event(reader, event(314).id),
-            Err(sei_store::sqlite::StoreError::Forbidden)
+            Err(sei_store::sqlite::StoreError::Purged)
         ));
     }
 }

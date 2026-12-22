@@ -362,10 +362,16 @@ struct Projection {
 }
 
 /// Choose what to hand over: what is in force, then the newest whole batches that fit.
-fn choose(rows: &[Row], budget: usize, owed: impl Fn(&Row) -> bool) -> Result<Option<Projection>> {
+fn choose(
+    rows: &[Row],
+    budget: usize,
+    archived: Option<&str>,
+    owed: impl Fn(&Row) -> bool,
+) -> Result<Option<Projection>> {
     let state = state(rows);
     let mut left = (budget.checked_sub(state.values().map(String::len).sum()))
-        .ok_or(StoreError::ContextTooLarge)?;
+        .ok_or(StoreError::ContextTooLarge)?
+        .saturating_sub(archived.map_or(0, str::len));
     let batches: Vec<&[Row]> = rows
         .chunk_by(|a, b| (a.segment, a.batch_end) == (b.segment, b.batch_end))
         // A batch goes as a whole, so one with anything unsettled in it is not claimed.
@@ -388,7 +394,7 @@ fn choose(rows: &[Row], budget: usize, owed: impl Fn(&Row) -> bool) -> Result<Op
         }
     }
     given.reverse();
-    if given.iter().flatten().flatten().next().is_none() {
+    if archived.is_none() && given.iter().flatten().flatten().next().is_none() {
         return Ok(None);
     }
     let in_force: Vec<&str> = state.keys().map(|i| rows[*i].id.as_str()).collect();
@@ -447,6 +453,7 @@ fn choose(rows: &[Row], budget: usize, owed: impl Fn(&Row) -> bool) -> Result<Op
     if older + tools > 0 {
         about.push_str("\nThe tool `sei_diary_read`, if you have it, shows them.");
     }
+    about.extend(archived);
     if !state.is_empty() {
         about.push_str("\n\nStill in force:");
         for text in state.values() {
@@ -639,6 +646,11 @@ fn project_owed(
         }
     };
     let own: std::collections::HashSet<String> = own.into_iter().collect();
+    // Every thread from before was given up when its history was archived.
+    let archived = match resumed {
+        None => super::seal::note(tx, &id, reset(tx, &id)?)?,
+        Some(_) => None,
+    };
     let rows = before(tx, &id, &physical)?;
     let model: Option<String> = tx.query_row(
         "SELECT model FROM physical_sessions WHERE id=?",
@@ -656,7 +668,12 @@ fn project_owed(
         said,
         ranges,
         exceptions,
-    }) = choose(&rows, budget(tx, provider, model.as_deref())?, owed)?
+    }) = choose(
+        &rows,
+        budget(tx, provider, model.as_deref())?,
+        archived.as_deref(),
+        owed,
+    )?
     else {
         return nothing(tx, agent);
     };

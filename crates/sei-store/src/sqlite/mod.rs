@@ -28,6 +28,7 @@ mod steps;
 mod workspaces;
 pub use retry::{ClosedAttempt, JournalRecord, RetryBilling, RetryEvidenceSource};
 mod repos;
+mod seal;
 mod search;
 pub use search::SearchDb;
 mod segment;
@@ -108,6 +109,12 @@ pub enum StoreError {
         "approving it now would leave no way to finish {0}; approve and finish that first, or raise the Goal's `--max-open`"
     )]
     Seals(String),
+    #[error(
+        "the history of this Session was archived; run its Task again or fork the Session to go on"
+    )]
+    Archived,
+    #[error("this part of the history was purged; nothing of it is left to read")]
+    Purged,
     #[error("this vendor session no longer holds the write; stop")]
     Fenced,
     #[error("invalid event record")]
@@ -134,7 +141,7 @@ impl StoreError {
     pub fn code(&self) -> ErrorCode {
         match self {
             Self::Revoked => ErrorCode::DeviceRevoked,
-            Self::Forbidden | Self::NotHeld => ErrorCode::ScopeForbidden,
+            Self::Forbidden | Self::Purged | Self::NotHeld => ErrorCode::ScopeForbidden,
             Self::Reconcile | Self::SealedHistoryUnavailable => ErrorCode::ResyncRequired,
             Self::Conflict
             | Self::ReadChanged
@@ -146,6 +153,7 @@ impl StoreError {
             | Self::ConversationTooLarge
             | Self::AlreadyHere(_)
             | Self::ForkOnly(_)
+            | Self::Archived
             | Self::CannotRun(_)
             | Self::Seals(_)
             | Self::Fenced => ErrorCode::Conflict,

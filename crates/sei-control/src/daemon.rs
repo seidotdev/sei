@@ -7,7 +7,10 @@ use sei_link::{
     local::{LinkError, PROTOCOL_VERSION},
     uds,
 };
-use sei_store::{CheckpointStore, ProjectStore, SessionStore, WorkspaceStore, sqlite::StorePool};
+use sei_store::{
+    CheckpointStore, ProjectStore, SessionStore, WorkspaceStore,
+    sqlite::{StoreError, StorePool},
+};
 use sei_types::{
     envelope::{Envelope, Flag, Reply},
     error::{ErrorCode, SeiError},
@@ -158,6 +161,8 @@ struct Shared {
     slots: sei_worker::session::Slots<AgentId, crate::worker::Runtime>,
     /// How long such a process may sit idle.
     idle: std::time::Duration,
+    /// How long a Task's Session is at rest before its history is archived.
+    archive_after: Duration,
     /// How long a Worker goes on without a daemon.
     window: std::time::Duration,
     /// Delegated turns, which outlive the request that started them until they are settled.
@@ -575,6 +580,8 @@ pub async fn run(
     };
     let idle = secs("SEI_IDLE_UNLOAD_SECS", sei_worker::session::IDLE);
     let window = secs("SEI_ORPHAN_SECS", sei_worker::link::WINDOW);
+    let days = config.archive_after_days.map_or(30, |days| days.get());
+    let archive_after = secs("SEI_ARCHIVE_SECS", DAY * days);
     let (admitted, mut devices) = tokio::sync::mpsc::unbounded_channel();
     let network = network::Network::new(&config, admitted);
     let mut workspaces = crate::workspace::Workspaces::new(home.clone(), store.clone());
@@ -617,6 +624,7 @@ pub async fn run(
         unclean: Default::default(),
         slots: Default::default(),
         idle,
+        archive_after,
         window,
         turns: Mutex::default(),
         live: crate::live::Registry::default(),
@@ -1696,8 +1704,28 @@ async fn finish_purges(store: &StorePool) {
     }
 }
 
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Archive the history of Sessions that nothing has gone on in for long. Says when to look again.
+async fn archive(shared: &Shared) -> tokio::time::Instant {
+    // A long backlog is worked off between the other rounds.
+    for _ in 0..16 {
+        let loaded = shared.slots.keys();
+        match (shared.store.archive_next(shared.archive_after, loaded)).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return tokio::time::Instant::now() + (DAY / 24).min(shared.archive_after),
+            Err(e) => {
+                eprintln!("sei: some history is not archived yet: {}", e.message);
+                return tokio::time::Instant::now() + DAY / 24;
+            }
+        }
+    }
+    tokio::time::Instant::now()
+}
+
 /// Release Sessions that have been idle for long enough, for as long as the daemon runs.
 async fn sweep(shared: Arc<Shared>) {
+    let mut archiving = tokio::time::Instant::now();
     let every =
         sei_worker::session::SWEEP.min(shared.idle.max(std::time::Duration::from_millis(100)));
     loop {
@@ -1708,6 +1736,9 @@ async fn sweep(shared: Arc<Shared>) {
             shared.keep_endpoint();
         }
         finish_purges(&shared.store).await;
+        if archiving <= tokio::time::Instant::now() {
+            archiving = archive(&shared).await;
+        }
         // Store what ended in the background; not only once the Session is idle for long.
         for session in shared.slots.keys() {
             let Some(mut lease) = shared.slots.try_acquire(&session) else {
@@ -2560,14 +2591,13 @@ async fn accept_resume(
             },
         )
         .await
-        .map_err(|e| match e.code {
-            ErrorCode::Conflict if rebuild => error(
-                ErrorCode::Conflict,
+        .map_err(|e| match rebuild {
+            true => explain(
+                e,
                 "the Session is running, or its last vendor session can still be continued; \
                  resume it without a rebuild",
             ),
-            ErrorCode::Conflict => error(ErrorCode::Conflict, CANNOT_CONTINUE),
-            _ => e,
+            false => explain(e, CANNOT_CONTINUE),
         })?;
     remember(shared, params, session.session_id);
     let result = json!({ "session": session, "workspace_id": workspace,
@@ -2701,12 +2731,20 @@ async fn resolve(
     }
 }
 
-/// The conversation `sei -c` continues from this directory: the last one the user started,
-/// resumed or attached here. Background events never change it.
 const CANNOT_CONTINUE: &str = "the Session is running, or its harness can no longer continue \
     its thread. Its history is kept. `sei resume --rebuild` goes on in a new thread that starts \
     from the end of that history, 32 KiB at most; everything else the harness knew is lost";
 
+/// Only a conflict the store could not name gets the general text; a named one says what to do.
+fn explain(e: SeiError, general: &str) -> SeiError {
+    if e.code == ErrorCode::Conflict && e.message == StoreError::Conflict.to_string() {
+        return error(ErrorCode::Conflict, general);
+    }
+    e
+}
+
+/// The conversation `sei -c` continues from this directory: the last one the user started,
+/// resumed or attached here. Background events never change it.
 fn remember(shared: &Shared, params: &Value, session: AgentId) {
     let Some(cwd) = params["cwd"].as_str() else {
         return;
@@ -2914,12 +2952,24 @@ async fn caught_up(
     session: AgentId,
     last: Option<&crate::live::Cursor>,
 ) -> io::Result<()> {
+    let data = json!({ "session_id": session, "cursor": last.map(crate::live::Cursor::encode) });
+    notice(write, id, "stream.caught_up", data).await
+}
+
+/// Something about the view itself. It has no position in the history.
+async fn notice(
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    id: &str,
+    topic: &'static str,
+    data: Value,
+) -> io::Result<()> {
+    let position = sei_types::envelope::Position::Live {
+        ephemeral: sei_types::envelope::Flag,
+    };
     let frame = crate::live::Frame {
-        topic: "stream.caught_up",
-        position: sei_types::envelope::Position::Live {
-            ephemeral: sei_types::envelope::Flag,
-        },
-        data: json!({ "session_id": session, "cursor": last.map(crate::live::Cursor::encode) }),
+        topic,
+        position,
+        data,
     };
     write_frame(write, id, frame).await
 }
@@ -2940,13 +2990,21 @@ async fn history(
     for segment in store.segments(session).await? {
         let segment_id = i64::try_from(segment.bounds.segment_id).map_err(internal)?;
         let mut from = 0;
-        if let Some((segment, seq)) = after {
-            if segment_id < segment {
+        if let Some((at, seq)) = after {
+            if segment_id < at {
                 continue;
             }
-            if segment_id == segment {
+            if segment_id == at {
                 from = u64::try_from(seq).map_err(internal)?;
+                if from >= segment.bounds.through_stream_seq {
+                    continue;
+                }
             }
+        }
+        if segment.bounds.after_stream_seq > from {
+            let data = json!({ "session_id": session });
+            let told = notice(write, id, "stream.purged", data).await;
+            told.map_err(internal)?;
         }
         loop {
             let page = store

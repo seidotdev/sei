@@ -27,6 +27,15 @@ Every persisted **Session** belongs to the Bot that created it and runs focused 
 
 You can click any running or sleeping delegated Session to inspect its timeline, expand nested subagent steps on demand, view file diffs and terminals, send guidance, or explicitly **Takeover** the task. When a Project Coordinator or authorized specialist Bot inspects a delegated Session's history (across active or archived sessions), Sei returns a compact **event skeleton** by default — messages, reports, and one-line tool action summaries with status and exit codes — and lets the Bot fetch bounded `tail` or keyword slices of a specific event only when needed for debugging, keeping long command outputs from flooding the coordinator's context. When a Session finishes, its history and checkpoints remain searchable while its background process and any idle auxiliary workspace terminals unload automatically without resurrection noise.
 
+### Archived history
+
+30 days after the last run of a Task, Sei moves the history of its Session out of the database into a compressed file in the Space directory. Another number of days goes into `config.toml` there, for example `archive_after_days = 90`. Nothing is lost, and nothing is moved while something is still open: a running or resting run, a waiting input or approval, a Task somebody took over, a fork that shares the history, or an action whose result is unknown. Sessions you started yourself, for example with `sei exec`, are never archived.
+
+- **Reading works as before.** `sei logs`, `sei diary read` and `sei session fork` use the file when they need it. Search finds an archived stretch by the Session's title and its last report, not by every word.
+- **An archived Session takes no prompt.** It cannot be switched or rewound, and its last run cannot be retried. Sei says so and sends nothing.
+- **`sei tasks run` opens it again.** The run gets a new harness thread, which is told the last report and that earlier history can be looked up, not the old text itself.
+- **A damaged or missing file is reported, never skipped.** Include the whole Space directory in backups, not just the database.
+
 ### Lightweight & Incognito Modes
 
 - **Side Chat (`/btw`)** — Ask a quick read-only question on any Bot or delegated Session — including already finished or archived Sessions — without adding anything to its timeline or reviving an expired provider process. On archived Sessions, Sei answers in memory from the preserved history (including bounded tool outputs for the Owner) and states clearly when an unlogged rationale was never recorded. If the question turns into real work, promote it into a task under that Bot.

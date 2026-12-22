@@ -106,6 +106,7 @@ fn running(tx: &Transaction<'_>, agent: &str) -> Result<Option<String>> {
 
 /// A Session whose vendor thread is lost can only go on after an explicit rebuild.
 fn check_open(tx: &Transaction<'_>, agent: &str) -> Result<()> {
+    super::seal::not_archived(tx, agent)?;
     let open: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agents a JOIN workspaces w ON w.id=a.workspace_id
            AND w.archived_at IS NULL AND w.deleted_at IS NULL

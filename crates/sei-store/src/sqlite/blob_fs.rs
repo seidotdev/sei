@@ -20,8 +20,12 @@ fn failed(error: impl ToString) -> SeiError {
 }
 
 fn shard(home: &Path, name: &str, create: bool) -> io::Result<PathBuf> {
+    directory(home, &["blobs", &name[..2], &name[2..4]], create)
+}
+
+fn directory(home: &Path, parts: &[&str], create: bool) -> io::Result<PathBuf> {
     let mut dir = home.to_owned();
-    for component in ["blobs", &name[..2], &name[2..4]] {
+    for component in parts {
         dir.push(component);
         if create {
             let mut builder = fs::DirBuilder::new();
@@ -160,6 +164,11 @@ fn put(home: &Path, bytes: &[u8]) -> io::Result<[u8; 32]> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => create()?,
         Err(e) => return Err(e),
     }
+    sync_up(&dir, home)?;
+    Ok(digest)
+}
+
+fn sync_up(dir: &Path, home: &Path) -> io::Result<()> {
     #[cfg(unix)]
     for ancestor in dir.ancestors() {
         File::open(ancestor)?.sync_all()?;
@@ -167,7 +176,62 @@ fn put(home: &Path, bytes: &[u8]) -> io::Result<[u8; 32]> {
             break;
         }
     }
-    Ok(digest)
+    Ok(())
+}
+
+/// Where an archive waits, besides its own name, until the database names it or it is dropped.
+const STAGED: &str = "next";
+
+/// Write an archive under both names.
+pub(super) fn place_seal(home: &Path, key: &str, bytes: &[u8]) -> io::Result<()> {
+    let staged = directory(home, &["blobs", "seals"], true)?.join(STAGED);
+    let parts: Vec<&str> = ["blobs"].into_iter().chain(key.split('/')).collect();
+    let (name, parts) = parts.split_last().expect("a key names a file");
+    let dir = directory(home, parts, true)?;
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(&staged)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    sync_up(staged.parent().expect("it is in a directory"), home)?;
+    fs::hard_link(&staged, dir.join(name))?;
+    sync_up(&dir, home)
+}
+
+pub(super) fn staged_seal(home: &Path) -> io::Result<Option<Vec<u8>>> {
+    let missing = |e: io::Error| match e.kind() {
+        io::ErrorKind::NotFound => Ok(None),
+        _ => Err(e),
+    };
+    let staged = match directory(home, &["blobs", "seals"], false) {
+        Ok(dir) => dir.join(STAGED),
+        Err(e) => return missing(e),
+    };
+    let mut bytes = Vec::new();
+    match open_private(&staged).and_then(|mut f| f.read_to_end(&mut bytes)) {
+        Ok(_) => Ok(Some(bytes)),
+        Err(e) => missing(e),
+    }
+}
+
+/// Take away the staged name, after the archive itself if nothing names that.
+pub(super) fn settle_seal(home: &Path, unnamed: Option<&String>) -> io::Result<()> {
+    let seals = directory(home, &["blobs", "seals"], false)?;
+    if let Some(key) = unnamed {
+        let path = home.join("blobs").join(key);
+        match fs::remove_file(&path) {
+            Ok(()) => sync_up(path.parent().expect("it is in a directory"), home)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    fs::remove_file(seals.join(STAGED))?;
+    File::open(seals)?.sync_all()
 }
 
 impl BlobStore for StorePool {

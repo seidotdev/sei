@@ -37,6 +37,10 @@ fn ended(dir: &Path, task: &str) -> Vec<String> {
 }
 
 fn ready() -> (tempfile::TempDir, String, PathBuf, Resident) {
+    ready_with(&[])
+}
+
+fn ready_with(settings: &[(&str, &str)]) -> (tempfile::TempDir, String, PathBuf, Resident) {
     let (dir, _, project) = space();
     allow(
         dir.path(),
@@ -48,6 +52,7 @@ fn ready() -> (tempfile::TempDir, String, PathBuf, Resident) {
     let out = command(dir.path(), "hang", &["daemon", "start"])
         .env("FAKE_TURNS_LOG", &log)
         .env("SYNTH_SECRET", SECRET)
+        .envs(settings.iter().copied())
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -605,4 +610,49 @@ fn a_task_is_cancelled_with_its_parts_whether_they_run_rest_or_never_started() {
         "{}",
         text(&out.stdout)
     );
+}
+
+#[test]
+fn a_finished_task_is_archived_reads_the_same_and_only_a_new_run_opens_it_again() {
+    let (dir, project, log, _up) =
+        ready_with(&[("SEI_IDLE_UNLOAD_SECS", "1"), ("SEI_ARCHIVE_SECS", "2")]);
+    let dir = dir.path();
+    let task = create(dir, &project, &["Tidy OLDTITLE fake:edit"]);
+    let (code, one, said) = run(dir, &task, &[]);
+    assert_eq!(code, 0, "{said}");
+    let id = one["session"]["session_id"].as_str().unwrap().to_owned();
+    let read = || text(&sei(dir, "hang", &["logs", &id, "--positions"]).stdout);
+    let before = read();
+    assert!(before.contains("OLDTITLE"), "{before}");
+    let db = rusqlite::Connection::open(dir.join("space/sei.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let archives = "SELECT count(*) FROM session_seals";
+    wait_for("the history to be archived", || count(archives) == 1);
+    assert_eq!(count("SELECT count(*) FROM timeline_events"), 0);
+    assert_eq!(read(), before);
+    wait_for("the index to follow", || {
+        let out = sei(dir, "hang", &["diary", "search", "OLDTITLE"]);
+        let found = text(&out.stdout);
+        found.lines().count() == 1 && found.contains(&id)
+    });
+    // Each way to go on in the old thread says what does work instead.
+    let resume = ["resume", &id, "go on"];
+    for args in [&["session", "send", &id, "go on"][..], &resume[..]] {
+        let out = sei(dir, "hang", args);
+        let said = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        assert!(said.contains("run its Task again or fork"), "{said}");
+        assert!(!said.contains("--rebuild"), "{said}");
+    }
+    let started = sent(&log).len();
+    let (code, two, said) = run(dir, &task, &[]);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(two["session"]["session_id"], id.as_str());
+    let told = sent(&log)[started..].join("\n");
+    assert!(told.contains("was archived"), "{told}");
+    let after = read();
+    assert!(after.starts_with(&before) && after.len() > before.len());
+    wait_for("the rest to be archived", || count(archives) == 2);
+    assert_eq!(read(), after);
 }

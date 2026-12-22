@@ -6,6 +6,13 @@ use std::{fs, io::Read, path::Path};
 
 const PACK_BYTES: u64 = 256 * 1024 * 1024;
 
+/// The digest of an archive, and the name it is stored under.
+pub(in crate::sqlite) fn address(file: &[u8]) -> (String, String) {
+    let hash = format!("{:x}", Sha256::digest(file));
+    let key = format!("seals/{}/{}/{hash}.zst", &hash[..2], &hash[2..4]);
+    (hash, key)
+}
+
 pub(super) fn open_pack(home: &Path, s: &Seal) -> Result<Connection> {
     if s.hash.len() != 64
         || !s
@@ -81,7 +88,7 @@ pub(super) fn open_pack(home: &Path, s: &Seal) -> Result<Connection> {
     Ok(db)
 }
 
-pub(super) fn columns(db: &Connection, table: &str) -> Result<Vec<String>> {
+pub(in crate::sqlite) fn columns(db: &Connection, table: &str) -> Result<Vec<String>> {
     Ok(db
         .prepare("SELECT name FROM pragma_table_xinfo(?) ORDER BY cid")?
         .query_map([table], |r| r.get(0))?
@@ -232,13 +239,13 @@ pub(super) fn import(
                         && batch_start <= cursor.saturating_add(i64::from(limit))
                         && stream <= end)
             }
-            Selection::Diary { .. } => true,
+            Selection::Diary { .. } | Selection::All => true,
         };
         if include {
             let mut values = (0..width)
                 .map(|i| row.get_ref(i))
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let archive = if matches!(selection, Selection::Diary { .. }) {
+            let archive = if selection.wide() {
                 // Diary filters run before retrieving any payload. Keep just a locator.
                 values[payload_index] = row.get_ref(width)?;
                 rusqlite::types::ValueRef::Integer(pack_index as i64)

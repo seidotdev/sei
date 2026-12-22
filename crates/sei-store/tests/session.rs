@@ -8,8 +8,8 @@ use sei_types::{
     id::EventId,
     schema::{ActorKind, CheckoutKind, DiaryChannel, ProjectKind, TrustRole},
     store::{
-        DelegatedSession, NewEvent, ProjectRegistration, SessionDelegation, StoreCaller,
-        TurnSettlement, WorkspaceCreate,
+        DelegatedSession, NewEvent, ProjectRegistration, PurgeTarget, SessionDelegation,
+        StoreCaller, TurnSettlement, WorkspaceCreate,
     },
 };
 use serde_json::json;
@@ -21,8 +21,17 @@ fn db(dir: &tempfile::TempDir) -> Connection {
 
 /// Purge one event for good, as a device that needs the grant for it.
 fn erase(pool: &StorePool, dir: &tempfile::TempDir, agent: sei_types::id::AgentId, event: EventId) {
+    erase_target(pool, dir, &[agent], PurgeTarget::Event { agent, event });
+}
+
+fn erase_target(
+    pool: &StorePool,
+    dir: &tempfile::TempDir,
+    readers: &[sei_types::id::AgentId],
+    target: PurgeTarget,
+) {
     use sei_store::PurgeStore;
-    use sei_types::store::{PurgeRequest, PurgeTarget};
+    use sei_types::store::PurgeRequest;
     const DEVICE: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
     db(dir)
         .execute(
@@ -36,20 +45,20 @@ fn erase(pool: &StorePool, dir: &tempfile::TempDir, agent: sei_types::id::AgentI
         id: DEVICE.parse().unwrap(),
         member_id: "owner".into(),
     };
-    let target = PurgeTarget::Event { agent, event };
     let denied = block_on(pool.purge_preview(&caller, &target)).unwrap_err();
     assert_eq!(denied.code, ErrorCode::ScopeForbidden);
-    let grant = json!([{ "permission": "history.purge", "target": { "agent": agent } }]);
+    let grants = (readers.iter())
+        .map(|agent| json!({ "permission": "history.purge", "target": { "agent": agent } }));
     db(dir)
         .execute(
             "UPDATE paired_devices SET scopes_json=?",
-            [grant.to_string()],
+            [json!(grants.collect::<Vec<_>>()).to_string()],
         )
         .unwrap();
     let review = block_on(pool.purge_preview(&caller, &target)).unwrap();
     let request = PurgeRequest {
         target,
-        idempotency_key: event.to_string(),
+        idempotency_key: review.scope_sha256.clone(),
         confirmed_scope_sha256: review.scope_sha256,
     };
     block_on(pool.purge(&caller, &request)).unwrap();
@@ -4136,6 +4145,7 @@ mod handover {
                 use sei_store::DutyStore;
                 use sei_types::{
                     id::AgentId,
+                    schema::QueueItemStatus,
                     store::{DutyWake, FollowUp},
                 };
 
@@ -4211,6 +4221,11 @@ mod handover {
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .unwrap()
+                }
+
+                fn state_of(db: &Connection, duty: &str, what: &str) -> bool {
+                    let sql = format!("SELECT {what} FROM coordination_duties WHERE id=?");
+                    db.query_row(&sql, [duty], |r| r.get(0)).unwrap()
                 }
 
                 fn cards(pool: &StorePool) -> Vec<sei_types::store::GateView> {
@@ -4326,7 +4341,22 @@ mod handover {
                     // While a turn has it, nobody is woken for it.
                     later(&db);
                     assert!(wakes(&pool).is_empty());
-                    // It ended without a follow-up, so it is told again, five times in all.
+                    // It ended without a follow-up, so it is told again, five times in all. No
+                    // Bot takes turns yet, so a Session stands in for one.
+                    let lead_is = |id: AgentId| {
+                        let sql = "UPDATE coordination_duties SET lead_agent_id=? WHERE id=?";
+                        db.execute(sql, [id.to_string(), first.duty_id.clone()])
+                            .unwrap();
+                    };
+                    let turn = request(parts[0], "turn", None);
+                    let turn = block_on(pool.run_task(&StoreCaller::Host, &turn));
+                    let turn = turn.unwrap().session;
+                    lead_is(turn.session_id);
+                    let taken = || state_of(&db, &first.duty_id, "admitted_ref IS NOT NULL");
+                    assert!(taken());
+                    end(&pool, &turn, Outcome::Succeeded, "t");
+                    assert!(!taken());
+                    lead_is(lead);
                     for _ in 2..5 {
                         db.execute("UPDATE coordination_duties SET admitted_ref=NULL", [])
                             .unwrap();
@@ -4498,6 +4528,25 @@ mod handover {
                 }
 
                 #[test]
+                fn a_recovery_card_of_a_goal_does_not_hold_up_its_tasks() {
+                    let (dir, pool) = alone();
+                    let goal = goal(&pool, "goal", 5);
+                    let one = of(&pool, "one", goal, false, &[]).unwrap();
+                    let two = of(&pool, "two", goal, false, &[]).unwrap();
+                    let batch = watch(&pool, "g", goal, &[one]).unwrap();
+                    let first = send(&dir, &pool, one, "one", &batch).unwrap();
+                    end(&pool, &first.session, Outcome::Succeeded, "t");
+                    assert_eq!(wakes(&pool).len(), 1);
+                    let past =
+                        "UPDATE coordination_duties SET deadline_at='2020-01-01T00:00:00.000Z'";
+                    conn(&dir).execute(past, []).unwrap();
+                    block_on(pool.due_steps(false)).unwrap();
+                    assert_eq!(cards(&pool).len(), 1);
+                    let next = watch(&pool, "n", goal, &[two]).unwrap();
+                    send(&dir, &pool, two, "two", &next).unwrap();
+                }
+
+                #[test]
                 fn what_a_bot_did_since_settles_its_duty_and_closing_the_task_drops_it() {
                     let (dir, pool, whole, parts, batch) = split(1);
                     let db = conn(&dir);
@@ -4593,6 +4642,19 @@ mod handover {
                             .unwrap()
                     };
                     assert_eq!(open(), 42);
+                    // Something waits behind the turn that runs.
+                    let waits = QueueInput {
+                        idempotency_key: "waits".into(),
+                        session_id: runs.session.session_id,
+                        content: "and then this".into(),
+                        pass_env: Vec::new(),
+                        origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                        steer: false,
+                        turn: None,
+                    };
+                    block_on(pool.enqueue(&waits)).unwrap();
+                    let queued = || block_on(pool.queue(runs.session.session_id)).unwrap();
+                    assert_eq!(queued()[0].status, QueueItemStatus::Pending);
                     change(&pool, "x", whole, Cancel).unwrap();
                     assert_eq!(open(), 26);
                     // Another write gets its turn, and nothing new starts in what is left.
@@ -4607,6 +4669,7 @@ mod handover {
                     let its = (parts[0].to_string(), runs.session.session_id);
                     assert_eq!((left.left, &left.running), (3, &vec![its]));
                     assert_eq!(go_on(), left);
+                    assert_eq!(queued()[0].status, QueueItemStatus::Paused);
                     assert_eq!(closed(&pool, &runs), None);
                     assert_eq!(closed(&pool, &rests).as_deref(), Some("cancelled"));
                     assert_eq!(closed(&pool, &begins).as_deref(), Some("cancelled"));
@@ -4682,6 +4745,857 @@ mod handover {
                 end(&pool, &next.session, Outcome::Succeeded, "t1");
                 let two = goal(&pool, "two", 5);
                 says(change(&pool, "again", task, towards(two)), "for good");
+            }
+        }
+
+        /// Finished runs whose history leaves the database.
+        mod archives {
+            use super::*;
+            use sei_store::{BranchStore, SearchIndex, TimelineStore};
+            use sei_types::{
+                id::AgentId,
+                store::{
+                    CutPoint, DiaryQuery, Forked, SearchHit, SessionFork, SessionRewind,
+                    SliceReader,
+                },
+            };
+            use std::{fs, path::PathBuf, time::Duration};
+
+            /// Archive whatever may be, a stretch at a time.
+            fn archive(pool: &StorePool) -> usize {
+                let mut stretches = 0;
+                while block_on(pool.archive_next(Duration::ZERO, Vec::new()))
+                    .unwrap()
+                    .is_some()
+                {
+                    stretches += 1;
+                }
+                stretches
+            }
+
+            fn texts_of(
+                pool: &StorePool,
+                reader: SliceReader,
+                source: AgentId,
+            ) -> Answer<Vec<String>> {
+                let mut query = DiaryQuery {
+                    source,
+                    task: None,
+                    subagent_key: None,
+                    after_seq: None,
+                    before_seq: None,
+                    from_unix_seconds: None,
+                    until_unix_seconds: None,
+                    words: Vec::new(),
+                };
+                let mut all = Vec::new();
+                loop {
+                    let page = block_on(pool.diary_slice(reader, &query, 100.try_into().unwrap()))?;
+                    query.before_seq = page.entries.last().map(|e| e.seq);
+                    all.extend(page.entries.into_iter().map(|e| e.text));
+                    if !page.more {
+                        all.reverse();
+                        return Ok(all);
+                    }
+                }
+            }
+
+            fn all(pool: &StorePool, source: AgentId) -> Vec<String> {
+                texts_of(pool, SliceReader::Owner, source).unwrap()
+            }
+
+            fn count(db: &Connection, sql: &str) -> i64 {
+                db.query_row(sql, [], |r| r.get(0)).unwrap()
+            }
+
+            fn status(db: &Connection, id: AgentId) -> String {
+                db.query_row(
+                    "SELECT status FROM agents WHERE id=?",
+                    [id.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            }
+
+            /// The archives on disk, whether or not the database names them.
+            fn files(space: &Path) -> Vec<PathBuf> {
+                fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+                    for entry in fs::read_dir(dir).into_iter().flatten() {
+                        let path = entry.unwrap().path();
+                        if path.is_dir() {
+                            walk(&path, found);
+                        } else {
+                            found.push(path);
+                        }
+                    }
+                }
+                let mut found = Vec::new();
+                walk(&space.join("blobs/seals"), &mut found);
+                found
+            }
+
+            /// Where the Session can be cut, by the words the kept part ends with.
+            fn after(db: &Connection, session: AgentId, id: &str) -> i64 {
+                db.query_row(
+                    "SELECT seq FROM timeline_events WHERE id=? AND EXISTS(SELECT 1 FROM agents WHERE id=?)",
+                    (id, session.to_string()),
+                    |r| r.get(0),
+                )
+                .unwrap()
+            }
+
+            fn fork(
+                pool: &StorePool,
+                session_id: AgentId,
+                key: &str,
+                at_seq: i64,
+            ) -> Answer<Forked> {
+                let request = SessionFork {
+                    idempotency_key: key.into(),
+                    session_id,
+                    at_seq,
+                    workspace_id: None,
+                    code: None,
+                    with_code: false,
+                    running: Vec::new(),
+                };
+                block_on(pool.fork_session(&StoreCaller::Host, &request))
+            }
+
+            /// One finished run that said "one" and "two".
+            fn finished(space: &Path) -> (StorePool, WorkItemId, RunStarted) {
+                let (pool, task, first) = started(space);
+                given(&pool, &first.session, true);
+                say(
+                    &pool,
+                    &first.session,
+                    vec![message(&first.session, E1, "one")],
+                );
+                say(
+                    &pool,
+                    &first.session,
+                    vec![message(&first.session, E2, "two")],
+                );
+                end(&pool, &first.session, Outcome::Succeeded, "t1");
+                (pool, task, first)
+            }
+
+            #[test]
+            fn seal_moves_closed_delegated_session_out_of_hot_db() {
+                let dir = tempfile::tempdir().unwrap();
+                let space = dir.path().join("space");
+                let (pool, _, first) = finished(&space);
+                let id = first.session.session_id;
+                let db = db(&dir);
+                let mine = format!(
+                    "SELECT count(*) FROM timeline_events e JOIN agents a ON a.head_segment_id=e.segment_id WHERE a.id='{id}'"
+                );
+                let digests = |db: &Connection, filter: &str| -> Vec<(String, String)> {
+                    let sql = format!(
+                        "SELECT id,content_sha256 FROM timeline_events {filter} ORDER BY stream_seq"
+                    );
+                    let mut query = db.prepare(&sql).unwrap();
+                    let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)));
+                    rows.unwrap().map(Result::unwrap).collect()
+                };
+                let before = (
+                    all(&pool, id),
+                    digests(
+                        &db,
+                        &format!(
+                            "WHERE segment_id=(SELECT head_segment_id FROM agents WHERE id='{id}')"
+                        ),
+                    ),
+                );
+                assert_eq!(before.0.last().unwrap(), "two");
+                // Not before its time, nor while a harness still has it loaded.
+                let next = |age, skip| block_on(pool.archive_next(age, skip)).unwrap();
+                assert_eq!(next(Duration::from_secs(3600), Vec::new()), None);
+                assert_eq!(next(Duration::ZERO, vec![id]), None);
+                assert_eq!(status(&db, id), "idle");
+                assert_eq!(next(Duration::ZERO, Vec::new()), Some(id));
+                // The other Session belongs to no Task, so it stays where it is.
+                assert_eq!(next(Duration::ZERO, Vec::new()), None);
+                assert!(count(&db, "SELECT count(*) FROM timeline_events") > 0);
+                assert_eq!(count(&db, &mine), 0);
+                assert_eq!(count(&db, "SELECT count(*) FROM run_steps"), 0);
+                assert_eq!(count(&db, "SELECT count(*) FROM runs"), 1);
+                assert_eq!(status(&db, id), "archived");
+                let threads = format!(
+                    "SELECT count(*) FROM physical_sessions WHERE agent_id='{id}' AND status<>'expired'"
+                );
+                assert_eq!(count(&db, &threads), 0);
+                let report: String = db
+                    .query_row("SELECT final_report_md FROM session_seals", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(report, "two");
+                // It reads as it did, and the file alone holds the same events.
+                assert_eq!(all(&pool, id), before.0);
+                let [file] = &files(&space)[..] else {
+                    panic!("one file");
+                };
+                let plain = dir.path().join("plain.db");
+                fs::write(
+                    &plain,
+                    zstd::decode_all(fs::File::open(file).unwrap()).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(digests(&Connection::open(plain).unwrap(), ""), before.1);
+                // What nobody archived cannot be deleted.
+                let gone = db.execute("DELETE FROM timeline_events", []).unwrap_err();
+                assert!(gone.to_string().contains("sealed"), "{gone}");
+            }
+
+            fn input(turn: &DelegatedSession) -> QueueInput {
+                QueueInput {
+                    idempotency_key: "q".into(),
+                    session_id: turn.session_id,
+                    content: "go on".into(),
+                    pass_env: Vec::new(),
+                    origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                    steer: false,
+                    turn: None,
+                }
+            }
+
+            #[test]
+            fn an_archived_session_takes_no_prompt_and_no_late_answer() {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, _, first) = finished(&dir.path().join("space"));
+                let turn = &first.session;
+                archive(&pool);
+                let archived = |answer: Result<(), sei_types::error::SeiError>| {
+                    let e = answer.unwrap_err();
+                    assert_eq!(e.code, ErrorCode::Conflict, "{}", e.message);
+                    assert!(e.message.contains("archived"), "{}", e.message);
+                };
+                archived(resume(&pool, turn, "codex", "go on").map(drop));
+                archived(block_on(pool.enqueue(&input(turn))).map(drop));
+                archived(
+                    block_on(pool.choose(&StoreCaller::Host, "c", turn.session_id, &on("claude")))
+                        .map(drop),
+                );
+                // A process that comes back late can neither write nor end anything.
+                let head = block_on(pool.stream_head(turn.session_id)).unwrap();
+                let late = vec![message(turn, E3, "late")];
+                let late = block_on(pool.append_turn(turn.physical_session_id, head, late));
+                late.unwrap_err();
+                assert_eq!(status(&db(&dir), turn.session_id), "archived");
+                assert_eq!(all(&pool, turn.session_id).last().unwrap(), "two");
+            }
+
+            #[test]
+            fn what_may_still_go_on_is_not_archived() {
+                // What stands in the way of the last four is settled again at the end.
+                let blocks = [
+                    ("asks", "INSERT INTO gates(id,agent_id,kind,triggered_by_role,title,payload_json,created_at)
+                       VALUES('gat_1',?,'question','owner','which?','{}','now')",
+                     "UPDATE gates SET status='denied'"),
+                    ("outside", "INSERT INTO effect_receipts(id,operation_id,request_sha256,action,destination,payload_json,state,agent_id,created_at,updated_at)
+                       VALUES('eff_1','op',printf('%064d',0),'mail','x','{}','unknown',?,'now','now')",
+                     "UPDATE effect_receipts SET state='sent'"),
+                    ("purged", "INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state)
+                       VALUES('purge_outbox','x',?,'m','s','pending')",
+                     "UPDATE rpc_idempotency_receipts SET state='completed' WHERE kind='purge_outbox'"),
+                    ("copied", "UPDATE space_state SET transfer_state='frozen' WHERE ? IS NOT NULL",
+                     "UPDATE space_state SET transfer_state='normal'"),
+                ];
+                let others = [
+                    "runs", "rests", "unknown", "held", "forked", "waits", "note",
+                ];
+                for why in others.into_iter().chain(blocks.map(|(why, ..)| why)) {
+                    let dir = tempfile::tempdir().unwrap();
+                    let space = dir.path().join("space");
+                    let (pool, task, first) = started(&space);
+                    let turn = &first.session;
+                    given(&pool, turn, true);
+                    let mut said = message(turn, E1, "one");
+                    if why == "note" {
+                        said = context(E1, "rule", "live", "keep the API");
+                    }
+                    say(&pool, turn, vec![said]);
+                    let outcome = match why {
+                        "unknown" => Outcome::Unknown,
+                        _ => Outcome::Succeeded,
+                    };
+                    if why == "rests" {
+                        let later = Some(next("go on", Some("2999-01-01T00:00:00Z")));
+                        finish(&pool, turn, settled(Outcome::Failed, 1), later).unwrap();
+                    } else if why != "runs" {
+                        end(&pool, turn, outcome, "t1");
+                    }
+                    let db = db(&dir);
+                    match why {
+                        "held" => {
+                            db.execute(
+                                "UPDATE work_items SET held_by_member_id='owner' WHERE id=?",
+                                [task.to_string()],
+                            )
+                            .unwrap();
+                        }
+                        "forked" => {
+                            let at = after(&db, turn.session_id, E1);
+                            fork(&pool, turn.session_id, "f", at).unwrap();
+                        }
+                        "waits" => {
+                            block_on(pool.enqueue(&input(turn))).unwrap();
+                        }
+                        _ => {}
+                    }
+                    let block = blocks.iter().find(|block| block.0 == why);
+                    if let Some((_, block, _)) = block {
+                        let made = db.execute(block, [turn.session_id.to_string()]);
+                        assert_eq!(made.unwrap(), 1, "{why}");
+                    }
+                    assert_eq!(archive(&pool), 0, "{why}");
+                    if let Some((_, _, settle)) = block {
+                        db.execute(settle, []).unwrap();
+                        assert_eq!(archive(&pool), 1, "{why}");
+                    }
+                }
+            }
+
+            /// Do something else while `work` waits to write, after it has read what it needs.
+            fn meanwhile<T: Send>(
+                db: &Connection,
+                ready: impl Fn() -> bool,
+                change: &str,
+                work: impl FnOnce() -> T + Send,
+            ) -> T {
+                db.execute_batch("BEGIN IMMEDIATE").unwrap();
+                std::thread::scope(|scope| {
+                    let working = scope.spawn(work);
+                    while !ready() && !working.is_finished() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    db.execute_batch(change).unwrap();
+                    db.execute_batch("COMMIT").unwrap();
+                    working.join().unwrap()
+                })
+            }
+
+            #[test]
+            fn what_changes_while_it_is_packed_stays_in_the_database() {
+                let purged = format!(
+                    "UPDATE timeline_events SET codec=254,payload_json='{{}}' WHERE id='{E1}'"
+                );
+                for change in ["UPDATE work_items SET held_by_member_id='owner'", &purged] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let space = dir.path().join("space");
+                    let (pool, _, first) = finished(&space);
+                    let db = db(&dir);
+                    let rows = count(&db, "SELECT count(*) FROM timeline_events");
+                    // Its file is there, so what goes into it was read before the change.
+                    let answer = meanwhile(
+                        &db,
+                        || !files(&space).is_empty(),
+                        change,
+                        || block_on(pool.archive_next(Duration::ZERO, Vec::new())),
+                    );
+                    assert_eq!(answer.unwrap_err().code, ErrorCode::Conflict, "{change}");
+                    assert_eq!(status(&db, first.session.session_id), "idle");
+                    assert_eq!(count(&db, "SELECT count(*) FROM timeline_events"), rows);
+                    assert!(files(&space).is_empty(), "{change}");
+                }
+            }
+
+            #[test]
+            fn one_that_cannot_be_archived_does_not_keep_the_others() {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, _, first) = finished(&dir.path().join("space"));
+                let task = create(&pool, draft(&pool, "other")).unwrap();
+                let second = RunRequest {
+                    workspace_id: Some(first.session.workspace_id),
+                    ..request(task, "other", Some("codex"))
+                };
+                let second = run(&pool, &second).unwrap();
+                given(&pool, &second.session, true);
+                end(&pool, &second.session, Outcome::Succeeded, "t2");
+                let first = first.session.session_id;
+                let db = db(&dir);
+                db.execute_batch(&format!(
+                    "CREATE TRIGGER bad AFTER INSERT ON session_seals WHEN NEW.agent_id='{first}' BEGIN
+                       UPDATE timeline_events SET codec=254,payload_json='{{}}' WHERE id='{E1}'; END;
+                     UPDATE agents SET updated_at='2000-01-01T00:00:00Z' WHERE id='{first}';"
+                ))
+                .unwrap();
+                let next = || block_on(pool.archive_next(Duration::ZERO, Vec::new()));
+                assert_eq!(next().unwrap(), Some(second.session.session_id));
+                next().unwrap_err();
+                assert_eq!(status(&db, first), "idle");
+                assert_eq!(all(&pool, first).last().unwrap(), "two");
+            }
+
+            #[test]
+            fn what_could_not_be_read_back_stays_in_the_database() {
+                let dir = tempfile::tempdir().unwrap();
+                let space = dir.path().join("space");
+                let (pool, _, first) = finished(&space);
+                let db = db(&dir);
+                // A step whose end is not there.
+                let id = first.session.session_id;
+                db.execute_batch(&format!(
+                    "DROP TRIGGER trg_timeline_events_no_update;
+                     UPDATE timeline_events SET batch_end_stream_seq=99 WHERE stream_seq=
+                       (SELECT max(stream_seq) FROM timeline_events WHERE agent_id='{id}') AND agent_id='{id}';"
+                ))
+                .unwrap();
+                block_on(pool.archive_next(Duration::ZERO, Vec::new())).unwrap_err();
+                assert_eq!(status(&db, id), "idle");
+                assert!(files(&space).is_empty());
+            }
+
+            #[test]
+            fn an_input_that_was_archived_with_its_answer_holds_nothing_up() {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, task, first) = finished(&dir.path().join("space"));
+                let item = block_on(pool.enqueue(&input(&first.session))).unwrap();
+                let (turn, _) = block_on(pool.dispatch(item.queue_item_id))
+                    .unwrap()
+                    .unwrap();
+                given(&pool, &turn, true);
+                say(&pool, &turn, vec![message(&turn, E3, "three")]);
+                end(&pool, &turn, Outcome::Succeeded, "t1");
+                assert_eq!(archive(&pool), 1);
+                let again = run(&pool, &request(task, "again", None)).unwrap();
+                given(&pool, &again.session, true);
+                end(&pool, &again.session, Outcome::Succeeded, "t2");
+                assert_eq!(archive(&pool), 1);
+            }
+
+            #[test]
+            fn nothing_is_added_after_history_a_newer_sei_wrote() {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, task, _) = finished(&dir.path().join("space"));
+                archive(&pool);
+                let turn = run(&pool, &request(task, "again", None)).unwrap().session;
+                given(&pool, &turn, true);
+                db(&dir)
+                    .execute_batch(
+                        "DROP TRIGGER trg_session_seals_no_update;
+                         UPDATE session_seals SET max_schema_version=99;",
+                    )
+                    .unwrap();
+                let head = block_on(pool.stream_head(turn.session_id)).unwrap();
+                let more = vec![message(&turn, E3, "three")];
+                let more = block_on(pool.append_turn(turn.physical_session_id, head, more));
+                assert_eq!(more.unwrap_err().code, ErrorCode::SchemaReadOnly);
+            }
+
+            #[test]
+            fn a_failed_run_is_not_retried_once_its_history_is_archived() {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, task, first) = started(&dir.path().join("space"));
+                given(&pool, &first.session, true);
+                end(&pool, &first.session, Outcome::Failed, "t1");
+                assert_eq!(archive(&pool), 1);
+                let retry = RunRequest {
+                    retry: Some(first.run_id.clone()),
+                    ..request(task, "retry", None)
+                };
+                let refused = run(&pool, &retry).unwrap_err();
+                assert!(refused.message.contains("archived"), "{}", refused.message);
+                assert_eq!(status(&db(&dir), first.session.session_id), "archived");
+            }
+
+            #[test]
+            fn a_fork_does_not_outrun_a_purge_of_what_it_would_read() {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, task, first) = finished(&dir.path().join("space"));
+                archive(&pool);
+                let turn = run(&pool, &request(task, "again", None)).unwrap().session;
+                given(&pool, &turn, true);
+                say(&pool, &turn, vec![message(&turn, E3, "three")]);
+                end(&pool, &turn, Outcome::Succeeded, "t2");
+                let (db, id) = (db(&dir), first.session.session_id);
+                let three = after(&db, id, E3);
+                let before = count(&db, "SELECT count(*) FROM segments");
+                let begun = std::time::Instant::now();
+                let answer = meanwhile(
+                    &db,
+                    || begun.elapsed() > Duration::from_millis(300),
+                    "UPDATE session_seals SET purged_at='now',title='',final_report_md=NULL",
+                    || fork(&pool, id, "f", three),
+                );
+                answer.unwrap_err();
+                assert_eq!(count(&db, "SELECT count(*) FROM segments"), before);
+            }
+
+            #[test]
+            fn a_new_thread_is_not_told_of_archived_history_from_before_a_reset() {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, task, _) = finished(&dir.path().join("space"));
+                archive(&pool);
+                db(&dir)
+                    .execute(
+                        "UPDATE work_items SET context_reset_seq=(SELECT last_seq FROM session_seals)",
+                        [],
+                    )
+                    .unwrap();
+                let again = run(&pool, &request(task, "again", None)).unwrap();
+                let told = texts(&given(&pool, &again.session, true)).join("\n");
+                assert!(!told.contains("archived"), "{told}");
+            }
+
+            #[test]
+            fn a_new_run_goes_on_after_archived_history_and_can_be_archived_again() {
+                let dir = tempfile::tempdir().unwrap();
+                let space = dir.path().join("space");
+                let (pool, task, first) = finished(&space);
+                let id = first.session.session_id;
+                assert_eq!(archive(&pool), 1);
+                let again = run(&pool, &request(task, "again", None)).unwrap();
+                let turn = &again.session;
+                assert_eq!((turn.session_id, &turn.resume_thread_id), (id, &None));
+                // The new thread gets the last report and where to look, not the old text.
+                let told = given(&pool, turn, true);
+                let told = texts(&told).join("\n");
+                assert!(told.contains("archived") && told.contains("two"), "{told}");
+                assert!(!told.contains("one"), "{told}");
+                let me = SliceReader::Turn(turn.physical_session_id);
+                assert!(texts_of(&pool, me, id).unwrap().contains(&"one".into()));
+                say(&pool, turn, vec![message(turn, E3, "three")]);
+                end(&pool, turn, Outcome::Succeeded, "t2");
+                let before = all(&pool, id);
+                assert_eq!(before.last().unwrap(), "three");
+                // A daemon that starts in between finds nothing to repair.
+                drop(pool);
+                let pool = StorePool::open(&space).unwrap();
+                assert_eq!(archive(&pool), 1);
+                assert_eq!(all(&pool, id), before);
+                assert_eq!(files(&space).len(), 2);
+            }
+
+            #[test]
+            fn a_long_history_is_archived_in_stretches_that_read_as_one() {
+                let dir = tempfile::tempdir().unwrap();
+                let space = dir.path().join("space");
+                let (pool, _, first) = started(&space);
+                given(&pool, &first.session, true);
+                long(&pool, &first.session, 4500);
+                end(&pool, &first.session, Outcome::Succeeded, "t1");
+                let id = first.session.session_id;
+                let before = all(&pool, id);
+                assert_eq!(archive(&pool), 3);
+                assert_eq!(all(&pool, id), before);
+            }
+
+            /// Many short messages, 250 in one write.
+            fn long(pool: &StorePool, turn: &DelegatedSession, events: u32) {
+                for start in (0..events).step_by(250) {
+                    let batch = (start..start + 250)
+                        .map(|n| {
+                            let id = format!("evt_01KD0000000000000001{n:06}");
+                            message(turn, &id, &format!("line {n}"))
+                        })
+                        .collect();
+                    say(pool, turn, batch);
+                }
+            }
+
+            #[test]
+            fn a_fork_spans_archived_and_live_history_only_while_all_of_it_can_be_read() {
+                let dir = tempfile::tempdir().unwrap();
+                let space = dir.path().join("space");
+                let (pool, task, first) = finished(&space);
+                let id = first.session.session_id;
+                let db = db(&dir);
+                let (one, two) = (after(&db, id, E1), after(&db, id, E2));
+                archive(&pool);
+                let again = run(&pool, &request(task, "again", None)).unwrap();
+                given(&pool, &again.session, true);
+                say(
+                    &pool,
+                    &again.session,
+                    vec![message(&again.session, E3, "three")],
+                );
+                end(&pool, &again.session, Outcome::Succeeded, "t2");
+                let three = after(&db, id, E3);
+                let ends = |fork: Forked, with: &str| {
+                    let told = all(&pool, fork.session_id);
+                    assert_eq!(told.last().unwrap(), with, "{told:?}");
+                    assert!(told.contains(&"one".into()));
+                    fork.session_id
+                };
+                let short = ends(fork(&pool, id, "old", one).unwrap(), "one");
+                let whole = ends(fork(&pool, id, "new", three).unwrap(), "three");
+                // A fork of the fork still reads through to the archive.
+                let nested = ends(fork(&pool, whole, "nested", two).unwrap(), "two");
+                assert_eq!(all(&pool, nested).last().unwrap(), "two");
+                // The Session itself cannot go back: its history is no longer all here.
+                let cut = block_on(pool.preview_cut(id, CutPoint::At(three))).unwrap();
+                for point in [one, three] {
+                    let back = SessionRewind {
+                        idempotency_key: format!("back {point}"),
+                        session_id: id,
+                        point: CutPoint::At(point),
+                        path_version: cut.path_version,
+                        last_seq: cut.last_seq,
+                        chat: true,
+                        code: None,
+                        with_code: false,
+                    };
+                    let e = block_on(pool.rewind_session(&StoreCaller::Host, &back)).unwrap_err();
+                    assert!(e.message.contains("archived"), "{}", e.message);
+                }
+                // Damaged, then missing, then purged: a cut in the live part is refused as well.
+                let file = files(&space).remove(0);
+                let good = fs::read(&file).unwrap();
+                let mut bad = good.clone();
+                bad[good.len() / 2] ^= 1;
+                fs::write(&file, bad).unwrap();
+                fork(&pool, id, "damaged", three).unwrap_err();
+                fs::remove_file(&file).unwrap();
+                fork(&pool, id, "missing", three).unwrap_err();
+                fs::write(&file, good).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                let last = fork(&pool, id, "whole", three).unwrap().session_id;
+                // Everybody who can read the archive is part of the purge.
+                let readers = [id, short, whole, nested, last];
+                let seal_id: String = db
+                    .query_row("SELECT seal_id FROM session_seals", [], |r| r.get(0))
+                    .unwrap();
+                erase_target(&pool, &dir, &readers, PurgeTarget::Seal { seal_id });
+                fork(&pool, id, "purged", three).unwrap_err();
+                assert!(!files(&space).contains(&file));
+                // The same request still names the Session it made.
+                fork(&pool, id, "whole", three).unwrap();
+            }
+
+            #[test]
+            fn sealed_session_reads_and_purges() {
+                let dir = tempfile::tempdir().unwrap();
+                let space = dir.path().join("space");
+                let (pool, task, first) = finished(&space);
+                let id = first.session.session_id;
+                let index = sei_store::sqlite::SearchDb::open(&pool, "UTC").unwrap();
+                let hits = |index: &sei_store::sqlite::SearchDb, word: &str| {
+                    block_on(index.flush()).unwrap();
+                    block_on(index.search(id, word, 9.try_into().unwrap())).unwrap()
+                };
+                assert!(matches!(hits(&index, "two")[..], [SearchHit::Event(_)]));
+                let one = after(&db(&dir), id, E1);
+                archive(&pool);
+                // Its last report and title are still found, and lead to the archive.
+                assert!(matches!(hits(&index, "two")[..], [SearchHit::Seal(_)]));
+                assert!(hits(&index, "one").is_empty());
+                let words = Connection::open(space.join("search.db")).unwrap();
+                let left =
+                    format!("SELECT count(*) FROM diary_fts WHERE rowid>0 AND agent_id='{id}'");
+                assert_eq!(count(&words, &left), 0);
+                drop(words);
+                let anywhere = |agent: Option<AgentId>, word: &str| {
+                    let search = sei_types::store::DiarySearch {
+                        query: word.into(),
+                        agent,
+                        from: None,
+                        to: None,
+                        limit: 9,
+                    };
+                    block_on(index.search_all(&search)).unwrap()
+                };
+                assert_eq!(anywhere(None, "two")[0].agent_id, id.to_string());
+                assert_eq!(anywhere(Some(id), "two"), anywhere(None, "two"));
+                // The report is younger than the point where this fork left.
+                let early = fork(&pool, id, "early", one).unwrap().session_id;
+                let by_early = index.search(early, "two", 9.try_into().unwrap());
+                assert!(block_on(by_early).unwrap().is_empty());
+                assert!(anywhere(Some(early), "two").is_empty());
+                drop(index);
+                for name in ["search.db", "search.db-wal", "search.db-shm"] {
+                    let _ = fs::remove_file(space.join(name));
+                }
+                let index = sei_store::sqlite::SearchDb::open(&pool, "UTC").unwrap();
+                let [SearchHit::Seal(seal_id)] = &hits(&index, "two")[..] else {
+                    panic!("built again from what is left");
+                };
+                let target = PurgeTarget::Seal {
+                    seal_id: seal_id.clone(),
+                };
+                erase_target(&pool, &dir, &[id, early], target);
+                assert!(files(&space).is_empty());
+                assert!(hits(&index, "two").is_empty());
+                assert!(all(&pool, id).is_empty());
+                let e = block_on(pool.diary_event(SliceReader::Owner, id, E2.parse().unwrap()));
+                assert!(e.unwrap_err().message.contains("purged"));
+                // The Task goes on in the same Session, and is not told what was purged.
+                let again = run(&pool, &request(task, "again", None)).unwrap();
+                assert_eq!(again.session.session_id, id);
+                let turn = &again.session;
+                let told = given(&pool, turn, true);
+                let told = texts(&told).join("\n");
+                assert!(
+                    !told.contains("two") && !told.contains("archived"),
+                    "{told}"
+                );
+                // What came after the purge reads on its own, and says that it is not all.
+                say(&pool, turn, vec![message(turn, E3, "three")]);
+                for reader in [
+                    SliceReader::Owner,
+                    SliceReader::Turn(turn.physical_session_id),
+                ] {
+                    let query = DiaryQuery {
+                        source: id,
+                        task: None,
+                        subagent_key: None,
+                        after_seq: None,
+                        before_seq: None,
+                        from_unix_seconds: None,
+                        until_unix_seconds: None,
+                        words: Vec::new(),
+                    };
+                    let page = block_on(pool.diary_slice(reader, &query, 100.try_into().unwrap()));
+                    let page = page.unwrap();
+                    assert!(page.purged && !page.more);
+                    assert_eq!(page.entries[0].text, "three");
+                }
+                let path = block_on(pool.segments(id)).unwrap();
+                let [rest] = &path[..] else {
+                    panic!("one stretch after the gap: {path:?}");
+                };
+                assert!(rest.bounds.after_stream_seq > 0);
+                let read = block_on(pool.read_page(id, rest, 0, 256.try_into().unwrap()));
+                let first = u64::try_from(read.unwrap().len()).unwrap();
+                assert_eq!(
+                    first,
+                    rest.bounds.through_stream_seq - rest.bounds.after_stream_seq
+                );
+            }
+
+            /// Copy a Space nobody has open.
+            fn copy(from: &Path, to: &Path) {
+                use std::os::unix::fs::PermissionsExt;
+                fs::create_dir_all(to).unwrap();
+                fs::set_permissions(to, fs::Permissions::from_mode(0o700)).unwrap();
+                for entry in fs::read_dir(from).unwrap() {
+                    let entry = entry.unwrap();
+                    let to = to.join(entry.file_name());
+                    if entry.path().is_dir() {
+                        copy(&entry.path(), &to);
+                    } else {
+                        fs::copy(entry.path(), to).unwrap();
+                    }
+                }
+            }
+
+            #[test]
+            #[cfg(unix)]
+            fn seal_crash_never_loses_rows() {
+                let dir = tempfile::tempdir().unwrap();
+                let (hot, cold) = (dir.path().join("space"), dir.path().join("cold"));
+                let (pool, _, first) = finished(&hot);
+                let id = first.session.session_id;
+                let before = all(&pool, id);
+                drop(pool);
+                copy(&hot, &cold);
+                let pool = StorePool::open(&cold).unwrap();
+                assert_eq!(archive(&pool), 1);
+                drop(pool);
+                let file = files(&cold).remove(0);
+                let named = |space: &Path| space.join(file.strip_prefix(&cold).unwrap());
+                let bytes = fs::read(&file).unwrap();
+                // What a crash can leave: a torn file, a whole one, one with its name, and one
+                // the database already names.
+                for at in ["torn", "written", "named", "committed"] {
+                    let space = dir.path().join(at);
+                    copy(if at == "committed" { &cold } else { &hot }, &space);
+                    let staged = space.join("blobs/seals/next");
+                    copy(&cold.join("blobs/seals"), &space.join("blobs/seals"));
+                    if !matches!(at, "named" | "committed") {
+                        fs::remove_file(named(&space)).unwrap();
+                    }
+                    let left = if at == "torn" {
+                        bytes.len() / 2
+                    } else {
+                        bytes.len()
+                    };
+                    fs::write(&staged, &bytes[..left]).unwrap();
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&staged, fs::Permissions::from_mode(0o600)).unwrap();
+                    let pool = StorePool::open(&space).unwrap();
+                    assert!(!staged.exists(), "{at}");
+                    let kept = usize::from(at == "committed");
+                    assert_eq!(files(&space).len(), kept, "{at}");
+                    assert_eq!(all(&pool, id), before, "{at}");
+                    assert_eq!(archive(&pool), 1 - kept, "{at}");
+                    assert_eq!(all(&pool, id), before, "{at}");
+                }
+            }
+
+            /// Every event's ID and digest, page by page.
+            fn pages(pool: &StorePool, id: AgentId) -> Vec<(String, String)> {
+                let mut all = Vec::new();
+                for part in block_on(pool.segments(id)).unwrap() {
+                    let mut from = 0;
+                    loop {
+                        let limit = 256.try_into().unwrap();
+                        let page = block_on(pool.read_page(id, &part, from, limit)).unwrap();
+                        let Some(last) = page.last() else { break };
+                        from = json!(last)["stream_seq"].as_u64().unwrap();
+                        all.extend(page.iter().map(|event| {
+                            let event = json!(event);
+                            let of = |name: &str| event[name].to_string();
+                            (of("id"), of("content_sha256"))
+                        }));
+                    }
+                }
+                all
+            }
+
+            /// Kill a process again and again while it archives.
+            #[test]
+            #[cfg(unix)]
+            fn killed_while_it_archives_a_space_keeps_every_event() {
+                const SPACE: &str = "SEI_TEST_ARCHIVE";
+                const NAME: &str =
+                    "handover::runs::archives::killed_while_it_archives_a_space_keeps_every_event";
+                if let Some(space) = std::env::var_os(SPACE) {
+                    archive(&StorePool::open(Path::new(&space)).unwrap());
+                    return;
+                }
+                let dir = tempfile::tempdir().unwrap();
+                let space = dir.path().join("space");
+                let (pool, _, first) = started(&space);
+                given(&pool, &first.session, true);
+                long(&pool, &first.session, 9000);
+                end(&pool, &first.session, Outcome::Succeeded, "t1");
+                let id = first.session.session_id;
+                let before = pages(&pool, id);
+                drop(pool);
+                let mut partly = 0;
+                for wait in 0.. {
+                    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", NAME])
+                        .env(SPACE, &space)
+                        .stdout(std::process::Stdio::null())
+                        .spawn()
+                        .unwrap();
+                    std::thread::sleep(Duration::from_millis(20 + 7 * wait));
+                    let done = child.try_wait().unwrap();
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    let pool = StorePool::open(&space).unwrap();
+                    let seals = count(&db(&dir), "SELECT count(*) FROM session_seals");
+                    assert_eq!(files(&space).len() as i64, seals);
+                    if seals > 0 && done.is_none() {
+                        partly += 1;
+                        assert_eq!(pages(&pool, id), before);
+                    }
+                    if done.is_some_and(|status| status.success()) {
+                        break;
+                    }
+                    assert!(wait < 400, "never finished");
+                }
+                let pool = StorePool::open(&space).unwrap();
+                assert_eq!(archive(&pool), 0);
+                assert_eq!(pages(&pool, id), before);
+                assert!(partly > 0, "every kill came too early");
             }
         }
     }

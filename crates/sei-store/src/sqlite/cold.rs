@@ -1,6 +1,7 @@
 mod pack;
 use super::{Result, StoreError, StorePool};
-use pack::{columns, import, install_payload_reader, open_pack};
+pub(super) use pack::{address, columns};
+use pack::{import, install_payload_reader, open_pack};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sei_types::id::{AgentId, EventId};
 use std::path::Path;
@@ -23,22 +24,32 @@ pub(super) enum Selection {
         before: Option<i64>,
         cursor: Option<(i64, i64)>,
     },
+    /// The whole path of the Session, for whoever may already see all of it.
+    All,
+}
+
+impl Selection {
+    /// Whether payloads stay in their pack until they are asked for.
+    fn wide(self) -> bool {
+        matches!(self, Self::Diary { .. } | Self::All)
+    }
 }
 
 #[derive(Clone, PartialEq)]
-struct Seal {
-    owner: String,
-    segment: i64,
-    first: i64,
-    last: i64,
-    end: i64,
-    events: i64,
-    steps: i64,
-    signals: i64,
-    key: String,
-    len: u64,
-    hash: String,
-    max_version: i64,
+pub(super) struct Seal {
+    pub owner: String,
+    pub segment: i64,
+    pub first: i64,
+    pub last: i64,
+    /// The last position in the segment.
+    pub end: i64,
+    pub events: i64,
+    pub steps: i64,
+    pub signals: i64,
+    pub key: String,
+    pub len: u64,
+    pub hash: String,
+    pub max_version: i64,
 }
 
 fn catalog(tx: &Transaction<'_>, agent: AgentId, selection: Selection) -> Result<Vec<Seal>> {
@@ -77,13 +88,14 @@ fn catalog(tx: &Transaction<'_>, agent: AgentId, selection: Selection) -> Result
             }
             (
                 Some(segment),
-                cursor.max(1),
+                // An archive that ends at the cursor holds nothing of the page.
+                cursor + 1,
                 end.min(cursor.saturating_add(i64::from(limit))),
                 None,
                 Some(end),
             )
         }
-        Selection::Diary { .. } => (None, 1, i64::MAX, None, None),
+        Selection::Diary { .. } | Selection::All => (None, 1, i64::MAX, None, None),
         Selection::Event(id) => {
             let position = tx.query_row("SELECT e.segment_id,e.stream_seq,e.seq FROM main.agent_events e JOIN agents a ON a.id=e.agent_id
                 WHERE a.id=? AND a.deleted_at IS NULL AND e.id=?", (&agent,id.to_string()), |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
@@ -149,7 +161,7 @@ fn catalog(tx: &Transaction<'_>, agent: AgentId, selection: Selection) -> Result
                     && (last >= seal.first || end > seal.end.saturating_sub(seal.events))
             });
         if purged && malformed {
-            return Err(StoreError::Forbidden);
+            return Err(StoreError::Purged);
         }
         if malformed {
             return Err(StoreError::CorruptSeal);
@@ -175,7 +187,7 @@ fn catalog(tx: &Transaction<'_>, agent: AgentId, selection: Selection) -> Result
             continue;
         }
         if purged {
-            return Err(StoreError::Forbidden);
+            return Err(StoreError::Purged);
         }
         if !supported {
             return Err(StoreError::CorruptSeal);
@@ -276,7 +288,7 @@ fn hot_positions(
             Ok(q.query_map((agent.to_string(), id.to_string()), collect)?
                 .collect::<rusqlite::Result<_>>()?)
         }
-        Selection::Diary { .. } => Ok(Vec::new()),
+        Selection::Diary { .. } | Selection::All => Ok(Vec::new()),
     }
 }
 
@@ -305,10 +317,7 @@ fn deliver<'db, T>(
         if catalog(&tx, agent, selection)? != seals {
             return Err(StoreError::Conflict);
         }
-        if !overlapped
-            && !matches!(selection, Selection::Diary { .. })
-            && positions == hot_positions(&tx, agent, selection)?
-        {
+        if !overlapped && !selection.wide() && positions == hot_positions(&tx, agent, selection)? {
             let mut identical = true;
             for seal in seals {
                 if has_duplicates(&tx, seal)? {
@@ -352,6 +361,26 @@ pub(super) fn read<T>(
     })
 }
 
+/// The archive as a reader takes it, after every check a reader makes.
+pub(super) fn open_verified(pool: &StorePool, seal: &Seal) -> Result<Connection> {
+    let home = pool.path.parent().ok_or(StoreError::ForeignDatabase)?;
+    let db = super::migrate::read_only(&pool.path)?;
+    let stage = db.unchecked_transaction()?;
+    let names = columns(&stage, "timeline_events")?.join(",");
+    stage_tables(&stage, &names)?;
+    let pack = open_pack(home, seal)?;
+    import(&stage, &pack, seal, Selection::All, 0)?;
+    Ok(pack)
+}
+
+fn stage_tables(stage: &Transaction<'_>, names: &str) -> Result<()> {
+    Ok(stage.execute_batch(&format!("CREATE TEMP TABLE cold_positions(seq INTEGER PRIMARY KEY,id TEXT UNIQUE,segment_id INTEGER,stream_seq INTEGER,UNIQUE(segment_id,stream_seq));
+            CREATE TEMP TABLE cold_rows({names},archive);
+            CREATE UNIQUE INDEX temp.cold_seq ON cold_rows(seq);
+            CREATE UNIQUE INDEX temp.cold_id ON cold_rows(id);
+            CREATE UNIQUE INDEX temp.cold_position ON cold_rows(segment_id,stream_seq);"))?)
+}
+
 fn read_archives<T>(
     path: &Path,
     agent: AgentId,
@@ -378,11 +407,7 @@ fn read_archives<T>(
     projection[i]="CASE WHEN archive IS NULL THEN payload_json ELSE sei_pack_payload(archive,payload_json) END AS payload_json".into();
     let projection = projection.join(",");
     let failure = install_payload_reader(&db, home, seals)?;
-    stage.execute_batch(&format!("CREATE TEMP TABLE cold_positions(seq INTEGER PRIMARY KEY,id TEXT UNIQUE,segment_id INTEGER,stream_seq INTEGER,UNIQUE(segment_id,stream_seq));
-            CREATE TEMP TABLE cold_rows({names},archive);
-            CREATE UNIQUE INDEX temp.cold_seq ON cold_rows(seq);
-            CREATE UNIQUE INDEX temp.cold_id ON cold_rows(id);
-            CREATE UNIQUE INDEX temp.cold_position ON cold_rows(segment_id,stream_seq);"))?;
+    stage_tables(&stage, &names)?;
     let imported = seals.iter().enumerate().try_for_each(|(index, seal)| {
         let pack = open_pack(home, seal)?;
         import(&stage, &pack, seal, selection, index).map_err(|e| match e {
@@ -487,7 +512,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             read_then("UPDATE session_seals SET title='',purged_at='now'"),
-            Err(StoreError::Forbidden)
+            Err(StoreError::Purged)
         ));
     }
 }

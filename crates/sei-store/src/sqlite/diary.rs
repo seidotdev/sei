@@ -32,13 +32,32 @@ pub(super) enum Reader {
 pub(super) fn slice(
     pool: &StorePool,
     reader: SliceReader,
-    query: DiaryQuery,
+    mut query: DiaryQuery,
     limit: NonZeroU32,
 ) -> Result<DiarySlice> {
+    // It goes back to the newest archive that was purged.
+    let purged: Option<i64> = pool.read(|db| {
+        let tx = db.unchecked_transaction()?;
+        let (_, reset) = scope(&tx, Reader::Slice(reader), query.source, query.task)?;
+        Ok(tx.query_row(
+            "SELECT max(s.last_seq) FROM agents a JOIN segment_paths p ON p.segment_id=a.head_segment_id
+             JOIN session_seals s ON s.segment_id=p.member_id
+             WHERE a.id=?1 AND s.purged_at IS NOT NULL AND s.last_seq>?2 AND (?3 IS NULL OR s.first_seq<?3)
+               AND (p.end_seq IS NULL OR p.end_seq>s.last_stream_seq-s.event_count)",
+            (
+                query.source.to_string(),
+                reset.max(query.after_seq.unwrap_or(0)),
+                query.before_seq,
+            ),
+            |r| r.get(0),
+        )?)
+    })?;
+    query.after_seq = query.after_seq.max(purged);
     let page = read(pool, Reader::Slice(reader), query, None, limit)?;
     Ok(DiarySlice {
         entries: page.entries,
         more: page.earlier.is_some(),
+        purged: purged.is_some(),
     })
 }
 

@@ -376,6 +376,7 @@ fn apply_fresh(
                 child_id,
                 from_segment_id,
                 through_stream_seq,
+                segment::Archives::Unread,
             )?),
             StorageWrite::ArchiveWorkspace { workspace_id } => {
                 super::repos::workspace::archive(tx, workspace_id)?

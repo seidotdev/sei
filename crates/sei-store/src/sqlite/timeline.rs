@@ -87,13 +87,12 @@ pub(super) fn visible_segments(
     db: &rusqlite::Connection,
     agent: AgentId,
 ) -> Result<Vec<FrozenSegment>> {
-    let mut query = db.prepare_cached(
-        "SELECT a.path_version, p.member_id, coalesce(p.end_seq,
-                    max(coalesce((SELECT max(stream_seq) FROM timeline_events WHERE segment_id=p.member_id),0),
-                        coalesce((SELECT max(last_stream_seq) FROM session_seals WHERE segment_id=p.member_id),0)))
+    let mut query = db.prepare_cached(&format!(
+        "SELECT a.path_version, p.member_id, coalesce(p.end_seq,{})
                  FROM agents a JOIN segment_paths p ON p.segment_id=a.head_segment_id
                  WHERE a.id=? AND a.deleted_at IS NULL ORDER BY p.member_id",
-    )?;
+        super::seal::end_of("p.member_id")
+    ))?;
     let rows = query.query_and_then([agent.to_string()], |row| {
         Ok(FrozenSegment {
             agent_id: agent,
@@ -108,6 +107,41 @@ pub(super) fn visible_segments(
         })
     })?;
     rows.collect()
+}
+
+/// The same, in stretches that leave out what was purged as a whole archive. A stretch that does
+/// not start at the beginning of its segment follows such a gap, and may be empty.
+fn readable_segments(db: &rusqlite::Connection, agent: AgentId) -> Result<Vec<FrozenSegment>> {
+    let mut purged = db.prepare_cached(
+        "SELECT last_stream_seq-event_count,last_stream_seq FROM session_seals
+         WHERE segment_id=?1 AND purged_at IS NOT NULL AND last_stream_seq-event_count<?2
+         ORDER BY last_stream_seq",
+    )?;
+    let mut all = Vec::new();
+    for whole in visible_segments(db, agent)? {
+        let ReadSegment {
+            segment_id,
+            through_stream_seq: end,
+            ..
+        } = whole.bounds;
+        let mut stretch = |after, through| {
+            let mut part = whole.clone();
+            part.bounds.after_stream_seq = after;
+            part.bounds.through_stream_seq = through;
+            all.push(part);
+        };
+        let mut from = 0;
+        let mut gaps = purged.query((segment_id as i64, end as i64))?;
+        while let Some(gap) = gaps.next()? {
+            let (before, last) = (gap.get::<_, i64>(0)? as u64, gap.get::<_, i64>(1)? as u64);
+            if before > from {
+                stretch(from, before);
+            }
+            from = last.min(end);
+        }
+        stretch(from, end);
+    }
+    Ok(all)
 }
 
 impl TimelineStore for StorePool {
@@ -153,7 +187,7 @@ impl TimelineStore for StorePool {
 
     async fn segments(&self, agent: AgentId) -> StoreResult<Vec<FrozenSegment>> {
         let pool = self.clone();
-        blocking::unblock(move || pool.read(|db| visible_segments(db, agent)))
+        blocking::unblock(move || pool.read(|db| readable_segments(db, agent)))
             .await
             .map_err(Into::into)
     }
@@ -209,8 +243,8 @@ fn page_rows(
         let complete: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM timeline_events WHERE segment_id=?1 AND stream_seq=?2
                      AND batch_end_stream_seq=stream_seq) OR EXISTS(SELECT 1 FROM session_seals
-                     WHERE segment_id=?1 AND last_stream_seq=?2 AND ?2=?3)",
-            (id, bound, end),
+                     WHERE segment_id=?1 AND last_stream_seq=?2)",
+            (id, bound),
             |r| r.get(0),
         )?;
         if !complete {

@@ -329,6 +329,8 @@ pub struct DiarySlice {
     pub entries: Vec<DiaryEntry>,
     /// There are older ones: read on before the last `seq`.
     pub more: bool,
+    /// What came right before all of these was archived and then purged.
+    pub purged: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -414,6 +416,7 @@ pub struct DiarySearch {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DiaryMatch {
     pub agent_id: String,
+    /// Or the ID of an archived stretch, which is found by its title and last report.
     pub event_id: String,
     pub seq: i64,
     pub date: Option<String>,

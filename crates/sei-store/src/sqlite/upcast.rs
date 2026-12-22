@@ -2,12 +2,32 @@ use super::{Result, StoreError};
 use rusqlite::{Connection, Row, types::ValueRef};
 use sei_types::{
     id::AgentId,
-    schema::{HANDOFF_PROOF_VERSION, ReadEvent, supports_event_version},
+    schema::{
+        HANDOFF_PROOF_VERSION, ReadEvent, SUPPORTED_MAX_SCHEMA_VERSION, supports_event_version,
+    },
 };
 use serde_json::{Map, Value};
 
+/// Archived history can be followed by new events once its Session is open again, but not by those
+/// of a Sei that does not know what is in it.
+fn require_open(db: &Connection, agent: AgentId) -> Result<()> {
+    let agent = agent.to_string();
+    super::seal::not_archived(db, &agent)?;
+    let newer = db
+        .prepare_cached(
+            "SELECT 1 FROM agents a JOIN segment_paths p ON p.segment_id=a.head_segment_id
+             JOIN session_seals s ON s.segment_id=p.member_id
+             WHERE a.id=? AND (p.end_seq IS NULL OR p.end_seq>0) AND s.max_schema_version>? LIMIT 1",
+        )?
+        .exists((agent, SUPPORTED_MAX_SCHEMA_VERSION))?;
+    if newer {
+        return Err(StoreError::NewerSchema);
+    }
+    Ok(())
+}
+
 pub(super) fn require_writable(db: &Connection, agent: AgentId) -> Result<()> {
-    super::segment::require_hot_history(db, agent)?;
+    require_open(db, agent)?;
     let mut kinds = db
         .prepare_cached("SELECT DISTINCT kind,schema_version FROM agent_events WHERE agent_id=?")?;
     let mut rows = kinds.query([agent.to_string()])?;
@@ -23,9 +43,10 @@ pub(super) fn require_writable(db: &Connection, agent: AgentId) -> Result<()> {
 /// Cache only contiguous, immutable positions. A rollback also rolls back the checked prefix.
 /// Each fork checks its own visible upper bound, including a cut before an unknown event.
 pub(super) fn fence_writer(tx: &rusqlite::Transaction<'_>, agent: AgentId) -> Result<()> {
-    super::segment::require_hot_history(tx, agent)?;
+    require_open(tx, agent)?;
     let mut path = tx.prepare_cached("SELECT p.member_id,coalesce(p.end_seq,
-        (SELECT max(stream_seq) FROM timeline_events WHERE segment_id=p.member_id),0),coalesce(c.through_seq,0)
+        (SELECT max(stream_seq) FROM timeline_events WHERE segment_id=p.member_id),0),max(coalesce(c.through_seq,0),
+        coalesce((SELECT max(last_stream_seq) FROM session_seals WHERE segment_id=p.member_id),0))
         FROM agents a JOIN segment_paths p ON p.segment_id=a.head_segment_id
         LEFT JOIN temp.checked_prefix c ON c.segment_id=p.member_id WHERE a.id=?")?;
     let mut bounds = path.query([agent.to_string()])?;

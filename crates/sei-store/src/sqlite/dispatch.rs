@@ -368,9 +368,11 @@ const RESOLVED: &str = concat!(
     AND s.subagent_key IS NULL AND sei_resolved_turn(s.payload_json,s.content_sha256))"
 );
 
+/// Nothing is archived while an input is open, so one that went into an archive is settled.
 fn unconfirmed_queue(scope: &str) -> String {
     format!("EXISTS(SELECT 1 FROM agent_queue_items q LEFT JOIN timeline_events e ON e.id=q.input_event_id
         WHERE {scope} AND q.status='dispatched' AND q.urgency='queued' AND q.input_event_id IS NOT NULL
+          AND NOT (e.id IS NULL AND EXISTS(SELECT 1 FROM session_seals l WHERE l.agent_id=q.agent_id AND l.sealed_at>=q.updated_at))
           AND (e.id IS NULL OR NOT EXISTS (SELECT 1 FROM timeline_events intent WHERE intent.segment_id=e.segment_id
               AND intent.stream_seq=e.batch_end_stream_seq AND intent.causation_event_id=e.id
               AND intent.kind='execution.observed' AND intent.schema_version=3) OR (({UNCONFIRMED_INPUT}) AND NOT {RESOLVED})))")
