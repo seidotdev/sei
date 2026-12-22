@@ -567,6 +567,75 @@ mod queue {
     }
 
     #[test]
+    fn a_waiting_input_becomes_guidance_for_this_turn_and_task_only_and_is_sent_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let space = dir.path().join("space");
+        let (pool, turn) = open(&space);
+        let db = Connection::open(space.join("sei.db")).unwrap();
+        let steer = |item, turn: &DelegatedSession| {
+            block_on(pool.steer(item, Some(turn.physical_session_id))).map_err(|e| e.code)
+        };
+        let sender = |item: QueueItemId| -> (i64, u32, String) {
+            db.query_row(
+                "SELECT position,origin_local_uid,channel FROM agent_queue_items WHERE id=?",
+                [item.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        let [a, b, c] = ["a", "b", "c"].map(|key| send(&pool, &turn, key, key));
+        let before = sender(b);
+        let steered = steer(b, &turn).unwrap();
+        assert_eq!((steered.queue_item_id, steered.status), (b, Pending));
+        assert_eq!(sender(b), before, "still the same input of the same sender");
+        assert_eq!(
+            steer(b, &turn).unwrap(),
+            steered,
+            "asking again is harmless"
+        );
+        assert_eq!(
+            send(&pool, &turn, "b", "b"),
+            b,
+            "its receipt still names it"
+        );
+        assert_eq!(
+            block_on(pool.take_steer(&turn)).unwrap().unwrap().content,
+            "b"
+        );
+        assert_eq!(steer(b, &turn).unwrap().status, Dispatched);
+        assert_eq!(block_on(pool.take_steer(&turn)).unwrap(), None);
+
+        block_on(pool.recall(c)).unwrap();
+        assert_eq!(steer(c, &turn), Err(ErrorCode::Conflict), "taken back");
+        end(&pool, &turn, Outcome::Succeeded, Some("u1"));
+        assert_eq!(steer(a, &turn), Err(ErrorCode::Conflict), "no turn runs");
+        let (second, text) = next(&pool, &turn).unwrap();
+        assert_eq!(text, "a", "it was not lost, and b does not come back");
+        assert_eq!(
+            steer(a, &second),
+            Err(ErrorCode::Conflict),
+            "it has a turn of its own"
+        );
+        // For another Task than the one the Session works on now.
+        let d = send(&pool, &turn, "d", "d");
+        assert_eq!(
+            steer(d, &turn),
+            Err(ErrorCode::Conflict),
+            "the turn is over"
+        );
+        db.execute_batch(&format!(
+            "INSERT INTO work_items(id,kind,origin_role,title,active_agent_id,created_at,updated_at) VALUES
+               ('wrk_01KD0000000000000000000001','task','owner','Old',NULL,'now','now'),
+               ('wrk_01KD0000000000000000000002','task','owner','New','{}','now','now');
+             UPDATE agent_queue_items SET target_task_id='wrk_01KD0000000000000000000001' WHERE id='{d}'",
+            turn.session_id
+        ))
+        .unwrap();
+        assert_eq!(steer(d, &second), Err(ErrorCode::Conflict));
+        assert_eq!(status(&pool, d), Pending);
+    }
+
+    #[test]
     fn guidance_lost_with_its_daemon_stays_unknown_and_is_not_confirmed_with_the_turn() {
         let dir = tempfile::tempdir().unwrap();
         let space = dir.path().join("space");

@@ -3,7 +3,7 @@
 use super::*;
 use sei_store::QueueStore;
 use sei_types::{
-    id::QueueItemId,
+    id::{PhysicalSessionId, QueueItemId},
     schema::{QueueItemStatus, QueueItemUrgency},
     store::{InputOrigin, QueueEntry, QueueInput, SteerState},
 };
@@ -112,14 +112,10 @@ pub(super) async fn send(
         }
         Some(_) => return Err(invalid("urgency is queued or steer")),
     };
-    let turn = match (&params["turn"], steer) {
-        (Value::Null, _) => None,
-        (turn, true) => Some(
-            (turn.as_str().and_then(|id| id.parse().ok()))
-                .ok_or_else(|| invalid("turn must be a full turn ID"))?,
-        ),
-        (_, false) => return Err(invalid("only guidance is for one turn")),
-    };
+    let turn = turn_id(params)?;
+    if turn.is_some() && !steer {
+        return Err(invalid("only guidance is for one turn"));
+    }
     let content = params["content"].as_str().unwrap_or_default().trim();
     let summary = resolve(shared, params["target"].as_str().unwrap_or_default()).await?;
     let session = summary.session_id;
@@ -250,6 +246,29 @@ pub(super) async fn reorder(shared: &Shared, params: &Value) -> Result<Value, Se
     })
 }
 
+/// Give an input that still waits to the running turn. If that cannot be done it goes on waiting.
+pub(super) async fn steer(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let entry = item(shared, params, None).await?;
+    let session = resolve(shared, &entry.session_id.to_string()).await?;
+    if session.provider != "codex" {
+        return Err(error(
+            ErrorCode::Conflict,
+            "this harness takes no input during a turn; the input still waits for its own",
+        ));
+    }
+    let steered = shared.store.steer(entry.queue_item_id, turn_id(params)?);
+    let entry = steered.await.map_err(|e| match e.code {
+        ErrorCode::Conflict => error(
+            ErrorCode::Conflict,
+            "nothing changed: that turn is over, or the input is paused, taken back or already sent",
+        ),
+        _ => e,
+    })?;
+    nudge(shared, entry.session_id);
+    shared.queues.send_replace(());
+    Ok(json!(entry))
+}
+
 /// Let paused inputs go on, or take them all back with `discard`. `reviewed` names the input
 /// whose outcome was unknown and that the user has checked; nothing goes past it otherwise.
 pub(super) async fn resume(shared: &Arc<Shared>, params: &Value) -> Result<Value, SeiError> {
@@ -296,6 +315,16 @@ pub(super) async fn resume(shared: &Arc<Shared>, params: &Value) -> Result<Value
 async fn session(shared: &Shared, params: &Value) -> Result<AgentId, SeiError> {
     let target = params["target"].as_str().unwrap_or_default();
     Ok(resolve(shared, target).await?.session_id)
+}
+
+fn turn_id(params: &Value) -> Result<Option<PhysicalSessionId>, SeiError> {
+    let turn = &params["turn"];
+    if turn.is_null() {
+        return Ok(None);
+    }
+    let id = turn.as_str().and_then(|id| id.parse().ok());
+    id.map(Some)
+        .ok_or_else(|| error(ErrorCode::InvalidParams, "turn must be a full turn ID"))
 }
 
 fn item_id(id: &Value) -> Result<QueueItemId, SeiError> {

@@ -222,6 +222,14 @@ enum Queue {
     },
     /// Put a waiting input first.
     Jump { item: String },
+    /// Add a waiting input to the turn that runs now, without stopping it. It is still the
+    /// same input. Where that is not possible, it goes on waiting.
+    Steer {
+        item: String,
+        /// This turn only, as shown by `sei session status`.
+        #[arg(long, value_name = "TURN-ID")]
+        turn: Option<String>,
+    },
     /// Let paused inputs go on after a stop, a failure or a lost turn.
     Resume {
         target: String,
@@ -768,6 +776,11 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             Queue::Jump { item } => (
                 "agent.queue_move",
                 json!({ "queue_item_id": item, "first": true }),
+                None,
+            ),
+            Queue::Steer { item, turn } => (
+                "agent.steer",
+                json!({ "queue_item_id": item, "turn": turn }),
                 None,
             ),
             Queue::Resume {

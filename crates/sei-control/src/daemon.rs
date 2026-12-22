@@ -940,6 +940,7 @@ async fn handle(
         "agent.queue_list" => queue::list(shared, params).await,
         "agent.queue_recall" => queue::recall(shared, params).await,
         "agent.queue_move" => queue::reorder(shared, params).await,
+        "agent.steer" => queue::steer(shared, params).await,
         "agent.queue_resume" => queue::resume(shared, params).await,
         // Only a full ID stops work; a name could match the wrong Session.
         "session.stop" => {

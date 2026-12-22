@@ -55,14 +55,7 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
     }
     let agent = input.session_id.to_string();
     check_open(tx, &agent)?;
-    let running: Option<String> = tx
-        .query_row(
-            "SELECT p.id FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
-             WHERE a.id=? AND a.status='running' AND p.status='delivering'",
-            [&agent],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let running = running(tx, &agent)?;
     // It was meant for another turn, and possibly for another Task.
     if (input.turn).is_some_and(|turn| running != Some(turn.to_string())) {
         return Err(StoreError::Fenced);
@@ -95,6 +88,18 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
         &json!({ "queue_item_id": id }),
     )?;
     entry(tx, id)
+}
+
+/// The turn the Session runs now, by its vendor session.
+fn running(tx: &Transaction<'_>, agent: &str) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT p.id FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
+             WHERE a.id=? AND a.status='running' AND p.status='delivering'",
+            [agent],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 /// A Session whose vendor thread is lost can only go on after an explicit rebuild.
@@ -198,6 +203,40 @@ fn host_event(
         content,
         occurred_at: jiff::Timestamp::now().to_string(),
     }
+}
+
+fn steer(
+    tx: &Transaction<'_>,
+    item: QueueItemId,
+    turn: Option<PhysicalSessionId>,
+) -> Result<QueueEntry> {
+    let found = entry(tx, item)?;
+    let agent = found.session_id.to_string();
+    let running = running(tx, &agent)?.ok_or(StoreError::Fenced)?;
+    if turn.is_some_and(|turn| turn.to_string() != running) {
+        return Err(StoreError::Fenced);
+    }
+    // Asked for again: it waits for this turn already, or went to it.
+    if found.urgency == QueueItemUrgency::Steer
+        && (found.status == QueueItemStatus::Pending
+            || found.physical_session_id.map(|id| id.to_string()) == Some(running))
+    {
+        return Ok(found);
+    }
+    let changed = tx.execute(
+        &format!(
+            "UPDATE agent_queue_items SET urgency='steer',updated_at={NOW},
+               target_task_id=(SELECT id FROM work_items WHERE active_agent_id=?2)
+             WHERE id=?1 AND status='pending' AND urgency='queued' AND input_event_id IS NULL
+               AND model_config_json IS NULL AND provider_switch_json IS NULL AND (target_task_id IS NULL
+                 OR target_task_id=(SELECT id FROM work_items WHERE active_agent_id=?2))"
+        ),
+        (item.to_string(), &agent),
+    )?;
+    if changed != 1 {
+        return Err(StoreError::Conflict);
+    }
+    entry(tx, item)
 }
 
 fn take_steer(
@@ -749,6 +788,14 @@ impl QueueStore for StorePool {
 
     async fn dispatch(&self, item: QueueItemId) -> StoreResult<Option<(DelegatedSession, String)>> {
         self.queued(move |tx| dispatch(tx, item)).await
+    }
+
+    async fn steer(
+        &self,
+        item: QueueItemId,
+        turn: Option<PhysicalSessionId>,
+    ) -> StoreResult<QueueEntry> {
+        self.queued(move |tx| steer(tx, item, turn)).await
     }
 
     async fn take_steer(&self, turn: &DelegatedSession) -> StoreResult<Option<Steer>> {

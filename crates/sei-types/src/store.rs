@@ -875,6 +875,13 @@ pub trait QueueStore {
     ) -> StoreResult<Option<(DelegatedSession, String)>>;
     /// Sessions with an input waiting.
     async fn waiting(&self) -> StoreResult<Vec<AgentId>>;
+    /// Make an input that still waits guidance for the running turn, and for `turn` only when
+    /// it is given. It stays the same item: its ID, text, sender and place do not change.
+    async fn steer(
+        &self,
+        item: crate::id::QueueItemId,
+        turn: Option<crate::id::PhysicalSessionId>,
+    ) -> StoreResult<QueueEntry>;
     /// Commit the next guidance for exactly this running turn and hand it out once. `None`
     /// when there is none or it must wait, such as behind an open approval.
     async fn take_steer(&self, turn: &DelegatedSession) -> StoreResult<Option<Steer>>;

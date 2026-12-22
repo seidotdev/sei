@@ -1572,7 +1572,7 @@ fn services_stop_when_their_daemon_is_killed_even_after_their_leader_left() {
             .stdout
             .is_empty()
     };
-    assert!(service());
+    wait_for("the service to start", service);
 
     // The daemon dies without stopping anything.
     let space_home = dir.path().join("space").canonicalize().unwrap();
@@ -2197,6 +2197,10 @@ fn bg_shell_and_live_grandchildren_keep_session_pending_until_settled() {
 
     // Its end and what the harness then said on its own are both in the history.
     fs::write(log.with_extension("log.go"), "").unwrap();
+    // It is also idle for a moment between the command's end and that reply.
+    wait_for("the harness to answer that", || {
+        sent(&log).contains(&"answered".to_owned())
+    });
     wait_for("the background command to settle", || state() == "idle");
     sei(dir.path(), "edit", &["stop", session]);
     let (_, _, events) = session_stream(dir.path(), 0);
@@ -2690,6 +2694,18 @@ fn guidance_joins_the_running_turn_during_a_tool_and_each_step_of_its_way_is_tol
     assert_eq!(code, 1, "{said}");
     assert!(said.contains("that turn is over"), "{said}");
 
+    // An input that waits already can join too, as the same input, and only this turn.
+    let extra = queued(dir.path(), &id, "and the docs");
+    let (code, _, said) = session(dir.path(), &["queue", "steer", &extra, "--turn", other]);
+    assert_eq!(code, 1, "{said}");
+    assert!(line_of(dir.path(), &id, &extra).contains("pending"));
+    let (code, out, said) = session(dir.path(), &["queue", "steer", &extra, "--turn", &turn]);
+    assert_eq!(code, 0, "{said}");
+    assert!(out.contains(&extra), "{out}");
+    wait_for("the harness to accept that as well", || {
+        line_of(dir.path(), &id, &extra).contains("handed over")
+    });
+
     fs::write(log.with_extension("log.go"), "").unwrap();
     assert!(waiter.wait().unwrap().success());
     let wait = ["queue", "list", &id, "--item", &later, "--wait"];
@@ -2704,7 +2720,10 @@ fn guidance_joins_the_running_turn_during_a_tool_and_each_step_of_its_way_is_tol
         .into_iter()
         .filter(|l| l.starts_with("steer:"))
         .collect();
-    assert_eq!(steers, ["steer:u1:keep [REDACTED] heron-41"]);
+    assert_eq!(
+        steers,
+        ["steer:u1:keep [REDACTED] heron-41", "steer:u1:and the docs"]
+    );
 }
 
 #[test]
@@ -2778,5 +2797,8 @@ fn a_harness_that_takes_no_input_during_a_turn_gets_guidance_as_its_next_turn() 
         line.contains("pending") && line.contains("not sent"),
         "{line}"
     );
+    let (code, _, said) = session(dir.path(), &["queue", "steer", &item]);
+    assert!(code == 1 && said.contains("still waits"), "{said}");
+    assert_eq!(line_of(dir.path(), &id, &item), line, "nothing changed");
     assert_eq!(prompts(), 1);
 }

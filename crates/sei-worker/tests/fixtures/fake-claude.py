@@ -91,6 +91,7 @@ def leave(prompt):
         time.sleep(0.2)
         say("msg_own", "the watch finished")
         end(origin={"kind": "task-notification"})
+        record(".sent", "answered")
     threading.Thread(target=later, daemon=True).start()
 
 def retry(prompt):
