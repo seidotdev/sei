@@ -562,3 +562,47 @@ fn a_run_waits_for_a_task_it_was_given_since_and_goes_on_once_that_is_accepted()
     let out = say(&["board"]);
     assert!(text(&out.stdout).contains("task  rejected"));
 }
+
+#[test]
+fn a_task_is_cancelled_with_its_parts_whether_they_run_rest_or_never_started() {
+    let (dir, project, log, _up) = ready();
+    let dir = dir.path();
+    let whole = create(dir, &project, &["Whole"]);
+    let works = create(dir, &project, &["--parent", &whole, "Works fake:hang"]);
+    let never = create(dir, &project, &["--parent", &whole, "Never"]);
+    let limit =
+        r#"fake:error {"message":"no","codexErrorInfo":"usageLimitExceeded","resetsIn":3600}"#;
+    let rests = ["--parent", &whole, "--objective", limit, "Rests"];
+    let rests = create(dir, &project, &rests);
+    assert_eq!(run(dir, &rests, &[]).0, 1);
+    assert_eq!(ended(dir, &rests), ["running"]);
+    let _ = fs::remove_file(log.with_extension("log.pids"));
+    let (code, result, said) = run(dir, &works, &["--no-wait"]);
+    assert_eq!(code, 0, "{said}");
+    let id = result["session"]["session_id"].as_str().unwrap();
+    wait_for("the part to be at work", || {
+        log.with_extension("log.pids").exists()
+    });
+    let after = ["session", "send", id, "and then this"];
+    assert!(sei(dir, "hang", &after).status.success());
+    let (code, done, said) = tasks(dir, &["cancel", &whole]);
+    assert_eq!(code, 0, "{said}");
+    assert!(done["unconfirmed"].is_null(), "{done}");
+    // When it says so, it is so.
+    assert_eq!(ended(dir, &works), ["cancelled"]);
+    assert_eq!(ended(dir, &rests), ["cancelled"]);
+    let out = sei(dir, "hang", &["tasks", "board", "--json"]);
+    let items: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    let state = |id: &str| items.iter().find(|i| i["id"] == id).unwrap()["lifecycle"].clone();
+    for id in [&whole, &works, &rests, &never] {
+        assert_eq!(state(id), "archived");
+    }
+    // What waited in its Session is not sent.
+    assert!(!sent(&log).iter().any(|told| told.contains("and then this")));
+    let out = sei(dir, "hang", &["session", "queue", "list", id]);
+    assert!(
+        text(&out.stdout).contains("paused"),
+        "{}",
+        text(&out.stdout)
+    );
+}

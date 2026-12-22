@@ -1,6 +1,6 @@
 //! Sessions a project's coordinator delegates a turn to.
 use super::{
-    Result, StoreError, StorePool, authorization, group_commit, handoff,
+    Result, StoreError, StorePool, authorization, duties, group_commit, handoff,
     project::{NOW, new_id},
     steps,
 };
@@ -824,7 +824,7 @@ fn settle(
             session.to_string(),
         ),
     )?;
-    Ok(())
+    duties::let_go(tx, &session.to_string())
 }
 
 /// What the vendor's thread holds word for word now that it confirmed `turn`: the positions

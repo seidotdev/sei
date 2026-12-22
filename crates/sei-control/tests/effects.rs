@@ -1,6 +1,9 @@
 //! Actions towards the outside, against a receiver on this machine that keeps all it is told to
 //! do. A process of its own does each and is killed on the way.
-use sei_control::effects::{Remote, carry_out, reconcile};
+use sei_control::{
+    cancel,
+    effects::{Remote, carry_out, reconcile},
+};
 use sei_store::{EffectStore, ProjectStore, TaskStore, WorkspaceStore, sqlite::StorePool};
 use sei_types::{
     id::AgentId,
@@ -169,6 +172,7 @@ async fn fixture(space: &Path) -> (StorePool, AgentId, EffectIntent) {
         fresh_context: None,
         reviewed: false,
         retry: None,
+        batch: None,
         launch: json!({}),
     };
     let run = store.run_task(host, &run).await.unwrap();
@@ -360,4 +364,33 @@ async fn reconcile_on_restart_after_send_or_revocation() {
             assert_eq!(due, usize::from(since != "cancelled"), "{case}");
         }
     }
+}
+
+/// A turn that does not end is told to a person as such, and never taken for one that did.
+#[tokio::test]
+async fn what_does_not_stop_in_time_is_reported_and_stays_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, agent, intent) = fixture(&dir.path().join("space")).await;
+    let task = intent.task_id.unwrap();
+    let turn = store.open_step(agent).await.unwrap().0;
+    store.claim_step(&turn, "d").await.unwrap();
+    let cancel = sei_types::store::WorkItemChange::Cancel;
+    (store
+        .change_work_item(&StoreCaller::Host, "c", task, &cancel)
+        .await)
+        .unwrap();
+    let told = std::cell::Cell::new(0);
+    let limit = Duration::from_millis(200);
+    let left = cancel::tree(&store, task, limit, |session| {
+        assert_eq!(session, agent);
+        told.set(told.get() + 1);
+    });
+    let left = left.await.unwrap();
+    assert_eq!(left, [json!({ "work_item_id": task, "session_id": agent })]);
+    assert!(told.get() > 1);
+    let view = store.work_items(Some(task)).await.unwrap().remove(0);
+    assert_eq!(
+        (view.lifecycle.as_str(), view.runs[0].outcome.as_deref()),
+        ("open", None)
+    );
 }

@@ -165,7 +165,7 @@ A rollback is refused while any session's turn is running in the same checkout, 
 | `sei tasks update <goal-id> [--max-open <N>] [--max-drafts <N>]` | Set how many Tasks of a Goal may be open at once, and how many drafts may wait for you: 5 of each at first. Only Tasks that are not part of another count, paused and waiting ones too, until they are completed or cancelled |
 | `sei tasks approve <task-id>` | Let a draft become an open Task. When it would take the last place that something it waits for needs, and nothing else could make room, it stays a draft and the command names what to approve first |
 | `sei tasks complete <task-id>` | Accept what a Task delivered. A successful run alone does not do this. Its parts and what it depends on have to be completed first. Runs that waited for it go on by themselves |
-| `sei tasks cancel <task-id>` | Give a Task up; stop its run and cancel its open parts first. Its history stays. A Task that depends on it does not go on until you change the plan |
+| `sei tasks cancel <task-id>` | Give a Task up with all of its open parts. Nothing new starts in them, and Sei stops the turns that run. Their history stays, and what waits in their Sessions is paused. A turn that has not ended after 30 seconds is listed as unconfirmed: its Task and what that is a part of stay open, and the command exits `1`. Run it again to go on. A Task that depends on one of them does not go on until you change the plan |
 
 ## Triggers & Diagnostics
 

@@ -1,7 +1,7 @@
 //! What a run waits for a person to answer. The question, the run's rest and the answer are each
 //! one transaction, so neither a restart nor a second answer can lose or repeat anything.
 use super::{
-    Result, StoreError, StorePool, authorization, branch,
+    Result, StoreError, StorePool, authorization, branch, duties,
     project::{NOW, new_id},
     repos::governance,
     runs, session, steps,
@@ -118,22 +118,31 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
     if let Some(prior) = session::prior_receipt(tx, key, &said.idempotency_key, METHOD, &digest)? {
         return Ok(serde_json::from_str(&prior)?);
     }
-    type Row = (String, Option<String>, Option<String>, Option<String>);
-    let (status, run, agent, task): Row = tx
+    type Row = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let (status, run, duty, agent, task): Row = tx
         .query_row(
-            "SELECT status,payload_json->>'$.run_id',agent_id,work_item_id FROM gates WHERE id=?",
+            "SELECT status,payload_json->>'$.run_id',payload_json->>'$.duty_id',agent_id,work_item_id FROM gates WHERE id=?",
             [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?
         .ok_or(StoreError::CannotRun("there is no such gate"))?;
     if status != "pending" {
         return Err(StoreError::GateClosed(status));
     }
-    let (Some(run), Some(agent), Some(task)) = (run, agent, task) else {
-        return Err(StoreError::CannotRun("no run waits for this gate"));
+    let (Some(agent), Some(task)) = (agent, task) else {
+        return Err(StoreError::CannotRun("nothing waits for this gate"));
     };
-    if said.approve {
+    if run.is_some() == duty.is_some() {
+        return Err(StoreError::CannotRun("nothing waits for this gate"));
+    }
+    if said.approve && run.is_some() {
         // Much may have changed since it was asked. The gate stays open for a later answer.
         let task: WorkItemId = task.parse().map_err(|_| StoreError::Reconcile)?;
         runs::refused(tx, task, runs::Check::GoOn)?;
@@ -148,18 +157,30 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
         kept["note"] = json!(note);
     }
     governance::resolve(tx, said.gate_id, GateStatus::Pending, status, kept)?;
-    let run = steps::answered(tx, &agent, &run, said.approve, said.note.as_deref())?;
-    say(
-        tx,
-        &agent,
-        "gate.resolved",
-        json!({ "gate_id": id, "status": status, "device_id": device }),
-    )?;
+    let mut ran = None;
+    if let Some(run) = &run {
+        ran = Some(steps::answered(
+            tx,
+            &agent,
+            run,
+            said.approve,
+            said.note.as_deref(),
+        )?);
+        say(
+            tx,
+            &agent,
+            "gate.resolved",
+            json!({ "gate_id": id, "status": status, "device_id": device }),
+        )?;
+    }
+    if let Some(duty) = &duty {
+        duties::answered(tx, duty, said.approve)?;
+    }
     let done = GateAnswered {
         gate_id: said.gate_id,
         status: if said.approve { "approved" } else { "denied" }.into(),
         session_id: agent.parse().map_err(|_| StoreError::Reconcile)?,
-        run,
+        run: ran,
     };
     session::receipt(tx, key, &said.idempotency_key, METHOD, &digest, &done)?;
     Ok(done)
@@ -186,6 +207,7 @@ fn views(db: &Connection, only: Option<GateId>, open: bool) -> Result<Vec<GateVi
                     .flatten()
                     .and_then(|a| a.parse().ok()),
                 run_id: payload["run_id"].as_str().map(str::to_owned),
+                duty_id: payload["duty_id"].as_str().map(str::to_owned),
                 requests: serde_json::from_value(payload["requests"].take()).unwrap_or_default(),
                 created_at: r.get(6).unwrap_or_default(),
                 resolved_at: r.get(7).unwrap_or_default(),

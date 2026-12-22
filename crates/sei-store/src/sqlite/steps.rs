@@ -1,6 +1,8 @@
 //! The steps of a run. Each is stored before it is carried out and settled with what it did, so a
 //! daemon that starts later goes on where the last one stopped. One that rests costs nothing.
-use super::{Result, StoreError, StorePool, effects, gates, graph, project::NOW, runs, session};
+use super::{
+    Result, StoreError, StorePool, duties, effects, gates, graph, project::NOW, runs, session,
+};
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
     event::Outcome,
@@ -321,7 +323,7 @@ pub(super) fn abandon(
 }
 
 /// End the Session's step if nothing carries it out.
-fn drop_step(
+pub(super) fn drop_step(
     tx: &Transaction<'_>,
     agent: &str,
     cancelled: bool,
@@ -416,6 +418,7 @@ fn recover(
 }
 
 fn due(tx: &Transaction<'_>, left: bool) -> Result<Vec<DueStep>> {
+    duties::overdue(tx)?;
     if left {
         tx.execute(
             &format!("UPDATE run_steps AS s SET phase='sleeping',next_wake_at={NOW} WHERE s.phase='pending' AND s.ended_at IS NULL AND {}", held()),
@@ -532,7 +535,7 @@ impl StorePool {
                     [],
                     |r| r.get(0),
                 )?;
-                let Some(first) = first else {
+                let Some(first) = first.into_iter().chain(duties::next(db)?).min() else {
                     return Ok(None);
                 };
                 let first: jiff::Timestamp = first.parse().map_err(|_| StoreError::Reconcile)?;

@@ -309,7 +309,16 @@ async fn change(home: &Path, method: &str, params: Value) -> Result<(), (u8, Str
         serde_json::to_string_pretty(&done).unwrap_or_default()
     );
     blocked(&done["stuck"], |told| eprintln!("sei: {told}"));
-    Ok(())
+    let running = done["unconfirmed"].as_array().map_or(0, Vec::len);
+    match running {
+        0 => Ok(()),
+        _ => Err((
+            1,
+            format!(
+                "{running} of its Tasks did not stop in time and stay open; nothing new starts in it. Cancel it again to go on"
+            ),
+        )),
+    }
 }
 
 /// Tasks that wait for each other, and what somebody can do about it.

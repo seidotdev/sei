@@ -1483,6 +1483,8 @@ pub struct RunRequest {
     /// Try this run again, as it was admitted, instead of starting another one. It is the Task's
     /// last one and failed; `revision`, `workspace_id` and `fresh_context` do not matter then.
     pub retry: Option<String>,
+    /// The batch it was sent out in, which must be watched already.
+    pub batch: Option<String>,
     /// What the daemon needs to go on with it after a restart. The store only keeps it.
     pub launch: Value,
 }
@@ -1539,6 +1541,37 @@ pub struct Asked {
     pub sha256: String,
 }
 
+/// How far a Task and all of its parts are cancelled.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CancelProgress {
+    /// How many are still open.
+    pub left: u32,
+    /// Those whose turn has not ended yet, with their Sessions. They stay open until it has.
+    pub running: Vec<(String, AgentId)>,
+}
+
+/// What a Bot is woken for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DutyWake {
+    pub duty_id: String,
+    pub lead: AgentId,
+    pub work_item_id: String,
+    pub batch_id: String,
+    /// The run that failed, or `None` when the whole batch came back.
+    pub run_id: Option<String>,
+}
+
+/// How a Bot followed up, with the ID of what shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FollowUp {
+    /// It sent out this batch for the same Goal or Task.
+    Dispatch(String),
+    /// It wrote this in its own history.
+    Summary(EventId),
+    /// It asked this.
+    Escalation(crate::id::GateId),
+}
+
 /// Something that waits, or waited, for a person's answer.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct GateView {
@@ -1549,6 +1582,8 @@ pub struct GateView {
     pub session_id: Option<AgentId>,
     /// The run that goes on, or ends, with the answer.
     pub run_id: Option<String>,
+    /// What nobody followed up on in time. An approval wakes the Bot for it again.
+    pub duty_id: Option<String>,
     pub requests: Vec<Asked>,
     pub created_at: String,
     pub resolved_at: Option<String>,
@@ -1570,7 +1605,7 @@ pub struct GateAnswered {
     pub gate_id: crate::id::GateId,
     pub status: String,
     pub session_id: AgentId,
-    pub run: RunState,
+    pub run: Option<RunState>,
 }
 
 /// Where a run is after one of its steps ended.
@@ -1664,6 +1699,9 @@ pub trait TaskStore {
         id: crate::id::WorkItemId,
         change: &WorkItemChange,
     ) -> StoreResult<Vec<MutualWait>>;
+    /// Go on cancelling a Task and its parts, a few at a time and the innermost first, so that
+    /// other writes get their turn in between.
+    async fn cancel_task(&self, id: crate::id::WorkItemId) -> StoreResult<CancelProgress>;
     async fn goals(&self) -> StoreResult<Vec<GoalView>>;
     /// Admit one run and open its turn, in one transaction. The same key never starts a second.
     async fn run_task(&self, caller: &StoreCaller, request: &RunRequest)
@@ -1702,7 +1740,7 @@ pub trait TaskStore {
     /// Steps whose time has come, at most a batch of them. With `left`, first those that a
     /// previous daemon never got to.
     async fn due_steps(&self, left: bool) -> StoreResult<Vec<DueStep>>;
-    /// Milliseconds until the first resting step is due.
+    /// Milliseconds until the first resting step is due, or somebody should have followed up.
     async fn next_wake(&self) -> StoreResult<Option<i64>>;
     /// Newest first. `open` leaves out those that were answered or withdrawn.
     async fn gates(
@@ -1718,6 +1756,23 @@ pub trait TaskStore {
         caller: &StoreCaller,
         answer: &GateAnswer,
     ) -> StoreResult<GateAnswered>;
+}
+
+/// Who follows up on what was sent out. Nothing here starts a run of a Goal.
+pub trait DutyStore {
+    /// Watch over `tasks`, parts of `work_item`, before the first of them runs. Its lead is woken
+    /// once, when all of them came back, and at once for each that failed. Returns the batch.
+    async fn watch_batch(
+        &self,
+        key: &str,
+        work_item: crate::id::WorkItemId,
+        tasks: &[crate::id::WorkItemId],
+    ) -> StoreResult<String>;
+    /// The leads to wake now. One that does not take it is woken again, a few times.
+    async fn due_wakes(&self) -> StoreResult<Vec<DutyWake>>;
+    /// `lead` takes it into `turn`. `false` when there is nothing left to do about it.
+    async fn admit_wake(&self, duty: &str, lead: AgentId, turn: &str) -> StoreResult<bool>;
+    async fn follow_up(&self, duty: &str, lead: AgentId, how: &FollowUp) -> StoreResult<()>;
 }
 
 /// An action towards the outside, as it will be sent. It is stored before anything is sent.

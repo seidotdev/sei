@@ -1,15 +1,16 @@
 //! What waits for what: Tasks, their parts, what they depend on, and the places a Goal has.
 use super::{
-    Result, StoreError, StorePool, effects,
+    Result, StoreError, StorePool, duties, effects,
     project::NOW,
+    queue,
     runs::{self, against},
-    session,
+    session, steps,
 };
 use rusqlite::{Connection, Transaction};
 use sei_types::{
-    id::WorkItemId,
+    id::{AgentId, WorkItemId},
     sanitize::canonical_content_sha256,
-    store::{GoalView, MutualWait, StoreCaller, StoreResult, WorkItemChange},
+    store::{CancelProgress, GoalView, MutualWait, StoreCaller, StoreResult, WorkItemChange},
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -19,7 +20,7 @@ const LIMIT: i64 = 5;
 /// How many ways to approve drafts are tried before nothing is claimed about them.
 const TRIES: u32 = 256;
 /// A Task that is neither delivered nor given up. A patrol delivers nothing.
-const UNDONE: &str = "w.kind='task' AND w.execution_mode<>'wake_bot' AND w.lifecycle NOT IN ('completed','archived') AND w.plan_status<>'rejected'";
+pub(super) const UNDONE: &str = "w.kind='task' AND w.execution_mode<>'wake_bot' AND w.lifecycle NOT IN ('completed','archived') AND w.plan_status<>'rejected'";
 
 /// Whether something holds for `task` or anything it is a part of, as `p`.
 fn line(task: &str, holds: &str) -> String {
@@ -52,6 +53,13 @@ pub(super) const GIVEN_UP: &str = "a Task it depends on was given up; plan again
 pub(super) fn not_ready(task: &str) -> String {
     line(task, "p.plan_status<>'ready' OR p.blocked_by IS NOT NULL")
 }
+
+/// Whether `task` or something it is a part of is being cancelled.
+pub(super) fn cancelling(task: &str) -> String {
+    line(task, "p.cancel_at IS NOT NULL")
+}
+pub(super) const CANCELLING: &str =
+    "the Task or what it is a part of is being cancelled; `sei tasks cancel` goes on with it";
 
 /// Every undone Task, and what has to be finished before each.
 struct Plan {
@@ -580,7 +588,11 @@ const RUNNING: (&str, &str) = (
     "a run of this Task is under way; wait for it, or stop its Session",
 );
 
-/// Nobody wants it any more. What it did stays.
+/// How many Tasks one transaction closes at most, so that other writes get their turn.
+const AT_ONCE: usize = 16;
+
+/// Nobody wants it any more, nor what it was split up into. What they did stays. From now on
+/// nothing in it starts, and it is closed as soon as all that still runs has ended.
 fn cancel(tx: &Transaction<'_>, id: &str) -> Result<()> {
     refuse(against(
         tx,
@@ -588,19 +600,63 @@ fn cancel(tx: &Transaction<'_>, id: &str) -> Result<()> {
         &[
             ("w.kind<>'task'", "a Goal is not closed this way"),
             (&format!("NOT ({UNDONE})"), "the Task is closed"),
-            (RUNNING.0, RUNNING.1),
-            (
-                "EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id AND c.lifecycle NOT IN ('completed','archived'))",
-                "a part of this Task is still open",
-            ),
         ],
     )?)?;
-    close(
-        tx,
-        id,
-        "plan_status=CASE plan_status WHEN 'draft' THEN 'rejected' ELSE plan_status END,
-         lifecycle=CASE plan_status WHEN 'draft' THEN lifecycle ELSE 'archived' END",
-    )
+    tx.execute(
+        &format!("UPDATE work_items SET cancel_at=coalesce(cancel_at,{NOW}) WHERE id=?"),
+        [id],
+    )?;
+    cancel_some(tx, id).map(drop)
+}
+
+/// Close the innermost Tasks of what is being cancelled. One whose turn has not ended stays open.
+fn cancel_some(tx: &Transaction<'_>, root: &str) -> Result<CancelProgress> {
+    const TREE: &str = "WITH RECURSIVE tree(id) AS (
+        SELECT id FROM work_items WHERE id=? AND cancel_at IS NOT NULL
+        UNION SELECT c.id FROM work_items c JOIN tree ON c.parent_id=tree.id)";
+    let open = "SELECT r.agent_id FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL";
+    let running =
+        "SELECT 1 FROM runs r JOIN run_steps s ON s.run_id=r.id AND s.phase='running' AND s.ended_at IS NULL
+         WHERE r.task_id=w.id AND r.outcome IS NULL";
+    let inner: Vec<(String, Option<String>)> = tx
+        .prepare(&format!(
+            "{TREE} SELECT w.id,({open}) FROM tree JOIN work_items w ON w.id=tree.id
+             WHERE {UNDONE} AND NOT EXISTS({running}) AND NOT EXISTS(SELECT 1 FROM work_items c
+               WHERE c.parent_id=w.id AND c.lifecycle NOT IN ('completed','archived')) LIMIT {AT_ONCE}"
+        ))?
+        .query_map([root], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, agent) in inner {
+        // A run that rests, or waits for an answer, has nothing to stop.
+        if let Some(agent) = agent {
+            steps::drop_step(tx, &agent, true, "its Task was cancelled")?;
+        }
+        close(
+            tx,
+            &id,
+            "plan_status=CASE plan_status WHEN 'draft' THEN 'rejected' ELSE plan_status END,
+             lifecycle=CASE plan_status WHEN 'draft' THEN lifecycle ELSE 'archived' END",
+        )?;
+    }
+    let left = tx.query_row(
+        &format!(
+            "{TREE} SELECT count(*) FROM tree JOIN work_items w ON w.id=tree.id WHERE {UNDONE}"
+        ),
+        [root],
+        |r| r.get(0),
+    )?;
+    let running: Vec<(String, String)> = tx
+        .prepare(&format!("{TREE} SELECT w.id,({open}) FROM tree JOIN work_items w ON w.id=tree.id WHERE EXISTS({running})"))?
+        .query_map([root], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let running: Vec<(String, AgentId)> = (running.into_iter())
+        .map(|(id, agent)| Ok((id, agent.parse().map_err(|_| StoreError::Reconcile)?)))
+        .collect::<Result<_>>()?;
+    for (_, agent) in &running {
+        // First, or the next input would start as soon as this turn ends.
+        queue::pause(tx, *agent)?;
+    }
+    Ok(CancelProgress { left, running })
 }
 
 fn close(tx: &Transaction<'_>, id: &str, how: &str) -> Result<()> {
@@ -608,7 +664,7 @@ fn close(tx: &Transaction<'_>, id: &str, how: &str) -> Result<()> {
         &format!("UPDATE work_items SET {how},last_progress_at={NOW},updated_at={NOW} WHERE id=?"),
         [id],
     )?;
-    Ok(())
+    duties::closed(tx, id)
 }
 
 fn change(
@@ -720,6 +776,11 @@ impl StorePool {
     ) -> StoreResult<Vec<MutualWait>> {
         let (caller, key, to) = (caller.clone(), key.to_owned(), to.clone());
         self.queued(move |tx| change(tx, &caller, &key, id, &to))
+            .await
+    }
+
+    pub(super) async fn task_cancelled(&self, id: WorkItemId) -> StoreResult<CancelProgress> {
+        self.queued(move |tx| cancel_some(tx, &id.to_string()))
             .await
     }
 

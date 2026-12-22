@@ -1,6 +1,6 @@
 //! Tasks, and the runs that carry them out one at a time in the Task's own Session.
 use super::{
-    Result, StoreError, StorePool, branch, dispatch, effects, graph, handoff,
+    Result, StoreError, StorePool, branch, dispatch, duties, effects, graph, handoff,
     project::{NOW, new_id},
     session, steps,
 };
@@ -10,10 +10,10 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     schema::{ActorKind, WorkItemKind},
     store::{
-        AttemptView, DelegatedSession, DispatchTask, DueStep, GateAnswer, GateAnswered, GateView,
-        GoalView, MutualWait, NextStep, RunRequest, RunStarted, RunState, RunView, StepView,
-        StoreCaller, StoreResult, TaskStore, TurnSettlement, WorkItemChange, WorkItemDraft,
-        WorkItemView,
+        AttemptView, CancelProgress, DelegatedSession, DispatchTask, DueStep, GateAnswer,
+        GateAnswered, GateView, GoalView, MutualWait, NextStep, RunRequest, RunStarted, RunState,
+        RunView, StepView, StoreCaller, StoreResult, TaskStore, TurnSettlement, WorkItemChange,
+        WorkItemDraft, WorkItemView,
     },
 };
 use serde_json::{Value, json};
@@ -76,6 +76,11 @@ fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &WorkItemDraft) -> Re
         }
         if goal_id.is_some() && goal_id != of {
             return Err(StoreError::CannotRun("a Task has the Goal of its parent"));
+        }
+        let whole = parent.to_string();
+        let cancelling = graph::cancelling("w.id");
+        if let Some(why) = against(tx, &whole, &[(&cancelling, graph::CANCELLING)])? {
+            return Err(StoreError::CannotRun(why));
         }
         goal_id = of;
     }
@@ -197,7 +202,8 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
         graph::given_up("w.id"),
         graph::unmet("w.id"),
     );
-    let all: [(Check, &str, &'static str); 13] = [
+    let cancelling = graph::cancelling("w.id");
+    let all: [(Check, &str, &'static str); 14] = [
         (
             Start,
             "w.kind<>'task'",
@@ -218,6 +224,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
             "w.lifecycle<>'open' OR (g.id IS NOT NULL AND g.lifecycle<>'open')",
             "the Task or its Goal is closed",
         ),
+        (Act, &cancelling, graph::CANCELLING),
         (
             Act,
             "NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=w.project_id AND p.deleted_at IS NULL)",
@@ -236,7 +243,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
         (Act, &not_ready, "the Task is not ready"),
         (
             Start,
-            "EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND (q.work_item_id IN (w.id,w.goal_id) OR q.agent_id=w.bound_agent_id))",
+            "EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.payload_json->>'$.duty_id' IS NULL AND (q.work_item_id IN (w.id,w.goal_id) OR q.agent_id=w.bound_agent_id))",
             "the Task waits for an answer; see `sei gate list`",
         ),
         (Act, &given_up, graph::GIVEN_UP),
@@ -397,6 +404,9 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
             "the Task was changed just now; run it again",
         ));
     }
+    if let Some(batch) = &req.batch {
+        duties::expects(tx, batch, &id)?;
+    }
     let run_id = (req.retry.clone()).unwrap_or_else(|| format!("run_{}", ulid::Ulid::generate()));
     let prompt = task.prompt();
     let member = match caller {
@@ -415,10 +425,10 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
         let mut definition = task.definition.clone();
         definition["choice"] = json!(req.choice);
         tx.execute(
-            &format!("INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,budget_json,admitted_at)
-             VALUES(?,?,?,?,?,?,?,?,(SELECT budget_json FROM work_items WHERE id=?2),{NOW})"),
+            &format!("INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,dispatch_batch_id,budget_json,admitted_at)
+             VALUES(?,?,?,?,?,?,?,?,?,(SELECT budget_json FROM work_items WHERE id=?2),{NOW})"),
             (&run_id, &id, task.revision, definition.to_string(), format!("manual:{caller_key}:{}", req.idempotency_key), agent, member,
-             canonical_content_sha256(&json!(prompt))?),
+             canonical_content_sha256(&json!(prompt))?, &req.batch),
         )?;
         Ok::<_, StoreError>(())
     };
@@ -532,6 +542,7 @@ pub(super) fn end(tx: &Transaction<'_>, run: &str, outcome: &str) -> Result<RunS
          WHERE agent_id=? AND target_task_id=? AND status IN ('pending','paused')"),
         (&agent, &task),
     )?;
+    duties::ended(tx, run, outcome)?;
     Ok(RunState {
         run_id: run.to_owned(),
         outcome: Some(outcome.to_owned()),
@@ -666,6 +677,10 @@ impl TaskStore for StorePool {
         change: &WorkItemChange,
     ) -> StoreResult<Vec<MutualWait>> {
         self.work_item_changed(caller, key, id, change).await
+    }
+
+    async fn cancel_task(&self, id: WorkItemId) -> StoreResult<CancelProgress> {
+        self.task_cancelled(id).await
     }
 
     async fn goals(&self) -> StoreResult<Vec<GoalView>> {

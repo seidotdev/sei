@@ -1,7 +1,7 @@
 //! Tasks and Goals as a client creates and reads them, how a run of one is accepted, and how it
 //! goes from one step to the next, across restarts and while it rests.
 use super::*;
-use crate::verify::Gate;
+use crate::{cancel, verify::Gate};
 use sei_store::TaskStore;
 use sei_types::{
     id::WorkItemId,
@@ -104,9 +104,23 @@ pub(super) async fn change(
     };
     let store = &shared.store;
     let stuck = (store.change_work_item(&StoreCaller::Host, &key, id, &change)).await?;
+    let mut running = Vec::new();
+    if let WorkItemChange::Cancel = change {
+        running = cancel::tree(store, id, cancel::LIMIT, |session| {
+            // Accepted a moment ago, it is not live yet and is told the next time.
+            if let Some(turn) = shared.live.lock().unwrap().get(&session) {
+                let _ = turn.cancel.send(true);
+            }
+        })
+        .await?;
+    }
     shared.update(|life| life.resting = true);
     shared.alarm.notify_one();
-    Ok(json!({ "work_item_id": id, "stuck": stuck }))
+    let mut done = json!({ "work_item_id": id, "stuck": stuck });
+    if !running.is_empty() {
+        done["unconfirmed"] = json!(running);
+    }
+    Ok(done)
 }
 
 pub(super) async fn board(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
@@ -242,6 +256,8 @@ async fn accept(
         fresh_context,
         reviewed,
         retry,
+        // Only a Bot sends out batches.
+        batch: None,
         launch: launch(&place, &gate),
     };
     let started = shared.store.run_task(&StoreCaller::Host, &request).await?;

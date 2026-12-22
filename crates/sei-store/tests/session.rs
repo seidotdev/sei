@@ -2408,6 +2408,7 @@ mod handover {
                 fresh_context: None,
                 reviewed: false,
                 retry: None,
+                batch: None,
                 launch: json!({ "place": "here" }),
             }
         }
@@ -3147,7 +3148,7 @@ mod handover {
             // The first answer counts. Given again it is the same one, and any other is too late.
             let done = answer(&pool, host, gate, "k", true).unwrap();
             assert_eq!(done.status, "approved");
-            assert_eq!(done.run.run_id, run_.run_id);
+            assert_eq!(done.run.as_ref().unwrap().run_id, run_.run_id);
             assert_eq!(answer(&pool, host, gate, "k", true).unwrap(), done);
             for approve in [true, false] {
                 let late = answer(&pool, host, gate, "late", approve).unwrap_err();
@@ -3194,7 +3195,10 @@ mod handover {
                 let (outcome, status) = match how {
                     "deny" => {
                         let done = answer(&pool, host, gate, "k", false).unwrap();
-                        assert_eq!(done.run.outcome.as_deref(), Some("failed"));
+                        assert_eq!(
+                            done.run.as_ref().unwrap().outcome.as_deref(),
+                            Some("failed")
+                        );
                         ("failed", "denied")
                     }
                     "stop" => {
@@ -4049,7 +4053,6 @@ mod handover {
                 let (pool, _) = starts(&dir.path().join("space"), "e", &[]);
                 assert!(block_on(pool.due_steps(true)).unwrap().is_empty());
                 says(change(&pool, "too soon", task, Complete), "under way");
-                says(change(&pool, "too soon", task, Cancel), "under way");
                 change(&pool, "done", before, Complete).unwrap();
                 assert!(block_on(pool.next_wake()).unwrap().is_some());
                 assert_eq!(block_on(pool.due_steps(false)).unwrap().len(), 1);
@@ -4126,6 +4129,539 @@ mod handover {
                     "also works on something else",
                 );
                 assert_eq!(goals(), [None, None, None]);
+            }
+
+            mod duties {
+                use super::*;
+                use sei_store::DutyStore;
+                use sei_types::{
+                    id::AgentId,
+                    store::{DutyWake, FollowUp},
+                };
+
+                fn conn(dir: &tempfile::TempDir) -> Connection {
+                    let db = db(dir);
+                    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+                    db
+                }
+
+                /// A Space with a Task that its Bot split up into `n` parts, and the batch of them.
+                fn split(
+                    n: usize,
+                ) -> (
+                    tempfile::TempDir,
+                    StorePool,
+                    WorkItemId,
+                    Vec<WorkItemId>,
+                    String,
+                ) {
+                    let (dir, pool) = alone();
+                    let whole = create(&pool, draft(&pool, "whole")).unwrap();
+                    let parts: Vec<_> = (0..n)
+                        .map(|i| part(&pool, &format!("part {i}"), whole, &[]).unwrap())
+                        .collect();
+                    let batch = watch(&pool, "batch", whole, &parts).unwrap();
+                    (dir, pool, whole, parts, batch)
+                }
+
+                fn watch(
+                    pool: &StorePool,
+                    key: &str,
+                    item: WorkItemId,
+                    parts: &[WorkItemId],
+                ) -> Answer<String> {
+                    block_on(pool.watch_batch(&format!("watch-{key}"), item, parts))
+                }
+
+                fn send(
+                    dir: &tempfile::TempDir,
+                    pool: &StorePool,
+                    task: WorkItemId,
+                    key: &str,
+                    batch: &str,
+                ) -> Answer<RunStarted> {
+                    let workspace: String = db(dir)
+                        .query_row("SELECT id FROM workspaces", [], |r| r.get(0))
+                        .unwrap();
+                    let to = RunRequest {
+                        workspace_id: Some(workspace.parse().unwrap()),
+                        batch: Some(batch.into()),
+                        ..request(task, key, Some("codex"))
+                    };
+                    run(pool, &to)
+                }
+
+                fn wakes(pool: &StorePool) -> Vec<DutyWake> {
+                    block_on(pool.due_wakes()).unwrap()
+                }
+
+                /// The next time the lead is to be woken has come.
+                fn later(db: &Connection) {
+                    db.execute(
+                        "UPDATE coordination_duties SET next_delivery_at='2020-01-01T00:00:00.000Z'",
+                        [],
+                    )
+                    .unwrap();
+                }
+
+                fn state(db: &Connection, duty: &str) -> (String, bool, bool) {
+                    db.query_row(
+                        "SELECT status,deadline_at IS NOT NULL,left_ms IS NOT NULL FROM coordination_duties WHERE id=?",
+                        [duty],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .unwrap()
+                }
+
+                fn cards(pool: &StorePool) -> Vec<sei_types::store::GateView> {
+                    let all = block_on(pool.gates(None, true)).unwrap();
+                    all.into_iter().filter(|g| g.duty_id.is_some()).collect()
+                }
+
+                #[test]
+                fn ordinary_child_completions_wake_lead_bot_once_when_batch_settles() {
+                    let (dir, pool, whole, parts, batch) = split(10);
+                    let db = conn(&dir);
+                    assert_eq!(watch(&pool, "batch", whole, &parts).unwrap(), batch);
+                    let runs: Vec<_> = (parts.iter())
+                        .map(|&t| send(&dir, &pool, t, &t.to_string(), &batch).unwrap())
+                        .collect();
+                    for run in &runs[..9] {
+                        end(&pool, &run.session, Outcome::Succeeded, "t");
+                        assert!(wakes(&pool).is_empty());
+                    }
+                    end(&pool, &runs[9].session, Outcome::Succeeded, "t");
+                    let woken = wakes(&pool);
+                    assert_eq!(woken.len(), 1);
+                    assert_eq!((&woken[0].batch_id, &woken[0].run_id), (&batch, &None));
+                    assert_eq!(woken[0].work_item_id, whole.to_string());
+                    let lead: String = db
+                        .query_row(
+                            "SELECT owner_agent_id FROM work_items WHERE id=?",
+                            [whole.to_string()],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(woken[0].lead.to_string(), lead);
+                    assert!(wakes(&pool).is_empty());
+
+                    // One that fails is worth a look at once; the others still count as one.
+                    let more: Vec<_> = (0..3)
+                        .map(|i| part(&pool, &format!("more {i}"), whole, &[]).unwrap())
+                        .collect();
+                    let batch = watch(&pool, "more", whole, &more).unwrap();
+                    let runs: Vec<_> = (more.iter())
+                        .map(|&t| send(&dir, &pool, t, &t.to_string(), &batch).unwrap())
+                        .collect();
+                    end(&pool, &runs[0].session, Outcome::Succeeded, "t");
+                    end(&pool, &runs[1].session, Outcome::Failed, "t");
+                    let woken = wakes(&pool);
+                    assert_eq!(woken.len(), 1);
+                    assert_eq!(woken[0].run_id.as_ref(), Some(&runs[1].run_id));
+                    end(&pool, &runs[2].session, Outcome::Succeeded, "t");
+                    let woken = wakes(&pool);
+                    assert_eq!((woken.len(), &woken[0].run_id), (1, &None));
+
+                    // One that is given up does not keep the others waiting.
+                    let rest: Vec<_> = (0..2)
+                        .map(|i| part(&pool, &format!("rest {i}"), whole, &[]).unwrap())
+                        .collect();
+                    let batch = watch(&pool, "rest", whole, &rest).unwrap();
+                    let run = send(&dir, &pool, rest[0], "rest", &batch).unwrap();
+                    end(&pool, &run.session, Outcome::Succeeded, "t");
+                    assert!(wakes(&pool).is_empty());
+                    change(&pool, "rest", rest[1], Cancel).unwrap();
+                    assert_eq!(wakes(&pool).len(), 1);
+                }
+
+                #[test]
+                fn a_batch_is_of_parts_only_and_knows_them_before_they_run() {
+                    let (dir, pool, whole, parts, batch) = split(2);
+                    let stranger = create(&pool, draft(&pool, "stranger")).unwrap();
+                    says(watch(&pool, "s", whole, &[stranger]), "parts of the Task");
+                    says(watch(&pool, "s", parts[0], &[whole]), "parts of the Task");
+                    says(send(&dir, &pool, stranger, "s", &batch), "does not wait");
+                    says(
+                        send(&dir, &pool, parts[0], "s", "bat_none"),
+                        "does not wait",
+                    );
+                    let same = watch(&pool, "batch", whole, &parts[..1]).unwrap_err();
+                    assert_eq!(same.code, ErrorCode::ConflictIdempotency);
+                    let goal = goal(&pool, "goal", 5);
+                    let task = of(&pool, "task", goal, false, &[]).unwrap();
+                    watch(&pool, "g", goal, &[task]).unwrap();
+                }
+
+                #[test]
+                fn child_result_settlement_is_idempotent_across_restarts() {
+                    let (dir, pool, whole, parts, batch) = split(1);
+                    let space = dir.path().join("space");
+                    let db = conn(&dir);
+                    let run = send(&dir, &pool, parts[0], "r", &batch).unwrap();
+                    // The result and the wake are stored together, or neither is.
+                    db.execute_batch("CREATE TRIGGER dies BEFORE UPDATE ON coordination_duties BEGIN SELECT RAISE(ABORT,'died'); END").unwrap();
+                    let ended = |pool: &StorePool| {
+                        block_on(pool.finish_session(&run.session, settled(Outcome::Succeeded, 1)))
+                    };
+                    ended(&pool).unwrap_err();
+                    assert_eq!(closed(&pool, &run), None);
+                    db.execute_batch("DROP TRIGGER dies").unwrap();
+                    ended(&pool).unwrap();
+                    assert_eq!(closed(&pool, &run).as_deref(), Some("completed"));
+
+                    // Whatever dies before the lead took it, it is woken for the same thing again.
+                    let first = wakes(&pool).remove(0);
+                    let lead = first.lead;
+                    drop(pool);
+                    let (pool, _) = starts(&space, "e", &[]);
+                    assert!(wakes(&pool).is_empty());
+                    later(&db);
+                    assert_eq!(wakes(&pool), std::slice::from_ref(&first));
+                    let admit = |pool: &StorePool, turn: &str| {
+                        block_on(pool.admit_wake(&first.duty_id, lead, turn)).unwrap()
+                    };
+                    assert!(admit(&pool, "one"));
+                    assert!(admit(&pool, "one"));
+                    assert!(!admit(&pool, "two"), "taken twice");
+                    // While a turn has it, nobody is woken for it.
+                    later(&db);
+                    assert!(wakes(&pool).is_empty());
+                    // It ended without a follow-up, so it is told again, five times in all.
+                    for _ in 2..5 {
+                        db.execute("UPDATE coordination_duties SET admitted_ref=NULL", [])
+                            .unwrap();
+                        assert_eq!(wakes(&pool), std::slice::from_ref(&first));
+                        later(&db);
+                    }
+                    assert!(wakes(&pool).is_empty());
+                    assert!(cards(&pool).is_empty());
+                    block_on(pool.due_steps(false)).unwrap();
+                    block_on(pool.due_steps(false)).unwrap();
+                    assert_eq!(cards(&pool).len(), 1);
+
+                    // A late follow-up still counts, once, and takes the card away.
+                    let next = part(&pool, "next", whole, &[]).unwrap();
+                    let next = FollowUp::Dispatch(watch(&pool, "next", whole, &[next]).unwrap());
+                    let follow =
+                        |how: &FollowUp| block_on(pool.follow_up(&first.duty_id, lead, how));
+                    says(follow(&FollowUp::Dispatch(batch.clone())), "nothing shows");
+                    follow(&next).unwrap();
+                    follow(&next).unwrap();
+                    assert!(cards(&pool).is_empty());
+                    let other = follow(&FollowUp::Dispatch(batch)).unwrap_err();
+                    assert_eq!(other.code, ErrorCode::Conflict);
+                    assert!(!admit(&pool, "three"));
+                    assert_eq!(state(&db, &first.duty_id).0, "fulfilled");
+                }
+
+                #[test]
+                fn a_run_tried_again_after_the_batch_settled_does_not_settle_it_twice() {
+                    let (dir, pool, _, parts, batch) = split(1);
+                    let run_ = send(&dir, &pool, parts[0], "r", &batch).unwrap();
+                    end(&pool, &run_.session, Outcome::Failed, "t");
+                    assert_eq!(wakes(&pool).len(), 2);
+                    let again = RunRequest {
+                        retry: Some(run_.run_id.clone()),
+                        ..request(parts[0], "again", None)
+                    };
+                    let again = run(&pool, &again).unwrap();
+                    end(&pool, &again.session, Outcome::Succeeded, "t");
+                    assert_eq!(closed(&pool, &again).as_deref(), Some("completed"));
+                    assert!(wakes(&pool).is_empty());
+                }
+
+                #[test]
+                fn coordination_duty_deadline_sends_owner_a_recovery_card() {
+                    let (dir, pool, whole, parts, batch) = split(1);
+                    let space = dir.path().join("space");
+                    let db = conn(&dir);
+                    let set = |sql: &str, id: &str| db.execute(sql, [id]).unwrap();
+                    let run_ = send(&dir, &pool, parts[0], "r", &batch).unwrap();
+                    end(&pool, &run_.session, Outcome::Succeeded, "t");
+                    let woken = wakes(&pool).remove(0);
+                    let (duty, item) = (woken.duty_id.as_str(), whole.to_string());
+                    let runs = ("awaiting_fulfillment".to_string(), true, false);
+                    let still = ("awaiting_fulfillment".to_string(), false, true);
+                    assert_eq!(state(&db, duty), runs);
+
+                    // The clock stands still while nobody could follow up, and then goes on.
+                    set("UPDATE work_items SET lifecycle='parked' WHERE id=?", &item);
+                    assert_eq!(state(&db, duty), still);
+                    set("UPDATE work_items SET estop_at='now' WHERE id=?", &item);
+                    set("UPDATE work_items SET lifecycle='open' WHERE id=?", &item);
+                    assert_eq!(state(&db, duty), still);
+                    set("UPDATE work_items SET estop_at=NULL WHERE id=?", &item);
+                    assert_eq!(state(&db, duty), runs);
+                    db.execute("UPDATE space_state SET estop_at='now'", [])
+                        .unwrap();
+                    assert_eq!(state(&db, duty), still);
+                    db.execute("UPDATE space_state SET estop_at=NULL", [])
+                        .unwrap();
+                    let gate = format!("gat_{}", ulid::Ulid::generate());
+                    db.execute(
+                        "INSERT INTO gates(id,work_item_id,agent_id,kind,triggered_by_role,title,payload_json,created_at)
+                         VALUES(?,?,?,'question','owner','which?','{}','now')",
+                        (&gate, &item, woken.lead.to_string()),
+                    )
+                    .unwrap();
+                    assert_eq!(state(&db, duty), still);
+                    set("UPDATE gates SET status='denied' WHERE id=?", &gate);
+                    assert_eq!(state(&db, duty), runs);
+                    db.execute(
+                        "INSERT INTO budget_ledgers(scope_kind,scope_id,window_key,limit_microusd,spent_microusd,updated_at) VALUES('work_item',?,'all',5,5,'now')",
+                        [&item],
+                    )
+                    .unwrap();
+                    assert_eq!(state(&db, duty), still);
+                    db.execute("UPDATE budget_ledgers SET limit_microusd=9", [])
+                        .unwrap();
+                    assert_eq!(state(&db, duty), runs);
+                    // What is left is kept: ten minutes stay ten minutes.
+                    set(
+                        "UPDATE coordination_duties SET deadline_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','+600 seconds') WHERE id=?",
+                        duty,
+                    );
+                    set("UPDATE work_items SET lifecycle='parked' WHERE id=?", &item);
+                    let left: i64 = db
+                        .query_row(
+                            "SELECT left_ms FROM coordination_duties WHERE id=?",
+                            [duty],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert!((590_000..=600_000).contains(&left), "{left}");
+                    set("UPDATE work_items SET lifecycle='open' WHERE id=?", &item);
+
+                    // A restart keeps the time, and the alarm knows it.
+                    let at = || -> String {
+                        db.query_row(
+                            "SELECT deadline_at FROM coordination_duties WHERE id=?",
+                            [duty],
+                            |r| r.get(0),
+                        )
+                        .unwrap()
+                    };
+                    let before = at();
+                    drop(pool);
+                    let (pool, _) = starts(&space, "e", &[]);
+                    assert_eq!(at(), before);
+                    assert!(block_on(pool.next_wake()).unwrap().is_some());
+
+                    // Another lead has it now, and the old one has no more say in it.
+                    let bot = "SELECT id FROM agents WHERE bot_role='space_coordinator'";
+                    let bot: String = db.query_row(bot, [], |r| r.get(0)).unwrap();
+                    db.execute(
+                        "UPDATE work_items SET owner_agent_id=? WHERE id=?",
+                        (&bot, &item),
+                    )
+                    .unwrap();
+                    let bot: AgentId = bot.parse().unwrap();
+                    assert_eq!(wakes(&pool)[0].lead, bot);
+                    let next = part(&pool, "next", whole, &[]).unwrap();
+                    let next = FollowUp::Dispatch(watch(&pool, "next", whole, &[next]).unwrap());
+                    let old = block_on(pool.follow_up(duty, woken.lead, &next)).unwrap_err();
+                    assert_eq!(old.code, ErrorCode::ScopeForbidden);
+
+                    // Nobody followed up: a person is asked, once.
+                    block_on(pool.due_steps(false)).unwrap();
+                    assert!(cards(&pool).is_empty());
+                    set(
+                        "UPDATE coordination_duties SET deadline_at='2020-01-01T00:00:00.000Z' WHERE id=?",
+                        duty,
+                    );
+                    block_on(pool.due_steps(false)).unwrap();
+                    block_on(pool.due_steps(false)).unwrap();
+                    let card = cards(&pool).remove(0);
+                    assert_eq!(cards(&pool).len(), 1);
+                    assert_eq!(card.duty_id.as_deref(), Some(duty));
+                    assert_eq!(state(&db, duty), ("escalated".into(), false, false));
+                    assert!(wakes(&pool).is_empty());
+                    // The card keeps no run of the Task back.
+                    assert!(!held_back(&pool, whole).contains("answer"));
+
+                    // Yes wakes the lead once more, with all of its time. No lets it be.
+                    let gate: GateId = card.gate_id;
+                    let done = answer(&pool, &StoreCaller::Host, gate, "yes", true).unwrap();
+                    assert!(done.run.is_none());
+                    assert_eq!(state(&db, duty), runs);
+                    assert_eq!(wakes(&pool)[0].lead, bot);
+                    set(
+                        "UPDATE coordination_duties SET deadline_at='2020-01-01T00:00:00.000Z' WHERE id=?",
+                        duty,
+                    );
+                    block_on(pool.due_steps(false)).unwrap();
+                    let gate: GateId = cards(&pool).remove(0).gate_id;
+                    answer(&pool, &StoreCaller::Host, gate, "no", false).unwrap();
+                    assert_eq!(state(&db, duty).0, "cancelled");
+                    let late = block_on(pool.follow_up(duty, bot, &next)).unwrap_err();
+                    assert_eq!(late.code, ErrorCode::Conflict);
+                }
+
+                #[test]
+                fn what_a_bot_did_since_settles_its_duty_and_closing_the_task_drops_it() {
+                    let (dir, pool, whole, parts, batch) = split(1);
+                    let db = conn(&dir);
+                    let run_ = send(&dir, &pool, parts[0], "r", &batch).unwrap();
+                    end(&pool, &run_.session, Outcome::Failed, "t");
+                    let woken = wakes(&pool);
+                    let (one, two) = (&woken[0], &woken[1]);
+                    let gate: GateId = format!("gat_{}", ulid::Ulid::generate()).parse().unwrap();
+                    let ask = |agent: String, at: &str| {
+                        db.execute(
+                            "INSERT OR REPLACE INTO gates(id,agent_id,kind,triggered_by_role,title,payload_json,status,created_at)
+                             VALUES(?,?,'question','owner','which?','{}','denied',?)",
+                            (gate.to_string(), agent, at),
+                        )
+                        .unwrap()
+                    };
+                    let up = FollowUp::Escalation(gate);
+                    let follow =
+                        |duty: &DutyWake| block_on(pool.follow_up(&duty.duty_id, duty.lead, &up));
+                    ask(run_.session.session_id.to_string(), "2999-01-01");
+                    says(follow(one), "nothing shows");
+                    ask(one.lead.to_string(), "2020-01-01");
+                    says(follow(one), "nothing shows");
+                    ask(one.lead.to_string(), "2999-01-01");
+                    follow(one).unwrap();
+                    assert_eq!(state(&db, &one.duty_id).0, "fulfilled");
+                    // The same for the other: nobody has to look after what is closed.
+                    change(&pool, "x", whole, Cancel).unwrap();
+                    assert_eq!(block_on(pool.cancel_task(whole)).unwrap().left, 0);
+                    assert_eq!(state(&db, &two.duty_id).0, "cancelled");
+                    assert!(!block_on(pool.admit_wake(&two.duty_id, two.lead, "t")).unwrap());
+                }
+
+                #[test]
+                fn a_patrol_keeps_its_place_until_somebody_closes_it() {
+                    let (dir, pool, whole, _, _) = split(1);
+                    let db = conn(&dir);
+                    let patrol = |id: &str| {
+                        db.execute(
+                            "INSERT INTO coordination_duties(id,work_item_id,batch_id,duty_kind,lead_agent_id,status,created_at,updated_at)
+                             SELECT ?1,id,?1,'patrol',owner_agent_id,'watching_batch','now','now' FROM work_items WHERE id=?2",
+                            (id, whole.to_string()),
+                        )
+                    };
+                    let now = |id: &str, status: &str| {
+                        db.execute(
+                            "UPDATE coordination_duties SET status=? WHERE id=?",
+                            (status, id),
+                        )
+                        .unwrap()
+                    };
+                    patrol("dty_1").unwrap();
+                    now("dty_1", "escalated");
+                    patrol("dty_2").unwrap_err();
+                    now("dty_1", "fulfilled");
+                    patrol("dty_2").unwrap();
+                    now("dty_2", "escalated");
+                    // Nor does it end with its Task: what it started may still run.
+                    change(&pool, "x", whole, Cancel).unwrap();
+                    assert_eq!(block_on(pool.cancel_task(whole)).unwrap().left, 0);
+                    assert_eq!(state(&db, "dty_2").0, "escalated");
+                }
+
+                #[test]
+                fn subtree_cancel_yields_every_16_and_reports_unconfirmed_children_as_failed() {
+                    let (dir, pool) = alone();
+                    let whole = create(&pool, draft(&pool, "whole")).unwrap();
+                    let middle = part(&pool, "middle", whole, &[]).unwrap();
+                    let parts: Vec<_> = (0..40)
+                        .map(|i| part(&pool, &format!("part {i}"), middle, &[]).unwrap())
+                        .collect();
+                    let batch = watch(&pool, "b", middle, &parts).unwrap();
+                    let start =
+                        |n: usize| send(&dir, &pool, parts[n], &n.to_string(), &batch).unwrap();
+                    let (runs, rests, begins) = (start(0), start(1), start(2));
+                    take(&pool, &runs.session).unwrap();
+                    take(&pool, &rests.session).unwrap();
+                    let end_ = settled(Outcome::Failed, 1);
+                    finish(
+                        &pool,
+                        &rests.session,
+                        end_,
+                        Some(next("go on", Some("2999-01-01T00:00:00Z"))),
+                    )
+                    .unwrap();
+                    let open = || -> i64 {
+                        conn(&dir)
+                            .query_row(
+                                "SELECT count(*) FROM work_items WHERE lifecycle='open'",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .unwrap()
+                    };
+                    assert_eq!(open(), 42);
+                    change(&pool, "x", whole, Cancel).unwrap();
+                    assert_eq!(open(), 26);
+                    // Another write gets its turn, and nothing new starts in what is left.
+                    create(&pool, draft(&pool, "meanwhile")).unwrap();
+                    says(part(&pool, "new", middle, &[]), "being cancelled");
+                    let last = why(send(&dir, &pool, parts[39], "39", &batch));
+                    assert!(last.contains("being cancelled"), "{last}");
+                    let go_on = || block_on(pool.cancel_task(whole)).unwrap();
+                    assert_eq!(go_on().left, 10);
+                    // What is still at work is not said to have stopped, nor is what it is a part of.
+                    let left = go_on();
+                    let its = (parts[0].to_string(), runs.session.session_id);
+                    assert_eq!((left.left, &left.running), (3, &vec![its]));
+                    assert_eq!(go_on(), left);
+                    assert_eq!(closed(&pool, &runs), None);
+                    assert_eq!(closed(&pool, &rests).as_deref(), Some("cancelled"));
+                    assert_eq!(closed(&pool, &begins).as_deref(), Some("cancelled"));
+                    // Its next step does not begin either.
+                    let state =
+                        finish(&pool, &runs.session, settled(Outcome::Cancelled, 1), None).unwrap();
+                    assert_eq!(state.unwrap().outcome.as_deref(), Some("cancelled"));
+                    // One level at a time, from the inside out.
+                    assert_eq!([go_on().left, go_on().left, go_on().left], [2, 1, 0]);
+                    assert_eq!(status(&pool, whole).1, "archived");
+                    // Nobody is woken for what was given up.
+                    assert!(wakes(&pool).is_empty());
+                    change(&pool, "x", whole, Cancel).unwrap();
+                    says(change(&pool, "y", whole, Cancel), "closed");
+                }
+
+                #[test]
+                fn work_is_handed_from_bot_to_bot_three_times_at_most() {
+                    let (dir, pool) = alone();
+                    let db = conn(&dir);
+                    let bots: Vec<String> = db
+                        .prepare("SELECT id FROM agents WHERE bot_role IS NOT NULL ORDER BY id")
+                        .unwrap()
+                        .query_map([], |r| r.get(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<_>>()
+                        .unwrap();
+                    assert!(bots.len() >= 2);
+                    let give = |task: WorkItemId, bot: usize| {
+                        db.execute(
+                            "UPDATE work_items SET owner_agent_id=? WHERE id=?",
+                            (&bots[bot], task.to_string()),
+                        )
+                    };
+                    let mut chain = vec![create(&pool, draft(&pool, "0")).unwrap()];
+                    // However deep a Bot splits up its own work, that hands nothing over.
+                    for i in 1..8 {
+                        chain.push(part(&pool, &i.to_string(), chain[i - 1], &[]).unwrap());
+                    }
+                    let own: String = db
+                        .query_row(
+                            "SELECT owner_agent_id FROM work_items WHERE id=?",
+                            [chain[0].to_string()],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let own = bots.iter().position(|b| *b == own).unwrap();
+                    let other = 1 - own;
+                    // own, other, own: twice. Then the third time, then once too often.
+                    give(chain[2], other).unwrap();
+                    give(chain[7], other).unwrap();
+                    assert!(give(chain[5], other).is_err());
+                    give(chain[7], own).unwrap();
+                    give(chain[5], other).unwrap_err();
+                }
             }
 
             #[test]
