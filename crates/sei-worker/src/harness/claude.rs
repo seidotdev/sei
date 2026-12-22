@@ -3,13 +3,14 @@
 use super::{
     Approvals, Boxed, NotSent, PendingKind, TurnEnd, TurnOutcome, TurnSpec, Undelivered, account,
     capture::{Capture, Done},
+    diary,
     lines::{Lines, feed},
     unavailable,
 };
 use crate::policy::Access;
 use sei_claude_agent_sdk::{
-    CLIConnectionError, ClaudeAgentClient, ClaudeAgentOptions, PermissionResult,
-    SystemPromptPreset, ToolPermissionContext, Transport,
+    CLIConnectionError, ClaudeAgentClient, ClaudeAgentOptions, PermissionResult, SdkMcpToolResult,
+    SystemPromptPreset, ToolPermissionContext, Transport, async_tool, create_sdk_mcp_server,
 };
 use sei_types::store::Opened;
 use serde_json::{Map, Value, json};
@@ -183,7 +184,23 @@ impl Session {
         if let Some(extra) = &spec.instructions {
             prompt = prompt.with_append(extra);
         }
+        let tools = diary::tools().map(|tool| {
+            let approvals = approvals.clone();
+            async_tool(tool.name, tool.description, tool.schema, move |input| {
+                let answer = approvals.look_up(tool.name, input, None);
+                async move {
+                    match answer.await {
+                        Ok(text) => SdkMcpToolResult::text(text),
+                        Err(why) => SdkMcpToolResult::error(why),
+                    }
+                }
+            })
+        });
         let options = ClaudeAgentOptions::builder()
+            .sdk_mcp_server(
+                diary::SERVER,
+                create_sdk_mcp_server(diary::SERVER, tools.into()),
+            )
             .system_prompt_preset(prompt)
             // A prompt is text: it never runs as a slash command.
             .verbatim_prompts(true)
@@ -539,6 +556,8 @@ impl Approvals {
                 .map(|path| (at(path), Access::Write)),
             "Read" => text("file_path").map(|path| (at(path), Access::Read)),
             "Glob" | "Grep" => Some((at(text("path").unwrap_or(".")), Access::Read)),
+            // The daemon decides what it may read.
+            _ if diary::ours(tool) && self.running() => return PermissionResult::allow(),
             _ => None,
         };
         // `..` would name another place than the grant's prefix suggests.

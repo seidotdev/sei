@@ -2,6 +2,7 @@
 pub mod checkpoint;
 pub mod daemon;
 mod derived;
+mod diary;
 pub(crate) mod live;
 pub mod project;
 mod provider;

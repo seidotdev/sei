@@ -4,7 +4,8 @@ prompt picks the behavior with `fake:<mode>`: edit (write hello.txt), ask (reque
 hang (start a command, then wait to be interrupted), leave (end the turn with a command still
 running, which ends once $FAKE_TURNS_LOG.go exists; then answer that on its own), retry
 (report a retry, compact, and send the end of something else before the prompt's own), vanish
-(take the prompt and exit). With FAKE_TURNS_LOG set, `<log>.sent` lists every session start,
+(take the prompt and exit), diary (call the host tool named after `fake:diary` with the JSON
+arguments behind it). With FAKE_TURNS_LOG set, `<log>.sent` lists every session start,
 instruction and prompt, and `<log>.claude` every process."""
 import json, os, sys, threading, time, uuid
 
@@ -106,6 +107,26 @@ def retry(prompt):
     say("msg_late", "after the summary")
     end(prompt)
 
+def diary(prompt, text):
+    name, given = text.rsplit("fake:diary ", 1)[1].split(" ", 1)
+    given = json.loads(given)
+    if "sei" not in servers:
+        return end(prompt, subtype="error_during_execution", is_error=True)
+    tool("t5", "mcp__sei__" + name, given)
+    send({"type": "control_request", "request_id": "may", "request": {"subtype": "can_use_tool",
+          "tool_name": "mcp__sei__" + name, "tool_use_id": "t5", "input": given, "permission_suggestions": []}})
+    def call():
+        send({"type": "control_request", "request_id": "diary", "request": {"subtype": "mcp_message", "server_name": "sei",
+              "message": {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": given}}}})
+    def told(response):
+        result = response["mcp_response"]["result"]
+        with open(str(log) + ".diary", "w") as f:
+            json.dump(result, f)
+        answer("t5", result["content"], result.get("isError", False))
+        end(prompt)
+    waiting.update(may=lambda response: call(), diary=told)
+
+servers, waiting = [], {}
 record(".claude", str(os.getpid()))
 if resumed and log and os.path.exists(log + ".refuse"):
     record(".sent", "resume-refused")
@@ -120,6 +141,8 @@ for line in sys.stdin:
         request = message["request"]
         if request["subtype"] == "initialize" and request.get("appendSystemPrompt"):
             record(".sent", "instructions:" + request["appendSystemPrompt"])
+        if request["subtype"] == "initialize":
+            servers = request.get("sdkMcpServers") or []
         send({"type": "control_response", "response": {
             "subtype": "success", "request_id": message["request_id"],
             "response": {"account": {"email": "one@example.test", "apiProvider": "firstParty"}}}})
@@ -130,8 +153,10 @@ for line in sys.stdin:
                 terminal_reason="aborted_tools", errors=["interrupted"])
             running = None
     elif message["type"] == "control_response":
-        behavior = message["response"]["response"]["behavior"]
-        record(".sent", "answer:" + behavior)
+        response = message["response"]["response"]
+        if "behavior" in response:
+            record(".sent", "answer:" + response["behavior"])
+        waiting.pop(message["response"]["request_id"], lambda response: None)(response)
     elif message["type"] == "user":
         prompt, text = message["uuid"], message["message"]["content"]
         record(".sent", "prompt:" + text)
@@ -150,5 +175,7 @@ for line in sys.stdin:
             send({"type": "control_request", "request_id": "ask1", "request": {
                 "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "t4",
                 "input": {"command": "touch ran.txt"}, "permission_suggestions": []}})
+        elif mode == "diary":
+            diary(prompt, text)
         else:
             {"edit": edit, "leave": leave, "retry": retry}[mode](prompt)

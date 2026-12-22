@@ -1,8 +1,10 @@
 // The only tools Pi gets from Sei. Pi has no sandbox, so none of them touches a file here: each
 // call goes to the Worker, which alone opens anything. This limits what Pi offers its model; it
-// does not isolate the Pi process.
+// does not isolate the Pi process. `DIARY`, set in front of this by the Worker, has the tools that
+// look up the Session's history.
 const path = { type: "string", description: "Path inside the workspace" };
 const TOOLS = {
+	...DIARY,
 	sei_read: {
 		description: "Read a UTF-8 text file in the workspace. Long files come in parts; pass `offset` to go on.",
 		properties: { path, offset: { type: "integer", description: "First line, from 1" } },

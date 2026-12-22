@@ -341,7 +341,8 @@ pub async fn run(
                 }
             }
             _ = shared.changed.notified() => {}
-            _ = &mut grace => shared.update(|life| life.seen_client = true),
+            // Once over, it would be ready again on every pass.
+            _ = &mut grace, if !grace.is_elapsed() => shared.update(|life| life.seen_client = true),
             _ = terminate.recv() => shared.update(|life| life.phase = Phase::Stopping),
             Some(_) = connections.join_next() => {}
         }
@@ -1026,6 +1027,7 @@ async fn one_turn(
         &shared.queues,
         checkpoints,
         shared.leaving.subscribe(),
+        &shared.derived.zone,
     );
     // The Session is running, so facts an older process leaves wait until it is settled.
     let mut left = Vec::new();
@@ -1396,22 +1398,18 @@ async fn handle(
                     .collect::<Vec<_>>()
             ))
         }
+        "diary.read" => {
+            let (reader, zone) = (sei_types::store::SliceReader::Owner, &shared.derived.zone);
+            crate::diary::read(&shared.store, reader, None, zone, params).await
+        }
+        "diary.event_payload" => {
+            let reader = sei_types::store::SliceReader::Owner;
+            crate::diary::event_payload(&shared.store, reader, None, params).await
+        }
         "diary.search" => {
             let text = |key: &str| params[key].as_str().map(str::to_owned);
-            let day = |key: &str| match text(key) {
-                // The index compares days as text, so only the full form will do.
-                Some(day)
-                    if day
-                        .parse::<jiff::civil::Date>()
-                        .is_ok_and(|d| d.to_string() == day) =>
-                {
-                    Ok(Some(day))
-                }
-                Some(day) => Err(error(
-                    ErrorCode::InvalidParams,
-                    &format!("{day} is not a date like 2026-01-31"),
-                )),
-                None => Ok(None),
+            let day = |key: &str| {
+                crate::diary::day(params, key).map(|day| day.map(|day| day.to_string()))
             };
             let agent = text("agent_id")
                 .map(|id| {
@@ -2531,7 +2529,7 @@ fn internal(e: impl std::fmt::Display) -> SeiError {
     error(ErrorCode::Internal, &e.to_string())
 }
 
-fn error(code: ErrorCode, message: &str) -> SeiError {
+pub(crate) fn error(code: ErrorCode, message: &str) -> SeiError {
     SeiError {
         code,
         message: message.into(),

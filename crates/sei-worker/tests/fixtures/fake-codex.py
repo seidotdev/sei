@@ -11,7 +11,8 @@ interrupted), deaf (the same, but never confirm the interrupt), vanish (take the
 without a reply), compact (compact in the middle of a turn), hold (finish once
 $FAKE_TURNS_LOG.go exists), tool (run a command until $FAKE_TURNS_LOG.go exists, and only then
 read what turn/steer added), refuse (the same, but refuse turn/steer), mute (the same, but never
-answer turn/steer). With FAKE_TURNS_LOG set, every turn/start appends a
+answer turn/steer), diary (call the host tool that the prompt names after `fake:diary`, with the
+JSON arguments behind it). With FAKE_TURNS_LOG set, every turn/start appends a
 line to that file, outside the workspace."""
 import json, os, subprocess, sys, threading, time
 
@@ -154,6 +155,28 @@ def compact():
     item({"type": "agentMessage", "id": "m2", "text": "after the summary"})
     finish("completed")
 
+calls = 0
+def diary(prompt):
+    global calls
+    calls += 1  # A request ID is never used twice on a connection.
+    # Codex keeps the tools a thread was started with.
+    name, arguments = prompt.rsplit("fake:diary ", 1)[1].split(" ", 1)
+    if name not in state("tools").split():
+        return finish("failed")
+    call = {"type": "dynamicToolCall", "id": "d1", "tool": name, "arguments": json.loads(arguments), "status": "inProgress"}
+    send({"method": "item/started", "params": {"threadId": thread, "turnId": "u1", "item": call}})
+    send({"id": "d%d" % calls, "method": "item/tool/call", "params": {"threadId": thread, "turnId": "u1",
+          "callId": "d1", "tool": name, "arguments": json.loads(arguments)}})
+
+def told(result):
+    # The model's side of it, for the test to look at.
+    with open(os.environ["FAKE_TURNS_LOG"] + ".diary", "w") as f:
+        json.dump(result, f)
+    call = {"type": "dynamicToolCall", "id": "d1", "tool": "sei_diary_read", "arguments": {},
+            "contentItems": result["contentItems"], "success": result["success"], "status": "completed"}
+    send({"method": "item/completed", "params": {"threadId": thread, "turnId": "u1", "item": call}})
+    finish("completed")
+
 def leave():
     item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}}
     command = {"type": "commandExecution", "id": "b1", "command": "make watch"}
@@ -203,6 +226,7 @@ for line in sys.stdin:
         if mode == "noisy":
             child = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             note("grandchild", str(child.pid))
+        capable = (message["params"].get("capabilities") or {}).get("experimentalApi")
         send({"id": ident, "result": {"userAgent": "codex_cli_rs/0.179.0 (fake)"}})
     elif method == "config/read":
         send({"id": ident, "result": {"config": {"developer_instructions": os.environ.get("FAKE_OWN")}, "origins": {}}})
@@ -224,6 +248,9 @@ for line in sys.stdin:
     elif method == "thread/start":
         thread = "t%d" % (started() + 1)
         sent("start")
+        if os.environ.get("FAKE_TURNS_LOG") and capable:
+            with open(os.environ["FAKE_TURNS_LOG"] + ".tools", "w") as f:
+                f.write(" ".join(t["name"] for t in message["params"].get("dynamicTools", [])))
         if message["params"].get("model"):
             sent("model:" + message["params"]["model"])
         if message["params"].get("developerInstructions"):
@@ -282,6 +309,8 @@ for line in sys.stdin:
             compact()
         elif mode == "hold":
             hold()
+        elif mode == "diary":
+            diary(prompt)
         elif mode in ("tool", "refuse", "mute"):
             tool()
         elif mode == "ask":
@@ -300,6 +329,8 @@ for line in sys.stdin:
         if mode != "deaf":
             send({"id": ident, "result": {}})
             finish("interrupted")
+    elif calls and ident == "d%d" % calls:
+        told(message["result"])
     elif ident == "s1":
         decision = message.get("result", {}).get("decision", "error")
         note("decision", decision)

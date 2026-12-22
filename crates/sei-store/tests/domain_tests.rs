@@ -1668,6 +1668,7 @@ fn model_diary_rechecks_reader_reset_and_current_project_on_every_page() {
         before_seq: None,
         from_unix_seconds: None,
         until_unix_seconds: None,
+        words: Vec::new(),
     };
     submit(&pool, vec![append(head(A, 1, 0), &[31, 32, 33, 34])]).unwrap();
     let read = |reader, query, cursor| {
@@ -1868,6 +1869,7 @@ fn diary_grants_isolate_tasks_sharing_a_session_and_turn() {
         before_seq: None,
         from_unix_seconds: None,
         until_unix_seconds: None,
+        words: Vec::new(),
     };
     for (i, task) in [
         (1, first),
@@ -2356,6 +2358,7 @@ fn lost_dispatch_ack_returns_the_same_input_without_delivery_after_restart() {
                 before_seq: None,
                 from_unix_seconds: None,
                 until_unix_seconds: None,
+                words: Vec::new(),
             },
             None,
             1.try_into().unwrap(),

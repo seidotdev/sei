@@ -324,6 +324,23 @@ enum Queue {
 
 #[derive(Subcommand)]
 enum Diary {
+    /// Show what a Session or Bot said and did, newest first.
+    Read {
+        /// The full ID.
+        #[arg(long)]
+        agent: String,
+        /// Only this day, as YYYY-MM-DD.
+        #[arg(long)]
+        date: Option<String>,
+        /// Only what came before this entry; for the next page.
+        #[arg(long)]
+        before_seq: Option<u64>,
+        /// At most 100.
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        #[arg(long)]
+        json: bool,
+    },
     /// Find text in what you and your agents said, newest first.
     Search {
         query: String,
@@ -729,27 +746,53 @@ async fn agents(home: &Path, as_json: bool) -> Result<(), (u8, String)> {
 }
 
 async fn diary(home: &Path, action: Diary) -> Result<(), (u8, String)> {
-    let Diary::Search {
-        query,
-        agent,
-        from,
-        to,
-        limit,
-        json,
-    } = action;
+    let (method, params, json) = match action {
+        Diary::Search {
+            query,
+            agent,
+            from,
+            to,
+            limit,
+            json,
+        } => {
+            let params = json!({ "query": query, "agent_id": agent, "from": from, "to": to,
+                "limit": limit });
+            ("diary.search", params, json)
+        }
+        Diary::Read {
+            agent,
+            date,
+            before_seq,
+            limit,
+            json,
+        } => {
+            let params = json!({ "agent_id": agent, "date_from": date, "date_to": date,
+                "before_seq": before_seq, "limit": limit });
+            ("diary.read", params, json)
+        }
+    };
     let mut connection = local::connect(home, true, Some(&launch))
         .await
         .map_err(fail)?
         .expect("started");
-    let params = json!({ "query": query, "agent_id": agent, "from": from, "to": to,
-        "limit": limit });
-    let found = connection
-        .call("diary.search", params)
-        .await
-        .map_err(fail)?;
+    let found = connection.call(method, params).await.map_err(fail)?;
     if json {
         println!("{found}");
         return Ok(());
+    }
+    for e in found["entries"].as_array().into_iter().flatten() {
+        let text = |key: &str| e[key].as_str().unwrap_or_default();
+        println!(
+            "{}  {}  {}: {}{}",
+            e["seq"],
+            text("occurred_at"),
+            text("kind"),
+            text("text").replace(char::is_control, " "),
+            if e["truncated"] == true { "…" } else { "" }
+        );
+    }
+    if let Some(seq) = found["before_seq"].as_i64() {
+        eprintln!("sei: there is more; go on with --before-seq {seq}");
     }
     for m in found.as_array().into_iter().flatten() {
         let text = |key: &str| m[key].as_str().unwrap_or_default();

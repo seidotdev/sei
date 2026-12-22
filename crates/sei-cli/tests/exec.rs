@@ -3806,3 +3806,183 @@ fn after_a_crash_a_turn_somebody_waits_for_goes_on_only_if_they_come_back() {
     assert!(sent(&log).iter().any(|s| s.starts_with("interrupt:")));
     assert_eq!(turns(&log), ["tool", "tool"]);
 }
+
+/// Let the model call a diary tool in a turn of its own; whether that worked, and what it got.
+fn looked_up(
+    dir: &Path,
+    log: &Path,
+    id: &str,
+    tool: &str,
+    params: serde_json::Value,
+    more: &[&str],
+) -> (bool, String) {
+    let file = log.with_extension("log.diary");
+    let _ = fs::remove_file(&file);
+    let prompt = format!("fake:diary {tool} {params}");
+    let (code, said, _) = go_on(dir, log, id, &prompt, more);
+    assert_eq!(code, 0, "{said}");
+    let got: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    // Codex's answer, or an MCP result.
+    let (ok, parts) = match got["success"].as_bool() {
+        Some(ok) => (ok, &got["contentItems"]),
+        None => (got["isError"] != true, &got["content"]),
+    };
+    (ok, parts[0]["text"].as_str().unwrap().to_owned())
+}
+
+#[test]
+fn sei_diary_read_enforces_pagination_and_blocks_unauthorized_cross_agent_access() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let exec = |prompt: &str| turn(dir.path(), &["exec", "--project", &project, prompt]);
+    let other = exec("the other codeword is walrus fake:edit");
+    let mine = exec("the codeword is heron fake:big");
+    let look = |tool: &str, params: serde_json::Value, more: &[&str]| {
+        looked_up(dir.path(), &log, &mine, tool, params, more)
+    };
+    let read = |params: serde_json::Value, more: &[&str]| {
+        let (ok, text) = look("sei_diary_read", params, more);
+        assert!(ok, "{text}");
+        assert!(text.len() <= 17 * 1024, "one answer is bounded");
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+    };
+    let refused = |tool: &str, params: serde_json::Value, code: &str| {
+        let (ok, text) = look(tool, params, &[]);
+        assert!(!ok && text.starts_with(code), "{text}");
+        assert!(!text.contains("walrus"), "{text}");
+    };
+
+    // A page at a time, newest first. Each entry comes once, and only from this Session.
+    let (mut seen, mut before) = (Vec::new(), serde_json::Value::Null);
+    let newest = read(serde_json::json!({}), &[])["entries"][0]["seq"].clone();
+    let upto = newest.as_i64().unwrap() + 1;
+    loop {
+        let mut params = serde_json::json!({ "limit": 1, "before_seq": before });
+        if before.is_null() {
+            params["before_seq"] = upto.into();
+        }
+        let page = read(params, &[]);
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{page}");
+        seen.push(entries[0].clone());
+        before = page["before_seq"].clone();
+        if page["more"] == false {
+            break;
+        }
+    }
+    let texts: Vec<_> = seen.iter().map(|e| e["text"].as_str().unwrap()).collect();
+    assert!(texts.iter().any(|t| t.contains("heron")), "{texts:?}");
+    assert!(texts.contains(&"shell cat big"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("walrus")), "{texts:?}");
+    let mut ids: Vec<_> = seen.iter().map(|e| e["id"].to_string()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), seen.len());
+
+    // The words are looked for in messages; what the model is saying right now is one of them.
+    let found = read(serde_json::json!({ "query": "HERON codeword" }), &[]);
+    let found = found["entries"].as_array().unwrap();
+    assert!(
+        found
+            .iter()
+            .any(|e| e["text"] == "the codeword is heron fake:big")
+    );
+    let none = read(serde_json::json!({ "date_to": "2001-01-01" }), &[]);
+    assert_eq!(none["entries"], serde_json::json!([]));
+
+    // Another Session's diary stays shut, by its ID and by an event's.
+    let theirs = facts_of(dir.path(), &other);
+    refused(
+        "sei_diary_read",
+        serde_json::json!({ "agent_id": other }),
+        "SCOPE_FORBIDDEN",
+    );
+    refused(
+        "sei_diary_event_payload",
+        serde_json::json!({ "event_id": theirs, "tail": 5 }),
+        "SCOPE_FORBIDDEN",
+    );
+
+    // 1.5 MB of output opens in bounded parts, and never as a whole.
+    let result = seen.iter().find(|e| e["kind"] == "tool.result").unwrap();
+    assert_eq!(result["text"], "finished, exit code 0, 1500000 bytes");
+    let id = result["id"].clone();
+    let whole = serde_json::json!({ "event_id": id });
+    refused("sei_diary_event_payload", whole, "INVALID_PARAMS");
+    let from = serde_json::json!({ "event_id": id, "offset": 1_499_000 });
+    for harness in [CODEX, CLAUDE] {
+        let (ok, text) = look("sei_diary_event_payload", from.clone(), &harness);
+        assert!(ok, "{text}");
+        let part: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(part["text"], "z".repeat(1000));
+        assert_eq!(
+            (&part["byte_length"], &part["more"]),
+            (&1_500_000.into(), &false.into())
+        );
+    }
+
+    // The CLI reads through the same door: the same entries for the same question.
+    let limit = serde_json::json!({ "limit": 3, "before_seq": upto });
+    let model = read(limit, &CLAUDE);
+    let args = [
+        "diary",
+        "read",
+        "--agent",
+        &mine,
+        "--limit",
+        "3",
+        "--json",
+        "--before-seq",
+    ];
+    let mut args = args.to_vec();
+    let upto = upto.to_string();
+    args.push(&upto);
+    let out = sei(dir.path(), "edit", &args);
+    let cli: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cli, model);
+
+    // What was read is not written down again: erasing the original must leave no copy.
+    let results = facts(dir.path(), &mine)
+        .into_iter()
+        .filter(|(kind, _)| kind == "tool.result");
+    let notes = results.filter(|(_, fact)| fact["blob_sha256"].is_null());
+    let (mut count, note) = (0, "an earlier part of this Session's own history");
+    for (_, fact) in notes {
+        assert_eq!(fact["content_blocks"][0]["text"], note);
+        count += 1;
+    }
+    assert!(count >= 10, "{count}");
+}
+
+/// The ID of the first thing said in a Session.
+fn facts_of(dir: &Path, session: &str) -> String {
+    let db = rusqlite::Connection::open(dir.join("space/sei.db")).unwrap();
+    db.query_row(
+        "SELECT id FROM timeline_events WHERE agent_id=? AND kind='message.user' ORDER BY seq",
+        [session],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_daemon_that_nobody_uses_stays_off_the_processor() {
+    let (dir, _repo, _project) = space();
+    let _daemon = resident(dir.path(), &dir.path().join("turns.log"));
+    let pid = daemon_pid(dir.path()).to_string();
+    let used = || {
+        let ps = Command::new("ps")
+            .args(["-o", "time=", "-p", &pid])
+            .output();
+        let time = String::from_utf8(ps.unwrap().stdout).unwrap();
+        (time.trim().split(':')).fold(0.0, |sum, part| sum * 60.0 + part.parse::<f64>().unwrap())
+    };
+    // Past the time it waits for its first client.
+    std::thread::sleep(std::time::Duration::from_millis(10_500));
+    let before = used();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let spent = used() - before;
+    assert!(spent < 1.5, "{spent} s of 3");
+}

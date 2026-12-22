@@ -9,7 +9,7 @@ use sei_types::{
 pub struct Derived {
     store: StorePool,
     /// The user's IANA zone, which decides where a day ends.
-    zone: String,
+    pub zone: String,
     /// Opened when first needed. One at a time: two writers would only repeat each other's work.
     index: tokio::sync::Mutex<Option<SearchDb>>,
 }

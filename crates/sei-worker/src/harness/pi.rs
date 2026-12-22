@@ -4,6 +4,7 @@
 use super::{
     Approvals, Boxed, NotSent, TurnEnd, TurnOutcome, TurnSpec, Undelivered,
     capture::{Capture, Done},
+    diary,
     lines::{Lines, feed},
     unavailable,
 };
@@ -27,7 +28,14 @@ use tokio::{
 };
 
 const GATE: &str = include_str!("pi-gate.js");
-const TOOLS: [&str; 4] = ["sei_read", "sei_list", "sei_write", "sei_edit"];
+const TOOLS: [&str; 6] = [
+    "sei_read",
+    "sei_list",
+    "sei_write",
+    "sei_edit",
+    "sei_diary_read",
+    "sei_diary_event_payload",
+];
 /// Longest Pi may take to answer a question that needs no model.
 const ANSWER: Duration = Duration::from_secs(60);
 
@@ -41,7 +49,13 @@ impl Setup {
         let folder = of("TMPDIR").map_or_else(std::env::temp_dir, Path::to_owned);
         let setup = Self(folder.join(format!("pi-{}", uuid::Uuid::new_v4())));
         fs::DirBuilder::new().mode(0o700).create(&setup.0)?;
-        fs::write(setup.gate(), GATE)?;
+        let tools = diary::tools().map(|tool| {
+            let made = json!({ "description": tool.description,
+                "properties": tool.schema["properties"], "required": tool.schema["required"] });
+            (tool.name.to_owned(), made)
+        });
+        let tools = Value::Object(tools.into_iter().collect());
+        fs::write(setup.gate(), format!("const DIARY = {tools};\n{GATE}"))?;
         // Pi would follow a link out of the workspace, so it does not look for these itself.
         let mut told = Vec::new();
         if let Some(home) = of("HOME") {
@@ -486,6 +500,24 @@ impl Session {
             .as_str()
             .filter(|_| frame["method"] == "input" && frame["title"] == "sei.file")
             .and_then(|text| serde_json::from_str::<Value>(text).ok());
+        let looks_up = |asked: &&Value| {
+            asked["tool"].as_str().is_some_and(diary::ours)
+                && self.turn.is_some()
+                && asked["id"].as_str().is_some_and(|id| capture.knows(id))
+        };
+        if let Some(asked) = asked.as_ref().filter(looks_up) {
+            let tool = asked["tool"].as_str().unwrap_or_default();
+            let answer = self.approvals.look_up(tool, asked["params"].clone(), None);
+            let (commands, id) = (self.commands.clone(), id.clone());
+            tokio::spawn(async move {
+                let answer = answer.await;
+                let answer =
+                    json!({ "ok": answer.is_ok(), "text": answer.unwrap_or_else(|why| why) });
+                commands.write(&json!({ "type": "extension_ui_response", "id": id,
+                    "value": answer.to_string() }));
+            });
+            return;
+        }
         let answer = match asked {
             Some(asked) => self.file(&asked, capture, outcome),
             None => None,

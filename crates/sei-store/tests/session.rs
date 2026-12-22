@@ -1139,6 +1139,7 @@ mod handover {
         }
         // What was left out is named, and a quoted command is not one.
         assert!(text.contains("Left out: 2 older messages") && text.contains("private or system"));
+        assert!(text.contains("`sei_diary_read`"), "and where to find it");
         assert!(text.contains("\n/\u{2060}compact now\n/usr/bin is a path\n<\u{2060}/earlier"));
         assert_eq!(text.matches("</earlier-conversation>").count(), 1);
         // What is in force alone can be too much; then nothing is sent, not a part of it.
@@ -1165,7 +1166,8 @@ mod handover {
         use sei_store::{BranchStore, PurgeStore, QueueStore, TimelineStore};
         use sei_types::schema::CheckpointKind;
         use sei_types::store::{
-            Cut, CutPoint, Forked, PurgeRequest, PurgeTarget, Rewound, SessionFork, SessionRewind,
+            Cut, CutPoint, DiaryQuery, Forked, PurgeRequest, PurgeTarget, Rewound, SessionFork,
+            SessionRewind, SliceReader,
         };
         type Answer<T> = Result<T, sei_types::error::SeiError>;
 
@@ -1493,6 +1495,14 @@ mod handover {
                 read.contains("two") && !read.contains("THE-SECRET"),
                 "{read}"
             );
+            let left = looked_up(&pool, SliceReader::Owner, first.session_id).unwrap();
+            assert!(!left.concat().contains("THE-SECRET"), "{left:?}");
+            let whole = block_on(pool.diary_event(
+                SliceReader::Owner,
+                first.session_id,
+                E1.parse().unwrap(),
+            ));
+            assert!(!format!("{whole:?}").contains("THE-SECRET"), "{whole:?}");
             // The undone rewind and its undo are both on record, whichever path is shown.
             let done = block_on(pool.operations(first.session_id)).unwrap();
             let actions: Vec<_> = done.iter().map(|op| &op.operation["action"]).collect();
@@ -1534,6 +1544,122 @@ mod handover {
             assert_eq!(code(within), None, "the tool was changing files");
             assert_eq!(code(done), Some(after));
             assert_eq!(code(later), Some(by_hand));
+        }
+
+        /// What a reader is shown, oldest first, and whether it may open each of these events.
+        fn looked_up(
+            pool: &StorePool,
+            reader: SliceReader,
+            source: sei_types::id::AgentId,
+        ) -> Answer<Vec<String>> {
+            with_words(pool, reader, source, &[])
+        }
+
+        fn with_words(
+            pool: &StorePool,
+            reader: SliceReader,
+            source: sei_types::id::AgentId,
+            words: &[&str],
+        ) -> Answer<Vec<String>> {
+            let query = DiaryQuery {
+                source,
+                task: None,
+                subagent_key: None,
+                after_seq: None,
+                before_seq: None,
+                from_unix_seconds: None,
+                until_unix_seconds: None,
+                words: words.iter().map(|word| word.to_string()).collect(),
+            };
+            let page = block_on(pool.diary_slice(reader, &query, 100.try_into().unwrap()))?;
+            Ok((page.entries.into_iter().rev().map(|e| e.text)).collect())
+        }
+
+        #[test]
+        fn a_model_looks_up_only_its_own_session_from_its_last_reset_while_its_turn_runs() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, first) = open(&dir.path().join("space"));
+            let me = |turn: &DelegatedSession| SliceReader::Turn(turn.physical_session_id);
+            let own = first.session_id;
+            given(&pool, &first, true);
+            say(&pool, &first, vec![message(&first, E1, "one")]);
+            assert_eq!(
+                looked_up(&pool, me(&first), own).unwrap(),
+                ["fix the build", "one"]
+            );
+            end(&pool, &first, Outcome::Succeeded, "t1");
+            let one = end_of(&pool, &first);
+            // Its turn is over, so whatever is left of that process gets nothing more.
+            let late = looked_up(&pool, me(&first), own).unwrap_err();
+            assert_eq!(late.code, ErrorCode::Conflict);
+
+            // The end of the next input is unknown. Another model must not take it up again.
+            let second = resume(&pool, &first, "codex", "LOST").unwrap();
+            end(&pool, &second, Outcome::Unknown, "t1");
+            let third = SessionResumption {
+                idempotency_key: "three".into(),
+                session_id: own,
+                provider: "claude".into(),
+                model: None,
+                switch: true,
+                prompt: Some("three".into()),
+                author: ActorKind::User,
+                rebuild: true,
+            };
+            let third = block_on(pool.resume_session(&StoreCaller::Host, &third)).unwrap();
+            assert_eq!(
+                looked_up(&pool, me(&third), own).unwrap(),
+                ["fix the build", "one", "three"]
+            );
+            assert_eq!(
+                looked_up(&pool, SliceReader::Owner, own).unwrap(),
+                ["fix the build", "one", "LOST", "three"]
+            );
+
+            // Every word must be there, whatever the case.
+            let found = |words: &[&str]| with_words(&pool, me(&third), own, words).unwrap();
+            assert_eq!(found(&["BUILD", "fix"]), ["fix the build"]);
+            assert!(found(&["fix", "three"]).is_empty());
+
+            // A fork reads what it took over, not what its source did later.
+            let forked = fork(&pool, &first, "f", one).unwrap().session_id;
+            assert_eq!(
+                looked_up(&pool, SliceReader::Owner, forked).unwrap(),
+                ["fix the build", "one"]
+            );
+            let open = |reader, source, event: &str| {
+                block_on(pool.diary_event(reader, source, event.parse().unwrap())).map(drop)
+            };
+            open(SliceReader::Owner, forked, E1).unwrap();
+            // One turn's word opens no other Session, the fork included.
+            assert_eq!(
+                looked_up(&pool, me(&third), forked).unwrap_err().code,
+                ErrorCode::Conflict
+            );
+            open(me(&third), own, E1).unwrap();
+            assert!(open(me(&third), forked, E1).is_err());
+            // What the list leaves out does not open by its ID either.
+            let hidden: String = db(&dir)
+                .query_row(
+                    "SELECT id FROM timeline_events WHERE kind='message.user' AND physical_session_id=?",
+                    [second.physical_session_id.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            open(SliceReader::Owner, own, &hidden).unwrap();
+            assert!(open(me(&third), own, &hidden).is_err());
+
+            // A reset puts everything before it out of the model's reach, not out of the user's.
+            db(&dir)
+                .execute(
+                    "INSERT INTO work_items(id,kind,origin_role,title,active_agent_id,bound_agent_id,context_reset_seq,created_at,updated_at)
+                       VALUES('wrk_01KD0000000000000000000001','task','owner','T',?2,?2,?1,'now','now')",
+                    (one, own.to_string()),
+                )
+                .unwrap();
+            assert_eq!(looked_up(&pool, me(&third), own).unwrap(), ["three"]);
+            assert!(open(me(&third), own, E1).is_err());
+            open(SliceReader::Owner, own, E1).unwrap();
         }
     }
 }

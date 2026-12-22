@@ -495,6 +495,19 @@ async fn work(
                     .call("worker.handed_over", json!({ "state": state, "native_thread_id": thread }))
                     .await
                     .map(|given| handover(given, answer)),
+                // Refused or not, the turn goes on.
+                Out::Diary { tool, params, answer } => {
+                    let read = link
+                        .call("worker.diary", json!({ "tool": tool, "params": params }))
+                        .await;
+                    let (told, sent) = match read {
+                        Ok(found) => (Ok(found.to_string()), Ok(())),
+                        Err(Some(e)) => (Err(format!("{}: {}", json!(e.code).as_str().unwrap_or_default(), e.message)), Ok(())),
+                        Err(None) => (Err("the daemon is gone".into()), Err(None)),
+                    };
+                    let _ = answer.send(told);
+                    sent
+                }
                 Out::Process(pid) => link.call("worker.process", json!({ "pid": pid })).await.map(drop),
                 _ if fenced.is_some() => continue,
                 Out::Delta(d) => link

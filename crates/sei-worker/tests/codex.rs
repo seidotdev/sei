@@ -83,6 +83,7 @@ async fn streamed_output_never_shows_a_secret_split_across_frames_and_the_final_
             Out::Process(_)
             | Out::Running(_)
             | Out::Claim(_)
+            | Out::Diary { .. }
             | Out::Steered { .. }
             | Out::Opened(..)
             | Out::HandedOver { .. } => {}

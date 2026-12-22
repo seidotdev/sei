@@ -115,6 +115,28 @@ async fn no_prompt_is_sent_unless_the_gate_and_only_the_gate_offers_tools() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_daemon_answers_what_the_model_looks_up_and_no_copy_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = json!([
+        ["sei_diary_read", { "limit": 1 }],
+        ["sei_diary_read", { "agent_id": "other" }],
+        ["sei_diary_event_payload", { "event_id": "e", "tail": 5 }],
+    ]);
+    let (outcome, facts) = once(dir.path(), &files(calls)).await;
+    assert_eq!(outcome.end, TurnEnd::Completed, "a refusal is an answer");
+    assert_eq!(
+        sent(dir.path(), "sei_diary_"),
+        [
+            r#"read:ok:RECALLED {"limit":1}"#,
+            "read:refused:SCOPE_FORBIDDEN: only its own",
+            r#"event_payload:ok:RECALLED {"event_id":"e","tail":5}"#,
+        ]
+    );
+    assert_eq!(of(&facts, "tool.result").len(), 3);
+    assert!(!json!(facts).to_string().contains("RECALLED"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn files_are_read_and_changed_only_inside_the_workspace_and_never_through_a_link() {
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path().join("work");

@@ -86,7 +86,8 @@ fn admit(method: &str) -> Result<(), SeiError> {
     match method {
         "worker.claim" | "worker.report" | "worker.events" | "worker.delta" | "worker.blob"
         | "worker.process" | "worker.check" | "worker.candidate" | "worker.steer"
-        | "worker.steered" | "worker.running" | "worker.opened" | "worker.handed_over" => Ok(()),
+        | "worker.steered" | "worker.running" | "worker.opened" | "worker.handed_over"
+        | "worker.diary" => Ok(()),
         _ => Err(SeiError {
             code: ErrorCode::ScopeForbidden,
             message: format!("a Worker connection cannot call {method}"),
@@ -699,6 +700,8 @@ pub(crate) struct TurnHost<'a> {
     pub candidate: Option<sei_types::id::CheckpointId>,
     /// Set when the turn is to go on under the next daemon.
     leaving: watch::Receiver<bool>,
+    /// The user's IANA zone, which decides where a day ends.
+    zone: &'a str,
 }
 
 fn invalid(message: &str) -> SeiError {
@@ -718,6 +721,7 @@ impl<'a> TurnHost<'a> {
         queues: &'a watch::Sender<()>,
         checkpoints: Option<&'a crate::checkpoint::Checkpoints>,
         leaving: watch::Receiver<bool>,
+        zone: &'a str,
     ) -> Self {
         Self {
             store,
@@ -730,6 +734,7 @@ impl<'a> TurnHost<'a> {
             checkpoints,
             candidate: None,
             leaving,
+            zone,
         }
     }
 
@@ -802,6 +807,21 @@ impl<'a> TurnHost<'a> {
                     .await?;
                 self.told();
                 Ok(json!({ "expected_end_seq": end }))
+            }
+            // Who asks is this turn, whatever the arguments say.
+            "worker.diary" => {
+                let reader = sei_types::store::SliceReader::Turn(self.session.physical_session_id);
+                let own = Some(self.session.session_id);
+                let asked = &params["params"];
+                match params["tool"].as_str() {
+                    Some("sei_diary_read") => {
+                        crate::diary::read(self.store, reader, own, self.zone, asked).await
+                    }
+                    Some("sei_diary_event_payload") => {
+                        crate::diary::event_payload(self.store, reader, own, asked).await
+                    }
+                    _ => Err(invalid("no such tool")),
+                }
             }
             "worker.opened" => {
                 let opened = serde_json::from_value(params)
@@ -1085,7 +1105,7 @@ mod tests {
             let turn =
                 crate::live::Turn::new(session.session_id, session.physical_session_id, true);
             let leaving = watch::channel(false).1;
-            let mut host = TurnHost::new(&pool, &session, turn, &queues, None, leaving);
+            let mut host = TurnHost::new(&pool, &session, turn, &queues, None, leaving, "UTC");
             let activity = Some(json!({ "prompt": "p" }));
             let ended = link.serve(activity, &mut host, &mut false).await;
             // The answer comes only once the turn's end is stored.
@@ -1200,7 +1220,7 @@ mod tests {
         let (mut frames, _) = turn.subscribe();
         let queues = watch::channel(()).0;
         let leaving = watch::channel(false).1;
-        let mut host = TurnHost::new(&pool, &session, turn, &queues, None, leaving);
+        let mut host = TurnHost::new(&pool, &session, turn, &queues, None, leaving, "UTC");
         // The turn's prompt is already on the stream.
         let start = pool.stream_head(session.session_id).await.unwrap();
         let head = json!({ "segment_id": start.head_segment_id,
@@ -1285,6 +1305,22 @@ mod tests {
             .as_deref(),
             Some(&b"hello"[..])
         );
+
+        // The model reads as this turn, so not once the turn is over.
+        let read = json!({ "tool": "sei_diary_read", "params": {} });
+        let found = host.handle("worker.diary", read.clone()).await.unwrap();
+        assert_eq!(found["entries"].as_array().unwrap().len(), 2);
+        // A day is the user's. When one has begun here, it has not there, 25 hours behind.
+        let here = "Pacific/Kiritimati";
+        let today = jiff::Timestamp::now().in_tz(here).unwrap().date();
+        let day = json!({ "tool": "sei_diary_read", "params": { "date_from": today.to_string() } });
+        for (zone, count) in [(here, 2), ("Pacific/Pago_Pago", 0)] {
+            host.zone = zone;
+            let found = host.handle("worker.diary", day.clone()).await.unwrap();
+            assert_eq!(found["entries"].as_array().unwrap().len(), count, "{zone}");
+        }
+        pool.reconcile_sessions(&[]).await.unwrap();
+        assert!(host.handle("worker.diary", read).await.is_err());
     }
 
     #[tokio::test]

@@ -4,8 +4,8 @@ use rusqlite::{OptionalExtension, named_params};
 use sei_types::{
     id::{AgentId, ProjectId},
     policy::{DiaryReadGrant, DiaryReadPolicy},
-    schema::{DiaryChannel, TrustRole},
-    store::{DiaryEntry, DiaryPage, DiaryQuery, ModelDiaryReader},
+    schema::{DiaryChannel, ReadEvent, TrustRole},
+    store::{DiaryEntry, DiaryPage, DiaryQuery, DiarySlice, ModelDiaryReader, SliceReader},
 };
 use std::{
     num::NonZeroU32,
@@ -16,12 +16,74 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct DiaryCursor {
     store: Weak<Writer>,
-    reader: ModelDiaryReader,
+    reader: Reader,
     query: DiaryQuery,
     path_version: i64,
     segment: i64,
     stream_seq: i64,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reader {
+    Model(ModelDiaryReader),
+    Slice(SliceReader),
+}
+
+pub(super) fn slice(
+    pool: &StorePool,
+    reader: SliceReader,
+    query: DiaryQuery,
+    limit: NonZeroU32,
+) -> Result<DiarySlice> {
+    let page = read(pool, Reader::Slice(reader), query, None, limit)?;
+    Ok(DiarySlice {
+        entries: page.entries,
+        more: page.earlier.is_some(),
+    })
+}
+
+pub(super) fn event(
+    pool: &StorePool,
+    reader: SliceReader,
+    source: AgentId,
+    event: sei_types::id::EventId,
+) -> Result<ReadEvent> {
+    let found = pool.read_event(source, event)?;
+    let found = found.ok_or(StoreError::Forbidden)?;
+    if let SliceReader::Turn(_) = reader {
+        let ReadEvent::Current(current) = &found else {
+            return Err(StoreError::Forbidden);
+        };
+        let here = DiaryQuery {
+            source,
+            task: None,
+            subagent_key: None,
+            after_seq: Some(current.seq - 1),
+            before_seq: Some(current.seq + 1),
+            from_unix_seconds: None,
+            until_unix_seconds: None,
+            words: Vec::new(),
+        };
+        // A model can open what the list shows it, and nothing else. Asked after the read, so
+        // what was erased or reset meanwhile is not given out.
+        let listed = read(pool, Reader::Slice(reader), here, None, NonZeroU32::MIN)?;
+        if !listed.entries.iter().any(|entry| entry.id == event) {
+            return Err(StoreError::Forbidden);
+        }
+    }
+    Ok(found)
+}
+
+/// What a model can be shown at all.
+const SPEAKS: &str = "e.kind IN ('message.user','message.assistant','tool.call','tool.result')";
+/// An input nobody saw the end of may still be worked on. It is not shown to another model.
+pub(super) const SETTLED: &str =
+    "NOT (e.kind='message.user' AND EXISTS(SELECT 1 FROM timeline_events s
+    WHERE s.segment_id=e.segment_id AND s.stream_seq>e.stream_seq AND s.causation_event_id=e.id
+      AND s.kind='execution.observed' AND s.actor_kind='system' AND s.codec=0
+      AND json_extract(s.payload_json,'$.outcome') IN ('unknown','not_run')))";
+const NOT_RECALLED: &str = "NOT EXISTS(SELECT 1 FROM agent_queue_items q WHERE q.agent_id=:source
+    AND q.input_event_id=e.id AND q.status IN ('cancelled','recalled'))";
 
 pub(super) fn page(
     pool: &StorePool,
@@ -36,6 +98,16 @@ pub(super) fn page(
     {
         return Err(StoreError::Forbidden);
     }
+    read(pool, Reader::Model(reader), query, cursor, limit)
+}
+
+fn read(
+    pool: &StorePool,
+    reader: Reader,
+    query: DiaryQuery,
+    cursor: Option<DiaryCursor>,
+    limit: NonZeroU32,
+) -> Result<DiaryPage<DiaryCursor>> {
     let store = Arc::downgrade(&pool.writer);
     if cursor
         .as_ref()
@@ -94,10 +166,34 @@ pub(super) fn page(
 
 pub(super) fn scope(
     tx: &rusqlite::Transaction<'_>,
-    reader: ModelDiaryReader,
+    reader: Reader,
     source: AgentId,
     task: Option<sei_types::id::WorkItemId>,
 ) -> Result<(i64, i64)> {
+    let reader = match reader {
+        Reader::Model(reader) => reader,
+        Reader::Slice(slice) => {
+            let id = source.to_string();
+            let reset = match slice {
+                SliceReader::Owner => 0,
+                SliceReader::Turn(turn) => {
+                    super::session::fenced(tx, turn, source)?;
+                    super::handoff::reset(tx, &id)?
+                }
+            };
+            let version = tx
+                .query_row(
+                    "SELECT path_version FROM agents WHERE id=? AND deleted_at IS NULL",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            return match (version, task) {
+                (Some(version), None) => Ok((version, reset)),
+                _ => Err(StoreError::Forbidden),
+            };
+        }
+    };
     match (reader.bot == source, task) {
         (true, None) => self_scope(tx, reader),
         (false, Some(task_id)) => {
@@ -118,7 +214,7 @@ pub(super) fn scope(
 fn read_snapshot(
     tx: &rusqlite::Transaction<'_>,
     store: Weak<Writer>,
-    reader: ModelDiaryReader,
+    reader: Reader,
     query: DiaryQuery,
     cursor: Option<DiaryCursor>,
     limit: NonZeroU32,
@@ -157,23 +253,35 @@ fn read_snapshot(
     } else {
         ":task IS NULL"
     };
+    // A Session that was forked owns none of the events before the fork; its path bounds them.
+    let (whose, settled) = match reader {
+        Reader::Model(_) => ("e.agent_id=:source", "1"),
+        Reader::Slice(SliceReader::Owner) => ("1", "1"),
+        Reader::Slice(SliceReader::Turn(_)) => ("1", SETTLED),
+    };
+    let words = serde_json::to_string(&query.words)?;
     let unconfirmed = super::dispatch::UNCONFIRMED_INPUT;
     let positions = super::dispatch::retry_positions("SELECT :segment");
     let sql = format!(
         "{positions} SELECT e.seq,e.id,substr(e.occurred_at,1,64),e.kind,
-             CASE e.kind WHEN 'tool.call' THEN substr(json_extract(e.payload_json,'$.tool_name'),1,161)
+             CASE e.kind WHEN 'tool.call' THEN substr(rtrim(json_extract(e.payload_json,'$.tool_name')||' '
+                  ||coalesce(json_extract(e.payload_json,'$.input.command'),json_extract(e.payload_json,'$.input.file_path'),
+                    json_extract(e.payload_json,'$.input.path'),'')),1,161)
                 WHEN 'tool.result' THEN CASE json_extract(e.payload_json,'$.is_error') WHEN 1 THEN 'failed' ELSE 'finished' END
+                  ||coalesce(', exit code '||json_extract(e.payload_json,'$.exit_code'),'')
+                  ||coalesce(', '||json_extract(e.payload_json,'$.byte_length')||' bytes','')
                 ELSE substr(json_extract(e.payload_json,'$.text'),1,1025) END,
              e.channel,e.acts_for_role,e.actor_kind,e.stream_seq
          FROM timeline_events e {index}
-         WHERE e.segment_id=:segment AND e.stream_seq BETWEEN :first AND :end_seq AND e.agent_id=:source
-           AND ({attribution}) AND NOT ({unconfirmed}) AND e.seq>:after AND (:before IS NULL OR e.seq<:before)
+         WHERE e.segment_id=:segment AND e.stream_seq BETWEEN :first AND :end_seq AND {whose}
+           AND ({attribution}) AND NOT ({unconfirmed}) AND {settled} AND e.seq>:after AND (:before IS NULL OR e.seq<:before)
            AND e.codec=0 AND e.schema_version=1 AND {stream}
-           AND e.kind IN ('message.user','message.assistant','tool.call','tool.result')
+           AND {SPEAKS}
+           AND NOT EXISTS(SELECT 1 FROM json_each(:words) w WHERE e.kind LIKE 'tool.%'
+               OR instr(lower(json_extract(e.payload_json,'$.text')),lower(w.value))=0)
            AND (:start IS NULL OR unixepoch(e.occurred_at)>=:start)
            AND (:end IS NULL OR unixepoch(e.occurred_at)<:end)
-           AND NOT EXISTS(SELECT 1 FROM agent_queue_items q WHERE q.agent_id=:source
-               AND q.input_event_id=e.id AND q.status IN ('cancelled','recalled'))
+           AND {NOT_RECALLED}
          ORDER BY e.stream_seq DESC LIMIT :limit"
     );
     let mut stmt = tx.prepare_cached(&sql)?;
@@ -201,7 +309,7 @@ fn read_snapshot(
             ":source": source, ":task":query.task.map(|id| id.to_string()), ":segment": segment, ":end_seq": end_seq,
             ":first": first, ":after": after, ":before": query.before_seq,
             ":subagent": query.subagent_key, ":start": query.from_unix_seconds,
-            ":end": query.until_unix_seconds, ":limit": count + 1
+            ":end": query.until_unix_seconds, ":words": words, ":limit": count + 1
         })?;
         while let Some(row) = rows.next()? {
             if entries.len() == count as usize {

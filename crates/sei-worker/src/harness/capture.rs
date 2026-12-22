@@ -195,7 +195,12 @@ impl Capture {
     pub fn tool_done(&mut self, id: &str, done: &Done<'_>) -> Option<(String, Value)> {
         let Tool { name, input, .. } = self.tools.remove(id)?;
         self.tools_changed = true;
-        let (result, blob) = stream::tool_output(done.output, &self.redactor, &self.policy);
+        // A copy would outlive the entry it was made of when that is erased.
+        let output = match super::diary::ours(&name) {
+            true => "an earlier part of this Session's own history",
+            false => done.output,
+        };
+        let (result, blob) = stream::tool_output(output, &self.redactor, &self.policy);
         let mut payload = json!({
             "tool_call_id": id,
             "is_error": done.failed,

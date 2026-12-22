@@ -16,7 +16,7 @@ pub(super) enum Selection {
     },
     Event(EventId),
     Diary {
-        reader: sei_types::store::ModelDiaryReader,
+        reader: super::diary::Reader,
         task: Option<sei_types::id::WorkItemId>,
         path: Option<i64>,
         after: i64,

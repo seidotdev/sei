@@ -4,6 +4,7 @@ mod acp;
 mod capture;
 mod claude;
 mod codex;
+mod diary;
 pub mod installer;
 mod lines;
 mod pi;
@@ -58,6 +59,12 @@ pub enum Out {
         state: HandoverState,
         thread: String,
         answer: oneshot::Sender<Handover>,
+    },
+    /// The model looks something up in its Session's diary. A refusal is an answer too.
+    Diary {
+        tool: String,
+        params: serde_json::Value,
+        answer: oneshot::Sender<Result<String, String>>,
     },
 }
 
@@ -499,7 +506,7 @@ impl Runtime {
             Some(earlier) => format!("{earlier}\n\n{}", spec.prompt),
             None => spec.prompt,
         };
-        approvals.open();
+        approvals.open(&out);
         let turn = match session.send(&prompt).await {
             Ok(turn) => turn,
             Err(why) => {
@@ -764,6 +771,8 @@ struct Asked {
     /// Known once the vendor has named the turn; a request can come before that.
     turn: Option<String>,
     blocked: Vec<String>,
+    /// The running turn's reports, for what the model asks the daemon.
+    out: Option<mpsc::Sender<Out>>,
 }
 
 impl Approvals {
@@ -776,9 +785,10 @@ impl Approvals {
         }
     }
 
-    fn open(&self) {
+    fn open(&self, out: &mpsc::Sender<Out>) {
         *self.state.lock().unwrap() = Asked {
             open: true,
+            out: Some(out.clone()),
             ..Asked::default()
         };
     }
@@ -788,7 +798,10 @@ impl Approvals {
     }
 
     fn close(&self) {
-        self.state.lock().unwrap().open = false;
+        let mut state = self.state.lock().unwrap();
+        state.open = false;
+        // The turn's reports end when nobody holds this any more.
+        state.out = None;
     }
 
     /// Whether a turn is running that may still be given anything.

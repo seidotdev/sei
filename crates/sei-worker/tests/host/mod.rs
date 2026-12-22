@@ -29,6 +29,22 @@ pub fn host(
                     thread,
                     answer: give(answer, &then),
                 },
+                // Tells back what was asked.
+                Out::Diary {
+                    tool,
+                    params,
+                    answer,
+                } => {
+                    let _ = answer.send(match params["agent_id"].is_null() {
+                        true => Ok(format!("RECALLED {params}")),
+                        false => Err("SCOPE_FORBIDDEN: only its own".into()),
+                    });
+                    Out::Diary {
+                        tool,
+                        params,
+                        answer: oneshot::channel().0,
+                    }
+                }
                 out => out,
             });
         }

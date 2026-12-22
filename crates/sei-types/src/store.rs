@@ -308,6 +308,27 @@ pub struct DiaryQuery {
     /// UTC bounds for the selected local calendar dates, inclusive start and exclusive end.
     pub from_unix_seconds: Option<i64>,
     pub until_unix_seconds: Option<i64>,
+    /// Only messages with every one of these in them, whatever the case.
+    pub words: Vec<String>,
+}
+
+/// Who reads one agent's diary without a grant. The host knows which it is; no argument of a
+/// tool or a request can say so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliceReader {
+    /// The person at this computer.
+    Owner,
+    /// The model of the turn that runs in this vendor session. It reads its own Session, from
+    /// its last reset on, and only while it holds the write.
+    Turn(PhysicalSessionId),
+}
+
+#[derive(Debug, Serialize)]
+pub struct DiarySlice {
+    /// Newest first.
+    pub entries: Vec<DiaryEntry>,
+    /// There are older ones: read on before the last `seq`.
+    pub more: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -339,6 +360,21 @@ pub trait TimelineStore {
         cursor: Option<&Self::DiaryCursor>,
         limit: NonZeroU32,
     ) -> StoreResult<DiaryPage<Self::DiaryCursor>>;
+
+    /// The same summaries under the same limits, for a reader the host names itself.
+    async fn diary_slice(
+        &self,
+        reader: SliceReader,
+        query: &DiaryQuery,
+        limit: NonZeroU32,
+    ) -> StoreResult<DiarySlice>;
+    /// One event such a reader may see, whole. Refused alike when it is hidden or unknown.
+    async fn diary_event(
+        &self,
+        reader: SliceReader,
+        source: AgentId,
+        event: EventId,
+    ) -> StoreResult<crate::schema::ReadEvent>;
 
     /// Freeze the current path. Reading it later must not include newer appends.
     async fn segments(&self, agent: AgentId) -> StoreResult<Vec<FrozenSegment>>;

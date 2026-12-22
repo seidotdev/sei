@@ -198,23 +198,20 @@ fn before(tx: &Transaction<'_>, agent: &str, turn: &str) -> Result<Vec<Row>> {
         "SELECT member_id FROM segment_paths WHERE segment_id=(SELECT head_segment_id FROM agents WHERE id=?1)",
     );
     let reset = reset(tx, agent)?;
-    // An input nobody saw the end of may still be worked on. It is never given to another model.
     let mut query = tx.prepare(&format!(
         "{positions} SELECT e.id,e.segment_id,e.stream_seq,e.batch_end_stream_seq,e.kind,e.payload_json,
            e.subagent_key IS NULL AND e.codec=0 AND NOT ({})
              AND e.kind NOT IN ('handoff','context.reset','native.confirmed','input.withdrawn')
              AND e.id NOT IN (SELECT input_event_id FROM agent_queue_items WHERE agent_id=?1
                AND status IN ('recalled','cancelled') AND input_event_id IS NOT NULL)
-             AND NOT (e.kind='message.user' AND EXISTS(SELECT 1 FROM timeline_events s WHERE s.segment_id=e.segment_id
-               AND s.stream_seq>e.stream_seq AND s.causation_event_id=e.id AND s.kind='execution.observed'
-               AND s.actor_kind='system' AND s.codec=0
-               AND json_extract(s.payload_json,'$.outcome') IN ('unknown','not_run'))),
+             AND {},
            e.is_state_block,coalesce(p.provider||coalesce(' '||p.model,''),''),e.occurred_at,e.codec
          FROM agent_events e JOIN agents a ON a.id=e.agent_id LEFT JOIN physical_sessions p ON p.id=e.physical_session_id
          WHERE e.agent_id=?1 AND e.seq>{reset}
            AND e.seq<(SELECT min(seq) FROM timeline_events WHERE physical_session_id=?2)
          ORDER BY e.segment_id,e.stream_seq",
-        dispatch::UNCONFIRMED_INPUT
+        dispatch::UNCONFIRMED_INPUT,
+        super::diary::SETTLED
     ))?;
     let mut rows = query.query((agent, turn))?;
     let mut all = Vec::new();
@@ -403,6 +400,9 @@ fn choose(rows: &[Row], owed: impl Fn(&Row) -> bool) -> Result<Option<Projection
         if count > 0 {
             about.push_str(&format!("\nLeft out: {count} {what}."));
         }
+    }
+    if older + tools > 0 {
+        about.push_str("\nThe tool `sei_diary_read`, if you have it, shows them.");
     }
     if !state.is_empty() {
         about.push_str("\n\nStill in force:");

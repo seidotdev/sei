@@ -98,7 +98,7 @@ fn hex(digest: [u8; 32]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unhex(text: &str) -> io::Result<[u8; 32]> {
+pub(crate) fn unhex(text: &str) -> io::Result<[u8; 32]> {
     let mut out = [0u8; 32];
     if text.len() != 64 {
         return Err(io::Error::other("bad digest"));

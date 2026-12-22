@@ -4,7 +4,7 @@ use super::{
     Approvals, Boxed, Guidance, NotSent, PendingKind, TurnEnd, TurnOutcome, TurnSpec, Undelivered,
     account,
     capture::{Capture, Done},
-    unavailable,
+    diary, unavailable,
 };
 use crate::policy::Access;
 use sei_codex_app_server_client::{
@@ -12,17 +12,47 @@ use sei_codex_app_server_client::{
     ServerRequestContext, ServerRequestHandler, ThreadEnvelope, ThreadHandle,
     protocol::{
         InboundNotification, InboundServerRequest, Notification, ServerRequest,
-        codex_codes::{ClientInfo, JsonRpcErrorData},
+        codex_codes::{ClientInfo, InitializeCapabilities, JsonRpcErrorData},
     },
 };
 use sei_types::store::{HandoverState, Opened, Said};
 use serde_json::{Value, json};
 use std::{io, path::PathBuf, pin::Pin, sync::Arc};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream},
+    process::ChildStdin,
+};
 
 pub fn arguments() -> Vec<String> {
     ["app-server", "--listen", "stdio://"]
         .map(String::from)
         .into()
+}
+
+/// Offer our own tools with `thread/start`, whose pinned schema has no field for them. Codex
+/// keeps them with the thread, so a resume needs nothing. Everything else passes unchanged.
+async fn offer(client: DuplexStream, mut codex: ChildStdin) -> io::Result<()> {
+    let mut client = BufReader::new(client);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if client.read_until(b'\n', &mut line).await? == 0 {
+            return Ok(());
+        }
+        let frame = serde_json::from_slice::<Value>(&line).ok();
+        let start = frame.filter(|frame| frame["method"] == "thread/start");
+        if let Some(mut frame) = start {
+            let tools = diary::tools().map(|tool| {
+                json!({ "type": "function", "name": tool.name,
+                    "description": tool.description, "inputSchema": tool.schema })
+            });
+            frame["params"]["dynamicTools"] = json!(tools);
+            codex.write_all(format!("{frame}\n").as_bytes()).await?;
+            break;
+        }
+        codex.write_all(&line).await?;
+    }
+    tokio::io::copy_buf(&mut client, &mut codex).await.map(drop)
 }
 
 pub struct Session {
@@ -74,7 +104,21 @@ impl Session {
             title: None,
             version: env!("CARGO_PKG_VERSION").into(),
         };
+        let (client, passed_on) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(offer(passed_on, parts.stdin));
+        let parts = ChildParts {
+            stdin: client,
+            stdout: parts.stdout,
+            stderr: parts.stderr,
+            wait_exit: parts.wait_exit,
+        };
+        let capabilities = InitializeCapabilities {
+            // Codex takes tools of its host only from a client that says this.
+            experimental_api: Some(true),
+            ..InitializeCapabilities::default()
+        };
         let connection = ConnectionBuilder::new(info, ServerRequestConfig::Handler(approvals))
+            .capabilities(capabilities)
             .from_child_parts(parts)
             .await
             .map_err(unavailable)?;
@@ -336,6 +380,18 @@ impl Session {
                     outcome.observed_tools.push(command.to_owned());
                 }
             }
+            ("item/started", Some("dynamicToolCall")) => {
+                let tool = item["tool"].as_str().unwrap_or("an unnamed tool");
+                capture.tool(id, tool, &item["arguments"]);
+            }
+            ("item/completed", Some("dynamicToolCall")) => {
+                let done = Done {
+                    output: "",
+                    failed: item["success"] == false,
+                    exit_code: None,
+                };
+                capture.tool_done(id, &done);
+            }
             ("item/completed", Some("contextCompaction")) => capture.compacted("codex"),
             ("item/completed", Some("fileChange")) => outcome.changed_files.extend(
                 item["changes"]
@@ -421,6 +477,24 @@ fn read(event: InboundNotification) -> Option<(String, Value)> {
     Some((method.to_owned(), params.unwrap_or_default()))
 }
 
+/// The call, when it is for a tool of ours. Any other has no one to answer it.
+fn own_tool(request: &InboundServerRequest) -> Option<Value> {
+    let params = match request {
+        InboundServerRequest::Typed(typed) => match &**typed {
+            ServerRequest::ItemToolCall(call) => serde_json::to_value(call).ok()?,
+            _ => return None,
+        },
+        InboundServerRequest::MalformedKnown {
+            method, raw_params, ..
+        }
+        | InboundServerRequest::Unknown {
+            method, raw_params, ..
+        } if method == "item/tool/call" => raw_params.clone()?,
+        _ => return None,
+    };
+    diary::ours(params["tool"].as_str()?).then_some(params)
+}
+
 impl ServerRequestHandler for Approvals {
     fn handle(
         &self,
@@ -428,6 +502,20 @@ impl ServerRequestHandler for Approvals {
         request: InboundServerRequest,
     ) -> Pin<Box<dyn Future<Output = Result<Value, JsonRpcErrorData>> + Send + '_>> {
         let subagent = context.subagent_thread_id.is_some();
+        if let Some(params) = own_tool(&request) {
+            let tool = params["tool"].as_str().unwrap_or_default();
+            let turn = params["turnId"].as_str().filter(|_| !subagent);
+            let answer = self.look_up(tool, params["arguments"].clone(), turn);
+            return Box::pin(async move {
+                let answer = answer.await;
+                let success = answer.is_ok();
+                let text = answer.unwrap_or_else(|why| why);
+                Ok(
+                    json!({ "contentItems": [{ "type": "inputText", "text": text }],
+                    "success": success }),
+                )
+            });
+        }
         let path = |asked: Option<PathBuf>| asked.unwrap_or_else(|| self.cwd.clone());
         let answer = match &request {
             InboundServerRequest::Typed(typed) => match &**typed {

@@ -127,6 +127,30 @@ impl TimelineStore for StorePool {
             .map_err(Into::into)
     }
 
+    async fn diary_slice(
+        &self,
+        reader: sei_types::store::SliceReader,
+        query: &sei_types::store::DiaryQuery,
+        limit: NonZeroU32,
+    ) -> StoreResult<sei_types::store::DiarySlice> {
+        let (pool, query) = (self.clone(), query.clone());
+        blocking::unblock(move || super::diary::slice(&pool, reader, query, limit))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn diary_event(
+        &self,
+        reader: sei_types::store::SliceReader,
+        source: AgentId,
+        event: sei_types::id::EventId,
+    ) -> StoreResult<ReadEvent> {
+        let pool = self.clone();
+        blocking::unblock(move || super::diary::event(&pool, reader, source, event))
+            .await
+            .map_err(Into::into)
+    }
+
     async fn segments(&self, agent: AgentId) -> StoreResult<Vec<FrozenSegment>> {
         let pool = self.clone();
         blocking::unblock(move || pool.read(|db| visible_segments(db, agent)))
