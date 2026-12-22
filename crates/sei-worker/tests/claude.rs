@@ -1,5 +1,6 @@
 //! The Claude Code driver against a fake `claude` that sends the frames the real one does:
 //! what ends a turn, what goes on after it, and what is never sent twice.
+mod host;
 use sei_worker::{
     harness::{Engine, NotSent, Out, PendingKind, Runtime, TurnEnd, TurnSpec, run_turn},
     policy::Policy,
@@ -9,7 +10,7 @@ use sei_worker::{
 use serde_json::Value;
 use std::{ffi::OsString, fs, future::pending, path::Path, time::Duration};
 
-fn spec(dir: &Path, prompt: &str) -> (TurnSpec, tokio::sync::mpsc::Receiver<Out>) {
+fn spec(dir: &Path, prompt: &str) -> (TurnSpec, tokio::sync::mpsc::UnboundedReceiver<Out>) {
     let (out, outs) = tokio::sync::mpsc::channel(1024);
     let host = [
         ("HOME", std::env::var("HOME").unwrap()),
@@ -22,6 +23,8 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, tokio::sync::mpsc::Receiver<Out>
         engine: Engine::Claude,
         instructions: Some("Answer in English.".into()),
         last_turn_id: None,
+        returning_to: None,
+        model: None,
         program: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude.py"),
         cwd: dir.join("work"),
         prompt: prompt.into(),
@@ -33,7 +36,10 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, tokio::sync::mpsc::Receiver<Out>
         out,
         steer: Default::default(),
     };
-    (spec, outs)
+    (
+        spec,
+        host::host(outs, Some(Default::default()), Some(Default::default())),
+    )
 }
 
 fn log(dir: &Path) -> String {
@@ -45,9 +51,9 @@ fn sent(dir: &Path) -> Vec<String> {
     text.lines().map(str::to_owned).collect()
 }
 
-fn facts(mut outs: tokio::sync::mpsc::Receiver<Out>) -> Vec<Value> {
+fn facts(outs: tokio::sync::mpsc::UnboundedReceiver<Out>) -> Vec<Value> {
     let mut all = Vec::new();
-    while let Ok(out) = outs.try_recv() {
+    for out in host::all(outs) {
         if let Out::Facts(batch) = out {
             all.extend(batch);
         }

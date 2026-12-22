@@ -1,6 +1,7 @@
 use super::{Result, StoreError};
 use rusqlite::Transaction;
 use sei_types::{
+    event::{EventContent, StateKey},
     sanitize::canonical_content_sha256,
     store::{ExpectedHead, NewEvent},
 };
@@ -26,6 +27,13 @@ pub(super) fn insert(
     e: &NewEvent,
     evidence: Evidence,
 ) -> Result<()> {
+    let named = |k: &StateKey| !k.name.trim().is_empty();
+    let keyed = matches!(&e.content, EventContent::Context { state_key: Some(k), .. } if named(k));
+    let has_key =
+        matches!(&e.content, EventContent::Context { state_key, .. } if state_key.is_some());
+    if e.is_state_block != keyed || has_key != keyed {
+        return Err(StoreError::InvalidEvent);
+    }
     let content = serde_json::to_value(&e.content)?;
     let kind = content["kind"].as_str().ok_or(StoreError::InvalidEvent)?;
     let payload = &content["payload_json"];
@@ -37,7 +45,7 @@ pub(super) fn insert(
             (sei_types::schema::TERMINAL_PAUSE_VERSION, &wrapped, None)
         }
         Evidence::Handoff(proof) => {
-            let sei_types::event::EventContent::Handoff(handoff) = &e.content else {
+            let EventContent::Handoff(handoff) = &e.content else {
                 return Err(StoreError::InvalidEvent);
             };
             wrapped = serde_json::to_value(super::replay::StoredHandoff {

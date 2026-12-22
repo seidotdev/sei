@@ -18,6 +18,8 @@ async fn an_engine_without_a_sandbox_is_refused_before_anything_starts() {
             instructions: None,
             resume_thread_id: resume.map(str::to_owned),
             last_turn_id: None,
+            returning_to: None,
+            model: None,
             env: Vec::new(),
             policy: Default::default(),
             capture: Default::default(),

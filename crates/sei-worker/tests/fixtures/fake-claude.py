@@ -19,11 +19,13 @@ if ("--setting-sources=user" not in sys.argv
     sys.exit("started without the repository's instructions, or with its settings")
 
 log = os.environ.get("FAKE_TURNS_LOG")
-session, resumed = "", False
+session, resumed, model = "", False, "claude-fake"
 for arg in sys.argv[1:]:
     if arg.startswith("--session-id=") or arg.startswith("--resume="):
         resumed = arg.startswith("--resume=")
         session = arg.split("=", 1)[1]
+    if arg.startswith("--model="):
+        model = arg.split("=", 1)[1]
 
 def record(suffix, line):
     if log:
@@ -40,7 +42,7 @@ def system(subtype, **more):
 
 def assistant(ident, *blocks):
     send({"type": "assistant", "parent_tool_use_id": None, "uuid": str(uuid.uuid4()),
-          "message": {"id": ident, "role": "assistant", "content": list(blocks)}})
+          "message": {"id": ident, "role": "assistant", "model": model, "content": list(blocks)}})
 
 def say(ident, text):
     event = lambda **e: send({"type": "stream_event", "parent_tool_use_id": None, "event": e})
@@ -119,7 +121,8 @@ for line in sys.stdin:
         if request["subtype"] == "initialize" and request.get("appendSystemPrompt"):
             record(".sent", "instructions:" + request["appendSystemPrompt"])
         send({"type": "control_response", "response": {
-            "subtype": "success", "request_id": message["request_id"], "response": {}}})
+            "subtype": "success", "request_id": message["request_id"],
+            "response": {"account": {"email": "one@example.test", "apiProvider": "firstParty"}}}})
         if request["subtype"] == "interrupt" and running:
             record(".sent", "interrupt")
             answer("t3", "interrupted", True)

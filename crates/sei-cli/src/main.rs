@@ -63,6 +63,9 @@ enum Command_ {
         /// but runs no commands, and only while you wait at a terminal.
         #[arg(long, value_name = "NAME", default_value = "codex")]
         harness: String,
+        /// A model that harness knows. Without it, the harness chooses.
+        #[arg(long)]
+        model: Option<String>,
         /// Let the harness see this environment variable, such as the credential its own
         /// configuration names. Repeat for each.
         #[arg(long = "pass-env", value_name = "NAME")]
@@ -108,6 +111,13 @@ enum Command_ {
     Resume {
         session_id: String,
         prompt: String,
+        /// Go on with this harness from now on: codex, claude or pi. It is given what it has not
+        /// seen of the conversation.
+        #[arg(long, value_name = "NAME")]
+        harness: Option<String>,
+        /// Go on with this model from now on.
+        #[arg(long)]
+        model: Option<String>,
         /// Go on in a new vendor thread, because the old one is gone. It starts from the end
         /// of the stored history.
         #[arg(long)]
@@ -183,6 +193,24 @@ enum Session {
         pass_env: Vec<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// Choose the harness and model of the Session's next inputs. A turn that runs now, and
+    /// inputs that already wait, keep theirs. The new one is given what it has not seen of the
+    /// conversation, with the first input it gets.
+    Switch {
+        /// Full Session ID or exact name.
+        target: String,
+        /// codex, claude or pi. Without it, only the model changes.
+        #[arg(
+            long,
+            visible_alias = "provider",
+            value_name = "NAME",
+            required_unless_present = "model"
+        )]
+        harness: Option<String>,
+        /// A model that harness knows. Without it, the harness chooses.
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Show what the running turn is doing, as far as its harness reported it.
     Status {
@@ -418,13 +446,14 @@ fn main() -> ExitCode {
                 project,
                 workspace,
                 harness,
+                model,
                 pass_env,
                 no_wait,
                 verify,
                 prompt,
             } => {
                 let params = json!({ "project_id": project, "workspace_id": workspace,
-                    "harness": harness, "prompt": prompt, "pass_env": pass_env,
+                    "harness": harness, "model": model, "prompt": prompt, "pass_env": pass_env,
                     "background": no_wait, "interactive": attended(), "cwd": here().ok(), "verify": verify.command,
                     "repair_attempts": verify.repair_attempts });
                 return exec(&home, params).await;
@@ -441,6 +470,8 @@ fn main() -> ExitCode {
             Command_::Resume {
                 session_id,
                 prompt,
+                harness,
+                model,
                 rebuild,
                 pass_env,
             } => {
@@ -455,7 +486,8 @@ fn main() -> ExitCode {
                     json: false,
                     project: None,
                     workspace: None,
-                    harness: None,
+                    harness,
+                    model,
                     pass_env,
                     verify: Verify::default(),
                     prompt: Some(prompt),
@@ -552,6 +584,7 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
         _ => "Codex",
     };
     let not_sent = result["outcome"]["not_sent"].as_str().unwrap_or_default();
+    let reason = (result["outcome"]["end"]["reason"].as_str()).unwrap_or_default();
     match result["outcome"]["end"]["status"].as_str() {
         Some("completed") => verified(&result["verification"]),
         Some("blocked") => Err((
@@ -561,6 +594,14 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
         Some("cancelled") => Err((130, "the turn was cancelled".into())),
         // A retried key reports the original turn, which is not run again.
         None if result["session"]["fresh"] == false => Ok(()),
+        // It was to go to another harness or model than the turn before it.
+        _ if !not_sent.is_empty() && result["session"]["previous"].is_string() => Err((
+            1,
+            format!(
+                "{vendor} did not get the prompt: {reason}. The Session is where it was; its \
+                 next inputs run on what `sei session status` shows"
+            ),
+        )),
         _ if matches!(not_sent, "thread_gone" | "history_changed") => Err((
             1,
             format!(
@@ -575,13 +616,9 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
         )),
         _ if not_sent == "unavailable" => Err((
             1,
-            format!(
-                "{}. The {vendor} thread is kept; fix the cause and resume again",
-                result["outcome"]["end"]["reason"]
-                    .as_str()
-                    .unwrap_or_default()
-            ),
+            format!("{reason}. The {vendor} thread is kept; fix the cause and resume again"),
         )),
+        _ if !not_sent.is_empty() => Err((1, format!("the prompt was not sent: {reason}"))),
         _ => Err((1, "the turn did not complete".into())),
     }
 }
@@ -700,6 +737,19 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             }
             return Ok(());
         }
+        Session::Switch {
+            target,
+            harness,
+            model,
+        } => {
+            let params = json!({ "target": target, "harness": harness, "model": model,
+                "interactive": attended() });
+            let key = Some(new_key());
+            let now = (call(home, "agent.switch_provider", params, key).await).map_err(fail)?;
+            let text = |v: &serde_json::Value| line(v.as_str().unwrap_or_default());
+            println!("{}  {}", text(&now["session_id"]), next_line(&now["next"]));
+            return Ok(());
+        }
         Session::Status { target, json } => {
             let params = json!({ "target": target });
             let found = (call(home, "agent.get", params, None).await).map_err(fail)?;
@@ -709,6 +759,7 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             }
             let text = |v: &serde_json::Value| line(v.as_str().unwrap_or_default());
             println!("{}  {}", text(&found["session_id"]), text(&found["status"]));
+            println!("{}", next_line(&found["next"]));
             let turn = &found["turn"];
             if turn.is_object() {
                 println!(
@@ -795,6 +846,14 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
         },
     };
     send(home, method, params, key).await.map_err(fail)
+}
+
+fn next_line(choice: &serde_json::Value) -> String {
+    let harness = line(choice["provider"].as_str().unwrap_or_default());
+    match choice["model"].as_str() {
+        Some(model) => format!("next inputs run on {harness}, {}", line(model)),
+        None => format!("next inputs run on {harness}"),
+    }
 }
 
 /// Whether the harness acknowledged an input and how its turn ended are separate facts.

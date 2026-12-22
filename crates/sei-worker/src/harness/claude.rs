@@ -1,7 +1,7 @@
 //! Claude Code over stream-json. The SDK speaks the control protocol on a transport of our own:
 //! the Worker owns the one process, and every other frame arrives here as Claude Code wrote it.
 use super::{
-    Approvals, Boxed, NotSent, PendingKind, TurnEnd, TurnOutcome, TurnSpec, Undelivered,
+    Approvals, Boxed, NotSent, PendingKind, TurnEnd, TurnOutcome, TurnSpec, Undelivered, account,
     capture::{Capture, Done},
     lines::{Lines, feed},
     unavailable,
@@ -11,6 +11,7 @@ use sei_claude_agent_sdk::{
     CLIConnectionError, ClaudeAgentClient, ClaudeAgentOptions, PermissionResult,
     SystemPromptPreset, ToolPermissionContext, Transport,
 };
+use sei_types::store::Opened;
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -33,7 +34,7 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> (Vec<String>, Vec<(OsString, 
         Some(_) => "--resume",
         None => "--session-id",
     };
-    let args = [
+    let mut args: Vec<String> = [
         "--output-format=stream-json",
         "--input-format=stream-json",
         "--verbose",
@@ -46,7 +47,9 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> (Vec<String>, Vec<(OsString, 
         &format!("--add-dir={}", spec.cwd.display()),
         &format!("{session}={thread}"),
     ]
-    .map(String::from);
+    .map(String::from)
+    .into();
+    args.extend(spec.model.iter().map(|model| format!("--model={model}")));
     let env = [
         ("CLAUDE_CODE_ENTRYPOINT", "sdk-ts"),
         ("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1"),
@@ -54,7 +57,7 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> (Vec<String>, Vec<(OsString, 
         ("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1"),
     ]
     .map(|(k, v)| (k.into(), v.into()));
-    (args.into(), env.into())
+    (args, env.into())
 }
 
 /// The process's stdio. Control frames go to the SDK, all others to the session.
@@ -173,7 +176,7 @@ impl Session {
         spec: &TurnSpec,
         thread: String,
         approvals: Arc<Approvals>,
-    ) -> Result<Self, (NotSent, io::Error)> {
+    ) -> Result<(Self, Opened), (NotSent, io::Error)> {
         let (tx, mut frames) = mpsc::unbounded_channel();
         let pipe = Pipe::new(child, tx).map_err(unavailable)?;
         let mut prompt = SystemPromptPreset::claude_code();
@@ -194,31 +197,44 @@ impl Session {
         // `connect` does not wait for Claude Code's answer. A session that cannot be resumed
         // ends the process instead of answering, and must do so before any prompt is sent.
         let answered = match client.connect().await {
-            Ok(()) => client.initialization_result().await.map(drop),
+            Ok(()) => client.initialization_result().await,
             Err(e) => Err(e),
         };
-        if let Err(e) = answered {
-            while let Ok(frame) = frames.try_recv() {
-                let errors = frame["errors"].as_array().into_iter().flatten();
-                for error in errors.filter_map(Value::as_str) {
-                    if error.starts_with("No conversation found") {
-                        let gone = io::Error::other("Claude Code no longer has it");
-                        return Err((NotSent::ThreadGone, gone));
+        let about = match answered {
+            Ok(about) => about.account,
+            Err(e) => {
+                while let Ok(frame) = frames.try_recv() {
+                    let errors = frame["errors"].as_array().into_iter().flatten();
+                    for error in errors.filter_map(Value::as_str) {
+                        if error.starts_with("No conversation found") {
+                            let gone = io::Error::other("Claude Code no longer has it");
+                            return Err((NotSent::ThreadGone, gone));
+                        }
                     }
                 }
+                return Err(unavailable(e));
             }
-            return Err(unavailable(e));
-        }
-        Ok(Self {
-            client: Arc::new(client),
-            frames,
-            thread,
-            prompt: None,
-            replying: false,
-            open: VecDeque::new(),
-            message: String::new(),
-            tasks: HashMap::new(),
-        })
+        };
+        let who = (&about.email, &about.organization, &about.api_provider);
+        let opened = Opened {
+            account_ref: (about.email.is_some())
+                .then(|| account(&json!(["claude", who])))
+                .flatten(),
+            ..Opened::default()
+        };
+        Ok((
+            Self {
+                client: Arc::new(client),
+                frames,
+                thread,
+                prompt: None,
+                replying: false,
+                open: VecDeque::new(),
+                message: String::new(),
+                tasks: HashMap::new(),
+            },
+            opened,
+        ))
     }
 
     pub fn thread_id(&self) -> &str {
@@ -368,6 +384,13 @@ impl Session {
         capture: &mut Capture,
         mut outcome: Option<&mut TurnOutcome>,
     ) {
+        // Its own notices come from a model it calls `<synthetic>`.
+        if let Some(model) = frame["message"]["model"]
+            .as_str()
+            .filter(|m| !m.starts_with('<'))
+        {
+            capture.producer["model"] = json!(model);
+        }
         for block in frame["message"]["content"].as_array().into_iter().flatten() {
             match block["type"].as_str().unwrap_or_default() {
                 "text" => {

@@ -48,7 +48,10 @@ pub fn import(event: Event) -> Result<Host, LossManifest> {
         },
         Content::Thinking(t) => Host::Thinking(sourced!(t)),
         Content::Compaction(c) => Host::Compaction(sourced!(c)),
-        Content::Context(c) => Host::Context(sourced!(c)),
+        Content::Context(c) => Host::Context {
+            context: sourced!(c),
+            state_key: None,
+        },
         Content::Opaque(o) => {
             let serde_json::Value::Object(fields) =
                 serde_json::to_value(sourced!(o)).map_err(|_| dropped("unmapped_extension"))?
@@ -82,10 +85,10 @@ pub fn project(host: &Host, target: Target) -> Result<Event, LossManifest> {
         ),
         Host::Thinking(_) if target == Target::Handoff => return Err(dropped("thinking")),
         Host::Thinking(t) => (&t.provenance, Content::Thinking(t.content.clone())),
-        Host::Context(c) if target == Target::Handoff && c.content.privileged => {
+        Host::Context { context: c, .. } if target == Target::Handoff && c.content.privileged => {
             return Err(dropped("privileged"));
         }
-        Host::Context(c) => (&c.provenance, Content::Context(c.content.clone())),
+        Host::Context { context: c, .. } => (&c.provenance, Content::Context(c.content.clone())),
         Host::Compaction(c) => (&c.provenance, Content::Compaction(c.content.clone())),
         Host::ToolCall(_) | Host::ToolResult { .. } if target == Target::Handoff => {
             return Err(dropped("tool_history"));

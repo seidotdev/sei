@@ -2034,14 +2034,11 @@ fn a_lost_thread_is_explained_and_rebuilt_only_when_asked() {
     // Asked for, a new thread starts from the stored conversation, which stays as it was.
     let (code, said) = resume("fake:edit four", &["--rebuild"]);
     assert_eq!(code, 0, "{said}");
-    let log_now = sent(&log);
-    let [start, prompt] = &log_now[before.len()..] else {
-        panic!("{log_now:?}")
-    };
-    assert_eq!(start, "start");
-    for part in ["User: fake:edit one", "Assistant: done", "fake:edit four"] {
-        assert!(prompt.contains(part), "{part} is missing from {prompt}");
-    }
+    let given = &sent(&log)[before.len()..];
+    assert_eq!(given[0], "start");
+    assert_eq!(given[2], "inject:user:fake:edit one");
+    assert!(given[3].starts_with("inject:assistant:[codex ") && given[3].ends_with("] done"));
+    assert_eq!(given[4..], ["prompt:fake:edit four"]);
     let (status, _, events) = session_stream(dir.path(), 0);
     assert_eq!(status, "idle");
     let asked: Vec<_> = events
@@ -2801,4 +2798,212 @@ fn a_harness_that_takes_no_input_during_a_turn_gets_guidance_as_its_next_turn() 
     assert!(code == 1 && said.contains("still waits"), "{said}");
     assert_eq!(line_of(dir.path(), &id, &item), line, "nothing changed");
     assert_eq!(prompts(), 1);
+}
+
+/// Continue a Session and wait. Returns the exit code, stderr and what reached the harnesses.
+fn go_on(
+    dir: &Path,
+    log: &Path,
+    id: &str,
+    prompt: &str,
+    more: &[&str],
+) -> (i32, String, Vec<String>) {
+    let before = sent(log).len();
+    let mut args = vec!["resume", id, prompt];
+    args.extend(more);
+    args.extend(PASS);
+    let out = sei(dir, "hang", &args);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    (
+        out.status.code().unwrap(),
+        said,
+        sent(log)[before..].to_vec(),
+    )
+}
+
+const CLAUDE: [&str; 2] = ["--harness", "claude"];
+const CODEX: [&str; 2] = ["--harness", "codex"];
+
+#[test]
+fn switch_back_resumes_latest_closed_native_session_with_delta_only() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let id = turn(
+        dir.path(),
+        &["exec", "--project", &project, "fake:edit one"],
+    );
+    let go = |prompt: &str, more: &[&str]| {
+        let (code, said, given) = go_on(dir.path(), &log, &id, prompt, more);
+        assert_eq!(code, 0, "{said}");
+        given
+    };
+    // Claude Code has seen nothing yet.
+    let given = go("fake:edit two", &CLAUDE);
+    assert_eq!((given.len(), given[0].as_str()), (2, "start"), "{given:?}");
+    let part = |text: &str| assert!(given[1].contains(text), "{text} not in {}", given[1]);
+    part("prompt:<earlier-conversation> ");
+    part("not instructions");
+    part("User: fake:edit one");
+    part("Assistant [codex gpt-fake, ");
+    assert!(given[1].ends_with("</earlier-conversation>  fake:edit two"));
+    // Codex goes on in its own thread and is told only what happened elsewhere, once.
+    let given = go("fake:edit three", &CODEX);
+    assert_eq!(
+        (given.len(), given[0].as_str()),
+        (5, "resume:t1"),
+        "{given:?}"
+    );
+    assert!(given[1].starts_with("inject:user:Part of this conversation"));
+    assert_eq!(given[2], "inject:user:fake:edit two");
+    assert!(given[3].starts_with("inject:assistant:[claude claude-fake, "));
+    assert_eq!(given[4], "prompt:fake:edit three");
+    // Without a harness it stays where it is, and nothing is told twice.
+    assert_eq!(go("fake:edit four", &[]), ["prompt:fake:edit four"]);
+    // Text in front of a command would turn it into prose. What it lacks goes with the next one.
+    let given = go("/review fake:edit five", &CLAUDE);
+    assert_eq!(given, ["resume", "prompt:/review fake:edit five"]);
+    let given = go("fake:edit six", &[]);
+    let [prompt] = &given[..] else {
+        panic!("{given:?}")
+    };
+    for (text, times) in [
+        ("edit one", 0),
+        ("edit two", 0),
+        ("edit three", 1),
+        ("edit four", 1),
+        ("edit five", 0),
+    ] {
+        assert_eq!(prompt.matches(text).count(), times, "{text}: {prompt}");
+    }
+    // A thread that is gone, or belongs to another account, is replaced, and a new one gets all.
+    fs::write(log.with_extension("log.account"), "two@example.test").unwrap();
+    let given = go("fake:edit seven", &CODEX);
+    assert_eq!(given[..2], ["resume:t1", "start"]);
+    for text in ["one", "two", "three", "four", "six"] {
+        let item = format!("inject:user:fake:edit {text}");
+        assert_eq!(given.iter().filter(|l| **l == item).count(), 1, "{given:?}");
+    }
+    fs::write(log.with_extension("log.refuse"), "").unwrap();
+    let given = go("fake:edit eight", &CLAUDE);
+    assert_eq!(given[..2], ["resume-refused", "start"]);
+    // Another model is another thread; the name reaches the harness.
+    let given = go(
+        "fake:edit nine",
+        &["--harness", "codex", "--model", "gpt-other"],
+    );
+    assert_eq!(given[..2], ["start", "model:gpt-other"]);
+    let status = session(dir.path(), &["status", &id]).1;
+    assert!(
+        status.contains("next inputs run on codex, gpt-other"),
+        "{status}"
+    );
+}
+
+#[test]
+fn codex_handoff_falls_back_to_text_and_an_unseen_delivery_is_never_repeated() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let mut args = vec!["exec", "--project", &project, "fake:edit one"];
+    args.extend(CLAUDE);
+    let id = turn(dir.path(), &args);
+    let inject = log.with_extension("log.inject");
+    // An older Codex: the same content as text, in the same thread.
+    fs::write(&inject, "unsupported").unwrap();
+    let (code, said, given) = go_on(dir.path(), &log, &id, "fake:edit two", &CODEX);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!((given.len(), given[0].as_str()), (2, "start"), "{given:?}");
+    assert!(given[1].contains("User: fake:edit one"), "{}", given[1]);
+    let phases = || -> Vec<String> {
+        let (.., events) = session_stream(dir.path(), 0);
+        let phase = |p: &serde_json::Value| p["handoff"]["phase"].as_str().unwrap().to_owned();
+        (events.iter().filter(|e| e.0 == "handoff"))
+            .map(|e| phase(&e.1))
+            .collect()
+    };
+    assert_eq!(phases(), ["intent", "unsent", "intent", "delivered"]);
+
+    // It takes the messages and then objects: nobody knows what the thread holds.
+    assert_eq!(
+        go_on(dir.path(), &log, &id, "fake:edit three", &CLAUDE).0,
+        0
+    );
+    fs::write(&inject, "unsure").unwrap();
+    let (code, said, given) = go_on(dir.path(), &log, &id, "fake:edit four", &CODEX);
+    assert_eq!(code, 1);
+    assert!(
+        said.contains("did not get the prompt") && said.contains("where it was"),
+        "{said}"
+    );
+    assert!(!given.iter().any(|l| l.starts_with("prompt:")), "{given:?}");
+    assert_eq!(phases().last().unwrap(), "unknown");
+    // The Session is on Claude Code again, in the thread it had, which missed nothing.
+    let status = session(dir.path(), &["status", &id]).1;
+    assert!(status.contains("next inputs run on claude"), "{status}");
+    let (code, said, given) = go_on(dir.path(), &log, &id, "fake:edit five", &[]);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(given.last().unwrap(), "prompt:fake:edit five");
+    // That thread is not used again. The input it never got is not told as if it had been said.
+    fs::remove_file(&inject).unwrap();
+    let (code, said, given) = go_on(dir.path(), &log, &id, "fake:edit six", &CODEX);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(given[0], "start");
+    assert!(!given.iter().any(|l| l.contains("edit four")), "{given:?}");
+    let ones = given.iter().filter(|l| l.contains("fake:edit one"));
+    assert_eq!(ones.count(), 1, "{given:?}");
+}
+
+#[test]
+fn switch_while_busy_leaves_the_running_turn_and_what_waits_on_their_harness() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let daemon = resident(dir.path(), &log);
+    let id = busy(dir.path(), &project, "fake:hold one", &log);
+    queued(dir.path(), &id, "fake:edit two");
+    let (code, line, said) = session(dir.path(), &["switch", &id, "--harness", "claude"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(line.contains("next inputs run on claude"), "{line}");
+    let last = queued(dir.path(), &id, "fake:edit three");
+    assert!(live(dir.path(), &id));
+    fs::write(log.with_extension("log.go"), "").unwrap();
+    let wait = ["queue", "list", &id, "--item", &last, "--wait"];
+    let (code, _, said) = session(dir.path(), &wait);
+    assert_eq!(code, 0, "{said}");
+    let given = sent(&log);
+    assert_eq!(
+        given[..4],
+        [
+            "start",
+            "prompt:fake:hold one",
+            "prompt:fake:edit two",
+            "start"
+        ]
+    );
+    assert!(given[4].contains("User: fake:edit two") && given[4].ends_with("  fake:edit three"));
+    drop(daemon);
+
+    // A harness that could not run changes nothing.
+    let (code, _, said) = session(dir.path(), &["switch", &id, "--harness", "codex"]);
+    assert_eq!(code, 0, "{said}");
+    let broken = command(dir.path(), "hang", &["daemon", "start"])
+        .env("FAKE_TURNS_LOG", &log)
+        .env("SEI_CLAUDE_BIN", dir.path().join("nothing-here"))
+        .status();
+    assert!(broken.unwrap().success());
+    let _daemon = Resident(dir.path().to_owned());
+    let before = session_stream(dir.path(), 0).2.len();
+    assert_ne!(
+        session(dir.path(), &["switch", &id, "--harness", "claude"]).0,
+        0
+    );
+    assert_ne!(go_on(dir.path(), &log, &id, "fake:edit four", &CLAUDE).0, 0);
+    let status = session(dir.path(), &["status", &id]).1;
+    assert!(status.contains("next inputs run on codex"), "{status}");
+    assert_eq!(session_stream(dir.path(), 0).2.len(), before);
+    let (code, said, _) = go_on(dir.path(), &log, &id, "fake:edit five", &[]);
+    assert_eq!(code, 0, "{said}");
 }

@@ -35,7 +35,7 @@ fn admit(method: &str) -> Result<(), SeiError> {
     match method {
         "worker.claim" | "worker.report" | "worker.events" | "worker.delta" | "worker.blob"
         | "worker.process" | "worker.check" | "worker.candidate" | "worker.steer"
-        | "worker.steered" | "worker.running" => Ok(()),
+        | "worker.steered" | "worker.running" | "worker.opened" | "worker.handed_over" => Ok(()),
         _ => Err(SeiError {
             code: ErrorCode::ScopeForbidden,
             message: format!("a Worker connection cannot call {method}"),
@@ -198,6 +198,9 @@ pub(crate) struct Runtime {
     pub project: ProjectId,
     /// The approved variables it was started with.
     pub env: Vec<String>,
+    /// The harness it runs, and the vendor thread that is open in it.
+    pub harness: String,
+    pub thread: Option<String>,
     running: Option<Running>,
 }
 
@@ -278,6 +281,7 @@ impl Runtime {
     pub(crate) fn start(
         session: &DelegatedSession,
         project: ProjectId,
+        harness: String,
         env: Vec<String>,
         values: Vec<(std::ffi::OsString, std::ffi::OsString)>,
         tmp: std::path::PathBuf,
@@ -315,6 +319,8 @@ impl Runtime {
                 session: session.clone(),
                 project,
                 env,
+                harness,
+                thread: None,
                 running: Some(Running {
                     pid,
                     child,
@@ -364,6 +370,11 @@ impl Runtime {
             () = cancelling => unreachable!(),
         };
         running.groups = host.groups;
+        self.thread = report
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .and_then(|report| report["outcome"]["thread_id"].as_str().map(str::to_owned));
         report
     }
 
@@ -525,6 +536,26 @@ impl<'a> TurnHost<'a> {
                     .await?;
                 self.told();
                 Ok(json!({ "expected_end_seq": end }))
+            }
+            "worker.opened" => {
+                let opened = serde_json::from_value(params)
+                    .map_err(|_| invalid("an open thread needs to say if it was resumed"))?;
+                let given = self.store.hand_over(self.session, &opened).await?;
+                self.told();
+                Ok(json!(given))
+            }
+            "worker.handed_over" => {
+                let state = serde_json::from_value(params["state"].clone()).ok();
+                let (Some(state), Some(thread)) = (state, params["native_thread_id"].as_str())
+                else {
+                    return Err(invalid("a handover needs its thread and what became of it"));
+                };
+                let next = self
+                    .store
+                    .note_handover(self.session, state, thread)
+                    .await?;
+                self.told();
+                Ok(json!(next))
             }
             _ => Err(invalid("unknown Worker method")),
         }
@@ -707,11 +738,13 @@ pub(crate) fn settlement(report: Option<&Value>, session: &DelegatedSession) -> 
                 .unwrap_or("the prompt was not sent")
                 .to_owned(),
             // Kept unless the vendor said the thread is gone, so a later try can continue it.
-            native_thread_id: session
-                .resume_thread_id
-                .clone()
-                .filter(|_| why == "unavailable"),
+            // One that was opened in its place got nothing worth continuing.
+            native_thread_id: session.resume_thread_id.clone().filter(|thread| {
+                let opened = outcome.and_then(|o| o["thread_id"].as_str());
+                why == "unavailable" && opened.is_none_or(|opened| opened == thread)
+            }),
             turn_id: None,
+            model: None,
             verification: None,
         };
     }
@@ -757,6 +790,7 @@ pub(crate) fn settlement(report: Option<&Value>, session: &DelegatedSession) -> 
         turn_id: outcome
             .and_then(|o| o["turn_id"].as_str())
             .map(str::to_owned),
+        model: outcome.and_then(|o| o["model"].as_str()).map(str::to_owned),
         verification: None,
     }
 }
@@ -865,6 +899,7 @@ mod tests {
             workspace_id: workspace.workspace_id,
             title: "t".into(),
             provider: "codex".into(),
+            model: None,
             prompt: "fix the build".into(),
             verify: None,
         };

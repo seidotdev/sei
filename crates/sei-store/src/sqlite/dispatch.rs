@@ -68,7 +68,9 @@ pub(super) fn record(
                 AND NOT EXISTS (SELECT 1 FROM work_items w WHERE w.active_agent_id=a.id)
                 AND NOT EXISTS (SELECT 1 FROM timeline_events old WHERE old.physical_session_id=p.id)))
           AND s.space_generation=?4 AND s.estop_at IS NULL AND s.transfer_state='normal' AND q.status='pending' AND q.input_event_id IS NULL AND q.content IS NOT NULL
-          AND length(CAST(q.content AS BLOB))<=?7 AND q.channel=?6 AND q.model_config_json IS NULL AND q.provider_switch_json IS NULL
+          AND length(CAST(q.content AS BLOB))<=?7 AND q.channel=?6 AND q.provider_switch_json IS NULL
+          AND (q.model_config_json IS NULL OR (a.kind='session' AND json_extract(q.model_config_json,'$.provider')=p.provider
+            AND (json_extract(q.model_config_json,'$.model') IS NULL OR json_extract(q.model_config_json,'$.model')=p.model)))
           AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.status='pending' AND (g.agent_id=q.agent_id OR g.work_item_id=q.target_task_id))
           AND NOT EXISTS (SELECT 1 FROM rpc_idempotency_receipts WHERE kind='purge_outbox' AND state='pending')
           AND q.urgency='queued' AND NOT EXISTS (

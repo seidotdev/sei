@@ -33,6 +33,7 @@ fn check_coverage(
     let mut ends = HashSet::new();
     let mut locations = HashMap::new();
     let agent = agent.to_string();
+    let reset = super::super::handoff::reset(tx, &agent)?;
     for range in ranges.as_slice() {
         let segment =
             i64::try_from(range.segment_id.get()).map_err(|_| StoreError::InvalidEvent)?;
@@ -43,7 +44,7 @@ fn check_coverage(
         let unconfirmed = super::super::dispatch::UNCONFIRMED_INPUT;
         let positions = super::super::dispatch::retry_positions("SELECT ?2");
         let mut q = tx.prepare_cached(&format!("{positions} SELECT e.stream_seq,e.batch_end_stream_seq,e.kind,
-            e.subagent_key IS NULL AND e.codec=0 AND NOT ({unconfirmed}) AND e.seq>a.context_reset_seq
+            e.subagent_key IS NULL AND e.codec=0 AND NOT ({unconfirmed}) AND e.seq>{reset}
             AND e.id NOT IN (SELECT input_event_id FROM agent_queue_items WHERE agent_id=?1
                 AND status IN ('recalled','cancelled') AND input_event_id IS NOT NULL) AS retained
             FROM agent_events e JOIN agents a ON a.id=e.agent_id
@@ -99,16 +100,47 @@ pub(in crate::sqlite) fn switch_session(
     change: SessionSwitch,
 ) -> Result<HandoffFact> {
     let agent = op.expected.agent_id.to_string();
+    // A delegated Session opens a binding for every turn, so its handover is to the turn that
+    // runs. The turn's own settlement decides what becomes of that binding.
+    let running: Option<String> = tx
+        .query_row(
+            "SELECT p.id FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id AND p.agent_id=a.id
+             WHERE a.id=? AND a.kind='session' AND a.status='running' AND p.status='delivering'",
+            [&agent],
+            |r| r.get(0),
+        )
+        .optional()?;
     let previous = change.previous.map(|id| id.to_string());
+    let reset = super::super::handoff::reset(tx, &agent)?;
     let guard: bool = tx.query_row(
         // Delegated execution uses its Task reset boundary and starts through the Run engine.
         "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1 AND kind='bot' AND active_physical_session_id IS ?2
          AND (?2 IS NULL OR EXISTS(SELECT 1 FROM physical_sessions WHERE id=?2 AND agent_id=?1 AND status='active')))",
         (&agent,&previous),|r|r.get(0))?;
-    if !guard {
+    if !guard && running.is_none() {
         return Err(StoreError::Conflict);
     }
+    let remember = |thread: bool| {
+        tx.execute(&format!("INSERT INTO temp.live_handoffs SELECT ?1,a.path_version,a.active_physical_session_id,{reset},?2 FROM agents a WHERE a.id=?3"),
+            (op.id.to_string(), thread, &agent))
+    };
     let (target, intent) = match (&change.action, &change.handoff) {
+        (
+            BindingAction::Attach,
+            Handoff::Intent {
+                target_physical_session_id: target,
+                target_native_id,
+                ..
+            },
+        ) if running == Some(target.to_string()) => {
+            super::super::handoff::controlled(tx, &agent)?;
+            check_coverage(tx, op.expected.agent_id, &change.handoff)?;
+            let native = target_native_id.as_ref().map(|id| id.as_str());
+            let (session, thread) = handles(change.handle_kind, native);
+            check_untaken(tx, *target, session, thread, true)?;
+            remember(matches!(change.handle_kind, NativeHandleKind::Thread))?;
+            (*target, None)
+        }
         (
             BindingAction::Begin {
                 provider,
@@ -156,8 +188,7 @@ pub(in crate::sqlite) fn switch_session(
                 thread,
                 strategy.as_str() == Some("delta_since_last_seen"),
             )?;
-            tx.execute("INSERT INTO temp.live_handoffs SELECT ?1,path_version,active_physical_session_id,context_reset_seq,?2 FROM agents WHERE id=?3",
-                (op.id.to_string(),matches!(change.handle_kind, NativeHandleKind::Thread),&agent))?;
+            remember(matches!(change.handle_kind, NativeHandleKind::Thread))?;
             (*target_physical_session_id, None)
         }
         (BindingAction::Finish { intent }, terminal) => {
@@ -181,8 +212,10 @@ pub(in crate::sqlite) fn switch_session(
                 _ => return Err(StoreError::InvalidEvent),
             };
             let visible: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_events e JOIN agents a ON a.id=e.agent_id
-                 WHERE e.agent_id=? AND e.id=? AND e.seq>a.context_reset_seq)",
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM agent_events e JOIN agents a ON a.id=e.agent_id
+                 WHERE e.agent_id=? AND e.id=? AND e.seq>{reset})"
+                ),
                 (&agent, intent.to_string()),
                 |r| r.get(0),
             )?;
@@ -224,13 +257,42 @@ pub(in crate::sqlite) fn switch_session(
             }
             let (session, thread) = handles(change.handle_kind, native.or(known));
             if !matches!(terminal, Handoff::Unknown { .. }) {
-                let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM temp.live_handoffs h JOIN agents a
-                    ON a.path_version=h.path_version AND a.context_reset_seq=h.reset_seq AND a.active_physical_session_id IS h.previous
-                    WHERE h.intent_id=?1 AND a.id=?2 AND h.thread=?3)",
+                let live: bool = tx.query_row(&format!("SELECT EXISTS(SELECT 1 FROM temp.live_handoffs h JOIN agents a
+                    ON a.path_version=h.path_version AND {reset}=h.reset_seq AND a.active_physical_session_id IS h.previous
+                    WHERE h.intent_id=?1 AND a.id=?2 AND h.thread=?3)"),
                     (intent.to_string(), &agent, matches!(change.handle_kind, NativeHandleKind::Thread)), |r|r.get(0))?;
                 if !live {
                     return Err(StoreError::Reconcile);
                 }
+            }
+            if running == Some(target.to_string()) {
+                if status == "active" {
+                    super::super::handoff::controlled(tx, &agent)?;
+                    check_coverage(tx, op.expected.agent_id, &original)?;
+                    check_untaken(tx, *target, session, thread, true)?;
+                }
+                let kept = tx.execute(
+                    "UPDATE physical_sessions SET native_session_id=coalesce(?2,native_session_id),
+                       native_thread_id=coalesce(?3,native_thread_id),updated_at=?4 WHERE id=?1
+                       AND (?2 IS NULL OR native_session_id IS NULL OR native_session_id=?2)
+                       AND (?3 IS NULL OR native_thread_id IS NULL OR native_thread_id=?3)",
+                    (target.to_string(), session, thread, &op.occurred_at),
+                )?;
+                if kept != 1 {
+                    return Err(StoreError::Conflict);
+                }
+                if matches!(terminal, Handoff::Unknown { .. }) {
+                    quarantine(tx, op, &agent, *target)?;
+                }
+                tx.execute(
+                    "DELETE FROM temp.live_handoffs WHERE intent_id=?",
+                    [intent.to_string()],
+                )?;
+                return Ok(HandoffFact {
+                    target: *target,
+                    intent: Some(*intent),
+                    handoff: change.handoff,
+                });
             }
             if status == "active" {
                 check_coverage(tx, op.expected.agent_id, &original)?;
@@ -254,10 +316,7 @@ pub(in crate::sqlite) fn switch_session(
                     (target.to_string(), &op.occurred_at, &agent),
                 )?;
             } else if matches!(terminal, Handoff::Unknown { .. }) {
-                tx.execute("UPDATE physical_sessions AS old SET status='expired',updated_at=?1 WHERE old.agent_id=?2 AND old.status='closed'
-                    AND EXISTS(SELECT 1 FROM physical_sessions t WHERE t.id=?3 AND t.provider=old.provider AND t.host_id IS old.host_id
-                    AND t.account_ref IS old.account_ref AND (t.native_session_id=old.native_session_id OR t.native_thread_id=old.native_thread_id))",
-                    (&op.occurred_at,&agent,target.to_string()))?;
+                quarantine(tx, op, &agent, *target)?;
             }
             tx.execute(
                 "DELETE FROM temp.live_handoffs WHERE intent_id=?",
@@ -274,7 +333,22 @@ pub(in crate::sqlite) fn switch_session(
     })
 }
 
-fn check_native_handle(
+/// Nobody knows what the target's thread holds now, so no binding returns to it.
+fn quarantine(
+    tx: &Transaction<'_>,
+    op: &HostOperation,
+    agent: &str,
+    target: PhysicalSessionId,
+) -> Result<()> {
+    tx.execute("UPDATE physical_sessions AS old SET status='expired',updated_at=?1 WHERE old.agent_id=?2 AND old.status='closed'
+        AND EXISTS(SELECT 1 FROM physical_sessions t WHERE t.id=?3 AND t.provider=old.provider AND t.host_id IS old.host_id
+        AND t.account_ref IS old.account_ref AND (t.native_session_id=old.native_session_id OR t.native_thread_id=old.native_thread_id))",
+        (&op.occurred_at, agent, target.to_string()))?;
+    Ok(())
+}
+
+/// No other binding uses the thread; with `resume`, the agent's own closed ones may have.
+fn check_untaken(
     tx: &Transaction<'_>,
     target: PhysicalSessionId,
     session: Option<&str>,
@@ -293,6 +367,18 @@ fn check_native_handle(
     if collision {
         return Err(StoreError::Conflict);
     }
+    Ok(())
+}
+
+fn check_native_handle(
+    tx: &Transaction<'_>,
+    target: PhysicalSessionId,
+    session: Option<&str>,
+    thread: Option<&str>,
+    resume: bool,
+) -> Result<()> {
+    check_untaken(tx, target, session, thread, resume)?;
+    let id = target.to_string();
     if resume {
         let latest: bool = tx.query_row(
             "SELECT t.account_ref,t.model,coalesce((SELECT p.status='closed' AND p.account_ref=t.account_ref
@@ -320,13 +406,14 @@ fn handles(kind: NativeHandleKind, native: Option<&str>) -> (Option<&str>, Optio
 }
 
 /// The previous writer can no longer attest delivery. Resolve each retained intent separately.
+/// A delegated Session's is resolved when its interrupted turn is settled.
 pub(in crate::sqlite) fn recover_deliveries(pool: &super::super::StorePool) -> Result<()> {
     let mut after = 0;
     loop {
         let next: Option<(i64, String)> = pool.read(|db| {
             let mut query = db.prepare_cached(
                 "SELECT p.rowid,p.id FROM physical_sessions p JOIN agents a ON a.id=p.agent_id
-                 WHERE p.status='delivering' AND a.deleted_at IS NULL AND p.rowid>? ORDER BY p.rowid LIMIT 1",
+                 WHERE p.status='delivering' AND a.kind='bot' AND a.deleted_at IS NULL AND p.rowid>? ORDER BY p.rowid LIMIT 1",
             )?;
             Ok(query.query_row([after], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
         })?;

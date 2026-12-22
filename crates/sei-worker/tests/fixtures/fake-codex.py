@@ -21,6 +21,7 @@ if sys.argv[1:] == ["--version"]:
 
 mode = os.environ.get("FAKE_CODEX", "edit")
 cwd = os.getcwd()
+thread = "t1"
 
 def send(message):
     sys.stdout.write(json.dumps(message) + "\n")
@@ -31,7 +32,7 @@ def note(name, text):
         f.write(text)
 
 def finish(status):
-    send({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": status, "items": []}}})
+    send({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": "u1", "status": status, "items": []}}})
 
 def edit():
     with open(os.path.join(cwd, "hello.txt"), "w") as f:
@@ -40,16 +41,16 @@ def edit():
     if os.path.exists(os.path.join(cwd, "notes.txt")):
         with open(os.path.join(cwd, "notes.txt"), "a") as f:
             f.write("more\n")
-    item = lambda i: {"method": "item/completed", "params": {"threadId": "t1", "turnId": "u1", "item": i}}
+    item = lambda i: {"method": "item/completed", "params": {"threadId": thread, "turnId": "u1", "item": i}}
     send(item({"type": "fileChange", "id": "i1", "changes": [{"path": "hello.txt", "kind": "add"}]}))
     send(item({"type": "agentMessage", "id": "i2", "text": "done"}))
     finish("completed")
 
 def stream():
     secret = os.environ.get("SYNTH_SECRET", "")
-    item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": "t1", "turnId": "u1", "item": i}}
+    item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}}
     delta = lambda text: send({"method": "item/agentMessage/delta",
-                               "params": {"threadId": "t1", "turnId": "u1", "itemId": "m1", "delta": text}})
+                               "params": {"threadId": thread, "turnId": "u1", "itemId": "m1", "delta": text}})
     send(item("started", {"type": "commandExecution", "id": "c1", "command": "echo " + secret, "status": "inProgress"}))
     send(item("completed", {"type": "commandExecution", "id": "c1", "command": "echo " + secret,
                             "aggregatedOutput": secret + "\n" + "y" * 300_000, "exitCode": 0, "status": "completed"}))
@@ -63,7 +64,7 @@ def stream():
 
 def flood():
     # More committed facts than a subscriber's backlog holds, as fast as the host commits them.
-    item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": "t1", "turnId": "u1", "item": i}}
+    item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}}
     # Start once the test's subscriber is in place.
     go = os.environ.get("FAKE_TURNS_LOG", "") + ".go"
     while not os.path.exists(go):
@@ -80,7 +81,7 @@ def count():
     path = os.path.join(cwd, "answer.txt")
     seen = int(open(path).read()) if os.path.exists(path) else 0
     note("answer.txt", str(seen + 1))
-    send({"method": "item/completed", "params": {"threadId": "t1", "turnId": "u1",
+    send({"method": "item/completed", "params": {"threadId": thread, "turnId": "u1",
           "item": {"type": "agentMessage", "id": "m1", "text": "answer %d" % (seen + 1)}}})
     finish("completed")
 
@@ -99,15 +100,15 @@ def hang():
     if os.environ.get("FAKE_TURNS_LOG"):
         with open(os.environ["FAKE_TURNS_LOG"] + ".pids", "w") as f:
             json.dump({"worker": os.getppid(), "codex": os.getpid(), "tool": tool.pid}, f)
-    item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": "t1", "turnId": "u1", "item": i}}
+    item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}}
     send(item("started", {"type": "commandExecution", "id": "c9", "command": "make migrate", "status": "inProgress"}))
     send({"method": "item/agentMessage/delta",
-          "params": {"threadId": "t1", "turnId": "u1", "itemId": "m9", "delta": "Applying migration 3"}})
+          "params": {"threadId": thread, "turnId": "u1", "itemId": "m9", "delta": "Applying migration 3"}})
 
 def backoff():
-    about = {"threadId": "t1", "turnId": "u1"}
+    about = {"threadId": thread, "turnId": "u1"}
     send({"method": "error", "params": dict(about, willRetry=True, error={"message": "stream disconnected"})})
-    send({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u0", "status": "completed", "items": []}}})
+    send({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": "u0", "status": "completed", "items": []}}})
 
 def hold():
     while not os.path.exists(os.environ["FAKE_TURNS_LOG"] + ".go"):
@@ -117,7 +118,7 @@ def hold():
 steers = []
 
 def tool():
-    item = lambda kind, i: send({"method": "item/" + kind, "params": {"threadId": "t1", "turnId": "u1", "item": i}})
+    item = lambda kind, i: send({"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}})
     command = {"type": "commandExecution", "id": "c1", "command": "make test"}
     item("started", dict(command, status="inProgress"))
     def later():
@@ -133,14 +134,14 @@ def tool():
     threading.Thread(target=later, daemon=True).start()
 
 def compact():
-    item = lambda i: send({"method": "item/completed", "params": {"threadId": "t1", "turnId": "u1", "item": i}})
+    item = lambda i: send({"method": "item/completed", "params": {"threadId": thread, "turnId": "u1", "item": i}})
     item({"type": "agentMessage", "id": "m1", "text": "before the summary"})
     item({"type": "contextCompaction", "id": "x1"})
     item({"type": "agentMessage", "id": "m2", "text": "after the summary"})
     finish("completed")
 
 def leave():
-    item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": "t1", "turnId": "u1", "item": i}}
+    item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}}
     command = {"type": "commandExecution", "id": "b1", "command": "make watch"}
     send(item("started", dict(command, status="inProgress")))
     send(item("completed", {"type": "agentMessage", "id": "m1", "text": "left it running"}))
@@ -156,6 +157,21 @@ def sent(what):
     if os.environ.get("FAKE_TURNS_LOG"):
         with open(os.environ["FAKE_TURNS_LOG"] + ".sent", "a") as f:
             f.write(what.replace("\n", " ") + "\n")
+
+def started():
+    try:
+        return open(os.environ["FAKE_TURNS_LOG"] + ".sent").read().splitlines().count("start")
+    except (KeyError, OSError):
+        return 0
+
+def state(name):
+    # What a test wrote to $FAKE_TURNS_LOG.<name>: account, or inject (unsupported or vanish).
+    try:
+        return open(os.environ["FAKE_TURNS_LOG"] + "." + name).read().strip()
+    except (KeyError, OSError):
+        return ""
+
+about = {"modelProvider": "openai"}
 
 if os.environ.get("FAKE_TURNS_LOG"):
     with open(os.environ["FAKE_TURNS_LOG"] + ".codex", "a") as f:
@@ -176,15 +192,33 @@ for line in sys.stdin:
         send({"id": ident, "result": {"userAgent": "codex_cli_rs/0.179.0 (fake)"}})
     elif method == "config/read":
         send({"id": ident, "result": {"config": {"developer_instructions": os.environ.get("FAKE_OWN")}, "origins": {}}})
+    elif method == "account/read":
+        account = {"type": "chatgpt", "email": state("account") or "one@example.test", "planType": "plus"}
+        send({"id": ident, "result": {"account": account, "requiresOpenaiAuth": True}})
+    elif method == "thread/inject_items":
+        if state("inject") == "unsupported":
+            # As Codex 0.179.0 answers a method it does not have.
+            send({"id": ident, "error": {"code": -32600, "message": "Invalid request: unknown variant `thread/inject_items`, expected one of `initialize`"}})
+            continue
+        for given in message["params"]["items"]:
+            sent("inject:%s:%s" % (given["role"], given["content"][0]["text"]))
+        if state("inject") == "unsure":
+            # It goes on, so a prompt sent now would arrive.
+            send({"id": ident, "error": {"code": -32600, "message": "Invalid request: the thread is busy"}})
+            continue
+        send({"id": ident, "result": {}})
     elif method == "thread/start":
+        thread = "t%d" % (started() + 1)
         sent("start")
+        if message["params"].get("model"):
+            sent("model:" + message["params"]["model"])
         if message["params"].get("developerInstructions"):
             sent("instructions:" + message["params"]["developerInstructions"])
-        send({"id": ident, "result": {"thread": {"id": "t1"}}})
+        send({"id": ident, "result": dict(about, thread={"id": thread}, model=message["params"].get("model") or "gpt-fake")})
     elif method == "thread/resume":
-        thread = message.get("params", {}).get("threadId")
+        thread = message["params"]["threadId"]
         refuse = os.environ.get("FAKE_TURNS_LOG", "") and os.path.exists(os.environ["FAKE_TURNS_LOG"] + ".refuse")
-        if os.environ.get("FAKE_RESUME") == "fail" or refuse or thread != "t1":
+        if os.environ.get("FAKE_RESUME") == "fail" or refuse or thread not in ["t1"] + ["t%d" % (n + 1) for n in range(started())]:
             sent("resume-refused:" + str(thread))
             send({"id": ident, "error": {"code": -32600, "message": "no rollout found for thread"}})
         else:
@@ -192,7 +226,7 @@ for line in sys.stdin:
             # Rolled back or replaced: the same ID, without the turn Sei knows.
             changed = os.environ.get("FAKE_TURNS_LOG", "") and os.path.exists(os.environ["FAKE_TURNS_LOG"] + ".changed")
             turns = [] if changed else [{"id": "u1", "status": "completed", "items": []}]
-            send({"id": ident, "result": {"thread": {"id": "t1", "turns": turns}}})
+            send({"id": ident, "result": dict(about, thread={"id": thread, "turns": turns}, model=message["params"].get("model") or "gpt-fake")})
     elif method == "turn/start":
         # A prompt of `fake:<mode>` picks this turn's behavior, for a daemon already running.
         prompt = (message.get("params", {}).get("input") or [{}])[0].get("text", "")
@@ -236,7 +270,7 @@ for line in sys.stdin:
             tool()
         elif mode == "ask":
             send({"id": "s1", "method": "item/commandExecution/requestApproval",
-                  "params": {"threadId": "t1", "turnId": "u1", "itemId": "i1", "command": "touch ran.txt", "cwd": "/"}})
+                  "params": {"threadId": thread, "turnId": "u1", "itemId": "i1", "command": "touch ran.txt", "cwd": "/"}})
     elif method == "turn/steer":
         given = message["params"]
         sent("steer:%s:%s" % (given["expectedTurnId"], given["input"][0]["text"]))

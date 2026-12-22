@@ -1,5 +1,6 @@
 //! The Codex driver against a fake `codex app-server`: transport, policy and process cleanup,
 //! without a vendor account.
+mod host;
 use sei_codex_app_server_client::ClientError;
 use sei_worker::{
     harness::{Engine, NotSent, Out, TurnEnd, TurnSpec, run_turn},
@@ -14,6 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+type Kept = tokio::sync::mpsc::UnboundedReceiver<Out>;
+
 fn fake() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-codex.py")
 }
@@ -25,7 +28,7 @@ fn spec(dir: &Path, mode: &str) -> TurnSpec {
 }
 
 /// The spec and everything the turn reports.
-fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, tokio::sync::mpsc::Receiver<Out>) {
+fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, Kept) {
     let (out, outs) = tokio::sync::mpsc::channel(1024);
     let host = [
         ("HOME", std::env::var("HOME").unwrap()),
@@ -40,6 +43,8 @@ fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, tokio::sync::mpsc::Receiver<O
         engine: Engine::Codex,
         instructions: None,
         last_turn_id: None,
+        returning_to: None,
+        model: None,
         program: fake(),
         cwd: dir.to_path_buf(),
         prompt: "create hello.txt".into(),
@@ -51,16 +56,10 @@ fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, tokio::sync::mpsc::Receiver<O
         out,
         steer: Default::default(),
     };
-    (spec, outs)
-}
-
-/// Everything the turn reported, once it has ended.
-fn drain(mut outs: tokio::sync::mpsc::Receiver<Out>) -> Vec<Out> {
-    let mut all = Vec::new();
-    while let Ok(out) = outs.try_recv() {
-        all.push(out);
-    }
-    all
+    (
+        spec,
+        host::host(outs, Some(Default::default()), Some(Default::default())),
+    )
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -69,7 +68,7 @@ async fn streamed_output_never_shows_a_secret_split_across_frames_and_the_final_
     let (spec, outs) = spec_with(dir.path(), "stream");
     let outcome = run_turn(&mut None, spec, pending()).await.unwrap();
     assert_eq!(outcome.end, TurnEnd::Completed);
-    let outs = drain(outs);
+    let outs = host::all(outs);
     let mut live = String::new();
     let mut facts = Vec::new();
     let mut blobs = Vec::new();
@@ -81,7 +80,12 @@ async fn streamed_output_never_shows_a_secret_split_across_frames_and_the_final_
             }
             Out::Facts(batch) => facts.extend(batch.iter().cloned()),
             Out::Blob { sha256, text } => blobs.push((sha256.clone(), text.clone())),
-            Out::Process(_) | Out::Running(_) | Out::Claim(_) | Out::Steered { .. } => {}
+            Out::Process(_)
+            | Out::Running(_)
+            | Out::Claim(_)
+            | Out::Steered { .. }
+            | Out::Opened(..)
+            | Out::HandedOver { .. } => {}
         }
     }
     // The 300 KB output was redacted before it moved to a blob; the result keeps a preview.
@@ -134,7 +138,7 @@ async fn an_interrupted_turn_freezes_its_partial_output_and_never_reports_an_unf
     .await
     .unwrap();
     assert_eq!(outcome.end, TurnEnd::Cancelled);
-    let batches: Vec<Vec<serde_json::Value>> = drain(outs)
+    let batches: Vec<Vec<serde_json::Value>> = host::all(outs)
         .into_iter()
         .filter_map(|o| match o {
             Out::Facts(f) => Some(f),
@@ -272,7 +276,7 @@ fn log(dir: &Path) -> String {
 }
 
 /// A spec whose fake records what it was sent.
-fn logged(dir: &Path, mode: &str) -> (TurnSpec, tokio::sync::mpsc::Receiver<Out>) {
+fn logged(dir: &Path, mode: &str) -> (TurnSpec, Kept) {
     let (mut spec, outs) = spec_with(dir, mode);
     spec.env.push(("FAKE_TURNS_LOG".into(), log(dir).into()));
     (spec, outs)
@@ -294,7 +298,7 @@ async fn external_retry_is_observed_and_cancel_targets_only_current_turn() {
         let cancel = tokio::time::sleep(Duration::from_millis(500));
         let outcome = run_turn(&mut runtime, spec, cancel).await.unwrap();
         assert_eq!(outcome.end, TurnEnd::Cancelled);
-        let progress: Vec<_> = drain(outs)
+        let progress: Vec<_> = host::all(outs)
             .into_iter()
             .filter_map(|out| match out {
                 Out::Facts(facts) => Some(facts),

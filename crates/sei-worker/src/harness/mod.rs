@@ -17,7 +17,7 @@ use crate::{
 pub use acp::UNCONTAINED;
 use capture::Capture;
 pub use capture::{Pending, PendingKind};
-use sei_types::store::SteerState;
+use sei_types::store::{Handover, HandoverState, Opened, Said, SteerState};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
@@ -49,6 +49,15 @@ pub enum Out {
         item: String,
         state: SteerState,
         reason: String,
+    },
+    /// The thread is open. The host records it, and answers what of the Session the thread has
+    /// not seen; without an answer nothing is sent.
+    Opened(Opened, oneshot::Sender<Handover>),
+    /// What became of the messages added to `thread`. After `Unsent` the answer has them as text.
+    HandedOver {
+        state: HandoverState,
+        thread: String,
+        answer: oneshot::Sender<Handover>,
     },
 }
 
@@ -86,6 +95,9 @@ pub struct TurnOutcome {
     pub end: TurnEnd,
     pub thread_id: Option<String>,
     pub turn_id: Option<String>,
+    /// The model that answered, when the harness named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// The final assistant message.
     pub message: String,
     /// Files the vendor reported changing. A claim, not proof: a harness may also write with
@@ -119,6 +131,11 @@ pub enum NotSent {
     HistoryChanged,
     /// It could not be reached or refused for another reason; the thread may still be there.
     Unavailable,
+    /// The harness did not start, so there was no thread to send it to.
+    NotStarted,
+    /// Nobody knows whether the thread took the earlier conversation it was given first, so
+    /// nothing more goes to it.
+    HandoverLost,
 }
 
 impl TurnOutcome {
@@ -127,6 +144,7 @@ impl TurnOutcome {
             end: TurnEnd::Failed { reason },
             thread_id: None,
             turn_id: None,
+            model: None,
             message: String::new(),
             changed_files: Vec::new(),
             workspace_changes: None,
@@ -164,6 +182,11 @@ pub struct TurnSpec {
     pub resume_thread_id: Option<String>,
     /// The last turn known to be in that thread.
     pub last_turn_id: Option<String>,
+    /// Set for a thread the Session had left: the account it belongs to. When it is gone,
+    /// changed or another account's, a new thread takes its place.
+    pub returning_to: Option<String>,
+    /// `None` leaves the model to the harness.
+    pub model: Option<String>,
     /// The complete child environment, from [`process::clean_env`].
     pub env: Vec<(OsString, OsString)>,
     pub policy: Policy,
@@ -178,6 +201,8 @@ pub struct TurnSpec {
 
 /// Live text from one stream is merged over this window before it is sent.
 const LIVE_WINDOW: Duration = Duration::from_millis(50);
+/// How long the vendor gets to take in an earlier conversation, which needs no model.
+const INJECT: Duration = Duration::from_secs(30);
 /// How long the vendor gets to confirm that it stopped the turn before its process is stopped.
 const CONFIRM: Duration = Duration::from_secs(3);
 
@@ -228,6 +253,16 @@ impl Session {
             Self::Claude(s) => s.send(prompt).await,
             Self::Pi(s) => s.send(prompt).await,
             Self::Acp(s) => s.send(prompt).await,
+        }
+    }
+
+    /// Add the earlier conversation to the thread without starting a turn. No retry.
+    async fn inject(&self, said: &[Said]) -> HandoverState {
+        match self {
+            Self::Codex(s) => tokio::time::timeout(INJECT, s.inject(said))
+                .await
+                .unwrap_or(HandoverState::Unknown),
+            _ => HandoverState::Unsent,
         }
     }
 
@@ -296,6 +331,7 @@ pub struct Runtime {
     session: Session,
     capture: Capture,
     approvals: Arc<Approvals>,
+    opened: Opened,
 }
 
 impl Runtime {
@@ -313,7 +349,7 @@ impl Runtime {
                 let setup = setup.insert(pi::Setup::new(spec).map_err(unavailable)?);
                 // Its loader would keep a copy of the gate for every folder it was started from.
                 let env = vec![("JITI_FS_CACHE".into(), "false".into())];
-                (setup.arguments(&thread), env)
+                (setup.arguments(&thread, spec.model.as_deref()), env)
             }
             Engine::Acp => {
                 acp::contained(&spec.program).map_err(unavailable)?;
@@ -332,26 +368,27 @@ impl Runtime {
         let opened = match spec.engine {
             Engine::Codex => codex::Session::open(child, spec, approvals.clone())
                 .await
-                .map(|s| (Session::Codex(s), "Codex")),
+                .map(|(s, opened)| (Session::Codex(s), "Codex", opened)),
             Engine::Claude => claude::Session::open(child, spec, thread, approvals.clone())
                 .await
-                .map(|s| (Session::Claude(s), "Claude Code")),
+                .map(|(s, opened)| (Session::Claude(s), "Claude Code", opened)),
             Engine::Pi => {
                 let setup = setup.expect("made above");
                 pi::Session::open(child, spec, thread, setup, approvals.clone())
                     .await
-                    .map(|s| (Session::Pi(s), "Pi"))
+                    .map(|(s, opened)| (Session::Pi(s), "Pi", opened))
             }
             Engine::Acp => acp::Session::open(child, spec, approvals.clone())
                 .await
-                .map(|s| (Session::Acp(s), "the engine")),
+                .map(|s| (Session::Acp(s), "the engine", Opened::default())),
         };
         match opened {
-            Ok((session, vendor)) => Ok(Self {
+            Ok((session, vendor, opened)) => Ok(Self {
                 guard,
                 session,
                 capture: Capture::new(vendor),
                 approvals,
+                opened,
             }),
             Err(e) => {
                 stop(guard).await;
@@ -407,6 +444,7 @@ impl Runtime {
             session,
             capture,
             approvals,
+            opened,
             ..
         } = self;
         capture.begin(spec.capture, spec.redactor);
@@ -426,8 +464,43 @@ impl Runtime {
         if early {
             return (outcome, true);
         }
+        let mut opened = opened.clone();
+        opened.resumed = spec.resume_thread_id.as_deref() == Some(session.thread_id());
+        outcome.model.clone_from(&opened.model);
+        let mut handover = ask(&out, |answer| Out::Opened(opened, answer)).await;
+        let mut lost = NotSent::Unavailable;
+        if let Some(given) = handover.as_ref().filter(|h| !h.items.is_empty()) {
+            let state = session.inject(&given.items).await;
+            let thread = session.thread_id().to_owned();
+            handover = ask(&out, |answer| Out::HandedOver {
+                state,
+                thread,
+                answer,
+            })
+            .await
+            .filter(|_| state != HandoverState::Unknown);
+            lost = NotSent::HandoverLost;
+        }
+        let Some(handover) = handover else {
+            outcome.end = TurnEnd::Failed {
+                reason: match lost {
+                    NotSent::HandoverLost => {
+                        "it is not known whether the harness took the earlier conversation, so \
+                         the prompt was not sent after it"
+                    }
+                    _ => "the thread was not accepted, so the prompt was not sent",
+                }
+                .into(),
+            };
+            outcome.not_sent = Some(lost);
+            return (outcome, false);
+        };
+        let prompt = match handover.text {
+            Some(earlier) => format!("{earlier}\n\n{}", spec.prompt),
+            None => spec.prompt,
+        };
         approvals.open();
-        let turn = match session.send(&spec.prompt).await {
+        let turn = match session.send(&prompt).await {
             Ok(turn) => turn,
             Err(why) => {
                 approvals.close();
@@ -563,12 +636,25 @@ impl Runtime {
                 TurnEnd::Cancelled | TurnEnd::Interrupted => !capture.left_background(),
                 _ => false,
             };
+        if let Some(model) = capture.producer["model"].as_str() {
+            outcome.model = Some(model.to_owned());
+        }
         capture.close(stays);
         for item in capture.take() {
             let _ = out.send(item).await;
         }
         (outcome, stays)
     }
+}
+
+/// Report something the host answers. `None` when it refused or the link is gone.
+async fn ask(
+    out: &mpsc::Sender<Out>,
+    question: impl FnOnce(oneshot::Sender<Handover>) -> Out,
+) -> Option<Handover> {
+    let (answer, answered) = oneshot::channel();
+    out.send(question(answer)).await.ok()?;
+    answered.await.ok()
 }
 
 fn not_taken(item: String) -> Out {
@@ -607,12 +693,12 @@ async fn stop(guard: Guard) {
 /// when this returns. `cancel` resolving stops this turn and no other work.
 pub async fn run_turn(
     runtime: &mut Option<Runtime>,
-    spec: TurnSpec,
+    mut spec: TurnSpec,
     cancel: impl Future<Output = ()>,
 ) -> io::Result<TurnOutcome> {
     let mut loaded = match runtime.take() {
         Some(loaded) => loaded,
-        None => match Runtime::start(&spec).await {
+        None => match open(&mut spec).await {
             Ok(loaded) => loaded,
             Err((why, reason)) if spec.resume_thread_id.is_some() => {
                 let mut outcome = TurnOutcome::failed(format!(
@@ -632,6 +718,30 @@ pub async fn run_turn(
         loaded.stop().await;
     }
     Ok(outcome)
+}
+
+/// Open the thread `spec` names. One the Session had left may be replaced by a new one: what
+/// the new one lacks is handed over like what the old one missed.
+async fn open(spec: &mut TurnSpec) -> Result<Runtime, (NotSent, io::Error)> {
+    let started = Runtime::start(spec).await;
+    if spec.returning_to.is_none() {
+        return started;
+    }
+    match started {
+        Ok(loaded) if loaded.opened.account_ref == spec.returning_to => return Ok(loaded),
+        Ok(other) => drop(other.stop().await),
+        Err((NotSent::ThreadGone | NotSent::HistoryChanged, _)) => {}
+        Err(e) => return Err(e),
+    }
+    spec.resume_thread_id = None;
+    spec.last_turn_id = None;
+    Runtime::start(spec).await
+}
+
+/// The account a thread belongs to, as a digest. A harness that does not say who the user is
+/// has none, and its threads are never returned to.
+fn account(identity: &serde_json::Value) -> Option<String> {
+    sei_types::sanitize::canonical_content_sha256(identity).ok()
 }
 
 /// A failure that says nothing about whether the vendor still has the thread.

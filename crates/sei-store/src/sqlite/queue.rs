@@ -1,7 +1,7 @@
 //! Inputs that wait for their Session. One is sent at a time, and only after the one before it
 //! is known to have ended.
 use super::{
-    Result, StoreError, StorePool, authorization, dispatch, group_commit,
+    Result, StoreError, StorePool, authorization, dispatch, group_commit, handoff,
     project::{NOW, new_id},
     session,
 };
@@ -71,12 +71,14 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
     tx.execute(
         &format!(
             "INSERT INTO agent_queue_items(id,agent_id,position,channel,sender_ref,origin_device_id,
-               origin_local_uid,content,pass_env_json,status,urgency,target_task_id,created_at,updated_at)
+               origin_local_uid,content,pass_env_json,status,urgency,target_task_id,model_config_json,created_at,updated_at)
              VALUES(?1,?2,(SELECT coalesce(max(position),0)+1 FROM agent_queue_items WHERE agent_id=?2),
-               'cli',?3,?4,?5,?6,?7,?8,?9,(SELECT id FROM work_items WHERE active_agent_id=?2 AND ?9='steer'),{NOW},{NOW})"
+               'cli',?3,?4,?5,?6,?7,?8,?9,(SELECT id FROM work_items WHERE active_agent_id=?2 AND ?9='steer'),?10,{NOW},{NOW})"
         ),
         (id.to_string(), &agent, sender, device, uid, &input.content, json!(input.pass_env).to_string(),
-         if held { "paused" } else { "pending" }, if steer { "steer" } else { "queued" }),
+         if held { "paused" } else { "pending" }, if steer { "steer" } else { "queued" },
+         // Fixed now: a later switch is for later inputs.
+         serde_json::to_string(&handoff::choice(tx, &agent)?)?),
     )?;
     // Only the ID: a copy of the text would outlive a purge.
     session::receipt(
@@ -213,13 +215,13 @@ fn steer(
     let found = entry(tx, item)?;
     let agent = found.session_id.to_string();
     let running = running(tx, &agent)?.ok_or(StoreError::Fenced)?;
-    if turn.is_some_and(|turn| turn.to_string() != running) {
+    if turn.is_some_and(|turn| turn.to_string() != *running) {
         return Err(StoreError::Fenced);
     }
     // Asked for again: it waits for this turn already, or went to it.
     if found.urgency == QueueItemUrgency::Steer
         && (found.status == QueueItemStatus::Pending
-            || found.physical_session_id.map(|id| id.to_string()) == Some(running))
+            || found.physical_session_id.map(|id| id.to_string()).as_ref() == Some(&running))
     {
         return Ok(found);
     }
@@ -228,10 +230,13 @@ fn steer(
             "UPDATE agent_queue_items SET urgency='steer',updated_at={NOW},
                target_task_id=(SELECT id FROM work_items WHERE active_agent_id=?2)
              WHERE id=?1 AND status='pending' AND urgency='queued' AND input_event_id IS NULL
-               AND model_config_json IS NULL AND provider_switch_json IS NULL AND (target_task_id IS NULL
+               AND (model_config_json IS NULL OR EXISTS(SELECT 1 FROM physical_sessions p WHERE p.id=?3
+                 AND p.provider=json_extract(model_config_json,'$.provider')
+                 AND (json_extract(model_config_json,'$.model') IS NULL OR p.model=json_extract(model_config_json,'$.model'))))
+               AND provider_switch_json IS NULL AND (target_task_id IS NULL
                  OR target_task_id=(SELECT id FROM work_items WHERE active_agent_id=?2))"
         ),
-        (item.to_string(), &agent),
+        (item.to_string(), &agent, &running),
     )?;
     if changed != 1 {
         return Err(StoreError::Conflict);
@@ -436,15 +441,16 @@ fn entry(tx: &rusqlite::Connection, item: QueueItemId) -> Result<QueueEntry> {
         Option<String>,
         String,
         Option<String>,
+        Option<String>,
     );
     let row: Option<Row> = tx
         .query_row(
-            "SELECT agent_id,position,status,content,input_event_id,pass_env_json,urgency,target_task_id FROM agent_queue_items WHERE id=?",
+            "SELECT agent_id,position,status,content,input_event_id,pass_env_json,urgency,target_task_id,model_config_json FROM agent_queue_items WHERE id=?",
             [item.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
         )
         .optional()?;
-    let (agent, position, status, content, input, env, urgency, task) =
+    let (agent, position, status, content, input, env, urgency, task, choice) =
         row.ok_or(StoreError::Conflict)?;
     let status: QueueItemStatus = serde_json::from_value(json!(status))?;
     let mut entry = QueueEntry {
@@ -452,6 +458,7 @@ fn entry(tx: &rusqlite::Connection, item: QueueItemId) -> Result<QueueEntry> {
         session_id: agent.parse().map_err(|_| StoreError::Reconcile)?,
         position,
         status,
+        choice: choice.map(|c| serde_json::from_str(&c)).transpose()?,
         content,
         pass_env: env.map_or(Ok(Vec::new()), |env| serde_json::from_str(&env))?,
         input_event_id: input.as_deref().and_then(|id| id.parse().ok()),
@@ -654,7 +661,8 @@ fn origin(device: Option<String>, uid: Option<u32>) -> Result<InputOrigin> {
 
 fn dispatch(tx: &Transaction<'_>, item: QueueItemId) -> Result<Option<(DelegatedSession, String)>> {
     type Head = (String, Option<String>, Option<u32>);
-    let agent = entry(tx, item)?.session_id;
+    let queued = entry(tx, item)?;
+    let agent = queued.session_id;
     let head: Option<Head> = tx
         .query_row(
             "SELECT id,origin_device_id,origin_local_uid FROM agent_queue_items
@@ -686,8 +694,13 @@ fn dispatch(tx: &Transaction<'_>, item: QueueItemId) -> Result<Option<(Delegated
     if dispatch::unresolved(tx, &agent.to_string())? {
         return Ok(None);
     }
-    let mut session = match session::reopen(tx, agent, None, false) {
+    let mut session = match session::reopen(tx, agent, queued.choice.as_ref(), false) {
         Err(StoreError::Conflict) => return Ok(None),
+        // Somebody else took the Session over since: it waits until that is settled.
+        Err(StoreError::NotHeld) => {
+            pause(tx, agent)?;
+            return Ok(None);
+        }
         session => session?,
     };
     let generation: i64 = tx.query_row(

@@ -8,6 +8,7 @@ use super::{
     unavailable,
 };
 use crate::files::{self, Refused, Workspace};
+use sei_types::store::Opened;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -68,8 +69,8 @@ impl Setup {
 
     /// Nothing the user or the repository has set up for Pi is loaded, except the user's
     /// providers and models.
-    pub fn arguments(&self, thread: &str) -> Vec<String> {
-        [
+    pub fn arguments(&self, thread: &str, model: Option<&str>) -> Vec<String> {
+        let mut args: Vec<String> = [
             "--mode",
             "rpc",
             "--offline",
@@ -92,7 +93,13 @@ impl Setup {
             thread,
         ]
         .map(String::from)
-        .into()
+        .into();
+        args.extend(
+            model
+                .into_iter()
+                .flat_map(|model| ["--model".into(), model.into()]),
+        );
+        args
     }
 }
 
@@ -204,7 +211,7 @@ impl Session {
         thread: String,
         setup: Setup,
         approvals: Arc<Approvals>,
-    ) -> Result<Self, (NotSent, io::Error)> {
+    ) -> Result<(Self, Opened), (NotSent, io::Error)> {
         let (Some(stdin), Some(stdout), Some(mut stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -251,7 +258,12 @@ impl Session {
                 return Err((NotSent::HistoryChanged, lost));
             }
         }
-        Ok(session)
+        // Pi does not say whose account a provider is used with.
+        let opened = Opened {
+            model: state["model"]["id"].as_str().map(str::to_owned),
+            ..Opened::default()
+        };
+        Ok((session, opened))
     }
 
     async fn ask(&self, command: Value) -> Result<Value, (NotSent, io::Error)> {

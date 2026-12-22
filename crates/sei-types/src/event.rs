@@ -59,6 +59,22 @@ pub enum Outcome {
     Unknown,
 }
 
+/// The latest block with a name is the one that counts.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateKey {
+    pub name: String,
+    #[serde(rename = "use")]
+    pub usage: StateUse,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateUse {
+    Live,
+    Retire,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
 pub enum Subject {
@@ -459,7 +475,13 @@ pub enum EventContent {
     #[serde(rename = "compaction")]
     Compaction(Sourced<Compaction>),
     #[serde(rename = "context")]
-    Context(Sourced<Context>),
+    Context {
+        #[serde(flatten)]
+        context: Sourced<Context>,
+        /// Only on a state block, which has one: what it is about, and if it still holds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_key: Option<StateKey>,
+    },
     #[serde(rename = "gate.opened")]
     GateOpened(crate::gate::GateCard),
     #[serde(rename = "gate.resolved")]

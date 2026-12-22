@@ -8,7 +8,7 @@ use crate::{
     stream::Redactor,
 };
 use std::{ffi::OsString, fs, future::pending};
-use tokio::sync::mpsc::Receiver;
+use tokio::sync::mpsc::UnboundedReceiver as Receiver;
 
 pub fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-acp.py")
@@ -39,6 +39,8 @@ fn spec(dir: &Path, like: &str, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         instructions: Some("Answer in English.".into()),
         resume_thread_id: None,
         last_turn_id: None,
+        returning_to: None,
+        model: None,
         env: clean_env(host, &given, "run-1"),
         policy,
         capture: Default::default(),
@@ -46,7 +48,7 @@ fn spec(dir: &Path, like: &str, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         out,
         steer: Default::default(),
     };
-    (spec, outs)
+    (spec, attend(outs))
 }
 
 /// What the stand-in received or noted.
@@ -54,9 +56,25 @@ fn log(dir: &Path) -> String {
     fs::read_to_string(dir.join("log")).unwrap_or_default()
 }
 
+/// Stands in for the daemon, which has nothing to hand over.
+fn attend(mut outs: tokio::sync::mpsc::Receiver<Out>) -> Receiver<Out> {
+    let (keep, kept) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(out) = outs.recv().await {
+            match out {
+                Out::Opened(_, answer) => drop(answer.send(Default::default())),
+                out => drop(keep.send(out)),
+            }
+        }
+    });
+    kept
+}
+
 fn facts(mut outs: Receiver<Out>) -> Vec<Value> {
     let mut all = Vec::new();
-    while let Ok(out) = outs.try_recv() {
+    for out in tokio::task::block_in_place(|| {
+        std::iter::from_fn(|| outs.blocking_recv()).collect::<Vec<_>>()
+    }) {
         if let Out::Facts(batch) = out {
             all.extend(batch);
         }

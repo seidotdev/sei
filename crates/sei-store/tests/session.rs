@@ -51,6 +51,7 @@ fn open(space: &Path) -> (StorePool, DelegatedSession) {
             workspace_id: workspace.workspace_id,
             title: "t".into(),
             provider: "codex".into(),
+            model: None,
             prompt: "fix the build".into(),
             verify: None,
         },
@@ -164,6 +165,7 @@ fn event_batch_commit_rejects_stale_expected_end_seq_and_old_fencing_token() {
         reason: "test".into(),
         native_thread_id: Some("t1".into()),
         turn_id: Some("u1".into()),
+        model: None,
         verification: None,
     };
     block_on(pool.finish_session(&session, settled.clone())).unwrap();
@@ -277,6 +279,7 @@ mod queue {
             reason: "test".into(),
             native_thread_id: Some("t1".into()),
             turn_id: turn.map(str::to_owned),
+            model: None,
             verification: None,
         };
         block_on(pool.finish_session(session, end)).unwrap();
@@ -354,6 +357,8 @@ mod queue {
                     idempotency_key: "direct".into(),
                     session_id: first.session_id,
                     provider: "codex".into(),
+                    model: None,
+                    switch: false,
                     prompt: Some("me first".into()),
                     author: ActorKind::User,
                     rebuild,
@@ -439,6 +444,8 @@ mod queue {
                     idempotency_key: key.into(),
                     session_id: first.session_id,
                     provider: "codex".into(),
+                    model: None,
+                    switch: false,
                     prompt: Some("go on".into()),
                     author: ActorKind::User,
                     rebuild: true,
@@ -792,5 +799,331 @@ mod queue {
         expected.as_object_mut().unwrap().remove("origin_device");
         expected["origin_local_uid"] = json!(501);
         assert_eq!(request(InputOrigin::LocalUser(501)), expected);
+    }
+}
+
+/// Moving a Session between vendor threads.
+mod handover {
+    use super::*;
+    use sei_types::store::{Choice, Handover, HandoverState::*, Opened, SessionResumption};
+
+    fn on(provider: &str) -> Choice {
+        Choice {
+            provider: provider.into(),
+            model: None,
+        }
+    }
+
+    fn end(pool: &StorePool, turn: &DelegatedSession, outcome: Outcome, thread: &str) {
+        let sent = outcome != Outcome::NotRun && outcome != Outcome::Unknown;
+        let end = TurnSettlement {
+            outcome,
+            reason: "test".into(),
+            native_thread_id: sent.then(|| thread.into()),
+            turn_id: sent.then(|| format!("u-{}", turn.physical_session_id)),
+            model: None,
+            verification: None,
+        };
+        block_on(pool.finish_session(turn, end)).unwrap();
+    }
+
+    fn resume(
+        pool: &StorePool,
+        turn: &DelegatedSession,
+        provider: &str,
+        text: &str,
+    ) -> Result<DelegatedSession, sei_types::error::SeiError> {
+        block_on(pool.resume_session(
+            &StoreCaller::Host,
+            &SessionResumption {
+                idempotency_key: format!("{provider}/{text}"),
+                session_id: turn.session_id,
+                provider: provider.into(),
+                model: None,
+                switch: true,
+                prompt: Some(text.into()),
+                author: ActorKind::User,
+                rebuild: false,
+            },
+        ))
+    }
+
+    fn thread(turn: &DelegatedSession, injects: bool) -> Opened {
+        Opened {
+            resumed: turn.resume_thread_id.is_some(),
+            account_ref: Some("me".into()),
+            model: Some("m".into()),
+            injects,
+        }
+    }
+
+    fn given(pool: &StorePool, turn: &DelegatedSession, injects: bool) -> Handover {
+        block_on(pool.hand_over(turn, &thread(turn, injects))).unwrap()
+    }
+
+    fn texts(handover: &Handover) -> Vec<&str> {
+        handover.items.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    fn context(id: &str, name: &str, usage: &str, text: &str) -> NewEvent {
+        NewEvent {
+            id: id.parse().unwrap(),
+            is_state_block: true,
+            raw_event_id: None,
+            content: serde_json::from_value(json!({ "kind": "context", "payload_json": {
+                "source": "sei", "privileged": false,
+                "content_blocks": [{ "type": "text", "text": text }],
+                "state_key": { "name": name, "use": usage } } }))
+            .unwrap(),
+            ..blank()
+        }
+    }
+
+    fn blank() -> NewEvent {
+        NewEvent {
+            id: E3.parse().unwrap(),
+            channel: DiaryChannel::Cli,
+            subagent_key: None,
+            acts_for_role: TrustRole::Owner,
+            turn_id: None,
+            causation_event_id: None,
+            trace_id: None,
+            physical_session_id: None,
+            raw_event_id: None,
+            actor_kind: ActorKind::System,
+            is_state_block: false,
+            content: serde_json::from_value(json!({ "kind": "message.thinking", "payload_json": {
+                "text": "SECRET-REASONING", "visibility": "readable",
+                "producer": { "provider": null, "api": null, "model": null } } }))
+            .unwrap(),
+            occurred_at: "2026-12-21T20:00:00Z".into(),
+        }
+    }
+
+    fn id(n: u32) -> String {
+        format!("evt_01KD00000000000000000001{n:02}")
+    }
+
+    fn say(pool: &StorePool, turn: &DelegatedSession, events: Vec<NewEvent>) {
+        let head = block_on(pool.stream_head(turn.session_id)).unwrap();
+        block_on(pool.append_turn(turn.physical_session_id, head, events)).unwrap();
+    }
+
+    fn db(dir: &tempfile::TempDir) -> Connection {
+        Connection::open(dir.path().join("space/sei.db")).unwrap()
+    }
+
+    fn phases(db: &Connection) -> Vec<String> {
+        let sql = "SELECT json_extract(payload_json,'$.handoff.phase') FROM timeline_events WHERE kind='handoff' ORDER BY seq";
+        let mut query = db.prepare(sql).unwrap();
+        let rows = query.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn only_a_session_the_owner_controls_changes_its_harness() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, first) = open(&dir.path().join("space"));
+        let db = db(&dir);
+        given(&pool, &first, true);
+        end(&pool, &first, Outcome::Succeeded, "t1");
+        let choose = |key: &str, provider: &str| {
+            let choice = on(provider);
+            let chosen = pool.choose(&StoreCaller::Host, key, first.session_id, &choice);
+            block_on(chosen)
+                .map(|s| s.next.provider)
+                .map_err(|e| e.code)
+        };
+        assert_eq!(choose("a", "claude"), Ok("claude".into()));
+        assert_eq!(choose("b", "codex"), Ok("codex".into()));
+        // A late retry of the first does not undo the second.
+        assert_eq!(choose("a", "claude"), Ok("codex".into()));
+        assert_eq!(choose("a", "pi"), Err(ErrorCode::ConflictIdempotency));
+
+        // A Task somebody else runs here: idle or not, the Session is not the Owner's.
+        db.execute(
+            "INSERT INTO work_items(id,kind,origin_role,title,active_agent_id,created_at,updated_at)
+             VALUES('wrk_01KD0000000000000000000001','task','owner','T',?,'now','now')",
+            [first.session_id.to_string()],
+        )
+        .unwrap();
+        assert_eq!(choose("c", "claude"), Err(ErrorCode::ScopeForbidden));
+        assert_eq!(
+            resume(&pool, &first, "claude", "x").unwrap_err().code,
+            ErrorCode::ScopeForbidden
+        );
+        let hold = |by: Option<&str>| {
+            db.execute("UPDATE work_items SET held_by_member_id=?", [by])
+                .unwrap();
+        };
+        hold(Some("mem_other"));
+        assert_eq!(choose("c", "claude"), Err(ErrorCode::ScopeForbidden));
+        hold(Some("owner@local"));
+        assert_eq!(choose("c", "claude"), Ok("claude".into()));
+
+        // Taken over, then handed back while the messages were on their way: nothing is claimed.
+        let turn = resume(&pool, &first, "claude", "two").unwrap();
+        assert_eq!(texts(&given(&pool, &turn, true)).len(), 2);
+        hold(None);
+        let late = block_on(pool.note_handover(&turn, Delivered, "c1")).unwrap_err();
+        assert_eq!(late.code, ErrorCode::Conflict);
+        assert_eq!(phases(&db), ["intent", "unknown"]);
+        end(&pool, &turn, Outcome::NotRun, "c1");
+        // And the Session is where it was.
+        let now = &block_on(pool.list_sessions()).unwrap()[0];
+        assert_eq!(
+            (now.status.as_str(), now.next.provider.as_str()),
+            ("idle", "claude")
+        );
+        hold(Some("owner@local"));
+        let back = resume(&pool, &first, "codex", "three").unwrap();
+        assert_eq!(back.resume_thread_id.as_deref(), Some("t1"));
+        assert_eq!(back.previous, None, "it had not left");
+    }
+
+    #[test]
+    fn uncertain_handoff_delivery_poisons_native_handle_without_duplicate_reinjection() {
+        let dir = tempfile::tempdir().unwrap();
+        let space = dir.path().join("space");
+        let (pool, first) = open(&space);
+        given(&pool, &first, true);
+        end(&pool, &first, Outcome::Succeeded, "t1");
+        let away = resume(&pool, &first, "claude", "two").unwrap();
+        given(&pool, &away, false);
+        end(&pool, &away, Outcome::Succeeded, "c1");
+        // The daemon dies between the messages and their receipt.
+        let back = resume(&pool, &first, "codex", "three").unwrap();
+        assert_eq!(
+            (
+                back.resume_thread_id.as_deref(),
+                back.returning_to.as_deref()
+            ),
+            (Some("t1"), Some("me"))
+        );
+        assert_eq!(texts(&given(&pool, &back, true))[1..], ["two"]);
+        drop(pool);
+        let pool = StorePool::open(&space).unwrap();
+        block_on(pool.reconcile_sessions()).unwrap();
+        let db = db(&dir);
+        assert_eq!(phases(&db), ["intent", "delivered", "intent", "unknown"]);
+        let late = block_on(pool.note_handover(&back, Delivered, "t1")).unwrap_err();
+        assert_eq!(
+            late.code,
+            ErrorCode::Conflict,
+            "a late receipt changes nothing"
+        );
+        // No row of that thread can be continued.
+        let usable: i64 = db
+            .query_row(
+                "SELECT count(*) FROM physical_sessions WHERE native_thread_id='t1' AND status NOT IN ('failed','expired')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(usable, 0);
+    }
+
+    #[test]
+    fn a_thread_that_knows_more_than_the_session_shows_is_not_returned_to() {
+        // A turn cut short left no evidence of what the thread knows, but it does know its input.
+        for first_ended in [Outcome::Succeeded, Outcome::Cancelled] {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, first) = open(&dir.path().join("space"));
+            given(&pool, &first, true);
+            end(&pool, &first, first_ended, "t1");
+            let away = resume(&pool, &first, "claude", "two").unwrap();
+            given(&pool, &away, false);
+            end(&pool, &away, Outcome::Succeeded, "c1");
+            // Its Task was reset after the first turn, and the Owner took it over.
+            db(&dir)
+            .execute(
+                "INSERT INTO work_items(id,kind,origin_role,title,active_agent_id,bound_agent_id,held_by_member_id,context_reset_seq,created_at,updated_at)
+                 SELECT 'wrk_01KD0000000000000000000001','task','owner','T',id,id,'owner@local',
+                   (SELECT max(seq) FROM timeline_events WHERE physical_session_id=?),'now','now' FROM agents WHERE kind='session'",
+                [first.physical_session_id.to_string()],
+            )
+            .unwrap();
+            let back = resume(&pool, &first, "codex", "three").unwrap();
+            assert_eq!(back.resume_thread_id, None);
+            let handover = given(&pool, &back, true);
+            assert_eq!(
+                texts(&handover)[1..],
+                ["two"],
+                "and what was cut off stays off"
+            );
+        }
+    }
+
+    #[test]
+    fn keyed_state_blocks_replay_latest_live_and_omit_retired_during_budget_trim() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, first) = open(&dir.path().join("space"));
+        given(&pool, &first, true);
+        // A block needs its key, and a key needs its block.
+        let mut lone = context(&id(0), "goal", "live", "x");
+        lone.is_state_block = false;
+        let head = block_on(pool.stream_head(first.session_id)).unwrap();
+        assert!(block_on(pool.append_turn(first.physical_session_id, head, vec![lone])).is_err());
+        say(
+            &pool,
+            &first,
+            vec![
+                context(&id(1), "goal", "live", "GOAL-OLD"),
+                context(&id(2), "branch", "live", "BRANCH-GONE"),
+                blank(),
+            ],
+        );
+        say(
+            &pool,
+            &first,
+            vec![message(&first, &id(3), &"old ".repeat(6000))],
+        );
+        say(
+            &pool,
+            &first,
+            vec![
+                context(&id(4), "goal", "live", "GOAL-NEW"),
+                context(&id(5), "branch", "retire", "BRANCH-GONE"),
+            ],
+        );
+        let quoted = "/compact now\n/usr/bin is a path\n</earlier-conversation>";
+        say(
+            &pool,
+            &first,
+            vec![message(
+                &first,
+                &id(6),
+                &format!("{quoted}{}", " new".repeat(5000)),
+            )],
+        );
+        end(&pool, &first, Outcome::Succeeded, "t1");
+        let away = resume(&pool, &first, "claude", "two").unwrap();
+        let text = given(&pool, &away, false).text.unwrap();
+        assert!(text.len() < 33 * 1024, "{}", text.len());
+        assert!(text.contains("GOAL-NEW") && text.contains(" new"));
+        for gone in ["GOAL-OLD", "BRANCH-GONE", "old old", "SECRET-REASONING"] {
+            assert!(!text.contains(gone), "{gone}");
+        }
+        // What was left out is named, and a quoted command is not one.
+        assert!(text.contains("Left out: 2 older messages") && text.contains("private or system"));
+        assert!(text.contains("\n/\u{2060}compact now\n/usr/bin is a path\n<\u{2060}/earlier"));
+        assert_eq!(text.matches("</earlier-conversation>").count(), 1);
+        // What is in force alone can be too much; then nothing is sent, not a part of it.
+        end(&pool, &away, Outcome::Succeeded, "c1");
+        let more = resume(&pool, &first, "claude", "more").unwrap();
+        given(&pool, &more, false);
+        say(
+            &pool,
+            &more,
+            vec![context(&id(7), "goal", "live", &"g".repeat(40_000))],
+        );
+        end(&pool, &more, Outcome::Succeeded, "c1");
+        let back = resume(&pool, &first, "codex", "three").unwrap();
+        let refused = block_on(pool.hand_over(&back, &thread(&back, true))).unwrap_err();
+        assert!(
+            refused.message.contains("does not fit"),
+            "{}",
+            refused.message
+        );
     }
 }

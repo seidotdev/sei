@@ -49,9 +49,13 @@ pub struct Request {
     pub project: Option<String>,
     #[arg(long)]
     pub workspace: Option<String>,
-    /// What runs a new Session: codex (the default), claude or pi.
-    #[arg(long, value_name = "NAME", conflicts_with_all = ["resume", "continue_"])]
+    /// What runs the prompt: codex (the default for a new Session), claude or pi. An existing
+    /// Session goes on with it from now on.
+    #[arg(long, value_name = "NAME")]
     pub harness: Option<String>,
+    /// A model that harness knows. Without it, the harness chooses.
+    #[arg(long)]
+    pub model: Option<String>,
     #[arg(long = "pass-env", value_name = "NAME")]
     pub pass_env: Vec<String>,
     #[command(flatten)]
@@ -144,12 +148,13 @@ pub async fn run(home: &Path, request: Request) -> Result<(), (u8, String)> {
             }
             (
                 "session.exec",
-                json!({ "project_id": request.project, "workspace_id": request.workspace,
-                    "harness": request.harness }),
+                json!({ "project_id": request.project, "workspace_id": request.workspace }),
             )
         }
     };
     params["prompt"] = json!(prompt);
+    params["harness"] = json!(request.harness);
+    params["model"] = json!(request.model);
     params["pass_env"] = json!(request.pass_env);
     params["cwd"] = json!(cwd);
     params["background"] = json!(request.background);

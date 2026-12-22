@@ -1,6 +1,6 @@
 //! Sessions a project's coordinator delegates a turn to.
 use super::{
-    Result, StoreError, StorePool, authorization, group_commit,
+    Result, StoreError, StorePool, authorization, group_commit, handoff,
     project::{NOW, new_id},
 };
 use rusqlite::{OptionalExtension, Transaction};
@@ -12,9 +12,9 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     schema::{ActorKind, DiaryChannel, GrantTarget, Permission, TrustRole},
     store::{
-        CommitReceipt, DelegatedSession, ExpectedHead, NewEvent, SessionDelegation,
-        SessionResumption, SessionStore, SessionSummary, StorageWrite, StoreCaller, StoreResult,
-        ToolProgress, TurnProgress, TurnSettlement,
+        Choice, CommitReceipt, DelegatedSession, ExpectedHead, Handover, HandoverState, NewEvent,
+        Opened, SessionDelegation, SessionResumption, SessionStore, SessionSummary, StorageWrite,
+        StoreCaller, StoreResult, ToolProgress, TurnProgress, TurnSettlement,
     },
     transcript::Sourced,
 };
@@ -22,6 +22,7 @@ use serde_json::json;
 
 const METHOD: &str = "session.exec";
 const RESUME: &str = "session.resume";
+const SWITCH: &str = "session.switch";
 
 fn caller_key(tx: &Transaction<'_>, caller: &StoreCaller) -> Result<String> {
     Ok(match caller {
@@ -154,6 +155,9 @@ fn delegate(
     if let Some(verify) = &req.verify {
         request["verify"] = verify.clone();
     }
+    if let Some(model) = &req.model {
+        request["model"] = json!(model);
+    }
     let digest = canonical_content_sha256(&request)?;
     if let Some(original) = replayed(tx, &caller_key, &req.idempotency_key, METHOD, &digest)? {
         return Ok(original);
@@ -180,13 +184,14 @@ fn delegate(
     tx.execute("INSERT INTO segment_paths VALUES(?1,?1,NULL)", [segment])?;
     tx.execute(
         &format!("INSERT INTO agents(id,kind,workspace_id,project_id,head_segment_id,parent_agent_id,title,status,active_physical_session_id,model_config_json,created_at,updated_at)
-         VALUES(?,'session',?,?,?,?,?,'running',?,'{{}}',{NOW},{NOW})"),
-        (session.to_string(), req.workspace_id.to_string(), &project, segment, &coordinator, req.title.trim(), physical.to_string()),
+         VALUES(?,'session',?,?,?,?,?,'running',?,?,{NOW},{NOW})"),
+        (session.to_string(), req.workspace_id.to_string(), &project, segment, &coordinator, req.title.trim(), physical.to_string(),
+         serde_json::to_string(&Choice { provider: req.provider.clone(), model: req.model.clone() })?),
     )?;
     tx.execute(
-        &format!("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,host_id,status,created_at,updated_at)
-         VALUES(?,?,1,?,?,'delivering',{NOW},{NOW})"),
-        (physical.to_string(), session.to_string(), &req.provider, host),
+        &format!("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,model,host_id,status,created_at,updated_at)
+         VALUES(?,?,1,?,?,?,'delivering',{NOW},{NOW})"),
+        (physical.to_string(), session.to_string(), &req.provider, &req.model, host),
     )?;
     let prompt_event_id = Some(prompt(tx, session, physical, &req.prompt, ActorKind::User)?);
     let delegated = DelegatedSession {
@@ -199,6 +204,10 @@ fn delegate(
         prompt_event_id,
         resume_thread_id: None,
         last_turn_id: None,
+        model: req.model.clone(),
+        returning_to: None,
+        previous: None,
+        previous_choice: None,
     };
     receipt(
         tx,
@@ -230,6 +239,12 @@ fn resume(
     if req.rebuild {
         request["rebuild"] = json!(true);
     }
+    if let Some(model) = &req.model {
+        request["model"] = json!(model);
+    }
+    if req.switch {
+        request["switch"] = json!(true);
+    }
     let digest = canonical_content_sha256(&request)?;
     if let Some(original) = replayed(tx, &caller_key, &req.idempotency_key, RESUME, &digest)? {
         return Ok(original);
@@ -237,7 +252,16 @@ fn resume(
     if req.author == ActorKind::User {
         super::queue::check_bypass(tx, req.session_id, req.rebuild)?;
     }
-    let mut resumed = reopen(tx, req.session_id, Some(&req.provider), req.rebuild)?;
+    let choice = Choice {
+        provider: req.provider.clone(),
+        model: req.model.clone(),
+    };
+    let before = handoff::choice(tx, &req.session_id.to_string())?;
+    let mut resumed = reopen(tx, req.session_id, Some(&choice), req.rebuild)?;
+    if req.switch && before != choice {
+        choose(tx, req.session_id, &choice)?;
+        resumed.previous_choice = Some(before);
+    }
     if let Some(text) = &req.prompt {
         let physical = resumed.physical_session_id;
         resumed.prompt_event_id = Some(prompt(tx, req.session_id, physical, text, req.author)?);
@@ -253,43 +277,110 @@ fn resume(
     Ok(resumed)
 }
 
+/// What the next inputs run on. The turn that runs and inputs that wait keep their own.
+fn choose(tx: &Transaction<'_>, session: AgentId, choice: &Choice) -> Result<()> {
+    let id = session.to_string();
+    if handoff::choice(tx, &id)? == *choice {
+        return Ok(());
+    }
+    handoff::controlled(tx, &id)?;
+    tx.execute(
+        &format!("UPDATE agents SET model_config_json=?,updated_at={NOW} WHERE id=?"),
+        (serde_json::to_string(choice)?, id),
+    )?;
+    Ok(())
+}
+
+fn switch(
+    tx: &Transaction<'_>,
+    caller: &StoreCaller,
+    key: &str,
+    session: AgentId,
+    choice: &Choice,
+) -> Result<SessionSummary> {
+    let caller = caller_key(tx, caller)?;
+    if key.trim().is_empty() || choice.provider.trim().is_empty() {
+        return Err(StoreError::InvalidEvent);
+    }
+    let digest = canonical_content_sha256(&json!({ "session_id": session, "choice": choice }))?;
+    // A retry of an older switch must not undo a newer one.
+    if prior_receipt(tx, &caller, key, SWITCH, &digest)?.is_none() {
+        choose(tx, session, choice)?;
+        receipt(tx, &caller, key, SWITCH, &digest, choice)?;
+    }
+    (list(tx)?.into_iter())
+        .find(|s| s.session_id == session)
+        .ok_or(StoreError::Conflict)
+}
+
 /// Open a new vendor session on a Session at rest and mark it running. Its input is still to
 /// be written.
 pub(super) fn reopen(
     tx: &Transaction<'_>,
     session: AgentId,
-    provider: Option<&str>,
+    choice: Option<&Choice>,
     rebuild: bool,
 ) -> Result<DelegatedSession> {
+    let choice = match choice {
+        Some(choice) => choice.clone(),
+        None => handoff::choice(tx, &session.to_string())?,
+    };
     // An idle Session whose latest vendor session closed with a thread continues it. Any other
     // Session at rest needs a new one, and only when that was asked for.
-    type Last = (String, String, i64, Option<String>, Option<String>, String);
-    let (workspace, coordinator, ordinal, thread, host, provider): Last = tx
+    // On another harness or model its thread does not matter, only that its last turn did end.
+    type Last = (
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        bool,
+        String,
+        Option<String>,
+    );
+    let (workspace, coordinator, ordinal, thread, host, same, last, account): Last = tx
         .query_row(
-            "SELECT a.workspace_id,a.parent_agent_id,p.ordinal,p.native_thread_id,p.host_id,p.provider
-             FROM agents a JOIN physical_sessions p ON p.agent_id=a.id
+            "SELECT a.workspace_id,a.parent_agent_id,
+               (SELECT max(ordinal) FROM physical_sessions WHERE agent_id=a.id),p.native_thread_id,p.host_id,
+               p.provider=?2 AND (?3 IS NULL OR p.model IS ?3),p.id,p.account_ref
+             FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
              JOIN workspaces w ON w.id=a.workspace_id AND w.archived_at IS NULL AND w.deleted_at IS NULL
-             WHERE a.id=? AND a.kind='session' AND a.status IN ('idle','error') AND a.deleted_at IS NULL
-               AND p.provider=coalesce(?,p.provider) AND (a.status='idle' AND p.status='closed' AND p.native_thread_id IS NOT NULL)<>?
-               AND p.ordinal=(SELECT max(ordinal) FROM physical_sessions WHERE agent_id=a.id)",
-            (session.to_string(), provider, rebuild),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+             WHERE a.id=?1 AND a.kind='session' AND a.status IN ('idle','error') AND a.deleted_at IS NULL
+               AND (a.status='idle' AND ((p.status='closed' AND p.native_thread_id IS NOT NULL)
+                 OR NOT (p.provider=?2 AND (?3 IS NULL OR p.model IS ?3))))<>?4",
+            (session.to_string(), &choice.provider, &choice.model, rebuild),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )
         .optional()?
         .ok_or(StoreError::Conflict)?;
+    if !same || rebuild {
+        handoff::controlled(tx, &session.to_string())?;
+    }
+    let left = match same || rebuild {
+        true => None,
+        false => handoff::left(tx, session, &choice, host.as_deref())?,
+    };
+    let thread = match &left {
+        Some(left) => Some(left.thread.clone()),
+        None => thread.filter(|_| same && !rebuild),
+    };
+    // A thread it comes back to goes on with the model it has.
+    let model = (left.as_ref().map(|left| left.model.clone())).or(choice.model);
+    let provider = choice.provider;
+    let account = match &left {
+        Some(left) => Some(left.account.clone()),
+        None => account.filter(|_| thread.is_some()),
+    };
     let physical: PhysicalSessionId = new_id("psn_");
     tx.execute(
-        &format!("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,host_id,handoff_strategy,status,created_at,updated_at)
-         VALUES(?,?,?,?,?,?,'delivering',{NOW},{NOW})"),
-        (physical.to_string(), session.to_string(), ordinal + 1, &provider, host,
-         // Only how it was handed over: a copy of the text would outlive a purge.
-         rebuild.then_some("full_recent_budget")),
+        &format!("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,model,account_ref,host_id,status,created_at,updated_at)
+         VALUES(?,?,?,?,?,?,?,'delivering',{NOW},{NOW})"),
+        (physical.to_string(), session.to_string(), ordinal + 1, &provider, &model, account, host),
     )?;
     tx.execute(
         &format!("UPDATE agents SET status='running',active_physical_session_id=?,updated_at={NOW} WHERE id=?"),
         (physical.to_string(), session.to_string()),
     )?;
-    let thread = thread.filter(|_| !rebuild);
     // A queued turn has the host's ID; the vendor's is beside it when the thread kept the turn.
     let last_turn_id = tx
         .query_row(
@@ -314,6 +405,13 @@ pub(super) fn reopen(
         prompt_event_id: None,
         resume_thread_id: thread,
         last_turn_id,
+        model,
+        returning_to: left.map(|left| left.account),
+        previous: match same || rebuild {
+            true => None,
+            false => Some(last.parse().map_err(|_| StoreError::Reconcile)?),
+        },
+        previous_choice: None,
     })
 }
 
@@ -368,7 +466,8 @@ pub(super) fn progress(
 fn list(db: &rusqlite::Connection) -> Result<Vec<SessionSummary>> {
     let mut query = db.prepare(
         "SELECT id,title,status,project_id,workspace_id,updated_at,
-           (SELECT provider FROM physical_sessions p WHERE p.agent_id=agents.id ORDER BY ordinal DESC LIMIT 1)
+           (SELECT provider FROM physical_sessions p WHERE p.agent_id=agents.id ORDER BY ordinal DESC LIMIT 1),
+           model_config_json
          FROM agents
          WHERE kind='session' AND deleted_at IS NULL ORDER BY updated_at DESC, id DESC",
     )?;
@@ -382,14 +481,20 @@ fn list(db: &rusqlite::Connection) -> Result<Vec<SessionSummary>> {
             text(4)?,
             r.get::<_, String>(5)?,
             text(6)?.unwrap_or_default(),
+            r.get::<_, String>(7)?,
         ))
     })?;
     rows.map(|row| {
-        let (id, title, status, project, workspace, updated_at, provider) = row?;
+        let (id, title, status, project, workspace, updated_at, provider, choice) = row?;
         Ok(SessionSummary {
             session_id: id.parse().map_err(|_| StoreError::Reconcile)?,
             title,
             status,
+            // Sessions from before there was a choice stay on the harness they ran on.
+            next: serde_json::from_str(&choice).unwrap_or_else(|_| Choice {
+                provider: provider.clone(),
+                model: None,
+            }),
             provider,
             project_id: project.and_then(|v| v.parse().ok()),
             workspace_id: workspace.and_then(|v| v.parse().ok()),
@@ -447,10 +552,12 @@ pub(super) fn fenced(tx: &Transaction<'_>, fence: PhysicalSessionId, agent: Agen
     }
 }
 
+/// `before` is the turn as it was opened, when that is known.
 fn finish(
     tx: &Transaction<'_>,
     session: AgentId,
     physical: PhysicalSessionId,
+    before: Option<&DelegatedSession>,
     end: &TurnSettlement,
 ) -> Result<()> {
     // Only the turn's own vendor session settles it, once.
@@ -576,29 +683,52 @@ fn finish(
         }
     }
     append(tx, at, facts)?;
+    // Text in front of the prompt went the way the prompt did.
+    let delivered = match end.outcome {
+        Outcome::NotRun => HandoverState::Unsent,
+        Outcome::Unknown => HandoverState::Unknown,
+        _ if end.turn_id.is_some() => HandoverState::Delivered,
+        _ => HandoverState::Unknown,
+    };
+    let native = end.native_thread_id.as_deref();
+    handoff::close(tx, session, physical, delivered, native)?;
+    let quarantined = handoff::lost(tx, physical)?;
     if end.outcome != Outcome::Succeeded {
         super::queue::pause(tx, session)?;
     }
     super::queue::release_steers(tx, session)?;
     // A cancelled or interrupted vendor thread can still be resumed, and so can one a prompt
     // never reached unless the vendor said it is gone. A lost or failed one cannot.
-    let resumable = matches!(
-        end.outcome,
-        Outcome::Succeeded | Outcome::Cancelled | Outcome::Interrupted
-    ) || (unsent && end.native_thread_id.is_some());
+    let resumable = !quarantined
+        && (matches!(
+            end.outcome,
+            Outcome::Succeeded | Outcome::Cancelled | Outcome::Interrupted
+        ) || (unsent && end.native_thread_id.is_some()));
     let ended = match (resumable, unsent) {
         (true, _) => "closed",
         (false, true) => "expired",
         (false, false) => "failed",
     };
     tx.execute(
-        &format!("UPDATE physical_sessions SET native_thread_id=coalesce(?,native_thread_id),status=?,updated_at={NOW} WHERE id=?"),
-        (end.native_thread_id.as_deref(), ended, physical.to_string()),
+        &format!("UPDATE physical_sessions SET native_thread_id=coalesce(?,native_thread_id),model=coalesce(model,?),status=?,updated_at={NOW} WHERE id=?"),
+        (native, end.model.as_deref(), ended, physical.to_string()),
     )?;
+    // The target of a switch never got the input, so the Session has not moved.
+    let before = before.filter(|_| unsent);
+    let kept = before.and_then(|turn| turn.previous);
+    if let Some(choice) = before.and_then(|turn| turn.previous_choice.as_ref()) {
+        // Unless it was switched again meanwhile.
+        tx.execute(
+            "UPDATE agents SET model_config_json=?1 WHERE id=?2 AND json_extract(model_config_json,'$.provider')
+               =(SELECT provider FROM physical_sessions WHERE id=?3)",
+            (serde_json::to_string(choice)?, session.to_string(), physical.to_string()),
+        )?;
+    }
     tx.execute(
-        &format!("UPDATE agents SET status=?,updated_at={NOW} WHERE id=? AND status='running'"),
+        &format!("UPDATE agents SET status=?,active_physical_session_id=coalesce(?,active_physical_session_id),updated_at={NOW} WHERE id=? AND status='running'"),
         (
-            if resumable { "idle" } else { "error" },
+            if resumable || kept.is_some() { "idle" } else { "error" },
+            kept.map(|id| id.to_string()),
             session.to_string(),
         ),
     )?;
@@ -673,13 +803,14 @@ fn reconcile(tx: &Transaction<'_>) -> Result<Vec<AgentId>> {
         reason: "the daemon stopped during the turn; nothing was run again".into(),
         native_thread_id: None,
         turn_id: None,
+        model: None,
         verification: None,
     };
     open.into_iter()
         .map(|(agent, physical)| {
             let agent: AgentId = agent.parse().map_err(|_| StoreError::Reconcile)?;
             let physical = physical.parse().map_err(|_| StoreError::Reconcile)?;
-            finish(tx, agent, physical, &lost)?;
+            finish(tx, agent, physical, None, &lost)?;
             Ok(agent)
         })
         .collect()
@@ -704,13 +835,12 @@ impl SessionStore for StorePool {
         session: &DelegatedSession,
         settlement: TurnSettlement,
     ) -> StoreResult<()> {
-        let (writer, agent, physical) = (
-            self.writer.clone(),
-            session.session_id,
-            session.physical_session_id,
-        );
+        let (writer, turn) = (self.writer.clone(), session.clone());
         blocking::unblock(move || {
-            writer.transaction(None, move |tx| finish(tx, agent, physical, &settlement))
+            writer.transaction(None, move |tx| {
+                let physical = turn.physical_session_id;
+                finish(tx, turn.session_id, physical, Some(&turn), &settlement)
+            })
         })
         .await
         .map_err(Into::into)
@@ -783,6 +913,46 @@ impl SessionStore for StorePool {
         })
         .await
         .map_err(Into::into)
+    }
+
+    async fn choose(
+        &self,
+        caller: &StoreCaller,
+        idempotency_key: &str,
+        session: AgentId,
+        choice: &Choice,
+    ) -> StoreResult<SessionSummary> {
+        let (writer, caller) = (self.writer.clone(), caller.clone());
+        let (key, choice) = (idempotency_key.to_owned(), choice.clone());
+        blocking::unblock(move || {
+            writer.transaction(None, move |tx| switch(tx, &caller, &key, session, &choice))
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    async fn hand_over(&self, turn: &DelegatedSession, opened: &Opened) -> StoreResult<Handover> {
+        let (writer, turn, opened) = (self.writer.clone(), turn.clone(), opened.clone());
+        blocking::unblock(move || {
+            writer.transaction(None, move |tx| handoff::hand_over(tx, &turn, &opened))
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    async fn note_handover(
+        &self,
+        turn: &DelegatedSession,
+        state: HandoverState,
+        native_thread_id: &str,
+    ) -> StoreResult<Handover> {
+        let (writer, turn) = (self.writer.clone(), turn.clone());
+        let native = native_thread_id.to_owned();
+        let noted = blocking::unblock(move || {
+            writer.transaction(None, move |tx| handoff::note(tx, &turn, state, &native))
+        });
+        // The refusal comes after the commit: what became of the messages is on record.
+        noted.await?.ok_or(StoreError::Conflict).map_err(Into::into)
     }
 
     async fn list_sessions(&self) -> StoreResult<Vec<SessionSummary>> {

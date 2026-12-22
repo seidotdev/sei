@@ -91,7 +91,7 @@ async fn advance(shared: &Arc<Shared>, session: AgentId) -> Result<(), SeiError>
 async fn ready(shared: &Shared, session: AgentId, entry: &QueueEntry) -> Result<Ready, SeiError> {
     let summary = resolve(shared, &session.to_string()).await?;
     let params = json!({ "pass_env": entry.pass_env, "background": true });
-    continuation(shared, summary, &params).await
+    continuation(shared, summary, entry.choice.clone(), &params).await
 }
 
 pub(super) async fn send(
@@ -122,7 +122,7 @@ pub(super) async fn send(
     let harness = summary.provider.clone();
     let mut asked = params.clone();
     asked["background"] = json!(true);
-    let ready = continuation(shared, summary, &asked).await?;
+    let ready = continuation(shared, summary, None, &asked).await?;
     // The waiting text is stored, so unlike a direct turn's prompt it is also sent redacted.
     let stored = clean_prompt(content, &ready.redactor);
     if stored.is_empty() {

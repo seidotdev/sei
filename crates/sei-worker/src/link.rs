@@ -1,7 +1,7 @@
 //! The Worker's side of its link to the daemon: claim one activity, run it, report the outcome.
 //! The link is the Worker's own stdin and stdout, which the daemon serves as `WorkerOnly`.
 use crate::{
-    harness::{self, Engine, Out, Pending, Runtime, TurnEnd, TurnOutcome},
+    harness::{self, Engine, NotSent, Out, Pending, Runtime, TurnEnd, TurnOutcome},
     policy::Policy,
     process::clean_env,
     stream::Redactor,
@@ -11,6 +11,7 @@ use sei_link::frame;
 use sei_types::{
     envelope::{Envelope, Reply},
     error::SeiError,
+    store::Handover,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -37,6 +38,10 @@ struct Activity {
     instructions: Option<String>,
     #[serde(default)]
     last_turn_id: Option<String>,
+    #[serde(default)]
+    returning_to: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
     cwd: PathBuf,
     prompt: String,
     #[serde(default)]
@@ -286,6 +291,8 @@ async fn work<W: AsyncWrite + Unpin>(
         engine: activity.engine,
         instructions: activity.instructions,
         last_turn_id: activity.last_turn_id,
+        returning_to: activity.returning_to,
+        model: activity.model,
         program: activity.program.clone(),
         env: clean_env(
             std::env::vars_os(),
@@ -308,7 +315,22 @@ async fn work<W: AsyncWrite + Unpin>(
         let mut head = activity.head;
         let mut fenced = None;
         while let Some(item) = outs.recv().await {
+            // The host writes a handover, and what became of it, on the same stream.
+            let mut handover = |given: Value, answer: tokio::sync::oneshot::Sender<Handover>| {
+                if let Ok(given) = serde_json::from_value::<Handover>(given) {
+                    head.expected_end_seq = given.expected_end_seq;
+                    let _ = answer.send(given);
+                }
+            };
             let sent = match item {
+                Out::Opened(opened, answer) => link
+                    .call("worker.opened", json!(opened))
+                    .await
+                    .map(|given| handover(given, answer)),
+                Out::HandedOver { state, thread, answer } => link
+                    .call("worker.handed_over", json!({ "state": state, "native_thread_id": thread }))
+                    .await
+                    .map(|given| handover(given, answer)),
                 Out::Process(pid) => link.call("worker.process", json!({ "pid": pid })).await.map(drop),
                 _ if fenced.is_some() => continue,
                 Out::Delta(d) => link
@@ -353,7 +375,10 @@ async fn work<W: AsyncWrite + Unpin>(
         fenced
     };
     let (outcome, fenced) = tokio::join!(turn, report_link);
-    let mut outcome = outcome.unwrap_or_else(|e| TurnOutcome::failed(e.to_string()));
+    let mut outcome = outcome.unwrap_or_else(|e| TurnOutcome {
+        not_sent: Some(NotSent::NotStarted),
+        ..TurnOutcome::failed(e.to_string())
+    });
     if let Some(reason) = fenced {
         outcome.end = TurnEnd::Failed { reason };
         if let Some(runtime) = runtime.take() {

@@ -1,5 +1,6 @@
 //! The Pi driver against a fake `pi` that sends the frames Pi 1.5.0 does: no prompt without the
 //! file gate, no file beyond the workspace, and nothing of one turn in another.
+mod host;
 use sei_worker::{
     harness::{Engine, NotSent, Out, TurnEnd, TurnOutcome, TurnSpec, run_turn},
     policy::Policy,
@@ -8,7 +9,7 @@ use sei_worker::{
 };
 use serde_json::{Value, json};
 use std::{ffi::OsString, fs, future::pending, os::unix::fs::symlink, path::Path, time::Duration};
-use tokio::sync::mpsc::Receiver;
+use tokio::sync::mpsc::UnboundedReceiver as Receiver;
 
 fn spec(dir: &Path, prompt: &str) -> (TurnSpec, Receiver<Out>) {
     let (out, outs) = tokio::sync::mpsc::channel(1024);
@@ -25,6 +26,8 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         engine: Engine::Pi,
         instructions: Some("Answer in English.".into()),
         last_turn_id: None,
+        returning_to: None,
+        model: None,
         program: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-pi.py"),
         cwd: dir.join("work"),
         prompt: prompt.into(),
@@ -36,7 +39,10 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         out,
         steer: Default::default(),
     };
-    (spec, outs)
+    (
+        spec,
+        host::host(outs, Some(Default::default()), Some(Default::default())),
+    )
 }
 
 fn log(dir: &Path) -> String {
@@ -49,9 +55,9 @@ fn sent(dir: &Path, prefix: &str) -> Vec<String> {
     lines.map(str::to_owned).collect()
 }
 
-fn facts(mut outs: Receiver<Out>) -> Vec<Value> {
+fn facts(outs: Receiver<Out>) -> Vec<Value> {
     let mut all = Vec::new();
-    while let Ok(out) = outs.try_recv() {
+    for out in host::all(outs) {
         if let Out::Facts(batch) = out {
             all.extend(batch);
         }

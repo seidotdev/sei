@@ -6,6 +6,7 @@ mod dispatch;
 pub use diary::DiaryCursor;
 mod checkpoints;
 mod group_commit;
+mod handoff;
 mod maintenance;
 mod migrate;
 mod mirror;
@@ -71,6 +72,12 @@ pub enum StoreError {
         "earlier inputs of this Session wait or need a review; see them with `sei session queue list`"
     )]
     QueuePaused,
+    #[error(
+        "a Task runs this Session for somebody else; its harness changes with a context reset or a new run"
+    )]
+    NotHeld,
+    #[error("what is in force in this Session does not fit into another thread")]
+    ContextTooLarge,
     #[error("this vendor session no longer holds the write; stop")]
     Fenced,
     #[error("invalid event record")]
@@ -97,7 +104,7 @@ impl StoreError {
     pub fn code(&self) -> ErrorCode {
         match self {
             Self::Revoked => ErrorCode::DeviceRevoked,
-            Self::Forbidden => ErrorCode::ScopeForbidden,
+            Self::Forbidden | Self::NotHeld => ErrorCode::ScopeForbidden,
             Self::Reconcile | Self::SealedHistoryUnavailable => ErrorCode::ResyncRequired,
             Self::Conflict
             | Self::ReadChanged
@@ -105,6 +112,7 @@ impl StoreError {
             | Self::AlreadyRegistered(_)
             | Self::ProjectRemoved(_)
             | Self::ProjectInUse(_)
+            | Self::ContextTooLarge
             | Self::Fenced => ErrorCode::Conflict,
             Self::QueuePaused => ErrorCode::QueuePaused,
             Self::KeyConflict => ErrorCode::ConflictIdempotency,

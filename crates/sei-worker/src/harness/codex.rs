@@ -2,6 +2,7 @@
 //! started; it never starts or retries a process, and neither does this.
 use super::{
     Approvals, Boxed, Guidance, NotSent, PendingKind, TurnEnd, TurnOutcome, TurnSpec, Undelivered,
+    account,
     capture::{Capture, Done},
     unavailable,
 };
@@ -14,6 +15,7 @@ use sei_codex_app_server_client::{
         codex_codes::{ClientInfo, JsonRpcErrorData},
     },
 };
+use sei_types::store::{HandoverState, Opened, Said};
 use serde_json::{Value, json};
 use std::{io, path::PathBuf, pin::Pin, sync::Arc};
 
@@ -30,6 +32,31 @@ pub struct Session {
     steered: Vec<String>,
 }
 
+/// A reply as JSON, also when it drifted from the pinned schema.
+fn reply<T: serde::Serialize>(response: Result<T, ClientError>) -> Result<Value, String> {
+    match response {
+        Ok(response) => Ok(serde_json::to_value(response).unwrap_or_default()),
+        Err(ClientError::ResponseDecode { raw_result, .. }) => Ok(raw_result),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Whose thread this is, and what answers in it.
+async fn about(connection: &Connection, thread: &Value) -> Opened {
+    let asked = connection.raw_request("account/read", Some(json!({ "refreshToken": false })));
+    let read = asked.await.unwrap_or_default();
+    let who = [&read["userId"], &read["account"]["email"]];
+    let known = who.iter().any(|id| id.is_string());
+    Opened {
+        resumed: false,
+        account_ref: known
+            .then(|| account(&json!(["codex", who, thread["modelProvider"]])))
+            .flatten(),
+        model: thread["model"].as_str().map(str::to_owned),
+        injects: true,
+    }
+}
+
 fn params<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, (NotSent, io::Error)> {
     serde_json::from_value(v).map_err(unavailable)
 }
@@ -39,7 +66,7 @@ impl Session {
         child: tokio::process::Child,
         spec: &TurnSpec,
         approvals: Arc<Approvals>,
-    ) -> Result<Self, (NotSent, io::Error)> {
+    ) -> Result<(Self, Opened), (NotSent, io::Error)> {
         let parts =
             ChildParts::from_child(child).ok_or_else(|| unavailable("codex stdio not piped"))?;
         let info = ClientInfo {
@@ -69,14 +96,21 @@ impl Session {
                 None => json!(extra),
             };
         }
+        if let Some(model) = &spec.model {
+            settings["model"] = json!(model);
+        }
         let Some(id) = &spec.resume_thread_id else {
             let started = connection.thread_start(params(settings)?).await;
-            let thread = started.map_err(unavailable)?.handle;
-            return Ok(Self {
-                connection,
-                thread,
-                steered: Vec::new(),
-            });
+            let started = started.map_err(unavailable)?;
+            let opened = about(&connection, &reply(started.response).unwrap_or_default()).await;
+            return Ok((
+                Self {
+                    connection,
+                    thread: started.handle,
+                    steered: Vec::new(),
+                },
+                opened,
+            ));
         };
         settings["threadId"] = json!(id);
         let resumed = connection
@@ -98,12 +132,9 @@ impl Session {
             })?;
         // The same ID can hold another history: rolled back, or replaced. A compacted thread
         // still lists its turns.
+        let history = reply(resumed.response);
         if let Some(last) = &spec.last_turn_id {
-            let history = match resumed.response {
-                Ok(response) => serde_json::to_value(response).unwrap_or_default(),
-                Err(ClientError::ResponseDecode { raw_result, .. }) => raw_result,
-                Err(e) => return Err(unavailable(e)),
-            };
+            let history = history.as_ref().map_err(|e| unavailable(e.clone()))?;
             let turns = history["thread"]["turns"].as_array();
             if !turns.is_some_and(|turns| turns.iter().any(|t| t["id"] == last.as_str())) {
                 return Err((
@@ -112,11 +143,42 @@ impl Session {
                 ));
             }
         }
-        Ok(Self {
-            connection,
-            thread: resumed.handle,
-            steered: Vec::new(),
-        })
+        let opened = about(&connection, &history.unwrap_or_default()).await;
+        Ok((
+            Self {
+                connection,
+                thread: resumed.handle,
+                steered: Vec::new(),
+            },
+            opened,
+        ))
+    }
+
+    /// Codex adds these to what the model sees, without a turn.
+    pub async fn inject(&self, said: &[Said]) -> HandoverState {
+        let items: Vec<Value> = said
+            .iter()
+            .map(|said| {
+                let kind = match said.role.as_str() {
+                    "assistant" => "output_text",
+                    _ => "input_text",
+                };
+                json!({ "type": "message", "role": said.role,
+                    "content": [{ "type": kind, "text": said.text }] })
+            })
+            .collect();
+        let params = json!({ "threadId": self.thread.thread_id(), "items": items });
+        let taken = self
+            .connection
+            .raw_request("thread/inject_items", Some(params));
+        match taken.await {
+            Ok(_) => HandoverState::Delivered,
+            // An older Codex does not know the method. Any other refusal says less.
+            Err(ClientError::PreSend { .. } | ClientError::UnsupportedMethod { .. }) => {
+                HandoverState::Unsent
+            }
+            Err(_) => HandoverState::Unknown,
+        }
     }
 
     pub fn thread_id(&self) -> &str {

@@ -85,6 +85,8 @@ pub enum BindingAction {
         host_id: Option<crate::id::HostId>,
         strategy: Option<crate::schema::PhysicalSessionHandoffStrategy>,
     },
+    /// The turn a delegated Session has just opened is the target.
+    Attach,
     Finish {
         intent: EventId,
     },
@@ -606,6 +608,15 @@ pub struct WorkspaceView {
     pub owners: u64,
 }
 
+/// The harness and model a Session's next inputs run on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Choice {
+    pub provider: String,
+    /// `None` leaves it to the harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
 /// A turn delegated to a fresh Session under the project's coordinator.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionDelegation {
@@ -614,6 +625,8 @@ pub struct SessionDelegation {
     pub title: String,
     /// Harness ID, such as `codex`.
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// The user's whole input, already redacted. Committed once as the turn's `message.user`.
     pub prompt: String,
     /// The acceptance check and repair limit asked for, part of what the key stands for.
@@ -621,14 +634,20 @@ pub struct SessionDelegation {
     pub verify: Option<serde_json::Value>,
 }
 
-/// Another turn on an existing delegated Session, continuing its vendor thread.
+/// Another turn on an existing delegated Session. On the harness and model of its last turn it
+/// continues that vendor thread; on others it hands the conversation over.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionResumption {
     pub idempotency_key: String,
     pub session_id: AgentId,
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Redacted. `None` resumes without sending anything.
     pub prompt: Option<String>,
+    /// The harness or model was asked for with this input: later inputs follow it.
+    #[serde(default)]
+    pub switch: bool,
     /// Who wrote the prompt: the user, or the system asking for a repair.
     pub author: crate::schema::ActorKind,
     /// Start a new vendor session, because the last one cannot be continued. Refused while
@@ -646,6 +665,8 @@ pub struct SessionSummary {
     /// The harness its latest turn ran on.
     #[serde(default)]
     pub provider: String,
+    /// What its next inputs run on.
+    pub next: Choice,
     pub project_id: Option<crate::id::ProjectId>,
     pub workspace_id: Option<crate::id::WorkspaceId>,
     pub updated_at: String,
@@ -671,6 +692,63 @@ pub struct DelegatedSession {
     /// Session believes it does, whatever its ID says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Set when the Session comes back to a thread it had left: the account that thread belongs
+    /// to. Under another account, or when the thread is gone, a new one takes its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returning_to: Option<String>,
+    /// The binding a switch leaves with this turn. It is the Session's again if nothing is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<PhysicalSessionId>,
+    /// What later inputs ran on before this one switched them. It holds again if nothing is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_choice: Option<Choice>,
+}
+
+/// What a harness said about itself once its thread was open, before anything was sent.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Opened {
+    /// It continues the thread it was asked to continue.
+    pub resumed: bool,
+    /// Which account and endpoint the thread belongs to, as a digest. `None` when unknown.
+    #[serde(default)]
+    pub account_ref: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// It can take history as separate messages, without a turn.
+    #[serde(default)]
+    pub injects: bool,
+}
+
+/// What a thread has not seen of its Session. It is delivered once or not at all.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Handover {
+    /// Messages to add to the thread before the prompt.
+    #[serde(default)]
+    pub items: Vec<Said>,
+    /// Or text to put in front of the prompt.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Where the Session's stream ends now.
+    pub expected_end_seq: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Said {
+    /// `user` or `assistant`.
+    pub role: String,
+    pub text: String,
+}
+
+/// What became of messages added to a thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoverState {
+    Delivered,
+    /// Certainly not taken.
+    Unsent,
+    Unknown,
 }
 
 /// How a delegated turn ended, as the host records it. `Unknown` means the host lost sight of
@@ -683,6 +761,9 @@ pub struct TurnSettlement {
     pub native_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+    /// The model that answered, when the harness named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// The frozen acceptance check run after the turn, written with the settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<VerificationFact>,
@@ -737,6 +818,27 @@ pub trait SessionStore {
         caller: &StoreCaller,
         request: &SessionResumption,
     ) -> StoreResult<DelegatedSession>;
+    /// Choose what the Session's next inputs run on. Inputs that already wait keep what they
+    /// were queued with, and a running turn is not touched. Only for a Session nobody but the
+    /// Owner controls.
+    async fn choose(
+        &self,
+        caller: &StoreCaller,
+        idempotency_key: &str,
+        session: AgentId,
+        choice: &Choice,
+    ) -> StoreResult<SessionSummary>;
+    /// Record which thread the turn got and freeze what it has not seen of the Session. The
+    /// intent is committed before the content is handed out.
+    async fn hand_over(&self, turn: &DelegatedSession, opened: &Opened) -> StoreResult<Handover>;
+    /// Record what became of the messages handed out for this turn. After `Unsent` the same
+    /// content is handed out again as text.
+    async fn note_handover(
+        &self,
+        turn: &DelegatedSession,
+        state: HandoverState,
+        native_thread_id: &str,
+    ) -> StoreResult<Handover>;
     /// Delegated Sessions, most recently active first.
     async fn list_sessions(&self) -> StoreResult<Vec<SessionSummary>>;
 
@@ -823,6 +925,8 @@ pub struct QueueEntry {
     pub session_id: AgentId,
     pub position: i64,
     pub status: crate::schema::QueueItemStatus,
+    /// The harness and model it was queued for.
+    pub choice: Option<Choice>,
     /// Only while the input can still be recalled.
     pub content: Option<String>,
     pub pass_env: Vec<String>,
