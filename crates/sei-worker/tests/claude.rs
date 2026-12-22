@@ -31,6 +31,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, tokio::sync::mpsc::Receiver<Out>
         capture: Default::default(),
         redactor: Redactor::new([]),
         out,
+        steer: Default::default(),
     };
     (spec, outs)
 }

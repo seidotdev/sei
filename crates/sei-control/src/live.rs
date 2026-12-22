@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Notify, broadcast, watch};
 
 /// Frames a slow subscriber may fall behind before it must resynchronize.
 const BACKLOG: usize = 1024;
@@ -28,7 +28,11 @@ pub(crate) struct Turn {
     tx: broadcast::Sender<Frame>,
     /// Open blocks: revision and the redacted text so far.
     blocks: Mutex<HashMap<String, (u64, String)>>,
+    /// Tool calls that run now, as the Worker last reported them.
+    pub tools: Mutex<Vec<sei_types::store::ToolProgress>>,
     pub cancel: watch::Sender<bool>,
+    /// Told when guidance was queued for this turn.
+    pub steer: Notify,
     /// The turn's result once it is settled.
     pub done: watch::Sender<Option<Result<Value, sei_types::error::SeiError>>>,
 }
@@ -41,7 +45,9 @@ impl Turn {
             session,
             tx: broadcast::channel(BACKLOG).0,
             blocks: Mutex::default(),
+            tools: Mutex::default(),
             cancel: watch::channel(false).0,
+            steer: Notify::new(),
             done: watch::channel(None).0,
         })
     }

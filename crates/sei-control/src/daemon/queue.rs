@@ -4,8 +4,8 @@ use super::*;
 use sei_store::QueueStore;
 use sei_types::{
     id::QueueItemId,
-    schema::QueueItemStatus,
-    store::{InputOrigin, QueueEntry, QueueInput},
+    schema::{QueueItemStatus, QueueItemUrgency},
+    store::{InputOrigin, QueueEntry, QueueInput, SteerState},
 };
 
 /// Send the Session's next waiting input in the background, if there is one and it may go now.
@@ -22,6 +22,13 @@ pub(super) fn pump(shared: &Arc<Shared>, session: AgentId) {
         shared.queues.send_replace(());
         shared.update(|life| life.turns -= 1);
     });
+}
+
+/// Have the running turn, if any, ask whether there is guidance for it.
+fn nudge(shared: &Shared, session: AgentId) {
+    if let Some(turn) = shared.live.lock().unwrap().get(&session) {
+        turn.steer.notify_one();
+    }
 }
 
 /// The same for every Session with an input waiting, such as after a restart or a rollback.
@@ -95,12 +102,28 @@ pub(super) async fn send(
 ) -> Result<Value, SeiError> {
     let invalid = |message| error(ErrorCode::InvalidParams, message);
     let key = key.ok_or_else(|| invalid("agent.send needs an idempotency key"))?;
-    if !matches!(params["urgency"].as_str(), None | Some("queued")) {
-        return Err(invalid("only queued inputs can be sent"));
-    }
+    let steer = match params["urgency"].as_str() {
+        None | Some("queued") => false,
+        Some("steer") => true,
+        Some("interrupt") => {
+            return Err(invalid(
+                "stop the turn yourself first; an input never stops one",
+            ));
+        }
+        Some(_) => return Err(invalid("urgency is queued or steer")),
+    };
+    let turn = match (&params["turn"], steer) {
+        (Value::Null, _) => None,
+        (turn, true) => Some(
+            (turn.as_str().and_then(|id| id.parse().ok()))
+                .ok_or_else(|| invalid("turn must be a full turn ID"))?,
+        ),
+        (_, false) => return Err(invalid("only guidance is for one turn")),
+    };
     let content = params["content"].as_str().unwrap_or_default().trim();
     let summary = resolve(shared, params["target"].as_str().unwrap_or_default()).await?;
     let session = summary.session_id;
+    let harness = summary.provider.clone();
     let mut asked = params.clone();
     asked["background"] = json!(true);
     let ready = continuation(shared, summary, &asked).await?;
@@ -115,14 +138,30 @@ pub(super) async fn send(
         content: stored.clone(),
         pass_env: ready.place.requested,
         origin: InputOrigin::LocalUser(peer),
+        steer: steer && harness == "codex",
+        turn,
     };
     let entry = (shared.store.enqueue(&input).await).map_err(|e| match e.code {
+        ErrorCode::Conflict if turn.is_some() => error(
+            ErrorCode::Conflict,
+            "that turn is over, so nothing was sent; it is not given to another turn",
+        ),
         ErrorCode::Conflict => error(ErrorCode::Conflict, CANNOT_CONTINUE),
         _ => e,
     })?;
     remember(shared, params, session);
+    let now = entry.urgency == QueueItemUrgency::Steer;
+    nudge(shared, session);
     pump(shared, session);
     let mut result = json!(entry);
+    if steer && !now {
+        result["next_turn"] = json!(if harness == "codex" {
+            "no turn is running, so it opens the next one"
+        } else {
+            "this harness takes no input during a turn, so it opens the next one; the running \
+             turn goes on"
+        });
+    }
     result["redacted"] = json!(stored != content);
     Ok(result)
 }
@@ -153,6 +192,15 @@ pub(super) async fn wait(
             let entry = item(shared, params, Some(session)).await?;
             let waits = match entry.status {
                 QueueItemStatus::Pending => true,
+                // Guidance has no turn of its own: read, refused, or its turn is over.
+                QueueItemStatus::Dispatched if entry.urgency == QueueItemUrgency::Steer => {
+                    let over = shared
+                        .store
+                        .progress(session)
+                        .await?
+                        .is_none_or(|now| Some(now.turn) != entry.physical_session_id);
+                    !over && matches!(entry.steer, None | Some(SteerState::HandedOver))
+                }
                 QueueItemStatus::Dispatched => entry.outcome.is_none(),
                 _ => false,
             };
@@ -240,6 +288,7 @@ pub(super) async fn resume(shared: &Arc<Shared>, params: &Value) -> Result<Value
         ErrorCode::Conflict => error(ErrorCode::Conflict, CANNOT_CONTINUE),
         _ => e,
     })?;
+    nudge(shared, session);
     pump(shared, session);
     Ok(json!({ "session_id": session, "items": items }))
 }

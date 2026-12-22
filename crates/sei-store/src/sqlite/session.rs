@@ -14,7 +14,7 @@ use sei_types::{
     store::{
         CommitReceipt, DelegatedSession, ExpectedHead, NewEvent, SessionDelegation,
         SessionResumption, SessionStore, SessionSummary, StorageWrite, StoreCaller, StoreResult,
-        TurnSettlement,
+        ToolProgress, TurnProgress, TurnSettlement,
     },
     transcript::Sourced,
 };
@@ -295,6 +295,7 @@ pub(super) fn reopen(
         .query_row(
             "SELECT coalesce(e.raw_event_id,e.turn_id) FROM timeline_events e JOIN physical_sessions p ON p.id=e.physical_session_id
              WHERE p.agent_id=? AND p.provider=? AND p.native_thread_id=? AND e.kind='native.confirmed'
+               AND json_extract(e.payload_json,'$.evidence')='turn_ack'
                AND (e.raw_event_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM timeline_events i
                  WHERE i.segment_id=e.segment_id AND i.physical_session_id=p.id AND i.schema_version=3 AND i.kind='execution.observed'))
              ORDER BY e.seq DESC LIMIT 1",
@@ -314,6 +315,54 @@ pub(super) fn reopen(
         resume_thread_id: thread,
         last_turn_id,
     })
+}
+
+/// One line about an agent's own fact.
+pub(super) fn did(kind: &str, payload: &str) -> Result<String> {
+    let payload: serde_json::Value = serde_json::from_str(payload)?;
+    let text = payload["text"].as_str().unwrap_or_default();
+    Ok(match kind {
+        "tool.call" => ToolProgress::line(
+            payload["tool_name"].as_str().unwrap_or("a tool"),
+            &payload["input"],
+        ),
+        _ => ToolProgress::line(text, &json!(null)),
+    })
+}
+
+pub(super) fn progress(
+    db: &rusqlite::Connection,
+    session: AgentId,
+) -> Result<Option<TurnProgress>> {
+    let running: Option<(String, String)> = db
+        .query_row(
+            "SELECT p.id,p.created_at FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
+             WHERE a.id=? AND a.status='running' AND p.status='delivering' AND a.deleted_at IS NULL",
+            [session.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((physical, started_at)) = running else {
+        return Ok(None);
+    };
+    let last: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT kind,payload_json,occurred_at FROM timeline_events WHERE physical_session_id=? AND codec=0
+               AND kind IN ('tool.call','message.assistant') ORDER BY seq DESC LIMIT 1",
+            [&physical],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (last, last_at) = match last {
+        Some((kind, payload, at)) => (Some(did(&kind, &payload)?), at),
+        None => (None, started_at.clone()),
+    };
+    Ok(Some(TurnProgress {
+        turn: physical.parse().map_err(|_| StoreError::Reconcile)?,
+        started_at,
+        last,
+        last_at,
+    }))
 }
 
 fn list(db: &rusqlite::Connection) -> Result<Vec<SessionSummary>> {
@@ -384,7 +433,7 @@ pub(super) fn append(
     group_commit::apply(tx, &StoreCaller::Host, batch, &digest, None)
 }
 
-fn fenced(tx: &Transaction<'_>, fence: PhysicalSessionId, agent: AgentId) -> Result<()> {
+pub(super) fn fenced(tx: &Transaction<'_>, fence: PhysicalSessionId, agent: AgentId) -> Result<()> {
     let open: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM physical_sessions p JOIN agents a ON a.active_physical_session_id=p.id
          WHERE p.id=? AND p.agent_id=? AND p.status='delivering' AND a.deleted_at IS NULL)",
@@ -410,7 +459,7 @@ fn finish(
     let input: Option<(String, i64, i64)> = tx
         .query_row(
             "SELECT id,segment_id,stream_seq FROM timeline_events
-             WHERE physical_session_id=? AND kind='message.user'",
+             WHERE physical_session_id=? AND kind='message.user' ORDER BY seq LIMIT 1",
             [physical.to_string()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -530,6 +579,7 @@ fn finish(
     if end.outcome != Outcome::Succeeded {
         super::queue::pause(tx, session)?;
     }
+    super::queue::release_steers(tx, session)?;
     // A cancelled or interrupted vendor thread can still be resumed, and so can one a prompt
     // never reached unless the vendor said it is gone. A lost or failed one cannot.
     let resumable = matches!(
@@ -571,7 +621,25 @@ fn confirmed(
         |r| r.get(0),
     )?;
     let from = compacted.map_or(input, |end| input.max(end + 1));
-    if from > to {
+    // Guidance the vendor never showed it read is not known to be in its thread.
+    let unread: Vec<i64> = tx
+        .prepare(&format!(
+            "SELECT e.stream_seq FROM timeline_events e WHERE e.physical_session_id=? AND e.segment_id=?
+             AND e.stream_seq BETWEEN ? AND ? AND {} ORDER BY e.stream_seq",
+            super::dispatch::UNREAD_STEER
+        ))?
+        .query_map((physical.to_string(), segment, from, to), |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut ranges = Vec::new();
+    let mut start = from;
+    for stop in unread.into_iter().chain([to + 1]) {
+        if start < stop {
+            ranges.push(json!({ "segment_id": segment, "from_stream_seq": start,
+                "to_stream_seq": stop - 1, "mode": "native" }));
+        }
+        start = stop + 1;
+    }
+    if ranges.is_empty() {
         return Ok(None);
     }
     Ok(Some(NewEvent {
@@ -587,9 +655,7 @@ fn confirmed(
         actor_kind: ActorKind::System,
         is_state_block: false,
         content: serde_json::from_value(json!({ "kind": "native.confirmed", "payload_json": {
-            "evidence": "turn_ack",
-            "ranges": [{ "segment_id": segment, "from_stream_seq": from,
-                         "to_stream_seq": to, "mode": "native" }] } }))?,
+            "evidence": "turn_ack", "ranges": ranges } }))?,
         occurred_at: jiff::Timestamp::now().to_string(),
     }))
 }

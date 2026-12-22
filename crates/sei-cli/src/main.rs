@@ -172,8 +172,22 @@ enum Session {
         /// Full Session ID or exact name.
         target: String,
         content: String,
+        /// `steer` adds the input to the turn that runs now, without stopping it. Where that is
+        /// not possible, the input opens the next turn and the command says so.
+        #[arg(long, value_parser = ["queued", "steer"], default_value = "queued")]
+        urgency: String,
+        /// Steer this turn only, as shown by `sei session status`. If it is over, nothing is sent.
+        #[arg(long, value_name = "TURN-ID")]
+        turn: Option<String>,
         #[arg(long = "pass-env", value_name = "NAME")]
         pass_env: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what the running turn is doing, as far as its harness reported it.
+    Status {
+        /// Full Session ID or exact name.
+        target: String,
         #[arg(long)]
         json: bool,
     },
@@ -651,11 +665,13 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
         Session::Send {
             target,
             content,
+            urgency,
+            turn,
             pass_env,
             json,
         } => {
             let params = json!({ "target": target, "content": content, "pass_env": pass_env,
-                "cwd": here().ok() });
+                "urgency": urgency, "turn": turn, "cwd": here().ok() });
             let sent = (call(home, "agent.send", params, Some(new_key())).await).map_err(fail)?;
             if json {
                 println!("{sent}");
@@ -665,11 +681,50 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             if sent["redacted"] == true {
                 eprintln!("a secret was removed from this input; the harness gets it without");
             }
+            if let Some(why) = sent["next_turn"].as_str() {
+                eprintln!("not added to a running turn: {why}");
+            }
             if sent["status"] == "paused" {
                 eprintln!(
                     "the queue is paused; see `sei session queue list {}`",
                     sent["session_id"].as_str().unwrap_or_default()
                 );
+            }
+            return Ok(());
+        }
+        Session::Status { target, json } => {
+            let params = json!({ "target": target });
+            let found = (call(home, "agent.get", params, None).await).map_err(fail)?;
+            if json {
+                println!("{found}");
+                return Ok(());
+            }
+            let text = |v: &serde_json::Value| line(v.as_str().unwrap_or_default());
+            println!("{}  {}", text(&found["session_id"]), text(&found["status"]));
+            let turn = &found["turn"];
+            if turn.is_object() {
+                println!(
+                    "turn {}, since {}",
+                    text(&turn["turn"]),
+                    text(&turn["started_at"])
+                );
+                for tool in turn["tools"].as_array().into_iter().flatten() {
+                    println!(
+                        "running  {}, since {}",
+                        text(&tool["what"]),
+                        text(&tool["since"])
+                    );
+                }
+                if turn["last"].is_string() {
+                    println!(
+                        "last seen {}  {}",
+                        text(&turn["last_at"]),
+                        text(&turn["last"])
+                    );
+                }
+            }
+            for item in found["inputs"].as_array().into_iter().flatten() {
+                println!("{}", queue_line(item));
             }
             return Ok(());
         }
@@ -732,6 +787,29 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
 /// Whether the harness acknowledged an input and how its turn ended are separate facts.
 fn queue_line(item: &serde_json::Value) -> String {
     let text = |key: &str| item[key].as_str().unwrap_or_default();
+    // What is known about guidance, and no more: accepted is not read, read is not followed.
+    if text("urgency") == "steer" {
+        let state = match (text("status"), item["steer"].as_str()) {
+            ("pending", _) => "waits for the running turn",
+            ("paused" | "recalled", _) => text("status"),
+            (_, Some("read")) => "in the running turn's input",
+            (_, Some("handed_over")) => "handed over, not confirmed as read",
+            (_, Some("not_taken")) => "not taken, not sent again",
+            (_, Some(_)) => "receipt unknown, not sent again",
+            (_, None) => "being handed over",
+        };
+        let about = match item["next"].as_str() {
+            Some(next) => format!("then: {next}"),
+            None if item["steer"] == "read" => "nothing seen after it yet".into(),
+            None if text("content").is_empty() => text("reason").into(),
+            None => text("content").chars().take(60).collect(),
+        };
+        return format!(
+            "{}  steer: {state}  {}",
+            text("queue_item_id"),
+            line(&about)
+        );
+    }
     let state = match (text("status"), item["outcome"].as_str()) {
         _ if item["needs_review"] == true => "needs review".to_owned(),
         ("dispatched", None) => "running".to_owned(),
@@ -756,8 +834,13 @@ fn queue_line(item: &serde_json::Value) -> String {
     )
 }
 
+/// Text from a harness, on one line and without terminal control characters.
+fn line(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
 fn waited(item: &serde_json::Value) -> Result<(), (u8, String)> {
-    if item["outcome"] == "succeeded" {
+    if item["outcome"] == "succeeded" || item["steer"] == "read" {
         return Ok(());
     }
     let next = if item["needs_review"] == true {

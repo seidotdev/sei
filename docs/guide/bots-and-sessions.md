@@ -36,7 +36,7 @@ You can click any running or sleeping delegated Session to inspect its timeline,
 
 ### Steering a Running Delegated Session
 
-- **Steer** adds guidance that the agent picks up at its next safe turn. It never stops a running command.
+- **Steer** adds guidance to the running turn. It never stops a running command, and the agent usually reads it once that command returns. Codex can take guidance during a turn; for other harnesses it opens the next turn, and Sei tells you so. Sei shows separately whether the guidance waits, was handed over, or is in the turn's input, so "sent" is never shown as "read".
 - **Interrupt** stops the current turn or tool call. You must choose it explicitly.
 - While an agent waits for your answer to a question or approval, new messages and child results queue up and arrive after you answer, so they never break the prompt.
 - **Safe Delivery Across Task Switches & Resets** — Queued messages remember the task they were sent for. If the Session switches tasks, resets context, or rewinds before delivery, pending items pause so you can confirm or discard them instead of silently hitting the wrong task; late updates for an inactive task stay in that task's record without interrupting unrelated work.

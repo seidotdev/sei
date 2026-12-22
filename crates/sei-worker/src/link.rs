@@ -14,10 +14,10 @@ use sei_types::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, io, path::PathBuf};
+use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, watch},
+    sync::{Notify, mpsc, watch},
 };
 
 /// Where this Session's stream ends now; each committed batch moves `expected_end_seq`.
@@ -160,8 +160,15 @@ where
     let (reply_tx, replies) = mpsc::channel(4);
     let (cancel, _) = watch::channel(false);
     let link_closed = cancel.clone();
+    let steer = Arc::<Notify>::default();
+    let kick = steer.clone();
     let reading = tokio::spawn(async move {
         while let Ok(Some(frame)) = frame::read(&mut reader).await {
+            // The daemon's only event: guidance may be waiting for the running turn.
+            if matches!(frame, Envelope::Event { .. }) {
+                kick.notify_one();
+                continue;
+            }
             if reply_tx.send(frame).await.is_err() {
                 break;
             }
@@ -181,7 +188,7 @@ where
             match claim(&mut link, &mut runtime, &cancel).await {
                 Ok(Some(activity)) => {
                     served = true;
-                    if let Err(e) = work(&mut link, &mut runtime, &cancel, activity).await {
+                    if let Err(e) = work(&mut link, &mut runtime, &cancel, &steer, activity).await {
                         break Err(e);
                     }
                     if runtime.is_none() {
@@ -259,6 +266,7 @@ async fn work<W: AsyncWrite + Unpin>(
     link: &mut Link<W>,
     runtime: &mut Option<Runtime>,
     cancel: &watch::Sender<bool>,
+    steer: &Arc<Notify>,
     activity: Activity,
 ) -> io::Result<()> {
     let cancelled = async || {
@@ -292,6 +300,7 @@ async fn work<W: AsyncWrite + Unpin>(
         capture: activity.capture,
         redactor: redactor.clone(),
         out,
+        steer: steer.clone(),
     };
     let turn = harness::run_turn(runtime, spec, cancelled());
     // Send everything the turn reports, in order, until the turn drops its sender.
@@ -301,7 +310,7 @@ async fn work<W: AsyncWrite + Unpin>(
         while let Some(item) = outs.recv().await {
             let sent = match item {
                 Out::Process(pid) => link.call("worker.process", json!({ "pid": pid })).await.map(drop),
-                Out::Delta(_) | Out::Facts(_) | Out::Blob { .. } if fenced.is_some() => continue,
+                _ if fenced.is_some() => continue,
                 Out::Delta(d) => link
                     .call("worker.delta", json!({ "block": d.block, "revision": d.revision, "offset": d.offset, "text": d.text }))
                     .await
@@ -315,6 +324,25 @@ async fn work<W: AsyncWrite + Unpin>(
                     }
                     sent.map(drop)
                 }
+                Out::Running(tools) => link
+                    .call("worker.running", json!({ "tools": tools }))
+                    .await
+                    .map(drop),
+                // The host puts the guidance, and later what became of it, on the same stream.
+                Out::Claim(give) => link.call("worker.steer", json!({})).await.map(|taken| {
+                    if let Some(end) = taken["expected_end_seq"].as_i64() {
+                        head.expected_end_seq = end;
+                    }
+                    let _ = give.send(serde_json::from_value(taken).ok());
+                }),
+                Out::Steered { item, state, reason } => link
+                    .call("worker.steered", json!({ "queue_item_id": item, "state": state, "reason": reason }))
+                    .await
+                    .map(|noted| {
+                        if let Some(end) = noted["expected_end_seq"].as_i64() {
+                            head.expected_end_seq = end;
+                        }
+                    }),
             };
             if let Err(refused) = sent {
                 // Fail-stop: a closed link or a refused batch ends the turn; nothing more is sent.

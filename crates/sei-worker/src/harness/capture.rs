@@ -2,6 +2,7 @@
 //! a driver translates its protocol into these calls and never builds a fact itself.
 use super::{Out, TurnOutcome};
 use crate::stream::{self, Block, Redactor};
+use sei_types::store::ToolProgress;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Digest;
@@ -34,6 +35,7 @@ struct Tool {
     name: String,
     /// Redacted.
     input: Value,
+    since: jiff::Timestamp,
 }
 
 /// A tool's result as the vendor reported it.
@@ -61,6 +63,8 @@ pub struct Capture {
     blocks: HashMap<String, Block>,
     /// Tool calls without a result yet.
     tools: HashMap<String, Tool>,
+    /// The calls without a result are not the ones last reported.
+    tools_changed: bool,
     background: HashMap<String, Background>,
     /// Reports in order, for the caller to send on.
     queue: Vec<Out>,
@@ -77,6 +81,7 @@ impl Capture {
             turn_id: None,
             blocks: HashMap::new(),
             tools: HashMap::new(),
+            tools_changed: false,
             background: HashMap::new(),
             queue: Vec::new(),
         }
@@ -91,6 +96,15 @@ impl Capture {
     }
 
     pub fn take(&mut self) -> Vec<Out> {
+        if std::mem::take(&mut self.tools_changed) {
+            let mut open: Vec<&Tool> = self.tools.values().collect();
+            open.sort_by_key(|tool| tool.since);
+            let open = open.into_iter().map(|tool| ToolProgress {
+                what: ToolProgress::line(&tool.name, &tool.input),
+                since: tool.since.to_string(),
+            });
+            self.queue.push(Out::Running(open.collect()));
+        }
         std::mem::take(&mut self.queue)
     }
 
@@ -110,6 +124,15 @@ impl Capture {
             "content": content,
         });
         self.queue.push(Out::Facts(vec![fact]));
+    }
+
+    /// The vendor showed the guidance as part of the turn's own input.
+    pub fn read_guidance(&mut self, item: String) {
+        self.queue.push(Out::Steered {
+            item,
+            state: sei_types::store::SteerState::Read,
+            reason: String::new(),
+        });
     }
 
     fn observed(&mut self, payload: Value) {
@@ -162,12 +185,16 @@ impl Capture {
     pub fn tool(&mut self, id: &str, name: &str, input: &Value) {
         let input = self.redactor.json(input);
         let name = name.to_owned();
-        self.tools.insert(id.to_owned(), Tool { name, input });
+        let since = jiff::Timestamp::now();
+        self.tools
+            .insert(id.to_owned(), Tool { name, input, since });
+        self.tools_changed = true;
     }
 
     /// Record a call with its result. Returns the call's redacted input.
     pub fn tool_done(&mut self, id: &str, done: &Done<'_>) -> Option<(String, Value)> {
-        let Tool { name, input } = self.tools.remove(id)?;
+        let Tool { name, input, .. } = self.tools.remove(id)?;
+        self.tools_changed = true;
         let (result, blob) = stream::tool_output(done.output, &self.redactor, &self.policy);
         let mut payload = json!({
             "tool_call_id": id,

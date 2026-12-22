@@ -2626,3 +2626,157 @@ fn a_turn_that_ends_badly_by_itself_holds_what_waits_behind_it() {
     );
     assert_eq!(turns(&log), ["hang"]);
 }
+
+/// Steer the running turn and return the queue ID.
+fn steer(dir: &Path, target: &str, content: &str, more: &[&str]) -> (i32, String, String) {
+    let mut args = vec!["send", target, content, "--urgency", "steer"];
+    args.extend(PASS);
+    args.extend(more);
+    session(dir, &args)
+}
+
+fn line_of(dir: &Path, id: &str, item: &str) -> String {
+    session(dir, &["queue", "list", id, "--item", item]).1
+}
+
+#[test]
+fn guidance_joins_the_running_turn_during_a_tool_and_each_step_of_its_way_is_told_apart() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let id = busy(dir.path(), &project, "fake:tool first", &log);
+    let status = || {
+        let (code, json, said) = session(dir.path(), &["status", &id, "--json"]);
+        assert_eq!(code, 0, "{said}");
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()
+    };
+    wait_for("the tool call", || {
+        status()["turn"]["tools"][0]["what"]
+            .as_str()
+            .is_some_and(|w| w.contains("make test"))
+    });
+    let turn = status()["turn"]["turn"].as_str().unwrap().to_owned();
+    // An ordinary input is waiting already; guidance does not queue behind it.
+    let later = queued(dir.path(), &id, "fake:edit later");
+    let (code, item, said) = steer(
+        dir.path(),
+        &id,
+        "keep sk-must-not-reach-codex heron-41",
+        &["--turn", &turn],
+    );
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("a secret was removed"), "{said}");
+    wait_for("the harness to accept it", || {
+        line_of(dir.path(), &id, &item).contains("handed over, not confirmed as read")
+    });
+    // The tool goes on, and nobody claims that the model has read anything.
+    let now = status();
+    assert_eq!(now["turn"]["tools"].as_array().unwrap().len(), 1, "{now}");
+    assert_eq!(now["turn"]["turn"], turn.as_str());
+    let mut waiter = command(
+        dir.path(),
+        "hang",
+        &["session", "queue", "list", &id, "--item", &item, "--wait"],
+    )
+    .stdout(Stdio::null())
+    .spawn()
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(waiter.try_wait().unwrap().is_none(), "not read yet");
+    // Guidance for a turn that is not the running one is refused, not redirected.
+    let other = "psn_01KD0000000000000000000001";
+    let (code, _, said) = steer(dir.path(), &id, "wrong turn", &["--turn", other]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("that turn is over"), "{said}");
+
+    fs::write(log.with_extension("log.go"), "").unwrap();
+    assert!(waiter.wait().unwrap().success());
+    let wait = ["queue", "list", &id, "--item", &later, "--wait"];
+    assert_eq!(session(dir.path(), &wait).0, 0);
+    let line = line_of(dir.path(), &id, &item);
+    assert!(
+        line.contains("in the running turn's input") && line.contains("then: plan: keep"),
+        "{line}"
+    );
+    assert_eq!(turns(&log), ["tool", "edit"], "no turn of its own");
+    let steers: Vec<String> = sent(&log)
+        .into_iter()
+        .filter(|l| l.starts_with("steer:"))
+        .collect();
+    assert_eq!(steers, ["steer:u1:keep [REDACTED] heron-41"]);
+}
+
+#[test]
+fn guidance_a_harness_refuses_or_never_answers_for_is_said_so_and_not_sent_again() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    for (mode, verdict) in [("refuse", "not taken"), ("mute", "receipt unknown")] {
+        let _ = fs::remove_file(&log);
+        let _ = fs::remove_file(log.with_extension("log.sent"));
+        let _ = fs::remove_file(log.with_extension("log.go"));
+        let id = busy(dir.path(), &project, &format!("fake:{mode} go"), &log);
+        let (code, item, said) = steer(dir.path(), &id, "more", &[]);
+        assert_eq!(code, 0, "{said}");
+        let steers = || {
+            sent(&log)
+                .iter()
+                .filter(|l| l.starts_with("steer:"))
+                .count()
+        };
+        wait_for("the harness to get it", || steers() == 1);
+        fs::write(log.with_extension("log.go"), "").unwrap();
+        let wait = ["queue", "list", &id, "--item", &item, "--wait"];
+        let (code, line, _) = session(dir.path(), &wait);
+        assert_eq!(code, 1);
+        assert!(
+            line.contains(verdict) && line.contains("not sent again"),
+            "{line}"
+        );
+        wait_for("the turn to end", || !live(dir.path(), &id));
+        // Still there to see after the turn.
+        let (_, list, _) = session(dir.path(), &["queue", "list", &id]);
+        assert!(list.contains(verdict), "{list}");
+        assert_eq!((steers(), turns(&log).len()), (1, 1));
+    }
+}
+
+#[test]
+fn a_harness_that_takes_no_input_during_a_turn_gets_guidance_as_its_next_turn() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let mut args = vec!["--bg", "--project", &project, "--harness", "claude"];
+    args.extend(PASS);
+    args.push("fake:hang first");
+    let out = sei(dir.path(), "hang", &args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    let prompts = || {
+        sent(&log)
+            .iter()
+            .filter(|l| l.starts_with("prompt:"))
+            .count()
+    };
+    wait_for("the turn to start", || prompts() == 1);
+    let (code, item, said) = steer(dir.path(), &id, "fake:edit guidance", &[]);
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains("opens the next one; the running turn goes on"),
+        "{said}"
+    );
+    assert!(live(dir.path(), &id));
+    let line = line_of(dir.path(), &id, &item);
+    assert!(
+        line.contains("pending") && line.contains("not sent"),
+        "{line}"
+    );
+    assert_eq!(prompts(), 1);
+}

@@ -1,7 +1,7 @@
 //! The daemon's side of a Worker: start `sei worker` with its stdio as the link, serve that link
 //! as `WorkerOnly`, and make sure the Worker's process group is gone afterwards.
 use sei_link::frame;
-use sei_store::{BlobStore, SessionStore, sqlite::StorePool};
+use sei_store::{BlobStore, QueueStore, SessionStore, sqlite::StorePool};
 use sei_types::{
     envelope::{Envelope, Flag, Position, Reply},
     error::{ErrorCode, SeiError},
@@ -34,7 +34,8 @@ pub(crate) const STOP_GRACE: Duration = Duration::from_secs(8);
 fn admit(method: &str) -> Result<(), SeiError> {
     match method {
         "worker.claim" | "worker.report" | "worker.events" | "worker.delta" | "worker.blob"
-        | "worker.process" | "worker.check" | "worker.candidate" => Ok(()),
+        | "worker.process" | "worker.check" | "worker.candidate" | "worker.steer"
+        | "worker.steered" | "worker.running" => Ok(()),
         _ => Err(SeiError {
             code: ErrorCode::ScopeForbidden,
             message: format!("a Worker connection cannot call {method}"),
@@ -132,7 +133,30 @@ impl<W: AsyncWrite + Unpin> Link<W> {
             *given = true;
             self.reply(id, Ok(activity.clone())).await?;
         }
-        while let Some(frame) = self.frames.recv().await {
+        let turn = host.as_ref().map(|host| host.turn.clone());
+        loop {
+            let frame = tokio::select! {
+                frame = self.frames.recv() => frame,
+                () = async {
+                    match &turn {
+                        Some(turn) => turn.steer.notified().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    // Only a nudge. The Worker asks for the guidance while its turn runs.
+                    let nudge = Envelope::Event {
+                        sub_id: String::new(),
+                        topic: "turn.steer".into(),
+                        position: Position::Live { ephemeral: Flag },
+                        data: Value::Null,
+                    };
+                    frame::write(&mut self.writer, &nudge).await?;
+                    continue;
+                }
+            };
+            let Some(frame) = frame else {
+                return Ok(None);
+            };
             let (id, method, params) = match frame {
                 Envelope::Request {
                     id, method, params, ..
@@ -164,7 +188,6 @@ impl<W: AsyncWrite + Unpin> Link<W> {
             }
             written?;
         }
-        Ok(None)
     }
 }
 
@@ -393,6 +416,8 @@ pub(crate) struct TurnHost<'a> {
     pub store: &'a StorePool,
     pub session: &'a DelegatedSession,
     pub turn: Arc<crate::live::Turn>,
+    /// Told when what is known about an input changes.
+    queues: &'a watch::Sender<()>,
     blobs: HashMap<String, String>,
     uploaded: HashSet<String>,
     groups: Groups,
@@ -415,12 +440,14 @@ impl<'a> TurnHost<'a> {
         store: &'a StorePool,
         session: &'a DelegatedSession,
         turn: Arc<crate::live::Turn>,
+        queues: &'a watch::Sender<()>,
         checkpoints: Option<&'a crate::checkpoint::Checkpoints>,
     ) -> Self {
         Self {
             store,
             session,
             turn,
+            queues,
             blobs: HashMap::new(),
             uploaded: HashSet::new(),
             groups: Groups::default(),
@@ -438,6 +465,11 @@ impl<'a> TurnHost<'a> {
                 } else {
                     self.groups.harness = pid;
                 }
+                Ok(json!({}))
+            }
+            "worker.running" => {
+                *self.turn.tools.lock().unwrap() = serde_json::from_value(params["tools"].clone())
+                    .map_err(|_| invalid("running tools need a name and a start"))?;
                 Ok(json!({}))
             }
             "worker.delta" => {
@@ -471,8 +503,37 @@ impl<'a> TurnHost<'a> {
             }
             "worker.blob" => self.blob(&params).await,
             "worker.events" => self.events(&params).await,
+            "worker.steer" => {
+                let steer = self.store.take_steer(self.session).await?;
+                if steer.is_some() {
+                    self.told();
+                }
+                Ok(json!(steer))
+            }
+            "worker.steered" => {
+                let item = params["queue_item_id"]
+                    .as_str()
+                    .and_then(|id| id.parse().ok());
+                let state = serde_json::from_value(params["state"].clone()).ok();
+                let (Some(item), Some(state)) = (item, state) else {
+                    return Err(invalid("guidance needs its ID and what became of it"));
+                };
+                let reason = params["reason"].as_str().unwrap_or_default().to_owned();
+                let end = self
+                    .store
+                    .note_steer(self.session, item, state, reason)
+                    .await?;
+                self.told();
+                Ok(json!({ "expected_end_seq": end }))
+            }
             _ => Err(invalid("unknown Worker method")),
         }
+    }
+
+    /// The host itself wrote about an input: followers read it from history.
+    fn told(&self) {
+        self.turn.committed();
+        self.queues.send_replace(());
     }
 
     async fn blob(&mut self, params: &Value) -> Result<Value, SeiError> {
@@ -820,7 +881,8 @@ mod tests {
         let (pool, session) = delegated(&dir.path().join("space")).await;
         let turn = crate::live::Turn::new(session.session_id);
         let (mut frames, _) = turn.subscribe();
-        let mut host = TurnHost::new(&pool, &session, turn, None);
+        let queues = watch::channel(()).0;
+        let mut host = TurnHost::new(&pool, &session, turn, &queues, None);
         // The turn's prompt is already on the stream.
         let start = pool.stream_head(session.session_id).await.unwrap();
         let head = json!({ "segment_id": start.head_segment_id,

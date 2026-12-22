@@ -9,7 +9,9 @@ message, then wait to be interrupted), count (write how many turns ran to answer
 $FAKE_TURNS_LOG.go exists), backoff (report a retry, a compaction and the end of another turn, then wait to be
 interrupted), deaf (the same, but never confirm the interrupt), vanish (take the prompt and exit
 without a reply), compact (compact in the middle of a turn), hold (finish once
-$FAKE_TURNS_LOG.go exists). With FAKE_TURNS_LOG set, every turn/start appends a
+$FAKE_TURNS_LOG.go exists), tool (run a command until $FAKE_TURNS_LOG.go exists, and only then
+read what turn/steer added), refuse (the same, but refuse turn/steer), mute (the same, but never
+answer turn/steer). With FAKE_TURNS_LOG set, every turn/start appends a
 line to that file, outside the workspace."""
 import json, os, subprocess, sys, threading, time
 
@@ -112,6 +114,24 @@ def hold():
         time.sleep(0.02)
     finish("completed")
 
+steers = []
+
+def tool():
+    item = lambda kind, i: send({"method": "item/" + kind, "params": {"threadId": "t1", "turnId": "u1", "item": i}})
+    command = {"type": "commandExecution", "id": "c1", "command": "make test"}
+    item("started", dict(command, status="inProgress"))
+    def later():
+        while not os.path.exists(os.environ["FAKE_TURNS_LOG"] + ".go"):
+            time.sleep(0.02)
+        item("completed", dict(command, aggregatedOutput="ok\n", exitCode=0, status="completed"))
+        for n, given in enumerate(steers):
+            said = {"type": "userMessage", "id": "s%d" % n, "clientId": given["clientUserMessageId"], "content": given["input"]}
+            item("started", said)
+            item("completed", said)
+        item("completed", {"type": "agentMessage", "id": "m1", "text": "plan: " + " / ".join(g["input"][0]["text"] for g in steers)})
+        finish("completed")
+    threading.Thread(target=later, daemon=True).start()
+
 def compact():
     item = lambda i: send({"method": "item/completed", "params": {"threadId": "t1", "turnId": "u1", "item": i}})
     item({"type": "agentMessage", "id": "m1", "text": "before the summary"})
@@ -212,9 +232,19 @@ for line in sys.stdin:
             compact()
         elif mode == "hold":
             hold()
+        elif mode in ("tool", "refuse", "mute"):
+            tool()
         elif mode == "ask":
             send({"id": "s1", "method": "item/commandExecution/requestApproval",
                   "params": {"threadId": "t1", "turnId": "u1", "itemId": "i1", "command": "touch ran.txt", "cwd": "/"}})
+    elif method == "turn/steer":
+        given = message["params"]
+        sent("steer:%s:%s" % (given["expectedTurnId"], given["input"][0]["text"]))
+        if mode == "refuse":
+            send({"id": ident, "error": {"code": -32600, "message": "cannot steer a review turn"}})
+        elif mode == "tool":
+            steers.append(given)
+            send({"id": ident, "result": {"turnId": "u1"}})
     elif method == "turn/interrupt":
         sent("interrupt:%s/%s" % (message["params"]["threadId"], message["params"]["turnId"]))
         if mode != "deaf":

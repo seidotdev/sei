@@ -555,7 +555,13 @@ async fn one_turn(
     gate: &mut Option<crate::verify::Gate>,
 ) -> Result<Value, SeiError> {
     let checkpoints = gate.is_some().then_some(&shared.checkpoints);
-    let mut host = crate::worker::TurnHost::new(&shared.store, session, turn.clone(), checkpoints);
+    let mut host = crate::worker::TurnHost::new(
+        &shared.store,
+        session,
+        turn.clone(),
+        &shared.queues,
+        checkpoints,
+    );
     let mut lease = shared.slots.acquire(session.session_id).await;
     // The Session is running, so facts an older process leaves wait until it is settled.
     let mut left = Vec::new();
@@ -914,6 +920,21 @@ async fn handle(
                 limit: params["limit"].as_u64().unwrap_or(20).clamp(1, 100) as u32,
             };
             Ok(json!(shared.derived.search(&search).await?))
+        }
+        "agent.get" => {
+            let summary = resolve(shared, params["target"].as_str().unwrap_or_default()).await?;
+            use sei_store::QueueStore;
+            let session = summary.session_id;
+            let mut found = json!(summary);
+            found["turn"] = json!(shared.store.progress(session).await?);
+            found["inputs"] = json!(shared.store.queue(session).await?);
+            // Whether this daemon still has the Worker that would report more.
+            let live = shared.live.lock().unwrap().get(&session).cloned();
+            found["live"] = json!(live.is_some());
+            if let Some(live) = live.filter(|_| found["turn"].is_object()) {
+                found["turn"]["tools"] = json!(*live.tools.lock().unwrap());
+            }
+            Ok(found)
         }
         "agent.send" => queue::send(shared, params, key, peer).await,
         "agent.queue_list" => queue::list(shared, params).await,

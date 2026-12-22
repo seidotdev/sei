@@ -204,7 +204,20 @@ macro_rules! unconfirmed {
           AND sei_confirms_input(c.payload_json,c.content_sha256,e.segment_id,e.stream_seq))))")
     };
 }
-pub(super) const UNCONFIRMED_INPUT: &str = unconfirmed!();
+// Guidance has no turn and so no intent of its own. Only a confirmation of its position counts.
+macro_rules! unread_steer {
+    () => {
+        "e.kind='message.user' AND EXISTS (SELECT 1 FROM agent_queue_items g WHERE g.agent_id=e.agent_id
+      AND g.input_event_id=e.id AND g.urgency='steer') AND NOT EXISTS (SELECT 1 FROM timeline_events c
+        WHERE c.physical_session_id=e.physical_session_id AND c.kind='native.confirmed'
+          AND c.subagent_key IS NULL AND c.actor_kind='system' AND c.schema_version=1 AND c.codec=0
+          AND c.agent_id=e.agent_id AND c.seq>e.seq
+          AND sei_confirms_input(c.payload_json,c.content_sha256,e.segment_id,e.stream_seq))"
+    };
+}
+pub(super) const UNREAD_STEER: &str = unread_steer!();
+pub(super) const UNCONFIRMED_INPUT: &str =
+    concat!("((", unconfirmed!(), ") OR (", unread_steer!(), "))");
 
 pub(super) fn register_confirmation_check(db: &rusqlite::Connection) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
@@ -355,7 +368,7 @@ const RESOLVED: &str = concat!(
 
 fn unconfirmed_queue(scope: &str) -> String {
     format!("EXISTS(SELECT 1 FROM agent_queue_items q LEFT JOIN timeline_events e ON e.id=q.input_event_id
-        WHERE {scope} AND q.status='dispatched' AND q.input_event_id IS NOT NULL
+        WHERE {scope} AND q.status='dispatched' AND q.urgency='queued' AND q.input_event_id IS NOT NULL
           AND (e.id IS NULL OR NOT EXISTS (SELECT 1 FROM timeline_events intent WHERE intent.segment_id=e.segment_id
               AND intent.stream_seq=e.batch_end_stream_seq AND intent.causation_event_id=e.id
               AND intent.kind='execution.observed' AND intent.schema_version=3) OR (({UNCONFIRMED_INPUT}) AND NOT {RESOLVED})))")

@@ -757,6 +757,63 @@ pub struct QueueInput {
     /// Names of the variables its turn asks for. Their approval is checked when it is sent.
     pub pass_env: Vec<String>,
     pub origin: InputOrigin,
+    /// Guidance for the turn that runs when it is accepted. With no turn running it is an
+    /// ordinary input.
+    pub steer: bool,
+    /// The turn the sender was looking at. Any other one refuses the input.
+    pub turn: Option<PhysicalSessionId>,
+}
+
+/// How far guidance for a running turn is known to have come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerState {
+    /// Nobody saw whether the harness took it.
+    Unknown,
+    /// The harness certainly did not take it.
+    NotTaken,
+    /// The harness accepted it. The model may not have read it yet.
+    HandedOver,
+    /// The harness reported it as part of the running turn's input.
+    Read,
+}
+
+/// Guidance the running turn's Worker may now deliver, once.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Steer {
+    pub queue_item_id: crate::id::QueueItemId,
+    pub content: String,
+    /// Where the Session's stream ends now.
+    pub expected_end_seq: i64,
+}
+
+/// What a running turn is known to be doing.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TurnProgress {
+    /// Names this one turn.
+    pub turn: PhysicalSessionId,
+    pub started_at: String,
+    /// The last thing it finished that is in history, and when.
+    pub last: Option<String>,
+    pub last_at: String,
+}
+
+/// A tool call without a result yet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolProgress {
+    pub what: String,
+    pub since: String,
+}
+
+impl ToolProgress {
+    /// One line about a call: the tool, and what it works on when that is obvious.
+    pub fn line(tool: &str, input: &serde_json::Value) -> String {
+        let about = ["command", "path", "file_path"]
+            .iter()
+            .find_map(|key| input[*key].as_str());
+        let line = about.map_or(tool.to_owned(), |about| format!("{tool}: {about}"));
+        (line.chars().take(200).collect::<String>()).replace(char::is_control, " ")
+    }
 }
 
 /// Where a queued input stands. Everything after `dispatched` is read from recorded evidence.
@@ -778,6 +835,12 @@ pub struct QueueEntry {
     pub reason: Option<String>,
     /// Its outcome is unknown and nobody has checked it. Nothing after it is sent.
     pub needs_review: bool,
+    pub urgency: crate::schema::QueueItemUrgency,
+    pub target_task_id: Option<crate::id::WorkItemId>,
+    /// For guidance that was sent: the strongest evidence there is.
+    pub steer: Option<SteerState>,
+    /// The first thing the agent did after it read the guidance. Not a claim that it obeyed.
+    pub next: Option<String>,
 }
 
 /// Inputs waiting for their turn. Each opens its own turn, in order.
@@ -812,6 +875,19 @@ pub trait QueueStore {
     ) -> StoreResult<Option<(DelegatedSession, String)>>;
     /// Sessions with an input waiting.
     async fn waiting(&self) -> StoreResult<Vec<AgentId>>;
+    /// Commit the next guidance for exactly this running turn and hand it out once. `None`
+    /// when there is none or it must wait, such as behind an open approval.
+    async fn take_steer(&self, turn: &DelegatedSession) -> StoreResult<Option<Steer>>;
+    /// Record what became of guidance handed out for this turn. Returns where the stream ends.
+    async fn note_steer(
+        &self,
+        turn: &DelegatedSession,
+        item: crate::id::QueueItemId,
+        state: SteerState,
+        reason: String,
+    ) -> StoreResult<i64>;
+    /// What the Session's running turn is doing; `None` when no turn runs.
+    async fn progress(&self, session: AgentId) -> StoreResult<Option<TurnProgress>>;
 }
 
 /// Workspaces and the checkouts they use.

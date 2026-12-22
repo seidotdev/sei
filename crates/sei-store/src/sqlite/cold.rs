@@ -115,6 +115,9 @@ fn catalog(tx: &Transaction<'_>, agent: AgentId, selection: Selection) -> Result
             WHERE i.agent_id=?1 AND i.kind='message.user' AND i.seq>?2 AND (?3 IS NULL OR i.seq<?3)
               AND (i.segment_id,i.stream_seq)<(?4,?5) AND d.kind='execution.observed' AND d.schema_version=3 LIMIT 1")?
             .exists(params![agent,reset,before,cursor.map_or(i64::MAX,|c|c.0),cursor.map_or(i64::MAX,|c|c.1)])?
+            || tx
+                .prepare_cached("SELECT 1 FROM main.agent_queue_items WHERE agent_id=? AND urgency='steer' AND status='dispatched' LIMIT 1")?
+                .exists([&agent])?
     } else {
         false
     };

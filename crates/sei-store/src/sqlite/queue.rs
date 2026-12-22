@@ -7,14 +7,18 @@ use super::{
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
-    event::{Capture, Completeness, EventContent, Observation, Outcome, Phase, Source, Subject},
-    id::{AgentId, EventId, QueueItemId},
+    event::{
+        Capture, Completeness, EventContent, Message, Observation, Outcome, Phase, Source, Subject,
+    },
+    id::{AgentId, EventId, PhysicalSessionId, QueueItemId},
     sanitize::canonical_content_sha256,
-    schema::{ActorKind, DiaryChannel, QueueItemStatus, TrustRole},
+    schema::{ActorKind, DiaryChannel, QueueItemStatus, QueueItemUrgency, TrustRole},
     store::{
         DelegatedSession, DispatchRequest, DispatchTarget, HostOperation, InputOrigin, NewEvent,
-        OperationKind, QueueEntry, QueueInput, QueueStore, StorageWrite, StoreCaller, StoreResult,
+        OperationKind, QueueEntry, QueueInput, QueueStore, Steer, SteerState, StorageWrite,
+        StoreCaller, StoreResult, TurnProgress,
     },
+    transcript::Sourced,
 };
 use serde_json::{Value, json};
 use std::num::NonZeroU64;
@@ -34,9 +38,14 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
     {
         return Err(StoreError::InvalidEvent);
     }
-    let digest = canonical_content_sha256(&json!({
+    let mut request = json!({
         "session_id": input.session_id, "content": input.content, "pass_env": input.pass_env,
-    }))?;
+    });
+    // Added only when asked for, so older receipts keep their digest.
+    if input.steer {
+        request["steer"] = json!({ "turn": input.turn });
+    }
+    let digest = canonical_content_sha256(&request)?;
     if let Some(json) =
         session::prior_receipt(tx, &caller, &input.idempotency_key, METHOD, &digest)?
     {
@@ -46,7 +55,21 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
     }
     let agent = input.session_id.to_string();
     check_open(tx, &agent)?;
-    let held = blocked(tx, input.session_id)? || exists(tx, &agent, "status='paused'")?;
+    let running: Option<String> = tx
+        .query_row(
+            "SELECT p.id FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
+             WHERE a.id=? AND a.status='running' AND p.status='delivering'",
+            [&agent],
+            |r| r.get(0),
+        )
+        .optional()?;
+    // It was meant for another turn, and possibly for another Task.
+    if (input.turn).is_some_and(|turn| running != Some(turn.to_string())) {
+        return Err(StoreError::Fenced);
+    }
+    // Guidance goes to the running turn, whatever waits behind that.
+    let steer = input.steer && running.is_some();
+    let held = !steer && (blocked(tx, input.session_id)? || exists(tx, &agent, "status='paused'")?);
     let id: QueueItemId = new_id("que_");
     let (device, uid) = match input.origin {
         InputOrigin::Device(id) => (Some(id.to_string()), None),
@@ -55,11 +78,12 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
     tx.execute(
         &format!(
             "INSERT INTO agent_queue_items(id,agent_id,position,channel,sender_ref,origin_device_id,
-               origin_local_uid,content,pass_env_json,status,created_at,updated_at)
+               origin_local_uid,content,pass_env_json,status,urgency,target_task_id,created_at,updated_at)
              VALUES(?1,?2,(SELECT coalesce(max(position),0)+1 FROM agent_queue_items WHERE agent_id=?2),
-               'cli',?3,?4,?5,?6,?7,?8,{NOW},{NOW})"
+               'cli',?3,?4,?5,?6,?7,?8,?9,(SELECT id FROM work_items WHERE active_agent_id=?2 AND ?9='steer'),{NOW},{NOW})"
         ),
-        (id.to_string(), &agent, sender, device, uid, &input.content, json!(input.pass_env).to_string(), if held { "paused" } else { "pending" }),
+        (id.to_string(), &agent, sender, device, uid, &input.content, json!(input.pass_env).to_string(),
+         if held { "paused" } else { "pending" }, if steer { "steer" } else { "queued" }),
     )?;
     // Only the ID: a copy of the text would outlive a purge.
     session::receipt(
@@ -123,6 +147,246 @@ pub(super) fn pause(tx: &Transaction<'_>, agent: AgentId) -> Result<()> {
     Ok(())
 }
 
+/// The turn that guidance was meant for is over. What it did not take becomes an ordinary
+/// input for the next one, unless the Session has moved to another Task or its queue is held.
+pub(super) fn release_steers(tx: &Transaction<'_>, agent: AgentId) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE agent_queue_items SET urgency='queued',updated_at={NOW},status=CASE
+               WHEN target_task_id IS NOT (SELECT id FROM work_items WHERE active_agent_id=?1)
+                 OR EXISTS(SELECT 1 FROM agent_queue_items o WHERE o.agent_id=?1 AND o.status='paused')
+               THEN 'paused' ELSE status END
+             WHERE agent_id=?1 AND urgency='steer' AND status IN ('pending','paused')"
+        ),
+        [agent.to_string()],
+    )?;
+    Ok(())
+}
+
+/// The running turn's ID on facts the host states: a queued turn has the host's own.
+fn host_turn(tx: &Transaction<'_>, physical: PhysicalSessionId) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT turn_id FROM timeline_events
+             WHERE physical_session_id=? AND kind='execution.observed' AND schema_version=3",
+            [physical.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+fn host_event(
+    physical: PhysicalSessionId,
+    turn_id: Option<String>,
+    cause: Option<EventId>,
+    actor_kind: ActorKind,
+    content: EventContent,
+) -> NewEvent {
+    NewEvent {
+        id: new_id("evt_"),
+        channel: DiaryChannel::Cli,
+        subagent_key: None,
+        acts_for_role: TrustRole::Owner,
+        turn_id,
+        causation_event_id: cause,
+        trace_id: None,
+        physical_session_id: Some(physical),
+        raw_event_id: None,
+        actor_kind,
+        is_state_block: false,
+        content,
+        occurred_at: jiff::Timestamp::now().to_string(),
+    }
+}
+
+fn take_steer(
+    tx: &Transaction<'_>,
+    agent: AgentId,
+    physical: PhysicalSessionId,
+) -> Result<Option<Steer>> {
+    type Row = (String, String, Option<String>, Option<u32>);
+    session::fenced(tx, physical, agent)?;
+    loop {
+        // An open approval is answered by its own reply only, so guidance waits behind it.
+        let next: Option<Row> = tx
+            .query_row(
+                "SELECT q.id,q.content,q.origin_device_id,q.origin_local_uid FROM agent_queue_items q
+                 JOIN space_state s ON s.singleton=1 AND s.estop_at IS NULL AND s.transfer_state='normal'
+                 WHERE q.agent_id=?1 AND q.status='pending' AND q.urgency='steer' AND q.content IS NOT NULL
+                   AND q.target_task_id IS (SELECT id FROM work_items WHERE active_agent_id=?1)
+                   AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.status='pending'
+                     AND (g.agent_id=q.agent_id OR g.work_item_id=q.target_task_id))
+                   AND NOT EXISTS (SELECT 1 FROM rpc_idempotency_receipts WHERE kind='purge_outbox' AND state='pending')
+                 ORDER BY q.position,q.id LIMIT 1",
+                [agent.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((id, content, device, uid)) = next else {
+            return Ok(None);
+        };
+        match origin(device, uid).and_then(|origin| authorization::input_origin(tx, agent, origin))
+        {
+            Ok(_) => {}
+            Err(StoreError::Forbidden | StoreError::Revoked) => {
+                tx.execute(
+                    &format!(
+                        "UPDATE agent_queue_items SET status='paused',updated_at={NOW} WHERE id=?"
+                    ),
+                    [id],
+                )?;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        let said = EventContent::User(Sourced {
+            provenance: None,
+            content: Message {
+                text: content.clone(),
+                content_blocks: vec![],
+            },
+        });
+        let input = host_event(
+            physical,
+            host_turn(tx, physical)?,
+            None,
+            ActorKind::User,
+            said,
+        );
+        // Committed before it is handed out: after a crash it counts as sent, never sent again.
+        tx.execute(
+            &format!("UPDATE agent_queue_items SET status='dispatched',input_event_id=?,content=NULL,updated_at={NOW} WHERE id=?"),
+            (input.id.to_string(), &id),
+        )?;
+        let at = session::head(tx, agent)?;
+        session::append(tx, at, vec![input])?;
+        return Ok(Some(Steer {
+            queue_item_id: id.parse().map_err(|_| StoreError::Reconcile)?,
+            content,
+            expected_end_seq: at.stream_seq + 1,
+        }));
+    }
+}
+
+fn note_steer(
+    tx: &Transaction<'_>,
+    agent: AgentId,
+    physical: PhysicalSessionId,
+    item: QueueItemId,
+    state: SteerState,
+    reason: String,
+) -> Result<i64> {
+    session::fenced(tx, physical, agent)?;
+    let (input, segment, seq): (String, i64, i64) = tx
+        .query_row(
+            "SELECT e.id,e.segment_id,e.stream_seq FROM agent_queue_items q JOIN timeline_events e ON e.id=q.input_event_id
+             WHERE q.id=? AND q.agent_id=? AND q.urgency='steer' AND q.status='dispatched' AND e.physical_session_id=?",
+            (item.to_string(), agent.to_string(), physical.to_string()),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or(StoreError::Conflict)?;
+    let content = match state {
+        SteerState::Read => {
+            serde_json::from_value(json!({ "kind": "native.confirmed", "payload_json": {
+            "evidence": "history_readback",
+            "ranges": [{ "segment_id": segment, "from_stream_seq": seq, "to_stream_seq": seq,
+                         "mode": "native" }] } }))?
+        }
+        _ => EventContent::ExecutionObserved(
+            Observation {
+                subject: Subject::Turn,
+                phase: match state {
+                    SteerState::HandedOver => Phase::Progress,
+                    SteerState::NotTaken => Phase::Settled,
+                    _ => Phase::ObservationLost,
+                },
+                capture: Capture {
+                    source: Source::Harness,
+                    completeness: Completeness::Complete,
+                    losses: Vec::new(),
+                },
+                outcome: match state {
+                    SteerState::HandedOver => None,
+                    SteerState::NotTaken => Some(Outcome::NotRun),
+                    _ => Some(Outcome::Unknown),
+                },
+                reason: Some(reason),
+                content_blocks: Vec::new(),
+            }
+            .try_into()
+            .map_err(|_| StoreError::InvalidEvent)?,
+        ),
+    };
+    let fact = host_event(
+        physical,
+        host_turn(tx, physical)?,
+        input.parse().ok(),
+        ActorKind::System,
+        content,
+    );
+    let at = session::head(tx, agent)?;
+    session::append(tx, at, vec![fact])?;
+    Ok(at.stream_seq + 1)
+}
+
+/// Fill in what became of guidance that was sent, from the facts about it.
+fn steered(tx: &rusqlite::Connection, input: &str, entry: &mut QueueEntry) -> Result<()> {
+    let (physical, segment, seq, over): (String, i64, i64, bool) = tx.query_row(
+        "SELECT p.id,e.segment_id,e.stream_seq,p.status<>'delivering' FROM timeline_events e
+         JOIN physical_sessions p ON p.id=e.physical_session_id WHERE e.id=?",
+        [input],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    entry.physical_session_id = physical.parse().ok();
+    let mut facts = tx.prepare_cached(
+        "SELECT stream_seq,kind,payload_json FROM timeline_events
+         WHERE segment_id=? AND stream_seq>? AND causation_event_id=? AND actor_kind='system' AND codec=0
+         ORDER BY stream_seq",
+    )?;
+    let mut read = None;
+    for fact in facts.query_map((segment, seq, input), |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })? {
+        let (at, kind, payload) = fact?;
+        let payload: Value = serde_json::from_str(&payload)?;
+        let state = match (kind.as_str(), payload["phase"].as_str()) {
+            ("native.confirmed", _) => {
+                read.get_or_insert(at);
+                SteerState::Read
+            }
+            (_, Some("progress")) => SteerState::HandedOver,
+            (_, Some("settled")) => SteerState::NotTaken,
+            _ => SteerState::Unknown,
+        };
+        if entry.steer.is_none_or(|known| known < state) {
+            entry.steer = Some(state);
+            entry.reason = payload["reason"].as_str().map(str::to_owned);
+        }
+    }
+    entry.confirmed = read.is_some();
+    if entry.steer.is_none() && over {
+        entry.steer = Some(SteerState::Unknown);
+    }
+    let Some(read) = read else { return Ok(()) };
+    entry.next = tx
+        .query_row(
+            "SELECT kind,payload_json FROM timeline_events WHERE segment_id=? AND stream_seq>? AND physical_session_id=?
+               AND kind IN ('tool.call','message.assistant') AND codec=0 ORDER BY stream_seq LIMIT 1",
+            (segment, read, &physical),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .map(|(kind, payload)| session::did(&kind, &payload))
+        .transpose()?;
+    Ok(())
+}
+
 fn entry(tx: &rusqlite::Connection, item: QueueItemId) -> Result<QueueEntry> {
     type Row = (
         String,
@@ -131,15 +395,18 @@ fn entry(tx: &rusqlite::Connection, item: QueueItemId) -> Result<QueueEntry> {
         Option<String>,
         Option<String>,
         Option<String>,
+        String,
+        Option<String>,
     );
     let row: Option<Row> = tx
         .query_row(
-            "SELECT agent_id,position,status,content,input_event_id,pass_env_json FROM agent_queue_items WHERE id=?",
+            "SELECT agent_id,position,status,content,input_event_id,pass_env_json,urgency,target_task_id FROM agent_queue_items WHERE id=?",
             [item.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )
         .optional()?;
-    let (agent, position, status, content, input, env) = row.ok_or(StoreError::Conflict)?;
+    let (agent, position, status, content, input, env, urgency, task) =
+        row.ok_or(StoreError::Conflict)?;
     let status: QueueItemStatus = serde_json::from_value(json!(status))?;
     let mut entry = QueueEntry {
         queue_item_id: item,
@@ -154,10 +421,18 @@ fn entry(tx: &rusqlite::Connection, item: QueueItemId) -> Result<QueueEntry> {
         outcome: None,
         reason: None,
         needs_review: false,
+        urgency: serde_json::from_value(json!(urgency))?,
+        target_task_id: task.as_deref().and_then(|id| id.parse().ok()),
+        steer: None,
+        next: None,
     };
     let Some(input) = input else {
         return Ok(entry);
     };
+    if entry.urgency == QueueItemUrgency::Steer {
+        steered(tx, &input, &mut entry)?;
+        return Ok(entry);
+    }
     let Some((intent, physical, confirmed)) = dispatch::attempt(tx, &input)? else {
         return Ok(entry);
     };
@@ -191,11 +466,14 @@ fn entry(tx: &rusqlite::Connection, item: QueueItemId) -> Result<QueueEntry> {
 
 fn entries(tx: &rusqlite::Connection, agent: AgentId) -> Result<Vec<QueueEntry>> {
     // Nothing is dispatched past an unresolved input, so only the last dispatched one can be.
+    // Guidance shows until the next turn starts, so one that was not taken can be seen.
     let mut query = tx.prepare_cached(
         "SELECT q.id FROM agent_queue_items q LEFT JOIN timeline_events e ON e.id=q.input_event_id
          WHERE q.agent_id=?1 AND (q.status IN ('pending','paused') OR q.id=(
            SELECT d.id FROM agent_queue_items d JOIN timeline_events i ON i.id=d.input_event_id
-           WHERE d.agent_id=?1 AND d.status='dispatched' ORDER BY i.seq DESC LIMIT 1))
+           WHERE d.agent_id=?1 AND d.status='dispatched' AND d.urgency='queued' ORDER BY i.seq DESC LIMIT 1)
+           OR (q.status='dispatched' AND q.urgency='steer' AND e.physical_session_id=(
+             SELECT active_physical_session_id FROM agents WHERE id=?1)))
          ORDER BY e.seq IS NULL, q.position, q.id",
     )?;
     let ids: Vec<String> = query
@@ -325,6 +603,16 @@ fn review(tx: &Transaction<'_>, item: QueueItemId) -> Result<QueueEntry> {
     entry(tx, item)
 }
 
+/// Who queued it, if that is on record; nothing else is ever sent.
+fn origin(device: Option<String>, uid: Option<u32>) -> Result<InputOrigin> {
+    match (device, uid) {
+        (Some(id), None) => id.parse().ok().map(InputOrigin::Device),
+        (None, Some(uid)) => Some(InputOrigin::LocalUser(uid)),
+        _ => None,
+    }
+    .ok_or(StoreError::Forbidden)
+}
+
 fn dispatch(tx: &Transaction<'_>, item: QueueItemId) -> Result<Option<(DelegatedSession, String)>> {
     type Head = (String, Option<String>, Option<u32>);
     let agent = entry(tx, item)?.session_id;
@@ -339,12 +627,7 @@ fn dispatch(tx: &Transaction<'_>, item: QueueItemId) -> Result<Option<(Delegated
     let Some((_, device, uid)) = head.filter(|(id, ..)| *id == item.to_string()) else {
         return Ok(None);
     };
-    let origin = match (device, uid) {
-        (Some(id), None) => id.parse().ok().map(InputOrigin::Device),
-        (None, Some(uid)) => Some(InputOrigin::LocalUser(uid)),
-        _ => None,
-    };
-    let allowed = origin.ok_or(StoreError::Forbidden).and_then(|origin| {
+    let allowed = origin(device, uid).and_then(|origin| {
         authorization::input_origin(tx, agent, origin)?;
         Ok(origin)
     });
@@ -466,6 +749,30 @@ impl QueueStore for StorePool {
 
     async fn dispatch(&self, item: QueueItemId) -> StoreResult<Option<(DelegatedSession, String)>> {
         self.queued(move |tx| dispatch(tx, item)).await
+    }
+
+    async fn take_steer(&self, turn: &DelegatedSession) -> StoreResult<Option<Steer>> {
+        let (agent, physical) = (turn.session_id, turn.physical_session_id);
+        self.queued(move |tx| take_steer(tx, agent, physical)).await
+    }
+
+    async fn note_steer(
+        &self,
+        turn: &DelegatedSession,
+        item: QueueItemId,
+        state: SteerState,
+        reason: String,
+    ) -> StoreResult<i64> {
+        let (agent, physical) = (turn.session_id, turn.physical_session_id);
+        self.queued(move |tx| note_steer(tx, agent, physical, item, state, reason))
+            .await
+    }
+
+    async fn progress(&self, session: AgentId) -> StoreResult<Option<TurnProgress>> {
+        let pool = self.clone();
+        blocking::unblock(move || pool.read(|db| session::progress(db, session)))
+            .await
+            .map_err(Into::into)
     }
 
     async fn waiting(&self) -> StoreResult<Vec<AgentId>> {

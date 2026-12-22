@@ -34,6 +34,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         capture: Default::default(),
         redactor: Redactor::new([]),
         out,
+        steer: Default::default(),
     };
     (spec, outs)
 }

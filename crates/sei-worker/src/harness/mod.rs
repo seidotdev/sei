@@ -17,6 +17,7 @@ use crate::{
 pub use acp::UNCONTAINED;
 use capture::Capture;
 pub use capture::{Pending, PendingKind};
+use sei_types::store::SteerState;
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
@@ -26,7 +27,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 /// What a harness driver reports to the daemon, in order.
 #[derive(Debug)]
@@ -39,6 +40,25 @@ pub enum Out {
     Blob { sha256: String, text: String },
     /// One atomic batch of facts, each `{id, turn_id, raw_event_id, occurred_at, content}`.
     Facts(Vec<serde_json::Value>),
+    /// The tool calls that run now. Only for showing: history gets a call with its result.
+    Running(Vec<sei_types::store::ToolProgress>),
+    /// Ask for the next guidance for this turn. The host commits it before it answers.
+    Claim(oneshot::Sender<Option<Guidance>>),
+    /// What became of guidance this turn was given.
+    Steered {
+        item: String,
+        state: SteerState,
+        reason: String,
+    },
+}
+
+/// Something the user adds to a turn that is running.
+#[derive(Debug, Deserialize)]
+pub struct Guidance {
+    #[serde(rename = "queue_item_id")]
+    pub item: String,
+    #[serde(rename = "content")]
+    pub text: String,
 }
 
 /// How a turn ended, as the vendor or the Worker observed it.
@@ -152,6 +172,8 @@ pub struct TurnSpec {
     pub redactor: Arc<Redactor>,
     /// Ordered reports to the daemon. Bounded, so a slow link slows the turn instead of growing.
     pub out: mpsc::Sender<Out>,
+    /// Told when guidance may be waiting for this turn.
+    pub steer: Arc<Notify>,
 }
 
 /// Live text from one stream is merged over this window before it is sent.
@@ -242,6 +264,23 @@ impl Session {
             Self::Claude(s) => s.interrupt(),
             Self::Pi(s) => s.interrupt(),
             Self::Acp(s) => s.interrupt(),
+        }
+    }
+
+    /// Whether the vendor can add input to one named turn and refuses it for any other. The
+    /// rest get it as their next turn: they would start one of their own with late input.
+    fn steerable(&self) -> bool {
+        matches!(self, Self::Codex(_))
+    }
+
+    /// Add `guidance` to `turn`. Resolves when the vendor answered; that is no evidence yet
+    /// that the model read it.
+    fn steer(&mut self, turn: &str, guidance: &Guidance) -> Boxed<Result<(), Undelivered>> {
+        match self {
+            Self::Codex(s) => s.steer(turn, guidance),
+            _ => Box::pin(std::future::ready(Err(Undelivered::NotSent(
+                "this harness takes no input during a turn".into(),
+            )))),
         }
     }
 
@@ -371,7 +410,7 @@ impl Runtime {
             ..
         } = self;
         capture.begin(spec.capture, spec.redactor);
-        let out = spec.out;
+        let (out, steer) = (spec.out, spec.steer);
         let mut outcome = TurnOutcome {
             end: TurnEnd::Cancelled,
             thread_id: Some(session.thread_id().to_owned()),
@@ -407,6 +446,9 @@ impl Runtime {
         let mut window = tokio::time::interval(LIVE_WINDOW);
         let mut interrupt: Option<Boxed<()>> = None;
         let mut limit = None;
+        // At most one at a time, so guidance arrives in the order it was given.
+        let mut claim: Option<oneshot::Receiver<Option<Guidance>>> = None;
+        let mut steering: Option<(String, Boxed<Result<(), Undelivered>>)> = None;
         let confirmed = loop {
             let ended = tokio::select! {
                 frame = session.next() => match frame {
@@ -447,6 +489,31 @@ impl Runtime {
                     limit = Some(tokio::time::Instant::now() + CONFIRM);
                     continue;
                 }
+                () = steer.notified(), if session.steerable() && claim.is_none()
+                    && steering.is_none() && limit.is_none() =>
+                {
+                    let (given, taken) = oneshot::channel();
+                    let _ = out.send(Out::Claim(given)).await;
+                    claim = Some(taken);
+                    continue;
+                }
+                guidance = async { claim.as_mut().expect("checked").await }, if claim.is_some() => {
+                    claim = None;
+                    let Ok(Some(guidance)) = guidance else { continue };
+                    if limit.is_some() {
+                        let _ = out.send(not_taken(guidance.item)).await;
+                        continue;
+                    }
+                    steering = Some((guidance.item.clone(), session.steer(&turn, &guidance)));
+                    // There may be more behind it.
+                    steer.notify_one();
+                    continue;
+                }
+                answer = async { (&mut steering.as_mut().expect("checked").1).await }, if steering.is_some() => {
+                    let (item, _) = steering.take().expect("checked");
+                    let _ = out.send(steered(item, answer)).await;
+                    continue;
+                }
                 () = async { interrupt.as_mut().expect("checked").await }, if interrupt.is_some() => {
                     interrupt = None;
                     continue;
@@ -475,6 +542,18 @@ impl Runtime {
             }
         };
         approvals.close();
+        if let Some(claim) = claim
+            && let Ok(Some(guidance)) = claim.await
+        {
+            let _ = out.send(not_taken(guidance.item)).await;
+        }
+        if let Some((item, answer)) = steering {
+            let answer = tokio::time::timeout(Duration::from_secs(1), answer).await;
+            let lost = || Undelivered::Unknown("the turn ended before the harness answered".into());
+            let _ = out
+                .send(steered(item, answer.unwrap_or_else(|_| Err(lost()))))
+                .await;
+        }
         // A confirmed interrupt does not mean the turn's commands ended: Codex leaves them
         // running. Then only stopping the process group stops them.
         let stays = confirmed
@@ -489,6 +568,30 @@ impl Runtime {
             let _ = out.send(item).await;
         }
         (outcome, stays)
+    }
+}
+
+fn not_taken(item: String) -> Out {
+    Out::Steered {
+        item,
+        state: SteerState::NotTaken,
+        reason: "the turn was over before it could be handed on; it was not sent again".into(),
+    }
+}
+
+fn steered(item: String, answer: Result<(), Undelivered>) -> Out {
+    let (state, reason) = match answer {
+        Ok(()) => (
+            SteerState::HandedOver,
+            "the harness accepted the guidance; the model has not been seen to read it yet".into(),
+        ),
+        Err(Undelivered::NotSent(why)) => (SteerState::NotTaken, why),
+        Err(Undelivered::Unknown(why)) => (SteerState::Unknown, why),
+    };
+    Out::Steered {
+        item,
+        state,
+        reason,
     }
 }
 

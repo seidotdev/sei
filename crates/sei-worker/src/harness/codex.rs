@@ -1,7 +1,7 @@
 //! Codex through `codex app-server`. The client gets the stdio of the one process the Worker
 //! started; it never starts or retries a process, and neither does this.
 use super::{
-    Approvals, Boxed, NotSent, PendingKind, TurnEnd, TurnOutcome, TurnSpec, Undelivered,
+    Approvals, Boxed, Guidance, NotSent, PendingKind, TurnEnd, TurnOutcome, TurnSpec, Undelivered,
     capture::{Capture, Done},
     unavailable,
 };
@@ -26,6 +26,8 @@ pub fn arguments() -> Vec<String> {
 pub struct Session {
     connection: Connection,
     thread: ThreadHandle,
+    /// Guidance sent and not yet seen in a turn.
+    steered: Vec<String>,
 }
 
 fn params<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, (NotSent, io::Error)> {
@@ -70,7 +72,11 @@ impl Session {
         let Some(id) = &spec.resume_thread_id else {
             let started = connection.thread_start(params(settings)?).await;
             let thread = started.map_err(unavailable)?.handle;
-            return Ok(Self { connection, thread });
+            return Ok(Self {
+                connection,
+                thread,
+                steered: Vec::new(),
+            });
         };
         settings["threadId"] = json!(id);
         let resumed = connection
@@ -109,6 +115,7 @@ impl Session {
         Ok(Self {
             connection,
             thread: resumed.handle,
+            steered: Vec::new(),
         })
     }
 
@@ -144,6 +151,36 @@ impl Session {
                 "Codex took the prompt without naming its turn, so its end cannot be told".into(),
             )),
         }
+    }
+
+    /// Codex refuses this unless `turn` is the one that runs. It names the guidance again,
+    /// under the same ID, once it is part of the turn's input.
+    pub fn steer(&mut self, turn: &str, guidance: &Guidance) -> Boxed<Result<(), Undelivered>> {
+        self.steered.push(guidance.item.clone());
+        let connection = self.connection.clone();
+        let params = json!({ "threadId": self.thread.thread_id(), "expectedTurnId": turn,
+            "clientUserMessageId": guidance.item,
+            "input": [{ "type": "text", "text": guidance.text }] });
+        let turn = turn.to_owned();
+        Box::pin(async move {
+            let taken = connection.raw_request("turn/steer", Some(params)).await;
+            match taken {
+                Ok(taken) if taken["turnId"] == turn.as_str() => Ok(()),
+                Ok(_) => Err(Undelivered::Unknown(
+                    "Codex answered for another turn, so where the guidance went is unknown".into(),
+                )),
+                Err(ClientError::RpcRefusal { message, .. }) => Err(Undelivered::NotSent(format!(
+                    "Codex refused the guidance: {message}"
+                ))),
+                Err(e @ (ClientError::PreSend { .. } | ClientError::UnsupportedMethod { .. })) => {
+                    Err(Undelivered::NotSent(e.to_string()))
+                }
+                Err(e) => Err(Undelivered::Unknown(format!(
+                    "Codex may have taken the guidance but did not confirm it; it was not sent \
+                     again: {e}"
+                ))),
+            }
+        })
     }
 
     pub async fn next(&mut self) -> Option<ThreadEnvelope> {
@@ -216,6 +253,12 @@ impl Session {
             ),
             ("item/started", Some("commandExecution")) => {
                 capture.tool(id, "shell", &json!({ "command": item["command"] }));
+            }
+            ("item/started" | "item/completed", Some("userMessage")) => {
+                let given = |known: &String| item["clientId"] == known.as_str();
+                if let Some(at) = self.steered.iter().position(given) {
+                    capture.read_guidance(self.steered.remove(at));
+                }
             }
             ("item/completed", Some("agentMessage")) => {
                 let text = item["text"].as_str().unwrap_or_default();

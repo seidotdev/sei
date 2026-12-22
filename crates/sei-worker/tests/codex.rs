@@ -49,6 +49,7 @@ fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, tokio::sync::mpsc::Receiver<O
         capture: Default::default(),
         redactor: Redactor::new([SECRET.to_owned()]),
         out,
+        steer: Default::default(),
     };
     (spec, outs)
 }
@@ -80,7 +81,7 @@ async fn streamed_output_never_shows_a_secret_split_across_frames_and_the_final_
             }
             Out::Facts(batch) => facts.extend(batch.iter().cloned()),
             Out::Blob { sha256, text } => blobs.push((sha256.clone(), text.clone())),
-            Out::Process(_) => {}
+            Out::Process(_) | Out::Running(_) | Out::Claim(_) | Out::Steered { .. } => {}
         }
     }
     // The 300 KB output was redacted before it moved to a blob; the result keeps a preview.

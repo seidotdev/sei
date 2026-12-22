@@ -247,7 +247,7 @@ mod queue {
     use sei_types::{
         id::QueueItemId,
         schema::QueueItemStatus::{self, *},
-        store::{InputOrigin, QueueInput},
+        store::{InputOrigin, QueueInput, SteerState},
     };
 
     fn me() -> InputOrigin {
@@ -261,6 +261,8 @@ mod queue {
             content: text.into(),
             pass_env: Vec::new(),
             origin,
+            steer: false,
+            turn: None,
         }
     }
 
@@ -458,6 +460,160 @@ mod queue {
         assert!(next(&pool, &first).is_none(), "still paused");
         assert_eq!(resume().unwrap().len(), 1);
         assert_eq!(next(&pool, &first).unwrap().1, "b");
+    }
+
+    fn guide(pool: &StorePool, session: &DelegatedSession, key: &str, text: &str) -> QueueItemId {
+        let guidance = QueueInput {
+            steer: true,
+            turn: Some(session.physical_session_id),
+            ..input(session, key, text, me())
+        };
+        block_on(pool.enqueue(&guidance)).unwrap().queue_item_id
+    }
+
+    #[test]
+    fn guidance_waits_behind_an_open_approval_and_is_handed_out_once_with_its_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let space = dir.path().join("space");
+        let (pool, turn) = open(&space);
+        let task = "wrk_01KD0000000000000000000001";
+        let gate = "gat_01KD0000000000000000000001";
+        let db = Connection::open(space.join("sei.db")).unwrap();
+        db.execute(
+            "INSERT INTO work_items(id,kind,origin_role,title,active_agent_id,created_at,updated_at)
+             VALUES(?,'task','owner','T',?,'now','now')",
+            (task, turn.session_id.to_string()),
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO gates(id,agent_id,kind,triggered_by_role,title,payload_json,created_at)
+             VALUES(?,?,'approval','owner','Run it?','{}','now')",
+            (gate, turn.session_id.to_string()),
+        )
+        .unwrap();
+        let queued = send(&pool, &turn, "q", "later");
+        let item = guide(&pool, &turn, "a", "yes, approved");
+        let take = || block_on(pool.take_steer(&turn)).unwrap();
+        assert_eq!(take(), None, "words are no answer to an approval");
+        let open: String = (db.query_row("SELECT status FROM gates", [], |r| r.get(0))).unwrap();
+        assert_eq!(open, "pending");
+        db.execute(
+            "UPDATE gates SET status='denied',resolution_json='{}',resolved_at='now'",
+            [],
+        )
+        .unwrap();
+
+        let given = take().unwrap();
+        assert_eq!(given.queue_item_id, item);
+        assert_eq!(take(), None, "handed out once");
+        assert_eq!(status(&pool, queued), Pending, "ordinary inputs still wait");
+        let entry = || block_on(pool.queue_item(item)).unwrap();
+        assert_eq!(entry().physical_session_id, Some(turn.physical_session_id));
+        assert_eq!(entry().target_task_id.unwrap().to_string(), task);
+        assert_eq!((entry().steer, entry().confirmed), (None, false));
+        let note = |state| {
+            block_on(pool.note_steer(&turn, item, state, "why".into())).unwrap();
+            (entry().steer, entry().confirmed)
+        };
+        assert_eq!(
+            note(SteerState::HandedOver),
+            (Some(SteerState::HandedOver), false)
+        );
+        assert_eq!(note(SteerState::Read), (Some(SteerState::Read), true));
+        // An answer that arrives after the evidence takes nothing back.
+        assert_eq!(note(SteerState::HandedOver), (Some(SteerState::Read), true));
+        assert_eq!(entry().next, None, "nothing was seen after it");
+    }
+
+    #[test]
+    fn guidance_that_comes_late_goes_to_no_other_turn_or_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let space = dir.path().join("space");
+        let (pool, first) = open(&space);
+        let db = Connection::open(space.join("sei.db")).unwrap();
+        let late = guide(&pool, &first, "late", "too late");
+        end(&pool, &first, Outcome::Succeeded, Some("u1"));
+        assert_eq!(
+            block_on(pool.take_steer(&first)).unwrap_err().code,
+            ErrorCode::Conflict,
+            "a Worker whose turn is over gets nothing"
+        );
+        // The same Task goes on, so it opens the next turn as an ordinary input.
+        let (second, text) = next(&pool, &first).unwrap();
+        assert_eq!(text, "too late");
+        assert_eq!(block_on(pool.queue_item(late)).unwrap().steer, None);
+
+        let stale = QueueInput {
+            steer: true,
+            turn: Some(first.physical_session_id),
+            ..input(&first, "stale", "for the first turn", me())
+        };
+        assert_eq!(
+            block_on(pool.enqueue(&stale)).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        // The Session moves to another Task while guidance waits.
+        let moved = guide(&pool, &second, "moved", "for the old Task");
+        db.execute(
+            "INSERT INTO work_items(id,kind,origin_role,title,active_agent_id,created_at,updated_at)
+             VALUES('wrk_01KD0000000000000000000002','task','owner','New',?,'now','now')",
+            [first.session_id.to_string()],
+        )
+        .unwrap();
+        assert_eq!(block_on(pool.take_steer(&second)).unwrap(), None);
+        end(&pool, &second, Outcome::Succeeded, Some("u2"));
+        assert_eq!(status(&pool, moved), Paused);
+        assert!(next(&pool, &first).is_none(), "nothing is sent by itself");
+    }
+
+    #[test]
+    fn guidance_lost_with_its_daemon_stays_unknown_and_is_not_confirmed_with_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let space = dir.path().join("space");
+        let (pool, turn) = open(&space);
+        let item = guide(&pool, &turn, "a", "mind the tests");
+        block_on(pool.take_steer(&turn)).unwrap().unwrap();
+        drop(pool);
+        let pool = StorePool::open(&space).unwrap();
+        block_on(pool.reconcile_sessions()).unwrap();
+        let entry = block_on(pool.queue_item(item)).unwrap();
+        assert_eq!(
+            (entry.status, entry.steer, entry.confirmed),
+            (Dispatched, Some(SteerState::Unknown), false)
+        );
+        assert!(next(&pool, &turn).is_none(), "it is never sent again");
+
+        // A turn that ends well says nothing about guidance nobody saw it read.
+        let dir = tempfile::tempdir().unwrap();
+        let space = dir.path().join("space");
+        let (pool, turn) = open(&space);
+        let item = guide(&pool, &turn, "a", "mind the tests");
+        block_on(pool.take_steer(&turn)).unwrap().unwrap();
+        end(&pool, &turn, Outcome::Succeeded, Some("u1"));
+        let entry = block_on(pool.queue_item(item)).unwrap();
+        assert_eq!(
+            (entry.steer, entry.confirmed),
+            (Some(SteerState::Unknown), false)
+        );
+        let ranges: String = Connection::open(space.join("sei.db"))
+            .unwrap()
+            .query_row(
+                "SELECT json_extract(payload_json,'$.ranges') FROM timeline_events WHERE kind='native.confirmed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ranges: serde_json::Value = serde_json::from_str(&ranges).unwrap();
+        let covers = |seq: i64| {
+            ranges.as_array().unwrap().iter().any(|r| {
+                (r["from_stream_seq"].as_i64().unwrap()..=r["to_stream_seq"].as_i64().unwrap())
+                    .contains(&seq)
+            })
+        };
+        assert!(covers(1) && !covers(2), "{ranges}");
+        // The Session goes on after it all the same.
+        send(&pool, &turn, "b", "next");
+        assert_eq!(next(&pool, &turn).unwrap().1, "next");
     }
 
     #[test]
