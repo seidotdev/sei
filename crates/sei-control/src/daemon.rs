@@ -19,6 +19,8 @@ use std::{
 };
 use tokio::{net::UnixStream, sync::Notify};
 
+mod queue;
+
 /// How long a cold-started daemon waits for its launcher's first connection.
 // The launcher connects within milliseconds of a measured cold start; this covers slow disks.
 const FIRST_CLIENT: Duration = Duration::from_secs(10);
@@ -102,6 +104,8 @@ struct Shared {
     turns: Mutex<tokio::task::JoinSet<()>>,
     /// The same turns, by Session, for subscribers and `session.stop`.
     live: crate::live::Registry,
+    /// Told whenever a queued input may have changed.
+    queues: tokio::sync::watch::Sender<()>,
     ambient: std::collections::HashMap<String, String>,
     /// Serializes read-modify-write of the recent-conversation file.
     recent: Mutex<()>,
@@ -184,6 +188,7 @@ pub async fn run(
         idle,
         turns: Mutex::default(),
         live: crate::live::Registry::default(),
+        queues: Default::default(),
         ambient,
         recent: Mutex::default(),
     });
@@ -228,12 +233,18 @@ pub async fn run(
     // Workers and repository services never outlive the daemon that started them. A cancelled
     // turn keeps what it streamed, stops its harness and settles before the store closes.
     sweeping.abort();
-    for turn in shared.live.lock().unwrap().values() {
-        let _ = turn.cancel.send(true);
-    }
-    let mut turns = std::mem::take(&mut *shared.turns.lock().unwrap());
     let settled = tokio::time::timeout(crate::worker::STOP_GRACE * 2, async {
-        while turns.join_next().await.is_some() {}
+        loop {
+            // A queued input may just have started another one.
+            for turn in shared.live.lock().unwrap().values() {
+                let _ = turn.cancel.send(true);
+            }
+            let mut turns = std::mem::take(&mut *shared.turns.lock().unwrap());
+            if turns.is_empty() {
+                break;
+            }
+            while turns.join_next().await.is_some() {}
+        }
     })
     .await
     .is_ok();
@@ -248,6 +259,10 @@ pub async fn run(
 }
 
 async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
+    // Who this is, from the kernel; nothing a client says about itself counts.
+    let Ok(peer) = stream.peer_cred().map(|peer| peer.uid()) else {
+        return;
+    };
     let Ok(Ok(Some(Envelope::Request {
         id, method, params, ..
     }))) = tokio::time::timeout(HELLO, frame::read(&mut stream)).await
@@ -316,6 +331,9 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
                 .await,
             ),
             "session.attach" => Some(attach(&mut stream, &shared, id.clone(), &params).await),
+            "agent.queue_list" if params["wait"] == true => {
+                Some(queue::wait(&mut stream, &shared, id.clone(), &params).await)
+            }
             _ => None,
         };
         match streamed {
@@ -323,7 +341,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
             Some(false) => return,
             None => {}
         }
-        let result = handle(&shared, &method, &params, idempotency_key).await;
+        let result = handle(&shared, &method, &params, idempotency_key, peer).await;
         let stop = method == "daemon.stop" && result.is_ok();
         if reply(&mut stream, id, result).await.is_err() {
             return;
@@ -513,8 +531,15 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
         }
         result
     });
-    shared.live.lock().unwrap().remove(&session.session_id);
+    {
+        let mut live = shared.live.lock().unwrap();
+        // Once it was settled, the next turn may already have taken its place.
+        if (live.get(&session.session_id)).is_some_and(|now| Arc::ptr_eq(now, &turn)) {
+            live.remove(&session.session_id);
+        }
+    }
     turn.done.send_replace(Some(result));
+    queue::pump(&shared, session.session_id);
     shared.update(|life| life.turns -= 1);
 }
 
@@ -741,6 +766,7 @@ async fn sweep(shared: Arc<Shared>) {
     let every =
         sei_worker::session::SWEEP.min(shared.idle.max(std::time::Duration::from_millis(100)));
     loop {
+        queue::pump_all(&shared).await;
         shared.derived.catch_up().await;
         tokio::time::sleep(every).await;
         finish_purges(&shared.store).await;
@@ -820,10 +846,11 @@ impl Drop for Departure {
 }
 
 async fn handle(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     method: &str,
     params: &Value,
     key: Option<String>,
+    peer: u32,
 ) -> Result<Value, SeiError> {
     // Explicit start and stop apply only to the launch the caller observed.
     let current = || params["generation"].as_str() == Some(shared.generation.as_str());
@@ -888,6 +915,11 @@ async fn handle(
             };
             Ok(json!(shared.derived.search(&search).await?))
         }
+        "agent.send" => queue::send(shared, params, key, peer).await,
+        "agent.queue_list" => queue::list(shared, params).await,
+        "agent.queue_recall" => queue::recall(shared, params).await,
+        "agent.queue_move" => queue::reorder(shared, params).await,
+        "agent.queue_resume" => queue::resume(shared, params).await,
         // Only a full ID stops work; a name could match the wrong Session.
         "session.stop" => {
             let session: AgentId = params["session_id"]
@@ -899,9 +931,27 @@ async fn handle(
                         "stop needs a full Session ID; names never stop work",
                     )
                 })?;
-            let turn = shared.live.lock().unwrap().get(&session).cloned();
+            // First, or the next input would start as soon as this turn ends.
+            {
+                use sei_store::QueueStore;
+                shared.store.pause_queue(session).await?;
+                shared.queues.send_replace(());
+            }
+            let mut summary = resolve(shared, &session.to_string()).await?;
+            let deadline = tokio::time::Instant::now() + crate::worker::STOP_GRACE;
+            let turn = loop {
+                let turn = shared.live.lock().unwrap().get(&session).cloned();
+                // Accepted a moment ago, and about to be live.
+                if turn.is_some()
+                    || summary.status != "running"
+                    || tokio::time::Instant::now() > deadline
+                {
+                    break turn;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                summary = resolve(shared, &session.to_string()).await?;
+            };
             let Some(turn) = turn else {
-                let summary = resolve(shared, &session.to_string()).await?;
                 // No turn, but its process may still be running background work.
                 let mut background = 0;
                 // The gate is free or being settled; only a turn started just now holds it long.
@@ -1194,7 +1244,10 @@ async fn handle(
                 .as_str()
                 .and_then(|id| id.parse().ok())
                 .ok_or_else(|| error(ErrorCode::InvalidParams, "checkpoint_id is required"))?;
-            shared.checkpoints.rollback(id).await
+            let result = shared.checkpoints.rollback(id).await;
+            // Inputs that came free meanwhile had to wait for it.
+            queue::pump_all(shared).await;
+            result
         }
         _ => Err(error(ErrorCode::InvalidParams, "unknown method")),
     }
@@ -1407,21 +1460,13 @@ async fn accept_resume(
         )
     })?;
     let summary = resolve(shared, params["target"].as_str().unwrap_or_default()).await?;
-    let project = summary
-        .project_id
-        .ok_or_else(|| error(ErrorCode::Conflict, "the Session's project is gone"))?;
-    let workspace = shared
-        .store
-        .workspace(
-            summary
-                .workspace_id
-                .ok_or_else(|| error(ErrorCode::Conflict, "the Session's workspace is gone"))?,
-        )
-        .await?;
-    let (requested, redactor) = approved_env(shared, project, params).await?;
-    let harness = summary.provider;
-    let (program, instructions) = prepare(shared, project, &harness, params).await?;
-    let hold = shared.checkpoints.hold(workspace.checkout_id)?;
+    let session_id = summary.session_id;
+    let Ready {
+        place,
+        redactor,
+        workspace,
+    } = continuation(shared, summary, params).await?;
+    let hold = shared.checkpoints.hold(place.checkout)?;
     // Resuming only to watch is `attach`; a resumed turn always has something to send.
     let prompt = params["prompt"]
         .as_str()
@@ -1429,7 +1474,7 @@ async fn accept_resume(
         .ok_or_else(|| error(ErrorCode::InvalidParams, "prompt is required"))?;
     let stored = Some(clean_prompt(prompt, &redactor)).filter(|p| !p.is_empty());
     let context = match params["rebuild"] == true {
-        true => Some(recent_context(shared, summary.session_id).await?),
+        true => Some(recent_context(shared, session_id).await?),
         false => None,
     };
     let prompt = match &context {
@@ -1442,8 +1487,8 @@ async fn accept_resume(
             &StoreCaller::Host,
             &sei_types::store::SessionResumption {
                 idempotency_key: key,
-                session_id: summary.session_id,
-                provider: harness.clone(),
+                session_id,
+                provider: place.harness.clone(),
                 prompt: stored,
                 author: sei_types::schema::ActorKind::User,
                 rebuild: context.is_some(),
@@ -1460,8 +1505,8 @@ async fn accept_resume(
             _ => e,
         })?;
     remember(shared, params, session.session_id);
-    let result = json!({ "session": session, "workspace_id": workspace.workspace_id,
-        "harness": harness });
+    let result = json!({ "session": session, "workspace_id": workspace,
+        "harness": place.harness });
     if !session.fresh {
         return Ok((result, None));
     }
@@ -1472,17 +1517,49 @@ async fn accept_resume(
             prompt,
             hold,
             gate: None,
-            place: Place {
-                project,
-                checkout: workspace.checkout_id,
-                cwd: workspace.root_path,
-                requested,
-                harness,
-                program,
-                instructions,
-            },
+            place,
         }),
     ))
+}
+
+/// What another turn of an existing Session runs with.
+struct Ready {
+    place: Place,
+    redactor: Arc<sei_worker::stream::Redactor>,
+    workspace: WorkspaceId,
+}
+
+/// Check that another turn may run on this Session, before anything about it is stored.
+async fn continuation(
+    shared: &Shared,
+    summary: sei_types::store::SessionSummary,
+    params: &Value,
+) -> Result<Ready, SeiError> {
+    let gone = |what| {
+        error(
+            ErrorCode::Conflict,
+            &format!("the Session's {what} is gone"),
+        )
+    };
+    let project = summary.project_id.ok_or_else(|| gone("project"))?;
+    let workspace = summary.workspace_id.ok_or_else(|| gone("workspace"))?;
+    let workspace = shared.store.workspace(workspace).await?;
+    let (requested, redactor) = approved_env(shared, project, params).await?;
+    let harness = summary.provider;
+    let (program, instructions) = prepare(shared, project, &harness, params).await?;
+    Ok(Ready {
+        place: Place {
+            project,
+            checkout: workspace.checkout_id,
+            cwd: workspace.root_path,
+            requested,
+            harness,
+            program,
+            instructions,
+        },
+        redactor,
+        workspace: workspace.workspace_id,
+    })
 }
 
 /// Resolve a Session by its full ID or its exact, unique name. An ambiguous name never

@@ -2389,3 +2389,240 @@ fn pi_edits_files_for_someone_at_a_terminal_and_runs_for_nobody_else() {
     let all = fs::read_to_string(log.with_extension("sent")).unwrap();
     assert_eq!(all.lines().filter(|line| *line == "start").count(), 3);
 }
+
+/// `sei session …` against a running daemon: exit code, stdout and stderr.
+fn session(dir: &Path, args: &[&str]) -> (i32, String, String) {
+    let mut all = vec!["session"];
+    all.extend(args);
+    let out = sei(dir, "hang", &all);
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
+    (
+        out.status.code().unwrap(),
+        text(&out.stdout),
+        text(&out.stderr),
+    )
+}
+
+/// Queue an input and return its ID.
+fn queued(dir: &Path, target: &str, content: &str) -> String {
+    let mut args = vec!["send", target, content];
+    args.extend(PASS);
+    let (code, id, said) = session(dir, &args);
+    assert_eq!(code, 0, "{said}");
+    assert!(id.starts_with("que_"), "{id}");
+    id
+}
+
+/// Start a turn that is still running when this returns.
+fn busy(dir: &Path, project: &str, prompt: &str, log: &Path) -> String {
+    let mut args = vec!["--bg", "--project", project];
+    args.extend(PASS);
+    args.push(prompt);
+    let out = sei(dir, "hang", &args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    wait_for("the turn to start", || turns(log).len() == 1);
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+fn waiting(dir: &Path, session_id: &str) -> Vec<(String, String)> {
+    let (_, json, _) = session(dir, &["queue", "list", session_id, "--json"]);
+    let queue: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let text = |v: &serde_json::Value| v.as_str().unwrap().to_owned();
+    (queue["items"].as_array().unwrap().iter())
+        .map(|item| (text(&item["queue_item_id"]), text(&item["status"])))
+        .collect()
+}
+
+#[test]
+fn queue_recall_move_and_jump_maintain_strict_dispatch_order() {
+    let (dir, _repo, project) = space();
+    allow(
+        dir.path(),
+        &project,
+        &["FAKE_CODEX", "FAKE_TURNS_LOG", "OPENAI_API_KEY"],
+    );
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let id = busy(dir.path(), &project, "fake:hold first", &log);
+    // The same words twice are two inputs, each with its own turn.
+    let one = queued(dir.path(), &id, "fake:edit same");
+    let two = queued(dir.path(), &id, "fake:edit same");
+    let gone = queued(dir.path(), &id, "fake:edit never");
+    let last = queued(dir.path(), &id, "fake:edit urgent");
+    assert_ne!(one, two);
+    let ids =
+        |queue: Vec<(String, String)>| queue.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(waiting(dir.path(), &id)),
+        [&one, &two, &gone, &last].map(String::clone)
+    );
+    assert_eq!(session(dir.path(), &["queue", "jump", &last]).0, 0);
+    let (code, text, _) = session(dir.path(), &["queue", "recall", &gone]);
+    assert_eq!((code, text.as_str()), (0, "fake:edit never"));
+    assert_eq!(
+        ids(waiting(dir.path(), &id)),
+        [&last, &one, &two].map(String::clone)
+    );
+    // A secret does not get into the store, and the sender is told what the harness will miss.
+    let mut args = vec!["send", &id, "fake:edit use sk-must-not-reach-codex"];
+    args.extend(PASS);
+    let (code, secret, said) = session(dir.path(), &args);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("a secret was removed"), "{said}");
+    // A direct prompt does not go past them.
+    let mut args = vec!["resume", &id, "fake:edit bypass"];
+    args.extend(PASS);
+    assert_eq!(sei(dir.path(), "hang", &args).status.code(), Some(1));
+    // Waiting for one input does not wait for those behind it, or for the Session to be idle.
+    let mut waiter = command(
+        dir.path(),
+        "hang",
+        &["session", "queue", "list", &id, "--item", &one, "--wait"],
+    )
+    .stdout(Stdio::null())
+    .spawn()
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        waiter.try_wait().unwrap().is_none(),
+        "nothing has settled yet"
+    );
+    fs::write(log.with_extension("log.go"), "").unwrap();
+    assert!(waiter.wait().unwrap().success());
+    let wait = ["queue", "list", &id, "--item", &secret, "--wait"];
+    let (code, line, said) = session(dir.path(), &wait);
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        line.contains("succeeded") && line.contains("received"),
+        "{line}"
+    );
+    let prompts: Vec<_> = (sent(&log).into_iter())
+        .filter_map(|line| line.strip_prefix("prompt:").map(str::to_owned))
+        .collect();
+    assert_eq!(prompts.len(), 5, "{prompts:?}");
+    assert_eq!(
+        prompts[..4],
+        [
+            "fake:hold first",
+            "fake:edit urgent",
+            "fake:edit same",
+            "fake:edit same"
+        ]
+    );
+    assert!(!prompts[4].contains("sk-must-not"), "{}", prompts[4]);
+    // Too late to take back, and it says so.
+    let (code, _, said) = session(dir.path(), &["queue", "recall", &one]);
+    assert_eq!(code, 1);
+    assert!(said.contains("already sent"), "{said}");
+    assert!(waiting(dir.path(), &id).is_empty());
+}
+
+#[test]
+fn a_stop_or_a_withdrawn_approval_holds_the_rest_until_the_owner_lets_it_go() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let daemon = resident(dir.path(), &log);
+    let id = busy(dir.path(), &project, "fake:hang first", &log);
+    let item = queued(dir.path(), &id, "fake:edit second");
+    run_stop(dir.path(), &id);
+    assert_eq!(waiting(dir.path(), &id), [(item.clone(), "paused".into())]);
+    // Somebody who waits for it is told instead of left waiting.
+    let wait = ["queue", "list", &id, "--item", &item, "--wait"];
+    let (code, _, said) = session(dir.path(), &wait);
+    assert_eq!(code, 1);
+    assert!(said.contains("queue resume"), "{said}");
+    // What was approved when it was queued does not count now.
+    allow(dir.path(), &project, &["FAKE_CODEX"]);
+    let (code, _, said) = session(dir.path(), &["queue", "resume", &id]);
+    assert_eq!(code, 3, "{said}");
+    assert!(said.contains("FAKE_TURNS_LOG"), "{said}");
+    assert_eq!(turns(&log), ["hang"]);
+    // An input a dead daemon left waiting is checked again by the next one, then paused.
+    drop(daemon);
+    let release = "UPDATE agent_queue_items SET status='pending' WHERE id=?";
+    edit(&dir.path().join("space"), release, &item);
+    let daemon = resident(dir.path(), &log);
+    wait_for("the input to be refused", || {
+        waiting(dir.path(), &id) == [(item.clone(), "paused".into())]
+    });
+    assert_eq!(turns(&log), ["hang"]);
+    // Approved again, the next daemon sends it by itself.
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    drop(daemon);
+    edit(&dir.path().join("space"), release, &item);
+    let _daemon = resident(dir.path(), &log);
+    let (code, _, said) = session(dir.path(), &wait);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(turns(&log), ["hang", "edit"]);
+}
+
+#[test]
+fn an_input_whose_end_nobody_saw_is_reviewed_first_and_never_sent_again() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let id = turn(
+        dir.path(),
+        &["exec", "--project", &project, "fake:edit one"],
+    );
+    let lost = queued(dir.path(), &id, "fake:vanish two");
+    let wait = ["queue", "list", &id, "--item", &lost, "--wait"];
+    let (code, line, said) = session(dir.path(), &wait);
+    assert_eq!(code, 1);
+    assert!(
+        line.contains("needs review") && line.contains("receipt unknown"),
+        "{line}"
+    );
+    assert!(said.contains("--reviewed"), "{said}");
+    // Nothing goes past it: no queued input, no direct prompt, no plain resume of the queue.
+    assert_eq!(session(dir.path(), &["queue", "resume", &id]).0, 1);
+    let mut rebuild = vec!["resume", &id, "fake:edit three", "--rebuild"];
+    rebuild.extend(PASS);
+    assert_eq!(sei(dir.path(), "hang", &rebuild).status.code(), Some(1));
+    let (_, _, said) = session(dir.path(), &["queue", "resume", &id, "--reviewed", &lost]);
+    // Its thread was lost with it, so going on is a choice of its own.
+    assert!(said.contains("--rebuild"), "{said}");
+    let out = sei(dir.path(), "hang", &rebuild);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let next = queued(dir.path(), &id, "fake:edit four");
+    let wait = ["queue", "list", &id, "--item", &next, "--wait"];
+    assert_eq!(session(dir.path(), &wait).0, 0);
+    let vanished = sent(&log)
+        .iter()
+        .filter(|l| **l == "prompt:fake:vanish two")
+        .count();
+    assert_eq!(vanished, 1, "{:?}", sent(&log));
+}
+
+#[test]
+fn a_turn_that_ends_badly_by_itself_holds_what_waits_behind_it() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let id = busy(dir.path(), &project, "fake:hang first", &log);
+    let item = queued(dir.path(), &id, "fake:edit second");
+    let pids = log.with_extension("log.pids");
+    wait_for("the harness to say who it is", || pids.exists());
+    let pids: serde_json::Value = serde_json::from_str(&fs::read_to_string(pids).unwrap()).unwrap();
+    let codex = pids["codex"].as_u64().unwrap() as u32;
+    signal(codex, nix::sys::signal::Signal::SIGKILL);
+    let wait = ["queue", "list", &id, "--item", &item, "--wait"];
+    let (code, line, _) = session(dir.path(), &wait);
+    assert_eq!(code, 1);
+    assert!(
+        line.contains("paused") && line.contains("not sent"),
+        "{line}"
+    );
+    assert_eq!(turns(&log), ["hang"]);
+}

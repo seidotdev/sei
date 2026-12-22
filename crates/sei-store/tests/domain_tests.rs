@@ -982,7 +982,7 @@ fn upgrading_the_previous_layout_preserves_history_and_rolls_back_failed_ddl() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            5
+            6
         );
         assert_eq!(
             db.query_row(
@@ -1129,7 +1129,7 @@ fn interim_inline_layout_keeps_the_original_proof_and_requires_its_guard() {
     assert_eq!(proof(), original);
     db.execute_batch(&guard).unwrap();
     let pool = StorePool::open(&space).unwrap();
-    assert_eq!(version(), 5);
+    assert_eq!(version(), 6);
     assert_eq!(submit(&pool, batch()).unwrap(), receipt);
     assert_eq!(proof(), original);
 }
@@ -2211,7 +2211,7 @@ fn dispatch_batch(expected: ExpectedHead, generation: std::num::NonZeroU64) -> V
         }),
         StorageWrite::Dispatch(Box::new(DispatchRequest {
             input_id: event(42).id,
-            origin_device: DISPATCH_DEVICE.parse().unwrap(),
+            origin: sei_types::store::InputOrigin::Device(DISPATCH_DEVICE.parse().unwrap()),
             target: DispatchTarget {
                 queue_item_id: DISPATCH_QUEUE.parse().unwrap(),
                 physical_session_id: DISPATCH_BINDING.parse().unwrap(),

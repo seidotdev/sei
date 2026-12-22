@@ -8,7 +8,8 @@ message, then wait to be interrupted), count (write how many turns ran to answer
 (delete tests/strict.sh), leave (finish the turn with a command still running, which ends once
 $FAKE_TURNS_LOG.go exists), backoff (report a retry, a compaction and the end of another turn, then wait to be
 interrupted), deaf (the same, but never confirm the interrupt), vanish (take the prompt and exit
-without a reply), compact (compact in the middle of a turn). With FAKE_TURNS_LOG set, every turn/start appends a
+without a reply), compact (compact in the middle of a turn), hold (finish once
+$FAKE_TURNS_LOG.go exists). With FAKE_TURNS_LOG set, every turn/start appends a
 line to that file, outside the workspace."""
 import json, os, subprocess, sys, threading, time
 
@@ -105,6 +106,11 @@ def backoff():
     about = {"threadId": "t1", "turnId": "u1"}
     send({"method": "error", "params": dict(about, willRetry=True, error={"message": "stream disconnected"})})
     send({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u0", "status": "completed", "items": []}}})
+
+def hold():
+    while not os.path.exists(os.environ["FAKE_TURNS_LOG"] + ".go"):
+        time.sleep(0.02)
+    finish("completed")
 
 def compact():
     item = lambda i: send({"method": "item/completed", "params": {"threadId": "t1", "turnId": "u1", "item": i}})
@@ -204,6 +210,8 @@ for line in sys.stdin:
             backoff()
         elif mode == "compact":
             compact()
+        elif mode == "hold":
+            hold()
         elif mode == "ask":
             send({"id": "s1", "method": "item/commandExecution/requestApproval",
                   "params": {"threadId": "t1", "turnId": "u1", "itemId": "i1", "command": "touch ran.txt", "cwd": "/"}})

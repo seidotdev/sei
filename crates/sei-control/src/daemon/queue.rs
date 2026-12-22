@@ -1,0 +1,273 @@
+//! Inputs that wait for a Session. The store decides what may be sent and records it; this
+//! starts the turn, one at a time, whenever a Session comes free.
+use super::*;
+use sei_store::QueueStore;
+use sei_types::{
+    id::QueueItemId,
+    schema::QueueItemStatus,
+    store::{InputOrigin, QueueEntry, QueueInput},
+};
+
+/// Send the Session's next waiting input in the background, if there is one and it may go now.
+pub(super) fn pump(shared: &Arc<Shared>, session: AgentId) {
+    // Keeps the daemon up from before the turn that ended is counted out.
+    shared.update(|life| life.turns += 1);
+    let mut turns = shared.turns.lock().unwrap();
+    while turns.try_join_next().is_some() {}
+    let shared = shared.clone();
+    turns.spawn(async move {
+        if let Err(e) = advance(&shared, session).await {
+            eprintln!("sei: the queue of {session} did not go on: {}", e.message);
+        }
+        shared.queues.send_replace(());
+        shared.update(|life| life.turns -= 1);
+    });
+}
+
+/// The same for every Session with an input waiting, such as after a restart or a rollback.
+pub(super) async fn pump_all(shared: &Arc<Shared>) {
+    match shared.store.waiting().await {
+        Ok(sessions) => sessions.into_iter().for_each(|s| pump(shared, s)),
+        Err(e) => eprintln!("sei: waiting inputs were not read: {}", e.message),
+    }
+}
+
+async fn advance(shared: &Arc<Shared>, session: AgentId) -> Result<(), SeiError> {
+    loop {
+        // A turn in flight calls this again when it has ended.
+        if shared.life.lock().unwrap().stopping
+            || shared.live.lock().unwrap().contains_key(&session)
+        {
+            return Ok(());
+        }
+        let queue = shared.store.queue(session).await?;
+        let Some(next) = queue
+            .into_iter()
+            .find(|e| e.status == QueueItemStatus::Pending)
+        else {
+            return Ok(());
+        };
+        // Everything that can be refused is refused before the input counts as sent.
+        let ready = match ready(shared, session, &next).await {
+            Ok(ready) => ready,
+            Err(e) => {
+                shared.store.pause_queue(session).await?;
+                return Err(e);
+            }
+        };
+        // A rollback is changing the code; its end calls this again.
+        let Ok(hold) = shared.checkpoints.hold(ready.place.checkout) else {
+            return Ok(());
+        };
+        if let Some((session, prompt)) = shared.store.dispatch(next.queue_item_id).await? {
+            let turn = crate::live::Turn::new(session.session_id);
+            let launch = Launch {
+                session,
+                prompt,
+                hold,
+                gate: None,
+                place: ready.place,
+            };
+            start_turn(shared, launch, turn);
+            return Ok(());
+        }
+        // Recalled, moved, or its sender lost the right to send it: look at the queue again.
+        let after = shared.store.queue(session).await?;
+        let head = after.iter().find(|e| e.status == QueueItemStatus::Pending);
+        if head.is_some_and(|e| e.queue_item_id == next.queue_item_id) {
+            return Ok(());
+        }
+    }
+}
+
+/// Whether a queued input could run now, with nobody at a terminal.
+async fn ready(shared: &Shared, session: AgentId, entry: &QueueEntry) -> Result<Ready, SeiError> {
+    let summary = resolve(shared, &session.to_string()).await?;
+    let params = json!({ "pass_env": entry.pass_env, "background": true });
+    continuation(shared, summary, &params).await
+}
+
+pub(super) async fn send(
+    shared: &Arc<Shared>,
+    params: &Value,
+    key: Option<String>,
+    peer: u32,
+) -> Result<Value, SeiError> {
+    let invalid = |message| error(ErrorCode::InvalidParams, message);
+    let key = key.ok_or_else(|| invalid("agent.send needs an idempotency key"))?;
+    if !matches!(params["urgency"].as_str(), None | Some("queued")) {
+        return Err(invalid("only queued inputs can be sent"));
+    }
+    let content = params["content"].as_str().unwrap_or_default().trim();
+    let summary = resolve(shared, params["target"].as_str().unwrap_or_default()).await?;
+    let session = summary.session_id;
+    let mut asked = params.clone();
+    asked["background"] = json!(true);
+    let ready = continuation(shared, summary, &asked).await?;
+    // The waiting text is stored, so unlike a direct turn's prompt it is also sent redacted.
+    let stored = clean_prompt(content, &ready.redactor);
+    if stored.is_empty() {
+        return Err(invalid("the input is empty"));
+    }
+    let input = QueueInput {
+        idempotency_key: key,
+        session_id: session,
+        content: stored.clone(),
+        pass_env: ready.place.requested,
+        origin: InputOrigin::LocalUser(peer),
+    };
+    let entry = (shared.store.enqueue(&input).await).map_err(|e| match e.code {
+        ErrorCode::Conflict => error(ErrorCode::Conflict, CANNOT_CONTINUE),
+        _ => e,
+    })?;
+    remember(shared, params, session);
+    pump(shared, session);
+    let mut result = json!(entry);
+    result["redacted"] = json!(stored != content);
+    Ok(result)
+}
+
+/// One input by its ID, or everything that waits, runs or needs a review.
+pub(super) async fn list(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let session = session(shared, params).await?;
+    if params["queue_item_id"].is_null() {
+        return Ok(json!({ "session_id": session, "items": shared.store.queue(session).await? }));
+    }
+    Ok(json!(item(shared, params, Some(session)).await?))
+}
+
+/// Answer once the input's own turn is settled, or once it needs somebody. The Session need
+/// not be idle then. Giving up the wait changes nothing.
+pub(super) async fn wait(
+    stream: &mut UnixStream,
+    shared: &Shared,
+    id: String,
+    params: &Value,
+) -> bool {
+    let mut changed = shared.queues.subscribe();
+    let (read, mut write) = stream.split();
+    let settled = async {
+        let session = session(shared, params).await?;
+        loop {
+            changed.mark_unchanged();
+            let entry = item(shared, params, Some(session)).await?;
+            let waits = match entry.status {
+                QueueItemStatus::Pending => true,
+                QueueItemStatus::Dispatched => entry.outcome.is_none(),
+                _ => false,
+            };
+            if !waits {
+                return Ok(json!(entry));
+            }
+            let _ = changed.changed().await;
+        }
+    };
+    let result = tokio::select! {
+        result = settled => result,
+        () = closed(&read) => return false,
+    };
+    reply(&mut write, id, result).await.is_ok()
+}
+
+pub(super) async fn recall(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let entry = item(shared, params, None).await?;
+    let entry = shared.store.recall(entry.queue_item_id).await?;
+    shared.queues.send_replace(());
+    Ok(json!(entry))
+}
+
+pub(super) async fn reorder(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let entry = item(shared, params, None).await?;
+    let before = match (&params["before"], params["first"] == true) {
+        (Value::Null, false) => None,
+        (Value::Null, true) => shared
+            .store
+            .queue(entry.session_id)
+            .await?
+            .into_iter()
+            .map(|e| (e.queue_item_id, e.status))
+            .find(|(id, status)| {
+                *id != entry.queue_item_id && *status != QueueItemStatus::Dispatched
+            })
+            .map(|(id, _)| id),
+        (before, _) => Some(item_id(before)?),
+    };
+    let moved = shared.store.reorder(entry.queue_item_id, before).await;
+    moved.map(|e| json!(e)).map_err(|e| match e.code {
+        ErrorCode::Conflict => error(
+            ErrorCode::Conflict,
+            "only inputs of one Session that still wait can be moved",
+        ),
+        _ => e,
+    })
+}
+
+/// Let paused inputs go on, or take them all back with `discard`. `reviewed` names the input
+/// whose outcome was unknown and that the user has checked; nothing goes past it otherwise.
+pub(super) async fn resume(shared: &Arc<Shared>, params: &Value) -> Result<Value, SeiError> {
+    let session = session(shared, params).await?;
+    if !params["reviewed"].is_null() {
+        let found = item(
+            shared,
+            &json!({ "queue_item_id": params["reviewed"] }),
+            Some(session),
+        )
+        .await?;
+        (shared.store.review(found.queue_item_id).await).map_err(|e| match e.code {
+            ErrorCode::Conflict => error(
+                ErrorCode::Conflict,
+                "that input does not need a review: it waits, still runs, or its end is known",
+            ),
+            _ => e,
+        })?;
+    }
+    let waiting =
+        |e: &&QueueEntry| matches!(e.status, QueueItemStatus::Pending | QueueItemStatus::Paused);
+    let queue = shared.store.queue(session).await?;
+    if params["discard"] == true {
+        let mut recalled = Vec::new();
+        for entry in queue.iter().filter(waiting) {
+            recalled.push(shared.store.recall(entry.queue_item_id).await?);
+        }
+        shared.queues.send_replace(());
+        return Ok(json!({ "session_id": session, "recalled": recalled }));
+    }
+    // Say now what would only pause it again.
+    if let Some(first) = queue.iter().find(waiting) {
+        ready(shared, session, first).await?;
+    }
+    let items = (shared.store.resume_queue(session).await).map_err(|e| match e.code {
+        ErrorCode::Conflict => error(ErrorCode::Conflict, CANNOT_CONTINUE),
+        _ => e,
+    })?;
+    pump(shared, session);
+    Ok(json!({ "session_id": session, "items": items }))
+}
+
+async fn session(shared: &Shared, params: &Value) -> Result<AgentId, SeiError> {
+    let target = params["target"].as_str().unwrap_or_default();
+    Ok(resolve(shared, target).await?.session_id)
+}
+
+fn item_id(id: &Value) -> Result<QueueItemId, SeiError> {
+    id.as_str()
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| error(ErrorCode::InvalidParams, "a full queue item ID is required"))
+}
+
+async fn item(
+    shared: &Shared,
+    params: &Value,
+    of: Option<AgentId>,
+) -> Result<QueueEntry, SeiError> {
+    let found = shared
+        .store
+        .queue_item(item_id(&params["queue_item_id"])?)
+        .await;
+    let missing = || error(ErrorCode::InvalidParams, "no such input in this queue");
+    match found {
+        Ok(entry) if of.is_none_or(|of| entry.session_id == of) => Ok(entry),
+        Err(e) if e.code != ErrorCode::Conflict => Err(e),
+        _ => Err(missing()),
+    }
+}

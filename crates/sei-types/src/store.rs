@@ -126,10 +126,23 @@ pub struct DispatchTarget {
     pub task: Option<DispatchTask>,
 }
 
+/// Who queued an input, as the transport proved it. It is always stated: an input without an
+/// origin belongs to nobody and is never dispatched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum InputOrigin {
+    #[serde(rename = "origin_device")]
+    Device(crate::id::DeviceId),
+    /// The user the daemon runs as, from the peer check on its local socket.
+    #[serde(rename = "origin_local_uid")]
+    LocalUser(u32),
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct DispatchRequest {
     pub input_id: EventId,
-    pub origin_device: crate::id::DeviceId,
+    /// Written as the one field `origin_device` or `origin_local_uid`.
+    #[serde(flatten)]
+    pub origin: InputOrigin,
     pub target: DispatchTarget,
 }
 
@@ -733,6 +746,72 @@ pub trait SessionStore {
         session: &DelegatedSession,
         events: Vec<NewEvent>,
     ) -> StoreResult<()>;
+}
+
+/// One input to queue. `content` is stored and later sent exactly as it is here.
+#[derive(Clone, Debug)]
+pub struct QueueInput {
+    pub idempotency_key: String,
+    pub session_id: AgentId,
+    pub content: String,
+    /// Names of the variables its turn asks for. Their approval is checked when it is sent.
+    pub pass_env: Vec<String>,
+    pub origin: InputOrigin,
+}
+
+/// Where a queued input stands. Everything after `dispatched` is read from recorded evidence.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct QueueEntry {
+    pub queue_item_id: crate::id::QueueItemId,
+    pub session_id: AgentId,
+    pub position: i64,
+    pub status: crate::schema::QueueItemStatus,
+    /// Only while the input can still be recalled.
+    pub content: Option<String>,
+    pub pass_env: Vec<String>,
+    pub input_event_id: Option<EventId>,
+    pub physical_session_id: Option<PhysicalSessionId>,
+    /// Whether the harness acknowledged the input. `false` means there is no evidence of it.
+    pub confirmed: bool,
+    /// How its turn ended; `None` until it is settled.
+    pub outcome: Option<crate::event::Outcome>,
+    pub reason: Option<String>,
+    /// Its outcome is unknown and nobody has checked it. Nothing after it is sent.
+    pub needs_review: bool,
+}
+
+/// Inputs waiting for their turn. Each opens its own turn, in order.
+pub trait QueueStore {
+    /// Accept an input and its receipt in one transaction. The same key returns the same item.
+    /// It starts paused while the queue is paused or an earlier input needs a review.
+    async fn enqueue(&self, input: &QueueInput) -> StoreResult<QueueEntry>;
+    /// Inputs that are waiting, running or need a review, in order.
+    async fn queue(&self, session: AgentId) -> StoreResult<Vec<QueueEntry>>;
+    async fn queue_item(&self, item: crate::id::QueueItemId) -> StoreResult<QueueEntry>;
+    /// Withdraw an input that was not dispatched. A dispatched one is returned as it is.
+    async fn recall(&self, item: crate::id::QueueItemId) -> StoreResult<QueueEntry>;
+    /// Put a waiting input directly before another one, or last.
+    async fn reorder(
+        &self,
+        item: crate::id::QueueItemId,
+        before: Option<crate::id::QueueItemId>,
+    ) -> StoreResult<QueueEntry>;
+    /// Let the paused inputs wait for their turn again. Refused while one needs a review.
+    async fn resume_queue(&self, session: AgentId) -> StoreResult<Vec<QueueEntry>>;
+    /// Record that the user checked what became of an input whose outcome is unknown. It says
+    /// nothing about the outcome and never sends the input again.
+    async fn review(&self, item: crate::id::QueueItemId) -> StoreResult<QueueEntry>;
+    /// Keep the waiting inputs from being sent until the queue is resumed.
+    async fn pause_queue(&self, session: AgentId) -> StoreResult<()>;
+    /// Check the origin's current rights, then commit the input, its dispatch intent and a new
+    /// vendor session together. `None` when it is not the first waiting input or nothing may
+    /// be sent now. An input whose origin lost its rights is paused instead.
+    async fn dispatch(
+        &self,
+        item: crate::id::QueueItemId,
+    ) -> StoreResult<Option<(DelegatedSession, String)>>;
+    /// Sessions with an input waiting.
+    async fn waiting(&self) -> StoreResult<Vec<AgentId>>;
 }
 
 /// Workspaces and the checkouts they use.

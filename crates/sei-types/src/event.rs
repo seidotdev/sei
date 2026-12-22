@@ -166,7 +166,10 @@ impl ExecutionObservation {
         matches!(obs.subject, Subject::Turn)
             && matches!(obs.capture.source, Source::Host | Source::Verifier)
             && matches!(obs.phase, Phase::Settled | Phase::Reconciled)
-            && matches!(obs.outcome, Some(Outcome::Failed | Outcome::Cancelled))
+            && matches!(
+                obs.outcome,
+                Some(Outcome::Failed | Outcome::Cancelled | Outcome::Interrupted)
+            )
     }
 
     pub fn observation(&self) -> &Observation {

@@ -11,6 +11,7 @@ mod migrate;
 mod mirror;
 mod project;
 mod purge;
+mod queue;
 mod replay;
 mod retry;
 mod session;
@@ -66,6 +67,10 @@ pub enum StoreError {
     ProjectRemoved(String),
     #[error("archive the project's workspaces and stop its agents first: {0:?}")]
     ProjectInUse(Vec<String>),
+    #[error(
+        "earlier inputs of this Session wait or need a review; see them with `sei session queue list`"
+    )]
+    QueuePaused,
     #[error("this vendor session no longer holds the write; stop")]
     Fenced,
     #[error("invalid event record")]
@@ -101,6 +106,7 @@ impl StoreError {
             | Self::ProjectRemoved(_)
             | Self::ProjectInUse(_)
             | Self::Fenced => ErrorCode::Conflict,
+            Self::QueuePaused => ErrorCode::QueuePaused,
             Self::KeyConflict => ErrorCode::ConflictIdempotency,
             Self::NewerSchema => ErrorCode::SchemaReadOnly,
             Self::Unknown => ErrorCode::StorageOutcomeUnknown,

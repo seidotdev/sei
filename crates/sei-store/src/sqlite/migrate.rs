@@ -5,7 +5,7 @@ use std::{fs, path::Path};
 
 pub(super) const INITIAL: &str = include_str!("../../migrations/0001_initial.sql");
 const APPLICATION: i64 = 0x53454931;
-const DATABASE_VERSION: i64 = 5;
+const DATABASE_VERSION: i64 = 6;
 const RUN_ENGINE: &str = include_str!("../../migrations/0002_run_engine.sql");
 
 fn legacy_needs_batch_proof(db: &Connection, version: i64) -> Result<bool> {
@@ -38,6 +38,12 @@ fn legacy_needs_batch_proof(db: &Connection, version: i64) -> Result<bool> {
         "77c4b168bebc8859b888acfefff4644627f991509661001b4a0be71419c9b860"
         | "1c9b92878c54a29a2e1554337e98ca5dc231091a983efeff2cede12faab0e25b"
             if version == 4 =>
+        {
+            Ok(false)
+        }
+        "f6156f3fb3d932cb2b4b5071c386859b73239e2e6c9f7a81c985fcafee4e6780"
+        | "da88c1c1d6841b84f3c1b31916fa0a85f6d5d8120f84a229b4c79b147fba51e4"
+            if version == 5 =>
         {
             Ok(false)
         }
@@ -205,7 +211,10 @@ fn install_schema(db: &mut Connection, version: i64) -> Result<()> {
     if version < 4 {
         tx.execute_batch(include_str!("../../migrations/0003_session_seals.sql"))?;
     }
-    tx.execute_batch(include_str!("../../migrations/0004_governance_ledgers.sql"))?;
+    if version < 5 {
+        tx.execute_batch(include_str!("../../migrations/0004_governance_ledgers.sql"))?;
+    }
+    tx.execute_batch(include_str!("../../migrations/0005_queue_origin.sql"))?;
     if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err(StoreError::ForeignDatabase);
     }
@@ -299,6 +308,43 @@ mod tests {
     }
 
     #[test]
+    fn queued_inputs_from_before_origins_were_kept_belong_to_nobody() {
+        let legacy: String = INITIAL
+            .split_inclusive('\n')
+            .filter(|line| !line.contains("batch_request_sha256"))
+            .collect();
+        let proof = include_str!("../../migrations/0001_upgrade_batch_proof.sql");
+        for initial in [INITIAL.to_owned(), legacy + proof] {
+            let mut db = Connection::open_in_memory().unwrap();
+            for part in [
+                initial.as_str(),
+                RUN_ENGINE,
+                include_str!("../../migrations/0003_session_seals.sql"),
+                include_str!("../../migrations/0004_governance_ledgers.sql"),
+                include_str!("../../tests/fixtures/legacy_append.sql"),
+            ] {
+                db.execute_batch(part).unwrap();
+            }
+            db.execute(
+                "INSERT INTO agent_queue_items(id,agent_id,position,content,created_at,updated_at)
+                SELECT 'que_old',id,1,'old','now','now' FROM agents",
+                [],
+            )
+            .unwrap();
+            assert!(!legacy_needs_batch_proof(&db, 5).unwrap());
+            install_schema(&mut db, 5).unwrap();
+            let origin: (Option<String>, Option<u32>) = db
+                .query_row(
+                    "SELECT origin_device_id,origin_local_uid FROM agent_queue_items",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(origin, (None, None));
+        }
+    }
+
+    #[test]
     fn grant_upgrade_is_atomic_and_preserves_legacy_policy_bytes() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(INITIAL).unwrap();
@@ -329,7 +375,7 @@ mod tests {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            5
+            DATABASE_VERSION
         );
     }
 

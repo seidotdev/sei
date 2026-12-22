@@ -92,6 +92,11 @@ enum Command_ {
         #[arg(long)]
         follow: bool,
     },
+    /// Send inputs to a Session that already exists, and manage the ones that wait.
+    Session {
+        #[command(subcommand)]
+        action: Session,
+    },
     /// Search what was said in your Sessions and Bots.
     Diary {
         #[command(subcommand)]
@@ -157,6 +162,62 @@ enum Workspace {
     },
     /// Review and approve the repository configuration this workspace would run.
     ApproveHooks { workspace_id: String },
+}
+
+#[derive(Subcommand)]
+enum Session {
+    /// Queue an input. It opens its own turn once everything before it has ended. Prints the
+    /// ID to wait for it, move it or take it back.
+    Send {
+        /// Full Session ID or exact name.
+        target: String,
+        content: String,
+        #[arg(long = "pass-env", value_name = "NAME")]
+        pass_env: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// See and change what waits.
+    Queue {
+        #[command(subcommand)]
+        action: Queue,
+    },
+}
+
+#[derive(Subcommand)]
+enum Queue {
+    /// Show the inputs that wait, run or need a review, or one input by its ID.
+    List {
+        target: String,
+        #[arg(long, value_name = "QUEUE-ID")]
+        item: Option<String>,
+        /// Return once this input's own turn has ended, or once it needs you. Leaving with
+        /// Ctrl+C takes nothing back.
+        #[arg(long, requires = "item")]
+        wait: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take back an input that was not sent yet, and print its text.
+    Recall { item: String },
+    /// Put a waiting input before another one, or last.
+    Move {
+        item: String,
+        #[arg(long, value_name = "QUEUE-ID")]
+        before: Option<String>,
+    },
+    /// Put a waiting input first.
+    Jump { item: String },
+    /// Let paused inputs go on after a stop, a failure or a lost turn.
+    Resume {
+        target: String,
+        /// You checked what this input left behind; its outcome is unknown. It is not sent again.
+        #[arg(long, value_name = "QUEUE-ID")]
+        reviewed: Option<String>,
+        /// Take every waiting input back instead.
+        #[arg(long)]
+        discard: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -348,6 +409,7 @@ fn main() -> ExitCode {
             }
             Command_::Agents { json } => return agents(&home, json).await,
             Command_::Diary { action } => return diary(&home, action).await,
+            Command_::Session { action } => return session(&home, action).await,
             Command_::Attach { target } => return follow(&home, &target, true).await,
             Command_::Logs {
                 target,
@@ -582,6 +644,130 @@ async fn follow(home: &Path, target: &str, live: bool) -> Result<(), (u8, String
         .map_err(fail)?
         .expect("started");
     request::follow(&mut connection, target, live, &cwd).await
+}
+
+async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
+    let (method, params, key) = match action {
+        Session::Send {
+            target,
+            content,
+            pass_env,
+            json,
+        } => {
+            let params = json!({ "target": target, "content": content, "pass_env": pass_env,
+                "cwd": here().ok() });
+            let sent = (call(home, "agent.send", params, Some(new_key())).await).map_err(fail)?;
+            if json {
+                println!("{sent}");
+            } else {
+                println!("{}", sent["queue_item_id"].as_str().unwrap_or_default());
+            }
+            if sent["redacted"] == true {
+                eprintln!("a secret was removed from this input; the harness gets it without");
+            }
+            if sent["status"] == "paused" {
+                eprintln!(
+                    "the queue is paused; see `sei session queue list {}`",
+                    sent["session_id"].as_str().unwrap_or_default()
+                );
+            }
+            return Ok(());
+        }
+        Session::Queue { action } => match action {
+            Queue::List {
+                target,
+                item,
+                wait,
+                json,
+            } => {
+                let params = json!({ "target": target, "queue_item_id": item, "wait": wait });
+                let found = (call(home, "agent.queue_list", params, None).await).map_err(fail)?;
+                let one = std::slice::from_ref(&found);
+                let items = found["items"].as_array().map_or(one, Vec::as_slice);
+                if json {
+                    println!("{found}");
+                } else {
+                    items
+                        .iter()
+                        .for_each(|item| println!("{}", queue_line(item)));
+                }
+                return match wait {
+                    true => waited(&found),
+                    false => Ok(()),
+                };
+            }
+            Queue::Recall { item } => {
+                let params = json!({ "queue_item_id": item });
+                let entry = (call(home, "agent.queue_recall", params, None).await).map_err(fail)?;
+                if entry["status"] != "recalled" {
+                    return Err((1, format!("already sent: {}", queue_line(&entry))));
+                }
+                println!("{}", entry["content"].as_str().unwrap_or_default());
+                return Ok(());
+            }
+            Queue::Move { item, before } => (
+                "agent.queue_move",
+                json!({ "queue_item_id": item, "before": before }),
+                None,
+            ),
+            Queue::Jump { item } => (
+                "agent.queue_move",
+                json!({ "queue_item_id": item, "first": true }),
+                None,
+            ),
+            Queue::Resume {
+                target,
+                reviewed,
+                discard,
+            } => (
+                "agent.queue_resume",
+                json!({ "target": target, "reviewed": reviewed, "discard": discard }),
+                None,
+            ),
+        },
+    };
+    send(home, method, params, key).await.map_err(fail)
+}
+
+/// Whether the harness acknowledged an input and how its turn ended are separate facts.
+fn queue_line(item: &serde_json::Value) -> String {
+    let text = |key: &str| item[key].as_str().unwrap_or_default();
+    let state = match (text("status"), item["outcome"].as_str()) {
+        _ if item["needs_review"] == true => "needs review".to_owned(),
+        ("dispatched", None) => "running".to_owned(),
+        ("dispatched", Some(outcome)) => outcome.to_owned(),
+        (status, _) => status.to_owned(),
+    };
+    let received = match (text("status"), item["confirmed"] == true) {
+        ("dispatched", true) => "received",
+        ("dispatched", false) => "receipt unknown",
+        _ => "not sent",
+    };
+    let content: String = text("content").chars().take(60).collect();
+    let about = if content.is_empty() {
+        text("reason")
+    } else {
+        &content
+    };
+    format!(
+        "{}  {state:<12}  {received:<15}  {}",
+        text("queue_item_id"),
+        about.replace('\n', " ")
+    )
+}
+
+fn waited(item: &serde_json::Value) -> Result<(), (u8, String)> {
+    if item["outcome"] == "succeeded" {
+        return Ok(());
+    }
+    let next = if item["needs_review"] == true {
+        "; check what it did, then `sei session queue resume` with --reviewed"
+    } else if item["status"] == "paused" {
+        "; `sei session queue resume` lets it go on"
+    } else {
+        ""
+    };
+    Err((1, format!("{}{next}", queue_line(item))))
 }
 
 async fn stop_session(home: &Path, session_id: &str) -> Result<(), (u8, String)> {

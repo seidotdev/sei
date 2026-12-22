@@ -42,6 +42,28 @@ fn replayed(
     method: &str,
     digest: &str,
 ) -> Result<Option<DelegatedSession>> {
+    let Some(json) = prior_receipt(tx, caller_key, key, method, digest)? else {
+        return Ok(None);
+    };
+    let mut original: DelegatedSession =
+        serde_json::from_str(&json).map_err(|_| StoreError::Reconcile)?;
+    original.fresh = false;
+    original.status = tx.query_row(
+        "SELECT status FROM agents WHERE id=?",
+        [original.session_id.to_string()],
+        |r| r.get(0),
+    )?;
+    Ok(Some(original))
+}
+
+/// The response stored for a key that is still remembered.
+pub(super) fn prior_receipt(
+    tx: &Transaction<'_>,
+    caller_key: &str,
+    key: &str,
+    method: &str,
+    digest: &str,
+) -> Result<Option<String>> {
     let prior: Option<(String, String, Option<String>)> = tx
         .query_row(
             "SELECT method,payload_sha256,response_json FROM rpc_idempotency_receipts
@@ -56,32 +78,23 @@ fn replayed(
     if stored != method || hash != digest {
         return Err(StoreError::KeyConflict);
     }
-    let mut original: DelegatedSession =
-        serde_json::from_str(json.as_deref().ok_or(StoreError::Reconcile)?)
-            .map_err(|_| StoreError::Reconcile)?;
-    original.fresh = false;
-    original.status = tx.query_row(
-        "SELECT status FROM agents WHERE id=?",
-        [original.session_id.to_string()],
-        |r| r.get(0),
-    )?;
-    Ok(Some(original))
+    json.map(Some).ok_or(StoreError::Reconcile)
 }
 
-fn receipt(
+pub(super) fn receipt(
     tx: &Transaction<'_>,
     caller_key: &str,
     key: &str,
     method: &str,
     digest: &str,
-    turn: &DelegatedSession,
+    response: &impl serde::Serialize,
 ) -> Result<()> {
     tx.execute(
         "INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json,expires_at)
          VALUES('rpc',?,?,?,?,'completed',?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day'))
          ON CONFLICT(kind,caller_key,idempotency_key) DO UPDATE SET method=excluded.method,
            payload_sha256=excluded.payload_sha256,response_json=excluded.response_json,expires_at=excluded.expires_at",
-        (caller_key, key, method, digest, serde_json::to_string(turn)?),
+        (caller_key, key, method, digest, serde_json::to_string(response)?),
     )?;
     Ok(())
 }
@@ -221,59 +234,14 @@ fn resume(
     if let Some(original) = replayed(tx, &caller_key, &req.idempotency_key, RESUME, &digest)? {
         return Ok(original);
     }
-    // An idle Session whose latest vendor session closed with a thread continues it. Any other
-    // Session at rest needs a new one, and only when that was asked for.
-    let (workspace, coordinator, ordinal, thread, host): (String, String, i64, Option<String>, Option<String>) = tx
-        .query_row(
-            "SELECT a.workspace_id,a.parent_agent_id,p.ordinal,p.native_thread_id,p.host_id
-             FROM agents a JOIN physical_sessions p ON p.agent_id=a.id
-             JOIN workspaces w ON w.id=a.workspace_id AND w.archived_at IS NULL AND w.deleted_at IS NULL
-             WHERE a.id=? AND a.kind='session' AND a.status IN ('idle','error') AND a.deleted_at IS NULL
-               AND p.provider=? AND (a.status='idle' AND p.status='closed' AND p.native_thread_id IS NOT NULL)<>?
-               AND p.ordinal=(SELECT max(ordinal) FROM physical_sessions WHERE agent_id=a.id)",
-            (req.session_id.to_string(), &req.provider, req.rebuild),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .optional()?
-        .ok_or(StoreError::Conflict)?;
-    let physical: PhysicalSessionId = new_id("psn_");
-    tx.execute(
-        &format!("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,host_id,handoff_strategy,status,created_at,updated_at)
-         VALUES(?,?,?,?,?,?,'delivering',{NOW},{NOW})"),
-        (physical.to_string(), req.session_id.to_string(), ordinal + 1, &req.provider, host,
-         // Only how it was handed over: a copy of the text would outlive a purge.
-         req.rebuild.then_some("full_recent_budget")),
-    )?;
-    tx.execute(
-        &format!("UPDATE agents SET status='running',active_physical_session_id=?,updated_at={NOW} WHERE id=?"),
-        (physical.to_string(), req.session_id.to_string()),
-    )?;
-    let prompt_event_id = match &req.prompt {
-        Some(text) => Some(prompt(tx, req.session_id, physical, text, req.author)?),
-        None => None,
-    };
-    let thread = thread.filter(|_| !req.rebuild);
-    let last_turn_id = tx
-        .query_row(
-            "SELECT e.turn_id FROM timeline_events e JOIN physical_sessions p ON p.id=e.physical_session_id
-             WHERE p.agent_id=? AND p.provider=? AND p.native_thread_id=? AND e.kind='native.confirmed'
-             ORDER BY e.seq DESC LIMIT 1",
-            (req.session_id.to_string(), &req.provider, &thread),
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    let resumed = DelegatedSession {
-        session_id: req.session_id,
-        physical_session_id: physical,
-        coordinator_id: coordinator.parse().map_err(|_| StoreError::Reconcile)?,
-        workspace_id: workspace.parse().map_err(|_| StoreError::Reconcile)?,
-        fresh: true,
-        status: "running".into(),
-        prompt_event_id,
-        resume_thread_id: thread,
-        last_turn_id,
-    };
+    if req.author == ActorKind::User {
+        super::queue::check_bypass(tx, req.session_id, req.rebuild)?;
+    }
+    let mut resumed = reopen(tx, req.session_id, Some(&req.provider), req.rebuild)?;
+    if let Some(text) = &req.prompt {
+        let physical = resumed.physical_session_id;
+        resumed.prompt_event_id = Some(prompt(tx, req.session_id, physical, text, req.author)?);
+    }
     receipt(
         tx,
         &caller_key,
@@ -283,6 +251,69 @@ fn resume(
         &resumed,
     )?;
     Ok(resumed)
+}
+
+/// Open a new vendor session on a Session at rest and mark it running. Its input is still to
+/// be written.
+pub(super) fn reopen(
+    tx: &Transaction<'_>,
+    session: AgentId,
+    provider: Option<&str>,
+    rebuild: bool,
+) -> Result<DelegatedSession> {
+    // An idle Session whose latest vendor session closed with a thread continues it. Any other
+    // Session at rest needs a new one, and only when that was asked for.
+    type Last = (String, String, i64, Option<String>, Option<String>, String);
+    let (workspace, coordinator, ordinal, thread, host, provider): Last = tx
+        .query_row(
+            "SELECT a.workspace_id,a.parent_agent_id,p.ordinal,p.native_thread_id,p.host_id,p.provider
+             FROM agents a JOIN physical_sessions p ON p.agent_id=a.id
+             JOIN workspaces w ON w.id=a.workspace_id AND w.archived_at IS NULL AND w.deleted_at IS NULL
+             WHERE a.id=? AND a.kind='session' AND a.status IN ('idle','error') AND a.deleted_at IS NULL
+               AND p.provider=coalesce(?,p.provider) AND (a.status='idle' AND p.status='closed' AND p.native_thread_id IS NOT NULL)<>?
+               AND p.ordinal=(SELECT max(ordinal) FROM physical_sessions WHERE agent_id=a.id)",
+            (session.to_string(), provider, rebuild),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()?
+        .ok_or(StoreError::Conflict)?;
+    let physical: PhysicalSessionId = new_id("psn_");
+    tx.execute(
+        &format!("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,host_id,handoff_strategy,status,created_at,updated_at)
+         VALUES(?,?,?,?,?,?,'delivering',{NOW},{NOW})"),
+        (physical.to_string(), session.to_string(), ordinal + 1, &provider, host,
+         // Only how it was handed over: a copy of the text would outlive a purge.
+         rebuild.then_some("full_recent_budget")),
+    )?;
+    tx.execute(
+        &format!("UPDATE agents SET status='running',active_physical_session_id=?,updated_at={NOW} WHERE id=?"),
+        (physical.to_string(), session.to_string()),
+    )?;
+    let thread = thread.filter(|_| !rebuild);
+    // A queued turn has the host's ID; the vendor's is beside it when the thread kept the turn.
+    let last_turn_id = tx
+        .query_row(
+            "SELECT coalesce(e.raw_event_id,e.turn_id) FROM timeline_events e JOIN physical_sessions p ON p.id=e.physical_session_id
+             WHERE p.agent_id=? AND p.provider=? AND p.native_thread_id=? AND e.kind='native.confirmed'
+               AND (e.raw_event_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM timeline_events i
+                 WHERE i.segment_id=e.segment_id AND i.physical_session_id=p.id AND i.schema_version=3 AND i.kind='execution.observed'))
+             ORDER BY e.seq DESC LIMIT 1",
+            (session.to_string(), &provider, &thread),
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(DelegatedSession {
+        session_id: session,
+        physical_session_id: physical,
+        coordinator_id: coordinator.parse().map_err(|_| StoreError::Reconcile)?,
+        workspace_id: workspace.parse().map_err(|_| StoreError::Reconcile)?,
+        fresh: true,
+        status: "running".into(),
+        prompt_event_id: None,
+        resume_thread_id: thread,
+        last_turn_id,
+    })
 }
 
 fn list(db: &rusqlite::Connection) -> Result<Vec<SessionSummary>> {
@@ -384,14 +415,30 @@ fn finish(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
+    // A queued input was dispatched under an intent and the host's own turn ID.
+    let queued: Option<(String, String)> = tx
+        .query_row(
+            "SELECT id,turn_id FROM timeline_events
+             WHERE physical_session_id=? AND kind='execution.observed' AND schema_version=3",
+            [physical.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let turn_id = match &queued {
+        Some((_, turn)) => Some(turn.clone()),
+        None => end.turn_id.clone(),
+    };
+    let unsent = end.outcome == Outcome::NotRun;
     let fact = NewEvent {
         id: new_id("evt_"),
         channel: DiaryChannel::Cli,
         subagent_key: None,
         acts_for_role: TrustRole::Owner,
-        turn_id: end.turn_id.clone(),
+        turn_id: turn_id.clone(),
         // The settlement answers the input this vendor session was given.
-        causation_event_id: input.as_ref().and_then(|(id, ..)| id.parse().ok()),
+        causation_event_id: (queued.as_ref().map(|(id, _)| id))
+            .or(input.as_ref().map(|(id, ..)| id))
+            .and_then(|id| id.parse().ok()),
         trace_id: None,
         physical_session_id: Some(physical),
         raw_event_id: None,
@@ -402,6 +449,9 @@ fn finish(
                 subject: Subject::Turn,
                 phase: if lost {
                     Phase::ObservationLost
+                } else if unsent && queued.is_some() {
+                    // The host never sent the input, which leaves nothing to check.
+                    Phase::Reconciled
                 } else {
                     Phase::Settled
                 },
@@ -458,17 +508,30 @@ fn finish(
         });
     }
     let at = head(tx, session)?;
-    if let (Outcome::Succeeded, Some(turn), Some((_, segment, from))) =
-        (end.outcome, &end.turn_id, input)
-        && segment == at.head_segment_id
-    {
-        // First, so that the settlement stays the last word on the turn.
-        facts.splice(..0, confirmed(tx, physical, turn, &at, from)?);
+    if let (Some(vendor), Some((_, segment, from))) = (&end.turn_id, input) {
+        let kept = end.outcome == Outcome::Succeeded;
+        let held_to = match &queued {
+            _ if kept => (segment == at.head_segment_id).then_some(at.stream_seq),
+            // It took the input into a turn. How much of the rest it kept is unknown.
+            Some(_) if !lost && !unsent => Some(from),
+            _ => None,
+        };
+        if let Some(to) = held_to {
+            let turn = queued.as_ref().map_or(vendor, |(_, turn)| turn);
+            let mut seen = confirmed(tx, physical, turn, (from, to), segment)?;
+            if let (true, Some(seen), Some(_)) = (kept, &mut seen, &queued) {
+                seen.raw_event_id = Some(vendor.clone());
+            }
+            // First, so that the settlement stays the last word on the turn.
+            facts.splice(..0, seen);
+        }
     }
     append(tx, at, facts)?;
+    if end.outcome != Outcome::Succeeded {
+        super::queue::pause(tx, session)?;
+    }
     // A cancelled or interrupted vendor thread can still be resumed, and so can one a prompt
     // never reached unless the vendor said it is gone. A lost or failed one cannot.
-    let unsent = end.outcome == Outcome::NotRun;
     let resumable = matches!(
         end.outcome,
         Outcome::Succeeded | Outcome::Cancelled | Outcome::Interrupted
@@ -492,23 +555,23 @@ fn finish(
     Ok(())
 }
 
-/// What the vendor's thread holds word for word now that it confirmed the end of `turn`: the
-/// input and everything after it, but nothing from before a compaction on the way.
+/// What the vendor's thread holds word for word now that it confirmed `turn`: the positions
+/// given, but nothing from before a compaction on the way.
 fn confirmed(
     tx: &Transaction<'_>,
     physical: PhysicalSessionId,
     turn: &str,
-    at: &ExpectedHead,
-    input: i64,
+    (input, to): (i64, i64),
+    segment: i64,
 ) -> Result<Option<NewEvent>> {
     let compacted: Option<i64> = tx.query_row(
         "SELECT max(batch_end_stream_seq) FROM timeline_events
          WHERE physical_session_id=? AND segment_id=? AND kind='compaction'",
-        (physical.to_string(), at.head_segment_id),
+        (physical.to_string(), segment),
         |r| r.get(0),
     )?;
     let from = compacted.map_or(input, |end| input.max(end + 1));
-    if from > at.stream_seq {
+    if from > to {
         return Ok(None);
     }
     Ok(Some(NewEvent {
@@ -525,8 +588,8 @@ fn confirmed(
         is_state_block: false,
         content: serde_json::from_value(json!({ "kind": "native.confirmed", "payload_json": {
             "evidence": "turn_ack",
-            "ranges": [{ "segment_id": at.head_segment_id, "from_stream_seq": from,
-                         "to_stream_seq": at.stream_seq, "mode": "native" }] } }))?,
+            "ranges": [{ "segment_id": segment, "from_stream_seq": from,
+                         "to_stream_seq": to, "mode": "native" }] } }))?,
         occurred_at: jiff::Timestamp::now().to_string(),
     }))
 }

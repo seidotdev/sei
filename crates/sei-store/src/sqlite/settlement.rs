@@ -88,7 +88,7 @@ fn current_target(
           AND i.kind='execution.observed' AND i.schema_version IN (3,5) AND i.codec=0 AND i.actor_kind='system'
           AND NOT EXISTS(SELECT 1 FROM timeline_events n WHERE n.segment_id=i.segment_id AND n.stream_seq>i.stream_seq
               AND n.causation_event_id=i.causation_event_id AND n.schema_version=5 AND n.kind='execution.observed')
-          AND i.channel=? AND a.active_physical_session_id=p.id AND p.agent_id=a.id AND p.status='active'",
+          AND i.channel=? AND a.active_physical_session_id=p.id AND p.agent_id=a.id AND p.status IN ('active','delivering')",
         params![cause,agent,op.expected.head_segment_id,event.physical_session_id.map(|p|p.to_string()),event.turn_id,
             serde_json::to_value(event.channel)?.as_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?.ok_or(StoreError::Conflict)?;
     let (target, input_id) = super::retry::attempt_target(version, &json, &hash, &cause)?;

@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{AgentId, GateId, ProjectId, SpaceId},
     schema::{ActorKind, DeviceGrant, GrantTarget, Permission, TrustRole},
-    store::{OperationKind, StorageWrite, StoreCaller},
+    store::{InputOrigin, OperationKind, StorageWrite, StoreCaller},
 };
 
 pub(super) struct Authority<'a> {
@@ -224,6 +224,33 @@ pub(super) fn device_authority<'a>(
     authority(tx, grants)
 }
 
+/// Check that `origin` may give `agent` an input now. Returns the member a device belongs to.
+pub(super) fn input_origin(
+    tx: &Transaction<'_>,
+    agent: AgentId,
+    origin: InputOrigin,
+) -> Result<Option<String>> {
+    match origin {
+        // The socket's peer check proved this UID. A copied Space may hold another user's.
+        #[cfg(unix)]
+        InputOrigin::LocalUser(uid) if uid == nix::unistd::geteuid().as_raw() => Ok(None),
+        InputOrigin::LocalUser(_) => Err(StoreError::Forbidden),
+        InputOrigin::Device(id) => {
+            let member: String = tx
+                .query_row(
+                    "SELECT member_id FROM paired_devices WHERE id=?",
+                    [id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(StoreError::Forbidden)?;
+            device_authority(tx, id, &member)?
+                .require(Permission::WorkspaceWrite, GrantTarget::Agent(agent))?;
+            Ok(Some(member))
+        }
+    }
+}
+
 pub(super) fn read_diary_policy(
     db: &Transaction<'_>,
     caller: &StoreCaller,
@@ -264,13 +291,30 @@ pub(super) fn authorize(
         };
         if let Some((op, req)) = dispatch {
             let agent = op.expected.agent_id;
+            let device = match req.origin {
+                InputOrigin::Device(device) => device,
+                InputOrigin::LocalUser(uid) => {
+                    input_origin(tx, agent, req.origin)?;
+                    let queued: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agent_queue_items WHERE id=? AND agent_id=? AND origin_local_uid=?
+                           AND origin_device_id IS NULL AND sender_ref IS NULL AND target_task_id IS NULL)",
+                        (req.target.queue_item_id.to_string(), agent.to_string(), uid),
+                        |r| r.get(0),
+                    )?;
+                    // shortcut: local inputs carry no Task yet; check its project here once they do.
+                    if !queued || req.target.task.is_some() {
+                        return Err(StoreError::Forbidden);
+                    }
+                    return Ok("host".into());
+                }
+            };
             let member: String = tx.query_row(
                 "SELECT d.member_id FROM agent_queue_items q JOIN paired_devices d ON d.id=q.origin_device_id
                  WHERE q.id=? AND q.agent_id=? AND d.id=? AND q.target_task_id IS ?
                    AND (q.sender_ref IS NULL OR q.sender_ref=d.member_id)",
-                (req.target.queue_item_id.to_string(),agent.to_string(),req.origin_device.to_string(),
+                (req.target.queue_item_id.to_string(),agent.to_string(),device.to_string(),
                     req.target.task.as_ref().map(|t|t.task_id.to_string())), |r|r.get(0)).optional()?.ok_or(StoreError::Forbidden)?;
-            let auth = device_authority(tx, req.origin_device, &member)?;
+            let auth = device_authority(tx, device, &member)?;
             auth.require(Permission::WorkspaceWrite, GrantTarget::Agent(agent))?;
             if let Some(task) = &req.target.task {
                 let project = auth.agent_project(agent)?;

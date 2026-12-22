@@ -240,3 +240,332 @@ fn a_turn_left_running_by_a_stopped_daemon_is_settled_as_lost_once() {
         .unwrap();
     assert_eq!(kept, 1);
 }
+
+mod queue {
+    use super::*;
+    use sei_store::QueueStore;
+    use sei_types::{
+        id::QueueItemId,
+        schema::QueueItemStatus::{self, *},
+        store::{InputOrigin, QueueInput},
+    };
+
+    fn me() -> InputOrigin {
+        InputOrigin::LocalUser(nix::unistd::geteuid().as_raw())
+    }
+
+    fn input(session: &DelegatedSession, key: &str, text: &str, origin: InputOrigin) -> QueueInput {
+        QueueInput {
+            idempotency_key: key.into(),
+            session_id: session.session_id,
+            content: text.into(),
+            pass_env: Vec::new(),
+            origin,
+        }
+    }
+
+    fn send(pool: &StorePool, session: &DelegatedSession, key: &str, text: &str) -> QueueItemId {
+        let entry = block_on(pool.enqueue(&input(session, key, text, me()))).unwrap();
+        entry.queue_item_id
+    }
+
+    fn end(pool: &StorePool, session: &DelegatedSession, outcome: Outcome, turn: Option<&str>) {
+        let end = TurnSettlement {
+            outcome,
+            reason: "test".into(),
+            native_thread_id: Some("t1".into()),
+            turn_id: turn.map(str::to_owned),
+            verification: None,
+        };
+        block_on(pool.finish_session(session, end)).unwrap();
+    }
+
+    fn next(pool: &StorePool, session: &DelegatedSession) -> Option<(DelegatedSession, String)> {
+        // As the daemon does: a refused input is paused, and the one behind it is tried.
+        loop {
+            let waiting = block_on(pool.queue(session.session_id)).unwrap();
+            let first = (waiting.iter()).find(|e| e.status == QueueItemStatus::Pending)?;
+            let sent = block_on(pool.dispatch(first.queue_item_id)).unwrap();
+            if sent.is_some() || status(pool, first.queue_item_id) == QueueItemStatus::Pending {
+                return sent;
+            }
+        }
+    }
+
+    fn status(pool: &StorePool, item: QueueItemId) -> QueueItemStatus {
+        block_on(pool.queue_item(item)).unwrap().status
+    }
+
+    #[test]
+    fn the_same_text_twice_is_two_turns_sent_in_the_chosen_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, first) = open(&dir.path().join("space"));
+        let a = send(&pool, &first, "a", "again");
+        let b = send(&pool, &first, "b", "again");
+        let c = send(&pool, &first, "c", "other");
+        assert_ne!(a, b);
+        assert_eq!(
+            send(&pool, &first, "a", "again"),
+            a,
+            "a retry is the same input"
+        );
+        let changed = block_on(pool.enqueue(&input(&first, "a", "changed", me()))).unwrap_err();
+        assert_eq!(changed.code, ErrorCode::ConflictIdempotency);
+        assert!(next(&pool, &first).is_none(), "the Session is busy");
+
+        block_on(pool.reorder(c, Some(a))).unwrap();
+        let recalled = block_on(pool.recall(a)).unwrap();
+        assert_eq!(
+            (recalled.status, recalled.content.as_deref()),
+            (Recalled, Some("again"))
+        );
+        end(&pool, &first, Outcome::Succeeded, Some("u1"));
+
+        let (turn, text) = next(&pool, &first).unwrap();
+        assert_eq!(text, "other");
+        assert_eq!(turn.resume_thread_id.as_deref(), Some("t1"));
+        assert_eq!(turn.last_turn_id.as_deref(), Some("u1"));
+        assert!(next(&pool, &first).is_none(), "one at a time");
+        let late = block_on(pool.recall(c)).unwrap();
+        assert_eq!(late.status, Dispatched, "a sent input cannot be recalled");
+        assert_eq!(late.physical_session_id, Some(turn.physical_session_id));
+        assert_eq!((late.outcome, late.confirmed), (None, false));
+        end(&pool, &turn, Outcome::Succeeded, Some("u2"));
+        let done = block_on(pool.queue_item(c)).unwrap();
+        assert_eq!(
+            (done.outcome, done.confirmed),
+            (Some(Outcome::Succeeded), true)
+        );
+
+        let (turn, _) = next(&pool, &first).unwrap();
+        // The vendor's own turn ID is what its thread is checked against, not the host's.
+        assert_eq!(turn.last_turn_id.as_deref(), Some("u2"));
+        assert_eq!(
+            block_on(pool.queue_item(b)).unwrap().input_event_id,
+            turn.prompt_event_id
+        );
+        // Nothing jumps the queue through the direct way either.
+        let direct = |rebuild| {
+            block_on(pool.resume_session(
+                &StoreCaller::Host,
+                &sei_types::store::SessionResumption {
+                    idempotency_key: "direct".into(),
+                    session_id: first.session_id,
+                    provider: "codex".into(),
+                    prompt: Some("me first".into()),
+                    author: ActorKind::User,
+                    rebuild,
+                },
+            ))
+        };
+        send(&pool, &first, "d", "last");
+        end(&pool, &turn, Outcome::Succeeded, Some("u3"));
+        assert_eq!(direct(false).unwrap_err().code, ErrorCode::QueuePaused);
+    }
+
+    #[test]
+    fn failed_or_aborted_turn_auto_pauses_queue_until_explicit_resume() {
+        for outcome in [Outcome::Failed, Outcome::Cancelled, Outcome::Interrupted] {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, first) = open(&dir.path().join("space"));
+            send(&pool, &first, "a", "a");
+            let b = send(&pool, &first, "b", "b");
+            end(&pool, &first, Outcome::Succeeded, Some("u1"));
+            let (turn, _) = next(&pool, &first).unwrap();
+            end(&pool, &turn, outcome, Some("u2"));
+            assert_eq!(status(&pool, b), Paused);
+            assert!(!block_on(pool.queue(first.session_id)).unwrap()[0].needs_review);
+            if outcome == Outcome::Failed {
+                // Its thread cannot go on, so nothing can wait for it.
+                let waits = input(&first, "c", "c", me());
+                assert_eq!(
+                    block_on(pool.enqueue(&waits)).unwrap_err().code,
+                    ErrorCode::Conflict
+                );
+                assert!(block_on(pool.resume_queue(first.session_id)).is_err());
+                continue;
+            }
+            let c = send(&pool, &first, "c", "c");
+            assert_eq!(
+                status(&pool, c),
+                Paused,
+                "a new input waits behind the paused ones"
+            );
+            assert!(next(&pool, &first).is_none());
+            assert_eq!(
+                block_on(pool.resume_queue(first.session_id)).unwrap().len(),
+                2
+            );
+            let (turn, text) = next(&pool, &first).unwrap();
+            assert_eq!(text, "b");
+            // Its thread may not have kept the aborted turn.
+            assert_eq!(turn.last_turn_id.as_deref(), Some("u1"));
+        }
+    }
+
+    #[test]
+    fn a_lost_input_blocks_the_queue_until_it_is_reviewed_and_is_never_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let space = dir.path().join("space");
+        let (pool, first) = open(&space);
+        let a = send(&pool, &first, "a", "a");
+        let b = send(&pool, &first, "b", "b");
+        end(&pool, &first, Outcome::Succeeded, Some("u1"));
+        next(&pool, &first).unwrap();
+        // The daemon dies during the turn.
+        drop(pool);
+        let pool = StorePool::open(&space).unwrap();
+        block_on(pool.reconcile_sessions()).unwrap();
+        let lost = block_on(pool.queue_item(a)).unwrap();
+        assert!(lost.needs_review);
+        assert_eq!(
+            (lost.outcome, lost.confirmed),
+            (Some(Outcome::Unknown), false)
+        );
+        assert_eq!(status(&pool, b), Paused);
+        let resume = || block_on(pool.resume_queue(first.session_id));
+        assert_eq!(resume().unwrap_err().code, ErrorCode::QueuePaused);
+        assert_eq!(send(&pool, &first, "a", "a"), a, "a retry sends nothing");
+        assert!(
+            block_on(pool.review(b)).is_err(),
+            "only a lost input is reviewed"
+        );
+        let rebuild = |key: &str| {
+            block_on(pool.resume_session(
+                &StoreCaller::Host,
+                &sei_types::store::SessionResumption {
+                    idempotency_key: key.into(),
+                    session_id: first.session_id,
+                    provider: "codex".into(),
+                    prompt: Some("go on".into()),
+                    author: ActorKind::User,
+                    rebuild: true,
+                },
+            ))
+        };
+        assert_eq!(rebuild("r1").unwrap_err().code, ErrorCode::QueuePaused);
+
+        let reviewed = block_on(pool.review(a)).unwrap();
+        assert!(!reviewed.needs_review);
+        assert_eq!(
+            reviewed.outcome,
+            Some(Outcome::Unknown),
+            "a review is no evidence"
+        );
+        assert!(block_on(pool.review(a)).is_err());
+        let turn = rebuild("r2").unwrap();
+        end(&pool, &turn, Outcome::Succeeded, Some("v1"));
+        assert!(next(&pool, &first).is_none(), "still paused");
+        assert_eq!(resume().unwrap().len(), 1);
+        assert_eq!(next(&pool, &first).unwrap().1, "b");
+    }
+
+    #[test]
+    fn an_input_that_was_never_sent_pauses_the_rest_but_needs_no_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, first) = open(&dir.path().join("space"));
+        let a = send(&pool, &first, "a", "a");
+        send(&pool, &first, "b", "b");
+        end(&pool, &first, Outcome::Succeeded, Some("u1"));
+        let (turn, _) = next(&pool, &first).unwrap();
+        end(&pool, &turn, Outcome::NotRun, None);
+        let a = block_on(pool.queue_item(a)).unwrap();
+        assert_eq!((a.outcome, a.needs_review), (Some(Outcome::NotRun), false));
+        assert!(next(&pool, &first).is_none());
+        block_on(pool.resume_queue(first.session_id)).unwrap();
+        assert_eq!(next(&pool, &first).unwrap().1, "b");
+    }
+
+    #[test]
+    fn rights_are_checked_again_when_an_input_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let space = dir.path().join("space");
+        let (pool, first) = open(&space);
+        const DEVICE: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let device = InputOrigin::Device(DEVICE.parse().unwrap());
+        let edit = |sql: &str| {
+            let db = Connection::open(space.join("sei.db")).unwrap();
+            db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            db.execute_batch(sql).unwrap();
+        };
+        let other = InputOrigin::LocalUser(nix::unistd::geteuid().as_raw() + 1);
+        for unknown in [device, other] {
+            let err = block_on(pool.enqueue(&input(&first, "x", "x", unknown))).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ScopeForbidden);
+        }
+        let grants =
+            json!([{ "permission": "workspace.write", "target": { "agent": first.session_id } }]);
+        edit(&format!("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+            SELECT '{DEVICE}',id,'owner','d','cli','key','owner','{grants}','local_approval','now' FROM hosts"));
+        let remote = |key: &str| {
+            block_on(pool.enqueue(&input(&first, key, key, device)))
+                .unwrap()
+                .queue_item_id
+        };
+        let (scoped, deleted, both) = (remote("scoped"), remote("deleted"), remote("both"));
+        let mine = send(&pool, &first, "mine", "mine");
+        end(&pool, &first, Outcome::Succeeded, Some("u1"));
+        // Deleting a device clears its reference. What is left must not pass for the local user.
+        edit(&format!(
+            "PRAGMA foreign_keys=ON; UPDATE paired_devices SET scopes_json='[]';
+             UPDATE agent_queue_items SET origin_device_id=NULL WHERE id='{deleted}'"
+        ));
+        let db = Connection::open(space.join("sei.db")).unwrap();
+        let mixed = db.execute(
+            "UPDATE agent_queue_items SET origin_local_uid=1 WHERE id=?",
+            [both.to_string()],
+        );
+        assert!(mixed.is_err(), "an input has one origin");
+        drop(db);
+        let (_, text) = next(&pool, &first).unwrap();
+        assert_eq!(text, "mine");
+        for item in [scoped, deleted, both] {
+            assert_eq!(status(&pool, item), Paused);
+        }
+        assert_eq!(status(&pool, mine), Dispatched);
+    }
+
+    #[test]
+    fn a_recall_racing_the_dispatch_has_one_winner() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, first) = open(&dir.path().join("space"));
+            let a = send(&pool, &first, "a", "a");
+            end(&pool, &first, Outcome::Succeeded, Some("u1"));
+            let other = pool.clone();
+            let recall = std::thread::spawn(move || block_on(other.recall(a)).unwrap());
+            let sent = next(&pool, &first).is_some();
+            let recalled = recall.join().unwrap().status == Recalled;
+            assert!(sent != recalled, "sent: {sent}, recalled: {recalled}");
+        }
+    }
+
+    #[test]
+    fn a_device_origin_is_written_as_before_and_a_local_one_never_looks_like_an_omission() {
+        let request = |origin| {
+            serde_json::to_value(sei_types::store::DispatchRequest {
+                input_id: E1.parse().unwrap(),
+                origin,
+                target: sei_types::store::DispatchTarget {
+                    queue_item_id: "que_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+                    physical_session_id: "psn_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+                    turn_id: "t".into(),
+                    space_generation: std::num::NonZeroU64::MIN,
+                    task: None,
+                },
+            })
+            .unwrap()
+        };
+        let mut expected = json!({
+            "input_id": E1, "origin_device": "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "target": { "queue_item_id": "que_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "physical_session_id": "psn_01ARZ3NDEKTSV4RRFFQ69G5FAV", "turn_id": "t",
+                "space_generation": 1, "task": null },
+        });
+        let device = InputOrigin::Device("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap());
+        assert_eq!(request(device), expected);
+        expected.as_object_mut().unwrap().remove("origin_device");
+        expected["origin_local_uid"] = json!(501);
+        assert_eq!(request(InputOrigin::LocalUser(501)), expected);
+    }
+}

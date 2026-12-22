@@ -448,7 +448,7 @@ fn upgrading_a_populated_run_database_installs_seals_and_effect_constraints() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            5
+            6
         );
         assert_eq!(
             db.query_row("SELECT count(*) FROM session_seals", [], |r| r

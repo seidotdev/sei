@@ -809,6 +809,8 @@ pub struct QueueItem {
     pub sender_ref: Option<String>,
     pub input_event_id: Option<EventId>,
     pub origin_device_id: Option<DeviceId>,
+    pub origin_local_uid: Option<u32>,
+    pub pass_env_json: Option<Value>,
     pub content: Option<String>,
     pub target_task_id: Option<WorkItemId>,
     pub model_config_json: Option<Value>,

@@ -24,11 +24,11 @@ zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-nix = { version = "0.31", features = ["fs", "mount"] }
+nix = { version = "0.31", features = ["fs", "mount", "user"] }
 
 [dev-dependencies]
 rusqlite = { version = "0.41.1", features = ["hooks"] }
 futures-lite = "2"
 
 [target.'cfg(unix)'.dev-dependencies]
-nix = { version = "0.31", features = ["resource"] }
+nix = { version = "0.31", features = ["resource", "user"] }

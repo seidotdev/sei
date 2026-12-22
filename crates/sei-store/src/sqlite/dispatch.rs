@@ -60,10 +60,14 @@ pub(super) fn record(
     let row = tx.query_row("SELECT q.content FROM agent_queue_items q
         JOIN agents a ON a.id=q.agent_id JOIN physical_sessions p ON p.id=a.active_physical_session_id AND p.agent_id=a.id
         JOIN space_state s ON s.singleton=1
-        WHERE q.id=?1 AND q.agent_id=?2 AND p.id=?3 AND p.status='active'
-          AND (p.native_session_id IS NOT NULL OR p.native_thread_id IS NOT NULL)
-          AND a.status='idle' AND s.space_generation=?4 AND s.estop_at IS NULL AND s.transfer_state='normal'
-          AND (a.kind='session')=?5 AND q.status='pending' AND q.input_event_id IS NULL AND q.content IS NOT NULL
+        WHERE q.id=?1 AND q.agent_id=?2 AND p.id=?3
+          AND ((p.status='active' AND (p.native_session_id IS NOT NULL OR p.native_thread_id IS NOT NULL)
+                AND a.status='idle' AND (a.kind='session')=?5)
+            -- Or a delegated Session without a Task, opened for this one input just now.
+            OR (p.status='delivering' AND a.status='running' AND a.kind='session' AND NOT ?5
+                AND NOT EXISTS (SELECT 1 FROM work_items w WHERE w.active_agent_id=a.id)
+                AND NOT EXISTS (SELECT 1 FROM timeline_events old WHERE old.physical_session_id=p.id)))
+          AND s.space_generation=?4 AND s.estop_at IS NULL AND s.transfer_state='normal' AND q.status='pending' AND q.input_event_id IS NULL AND q.content IS NOT NULL
           AND length(CAST(q.content AS BLOB))<=?7 AND q.channel=?6 AND q.model_config_json IS NULL AND q.provider_switch_json IS NULL
           AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.status='pending' AND (g.agent_id=q.agent_id OR g.work_item_id=q.target_task_id))
           AND NOT EXISTS (SELECT 1 FROM rpc_idempotency_receipts WHERE kind='purge_outbox' AND state='pending')
@@ -186,7 +190,9 @@ macro_rules! latest_attempt {
          AND next.actor_kind='system' AND next.subagent_key IS NULL AND next.causation_event_id=e.id"
     };
 }
-pub(super) const UNCONFIRMED_INPUT: &str = concat!("e.kind='message.user' AND EXISTS (
+macro_rules! unconfirmed {
+    () => {
+        concat!("e.kind='message.user' AND EXISTS (
     SELECT 1 FROM timeline_events first WHERE first.segment_id=e.segment_id AND first.stream_seq=e.batch_end_stream_seq
       AND first.kind='execution.observed' AND first.schema_version=3 AND first.causation_event_id=e.id) AND EXISTS (
     SELECT 1 FROM timeline_events intent WHERE intent.id=(",latest_attempt!(),")
@@ -195,7 +201,10 @@ pub(super) const UNCONFIRMED_INPUT: &str = concat!("e.kind='message.user' AND EX
           AND c.subagent_key IS NULL AND c.actor_kind='system' AND c.schema_version=1 AND c.codec=0
           AND ((intent.schema_version=3 AND c.causation_event_id IS NULL) OR c.causation_event_id=intent.id)
           AND c.agent_id=intent.agent_id AND c.seq>intent.seq AND c.turn_id=intent.turn_id
-          AND sei_confirms_input(c.payload_json,c.content_sha256,e.segment_id,e.stream_seq))))");
+          AND sei_confirms_input(c.payload_json,c.content_sha256,e.segment_id,e.stream_seq))))")
+    };
+}
+pub(super) const UNCONFIRMED_INPUT: &str = unconfirmed!();
 
 pub(super) fn register_confirmation_check(db: &rusqlite::Connection) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
@@ -283,6 +292,34 @@ pub(super) fn register_confirmation_check(db: &rusqlite::Connection) -> Result<(
         },
     )?;
     db.create_scalar_function(
+        "sei_resolved_turn",
+        2,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_DIRECTONLY,
+        |ctx| {
+            use sei_types::event::{ExecutionObservation, Outcome, Phase, Source, Subject};
+            let json: String = ctx.get(0)?;
+            let hash: String = ctx.get(1)?;
+            let Ok(payload) = serde_json::from_str::<serde_json::Value>(&json) else {
+                return Ok(false);
+            };
+            if canonical_content_sha256(&payload).ok().as_ref() != Some(&hash) {
+                return Ok(false);
+            }
+            Ok(
+                serde_json::from_value::<ExecutionObservation>(payload).is_ok_and(|o| {
+                    let obs = o.observation();
+                    matches!(obs.subject, Subject::Turn)
+                        && matches!(obs.capture.source, Source::Host | Source::Verifier)
+                        && (obs.phase == Phase::Reconciled
+                            || (obs.phase == Phase::Settled
+                                && obs.outcome == Some(Outcome::Succeeded)))
+                }),
+            )
+        },
+    )?;
+    db.create_scalar_function(
         "sei_verified_pause",
         6,
         FunctionFlags::SQLITE_UTF8
@@ -306,12 +343,22 @@ pub(super) fn register_confirmation_check(db: &rusqlite::Connection) -> Result<(
     Ok(())
 }
 
+// The host saw the turn succeed, or someone checked what became of it.
+const RESOLVED: &str = concat!(
+    "EXISTS (SELECT 1 FROM timeline_events s WHERE s.segment_id=e.segment_id
+    AND s.stream_seq>e.batch_end_stream_seq AND s.causation_event_id=(",
+    latest_attempt!(),
+    ")
+    AND s.kind='execution.observed' AND s.schema_version=1 AND s.codec=0 AND s.actor_kind='system'
+    AND s.subagent_key IS NULL AND sei_resolved_turn(s.payload_json,s.content_sha256))"
+);
+
 fn unconfirmed_queue(scope: &str) -> String {
     format!("EXISTS(SELECT 1 FROM agent_queue_items q LEFT JOIN timeline_events e ON e.id=q.input_event_id
         WHERE {scope} AND q.status='dispatched' AND q.input_event_id IS NOT NULL
           AND (e.id IS NULL OR NOT EXISTS (SELECT 1 FROM timeline_events intent WHERE intent.segment_id=e.segment_id
               AND intent.stream_seq=e.batch_end_stream_seq AND intent.causation_event_id=e.id
-              AND intent.kind='execution.observed' AND intent.schema_version=3) OR ({UNCONFIRMED_INPUT})))")
+              AND intent.kind='execution.observed' AND intent.schema_version=3) OR (({UNCONFIRMED_INPUT}) AND NOT {RESOLVED})))")
 }
 
 fn has_unconfirmed(db: &rusqlite::Connection, agent: &str) -> Result<bool> {
@@ -334,9 +381,34 @@ fn has_unsettled(db: &rusqlite::Connection, agent: &str) -> Result<bool> {
               WHERE s.segment_id=i.segment_id AND s.stream_seq>i.stream_seq AND s.kind='execution.observed'
                 AND s.schema_version IN (1,4) AND s.codec=0 AND s.actor_kind='system' AND s.subagent_key IS NULL
                 AND s.agent_id=i.agent_id AND s.physical_session_id=i.physical_session_id
-                AND s.causation_event_id=i.id AND s.turn_id=i.turn_id AND ((s.schema_version=1 AND sei_settled_turn(s.payload_json,s.content_sha256)) OR (s.schema_version=4 AND sei_verified_pause(s.payload_json,s.content_sha256,s.id,i.id,i.physical_session_id,i.turn_id)))))");
+                AND s.causation_event_id=i.id AND s.turn_id=i.turn_id AND ((s.schema_version=1 AND (sei_settled_turn(s.payload_json,s.content_sha256) OR sei_resolved_turn(s.payload_json,s.content_sha256))) OR (s.schema_version=4 AND sei_verified_pause(s.payload_json,s.content_sha256,s.id,i.id,i.physical_session_id,i.turn_id)))))");
     let mut query = db.prepare_cached(&format!("{} {sql}", retry_positions(QUEUE_SEGMENTS)))?;
     Ok(query.query_row([agent], |r| r.get(0))?)
+}
+
+/// Whether an input that was dispatched may still be running or may have been lost.
+pub(super) fn unresolved(db: &rusqlite::Connection, agent: &str) -> Result<bool> {
+    Ok(has_unconfirmed(db, agent)? || has_unsettled(db, agent)?)
+}
+
+/// The latest dispatch intent of an input, its vendor session, and whether that acknowledged it.
+pub(super) fn attempt(
+    db: &rusqlite::Connection,
+    input: &str,
+) -> Result<Option<(String, String, bool)>> {
+    let sql = concat!(
+        " SELECT i.id,i.physical_session_id,NOT (",
+        unconfirmed!(),
+        ")
+          FROM timeline_events e JOIN timeline_events i ON i.id=(",
+        latest_attempt!(),
+        ") WHERE e.id=?1"
+    );
+    let positions = retry_positions("SELECT segment_id FROM timeline_events WHERE id=?1");
+    Ok(db
+        .prepare_cached(&format!("{positions}{sql}"))?
+        .query_row([input], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?)
 }
 
 pub(super) fn pause_unconfirmed(pool: &super::StorePool) -> Result<()> {
