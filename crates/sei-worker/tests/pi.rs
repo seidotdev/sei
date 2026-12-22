@@ -27,6 +27,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         instructions: Some("Answer in English.".into()),
         last_turn_id: None,
         returning_to: None,
+        rollover: None,
         model: None,
         program: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-pi.py"),
         cwd: dir.join("work"),
@@ -375,4 +376,31 @@ async fn instructions_are_read_by_the_worker_and_a_linked_one_is_not_followed() 
         assert!(told.contains(part), "{told}");
     }
     assert!(!told.contains("PRIVATE"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_turn_says_why_and_zeros_pi_reports_are_not_counted() {
+    use sei_types::store::Cause;
+    let dir = tempfile::tempdir().unwrap();
+    for (prompt, cause) in [
+        ("fake:full", Some(Cause::ContextFull)),
+        ("fake:cut", Some(Cause::OutputCut)),
+        ("fake:fail", None),
+    ] {
+        let (outcome, _) = once(dir.path(), prompt).await;
+        assert!(matches!(outcome.end, TurnEnd::Failed { .. }), "{prompt}");
+        assert_eq!(outcome.cause, cause, "{prompt}");
+        assert_eq!(outcome.usage.unwrap().input_tokens, None, "{prompt}");
+    }
+    let usage = once(dir.path(), "fake:used").await.0.usage.unwrap();
+    assert_eq!(usage.input_tokens, Some(900));
+    assert_eq!(
+        (usage.cached_tokens, usage.output_tokens),
+        (Some(770), Some(70))
+    );
+    assert_eq!(usage.cost_microusd, Some(1500));
+    assert_eq!(
+        (usage.context_tokens, usage.context_window),
+        (Some(500), Some(128_000))
+    );
 }

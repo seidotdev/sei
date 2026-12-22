@@ -5,7 +5,8 @@ hang (start a command, then wait to be interrupted), leave (end the turn with a 
 running, which ends once $FAKE_TURNS_LOG.go exists; then answer that on its own), retry
 (report a retry, compact, and send the end of something else before the prompt's own), vanish
 (take the prompt and exit), diary (call the host tool named after `fake:diary` with the JSON
-arguments behind it). With FAKE_TURNS_LOG set, `<log>.sent` lists every session start,
+arguments behind it), error (fail as the JSON behind it says), used (two requests, with what
+they used). With FAKE_TURNS_LOG set, `<log>.sent` lists every session start,
 instruction and prompt, and `<log>.claude` every process."""
 import json, os, sys, threading, time, uuid
 
@@ -107,6 +108,26 @@ def retry(prompt):
     say("msg_late", "after the summary")
     end(prompt)
 
+def error(prompt, text):
+    how = json.loads(text.rsplit("fake:error", 1)[1])
+    send({"type": "assistant", "parent_tool_use_id": None, "uuid": str(uuid.uuid4()), "error": how.pop("error", None),
+          "message": {"id": "msg_e", "role": "assistant", "model": "<synthetic>", "usage": {"input_tokens": 0},
+                      "content": [{"type": "text", "text": "API Error"}]}})
+    end(prompt, **dict({"is_error": True, "terminal_reason": "api_error"}, **how))
+
+def used(prompt):
+    asks = [(100, 20, 300), (150, 0, 420)]
+    for n, (new, written, read) in enumerate(asks):
+        send({"type": "assistant", "parent_tool_use_id": None, "uuid": str(uuid.uuid4()),
+              "message": {"id": "msg_%d" % n, "role": "assistant", "model": model, "content": [],
+                          "usage": {"input_tokens": new, "cache_creation_input_tokens": written,
+                                    "cache_read_input_tokens": read, "output_tokens": 1}}})
+        send({"type": "stream_event", "parent_tool_use_id": None,
+              "event": {"type": "message_delta", "usage": {"output_tokens": 50}}})
+    one = lambda new, written, read, said, cost: {"inputTokens": new, "cacheCreationInputTokens": written,
+        "cacheReadInputTokens": read, "outputTokens": said, "costUSD": cost, "contextWindow": 200000}
+    end(prompt, model_usage_since_last_result={model: one(250, 20, 720, 100, 0.0021), "small": one(10, 0, 0, 5, 0.0001)})
+
 def diary(prompt, text):
     name, given = text.rsplit("fake:diary ", 1)[1].split(" ", 1)
     given = json.loads(given)
@@ -177,5 +198,7 @@ for line in sys.stdin:
                 "input": {"command": "touch ran.txt"}, "permission_suggestions": []}})
         elif mode == "diary":
             diary(prompt, text)
+        elif mode == "error":
+            error(prompt, text)
         else:
-            {"edit": edit, "leave": leave, "retry": retry}[mode](prompt)
+            {"used": used, "edit": edit, "leave": leave, "retry": retry}[mode](prompt)

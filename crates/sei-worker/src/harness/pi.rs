@@ -9,7 +9,7 @@ use super::{
     unavailable,
 };
 use crate::files::{self, Refused, Workspace};
-use sei_types::store::Opened;
+use sei_types::store::{Cause, Opened, Usage};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -205,6 +205,7 @@ pub struct Session {
     sent: String,
     /// How its latest answer ended; the turn ends with it when Pi settles.
     end: Option<TurnEnd>,
+    window: Option<u64>,
     /// Answers seen, which names their text blocks.
     answers: u64,
     child: Option<Child>,
@@ -242,7 +243,7 @@ impl Session {
         };
         let (tx, frames) = mpsc::unbounded_channel();
         tokio::spawn(read(Lines::new(stdout), commands.clone(), tx));
-        let session = Self {
+        let mut session = Self {
             commands,
             frames,
             thread,
@@ -252,6 +253,7 @@ impl Session {
             turn: None,
             sent: String::new(),
             end: None,
+            window: None,
             answers: 0,
             child: Some(child),
         };
@@ -259,6 +261,7 @@ impl Session {
         if state["sessionId"] != session.thread {
             return Err(unavailable("Pi opened another session"));
         }
+        session.window = state["model"]["contextWindow"].as_u64();
         if spec.resume_thread_id.is_some() {
             let kept = session.ask(json!({ "type": "get_entries" })).await?;
             let turns = turns(&kept);
@@ -436,6 +439,13 @@ impl Session {
                     _ => "pi_threshold",
                 });
             }
+            // Its own single try to make room did not help.
+            "compaction_end" if frame["reason"] == "overflow" && frame["aborted"] != true => {
+                let why = frame["errorMessage"].as_str().unwrap_or_default();
+                if !why.starts_with("Truncated") {
+                    capture.cause = Some(Cause::ContextFull);
+                }
+            }
             "agent_settled" => {
                 self.turn = None;
                 let end = self.end.take();
@@ -464,6 +474,8 @@ impl Session {
         mut outcome: Option<&mut TurnOutcome>,
     ) {
         capture.producer = producer(message);
+        self.used(&message["usage"], &mut capture.usage);
+        capture.cause = (message["stopReason"] == "length").then_some(Cause::OutputCut);
         let content = message["content"].as_array().into_iter().flatten();
         for (index, part) in content.enumerate() {
             if let ("text", Some(text)) = (
@@ -486,6 +498,30 @@ impl Session {
                     .unwrap_or("the turn failed"),
             ),
         });
+    }
+
+    /// Add one answer. Pi reports zeros for what it does not know.
+    fn used(&self, answer: &Value, turn: &mut Usage) {
+        let n = |key: &str| answer[key].as_u64();
+        let Some(all) = n("totalTokens").filter(|all| *all > 0) else {
+            return;
+        };
+        let add = |sum: &mut Option<u64>, more: Option<u64>| {
+            if let Some(more) = more {
+                *sum = Some(sum.unwrap_or(0) + more);
+            }
+        };
+        let sent = [n("input"), n("cacheRead"), n("cacheWrite")];
+        add(&mut turn.input_tokens, sent.into_iter().sum());
+        add(&mut turn.cached_tokens, n("cacheRead"));
+        add(&mut turn.output_tokens, n("output"));
+        let cost = answer["cost"]["total"].as_f64().filter(|usd| *usd > 0.0);
+        add(
+            &mut turn.cost_microusd,
+            cost.map(|usd| (usd * 1e6).round() as u64),
+        );
+        turn.context_tokens = Some(all);
+        turn.context_window = self.window;
     }
 
     /// Something no grant covers was attempted: the turn ends as blocked.

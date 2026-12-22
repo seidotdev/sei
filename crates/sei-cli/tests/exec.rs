@@ -2088,6 +2088,25 @@ fn a_lost_thread_is_explained_and_rebuilt_only_when_asked() {
     };
     // A thread that can go on is not thrown away.
     assert_eq!(resume("fake:edit no", &["--rebuild"]).0, 1);
+    // The model's service is down. That says nothing about the thread.
+    let down = r#"{"message":"offline","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":null}}}"#;
+    let (code, said) = resume(&format!("fake:error {down}"), &[]);
+    assert_eq!(code, 1);
+    assert!(said.contains("offline. The thread is kept"), "{said}");
+    run_stop(dir.path(), &session);
+    let (code, said) = resume("fake:edit again", &[]);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(sent(&log).iter().filter(|l| *l == "start").count(), 1);
+    let threads = || {
+        let db = rusqlite::Connection::open(dir.path().join("space/sei.db")).unwrap();
+        let mut rows = db
+            .prepare("SELECT native_thread_id||' '||status||' '||updated_at FROM physical_sessions WHERE provider='codex' ORDER BY ordinal")
+            .unwrap();
+        let rows = rows
+            .query_map([], |r| r.get::<_, Option<String>>(0))
+            .unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>()
+    };
     run_stop(dir.path(), &session);
     fs::write(log.with_extension("log.refuse"), "").unwrap();
     let (code, said) = resume("fake:edit two", &[]);
@@ -2102,6 +2121,22 @@ fn a_lost_thread_is_explained_and_rebuilt_only_when_asked() {
     assert_eq!(code, 1);
     assert!(said.contains("--rebuild"), "{said}");
     assert_eq!(sent(&log), before);
+    // The thread was marked as gone once, and stays so.
+    let marked = threads();
+    let expired = marked
+        .iter()
+        .flatten()
+        .filter(|row| row.starts_with("t1 expired"));
+    assert!(expired.count() >= 1, "{marked:?}");
+    assert!(
+        !marked
+            .iter()
+            .flatten()
+            .any(|row| row.starts_with("t1 closed")),
+        "{marked:?}"
+    );
+    assert_eq!(resume("fake:edit never", &[]).0, 1);
+    assert_eq!(threads(), marked);
     // Asked for, a new thread starts from the stored conversation, which stays as it was.
     let (code, said) = resume("fake:edit four", &["--rebuild"]);
     assert_eq!(code, 0, "{said}");
@@ -2109,7 +2144,8 @@ fn a_lost_thread_is_explained_and_rebuilt_only_when_asked() {
     assert_eq!(given[0], "start");
     assert_eq!(given[2], "inject:user:fake:edit one");
     assert!(given[3].starts_with("inject:assistant:[codex ") && given[3].ends_with("] done"));
-    assert_eq!(given[4..], ["prompt:fake:edit four"]);
+    assert_eq!(given[5], "inject:user:fake:edit again");
+    assert_eq!(given[7..], ["prompt:fake:edit four"]);
     let (status, _, events) = session_stream(dir.path(), 0);
     assert_eq!(status, "idle");
     let asked: Vec<_> = events
@@ -2117,7 +2153,12 @@ fn a_lost_thread_is_explained_and_rebuilt_only_when_asked() {
         .filter(|(kind, _, _)| kind == "message.user")
         .map(|(_, p, _)| p["text"].as_str().unwrap())
         .collect();
-    assert_eq!(asked, ["fake:edit one", "fake:edit two", "fake:edit four"]);
+    assert!(asked[1].starts_with("fake:error"));
+    assert_eq!(asked[0], "fake:edit one");
+    assert_eq!(
+        asked[2..],
+        ["fake:edit again", "fake:edit two", "fake:edit four"]
+    );
 }
 
 fn signal(pid: u32, signal: nix::sys::signal::Signal) {
@@ -4225,4 +4266,168 @@ fn offline_export_and_import_native_enforces_loss_manifest_and_no_clobber() {
     .unwrap()
     .count();
     assert_eq!(before, after);
+}
+
+fn note_of(out: &str) -> bool {
+    out.contains("this turn ran in a new one")
+}
+
+#[test]
+fn price_step_rollover_and_single_retry_context_overflow_self_heal() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let config = dir.path().join("space/config.toml");
+    fs::write(&config, "context_limit_tokens = 1000\n").unwrap();
+    let refused = sei(dir.path(), "hang", &["agents"]);
+    assert!(text(&refused.stderr).contains("at least 50000"));
+    fs::write(&config, "context_limit_tokens = 60000\n").unwrap();
+    let _daemon = resident(dir.path(), &log);
+    let used = |tokens: u32| {
+        let counts = serde_json::json!([{ "total": [tokens - 100, 1000, 100],
+            "last": [tokens - 100, 1000, 100], "window": 200_000 }]);
+        format!("fake:used {counts}")
+    };
+    let id = turn(
+        dir.path(),
+        &["exec", "--project", &project, "fake:edit one"],
+    );
+    let go = |prompt: &str, more: &[&str]| go_on(dir.path(), &log, &id, prompt, more);
+    // Below the limit the thread goes on.
+    assert_eq!(go(&used(59_999), &[]).0, 0);
+    let (code, said, given) = go(&used(60_000), &[]);
+    assert_eq!(
+        (code, given.len(), note_of(&said)),
+        (0, 1, false),
+        "{given:?}"
+    );
+    let status = session(dir.path(), &["status", &id]).1;
+    assert!(
+        status.contains("context 60000 of 200000 tokens (30%)"),
+        "{status}"
+    );
+    // At the limit the next turn starts a new one, which is told the conversation so far.
+    let (code, said, given) = go("fake:edit two", &[]);
+    assert_eq!(code, 0, "{said}");
+    assert!(note_of(&said), "{said}");
+    assert_eq!(given[0], "start", "{given:?}");
+    assert!(given.contains(&"inject:user:fake:edit one".to_owned()));
+    assert_eq!(given.last().unwrap(), "prompt:fake:edit two");
+    let (_, said, given) = go("fake:edit three", &[]);
+    assert_eq!(
+        (given.len(), note_of(&said)),
+        (1, false),
+        "only once: {given:?}"
+    );
+
+    // What was used, with what nobody reported left out and said to be.
+    let used = text(&sei(dir.path(), "hang", &["usage", "--agent", &id]).stdout);
+    assert!(
+        used.starts_with("codex  gpt-fake  turns 5  in 119799 (2% cached)  out 200  tokens unknown for 3  cost unknown"),
+        "{used}"
+    );
+    let json = sei(
+        dir.path(),
+        "hang",
+        &["usage", "--provider", "claude", "--json"],
+    );
+    assert_eq!(text(&json.stdout).trim(), r#"{"models":[]}"#);
+
+    // A thread that is full although nobody expected it: once more in a new one, by itself.
+    let full = r#"{"message":"no room","codexErrorInfo":"contextWindowExceeded"}"#;
+    let (code, said, given) = go(&format!("fake:error {full}"), &[]);
+    assert_eq!(code, 1);
+    let prompts = |given: &[String]| given.iter().filter(|l| l.starts_with("prompt:")).count();
+    let starts = |given: &[String]| given.iter().filter(|l| *l == "start").count();
+    assert_eq!((prompts(&given), starts(&given)), (2, 1), "{given:?}");
+    assert!(
+        said.contains("no longer fits the model") && said.contains("--rebuild"),
+        "{said}"
+    );
+    let asked = |text: &str| {
+        let events = facts(dir.path(), &id);
+        let asks = events.iter().filter(|(kind, _)| kind == "message.user");
+        asks.filter(|(_, p)| p["text"].as_str().unwrap().starts_with(text))
+            .count()
+    };
+    assert_eq!(asked("fake:error"), 1, "sent twice, but said once");
+    // It did something first, so nobody may do it again.
+    assert_eq!(go("fake:edit four", &["--rebuild"]).0, 0);
+    let (code, _, given) = go(&format!("fake:acted {full}"), &[]);
+    assert_eq!(
+        (code, prompts(&given), starts(&given)),
+        (1, 1, 0),
+        "{given:?}"
+    );
+    // A cut-off answer is no full window: no compaction, no new thread, and it can go on.
+    assert_eq!(go("fake:edit five", &["--rebuild"]).0, 0);
+    let cut = r#"{"message":"Incomplete response returned, reason: max_output_tokens","codexErrorInfo":"other"}"#;
+    let (code, said, given) = go(&format!("fake:error {cut}"), &[]);
+    assert_eq!((code, given.len()), (1, 1), "{given:?}");
+    assert!(said.contains("output limit"), "{said}");
+    let compactions = count(&facts(dir.path(), &id), "compaction");
+    assert_eq!(compactions, 0);
+    let (code, said, given) = go("fake:edit six", &[]);
+    assert_eq!((code, starts(&given)), (0, 0), "{said}");
+}
+
+#[test]
+fn an_overflow_heals_itself_in_a_new_thread_that_knows_the_conversation() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let id = turn(
+        dir.path(),
+        &["exec", "--project", &project, "fake:edit one"],
+    );
+    let (code, said, given) = go_on(dir.path(), &log, &id, "fake:full two", &[]);
+    assert_eq!(code, 0, "{said}");
+    assert!(note_of(&said), "{said}");
+    assert_eq!(given[..2], ["prompt:fake:full two", "start"], "{given:?}");
+    assert_eq!(given[3], "inject:user:fake:edit one", "{given:?}");
+    assert_eq!(given.last().unwrap(), "prompt:fake:full two");
+    // The new thread is the Session's from now on.
+    let (code, _, given) = go_on(dir.path(), &log, &id, "fake:edit three", &[]);
+    assert_eq!((code, given.len()), (0, 1), "{given:?}");
+}
+
+#[test]
+fn mid_stream_failure_reconciles_effects_before_any_continuation() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let id = turn(
+        dir.path(),
+        &["exec", "--project", &project, "fake:edit one"],
+    );
+    // The stream broke while `make publish` ran. Whether it published, nobody knows.
+    let down = r#"{"message":"stream disconnected","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":null}}}"#;
+    let (code, said, given) = go_on(dir.path(), &log, &id, &format!("fake:open {down}"), &[]);
+    assert_ne!(code, 0);
+    assert!(said.contains("nothing was run again"), "{said}");
+    assert_eq!(given.len(), 1, "{given:?}");
+    let events = facts(dir.path(), &id);
+    let ends: Vec<_> = (events.iter())
+        .filter(|(kind, p)| kind == "execution.observed" && p["scope"] == "turn")
+        .filter_map(|(_, p)| p["outcome"].as_str())
+        .collect();
+    assert_eq!(ends, ["succeeded", "unknown"]);
+    // Neither an answer nor a finished call is made up for it.
+    let lost = |(_, p): &&(String, serde_json::Value)| p["phase"] == "observation_lost";
+    assert!(
+        events
+            .iter()
+            .any(|e| e.1["tool_call_id"] == "c1" && lost(&e)),
+        "{events:?}"
+    );
+    assert_eq!(count(&events, "tool.result"), 0);
+    // What is sent next waits until the Owner has looked, and never goes to that thread.
+    let before = sent(&log).len();
+    let (_, listed, _) = session(dir.path(), &["send", &id, "fake:edit two"]);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(sent(&log).len(), before, "{listed}");
+    let (code, _, given) = go_on(dir.path(), &log, &id, "fake:edit three", &[]);
+    assert_eq!((code, given.len()), (1, 0), "{given:?}");
 }

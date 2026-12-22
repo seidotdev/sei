@@ -2,6 +2,7 @@
 //! the Worker owns the one process, and every other frame arrives here as Claude Code wrote it.
 use super::{
     Approvals, Boxed, NotSent, PendingKind, TurnEnd, TurnOutcome, TurnSpec, Undelivered, account,
+    by_status,
     capture::{Capture, Done},
     diary,
     lines::{Lines, feed},
@@ -12,7 +13,7 @@ use sei_claude_agent_sdk::{
     CLIConnectionError, ClaudeAgentClient, ClaudeAgentOptions, PermissionResult, SdkMcpToolResult,
     SystemPromptPreset, ToolPermissionContext, Transport, async_tool, create_sdk_mcp_server,
 };
-use sei_types::store::Opened;
+use sei_types::store::{Cause, Opened, Usage};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -161,6 +162,8 @@ pub struct Session {
     thread: String,
     /// The prompt being answered: the ID we gave its message, which its result names.
     prompt: Option<String>,
+    /// The size of the last model request.
+    asked: Option<u64>,
     /// Busy with something else.
     replying: bool,
     /// Text blocks being streamed, in order, as `<message>:<index>`.
@@ -245,6 +248,7 @@ impl Session {
                 frames,
                 thread,
                 prompt: None,
+                asked: None,
                 replying: false,
                 open: VecDeque::new(),
                 message: String::new(),
@@ -380,6 +384,13 @@ impl Session {
                 let id = event["message"]["id"].as_str().unwrap_or_default();
                 id.clone_into(&mut self.message);
             }
+            "message_delta" => {
+                if let (Some(asked), Some(said)) =
+                    (self.asked, event["usage"]["output_tokens"].as_u64())
+                {
+                    capture.usage.context_tokens = Some(asked + said);
+                }
+            }
             "content_block_start" if event["content_block"]["type"] == "text" => {
                 self.open.push_back(block(&self.message));
             }
@@ -407,6 +418,28 @@ impl Session {
             .filter(|m| !m.starts_with('<'))
         {
             capture.producer["model"] = json!(model);
+            let usage = &frame["message"]["usage"];
+            self.asked = [
+                "input_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+            ]
+            .iter()
+            .map(|part| usage[part].as_u64())
+            .sum();
+            if outcome.is_some() {
+                capture.usage.context_tokens = self.asked;
+            }
+        }
+        if let Some(failure) = frame["error"].as_str().filter(|_| outcome.is_some()) {
+            capture.cause = match failure {
+                "rate_limit" => Some(Cause::RateLimited),
+                "billing_error" => Some(Cause::QuotaUsedUp),
+                "authentication_failed" => Some(Cause::NotSignedIn),
+                "max_output_tokens" => Some(Cause::OutputCut),
+                "server_error" | "overloaded" => Some(Cause::ServiceDown),
+                _ => None,
+            };
         }
         for block in frame["message"]["content"].as_array().into_iter().flatten() {
             match block["type"].as_str().unwrap_or_default() {
@@ -435,7 +468,7 @@ impl Session {
 
     /// A result ends the turn only when it names our prompt. Claude Code also sends one after
     /// it answered its own background work.
-    fn result(&mut self, frame: &Value, capture: &Capture) -> Option<TurnEnd> {
+    fn result(&mut self, frame: &Value, capture: &mut Capture) -> Option<TurnEnd> {
         let prompt = self.prompt.as_deref()?;
         let named = |id: &Value| id == prompt;
         let ours = named(&frame["user_message_uuid"])
@@ -448,6 +481,12 @@ impl Session {
         self.prompt = None;
         self.open.clear();
         let how = frame["terminal_reason"].as_str().unwrap_or_default();
+        self.used(frame, capture);
+        if how == "prompt_too_long" {
+            capture.cause = Some(Cause::ContextFull);
+        } else if capture.cause.is_none() {
+            capture.cause = frame["api_error_status"].as_u64().and_then(by_status);
+        }
         if frame["subtype"] == "success" && frame["is_error"] == false {
             return Some(TurnEnd::Completed);
         }
@@ -462,6 +501,41 @@ impl Session {
         Some(TurnEnd::Failed {
             reason: capture.redactor.all(reason).text,
         })
+    }
+
+    /// What the turn used, over every model that worked on it.
+    fn used(&self, frame: &Value, capture: &mut Capture) {
+        let Some(models) = frame["model_usage_since_last_result"]
+            .as_object()
+            .filter(|models| !models.is_empty())
+        else {
+            return;
+        };
+        let all = |key: &str| {
+            models
+                .values()
+                .map(|m| m[key].as_u64())
+                .sum::<Option<u64>>()
+        };
+        let cost: Option<f64> = models.values().map(|m| m["costUSD"].as_f64()).sum();
+        let main = capture.producer["model"]
+            .as_str()
+            .and_then(|model| models.get(model));
+        capture.usage = Usage {
+            input_tokens: [
+                "inputTokens",
+                "cacheCreationInputTokens",
+                "cacheReadInputTokens",
+            ]
+            .into_iter()
+            .map(all)
+            .sum(),
+            cached_tokens: all("cacheReadInputTokens"),
+            output_tokens: all("outputTokens"),
+            cost_microusd: cost.map(|usd| (usd * 1e6).round() as u64),
+            context_window: main.and_then(|m| m["contextWindow"].as_u64()),
+            ..capture.usage.clone()
+        };
     }
 
     pub fn interrupt(&self) -> Boxed<()> {

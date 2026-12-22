@@ -2,11 +2,15 @@
 //! a driver translates its protocol into these calls and never builds a fact itself.
 use super::{Out, TurnOutcome};
 use crate::stream::{self, Block, Redactor};
-use sei_types::store::ToolProgress;
+use sei_types::store::{Cause, ToolProgress, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Digest;
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// Work that goes on although its turn ended.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +70,15 @@ pub struct Capture {
     /// The calls without a result are not the ones last reported.
     tools_changed: bool,
     background: HashMap<String, Background>,
+    /// The turn called a tool, started work beside it or was given guidance, so doing it again
+    /// would repeat or lose something.
+    pub acted: bool,
+    /// What the turn has used so far, as the vendor reported it.
+    pub usage: Usage,
+    /// What the vendor named as the reason a model request failed.
+    pub cause: Option<Cause>,
+    /// How long the turn ran with no tool running, and since when it does so now.
+    model: (Duration, Option<Instant>),
     /// Reports in order, for the caller to send on.
     queue: Vec<Out>,
 }
@@ -83,6 +96,10 @@ impl Capture {
             tools: HashMap::new(),
             tools_changed: false,
             background: HashMap::new(),
+            acted: false,
+            usage: Usage::default(),
+            cause: None,
+            model: (Duration::ZERO, None),
             queue: Vec::new(),
         }
     }
@@ -93,6 +110,28 @@ impl Capture {
         self.redactor = redactor;
         self.started = Instant::now();
         self.turn_id = None;
+        self.acted = false;
+        self.usage = Usage::default();
+        self.cause = None;
+        self.model = (Duration::ZERO, None);
+    }
+
+    /// The prompt is on its way: the model's time starts.
+    pub fn sent(&mut self) {
+        self.model.1 = Some(Instant::now());
+    }
+
+    fn model_stops(&mut self) {
+        if let Some(since) = self.model.1.take() {
+            self.model.0 += since.elapsed();
+        }
+    }
+
+    /// What the turn used. Its model time ends here.
+    pub fn used(&mut self) -> Usage {
+        self.model_stops();
+        self.usage.model_ms = u64::try_from(self.model.0.as_millis()).ok();
+        self.usage.clone()
     }
 
     pub fn take(&mut self) -> Vec<Out> {
@@ -189,12 +228,17 @@ impl Capture {
         self.tools
             .insert(id.to_owned(), Tool { name, input, since });
         self.tools_changed = true;
+        self.acted = true;
+        self.model_stops();
     }
 
     /// Record a call with its result. Returns the call's redacted input.
     pub fn tool_done(&mut self, id: &str, done: &Done<'_>) -> Option<(String, Value)> {
         let Tool { name, input, .. } = self.tools.remove(id)?;
         self.tools_changed = true;
+        if self.tools.is_empty() {
+            self.sent();
+        }
         // A copy would outlive the entry it was made of when that is erased.
         let output = match super::diary::ours(&name) {
             true => "an earlier part of this Session's own history",
@@ -270,6 +314,7 @@ impl Capture {
 
     /// Something works beside the turn, and may outlive it.
     pub fn background(&mut self, id: &str, kind: PendingKind, what: &str) {
+        self.acted = true;
         let what = self.redactor.all(what).text;
         self.background.entry(id.to_owned()).or_insert(Background {
             pending: Pending { kind, what },

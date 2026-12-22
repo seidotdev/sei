@@ -24,6 +24,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, tokio::sync::mpsc::UnboundedRece
         instructions: Some("Answer in English.".into()),
         last_turn_id: None,
         returning_to: None,
+        rollover: None,
         model: None,
         program: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude.py"),
         cwd: dir.join("work"),
@@ -204,4 +205,61 @@ async fn a_prompt_with_an_unknown_fate_is_not_sent_again_and_a_lost_session_gets
         .filter(|s| s.starts_with("prompt:"))
         .collect();
     assert_eq!(prompts, ["prompt:fake:vanish"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_turn_says_why_and_what_every_model_used_is_added_up() {
+    use sei_types::store::Cause::*;
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = None;
+    for (how, cause) in [
+        (
+            r#"{"error":"rate_limit","api_error_status":429}"#,
+            Some(RateLimited),
+        ),
+        (
+            r#"{"error":"billing_error","api_error_status":400}"#,
+            Some(QuotaUsedUp),
+        ),
+        (
+            r#"{"error":"authentication_failed","api_error_status":401}"#,
+            Some(NotSignedIn),
+        ),
+        (
+            r#"{"error":"max_output_tokens","terminal_reason":"completed"}"#,
+            Some(OutputCut),
+        ),
+        (
+            r#"{"error":"invalid_request","terminal_reason":"prompt_too_long"}"#,
+            Some(ContextFull),
+        ),
+        (
+            r#"{"error":"unknown","api_error_status":503}"#,
+            Some(ServiceDown),
+        ),
+        (
+            r#"{"error":"invalid_request","api_error_status":400}"#,
+            None,
+        ),
+    ] {
+        let (turn, _outs) = spec(dir.path(), &format!("fake:error {how}"));
+        let outcome = run_turn(&mut runtime, turn, pending()).await.unwrap();
+        assert!(matches!(outcome.end, TurnEnd::Failed { .. }), "{how}");
+        assert_eq!(outcome.cause, cause, "{how}");
+    }
+    let (turn, _outs) = spec(dir.path(), "fake:used");
+    let outcome = run_turn(&mut runtime, turn, pending()).await.unwrap();
+    let usage = outcome.usage.unwrap();
+    assert_eq!(usage.input_tokens, Some(1000));
+    assert_eq!(
+        (usage.cached_tokens, usage.output_tokens),
+        (Some(720), Some(105))
+    );
+    assert_eq!(usage.cost_microusd, Some(2200));
+    // The last request and its answer are what the thread now takes up.
+    assert_eq!(
+        (usage.context_tokens, usage.context_window),
+        (Some(620), Some(200_000))
+    );
+    runtime.unwrap().stop().await;
 }

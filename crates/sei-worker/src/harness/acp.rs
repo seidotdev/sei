@@ -353,6 +353,7 @@ impl Session {
                 }
                 StopReason::Cancelled => TurnEnd::Interrupted,
                 StopReason::MaxTokens => {
+                    capture.cause = Some(sei_types::store::Cause::OutputCut);
                     failed("the answer was cut off at the model's output limit")
                 }
                 StopReason::MaxTurnRequests => {
@@ -417,7 +418,13 @@ impl Session {
                 call.update(update.fields);
                 self.tool(call, capture, outcome);
             }
-            SessionUpdate::UsageUpdate(usage) => self.cost = usage.cost.or(self.cost.take()),
+            // shortcut: the cost is the whole session's, so the turn's own stays unknown; count
+            // it once an engine may run.
+            SessionUpdate::UsageUpdate(usage) => {
+                capture.usage.context_tokens = Some(usage.used);
+                capture.usage.context_window = Some(usage.size);
+                self.cost = usage.cost.or(self.cost.take());
+            }
             SessionUpdate::CompactionUpdate(update)
                 if update.status == CompactionStatus::Completed =>
             {

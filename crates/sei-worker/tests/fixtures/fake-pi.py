@@ -152,6 +152,20 @@ def crashed_gate(prompt):
 def fail(prompt):
     say("", "error", errorMessage="400 bad request")
 
+def full(prompt):
+    """Pi makes room once by itself; then the conversation still does not fit."""
+    say("", "error", errorMessage="prompt is too long")
+    send({"type": "compaction_end", "reason": "overflow", "aborted": False,
+          "errorMessage": "Context overflow recovery failed after one compact-and-retry attempt."})
+
+def cut(prompt):
+    say("half an ans", "length")
+
+def used(prompt):
+    say("first", usage={"input": 100, "cacheRead": 300, "cacheWrite": 20, "output": 50, "totalTokens": 470, "cost": {"total": 0.001}})
+    say("then", usage={"input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "totalTokens": 0, "cost": {"total": 0}})
+    say("last", usage={"input": 10, "cacheRead": 470, "cacheWrite": 0, "output": 20, "totalTokens": 500, "cost": {"total": 0.0005}})
+
 def run(prompt):
     mode = prompt.split(" ")[0].removeprefix("fake:").replace("-", "_")
     send({"type": "agent_start"})
@@ -191,7 +205,7 @@ for line in sys.stdin:
     elif kind == "get_state":
         if broken() == "bad-json":
             print("pi: warning, not a record", flush=True)
-        respond(command, {"sessionId": session, "isStreaming": False})
+        respond(command, {"sessionId": session, "isStreaming": False, "model": {"contextWindow": 128000}})
     elif kind == "get_entries":
         entries, last = [], None
         for turn in kept()["turns"]:

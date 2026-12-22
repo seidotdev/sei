@@ -755,6 +755,9 @@ pub struct Opened {
     /// It can take history as separate messages, without a turn.
     #[serde(default)]
     pub injects: bool,
+    /// This thread replaces one whose context window is full or fuller than the user wants.
+    #[serde(default)]
+    pub rollover: bool,
 }
 
 /// What a thread has not seen of its Session. It is delivered once or not at all.
@@ -787,6 +790,67 @@ pub enum HandoverState {
     Unknown,
 }
 
+/// What a turn used, as its harness reported it. A figure it did not report is `None`, not zero.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    /// Everything sent to the model, with what came from its cache.
+    pub input_tokens: Option<u64>,
+    /// The part of the input read from the cache.
+    pub cached_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cost_microusd: Option<u64>,
+    /// The size of the last request with its answer.
+    pub context_tokens: Option<u64>,
+    pub context_window: Option<u64>,
+    /// How long the turn ran without waiting for a tool.
+    pub model_ms: Option<u64>,
+}
+
+/// What turns used on one model of one harness.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct UsageTotal {
+    pub provider: String,
+    pub model: String,
+    pub turns: i64,
+    /// Turns nobody reported tokens for; the sums below leave them out.
+    pub without_tokens: i64,
+    /// Turns nobody reported a cost for.
+    pub without_cost: i64,
+    pub input_tokens: i64,
+    pub cached_tokens: i64,
+    pub output_tokens: i64,
+    /// `None` when no turn has a known cost.
+    pub cost_microusd: Option<i64>,
+    /// Over the turns that report both; `None` without any.
+    pub output_tokens_per_second: Option<f64>,
+}
+
+/// How full a Session's thread was after its last turn.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ContextUse {
+    pub tokens: i64,
+    pub window: Option<i64>,
+    /// `None` when the harness does not say how big the window is.
+    pub ratio: Option<f64>,
+}
+
+/// Why a turn failed, when its harness named a cause that says what can help.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    /// The conversation no longer fits the model's context window.
+    ContextFull,
+    /// The model's answer hit its output limit. Not a full context window.
+    OutputCut,
+    RateLimited,
+    /// The plan, balance or spending limit is used up.
+    QuotaUsedUp,
+    NotSignedIn,
+    /// The model's service failed or could not be reached.
+    ServiceDown,
+}
+
 /// How a delegated turn ended, as the host records it. `Unknown` means the host lost sight of
 /// the turn, not that it failed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -803,6 +867,10 @@ pub struct TurnSettlement {
     /// The frozen acceptance check run after the turn, written with the settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<VerificationFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Cause>,
 }
 
 /// One run of a frozen check against one candidate revision.
@@ -878,6 +946,21 @@ pub trait SessionStore {
         state: HandoverState,
         native_thread_id: &str,
     ) -> StoreResult<Handover>;
+    /// What turns used, by harness and model.
+    async fn usage(
+        &self,
+        agent: Option<AgentId>,
+        provider: Option<String>,
+    ) -> StoreResult<Vec<UsageTotal>>;
+    /// `None` when its harness did not report it, and for a Session that has no thread to go on.
+    async fn context_use(&self, session: AgentId) -> StoreResult<Option<ContextUse>>;
+    /// Whether the thread `turn` continues took up `limit` tokens or more. `None` when the
+    /// Session may not move to a new thread by itself.
+    async fn over_context(
+        &self,
+        turn: &DelegatedSession,
+        limit: Option<i64>,
+    ) -> StoreResult<Option<bool>>;
     /// Delegated Sessions, most recently active first.
     async fn list_sessions(&self) -> StoreResult<Vec<SessionSummary>>;
 

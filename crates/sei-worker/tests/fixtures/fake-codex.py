@@ -12,7 +12,9 @@ without a reply), compact (compact in the middle of a turn), hold (finish once
 $FAKE_TURNS_LOG.go exists), tool (run a command until $FAKE_TURNS_LOG.go exists, and only then
 read what turn/steer added), refuse (the same, but refuse turn/steer), mute (the same, but never
 answer turn/steer), diary (call the host tool that the prompt names after `fake:diary`, with the
-JSON arguments behind it). With FAKE_TURNS_LOG set, every turn/start appends a
+JSON arguments behind it), full (the first thread's context is full, a later one edits), error (fail with
+the JSON error behind it), acted and open (the same, after a command that finished or one that did
+not), used (report the JSON token counts behind it). With FAKE_TURNS_LOG set, every turn/start appends a
 line to that file, outside the workspace."""
 import json, os, subprocess, sys, threading, time
 
@@ -32,8 +34,25 @@ def note(name, text):
     with open(os.path.join(cwd, name), "w") as f:
         f.write(text)
 
-def finish(status):
-    send({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": "u1", "status": status, "items": []}}})
+def finish(status, error=None):
+    send({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": "u1", "status": status, "items": [], "error": error}}})
+
+FULL = {"message": "Codex ran out of room in the model's context window.", "codexErrorInfo": "contextWindowExceeded"}
+
+def fail(error, tool=None):
+    item = lambda kind, i: send({"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}})
+    command = {"type": "commandExecution", "id": "c1", "command": "make publish"}
+    if tool in ("acted", "open"):
+        item("started", dict(command, status="inProgress"))
+    if tool == "acted":
+        item("completed", dict(command, aggregatedOutput="ok\n", exitCode=0, status="completed"))
+    finish("failed", error)
+
+def used(counts):
+    names = ("inputTokens", "cachedInputTokens", "outputTokens")
+    said = lambda n: dict(zip(names, n), totalTokens=n[0] + n[2])
+    send({"method": "thread/tokenUsage/updated", "params": {"threadId": thread, "turnId": "u1", "tokenUsage": {
+        "total": said(counts["total"]), "last": said(counts["last"]), "modelContextWindow": counts.get("window")}}})
 
 def edit():
     with open(os.path.join(cwd, "hello.txt"), "w") as f:
@@ -313,6 +332,16 @@ for line in sys.stdin:
             diary(prompt)
         elif mode in ("tool", "refuse", "mute"):
             tool()
+        elif mode == "full" and thread != "t1":
+            edit()
+        elif mode == "full":
+            fail(FULL)
+        elif mode in ("error", "acted", "open"):
+            fail(json.loads(prompt.rsplit("fake:" + mode, 1)[1]), mode)
+        elif mode == "used":
+            for counts in json.loads(prompt.rsplit("fake:used", 1)[1]):
+                used(counts)
+            finish("completed")
         elif mode == "ask":
             send({"id": "s1", "method": "item/commandExecution/requestApproval",
                   "params": {"threadId": thread, "turnId": "u1", "itemId": "i1", "command": "touch ran.txt", "cwd": "/"}})

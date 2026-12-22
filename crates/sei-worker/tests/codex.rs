@@ -8,6 +8,7 @@ use sei_worker::{
     process::clean_env,
     stream::Redactor,
 };
+use serde_json::json;
 use std::{
     ffi::OsString,
     future::pending,
@@ -44,6 +45,7 @@ fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, Kept) {
         instructions: None,
         last_turn_id: None,
         returning_to: None,
+        rollover: None,
         model: None,
         program: fake(),
         cwd: dir.to_path_buf(),
@@ -355,4 +357,150 @@ async fn project_instructions_come_after_the_users_own() {
     spec.instructions = Some("Use tabs.".into());
     run_turn(&mut None, spec, pending()).await.unwrap();
     assert_eq!(sent(dir.path())[1], "instructions:Be brief.  Use tabs.");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_turn_says_why_and_a_command_nobody_saw_end_makes_it_unknown() {
+    use sei_types::store::Cause::{self, *};
+    let dir = tempfile::tempdir().unwrap();
+    let status = |kind: &str, status: Option<u16>| json!({ "message": "x", "codexErrorInfo": { kind: { "httpStatusCode": status } } });
+    let named = |name: &str| json!({ "message": "x", "codexErrorInfo": name });
+    let cut = "Incomplete response returned, reason: max_output_tokens";
+    let cases: Vec<(serde_json::Value, Option<Cause>)> = vec![
+        (named("contextWindowExceeded"), Some(ContextFull)),
+        // The answer was cut off. The conversation still fits.
+        (
+            json!({ "message": cut, "codexErrorInfo": "other" }),
+            Some(OutputCut),
+        ),
+        (named("other"), None),
+        (named("usageLimitExceeded"), Some(QuotaUsedUp)),
+        (named("unauthorized"), Some(NotSignedIn)),
+        (named("serverOverloaded"), Some(ServiceDown)),
+        (
+            status("responseTooManyFailedAttempts", Some(429)),
+            Some(RateLimited),
+        ),
+        (status("httpConnectionFailed", Some(401)), Some(NotSignedIn)),
+        (status("httpConnectionFailed", Some(400)), None),
+        (
+            status("responseStreamDisconnected", None),
+            Some(ServiceDown),
+        ),
+        (json!({ "message": "x" }), None),
+    ];
+    for (error, cause) in cases {
+        let (mut spec, _outs) = logged(dir.path(), "edit");
+        spec.prompt = format!("fake:error {error}");
+        let outcome = run_turn(&mut None, spec, pending()).await.unwrap();
+        assert!(matches!(outcome.end, TurnEnd::Failed { .. }), "{error}");
+        assert_eq!(outcome.cause, cause, "{error}");
+    }
+    // The connection broke while a command ran: it may have published.
+    let (mut spec, _outs) = logged(dir.path(), "edit");
+    spec.rollover = Some(false);
+    spec.prompt = format!("fake:open {}", status("responseStreamDisconnected", None));
+    let outcome = run_turn(&mut None, spec, pending()).await.unwrap();
+    let TurnEnd::Unknown { reason } = &outcome.end else {
+        panic!("{:?}", outcome.end);
+    };
+    assert!(reason.contains("nothing was run again"), "{reason}");
+    assert_eq!(outcome.cause, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_thread_is_left_for_a_new_one_once_and_never_after_the_turn_did_something() {
+    use sei_types::store::Cause;
+    let full = json!({ "message": "no room", "codexErrorInfo": "contextWindowExceeded" });
+    let error = format!("fake:error {full}");
+    let acted = format!("fake:acted {full}");
+    let cut = r#"fake:error {"message":"reason: max_output_tokens","codexErrorInfo":"other"}"#;
+    let (once, no) = (Some(false), None);
+    // The prompt, whether it may go on by itself, whether it resumes, and the threads it reached.
+    for (prompt, rollover, resumes, reached) in [
+        ("fake:full", once, true, vec!["resume:t1", "start"]),
+        // The new thread is full too: no third try.
+        (&error, once, true, vec!["resume:t1", "start"]),
+        (&acted, once, true, vec!["resume:t1"]),
+        (cut, once, true, vec!["resume:t1"]),
+        // Only the user may decide it, or there is no older thread to leave.
+        (&error, no, true, vec!["resume:t1"]),
+        (&error, once, false, vec!["start"]),
+        // Asked to leave a thread that got too long.
+        ("fake:edit", Some(true), true, vec!["start"]),
+        (&error, Some(true), true, vec!["start"]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        // An earlier process started the first thread.
+        std::fs::write(log(dir.path()) + ".sent", "start\n").unwrap();
+        let (mut spec, outs) = logged(dir.path(), "edit");
+        spec.prompt = prompt.into();
+        spec.rollover = rollover;
+        spec.resume_thread_id = resumes.then(|| "t1".into());
+        let outcome = run_turn(&mut None, spec, pending()).await.unwrap();
+        let sent = sent(dir.path());
+        let threads: Vec<_> = (sent[1..].iter())
+            .filter(|l| !l.starts_with("prompt:"))
+            .collect();
+        assert_eq!(threads, reached.iter().collect::<Vec<_>>(), "{prompt}");
+        let prompts = sent.iter().filter(|l| l.starts_with("prompt:")).count();
+        assert_eq!(prompts, reached.len().min(2), "{prompt}");
+        let left = resumes && *reached.last().unwrap() == "start";
+        assert_eq!(outcome.left_thread.as_deref(), left.then_some("t1"));
+        let thread = if reached == ["resume:t1"] { "t1" } else { "t2" };
+        assert_eq!(outcome.thread_id.as_deref(), Some(thread), "{prompt}");
+        if matches!(prompt, "fake:full" | "fake:edit") {
+            assert_eq!((outcome.end, outcome.cause), (TurnEnd::Completed, None));
+        } else if prompt != cut {
+            assert_eq!(outcome.cause, Some(Cause::ContextFull), "{prompt}");
+        }
+        // The daemon is told which of the threads replaces another.
+        let opened: Vec<_> = host::all(outs)
+            .into_iter()
+            .filter_map(|out| match out {
+                Out::Opened(opened, _) => Some((opened.resumed, opened.rollover)),
+                _ => None,
+            })
+            .collect();
+        let expected: Vec<_> = (reached.iter())
+            .map(|r| (*r == "resume:t1", *r == "start" && left))
+            .collect();
+        assert_eq!(opened, expected, "{prompt}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_counts_only_its_own_tokens_of_a_thread_that_adds_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = None;
+    let mut turn = async |counts: serde_json::Value| {
+        let (mut spec, _outs) = logged(dir.path(), "edit");
+        spec.prompt = format!("fake:used {counts}");
+        let outcome = run_turn(&mut runtime, spec, pending()).await.unwrap();
+        outcome.usage.unwrap()
+    };
+    let usage = turn(json!([
+        { "total": [420, 300, 50], "last": [420, 300, 50], "window": 1000 },
+        { "total": [900, 700, 80], "last": [480, 400, 30], "window": 1000 },
+    ]))
+    .await;
+    assert_eq!(
+        (usage.input_tokens, usage.cached_tokens, usage.output_tokens),
+        (Some(900), Some(700), Some(80))
+    );
+    // Codex names no price, and the last request says how full the thread is.
+    assert_eq!(usage.cost_microusd, None);
+    assert_eq!(
+        (usage.context_tokens, usage.context_window),
+        (Some(510), Some(1000))
+    );
+    let usage = turn(json!([{ "total": [1400, 1100, 90], "last": [500, 400, 10] }])).await;
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (Some(500), Some(10))
+    );
+    assert_eq!(usage.context_window, None);
+    let usage = turn(json!([])).await;
+    assert_eq!((usage.input_tokens, usage.context_tokens), (None, None));
+    runtime.unwrap().stop().await;
 }

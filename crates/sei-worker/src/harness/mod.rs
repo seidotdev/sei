@@ -18,7 +18,7 @@ use crate::{
 pub use acp::UNCONTAINED;
 use capture::Capture;
 pub use capture::{Pending, PendingKind};
-use sei_types::store::{Handover, HandoverState, Opened, Said, SteerState};
+use sei_types::store::{Cause, Handover, HandoverState, Opened, Said, SteerState, Usage};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
@@ -126,6 +126,14 @@ pub struct TurnOutcome {
     /// The prompt was never sent, because the vendor thread could not be continued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_sent: Option<NotSent>,
+    /// Why it failed, when the vendor said so in a way that tells what can help.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Cause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    /// The turn went on in a new thread, because this one was full or over the limit set for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_thread: Option<String>,
 }
 
 /// Why a prompt was not sent, and whether trying again later can help.
@@ -159,6 +167,9 @@ impl TurnOutcome {
             observed_tools: Vec::new(),
             pending: Vec::new(),
             not_sent: None,
+            cause: None,
+            usage: None,
+            left_thread: None,
         }
     }
 }
@@ -192,6 +203,9 @@ pub struct TurnSpec {
     /// Set for a thread the Session had left: the account it belongs to. When it is gone,
     /// changed or another account's, a new thread takes its place.
     pub returning_to: Option<String>,
+    /// Whether the turn may go on in a new thread when the one to resume is full; `Some(true)`
+    /// asks for that at once. `None` when only the user may decide it.
+    pub rollover: Option<bool>,
     /// `None` leaves the model to the harness.
     pub model: Option<String>,
     /// The complete child environment, from [`process::clean_env`].
@@ -444,7 +458,7 @@ impl Runtime {
     /// process is known to be at rest and may stay.
     async fn drive(
         &mut self,
-        spec: TurnSpec,
+        spec: &TurnSpec,
         cancel: impl Future<Output = ()>,
     ) -> (TurnOutcome, bool) {
         let Self {
@@ -454,8 +468,8 @@ impl Runtime {
             opened,
             ..
         } = self;
-        capture.begin(spec.capture, spec.redactor);
-        let (out, steer) = (spec.out, spec.steer);
+        capture.begin(spec.capture.clone(), spec.redactor.clone());
+        let (out, steer) = (&spec.out, &spec.steer);
         let mut outcome = TurnOutcome {
             end: TurnEnd::Cancelled,
             thread_id: Some(session.thread_id().to_owned()),
@@ -474,12 +488,12 @@ impl Runtime {
         let mut opened = opened.clone();
         opened.resumed = spec.resume_thread_id.as_deref() == Some(session.thread_id());
         outcome.model.clone_from(&opened.model);
-        let mut handover = ask(&out, |answer| Out::Opened(opened, answer)).await;
+        let mut handover = ask(out, |answer| Out::Opened(opened, answer)).await;
         let mut lost = NotSent::Unavailable;
         if let Some(given) = handover.as_ref().filter(|h| !h.items.is_empty()) {
             let state = session.inject(&given.items).await;
             let thread = session.thread_id().to_owned();
-            handover = ask(&out, |answer| Out::HandedOver {
+            handover = ask(out, |answer| Out::HandedOver {
                 state,
                 thread,
                 answer,
@@ -504,9 +518,10 @@ impl Runtime {
         };
         let prompt = match handover.text {
             Some(earlier) => format!("{earlier}\n\n{}", spec.prompt),
-            None => spec.prompt,
+            None => spec.prompt.clone(),
         };
-        approvals.open(&out);
+        approvals.open(out);
+        capture.sent();
         let turn = match session.send(&prompt).await {
             Ok(turn) => turn,
             Err(why) => {
@@ -584,6 +599,8 @@ impl Runtime {
                         let _ = out.send(not_taken(guidance.item)).await;
                         continue;
                     }
+                    // A fresh start would lose it.
+                    capture.acted = true;
                     steering = Some((guidance.item.clone(), session.steer(&turn, &guidance)));
                     // There may be more behind it.
                     steer.notify_one();
@@ -616,7 +633,17 @@ impl Runtime {
                         outcome.end = TurnEnd::Blocked { requests };
                         break false;
                     }
-                    outcome.end = end;
+                    outcome.end = match end {
+                        // What the call did is not known, so this must not read as a failure
+                        // that is safe to try again.
+                        TurnEnd::Failed { reason } if capture.unfinished() => TurnEnd::Unknown {
+                            reason: format!(
+                                "{reason}. A tool was still running then, and nobody saw what it \
+                                 did; nothing was run again"
+                            ),
+                        },
+                        end => end,
+                    };
                     break true;
                 }
             }
@@ -643,6 +670,12 @@ impl Runtime {
                 TurnEnd::Cancelled | TurnEnd::Interrupted => !capture.left_background(),
                 _ => false,
             };
+        if matches!(outcome.end, TurnEnd::Failed { .. }) {
+            outcome.cause = capture.cause;
+        }
+        if outcome.not_sent.is_none() {
+            outcome.usage = Some(capture.used());
+        }
         if let Some(model) = capture.producer["model"].as_str() {
             outcome.model = Some(model.to_owned());
         }
@@ -703,6 +736,16 @@ pub async fn run_turn(
     mut spec: TurnSpec,
     cancel: impl Future<Output = ()>,
 ) -> io::Result<TurnOutcome> {
+    tokio::pin!(cancel);
+    let mut left = None;
+    // What an earlier turn left running would end with its process.
+    let at_rest = runtime.as_ref().is_none_or(|r| r.pending().is_empty());
+    if spec.rollover == Some(true) && spec.resume_thread_id.is_some() && at_rest {
+        if let Some(loaded) = runtime.take() {
+            loaded.stop().await;
+        }
+        left = leave(&mut spec);
+    }
     let mut loaded = match runtime.take() {
         Some(loaded) => loaded,
         None => match open(&mut spec).await {
@@ -717,7 +760,32 @@ pub async fn run_turn(
             Err((_, e)) => return Err(e),
         },
     };
-    let (mut outcome, stays) = loaded.drive(spec, cancel).await;
+    loaded.opened.rollover = left.is_some();
+    let (mut outcome, mut stays) = loaded.drive(&spec, cancel.as_mut()).await;
+    // The model never worked on the prompt and nothing was done, so sending it once more, to a
+    // new thread, repeats nothing. Never twice.
+    if outcome.cause == Some(Cause::ContextFull)
+        && spec.rollover.is_some()
+        && spec.resume_thread_id.is_some()
+        && !loaded.capture.acted
+        && at_rest
+    {
+        loaded.stop().await;
+        left = leave(&mut spec);
+        loaded = match Runtime::start(&spec).await {
+            Ok(loaded) => loaded,
+            Err((_, e)) => {
+                let TurnEnd::Failed { reason } = &mut outcome.end else {
+                    unreachable!("only a failed turn has a cause");
+                };
+                reason.push_str(&format!(". A new thread did not start: {e}"));
+                return Ok(outcome);
+            }
+        };
+        loaded.opened.rollover = true;
+        (outcome, stays) = loaded.drive(&spec, cancel).await;
+    }
+    outcome.left_thread = left;
     if stays {
         outcome.pending = loaded.pending();
         *runtime = Some(loaded);
@@ -725,6 +793,13 @@ pub async fn run_turn(
         loaded.stop().await;
     }
     Ok(outcome)
+}
+
+/// Go on in a new thread. Returns the one that is left.
+fn leave(spec: &mut TurnSpec) -> Option<String> {
+    spec.last_turn_id = None;
+    spec.returning_to = None;
+    spec.resume_thread_id.take()
 }
 
 /// Open the thread `spec` names. One the Session had left may be replaced by a new one: what
@@ -749,6 +824,16 @@ async fn open(spec: &mut TurnSpec) -> Result<Runtime, (NotSent, io::Error)> {
 /// has none, and its threads are never returned to.
 fn account(identity: &serde_json::Value) -> Option<String> {
     sei_types::sanitize::canonical_content_sha256(identity).ok()
+}
+
+/// What an HTTP status of the model's service says about a failed request.
+fn by_status(status: u64) -> Option<Cause> {
+    match status {
+        429 => Some(Cause::RateLimited),
+        401 | 403 => Some(Cause::NotSignedIn),
+        500.. => Some(Cause::ServiceDown),
+        _ => None,
+    }
 }
 
 /// A failure that says nothing about whether the vendor still has the thread.

@@ -1032,6 +1032,8 @@ pub(crate) fn settlement(report: Option<&Value>, session: &DelegatedSession) -> 
             turn_id: None,
             model: None,
             verification: None,
+            usage: None,
+            cause: None,
         };
     }
     let end = outcome.map(|o| &o["end"]);
@@ -1078,6 +1080,9 @@ pub(crate) fn settlement(report: Option<&Value>, session: &DelegatedSession) -> 
             .map(str::to_owned),
         model: outcome.and_then(|o| o["model"].as_str()).map(str::to_owned),
         verification: None,
+        // A harness that names something else is not refused for it; it stays unknown.
+        usage: outcome.and_then(|o| serde_json::from_value(o["usage"].clone()).ok()),
+        cause: outcome.and_then(|o| serde_json::from_value(o["cause"].clone()).ok()),
     }
 }
 

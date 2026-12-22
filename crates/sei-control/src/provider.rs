@@ -27,6 +27,9 @@ pub struct Config {
     pub offline: bool,
     /// The IANA zone days are counted in, such as `Europe/Paris`; this machine's by default.
     pub time_zone: Option<String>,
+    /// Start a new vendor thread once a turn ends with this many tokens in the model's context,
+    /// such as where its price goes up.
+    pub context_limit_tokens: Option<u32>,
 }
 
 impl Config {
@@ -45,6 +48,13 @@ impl Config {
             && jiff::tz::TimeZone::get(zone).is_err()
         {
             return Err(invalid(&format!("time_zone: {zone} is not an IANA zone")));
+        }
+        // What a harness puts in front of every conversation would fill less than this.
+        if config
+            .context_limit_tokens
+            .is_some_and(|limit| limit < 50_000)
+        {
+            return Err(invalid("context_limit_tokens: at least 50000 are needed"));
         }
         Ok(config)
     }

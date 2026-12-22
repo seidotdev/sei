@@ -125,6 +125,8 @@ struct Shared {
     store: StorePool,
     host: HostId,
     providers: crate::provider::Providers,
+    /// How full a thread may get before the Session goes on in a new one.
+    context_limit: Option<i64>,
     derived: crate::derived::Derived,
     /// Serializes read-modify-write of the approval file.
     trust: tokio::sync::Mutex<()>,
@@ -299,6 +301,7 @@ pub async fn run(
         host: space.host_id,
         trust: tokio::sync::Mutex::new(()),
         providers: crate::provider::Providers::new(home.clone(), config.offline),
+        context_limit: config.context_limit_tokens.map(i64::from),
         derived: crate::derived::Derived::new(
             store.clone(),
             config.time_zone.unwrap_or_else(crate::derived::system_zone),
@@ -1185,12 +1188,21 @@ async fn run_turn(
         let loaded = slot.as_mut().expect("just loaded");
         // Read last: the turn's `message.user` is already on the stream.
         let head = shared.store.stream_head(session.session_id).await?;
+        let rollover = match session.resume_thread_id {
+            Some(_) => {
+                shared
+                    .store
+                    .over_context(session, shared.context_limit)
+                    .await?
+            }
+            None => None,
+        };
         // Names travel over the link; the values only in the Worker's environment.
         let activity = json!({
             "cwd": place.cwd, "prompt": prompt, "pass_env": place.requested,
             "resume_thread_id": session.resume_thread_id,
             "last_turn_id": session.last_turn_id,
-            "returning_to": session.returning_to, "model": session.model,
+            "returning_to": session.returning_to, "rollover": rollover, "model": session.model,
             "engine": place.choice.provider, "instructions": place.instructions,
             "program": place.program,
             "run_marker": session.physical_session_id,
@@ -1429,12 +1441,21 @@ async fn handle(
             };
             Ok(json!(shared.derived.search(&search).await?))
         }
+        "usage.get" => {
+            let agent = match params["target"].as_str() {
+                Some(target) => Some(resolve(shared, target).await?.session_id),
+                None => None,
+            };
+            let provider = params["provider"].as_str().map(str::to_owned);
+            Ok(json!({ "models": shared.store.usage(agent, provider).await? }))
+        }
         "agent.get" => {
             let summary = resolve(shared, params["target"].as_str().unwrap_or_default()).await?;
             use sei_store::QueueStore;
             let session = summary.session_id;
             let mut found = json!(summary);
             found["turn"] = json!(shared.store.progress(session).await?);
+            found["context"] = json!(shared.store.context_use(session).await?);
             found["inputs"] = json!(shared.store.queue(session).await?);
             found["operations"] =
                 json!(sei_store::BranchStore::operations(&shared.store, session).await?);

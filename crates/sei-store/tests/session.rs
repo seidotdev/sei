@@ -98,6 +98,8 @@ fn a_late_fact_that_is_told_twice_is_stored_once() {
         turn_id: Some("u1".into()),
         model: None,
         verification: None,
+        usage: None,
+        cause: None,
     };
     block_on(pool.finish_session(&session, end)).unwrap();
     let tell = |ids: &[&str]| {
@@ -193,6 +195,8 @@ fn event_batch_commit_rejects_stale_expected_end_seq_and_old_fencing_token() {
         turn_id: Some("u1".into()),
         model: None,
         verification: None,
+        usage: None,
+        cause: None,
     };
     block_on(pool.finish_session(&session, settled.clone())).unwrap();
     let after = block_on(pool.stream_head(session.session_id)).unwrap();
@@ -307,6 +311,8 @@ mod queue {
             turn_id: turn.map(str::to_owned),
             model: None,
             verification: None,
+            usage: None,
+            cause: None,
         };
         block_on(pool.finish_session(session, end)).unwrap();
     }
@@ -853,6 +859,8 @@ mod handover {
             turn_id: sent.then(|| format!("u-{}", turn.physical_session_id)),
             model: None,
             verification: None,
+            usage: None,
+            cause: None,
         };
         block_on(pool.finish_session(turn, end)).unwrap();
     }
@@ -880,6 +888,7 @@ mod handover {
 
     fn thread(turn: &DelegatedSession, injects: bool) -> Opened {
         Opened {
+            rollover: false,
             resumed: turn.resume_thread_id.is_some(),
             account_ref: Some("me".into()),
             model: Some("m".into()),
@@ -1825,6 +1834,301 @@ mod handover {
             )
             .unwrap();
             assert_eq!(held().0, Vec::<String>::new());
+        }
+    }
+}
+
+/// What turns used, and what a model's failure means for the thread.
+mod recovery {
+    use super::*;
+    use sei_types::store::{Cause, HandoverState::*, Opened, SessionResumption, Usage};
+
+    fn settle(
+        pool: &StorePool,
+        turn: &DelegatedSession,
+        thread: &str,
+        usage: Option<Usage>,
+        cause: Option<Cause>,
+    ) {
+        let outcome = cause.map_or(Outcome::Succeeded, |_| Outcome::Failed);
+        let end = TurnSettlement {
+            outcome,
+            reason: "test".into(),
+            native_thread_id: Some(thread.into()),
+            turn_id: Some(format!("u-{}", turn.physical_session_id)),
+            model: None,
+            verification: None,
+            usage,
+            cause,
+        };
+        block_on(pool.finish_session(turn, end)).unwrap();
+    }
+
+    fn resume(
+        pool: &StorePool,
+        turn: &DelegatedSession,
+        provider: &str,
+        text: &str,
+        rebuild: bool,
+    ) -> Result<DelegatedSession, ErrorCode> {
+        block_on(pool.resume_session(
+            &StoreCaller::Host,
+            &SessionResumption {
+                idempotency_key: text.into(),
+                session_id: turn.session_id,
+                provider: provider.into(),
+                model: None,
+                switch: true,
+                prompt: Some(text.into()),
+                author: ActorKind::User,
+                rebuild,
+            },
+        ))
+        .map_err(|e| e.code)
+    }
+
+    fn opened(turn: &DelegatedSession, rollover: bool) -> Opened {
+        Opened {
+            resumed: turn.resume_thread_id.is_some() && !rollover,
+            account_ref: Some("me".into()),
+            model: Some("m".into()),
+            injects: true,
+            rollover,
+        }
+    }
+
+    fn context(tokens: u64, window: u64) -> Option<Usage> {
+        Some(Usage {
+            context_tokens: Some(tokens),
+            context_window: Some(window),
+            ..Usage::default()
+        })
+    }
+
+    #[test]
+    fn usage_tracker_computes_context_ratio_cost_and_tok_per_sec() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, first) = open(&dir.path().join("space"));
+        let session = first.session_id;
+        let totals = |provider: Option<&str>| {
+            block_on(pool.usage(Some(session), provider.map(str::to_owned))).unwrap()
+        };
+        assert!(totals(None).is_empty());
+        assert_eq!(block_on(pool.context_use(session)).unwrap(), None);
+        block_on(pool.hand_over(&first, &opened(&first, false))).unwrap();
+        let used = Usage {
+            input_tokens: Some(1000),
+            cached_tokens: Some(800),
+            output_tokens: Some(50),
+            cost_microusd: Some(1500),
+            context_tokens: Some(620),
+            context_window: Some(200_000),
+            model_ms: Some(2000),
+        };
+        settle(&pool, &first, "t1", Some(used.clone()), None);
+        let context = block_on(pool.context_use(session)).unwrap().unwrap();
+        assert_eq!((context.tokens, context.ratio), (620, Some(0.0031)));
+        // A turn that took no time, one nobody reported on, and one with a figure that cannot be.
+        let odd = [
+            Some(Usage {
+                output_tokens: Some(10),
+                model_ms: Some(0),
+                ..Usage::default()
+            }),
+            None,
+            Some(Usage {
+                input_tokens: Some(u64::MAX),
+                context_tokens: Some(1),
+                context_window: Some(0),
+                ..Usage::default()
+            }),
+        ];
+        for (n, usage) in odd.into_iter().enumerate() {
+            let turn = resume(&pool, &first, "codex", &n.to_string(), false).unwrap();
+            block_on(pool.hand_over(&turn, &opened(&turn, false))).unwrap();
+            settle(&pool, &turn, "t1", usage, None);
+        }
+        let all = totals(None);
+        assert_eq!(all.len(), 1);
+        let all = &all[0];
+        assert_eq!((all.provider.as_str(), all.model.as_str()), ("codex", "m"));
+        assert_eq!((all.turns, all.without_tokens, all.without_cost), (4, 1, 3));
+        assert_eq!(
+            (all.input_tokens, all.cached_tokens, all.output_tokens),
+            (1000, 800, 60)
+        );
+        assert_eq!(all.cost_microusd, Some(1500));
+        assert_eq!(all.output_tokens_per_second, Some(25.0));
+        // Unknown is not zero, and no window means no ratio.
+        let context = block_on(pool.context_use(session)).unwrap().unwrap();
+        assert_eq!(
+            (context.tokens, context.window, context.ratio),
+            (1, None, None)
+        );
+        assert!(totals(Some("claude")).is_empty());
+        // A turn that never reached its harness used nothing.
+        let turn = resume(&pool, &first, "claude", "unsent", false).unwrap();
+        let end = TurnSettlement {
+            outcome: Outcome::NotRun,
+            reason: "test".into(),
+            native_thread_id: None,
+            turn_id: None,
+            model: None,
+            verification: None,
+            usage: Some(used),
+            cause: None,
+        };
+        block_on(pool.finish_session(&turn, end)).unwrap();
+        assert!(totals(Some("claude")).is_empty());
+    }
+
+    #[test]
+    fn only_a_failure_that_is_in_the_thread_costs_the_thread() {
+        use Cause::*;
+        for (cause, kept) in [
+            (OutputCut, true),
+            (RateLimited, true),
+            (QuotaUsedUp, true),
+            (NotSignedIn, true),
+            (ServiceDown, true),
+            (ContextFull, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, first) = open(&dir.path().join("space"));
+            block_on(pool.hand_over(&first, &opened(&first, false))).unwrap();
+            settle(&pool, &first, "t1", None, None);
+            let second = resume(&pool, &first, "codex", "two", false).unwrap();
+            block_on(pool.hand_over(&second, &opened(&second, false))).unwrap();
+            settle(&pool, &second, "t1", None, Some(cause));
+            let next = resume(&pool, &first, "codex", "three", false);
+            if kept {
+                let thread = next.unwrap().resume_thread_id;
+                assert_eq!(thread.as_deref(), Some("t1"), "{cause:?}");
+                continue;
+            }
+            // Its earlier turns are no reason to try the same thread again.
+            assert!(next.is_err(), "{cause:?}");
+            let rebuilt = resume(&pool, &first, "codex", "four", true).unwrap();
+            assert_eq!(rebuilt.resume_thread_id, None);
+            assert_eq!(rebuilt.session_id, first.session_id);
+            let given = block_on(pool.hand_over(&rebuilt, &opened(&rebuilt, false))).unwrap();
+            let texts: Vec<_> = given.items.iter().map(|i| i.text.as_str()).collect();
+            assert!(texts.contains(&"two"), "{texts:?}");
+        }
+    }
+
+    #[test]
+    fn a_thread_over_the_limit_is_left_once_and_a_task_of_a_bot_is_not_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, first) = open(&dir.path().join("space"));
+        let db = Connection::open(dir.path().join("space/sei.db")).unwrap();
+        block_on(pool.hand_over(&first, &opened(&first, false))).unwrap();
+        settle(&pool, &first, "t1", context(90_000, 200_000), None);
+        let turn = resume(&pool, &first, "codex", "two", false).unwrap();
+        let over = |limit| block_on(pool.over_context(&turn, limit)).unwrap();
+        assert_eq!(over(None), Some(false));
+        assert_eq!(over(Some(90_001)), Some(false));
+        assert_eq!(over(Some(90_000)), Some(true));
+        // It was opened, found to be full, and left. The new one is told all of it, once.
+        block_on(pool.hand_over(&turn, &opened(&turn, false))).unwrap();
+        for _ in 0..2 {
+            let given = block_on(pool.hand_over(&turn, &opened(&turn, true))).unwrap();
+            assert_eq!(given.items.len(), 2, "{:?}", given.items);
+            assert!(given.items[0].text.starts_with("Part of this conversation"));
+        }
+        block_on(pool.note_handover(&turn, Delivered, "t2")).unwrap();
+        settle(&pool, &turn, "t2", context(10, 200_000), None);
+        let rows: Vec<(String, String, Option<String>)> = db
+            .prepare("SELECT native_thread_id,status,handoff_strategy FROM physical_sessions WHERE provider='codex' ORDER BY ordinal")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!((rows[0].0.as_str(), rows[0].1.as_str()), ("t1", "expired"));
+        assert_eq!((rows[1].0.as_str(), rows[1].1.as_str()), ("t2", "closed"));
+        assert_eq!(rows[1].2.as_deref(), Some("daily_rollover"));
+        let next = resume(&pool, &first, "codex", "three", false).unwrap();
+        assert_eq!(next.resume_thread_id.as_deref(), Some("t2"));
+
+        // Somebody else's Task: only a reset or a new run may give it a new thread.
+        db.execute(
+            "INSERT INTO work_items(id,kind,origin_role,title,active_agent_id,created_at,updated_at)
+             VALUES('wrk_01KD0000000000000000000001','task','owner','T',?,'now','now')",
+            [first.session_id.to_string()],
+        )
+        .unwrap();
+        assert_eq!(block_on(pool.over_context(&next, Some(1))).unwrap(), None);
+        let refused = block_on(pool.hand_over(&next, &opened(&next, true))).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::ScopeForbidden);
+    }
+
+    #[test]
+    fn starting_over_also_retires_the_threads_on_other_harnesses() {
+        for rollover in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, first) = open(&dir.path().join("space"));
+            block_on(pool.hand_over(&first, &opened(&first, false))).unwrap();
+            settle(&pool, &first, "t1", None, None);
+            let away = resume(&pool, &first, "claude", "two", false).unwrap();
+            block_on(pool.hand_over(&away, &opened(&away, false))).unwrap();
+            block_on(pool.note_handover(&away, Delivered, "c1")).unwrap();
+            settle(&pool, &away, "c1", None, None);
+            let turn = resume(&pool, &first, "claude", "three", false).unwrap();
+            block_on(pool.hand_over(&turn, &opened(&turn, rollover))).unwrap();
+            let thread = if rollover { "c2" } else { "c1" };
+            if rollover {
+                block_on(pool.note_handover(&turn, Delivered, thread)).unwrap();
+            }
+            settle(&pool, &turn, thread, None, None);
+            let back = resume(&pool, &first, "codex", "four", false).unwrap();
+            assert_eq!(back.resume_thread_id.is_none(), rollover);
+        }
+    }
+
+    #[test]
+    fn a_handover_fits_the_window_it_goes_into_and_a_nearly_full_thread_gets_none() {
+        let long = "x".repeat(20_000);
+        // The window of the model it goes to, if known, and whether the long message fits.
+        for (window, fits) in [(None, true), (Some(40_000), false), (Some(200_000), true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, first) = open(&dir.path().join("space"));
+            block_on(pool.hand_over(&first, &opened(&first, false))).unwrap();
+            settle(&pool, &first, "t1", None, None);
+            let other = resume(&pool, &first, "claude", &long, false).unwrap();
+            block_on(pool.hand_over(&other, &opened(&other, false))).unwrap();
+            block_on(pool.note_handover(&other, Delivered, "c1")).unwrap();
+            settle(
+                &pool,
+                &other,
+                "c1",
+                window.and_then(|w| context(10, w)),
+                None,
+            );
+            // The newest message always goes, so something short comes after the long one.
+            let short = resume(&pool, &first, "claude", "short", false).unwrap();
+            block_on(pool.hand_over(&short, &opened(&short, false))).unwrap();
+            settle(&pool, &short, "c1", None, None);
+            // A new thread for the same model.
+            let turn = resume(&pool, &first, "claude", "next", false).unwrap();
+            block_on(pool.hand_over(&turn, &opened(&turn, false))).unwrap();
+            let given = block_on(pool.hand_over(&turn, &opened(&turn, true))).unwrap();
+            let told = given.items.iter().any(|i| i.text == long);
+            assert_eq!(told, fits, "{window:?}");
+        }
+        // Coming back to a thread that has no room for what it missed.
+        for (tokens, kept) in [(150_000, true), (150_001, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, first) = open(&dir.path().join("space"));
+            block_on(pool.hand_over(&first, &opened(&first, false))).unwrap();
+            settle(&pool, &first, "t1", context(tokens, 200_000), None);
+            let away = resume(&pool, &first, "claude", "two", false).unwrap();
+            block_on(pool.hand_over(&away, &opened(&away, false))).unwrap();
+            block_on(pool.note_handover(&away, Delivered, "c1")).unwrap();
+            settle(&pool, &away, "c1", None, None);
+            let back = resume(&pool, &first, "codex", "three", false).unwrap();
+            assert_eq!(back.resume_thread_id.is_some(), kept, "{tokens}");
         }
     }
 }

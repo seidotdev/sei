@@ -21,10 +21,23 @@ use sei_types::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// How much of the conversation a thread is given at once.
-// shortcut: the same for every model; take it from the target's free window once drivers report
-// one.
+/// How much of the conversation a thread is given at once when its model's window is unknown.
 const BUDGET: usize = 32 * 1024;
+/// The bytes a thread is given at once: a quarter of the window even if every byte is a token.
+fn budget(tx: &Transaction<'_>, provider: &str, model: Option<&str>) -> Result<usize> {
+    let window: Option<i64> = tx
+        .query_row(
+            "SELECT context_window FROM usage_attempts WHERE provider=? AND model=? AND context_window IS NOT NULL
+             ORDER BY occurred_at DESC,attempt_id DESC LIMIT 1",
+            (provider, model),
+            |r| r.get(0),
+        )
+        .optional()?;
+    // More than this would only bury the prompt.
+    Ok(window.map_or(BUDGET, |tokens| {
+        usize::try_from(tokens / 4).map_or(BUDGET, |bytes| bytes.min(8 * BUDGET))
+    }))
+}
 /// How a takeover by the person at this computer is recorded.
 pub(super) const LOCAL_OWNER: &str = "owner@local";
 
@@ -101,6 +114,18 @@ pub(super) fn left(
         return Ok(None);
     };
     if choice.model.as_ref().is_some_and(|wanted| *wanted != model) {
+        return Ok(None);
+    }
+    // What it missed is given a quarter of the window, which must still be free.
+    let full: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM usage_attempts u JOIN physical_sessions p ON p.id=u.attempt_id
+           WHERE p.agent_id=?1 AND p.provider=?2 AND p.native_thread_id=?3
+             AND p.ordinal=(SELECT max(ordinal) FROM physical_sessions WHERE agent_id=?1 AND provider=?2)
+             AND u.context_tokens*4>u.context_window*3)",
+        (&id, &choice.provider, &thread),
+        |r| r.get(0),
+    )?;
+    if full {
         return Ok(None);
     }
     let reset = reset(tx, &id)?;
@@ -319,9 +344,9 @@ struct Projection {
 }
 
 /// Choose what to hand over: what is in force, then the newest whole batches that fit.
-fn choose(rows: &[Row], owed: impl Fn(&Row) -> bool) -> Result<Option<Projection>> {
+fn choose(rows: &[Row], budget: usize, owed: impl Fn(&Row) -> bool) -> Result<Option<Projection>> {
     let state = state(rows);
-    let mut left = (BUDGET.checked_sub(state.values().map(String::len).sum()))
+    let mut left = (budget.checked_sub(state.values().map(String::len).sum()))
         .ok_or(StoreError::ContextTooLarge)?;
     let batches: Vec<&[Row]> = rows
         .chunk_by(|a, b| (a.segment, a.batch_end) == (b.segment, b.batch_end))
@@ -488,6 +513,24 @@ fn imported(agent: &str) -> String {
     )
 }
 
+/// The harness no longer has `thread`, or, without one, the Session starts over: mark what it
+/// leaves once, so that nothing tries it again.
+pub(super) fn expire(
+    tx: &Transaction<'_>,
+    turn: PhysicalSessionId,
+    thread: Option<&str>,
+) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE physical_sessions AS p SET status='expired',updated_at={NOW} FROM physical_sessions now
+             WHERE now.id=?1 AND p.agent_id=now.agent_id AND p.status='closed'
+               AND (?2 IS NULL OR (p.provider=now.provider AND p.native_thread_id=?2))"
+        ),
+        (turn.to_string(), thread),
+    )?;
+    Ok(())
+}
+
 pub(super) fn hand_over(
     tx: &Transaction<'_>,
     turn: &DelegatedSession,
@@ -502,13 +545,12 @@ pub(super) fn hand_over(
         return Err(StoreError::Conflict);
     }
     if let (Some(refused), None) = (&turn.resume_thread_id, resumed) {
-        tx.execute(
-            &format!(
-                "UPDATE physical_sessions SET status='expired',updated_at={NOW}
-             WHERE agent_id=? AND provider=? AND native_thread_id=? AND status='closed'"
-            ),
-            (&id, &provider, refused),
-        )?;
+        if opened.rollover {
+            controlled(tx, &id)?;
+            // What the full thread was given in this turn never reached the model.
+            close(tx, agent, physical, HandoverState::Unsent, Some(refused))?;
+        }
+        expire(tx, physical, (!opened.rollover).then_some(refused.as_str()))?;
     }
     tx.execute(
         &format!("UPDATE physical_sessions SET account_ref=?,model=coalesce(model,?),native_thread_id=?,updated_at={NOW} WHERE id=?"),
@@ -532,6 +574,15 @@ pub(super) fn hand_over(
         came_back,
         opened.injects,
     )
+    .and_then(|given| {
+        if opened.rollover {
+            tx.execute(
+                "UPDATE physical_sessions SET handoff_strategy='daily_rollover' WHERE id=? AND handoff_strategy='full_recent_budget'",
+                [physical.to_string()],
+            )?;
+        }
+        Ok(given)
+    })
 }
 
 fn project_owed(
@@ -572,6 +623,11 @@ fn project_owed(
     };
     let own: std::collections::HashSet<String> = own.into_iter().collect();
     let rows = before(tx, &id, &physical)?;
+    let model: Option<String> = tx.query_row(
+        "SELECT model FROM physical_sessions WHERE id=?",
+        [&physical],
+        |r| r.get(0),
+    )?;
     // On coming back, only evidence counts: what the thread kept of a turn cut short is unknown.
     let owed = |r: &Row| {
         let covers = |(segment, from, to): &(i64, i64, i64)| {
@@ -583,7 +639,7 @@ fn project_owed(
         said,
         ranges,
         exceptions,
-    }) = choose(&rows, owed)?
+    }) = choose(&rows, budget(tx, provider, model.as_deref())?, owed)?
     else {
         return nothing(tx, agent);
     };

@@ -29,6 +29,7 @@ mod timeline;
 pub use maintenance::WalStatus;
 mod pool;
 mod upcast;
+mod usage;
 mod writer;
 
 pub use pool::StorePool;

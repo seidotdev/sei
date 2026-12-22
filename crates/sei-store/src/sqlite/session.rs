@@ -12,9 +12,9 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     schema::{ActorKind, DiaryChannel, GrantTarget, Permission, TrustRole},
     store::{
-        Choice, CommitReceipt, DelegatedSession, ExpectedHead, Handover, HandoverState, NewEvent,
-        Opened, SessionDelegation, SessionResumption, SessionStore, SessionSummary, StorageWrite,
-        StoreCaller, StoreResult, ToolProgress, TurnProgress, TurnSettlement,
+        Cause, Choice, CommitReceipt, DelegatedSession, ExpectedHead, Handover, HandoverState,
+        NewEvent, Opened, SessionDelegation, SessionResumption, SessionStore, SessionSummary,
+        StorageWrite, StoreCaller, StoreResult, ToolProgress, TurnProgress, TurnSettlement,
     },
     transcript::Sourced,
 };
@@ -708,12 +708,15 @@ fn finish(
     }
     super::queue::release_steers(tx, session)?;
     // A cancelled or interrupted vendor thread can still be resumed, and so can one a prompt
-    // never reached unless the vendor said it is gone. A lost or failed one cannot.
+    // never reached unless the vendor said it is gone, or whose model failed for a reason that
+    // is not in the thread. Any other lost or failed one cannot.
+    let model_only = end.cause.is_some_and(|cause| cause != Cause::ContextFull);
     let resumable = !quarantined
-        && (matches!(
-            end.outcome,
-            Outcome::Succeeded | Outcome::Cancelled | Outcome::Interrupted
-        ) || (unsent && end.native_thread_id.is_some()));
+        && match end.outcome {
+            Outcome::Succeeded | Outcome::Cancelled | Outcome::Interrupted => true,
+            Outcome::Failed => model_only,
+            _ => unsent && end.native_thread_id.is_some(),
+        };
     let ended = match (resumable, unsent) {
         (true, _) => "closed",
         (false, true) => "expired",
@@ -723,6 +726,14 @@ fn finish(
         &format!("UPDATE physical_sessions SET native_thread_id=coalesce(?,native_thread_id),model=coalesce(model,?),status=?,updated_at={NOW} WHERE id=?"),
         (native, end.model.as_deref(), ended, physical.to_string()),
     )?;
+    if !unsent {
+        super::usage::record(tx, session, physical, end.usage.as_ref())?;
+    }
+    // A thread the harness could still open would have been kept.
+    let gone = before.and_then(|turn| turn.resume_thread_id.as_ref());
+    if let Some(gone) = gone.filter(|_| unsent && end.native_thread_id.is_none()) {
+        handoff::expire(tx, physical, Some(gone))?;
+    }
     // The target of a switch never got the input, so the Session has not moved.
     let before = before.filter(|_| unsent);
     let kept = before.and_then(|turn| turn.previous);
@@ -815,6 +826,8 @@ fn reconcile(tx: &Transaction<'_>, adopted: &[PhysicalSessionId]) -> Result<Vec<
         turn_id: None,
         model: None,
         verification: None,
+        usage: None,
+        cause: None,
     };
     let mut settled = Vec::new();
     for (agent, physical) in open {
@@ -949,6 +962,42 @@ impl SessionStore for StorePool {
         let (key, choice) = (idempotency_key.to_owned(), choice.clone());
         blocking::unblock(move || {
             writer.transaction(None, move |tx| switch(tx, &caller, &key, session, &choice))
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    async fn usage(
+        &self,
+        agent: Option<AgentId>,
+        provider: Option<String>,
+    ) -> StoreResult<Vec<sei_types::store::UsageTotal>> {
+        let pool = self.clone();
+        let read =
+            move |db: &rusqlite::Connection| super::usage::totals(db, agent, provider.as_deref());
+        blocking::unblock(move || pool.read(read))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn context_use(
+        &self,
+        session: AgentId,
+    ) -> StoreResult<Option<sei_types::store::ContextUse>> {
+        let pool = self.clone();
+        blocking::unblock(move || pool.read(|db| super::usage::context(db, session)))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn over_context(
+        &self,
+        turn: &DelegatedSession,
+        limit: Option<i64>,
+    ) -> StoreResult<Option<bool>> {
+        let (writer, turn) = (self.writer.clone(), turn.clone());
+        blocking::unblock(move || {
+            writer.transaction(None, move |tx| super::usage::over(tx, &turn, limit))
         })
         .await
         .map_err(Into::into)

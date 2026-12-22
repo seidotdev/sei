@@ -52,6 +52,8 @@ struct Activity {
     #[serde(default)]
     returning_to: Option<String>,
     #[serde(default)]
+    rollover: Option<bool>,
+    #[serde(default)]
     model: Option<String>,
     cwd: PathBuf,
     prompt: String,
@@ -454,6 +456,7 @@ async fn work(
         instructions: activity.instructions,
         last_turn_id: activity.last_turn_id,
         returning_to: activity.returning_to,
+        rollover: activity.rollover,
         model: activity.model,
         program: activity.program.clone(),
         env: clean_env(

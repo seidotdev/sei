@@ -2,7 +2,7 @@
 //! started; it never starts or retries a process, and neither does this.
 use super::{
     Approvals, Boxed, Guidance, NotSent, PendingKind, TurnEnd, TurnOutcome, TurnSpec, Undelivered,
-    account,
+    account, by_status,
     capture::{Capture, Done},
     diary, unavailable,
 };
@@ -15,7 +15,7 @@ use sei_codex_app_server_client::{
         codex_codes::{ClientInfo, InitializeCapabilities, JsonRpcErrorData},
     },
 };
-use sei_types::store::{HandoverState, Opened, Said};
+use sei_types::store::{Cause, HandoverState, Opened, Said};
 use serde_json::{Value, json};
 use std::{io, path::PathBuf, pin::Pin, sync::Arc};
 use tokio::{
@@ -60,6 +60,8 @@ pub struct Session {
     thread: ThreadHandle,
     /// Guidance sent and not yet seen in a turn.
     steered: Vec<String>,
+    /// What the thread had used before this turn, by [`COUNTS`].
+    before: Option<[Option<u64>; 3]>,
 }
 
 /// A reply as JSON, also when it drifted from the pinned schema.
@@ -84,6 +86,7 @@ async fn about(connection: &Connection, thread: &Value) -> Opened {
             .flatten(),
         model: thread["model"].as_str().map(str::to_owned),
         injects: true,
+        rollover: false,
     }
 }
 
@@ -152,6 +155,7 @@ impl Session {
                     connection,
                     thread: started.handle,
                     steered: Vec::new(),
+                    before: None,
                 },
                 opened,
             ));
@@ -193,6 +197,7 @@ impl Session {
                 connection,
                 thread: resumed.handle,
                 steered: Vec::new(),
+                before: None,
             },
             opened,
         ))
@@ -230,6 +235,7 @@ impl Session {
     }
 
     pub async fn send(&mut self, prompt: &str) -> Result<String, Undelivered> {
+        self.before = None;
         // Raw, so a reply that drifted from the pinned schema still yields the turn ID.
         let started = self
             .connection
@@ -405,7 +411,22 @@ impl Session {
                 let what = params["error"]["message"].as_str().unwrap_or("an error");
                 capture.progress(&format!("Codex is retrying: {what}"));
             }
+            // Counted over the whole thread; before this turn there was what is not its own.
+            ("thread/tokenUsage/updated", _) => {
+                let used = &params["tokenUsage"];
+                let (total, last) = (&used["total"], &used["last"]);
+                let before = self.before.get_or_insert_with(|| {
+                    COUNTS.map(|key| Some(total[key].as_u64()?.saturating_sub(last[key].as_u64()?)))
+                });
+                let turn = |n: usize| total[COUNTS[n]].as_u64()?.checked_sub(before[n]?);
+                capture.usage.input_tokens = turn(0);
+                capture.usage.cached_tokens = turn(1);
+                capture.usage.output_tokens = turn(2);
+                capture.usage.context_tokens = last["totalTokens"].as_u64();
+                capture.usage.context_window = used["modelContextWindow"].as_u64();
+            }
             ("turn/completed", _) => {
+                capture.cause = cause(&turn["error"]);
                 return Some(match turn["status"].as_str() {
                     Some("completed") => {
                         capture.leave_running();
@@ -441,6 +462,46 @@ impl Session {
     }
 }
 
+const COUNTS: [&str; 3] = ["inputTokens", "cachedInputTokens", "outputTokens"];
+
+/// Codex names most causes; an answer cut off at the output limit only in its message.
+fn cause(error: &Value) -> Option<Cause> {
+    let info = &error["codexErrorInfo"];
+    let status = info
+        .as_object()
+        .and_then(|kinds| kinds.values().next())
+        .and_then(|about| about["httpStatusCode"].as_u64());
+    match (info.as_str(), status) {
+        (Some("contextWindowExceeded"), _) => Some(Cause::ContextFull),
+        (Some("rateLimitExceeded"), _) => Some(Cause::RateLimited),
+        (Some("unauthorized"), _) => Some(Cause::NotSignedIn),
+        (Some(limit), _) if limit.ends_with("LimitExceeded") => Some(Cause::QuotaUsedUp),
+        (Some("sessionBudgetExceeded"), _) => Some(Cause::QuotaUsedUp),
+        (
+            Some(
+                "serverOverloaded"
+                | "internalServerError"
+                | "flexUnavailable"
+                | "policyCapacityUnavailable",
+            ),
+            _,
+        ) => Some(Cause::ServiceDown),
+        (Some("other"), _) => (error["message"].as_str())
+            .is_some_and(|why| why.ends_with("reason: max_output_tokens"))
+            .then_some(Cause::OutputCut),
+        (None, Some(status)) => by_status(status),
+        // It never got an answer, or lost it on the way.
+        (None, None) if info.is_object() => ["httpConnectionFailed", "responseStream"]
+            .iter()
+            .any(|kind| {
+                info.as_object()
+                    .is_some_and(|k| k.keys().any(|k| k.starts_with(kind)))
+            })
+            .then_some(Cause::ServiceDown),
+        _ => None,
+    }
+}
+
 /// How a finished command went.
 fn command(item: &Value) -> Done<'_> {
     let exit_code = item["exitCode"].as_i64();
@@ -461,6 +522,9 @@ fn read(event: InboundNotification) -> Option<(String, Value)> {
                 ("item/agentMessage/delta", serde_json::to_value(n))
             }
             Notification::Error(n) => ("error", serde_json::to_value(n)),
+            Notification::ThreadTokenUsageUpdated(n) => {
+                ("thread/tokenUsage/updated", serde_json::to_value(n))
+            }
             Notification::TurnStarted(n) => ("turn/started", serde_json::to_value(n)),
             Notification::TurnCompleted(n) => ("turn/completed", serde_json::to_value(n)),
             Notification::ThreadClosed(n) => ("thread/closed", serde_json::to_value(n)),

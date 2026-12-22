@@ -104,6 +104,18 @@ enum Command_ {
         #[command(subcommand)]
         action: Session,
     },
+    /// Show what turns used, by harness and model: tokens, cost and speed. What a harness did not
+    /// report is shown as unknown, never as zero.
+    Usage {
+        /// Only this Session, by full ID or exact name.
+        #[arg(long, value_name = "SESSION")]
+        agent: Option<String>,
+        /// Only this harness, such as codex.
+        #[arg(long, value_name = "NAME")]
+        provider: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Search what was said in your Sessions and Bots.
     Diary {
         #[command(subcommand)]
@@ -575,6 +587,26 @@ fn main() -> ExitCode {
                 return exec(&home, params).await;
             }
             Command_::Agents { json } => return agents(&home, json).await,
+            Command_::Usage {
+                agent,
+                provider,
+                json,
+            } => {
+                let params = json!({ "target": agent, "provider": provider });
+                let found = (call(&home, "usage.get", params, None).await).map_err(fail)?;
+                if json {
+                    println!("{found}");
+                    return Ok(());
+                }
+                let models = found["models"].as_array().map_or(&[][..], Vec::as_slice);
+                if models.is_empty() {
+                    println!("no turns yet");
+                }
+                for model in models {
+                    println!("{}", usage_line(model));
+                }
+                return Ok(());
+            }
             Command_::Diary { action } => return diary(&home, action).await,
             Command_::Session { action } => return session(&home, action).await,
             Command_::Attach { target } => return follow(&home, &target, true, false).await,
@@ -711,7 +743,15 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
     let not_sent = result["outcome"]["not_sent"].as_str().unwrap_or_default();
     let reason = (result["outcome"]["end"]["reason"].as_str()).unwrap_or_default();
     match result["outcome"]["end"]["status"].as_str() {
-        Some("completed") => verified(&result["verification"]),
+        Some("completed") => {
+            if result["outcome"]["left_thread"].is_string() {
+                eprintln!(
+                    "note: the {vendor} thread was full, so this turn ran in a new one that got \
+                     the end of the conversation"
+                );
+            }
+            verified(&result["verification"])
+        }
         Some("blocked") => Err((
             3,
             format!("{vendor} asked for something not authorized; nobody can approve it here"),
@@ -746,7 +786,17 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
             ))
         }
         _ if !not_sent.is_empty() => Err((1, format!("the prompt was not sent: {reason}"))),
-        _ => Err((1, "the turn did not complete".into())),
+        _ => {
+            let help = remedy(
+                result["outcome"]["cause"].as_str().unwrap_or_default(),
+                vendor,
+            );
+            let why = match reason {
+                "" => "the turn did not complete",
+                reason => reason.trim_end_matches('.'),
+            };
+            Err((1, format!("{why}. {help}").trim_end().to_owned()))
+        }
     }
 }
 
@@ -993,6 +1043,20 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             let text = |v: &serde_json::Value| line(v.as_str().unwrap_or_default());
             println!("{}  {}", text(&found["session_id"]), text(&found["status"]));
             println!("{}", next_line(&found["next"]));
+            if let Some(tokens) = found["context"]["tokens"].as_i64() {
+                match (
+                    found["context"]["window"].as_i64(),
+                    found["context"]["ratio"].as_f64(),
+                ) {
+                    (Some(window), Some(ratio)) => {
+                        println!(
+                            "context {tokens} of {window} tokens ({:.0}%)",
+                            ratio * 100.0
+                        );
+                    }
+                    _ => println!("context {tokens} tokens; the window's size is unknown"),
+                }
+            }
             let turn = &found["turn"];
             if turn.is_object() {
                 println!(
@@ -1201,6 +1265,66 @@ async fn rewind(
         println!("{}", first["text"].as_str().unwrap_or_default());
     }
     Ok(())
+}
+
+/// One model's use. Sums leave out the turns nobody reported, so the line says how many.
+fn usage_line(used: &serde_json::Value) -> String {
+    let n = |key: &str| used[key].as_i64().unwrap_or_default();
+    let turns = n("turns");
+    let mut line = format!(
+        "{}  {}  turns {turns}",
+        line(used["provider"].as_str().unwrap_or_default()),
+        line(used["model"].as_str().unwrap_or_default()),
+    );
+    if n("without_tokens") == turns {
+        line.push_str("  tokens unknown");
+    } else {
+        let (input, cached) = (n("input_tokens"), n("cached_tokens"));
+        line.push_str(&format!("  in {input}"));
+        if input > 0 {
+            let share = cached as f64 * 100.0 / input as f64;
+            line.push_str(&format!(" ({share:.0}% cached)"));
+        }
+        line.push_str(&format!("  out {}", n("output_tokens")));
+        if n("without_tokens") > 0 {
+            line.push_str(&format!("  tokens unknown for {}", n("without_tokens")));
+        }
+    }
+    match used["cost_microusd"].as_i64() {
+        Some(cost) => {
+            line.push_str(&format!("  about ${:.4}", cost as f64 / 1e6));
+            if n("without_cost") > 0 {
+                line.push_str(&format!(", unknown for {}", n("without_cost")));
+            }
+        }
+        None => line.push_str("  cost unknown"),
+    }
+    if let Some(speed) = used["output_tokens_per_second"].as_f64() {
+        line.push_str(&format!("  {speed:.1} tokens/s"));
+    }
+    line
+}
+
+/// What can help after the model failed. Sei sends nothing again by itself.
+fn remedy(cause: &str, vendor: &str) -> String {
+    match cause {
+        "context_full" => format!(
+            "The conversation no longer fits the model. `sei resume --rebuild` goes on in a new \
+             {vendor} thread that starts from the end of the stored history"
+        ),
+        "output_cut" => "The answer hit the model's output limit, so it is incomplete; what \
+             arrived is kept. The thread is kept: ask it to go on"
+            .into(),
+        "rate_limited" => "The thread is kept: try again later, or go on with another harness \
+             with `sei session switch`"
+            .into(),
+        "quota_used_up" => "The thread is kept: go on once there is quota again, or with another \
+             harness with `sei session switch`"
+            .into(),
+        "not_signed_in" => format!("The thread is kept: sign in to {vendor}, then resume"),
+        "service_down" => "The thread is kept: check what the turn did, then resume".into(),
+        _ => String::new(),
+    }
 }
 
 fn next_line(choice: &serde_json::Value) -> String {

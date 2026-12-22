@@ -40,6 +40,7 @@ fn spec(dir: &Path, like: &str, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         resume_thread_id: None,
         last_turn_id: None,
         returning_to: None,
+        rollover: None,
         model: None,
         env: clean_env(host, &given, "run-1"),
         policy,
