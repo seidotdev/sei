@@ -11,6 +11,7 @@ mod handoff;
 mod maintenance;
 mod migrate;
 mod mirror;
+mod native;
 mod project;
 mod purge;
 mod queue;
@@ -85,6 +86,10 @@ pub enum StoreError {
     ForkOnly(String),
     #[error("what is in force in this Session does not fit into another thread")]
     ContextTooLarge,
+    #[error("this conversation is too long to be taken over or written out in one piece")]
+    ConversationTooLarge,
+    #[error("Sei already has this session as {0}, with the history that is valid here")]
+    AlreadyHere(String),
     #[error("this vendor session no longer holds the write; stop")]
     Fenced,
     #[error("invalid event record")]
@@ -120,6 +125,8 @@ impl StoreError {
             | Self::ProjectRemoved(_)
             | Self::ProjectInUse(_)
             | Self::ContextTooLarge
+            | Self::ConversationTooLarge
+            | Self::AlreadyHere(_)
             | Self::ForkOnly(_)
             | Self::Fenced => ErrorCode::Conflict,
             Self::QueuePaused => ErrorCode::QueuePaused,

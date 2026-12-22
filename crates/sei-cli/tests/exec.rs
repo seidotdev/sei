@@ -86,6 +86,10 @@ fn command(dir: &Path, mode: &str, args: &[&str]) -> Command {
         )
         .env("SEI_PI_BIN", fake_codex().with_file_name("fake-pi.py"))
         .env("FAKE_CODEX", mode)
+        // Session files are written there, and never where the real CLIs keep theirs.
+        .env("CODEX_HOME", dir.join("codex"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
+        .env("PI_CODING_AGENT_DIR", dir.join("pi"))
         // Set by the runner of these tests; a job of its own must be isolated.
         .env_remove("CI")
         .env("OPENAI_API_KEY", "sk-must-not-reach-codex");
@@ -3985,4 +3989,240 @@ fn a_daemon_that_nobody_uses_stays_off_the_processor() {
     std::thread::sleep(std::time::Duration::from_secs(3));
     let spent = used() - before;
     assert!(spent < 1.5, "{spent} s of 3");
+}
+
+/// What `sei logs` shows of a Session, without the operations on it.
+fn told(dir: &Path, id: &str) -> Vec<String> {
+    let lines = positions(dir, id).into_iter().map(|(_, _, line)| line);
+    lines
+        .filter(|line| !line.contains("branch.created"))
+        .collect()
+}
+
+#[test]
+fn offline_export_and_import_native_enforces_loss_manifest_and_no_clobber() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, repo, project) = space();
+    allow(
+        dir.path(),
+        &project,
+        &["FAKE_CODEX", "FAKE_TURNS_LOG", "OPENAI_API_KEY"],
+    );
+    let log = dir.path().join("turns.log");
+    let daemon = resident(dir.path(), &log);
+    let at = "2026-12-20T10:00:00.000Z";
+    let line = |kind: &str, payload: serde_json::Value| {
+        format!(
+            "{}\n",
+            serde_json::json!({ "timestamp": at, "type": kind, "payload": payload })
+        )
+    };
+    let message = |role: &str, kind: &str, text: &str| {
+        line(
+            "response_item",
+            serde_json::json!({ "type": "message", "role": role,
+            "content": [{ "type": kind, "text": text }] }),
+        )
+    };
+    let typed = |text: &str| {
+        line(
+            "event_msg",
+            serde_json::json!({ "type": "user_message", "message": text }),
+        ) + &message("user", "input_text", text)
+    };
+    let call = |id: &str, command: &str| {
+        line(
+            "response_item",
+            serde_json::json!({ "type": "function_call", "name": "shell",
+            "call_id": id, "arguments": format!("{{\"command\":\"{command}\"}}") }),
+        )
+    };
+    let written = |id: &str| {
+        line(
+            "session_meta",
+            serde_json::json!({ "id": id, "timestamp": at, "cwd": "/elsewhere",
+            "originator": "x", "cli_version": "0.179.0", "source": "cli", "history_mode": "legacy" }),
+        ) + &message("developer", "input_text", "PRIVILEGED")
+            + &typed("fake:hang now, key sk-must-not-reach-codex")
+            + &call("c1", "ls")
+            + &line(
+                "response_item",
+                serde_json::json!({ "type": "function_call_output",
+                "call_id": "c1", "output": "LISTING" }),
+            )
+            + &call("c2", "rm -rf /")
+            + &message("assistant", "output_text", "ANSWER")
+    };
+    let file = dir.path().join("theirs.jsonl");
+    fs::write(&file, written("0a0a0a0a-0000-4000-8000-000000000001")).unwrap();
+    let import = |from: &str, path: &Path| {
+        session(
+            dir.path(),
+            &[
+                "import-native",
+                path.to_str().unwrap(),
+                "--from",
+                from,
+                "--project",
+                &project,
+            ],
+        )
+    };
+    let (code, id, said) = import("codex", &file);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("left out: 1 privileged"), "{said}");
+    let known = told(dir.path(), &id);
+    let all = stored(dir.path())
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect::<String>();
+    for (text, there) in [
+        ("LISTING", true),
+        ("ANSWER", true),
+        ("PRIVILEGED", false),
+        ("sk-must-not", false),
+    ] {
+        assert_eq!(all.contains(text), there, "{text}: {all}");
+    }
+    // Nothing it asked for has happened: no turn, and nothing that waits for one.
+    assert_eq!(turns(&log).len(), 0);
+    let status = session(dir.path(), &["status", &id]).1;
+    assert!(
+        status.contains("imported from codex") && status.contains("idle"),
+        "{status}"
+    );
+
+    // Each CLI gets a file of its own, which holds the same conversation.
+    let export = |id: &str, to: &str, more: &[&str]| {
+        let mut args = vec!["export-native", id, "--to", to, "--json"];
+        args.extend(more);
+        let (code, made, said) = session(dir.path(), &args);
+        (
+            code,
+            serde_json::from_str::<serde_json::Value>(&made).unwrap_or_default(),
+            said,
+        )
+    };
+    fs::create_dir_all(dir.path().join("codex")).unwrap();
+    fs::write(
+        dir.path().join("codex/config.toml"),
+        "model_provider = \"gateway\"\n",
+    )
+    .unwrap();
+    for (cli, folder) in [
+        ("claude", "claude"),
+        ("codex", "codex/sessions"),
+        ("pi", "pi"),
+    ] {
+        let (code, plan, said) = export(&id, cli, &["--dry-run"]);
+        assert_eq!((code, &plan["written"]), (0, &false.into()), "{said}");
+        let folder = dir.path().join(folder);
+        assert!(!folder.exists(), "a dry run writes nothing");
+        let (code, made, said) = export(&id, cli, &[]);
+        assert_eq!(code, 0, "{said}");
+        assert_eq!(made["loss"], plan["loss"]);
+        assert_eq!(made["cwd"], repo.canonicalize().unwrap().to_str().unwrap());
+        let path = PathBuf::from(made["path"].as_str().unwrap());
+        assert!(path.starts_with(&folder), "{path:?}");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("PRIVILEGED") && !text.contains("sk-must-not"));
+        assert_eq!(
+            text.contains("\"model_provider\":\"gateway\""),
+            cli == "codex"
+        );
+        let native = made["native_id"].as_str().unwrap();
+        assert!(made["resume"].as_str().unwrap().ends_with(native));
+        assert_ne!(native, "0a0a0a0a-0000-4000-8000-000000000001");
+        let (code, again, said) = import(cli, &path);
+        assert_eq!(code, 0, "{said}");
+        assert_eq!(told(dir.path(), &again), known, "{cli}");
+        // Never over a file that is there.
+        let (code, _, said) = export(&id, cli, &["--out", path.to_str().unwrap()]);
+        assert!(code != 0 && said.contains("left alone"), "{said}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+
+    // It goes on here as any Session does: a new thread that is told what happened, once.
+    let (code, said, given) = go_on(dir.path(), &log, &id, "fake:edit go", &[]);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(turns(&log).len(), 1);
+    assert_eq!(given[0], "start");
+    let given = given.join("\n");
+    assert!(
+        given.contains("inject:user:fake:hang now") && given.contains("ANSWER"),
+        "{given}"
+    );
+    let db = || rusqlite::Connection::open(dir.path().join("space/sei.db")).unwrap();
+    let how: String = db()
+        .query_row(
+            "SELECT handoff_strategy FROM physical_sessions WHERE agent_id=?",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(how, "native_import");
+
+    // The vendor's own file of a Session that is here may hold what was purged here.
+    fs::write(&file, written("t1")).unwrap();
+    let (code, _, said) = import("codex", &file);
+    assert!(code != 0 && said.contains(&id), "{said}");
+
+    // An erased side of a tool call stays erased, and the other side is not left alone.
+    let event: String = db()
+        .query_row(
+            "SELECT id FROM timeline_events WHERE agent_id=? AND kind='tool.call' ORDER BY seq LIMIT 1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(daemon);
+    purge(&dir.path().join("space"), &id, &event);
+    let daemon = resident(dir.path(), &log);
+    let (code, made, said) = export(&id, "claude", &[]);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(made["loss"]["dropped"]["erased"], 1, "{made}");
+    let kept = fs::read_to_string(made["path"].as_str().unwrap()).unwrap();
+    assert!(kept.contains("LISTING") && kept.contains("does not hold this part"));
+    assert_eq!(
+        kept.matches("\"tool_use\"").count(),
+        kept.matches("\"tool_result\"").count()
+    );
+    drop(daemon);
+
+    // The format of a version nobody tried is not guessed.
+    let newer = dir.path().join("newer-claude");
+    fs::write(&newer, "#!/bin/sh\necho '9.0.0 (Claude Code)'\n").unwrap();
+    fs::set_permissions(&newer, fs::Permissions::from_mode(0o755)).unwrap();
+    let before = fs::read_dir(
+        PathBuf::from(made["path"].as_str().unwrap())
+            .parent()
+            .unwrap(),
+    )
+    .unwrap()
+    .count();
+    for more in [&[][..], &["--dry-run"]] {
+        let mut args = vec!["session", "export-native", &id, "--to", "claude"];
+        args.extend(more);
+        let out = command(dir.path(), "edit", &args)
+            .env("SEI_CLAUDE_BIN", &newer)
+            .output()
+            .unwrap();
+        let said = text(&out.stderr);
+        assert!(
+            !out.status.success() && said.contains("9.0.0") && said.contains("2.1.355"),
+            "{said}"
+        );
+    }
+    let after = fs::read_dir(
+        PathBuf::from(made["path"].as_str().unwrap())
+            .parent()
+            .unwrap(),
+    )
+    .unwrap()
+    .count();
+    assert_eq!(before, after);
 }

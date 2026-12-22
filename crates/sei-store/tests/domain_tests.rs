@@ -3201,6 +3201,8 @@ fn a_registered_cold_batch_remains_readable_after_pruning() {
     let segments = block_on(pool.segments(agent)).unwrap();
     let page = || block_on(pool.read_page(agent, &segments[0], 0, std::num::NonZeroU32::MIN));
     assert_eq!(page().unwrap().len(), 2);
+    let whole = block_on(sei_store::NativeStore::conversation(&pool, agent)).unwrap();
+    assert_eq!(whole.events.len(), 2, "{:?}", whole.loss);
     assert!(
         matches!(pool.read_event(agent,event(411).id).unwrap(),Some(sei_types::schema::ReadEvent::Current(e)) if e.id==event(411).id)
     );

@@ -285,7 +285,7 @@ fn preview(tx: &Transaction<'_>, agent: AgentId, point: CutPoint) -> Result<Cut>
     })
 }
 
-fn fact(id: EventId, actor_kind: ActorKind, content: Value) -> Result<NewEvent> {
+pub(super) fn fact(id: EventId, actor_kind: ActorKind, content: Value) -> Result<NewEvent> {
     Ok(NewEvent {
         id,
         channel: DiaryChannel::Cli,
@@ -344,7 +344,7 @@ fn uuid(tx: &Transaction<'_>, segment: i64) -> Result<String> {
 }
 
 /// What the key's request already did. It is never done again.
-fn done<T: serde::de::DeserializeOwned>(
+pub(super) fn done<T: serde::de::DeserializeOwned>(
     tx: &Transaction<'_>,
     caller: &str,
     key: &str,

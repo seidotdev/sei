@@ -236,6 +236,15 @@ impl Providers {
     /// The CLI to run `name`'s work with, or why there is none. Asked before a request changes
     /// anything, so a missing or unsuitable CLI leaves Sessions and their bindings as they were.
     pub async fn ready(&self, name: &str, told: Option<&String>) -> Result<PathBuf, SeiError> {
+        Ok(self.checked(name, told).await?.0)
+    }
+
+    /// [`Self::ready`], with the version the CLI reports.
+    pub async fn checked(
+        &self,
+        name: &str,
+        told: Option<&String>,
+    ) -> Result<(PathBuf, String), SeiError> {
         let harness = installer::named(name)?;
         let unready = |why: String| refuse(ErrorCode::ProviderPreflightFailed, why);
         let path = match told {
@@ -265,7 +274,7 @@ impl Providers {
         };
         match harness.refuses(&version) {
             Some(why) => Err(unready(why)),
-            None => Ok(path),
+            None => Ok((path, version)),
         }
     }
 }

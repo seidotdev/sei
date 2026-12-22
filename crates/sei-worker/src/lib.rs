@@ -7,6 +7,7 @@ pub mod harness;
 pub mod hooks;
 pub mod link;
 pub mod loss;
+pub mod native;
 pub mod policy;
 pub mod process;
 pub mod session;

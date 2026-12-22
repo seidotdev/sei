@@ -1240,6 +1240,62 @@ pub trait BranchStore {
     async fn operations(&self, session: AgentId) -> StoreResult<Vec<OperationRecord>>;
 }
 
+/// A conversation taken over from a vendor CLI's own session file.
+#[derive(Clone, Debug)]
+pub struct SessionImport {
+    pub idempotency_key: String,
+    /// What was asked for, which a retry must repeat. What the file held is a result.
+    pub request: Value,
+    pub workspace_id: crate::id::WorkspaceId,
+    /// Which Bot of the project the Session belongs to. `None` is its Coordinator.
+    pub bot: Option<AgentId>,
+    pub title: String,
+    pub choice: Choice,
+    /// Where it came from and what was lost, without any of its text.
+    pub source: Value,
+    /// The vendor's own ID of the session.
+    pub native_id: Option<String>,
+    /// In order, each call directly followed by its result.
+    pub events: Vec<crate::transcript::Event>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Imported {
+    pub session_id: AgentId,
+    pub workspace_id: crate::id::WorkspaceId,
+    pub operation_id: EventId,
+    pub events: u64,
+    pub source: Value,
+}
+
+/// A Session's own conversation, as its history holds it now.
+#[derive(Debug, Default)]
+pub struct Conversation {
+    pub events: Vec<crate::transcript::Event>,
+    pub loss: crate::event::LossManifest,
+}
+
+/// Conversations that come from, or go to, a vendor CLI's own session file.
+pub trait NativeStore {
+    /// What this key's import made, if it was already done.
+    async fn imported(
+        &self,
+        caller: &StoreCaller,
+        key: &str,
+        request: &Value,
+    ) -> StoreResult<Option<Imported>>;
+    /// A new Session at rest that starts with this history. Nothing in it is an instruction,
+    /// an approval or work to do, and nobody here is named as its author.
+    async fn import_session(
+        &self,
+        caller: &StoreCaller,
+        new: SessionImport,
+    ) -> StoreResult<Imported>;
+    /// The main conversation since the last reset, without inputs that were taken back or that
+    /// nobody saw the end of. Sealed history is read too.
+    async fn conversation(&self, session: AgentId) -> StoreResult<Conversation>;
+}
+
 /// Snapshots of a workspace's code, one numbered series per workspace and agent.
 pub trait CheckpointStore {
     /// Record a snapshot as the next in its series, after the one before it.

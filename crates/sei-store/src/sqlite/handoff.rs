@@ -205,7 +205,7 @@ fn before(tx: &Transaction<'_>, agent: &str, turn: &str) -> Result<Vec<Row>> {
              AND e.id NOT IN (SELECT input_event_id FROM agent_queue_items WHERE agent_id=?1
                AND status IN ('recalled','cancelled') AND input_event_id IS NOT NULL)
              AND {},
-           e.is_state_block,coalesce(p.provider||coalesce(' '||p.model,''),''),e.occurred_at,e.codec
+           e.is_state_block,coalesce(p.provider||coalesce(' '||p.model,''),json_extract(e.payload_json,'$.producer.model'),'another tool'),e.occurred_at,e.codec
          FROM agent_events e JOIN agents a ON a.id=e.agent_id LEFT JOIN physical_sessions p ON p.id=e.physical_session_id
          WHERE e.agent_id=?1 AND e.seq>{reset}
            AND e.seq<(SELECT min(seq) FROM timeline_events WHERE physical_session_id=?2)
@@ -480,6 +480,14 @@ fn thread(tx: &Transaction<'_>, turn: PhysicalSessionId) -> Result<(String, i64,
     )?)
 }
 
+/// Whether the Session's history began in another tool.
+fn imported(agent: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM timeline_events i WHERE i.agent_id={agent} AND i.kind='branch.created'
+           AND json_extract(i.payload_json,'$.action')='import')"
+    )
+}
+
 pub(super) fn hand_over(
     tx: &Transaction<'_>,
     turn: &DelegatedSession,
@@ -507,9 +515,9 @@ pub(super) fn hand_over(
         (&opened.account_ref, &opened.model, resumed, physical.to_string()),
     )?;
     let (elsewhere, came_back): (bool, bool) = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM physical_sessions WHERE agent_id=?1 AND ordinal<?2 AND NOT (provider=?3 AND ?4 IS NOT NULL AND native_thread_id IS ?4))
+        &format!("SELECT {} OR EXISTS(SELECT 1 FROM physical_sessions WHERE agent_id=?1 AND ordinal<?2 AND NOT (provider=?3 AND ?4 IS NOT NULL AND native_thread_id IS ?4))
              OR EXISTS(SELECT 1 FROM agents a JOIN segments s ON s.segment_id=a.head_segment_id WHERE a.id=?1 AND s.base_seq>0),
-           NOT EXISTS(SELECT 1 FROM physical_sessions WHERE agent_id=?1 AND ordinal=?2-1 AND provider=?3 AND native_thread_id=?4)",
+           NOT EXISTS(SELECT 1 FROM physical_sessions WHERE agent_id=?1 AND ordinal=?2-1 AND provider=?3 AND native_thread_id=?4)", imported("?1")),
         (&id, ordinal, &provider, resumed),
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -606,7 +614,11 @@ fn project_owed(
     }))?;
     write(tx, agent, BindingAction::Attach, handoff)?;
     tx.execute(
-        "UPDATE physical_sessions SET handoff_strategy=? WHERE id=?",
+        &format!(
+            "UPDATE physical_sessions AS p SET handoff_strategy=CASE WHEN ordinal=1 AND {}
+               THEN 'native_import' ELSE ? END WHERE id=?",
+            imported("p.agent_id")
+        ),
         (
             match resumed {
                 Some(_) => "delta_since_last_seen",

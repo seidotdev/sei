@@ -23,6 +23,7 @@ serde_json.workspace = true
 sha2.workspace = true
 uuid = { version = "1", features = ["v4"] }
 ulid = { workspace = true, features = ["std"] }
+zstd = { version = "0.13", default-features = false }
 tokio = { version = "1", features = ["macros", "process", "sync", "time", "rt", "io-util"] }
 
 [dev-dependencies]

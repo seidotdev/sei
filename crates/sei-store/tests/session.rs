@@ -1163,11 +1163,11 @@ mod handover {
 
     mod branch {
         use super::*;
-        use sei_store::{BranchStore, PurgeStore, QueueStore, TimelineStore};
+        use sei_store::{BranchStore, NativeStore, PurgeStore, QueueStore, TimelineStore};
         use sei_types::schema::CheckpointKind;
         use sei_types::store::{
             Cut, CutPoint, DiaryQuery, Forked, PurgeRequest, PurgeTarget, Rewound, SessionFork,
-            SessionRewind, SliceReader,
+            SessionImport, SessionRewind, SliceReader,
         };
         type Answer<T> = Result<T, sei_types::error::SeiError>;
 
@@ -1660,6 +1660,171 @@ mod handover {
             assert_eq!(looked_up(&pool, me(&third), own).unwrap(), ["three"]);
             assert!(open(me(&third), own, E1).is_err());
             open(SliceReader::Owner, own, E1).unwrap();
+        }
+
+        fn elsewhere(data: serde_json::Value) -> sei_types::transcript::Event {
+            serde_json::from_value(json!({ "provenance": null, "data": data })).unwrap()
+        }
+
+        fn taken_over(turn: &DelegatedSession, key: &str) -> SessionImport {
+            let by = json!({ "provider": null, "api": null, "model": null });
+            let mut events = vec![elsewhere(
+                json!({ "kind": "message", "role": "user", "text": "hello",
+                    "content_blocks": [{ "type": "text", "text": "hello" }] }),
+            )];
+            // The last call of a full batch must take its result with it.
+            for n in 0..200 {
+                let id = format!("call_{n}");
+                events.push(elsewhere(json!({ "kind": "tool_call", "tool_call_id": id,
+                    "tool_name": "shell", "producer": by, "input_is_raw_string": false, "input": {} })));
+                // Now and then one that is large, so that size ends a batch too.
+                let out = "x".repeat(if n % 9 == 0 { 250 * 1024 } else { 1 });
+                events.push(elsewhere(
+                    json!({ "kind": "tool_result", "tool_call_id": id,
+                    "is_error": false, "content_blocks": [{ "type": "text", "text": out }] }),
+                ));
+            }
+            SessionImport {
+                idempotency_key: key.into(),
+                request: json!({ "path": "/theirs" }),
+                workspace_id: turn.workspace_id,
+                bot: None,
+                title: "taken over".into(),
+                choice: on("claude"),
+                source: json!({ "harness": "claude" }),
+                native_id: Some("theirs".into()),
+                events,
+            }
+        }
+
+        #[test]
+        fn an_import_is_made_once_whole_and_never_from_a_session_that_runs_here() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, turn) = open(&dir.path().join("space"));
+            given(&pool, &turn, true);
+            end(&pool, &turn, Outcome::Succeeded, "t1");
+            let db = db(&dir);
+            let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+            let import = |new| block_on(pool.import_session(&StoreCaller::Host, new));
+            let made = import(taken_over(&turn, "i")).unwrap();
+            assert_eq!(import(taken_over(&turn, "i")).unwrap(), made);
+            let known = |request| block_on(pool.imported(&StoreCaller::Host, "i", &request));
+            assert_eq!(
+                known(json!({ "path": "/theirs" })).unwrap(),
+                Some(made.clone())
+            );
+            assert!(known(json!({ "path": "/other" })).is_err());
+
+            let all = shown(&db, made.session_id);
+            assert_eq!(all.len(), 402);
+            let apart = "SELECT count(*) FROM timeline_events c JOIN timeline_events r
+               ON r.agent_id=c.agent_id AND r.kind='tool.result'
+                 AND json_extract(r.payload_json,'$.tool_call_id')=json_extract(c.payload_json,'$.tool_call_id')
+               WHERE c.kind='tool.call' AND c.agent_id<>?1 AND c.batch_end_stream_seq<>r.batch_end_stream_seq";
+            let apart: i64 = db
+                .query_row(apart, [turn.session_id.to_string()], |r| r.get(0))
+                .unwrap();
+            assert_eq!(apart, 0);
+            // It speaks for nobody, and nothing waits, runs or is owed because of it.
+            let ours = format!("agent_id='{}'", made.session_id);
+            let posing =
+                "kind<>'branch.created' AND (actor_kind<>'external' OR acts_for_role<>'unknown')";
+            assert_eq!(
+                count(&format!(
+                    "SELECT count(*) FROM timeline_events WHERE {ours} AND {posing}"
+                )),
+                0
+            );
+            for table in ["physical_sessions", "agent_queue_items", "runs"] {
+                assert_eq!(
+                    count(&format!("SELECT count(*) FROM {table} WHERE {ours}")),
+                    0
+                );
+            }
+
+            let sessions = count("SELECT count(*) FROM agents");
+            let refused = |change: &dyn Fn(&mut SessionImport), why: &str| {
+                let mut new = taken_over(&turn, why);
+                change(&mut new);
+                let err = import(new).unwrap_err();
+                assert!(err.message.contains(why), "{why}: {}", err.message);
+                assert_eq!(count("SELECT count(*) FROM agents"), sessions);
+            };
+            // Its file may still hold what was erased here.
+            refused(
+                &|new| new.native_id = Some("t1".into()),
+                &turn.session_id.to_string(),
+            );
+            refused(
+                &|new| new.events = vec![new.events[0].clone(); 50_001],
+                "too long",
+            );
+            refused(&|new| new.events.clear(), "invalid event");
+            // A Bot that does not work on this project, or is no Bot at all.
+            let space: String = db
+                .query_row(
+                    "SELECT id FROM agents WHERE bot_role='space_coordinator'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            refused(
+                &|new| new.bot = Some(space.parse().unwrap()),
+                "storage state has changed",
+            );
+            refused(
+                &|new| new.bot = Some(turn.session_id),
+                "storage state has changed",
+            );
+            db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            db.execute("UPDATE workspaces SET archived_at='now'", [])
+                .unwrap();
+            refused(&|_| {}, "storage state has changed");
+        }
+
+        #[test]
+        fn an_export_holds_the_settled_main_conversation_since_the_last_reset() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, first) = open(&dir.path().join("space"));
+            given(&pool, &first, true);
+            let mut aside = message(&first, E2, "SUBAGENT");
+            aside.subagent_key = Some("child".into());
+            aside.channel = DiaryChannel::Subagent;
+            say(&pool, &first, vec![message(&first, E1, "one done"), aside]);
+            end(&pool, &first, Outcome::Succeeded, "t1");
+            let one = end_of(&pool, &first);
+            let held = || {
+                let all = block_on(pool.conversation(first.session_id)).unwrap();
+                let text = all.events.iter().map(|e| match &e.data {
+                    sei_types::transcript::Content::Message(m) => serde_json::to_value(m).unwrap()
+                        ["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    other => panic!("{other:?}"),
+                });
+                (text.collect::<Vec<_>>(), json!(all.loss.dropped))
+            };
+            assert_eq!(held().0, ["fix the build", "one done"]);
+
+            // Nobody saw how this one ended, so no other CLI may take it as said.
+            let second = resume(&pool, &first, "codex", "LOST").unwrap();
+            given(&pool, &second, true);
+            end(&pool, &second, Outcome::Unknown, "t1");
+            let (texts, dropped) = held();
+            assert_eq!(texts, ["fix the build", "one done"]);
+            assert_eq!(dropped, json!({ "unsettled_input": 1 }));
+
+            // What came before a reset stays there.
+            let db = db(&dir);
+            db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            db.execute(
+                "INSERT INTO work_items(id,kind,origin_role,title,active_agent_id,bound_agent_id,context_reset_seq,held_by_member_id,created_at,updated_at)
+                 VALUES('wrk_01KD0000000000000000000001','task','owner','T',?1,?1,?2,'owner@local','now','now')",
+                (first.session_id.to_string(), one),
+            )
+            .unwrap();
+            assert_eq!(held().0, Vec::<String>::new());
         }
     }
 }

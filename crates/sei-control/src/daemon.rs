@@ -20,6 +20,7 @@ use std::{
 use tokio::{net::UnixStream, sync::Notify};
 
 mod branch;
+mod native;
 mod queue;
 
 /// How long a cold-started daemon waits for its launcher's first connection.
@@ -1454,6 +1455,8 @@ async fn handle(
         "agent.switch_provider" => switch(shared, params, key).await,
         "agent.fork" => branch::fork(shared, params, key).await,
         "agent.rewind" => branch::rewind(shared, params, key).await,
+        "agent.export_native" => native::export(shared, params).await,
+        "agent.import_native" => native::import(shared, params, key).await,
         // Only a full ID stops work; a name could match the wrong Session.
         "session.stop" => {
             let session: AgentId = params["session_id"]
@@ -1860,11 +1863,9 @@ async fn prepare(
              not in the background, from a script or for another agent",
         ));
     }
-    let told = match harness {
-        "codex" => "SEI_CODEX_BIN",
-        "claude" => "SEI_CLAUDE_BIN",
-        "pi" => "SEI_PI_BIN",
-        _ => {
+    let told = match program_name(harness) {
+        Some(name) => name,
+        None => {
             return Err(match shared.providers.uncontained(harness) {
                 Some(why) => error(ErrorCode::ScopeForbidden, &why),
                 None => error(
@@ -1882,6 +1883,16 @@ async fn prepare(
         .ready(harness, shared.ambient.get(told))
         .await?;
     Ok((program, instructions))
+}
+
+/// The variable that names another program for this harness.
+fn program_name(harness: &str) -> Option<&'static str> {
+    Some(match harness {
+        "codex" => "SEI_CODEX_BIN",
+        "claude" => "SEI_CLAUDE_BIN",
+        "pi" => "SEI_PI_BIN",
+        _ => return None,
+    })
 }
 
 /// Accept one turn on a new Session of the project's coordinator.
@@ -1922,22 +1933,7 @@ async fn accept_exec(
     let (program, instructions) = prepare(shared, project, &choice.provider, params).await?;
     let workspace = match existing {
         Some(workspace) => workspace,
-        // The project's own checkout, the default local isolation.
-        None => {
-            shared
-                .workspaces
-                .create(
-                    &StoreCaller::Host,
-                    project,
-                    Some(title.clone()),
-                    CheckoutKind::LocalCheckout,
-                    None,
-                    Vec::new(),
-                    format!("{key}/workspace"),
-                )
-                .await?
-                .workspace
-        }
+        None => own_checkout(shared, project, &title, &key).await?,
     };
     // Refused while a rollback is changing the checkout, before the input is accepted.
     let hold = shared.checkpoints.hold(workspace.checkout_id)?;
@@ -1983,6 +1979,25 @@ async fn accept_exec(
             joined: None,
         }),
     ))
+}
+
+/// The project's own checkout, the default local isolation.
+async fn own_checkout(
+    shared: &Shared,
+    project: ProjectId,
+    title: &str,
+    key: &str,
+) -> Result<sei_types::store::WorkspaceView, SeiError> {
+    let opened = shared.workspaces.create(
+        &StoreCaller::Host,
+        project,
+        Some(title.to_owned()),
+        CheckoutKind::LocalCheckout,
+        None,
+        Vec::new(),
+        format!("{key}/workspace"),
+    );
+    Ok(opened.await?.workspace)
 }
 
 /// Accept another turn on an existing Session. Its prompt, if any, is sent only after the

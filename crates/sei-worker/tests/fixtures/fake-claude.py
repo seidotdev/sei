@@ -10,7 +10,7 @@ instruction and prompt, and `<log>.claude` every process."""
 import json, os, sys, threading, time, uuid
 
 if sys.argv[1:] == ["--version"]:
-    print("2.1.354 (Claude Code)")
+    print("2.1.355 (Claude Code)")
     sys.exit()
 
 # A repository's settings run commands unasked, so only its CLAUDE.md may be loaded.

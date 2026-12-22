@@ -238,6 +238,43 @@ enum Session {
         #[arg(long)]
         json: bool,
     },
+    /// Write a Session as a session file of another CLI, which can then resume it by its own
+    /// ID. The file is a copy of its own. Prints its path.
+    ExportNative {
+        /// Full Session ID or exact name.
+        target: String,
+        #[arg(long, value_name = "CLI", value_parser = ["claude", "codex", "pi"])]
+        to: String,
+        /// Only say what would be written and what would be lost.
+        #[arg(long)]
+        dry_run: bool,
+        /// Write this file instead, in place of one where the CLI looks for its sessions.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take over a session file of another CLI as a new Session, which goes on with the first
+    /// input you send. The file is only read. Prints the new Session's ID.
+    ImportNative {
+        /// The session file.
+        source: PathBuf,
+        #[arg(long, value_name = "CLI", value_parser = ["claude", "codex", "pi"])]
+        from: String,
+        #[arg(
+            long,
+            required_unless_present = "workspace",
+            conflicts_with = "workspace"
+        )]
+        project: Option<String>,
+        #[arg(long, visible_alias = "wks")]
+        workspace: Option<String>,
+        /// The Bot it belongs to; the project's Coordinator by default.
+        #[arg(long, value_name = "BOT-ID")]
+        bot: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Take a Session at rest back to an earlier point. Its history is kept and can be returned
     /// to; what already happened outside is not undone. Prints the message that left first, to
     /// change and send again.
@@ -887,6 +924,57 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             open_tools(&made);
             return Ok(());
         }
+        Session::ExportNative {
+            target,
+            to,
+            dry_run,
+            out,
+            json,
+        } => {
+            let out = out.map(std::path::absolute).transpose();
+            let out = out.map_err(|e| (1, e.to_string()))?;
+            let params = json!({ "target": target, "to": to, "dry_run": dry_run, "out": out });
+            let made = (call(home, "agent.export_native", params, None).await).map_err(fail)?;
+            if json {
+                println!("{made}");
+                return Ok(());
+            }
+            println!("{}", made["path"].as_str().unwrap_or_default());
+            lost(&made["loss"]);
+            if dry_run {
+                eprintln!("nothing was written");
+            } else {
+                if let Some(resume) = made["resume"].as_str() {
+                    let cwd = made["cwd"].as_str().unwrap_or_default();
+                    eprintln!("in {cwd}, go on with `{resume}`");
+                }
+                eprintln!(
+                    "this copy is on its own: what you later say or purge in Sei does not change it"
+                );
+            }
+            return Ok(());
+        }
+        Session::ImportNative {
+            source,
+            from,
+            project,
+            workspace,
+            bot,
+            json,
+        } => {
+            let source = std::path::absolute(source).map_err(|e| (1, e.to_string()))?;
+            let params = json!({ "from": from, "path": source, "project_id": project,
+                "workspace_id": workspace, "bot": bot });
+            let key = Some(new_key());
+            let made = (call(home, "agent.import_native", params, key).await).map_err(fail)?;
+            if json {
+                println!("{made}");
+            } else {
+                println!("{}", made["session_id"].as_str().unwrap_or_default());
+                lost(&made["source"]["loss"]);
+            }
+            return Ok(());
+        }
         Session::Rewind {
             target,
             at_seq,
@@ -1006,9 +1094,26 @@ fn open_tools(cut: &serde_json::Value) {
     }
 }
 
+/// What a copy between two CLIs left out or changed, by kind and count.
+fn lost(loss: &serde_json::Value) {
+    for (key, what) in [("dropped", "left out"), ("transformed", "changed")] {
+        let counts = loss[key].as_object().into_iter().flatten();
+        let counts: Vec<String> = counts
+            .map(|(kind, n)| format!("{n} {}", kind.replace('_', " ")))
+            .collect();
+        if !counts.is_empty() {
+            eprintln!("{what}: {}", counts.join(", "));
+        }
+    }
+}
+
 fn operation_line(done: &serde_json::Value) -> String {
     let op = &done["operation"];
     let what = match op["action"].as_str() {
+        Some("import") => {
+            let from = op["source"]["harness"].as_str().unwrap_or_default();
+            format!("imported from {from}")
+        }
         Some("fork") => format!("forked at {} into {}", op["at_seq"], op["to"]["agent_id"]),
         Some("rewind") if op["undoes"].is_string() => format!("rewind undone, to {}", op["at_seq"]),
         Some("rewind") => format!("rewound to {}", op["at_seq"]),

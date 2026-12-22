@@ -417,7 +417,7 @@ pub fn tool_output(
 /// Head and tail of an externalized output.
 const PREVIEW_BYTES: usize = 16 * 1024;
 
-fn preview(text: &str, budget: usize) -> String {
+pub(crate) fn preview(text: &str, budget: usize) -> String {
     let half = budget / 2;
     let mut head = half.min(text.len());
     while !text.is_char_boundary(head) {

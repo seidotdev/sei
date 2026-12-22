@@ -82,7 +82,8 @@ pub(super) const SETTLED: &str =
     WHERE s.segment_id=e.segment_id AND s.stream_seq>e.stream_seq AND s.causation_event_id=e.id
       AND s.kind='execution.observed' AND s.actor_kind='system' AND s.codec=0
       AND json_extract(s.payload_json,'$.outcome') IN ('unknown','not_run')))";
-const NOT_RECALLED: &str = "NOT EXISTS(SELECT 1 FROM agent_queue_items q WHERE q.agent_id=:source
+pub(super) const NOT_RECALLED: &str =
+    "NOT EXISTS(SELECT 1 FROM agent_queue_items q WHERE q.agent_id=:source
     AND q.input_event_id=e.id AND q.status IN ('cancelled','recalled'))";
 
 pub(super) fn page(
