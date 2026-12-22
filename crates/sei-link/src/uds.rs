@@ -1,7 +1,7 @@
 //! The Space's public endpoint, `$SEI_HOME/daemon.sock`.
 //!
-//! Only an incoming publisher changes the public name, by one `link` or one `rename`. An
-//! exiting daemon never removes it, so it cannot delete a successor's live socket.
+//! Only a publisher changes the public name, by one `link` or one `rename`. An exiting daemon
+//! never removes it, so it cannot delete a successor's live socket.
 use std::{
     fs, io,
     os::unix::{
@@ -49,15 +49,10 @@ pub fn is_dead(path: &Path) -> io::Result<bool> {
 /// name with one `rename` only after two probes and an unchanged inode prove it dead.
 pub fn publish(home: &Path) -> Result<UnixListener, PublishError> {
     let public = home.join(SOCKET);
-    let private = home.join(format!(
-        ".s{:010x}",
-        ulid::Ulid::generate().random() & 0xff_ffff_ffff
-    ));
-    let listener = UnixListener::bind(&private)?;
-    let cleanup = Private(private.clone());
-    fs::set_permissions(&private, fs::Permissions::from_mode(0o600))?;
-    let ours = fs::symlink_metadata(&private)?;
-    match fs::hard_link(&private, &public) {
+    let (listener, cleanup) = bind(home)?;
+    let private = &cleanup.0;
+    let ours = fs::symlink_metadata(private)?;
+    match fs::hard_link(private, &public) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let before = fs::symlink_metadata(&public)?;
@@ -69,7 +64,7 @@ pub fn publish(home: &Path) -> Result<UnixListener, PublishError> {
                 // Someone else replaced it in between. Their endpoint wins.
                 return Err(PublishError::Incumbent);
             }
-            fs::rename(&private, &public)?;
+            fs::rename(private, &public)?;
         }
         Err(e) => return Err(e.into()),
     }
@@ -79,6 +74,32 @@ pub fn publish(home: &Path) -> Result<UnixListener, PublishError> {
     }
     drop(cleanup);
     Ok(listener)
+}
+
+/// Put a new listener in place of the live daemon's, in one step: for its successor, which it
+/// has agreed to, or for that daemon itself when the successor gave up. Connections wait in the
+/// listener until its owner accepts them.
+pub fn take_over(home: &Path) -> io::Result<UnixListener> {
+    let (listener, private) = bind(home)?;
+    fs::rename(&private.0, home.join(SOCKET))?;
+    Ok(listener)
+}
+
+/// Which file the public name is now.
+pub fn endpoint(home: &Path) -> io::Result<(u64, u64)> {
+    let file = fs::symlink_metadata(home.join(SOCKET))?;
+    Ok((file.dev(), file.ino()))
+}
+
+fn bind(home: &Path) -> io::Result<(UnixListener, Private)> {
+    let private = home.join(format!(
+        ".s{:010x}",
+        ulid::Ulid::generate().random() & 0xff_ffff_ffff
+    ));
+    let listener = UnixListener::bind(&private)?;
+    let private = Private(private);
+    fs::set_permissions(&private.0, fs::Permissions::from_mode(0o600))?;
+    Ok((listener, private))
 }
 
 /// Removes only this publisher's private name.

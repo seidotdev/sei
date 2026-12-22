@@ -23,7 +23,7 @@ pub struct ExpectedHead {
     pub stream_seq: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct NewEvent {
     pub id: EventId,
     pub channel: DiaryChannel,
@@ -808,9 +808,12 @@ pub trait SessionStore {
         expected: ExpectedHead,
         events: Vec<NewEvent>,
     ) -> StoreResult<CommitReceipt>;
-    /// Settle every turn a previous daemon left running, as lost. Nothing is run again.
-    /// Returns the Sessions settled.
-    async fn reconcile_sessions(&self) -> StoreResult<Vec<AgentId>>;
+    /// Settle every turn a previous daemon left running, as lost, except those whose Worker was
+    /// found and joined. Nothing is run again. Returns the Sessions settled.
+    async fn reconcile_sessions(
+        &self,
+        adopted: &[crate::id::PhysicalSessionId],
+    ) -> StoreResult<Vec<AgentId>>;
     /// Open another turn on an idle Session whose last vendor session can be continued. The
     /// same key returns the original turn with `fresh = false` and nothing is sent again.
     async fn resume_session(

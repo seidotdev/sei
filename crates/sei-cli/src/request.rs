@@ -189,7 +189,8 @@ pub async fn run(home: &Path, request: Request) -> Result<(), (u8, String)> {
     params["repair_attempts"] = json!(request.verify.repair_attempts);
     let key = crate::new_key();
     if request.background {
-        let accepted = accept(&mut connection, home, method, params, key).await?;
+        let accepted = connection.call_keyed(method, params, Some(key)).await;
+        let accepted = accepted.map_err(crate::fail)?;
         let session = accepted["session"]["session_id"]
             .as_str()
             .unwrap_or_default()
@@ -221,30 +222,6 @@ async fn connect(home: &Path) -> Result<Connection, (u8, String)> {
         .await
         .map_err(crate::fail)?
         .expect("started"))
-}
-
-/// Durable acceptance. A lost reply is retried once with the same key, which only reads the
-/// receipt; a new key is never used.
-async fn accept(
-    connection: &mut Connection,
-    home: &Path,
-    method: &str,
-    params: Value,
-    key: String,
-) -> Result<Value, (u8, String)> {
-    match connection
-        .call_keyed(method, params.clone(), Some(key.clone()))
-        .await
-    {
-        Err(LinkError::Unreachable(_) | LinkError::Io(_)) => {
-            let mut again = connect(home).await?;
-            again
-                .call_keyed(method, params, Some(key))
-                .await
-                .map_err(crate::fail)
-        }
-        other => other.map_err(crate::fail),
-    }
 }
 
 async fn turn(

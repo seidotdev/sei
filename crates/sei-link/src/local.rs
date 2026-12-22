@@ -91,7 +91,8 @@ impl Connection {
     }
 
     /// Like `call_keyed`, passing each event the call streams, by topic, to `on_event` until
-    /// the reply arrives.
+    /// the reply arrives. If the daemon goes away first, the next one is asked: a key makes that
+    /// safe, and so does a request that only watches. Its events then start over.
     pub async fn call_streaming(
         &mut self,
         method: &str,
@@ -99,6 +100,9 @@ impl Connection {
         idempotency_key: Option<String>,
         mut on_event: impl FnMut(&str, &Value),
     ) -> Result<Value, LinkError> {
+        let repeats =
+            idempotency_key.is_some() || params["wait"] == true || method == "session.attach";
+        let mut lost = 0;
         loop {
             let sent = self.exchange(
                 method,
@@ -106,15 +110,24 @@ impl Connection {
                 idempotency_key.clone(),
                 &mut on_event,
             );
-            match (sent.await, self.again.take()) {
+            let result = sent.await;
+            let next = match &result {
                 // It was refused, not run, so the daemon that comes next can have it.
-                (Err(LinkError::Refused(e)), Some((home, keep_alive, start)))
-                    if e.code == ErrorCode::DaemonShuttingDown =>
-                {
-                    let next = connect(&home, keep_alive, Some(start)).await?;
-                    *self = next.expect("started");
+                Err(LinkError::Refused(e)) => e.code == ErrorCode::DaemonShuttingDown,
+                Err(LinkError::Unreachable(_) | LinkError::Io(_)) => {
+                    lost += 1;
+                    repeats && lost <= MAX_LOST
                 }
-                (result, again) => {
+                _ => false,
+            };
+            match self.again.take() {
+                Some((home, keep_alive, start)) if next => {
+                    let next = connect(&home, keep_alive, Some(start)).await?;
+                    let launched = self.launched.take();
+                    *self = next.expect("started");
+                    self.launched = self.launched.take().or(launched);
+                }
+                again => {
                     self.again = again;
                     return result;
                 }
@@ -240,11 +253,14 @@ async fn probe(home: &Path, keep_alive: bool) -> Result<Probe, LinkError> {
 /// Starts the daemon for a Space directory and returns its process.
 pub type Launcher = dyn Fn(&Path) -> Result<Child, LinkError> + Sync;
 
-/// Connect to the Space's daemon. Without `start`, report `None` when no daemon runs.
-/// With `start`, one caller at a time may launch it under `run/start.lock`.
+/// How many daemons one request may lose: it could be what ends them.
+const MAX_LOST: u32 = 3;
+
 /// Exit status of a daemon that found another one holding its Space (`EX_TEMPFAIL`).
 pub const EXIT_INCUMBENT: u8 = 75;
 
+/// Connect to the Space's daemon. Without `start`, report `None` when no daemon runs.
+/// With `start`, one caller at a time may launch it under `run/start.lock`.
 pub async fn connect(
     home: &Path,
     keep_alive: bool,
@@ -253,12 +269,14 @@ pub async fn connect(
     connect_holding(home, keep_alive, start, None).await
 }
 
-/// Have `start` take over from the daemon that runs now, once that one has nothing left to
-/// finish, or `None` when no daemon runs. Until then it goes on serving, and still does if its
-/// work takes longer than `wait`. Returns its last status too.
+/// Have the daemon `successor` starts take over from the one that runs now, or `None` when no
+/// daemon runs. Work gets `wait` to end first; what still runs then goes on under the new one.
+/// Until that has the Space, the old one can go on as before, and does if anything fails.
+/// Returns its last status too.
 pub async fn replace(
     home: &Path,
     start: &'static Launcher,
+    successor: impl FnOnce(&Path, &str) -> Result<Child, LinkError>,
     wait: Duration,
 ) -> Result<Option<(Value, Connection)>, LinkError> {
     let Some(mut old) = connect(home, true, None).await? else {
@@ -277,16 +295,46 @@ pub async fn replace(
     let lock = start_lock(&home.canonicalize()?, Instant::now() + START_TIMEOUT).await?;
     let request = json!({ "generation": old.generation(), "wait_secs": wait.as_secs() });
     old.call("daemon.drain", request).await?;
-    drop(old);
-    let new = connect_holding(home, true, Some(start), Some(lock)).await?;
+    let child = successor(home, old.generation())?;
+    // Its connection stays open until then: the old daemon goes on when it closes.
+    let new = connect_holding(home, true, Some(start), Some((lock, child))).await?;
     Ok(Some((status, new.expect("started"))))
+}
+
+/// For a daemon that replaces the one of launch `generation`: put its endpoint in that one's
+/// place, where requests queue from then on, and have the other leave.
+pub async fn take_over(
+    home: &Path,
+    generation: &str,
+) -> Result<std::os::unix::net::UnixListener, LinkError> {
+    let mut old = UnixStream::connect(home.join(uds::SOCKET)).await?;
+    let listener = uds::take_over(home)?;
+    let request = Envelope::Request {
+        id: "1".into(),
+        method: "daemon.yield".into(),
+        idempotency_key: None,
+        traceparent: None,
+        params: json!({ "generation": generation }),
+    };
+    frame::write(&mut old, &request).await?;
+    match frame::read(&mut old).await? {
+        Some(Envelope::Response {
+            reply: Reply::Success { .. },
+            ..
+        }) => Ok(listener),
+        Some(Envelope::Response {
+            reply: Reply::Failure { error, .. },
+            ..
+        }) => Err(LinkError::Refused(error)),
+        _ => Err(LinkError::Unreachable("it did not answer".into())),
+    }
 }
 
 async fn connect_holding(
     home: &Path,
     keep_alive: bool,
     start: Option<&'static Launcher>,
-    mut lock: Option<fs::File>,
+    started: Option<(fs::File, Child)>,
 ) -> Result<Option<Connection>, LinkError> {
     let home = match start {
         Some(_) => prepare_home(home)?,
@@ -297,7 +345,7 @@ async fn connect_holding(
         },
     };
     let deadline = Instant::now() + START_TIMEOUT;
-    let mut child: Option<Child> = None;
+    let (mut lock, mut child) = started.unzip();
     loop {
         match probe(&home, keep_alive).await? {
             Probe::Ready(mut connection) => {
@@ -424,6 +472,40 @@ mod tests {
         let both = tokio::time::timeout(Duration::from_secs(5), both).await;
         let (got, _open) = both.expect("the next daemon was asked");
         assert_eq!(got.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn only_a_request_that_can_be_told_apart_is_sent_again_after_a_lost_connection() {
+        for key in [Some("k".to_owned()), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = prepare_home(dir.path()).unwrap();
+            let listener = tokio::net::UnixListener::bind(home.join(uds::SOCKET)).unwrap();
+            let daemon = async {
+                let mut seen = 0;
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    greet(&mut stream, &home).await;
+                    let (id, _) = asked(&mut stream).await;
+                    seen += 1;
+                    if seen == 2 {
+                        answer(&mut stream, id, json!({ "ok": true, "result": 7 })).await;
+                        std::future::pending::<()>().await;
+                    }
+                }
+            };
+            let keyed = key.is_some();
+            let client = async {
+                let start: &'static Launcher = &|_| unreachable!("one answers already");
+                let mut connection = connect(&home, false, Some(start)).await.unwrap().unwrap();
+                connection.call_keyed("m", json!({}), key).await
+            };
+            let got = tokio::select! {
+                got = client => got,
+                () = daemon => unreachable!(),
+                () = tokio::time::sleep(Duration::from_secs(5)) => panic!("no answer"),
+            };
+            assert_eq!(got.is_ok(), keyed, "{got:?}");
+        }
     }
 
     #[tokio::test]

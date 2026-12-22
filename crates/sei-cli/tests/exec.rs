@@ -92,6 +92,10 @@ fn command(dir: &Path, mode: &str, args: &[&str]) -> Command {
     command
 }
 
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 fn sei(dir: &Path, mode: &str, args: &[&str]) -> Output {
     command(dir, mode, args).output().unwrap()
 }
@@ -717,6 +721,33 @@ fn turns(log: &Path) -> Vec<String> {
         .collect()
 }
 
+fn daemon_of(worker: i64) -> nix::unistd::Pid {
+    let ps = Command::new("ps")
+        .args(["-o", "ppid=", "-p", &worker.to_string()])
+        .output()
+        .unwrap();
+    let daemon: i32 = String::from_utf8_lossy(&ps.stdout).trim().parse().unwrap();
+    assert!(daemon > 1, "its daemon still runs");
+    nix::unistd::Pid::from_raw(daemon)
+}
+
+/// End the daemon that started this Worker, without giving it time for anything.
+fn kill_daemon(worker: i64) {
+    let kill = nix::sys::signal::Signal::SIGKILL;
+    nix::sys::signal::kill(daemon_of(worker), kill).unwrap();
+}
+
+/// The client goes and then the daemon, before that can notice. Alone, a client would start the
+/// next daemon.
+fn kill_daemon_and_client(worker: i64, mut client: std::process::Child) {
+    use nix::sys::signal::{Signal, kill};
+    let daemon = daemon_of(worker);
+    kill(daemon, Signal::SIGSTOP).unwrap();
+    client.kill().and_then(|()| client.wait()).unwrap();
+    // The system already hangs up on a stopped daemon that this client had started.
+    let _ = kill(daemon, Signal::SIGKILL);
+}
+
 fn hanging_exec(dir: &Path, project: &str, log: &Path) -> (std::process::Child, serde_json::Value) {
     let mut child = command(
         dir,
@@ -810,21 +841,17 @@ fn a_turn_left_running_when_the_daemon_dies_is_settled_on_restart_without_rerunn
     let (dir, _repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.path().join("turns.log");
-    let _daemon = resident(dir.path(), &log);
-    let (child, pids) = hanging_exec(dir.path(), &project, &log);
-    let worker = pids["worker"].as_i64().unwrap();
-    let ps = Command::new("ps")
-        .args(["-o", "ppid=", "-p", &worker.to_string()])
+    let out = command(dir.path(), "hang", &["daemon", "start"])
+        .env("FAKE_TURNS_LOG", &log)
+        .env("SEI_ORPHAN_SECS", "1")
         .output()
         .unwrap();
-    let daemon: i32 = String::from_utf8_lossy(&ps.stdout).trim().parse().unwrap();
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(daemon),
-        nix::sys::signal::Signal::SIGKILL,
-    )
-    .unwrap();
-    let _ = child.wait_with_output().unwrap();
-    // The Worker loses its link, cancels and stops its harness on its own.
+    assert!(out.status.success());
+    let _daemon = Resident(dir.path().to_owned());
+    let (child, pids) = hanging_exec(dir.path(), &project, &log);
+    let worker = pids["worker"].as_i64().unwrap();
+    kill_daemon_and_client(worker, child);
+    // No daemon comes in time, so the Worker cancels and stops its harness on its own.
     wait_for("the Worker to stop", || !alive(worker));
     wait_for("the harness and its tool to stop", || {
         !alive(pids["codex"].as_i64().unwrap()) && !alive(pids["tool"].as_i64().unwrap())
@@ -2191,9 +2218,10 @@ fn bg_shell_and_live_grandchildren_keep_session_pending_until_settled() {
         text.split_whitespace().nth(1).unwrap().to_owned()
     };
     assert_eq!(state(), "pending");
-    let out = sei(dir.path(), "edit", &["daemon", "upgrade", "--wait", "0"]);
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(said.contains("0 turns and 1 background"), "{said}");
+    let mut upgrade = command(dir.path(), "hang", &["daemon", "upgrade"]);
+    let out = upgrade.env("FAKE_TURNS_LOG", &log).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(state(), "pending", "it goes on under the new version");
 
     // Its end and what the harness then said on its own are both in the history.
     fs::write(log.with_extension("log.go"), "").unwrap();
@@ -3289,50 +3317,81 @@ fn a_fork_leaves_its_running_source_alone_and_can_take_the_code_along() {
     assert!(!lines(&id).contains("edit five") && !lines(&id).contains("edit four"));
 }
 
+fn daemon_status(dir: &Path) -> serde_json::Value {
+    let out = sei(dir, "hang", &["daemon", "status"]);
+    let line = String::from_utf8(out.stdout).unwrap();
+    serde_json::from_str(line.split_once(": ").unwrap().1).unwrap()
+}
+
+/// Everything recorded of a Session, and how often each fact is.
+fn facts(dir: &Path, session: &str) -> Vec<(String, serde_json::Value)> {
+    let db = rusqlite::Connection::open(dir.join("space/sei.db")).unwrap();
+    let mut query = db
+        .prepare("SELECT kind,payload_json,stream_seq FROM timeline_events WHERE agent_id=? ORDER BY stream_seq")
+        .unwrap();
+    let rows = query.query_map([session], |r| {
+        let payload: String = r.get(1)?;
+        Ok((
+            r.get(0)?,
+            serde_json::from_str(&payload).unwrap(),
+            r.get(2)?,
+        ))
+    });
+    let rows: Vec<(String, serde_json::Value, i64)> = rows.unwrap().map(Result::unwrap).collect();
+    let seqs: Vec<i64> = rows.iter().map(|r| r.2).collect();
+    assert_eq!(seqs, (1..=rows.len() as i64).collect::<Vec<_>>(), "no gap");
+    rows.into_iter()
+        .map(|(kind, payload, _)| (kind, payload))
+        .collect()
+}
+
+fn count(facts: &[(String, serde_json::Value)], kind: &str) -> usize {
+    facts.iter().filter(|f| f.0 == kind).count()
+}
+
 #[test]
 fn single_writer_rolling_upgrade_hands_off_writer_lock_without_checkout_race() {
+    use std::os::unix::fs::MetadataExt;
     let (dir, _repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.path().join("turns.log");
     let _daemon = resident(dir.path(), &log);
-    let status = || -> serde_json::Value {
-        let out = sei(dir.path(), "hang", &["daemon", "status"]);
-        let line = String::from_utf8(out.stdout).unwrap();
-        serde_json::from_str(line.split_once(": ").unwrap().1).unwrap()
-    };
+    let status = || daemon_status(dir.path());
     let upgrade = |wait: &str| {
         let mut upgrade = command(dir.path(), "hang", &["daemon", "upgrade", "--wait", wait]);
         upgrade.env("FAKE_TURNS_LOG", &log);
         upgrade.stdout(Stdio::piped()).stderr(Stdio::piped());
         upgrade.spawn().unwrap()
     };
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let endpoint = || {
+        fs::symlink_metadata(dir.path().join("space/daemon.sock"))
+            .unwrap()
+            .ino()
+    };
     let first = status();
     let id = busy(dir.path(), &project, "fake:tool one", &log);
+    // One client waits for its answer in a terminal, another only watches.
     let mut args = vec!["exec", "--project", &project];
     args.extend(PASS);
-    args.push("fake:edit idle");
-    let out = sei(dir.path(), "hang", &args);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    let idle: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let idle = idle["session"]["session_id"].as_str().unwrap();
-
-    // Not within the time given: the turn and the daemon go on.
-    let out = upgrade("0").wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(text(&out.stderr).contains("1 turns and 0 background"));
-    // The one who asked is gone: the same.
-    let mut left = upgrade("60");
-    wait_for("the drain", || status()["draining"] == true);
-    left.kill().unwrap();
-    left.wait().unwrap();
-    wait_for("the daemon to serve again", || {
-        status()["draining"] == false
+    args.push("fake:tool two");
+    let mut asking = command(dir.path(), "hang", &args);
+    let asking = (asking.stdout(Stdio::piped()).stderr(Stdio::piped()))
+        .spawn()
+        .unwrap();
+    wait_for("the second turn", || turns(&log).len() == 2);
+    let started = || fs::read_to_string(log.with_extension("log.codex")).unwrap();
+    let before = started();
+    let mut watching = command(dir.path(), "hang", &["attach", &id]);
+    let mut watching = (watching.stdout(Stdio::piped()).stderr(Stdio::piped()))
+        .spawn()
+        .unwrap();
+    let watched = watch_stdout(&mut watching);
+    wait_for("the history", || {
+        watched.lock().unwrap().contains("fake:tool one")
     });
-    assert_eq!(status()["launch_generation"], first["launch_generation"]);
-    assert!(live(dir.path(), &id));
 
-    let waiting = upgrade("60");
+    // Whoever asks for the upgrade leaves again: the daemon goes on.
+    let mut left = upgrade("60");
     wait_for("the drain", || status()["draining"] == true);
     let out = upgrade("60").wait_with_output().unwrap();
     assert!(text(&out.stderr).contains("another upgrade already waits"));
@@ -3341,27 +3400,45 @@ fn single_writer_rolling_upgrade_hands_off_writer_lock_without_checkout_race() {
     args.push("fake:edit refused");
     let out = sei(dir.path(), "hang", &args);
     assert!(
-        !out.status.success() && text(&out.stderr).contains("no new turn starts"),
+        text(&out.stderr).contains("no new turn starts"),
         "{}",
         text(&out.stderr)
     );
-    // An input can wait for the next daemon, and so can whoever waits for that input.
-    let item = queued(dir.path(), idle, "fake:edit two");
+    left.kill().unwrap();
+    left.wait().unwrap();
+    wait_for("the daemon to serve again", || {
+        status()["draining"] == false
+    });
+    // A daemon that nobody agreed to puts its endpoint in place, and gets nothing.
+    let launch = first["launch_generation"].as_str().unwrap();
+    let mut claim = command(dir.path(), "hang", &["daemon", "run", "--replaces", launch]);
+    assert!(!claim.output().unwrap().status.success());
+    assert_eq!(status()["launch_generation"], first["launch_generation"]);
+    assert_eq!(status()["resident"], true);
+
+    let item = queued(dir.path(), &id, "fake:edit three");
     let mut waiter = command(
         dir.path(),
         "hang",
-        &["session", "queue", "list", idle, "--item", &item, "--wait"],
+        &["session", "queue", "list", &id, "--item", &item, "--wait"],
     );
     let mut waiter = waiter.stdout(Stdio::null()).spawn().unwrap();
     let over = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
-        // Whoever comes along meanwhile notices nothing.
+        // Reads and writes keep coming, and nobody notices anything.
         let others: Vec<_> = (0..4)
-            .map(|_| {
-                scope.spawn(|| {
+            .map(|n| {
+                let (id, over, dir) = (&id, &over, &dir);
+                scope.spawn(move || {
                     let mut asked = 0;
                     while !over.load(std::sync::atomic::Ordering::Relaxed) {
-                        let (code, _, said) = session(dir.path(), &["status", &id]);
+                        let (code, _, said) = match n {
+                            0 => {
+                                let item = queued(dir.path(), id, "fake:edit dropped");
+                                session(dir.path(), &["queue", "recall", &item])
+                            }
+                            _ => session(dir.path(), &["status", id]),
+                        };
                         assert_eq!(code, 0, "{said}");
                         asked += 1;
                     }
@@ -3369,27 +3446,322 @@ fn single_writer_rolling_upgrade_hands_off_writer_lock_without_checkout_race() {
                 })
             })
             .collect();
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(live(dir.path(), &id), "the turn was not cut short");
-        assert_eq!(turns(&log), ["tool", "edit"], "nor was the input sent");
-        fs::write(log.with_extension("log.go"), "").unwrap();
-        let out = waiting.wait_with_output().unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        over.store(true, std::sync::atomic::Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(200));
+        let out = upgrade("0").wait_with_output().unwrap();
         assert!(out.status.success(), "{}", text(&out.stderr));
+        over.store(true, std::sync::atomic::Ordering::Relaxed);
         for other in others {
             assert!(other.join().unwrap() > 0);
         }
     });
-    assert!(waiter.wait().unwrap().success());
     let next = status();
     assert_ne!(next["launch_generation"], first["launch_generation"]);
     assert_eq!(next["resident"], true, "it stays, as the one before did");
-    assert_eq!(turns(&log), ["tool", "edit", "edit"]);
+    let ours = endpoint();
+    assert!(
+        !daemon_gone(dir.path()),
+        "the new daemon has the writer lock"
+    );
+    // It is the one that took the endpoint over and waited, not one started afterwards.
+    let ps = Command::new("ps")
+        .args(["-axo", "command"])
+        .output()
+        .unwrap();
+    assert!(
+        (text(&ps.stdout).lines()).any(|run| {
+            run.contains(dir.path().to_str().unwrap()) && run.contains("--replaces")
+        })
+    );
+
+    // Both turns still run, in the same processes, and the code is still theirs.
+    assert!(live(dir.path(), &id));
+    assert_eq!(started(), before);
+    assert!(before.lines().all(|pid| alive(pid.parse().unwrap())));
+    let db = rusqlite::Connection::open(dir.path().join("space/sei.db")).unwrap();
+    let point: String = db
+        .query_row("SELECT id FROM checkpoints LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let out = sei(dir.path(), "hang", &["checkpoint", "rollback", &point]);
+    let said = text(&out.stderr);
+    assert!(said.contains("another session is working in"), "{said}");
+    // The new daemon reaches the turn too.
+    let (code, _, said) = session(
+        dir.path(),
+        &[
+            "send",
+            &id,
+            "also this",
+            "--urgency",
+            "steer",
+            "--pass-env",
+            "FAKE_CODEX",
+            "--pass-env",
+            "FAKE_TURNS_LOG",
+        ],
+    );
+    assert_eq!(code, 0, "{said}");
+    wait_for("the guidance", || {
+        sent(&log).iter().any(|s| s.contains("also this"))
+    });
+    assert_eq!(turns(&log), ["tool", "tool"], "nothing ran again");
+
+    fs::write(log.with_extension("log.go"), "").unwrap();
+    let out = asking.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["outcome"]["end"]["status"], "completed", "{answer}");
+    assert!(watching.wait().unwrap().success());
+    assert!(waiter.wait().unwrap().success());
+    // The input that waited was sent by the new daemon, once.
+    assert_eq!(turns(&log), ["tool", "tool", "edit"]);
     let prompts = sent(&log);
-    for prompt in ["prompt:fake:tool one", "prompt:fake:edit two"] {
-        assert_eq!(prompts.iter().filter(|p| *p == prompt).count(), 1);
+    for prompt in ["fake:tool one", "fake:tool two", "fake:edit three"] {
+        let prompt = format!("prompt:{prompt}");
+        assert_eq!(
+            prompts.iter().filter(|p| **p == prompt).count(),
+            1,
+            "{prompts:?}"
+        );
     }
-    let (_, said, _) = session(dir.path(), &["status", &id]);
-    assert!(!said.contains("interrupted"), "{said}");
+    assert!(
+        !prompts
+            .iter()
+            .any(|p| p.contains("dropped") || p.contains("refused"))
+    );
+    let other = answer["session"]["session_id"].as_str().unwrap();
+    // One for each turn, and one for the guidance.
+    for (session, confirmed) in [(id.as_str(), 3), (other, 1)] {
+        let facts = facts(dir.path(), session);
+        assert_eq!(count(&facts, "tool.call"), count(&facts, "tool.result"));
+        assert_eq!(count(&facts, "native.confirmed"), confirmed);
+        assert!(
+            !facts.iter().any(|(_, p)| p["phase"] == "observation_lost"),
+            "{facts:?}"
+        );
+    }
+    assert_eq!(
+        endpoint(),
+        ours,
+        "the old daemon left the new endpoint alone"
+    );
+}
+
+#[test]
+fn a_worker_goes_on_when_its_daemon_dies_and_the_next_one_finishes_the_turn_once() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let id = busy(dir.path(), &project, "fake:edit zero", &log);
+    // The turn that goes on came from the queue, and another input waits behind it.
+    queued(dir.path(), &id, "fake:tool one");
+    wait_for("the next turn", || turns(&log).len() == 2);
+    wait_for("the tool", || {
+        let (_, now, _) = session(dir.path(), &["status", &id, "--json"]);
+        serde_json::from_str::<serde_json::Value>(&now).unwrap()["turn"]["tools"][0].is_object()
+    });
+    let item = queued(dir.path(), &id, "fake:edit two");
+    let pids: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(log.with_extension("log.pids")).unwrap()).unwrap();
+    let worker = pids["worker"].as_i64().unwrap();
+    kill_daemon(worker);
+    wait_for("the lock to free", || daemon_gone(dir.path()));
+    // It ends while nobody is there to hear it.
+    fs::write(log.with_extension("log.go"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(alive(worker), "it waits to be heard");
+
+    let start = command(dir.path(), "hang", &["daemon", "start"])
+        .env("FAKE_TURNS_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(start.status.success(), "{}", text(&start.stderr));
+    let (code, _, said) = session(
+        dir.path(),
+        &["queue", "list", &id, "--item", &item, "--wait"],
+    );
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(turns(&log), ["edit", "tool", "edit"], "each ran once");
+    let facts = facts(dir.path(), &id);
+    assert_eq!(count(&facts, "tool.call"), count(&facts, "tool.result"));
+    assert_eq!(count(&facts, "native.confirmed"), 3);
+    assert!(
+        !facts.iter().any(|(_, p)| p["phase"] == "observation_lost"),
+        "{facts:?}"
+    );
+}
+
+#[test]
+fn a_successor_that_dies_at_any_point_of_the_takeover_leaves_the_turn_to_whoever_is_left() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let id = busy(dir.path(), &project, "fake:tool one", &log);
+    let home = dir.path().join("space");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let generation = || daemon_status(dir.path())["launch_generation"].clone();
+    let (mut kept, mut moved) = (0, 0);
+    for delay in [0, 5, 10, 15, 20, 25, 30, 40, 60, 100, 200] {
+        let before = generation();
+        let successor = |_: &Path, launch: &str| {
+            if delay == 0 {
+                // It has agreed to leave now, but not to somebody who means another daemon.
+                let args = ["daemon", "run", "--replaces", "someone"];
+                assert!(!sei(dir.path(), "hang", &args).status.success());
+            }
+            let mut next = command(dir.path(), "hang", &["daemon", "run", "--replaces", launch]);
+            next.stdin(Stdio::null()).stdout(Stdio::null());
+            let child = next.stderr(Stdio::null()).spawn()?;
+            let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+            // Nothing waits for it, so the PID stays its own.
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(delay));
+                nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).unwrap();
+            })
+            .join()
+            .unwrap();
+            Ok(child)
+        };
+        let replaced = runtime.block_on(sei_link::local::replace(
+            &home,
+            &|_| panic!("nobody else starts one"),
+            successor,
+            Duration::ZERO,
+        ));
+        assert!(replaced.is_err());
+        // The next command finds a daemon, or starts one.
+        let out = sei(dir.path(), "hang", &["agents"]);
+        assert!(out.status.success(), "{delay}: {}", text(&out.stderr));
+        assert!(live(dir.path(), &id), "{delay}");
+        match generation() == before {
+            true => kept += 1,
+            false => moved += 1,
+        }
+    }
+    assert!(kept > 0 && moved > 0, "{kept} {moved}");
+    fs::write(log.with_extension("log.go"), "").unwrap();
+    wait_for("the turn's end", || !live(dir.path(), &id));
+    assert_eq!(turns(&log), ["tool"], "nothing ran again");
+    let facts = facts(dir.path(), &id);
+    assert_eq!(count(&facts, "tool.call"), 1);
+    assert_eq!(count(&facts, "tool.result"), 1);
+    assert_eq!(count(&facts, "native.confirmed"), 1);
+    assert!(
+        !facts.iter().any(|(_, p)| p["phase"] == "observation_lost"),
+        "{facts:?}"
+    );
+}
+
+#[test]
+fn killing_the_daemon_again_and_again_loses_and_repeats_nothing_that_a_turn_reports() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let id = busy(dir.path(), &project, "fake:flood", &log);
+    let socket = dir.path().join("space/daemon.sock");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    fs::write(log.with_extension("log.go"), "").unwrap();
+    let mut kills = 0;
+    while live(dir.path(), &id) {
+        // Each time at another point of whatever it does.
+        std::thread::sleep(Duration::from_millis(3 + 7 * kills % 40));
+        let daemon = runtime.block_on(async {
+            let stream = tokio::net::UnixStream::connect(&socket).await.ok()?;
+            stream.peer_cred().unwrap().pid()
+        });
+        // The turn has just ended, and the daemon with it.
+        let Some(daemon) = daemon else { break };
+        let daemon = nix::unistd::Pid::from_raw(daemon);
+        nix::sys::signal::kill(daemon, nix::sys::signal::Signal::SIGKILL).unwrap();
+        wait_for("the lock to free", || daemon_gone(dir.path()));
+        kills += 1;
+        let out = sei(dir.path(), "hang", &["agents"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    }
+    assert!(kills > 5, "only {kills}");
+    assert_eq!(turns(&log), ["flood"]);
+    let facts = facts(dir.path(), &id);
+    assert_eq!(count(&facts, "tool.call"), 700, "after {kills} kills");
+    assert_eq!(count(&facts, "tool.result"), 700, "after {kills} kills");
+    assert_eq!(count(&facts, "native.confirmed"), 1);
+    assert_eq!(facts.len(), 1 + 1400 + 1 + 2);
+    // The large ones are whole too.
+    let apart: Vec<&str> = (facts.iter())
+        .filter_map(|(_, p)| p["blob_sha256"].as_str())
+        .collect();
+    assert_eq!(apart.len(), 7);
+    for (sha, n) in apart.into_iter().zip((50..).step_by(100)) {
+        let blob = dir.path().join("space/blobs");
+        let blob = blob.join(&sha[..2]).join(&sha[2..4]).join(sha);
+        assert_eq!(
+            fs::read_to_string(blob).unwrap(),
+            format!("{n}\n").repeat(90_000)
+        );
+    }
+}
+
+#[test]
+fn after_a_crash_a_turn_somebody_waits_for_goes_on_only_if_they_come_back() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let start = || {
+        let mut start = command(dir.path(), "hang", &["daemon", "start"]);
+        start
+            .env("FAKE_TURNS_LOG", &log)
+            .env("SEI_ORPHAN_SECS", "3");
+        assert!(start.output().unwrap().status.success());
+    };
+    start();
+    let _daemon = Resident(dir.path().to_owned());
+    let ask = |prompt: &str| {
+        let mut args = vec!["exec", "--project", &project];
+        args.extend(PASS);
+        args.push(prompt);
+        let mut asking = command(dir.path(), "hang", &args);
+        asking
+            .env("FAKE_TURNS_LOG", &log)
+            .env("SEI_ORPHAN_SECS", "3");
+        let asking = asking.stdout(Stdio::piped()).stderr(Stdio::piped());
+        asking.spawn().unwrap()
+    };
+    let worker = || {
+        let mut pids = None;
+        wait_for("the harness's tool", || {
+            let read = fs::read_to_string(log.with_extension("log.pids")).ok();
+            pids = read.and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok());
+            pids.is_some()
+        });
+        pids.unwrap()["worker"].as_i64().unwrap()
+    };
+    let one = ask("fake:tool one");
+    wait_for("the turn", || turns(&log).len() == 1);
+    kill_daemon(worker());
+    // It asks the next daemon, which it starts, and waits there.
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(turns(&log), ["tool"]);
+    fs::write(log.with_extension("log.go"), "").unwrap();
+    let out = one.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    fs::remove_file(log.with_extension("log.go")).unwrap();
+    fs::remove_file(log.with_extension("log.pids")).unwrap();
+
+    let two = ask("fake:tool two");
+    wait_for("the turn", || turns(&log).len() == 2);
+    kill_daemon_and_client(worker(), two);
+    wait_for("the lock to free", || daemon_gone(dir.path()));
+    start();
+    let agents = || text(&sei(dir.path(), "hang", &["agents"]).stdout);
+    assert!(agents().contains("running"), "{}", agents());
+    wait_for("the turn to be cancelled", || !agents().contains("running"));
+    assert!(sent(&log).iter().any(|s| s.starts_with("interrupt:")));
+    assert_eq!(turns(&log), ["tool", "tool"]);
 }

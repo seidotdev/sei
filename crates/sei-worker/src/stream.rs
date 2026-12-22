@@ -55,7 +55,7 @@ fn shape(token: &str) -> Shape {
     Shape::No
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Redactor {
     secrets: Vec<String>,
 }

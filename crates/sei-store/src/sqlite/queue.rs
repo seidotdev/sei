@@ -251,6 +251,26 @@ fn take_steer(
 ) -> Result<Option<Steer>> {
     type Row = (String, String, Option<String>, Option<u32>);
     session::fenced(tx, physical, agent)?;
+    // A Worker asks only when it has told what became of the last one. If nothing is known of
+    // one, the answer that held it never arrived.
+    let unanswered: Option<(String, String)> = tx
+        .query_row(
+            "SELECT q.id,json_extract(e.payload_json,'$.text') FROM agent_queue_items q
+             JOIN timeline_events e ON e.id=q.input_event_id
+             WHERE q.agent_id=? AND q.urgency='steer' AND q.status='dispatched' AND e.physical_session_id=? AND e.codec=0
+               AND NOT EXISTS(SELECT 1 FROM timeline_events f WHERE f.causation_event_id=e.id)
+             ORDER BY e.seq LIMIT 1",
+            (agent.to_string(), physical.to_string()),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((id, content)) = unanswered {
+        return Ok(Some(Steer {
+            queue_item_id: id.parse().map_err(|_| StoreError::Reconcile)?,
+            content,
+            expected_end_seq: session::head(tx, agent)?.stream_seq,
+        }));
+    }
     loop {
         // An open approval is answered by its own reply only, so guidance waits behind it.
         let next: Option<Row> = tx
@@ -363,6 +383,23 @@ fn note_steer(
             .map_err(|_| StoreError::InvalidEvent)?,
         ),
     };
+    let at = session::head(tx, agent)?;
+    let phase = match state {
+        SteerState::Read => None,
+        SteerState::HandedOver => Some("progress"),
+        SteerState::NotTaken => Some("settled"),
+        _ => Some("observation_lost"),
+    };
+    // Said again because the answer never arrived.
+    let noted: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM timeline_events WHERE causation_event_id=? AND actor_kind='system'
+           AND codec=0 AND json_extract(payload_json,'$.phase') IS ?)",
+        (&input, phase),
+        |r| r.get(0),
+    )?;
+    if noted {
+        return Ok(at.stream_seq);
+    }
     let fact = host_event(
         physical,
         host_turn(tx, physical)?,
@@ -370,7 +407,6 @@ fn note_steer(
         ActorKind::System,
         content,
     );
-    let at = session::head(tx, agent)?;
     session::append(tx, at, vec![fact])?;
     Ok(at.stream_seq + 1)
 }

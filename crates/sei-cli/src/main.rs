@@ -131,7 +131,14 @@ enum Command_ {
     },
     /// Run one Worker over stdin and stdout. Started by the daemon.
     #[command(hide = true)]
-    Worker,
+    Worker {
+        /// Where the next daemon can join this Worker when its own is gone.
+        #[arg(long)]
+        rejoin: Option<PathBuf>,
+        /// How many seconds it goes on without a daemon.
+        #[arg(long = "window-secs", default_value_t = sei_worker::link::WINDOW.as_secs())]
+        window: u64,
+    },
 }
 
 /// The acceptance check for a delegated turn.
@@ -412,11 +419,11 @@ enum Daemon {
     },
     /// Stop the service.
     Stop,
-    /// Have this version of Sei take over from the running service.
+    /// Have this version of Sei take over from the running service. Running turns go on.
     Upgrade {
-        /// How many seconds running turns and background jobs may take to end. No new turn
-        /// starts meanwhile. If they take longer, the running version goes on.
-        #[arg(long, default_value_t = 600, value_name = "SECONDS")]
+        /// How many seconds running turns and background jobs may take to end first. No new
+        /// turn starts meanwhile. What still runs then goes on under this version.
+        #[arg(long, default_value_t = 0, value_name = "SECONDS")]
         wait: u64,
     },
     /// Report whether the service runs.
@@ -429,6 +436,9 @@ enum Daemon {
         /// Read the launching environment from stdin instead of inheriting it.
         #[arg(long)]
         env_stdin: bool,
+        /// Take over from the daemon of this launch.
+        #[arg(long, value_name = "GENERATION")]
+        replaces: Option<String>,
     },
 }
 
@@ -548,14 +558,19 @@ fn main() -> ExitCode {
                 };
                 return request::run(&home, request).await;
             }
-            Command_::Worker => {
+            Command_::Worker { rejoin, window } => {
                 let mut terminate =
                     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                         .map_err(|e| (1, e.to_string()))?;
                 let stop = async move {
                     terminate.recv().await;
                 };
-                return sei_worker::link::serve(tokio::io::stdin(), tokio::io::stdout(), stop)
+                let window = std::time::Duration::from_secs(window);
+                let rejoin = (rejoin.map(|path| sei_worker::link::Rejoin::bind(&path, window)))
+                    .transpose()
+                    .map_err(|e| (1, e.to_string()))?;
+                let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
+                return sei_worker::link::serve(stdin, stdout, rejoin, stop)
                     .await
                     .map_err(|e| (1, e.to_string()));
             }
@@ -564,11 +579,12 @@ fn main() -> ExitCode {
             Daemon::Run {
                 explicit,
                 env_stdin,
+                replaces,
             } => {
                 // Detach from the launching terminal's session.
                 let _ = nix::unistd::setsid();
                 let ambient = launch_env(env_stdin).map_err(|e| (1, e.to_string()))?;
-                sei_control::daemon::run(&home, explicit, ambient)
+                sei_control::daemon::run(&home, explicit, replaces, ambient)
                     .await
                     .map_err(|e| (e.exit_code(), e.to_string()))
             }
@@ -1291,6 +1307,10 @@ fn space_home(flag: Option<PathBuf>) -> Option<PathBuf> {
 /// base environment, so nothing it runs inherits credentials; the rest of this environment goes
 /// over stdin into its memory, for the variables an Owner approves per project.
 fn launch(home: &Path) -> Result<Child, LinkError> {
+    launch_with(home, &[])
+}
+
+fn launch_with(home: &Path, args: &[&str]) -> Result<Child, LinkError> {
     use std::io::Write;
     // The daemon has no terminal to explain a bad configuration or a newer Space on.
     sei_control::Config::read(home)?;
@@ -1302,6 +1322,7 @@ fn launch(home: &Path) -> Result<Child, LinkError> {
         .arg("--home")
         .arg(home)
         .args(["daemon", "run", "--env-stdin"])
+        .args(args)
         .env_clear()
         .envs(sei_worker::process::base_env())
         .current_dir("/")
@@ -1353,7 +1374,17 @@ async fn upgrade(home: &Path, wait: u64) -> Result<(), (u8, String)> {
         })?;
     }
     let wait = std::time::Duration::from_secs(wait);
-    let replaced = local::replace(home, &launch, wait).await.map_err(fail)?;
+    let successor = |home: &Path, generation: &str| launch_with(home, &["--replaces", generation]);
+    let replaced = (local::replace(home, &launch, successor, wait).await).map_err(|e| match e {
+        LinkError::Refused(_) => fail(e),
+        e => {
+            let (code, why) = fail(e);
+            (
+                code,
+                format!("{why}; if the old version still runs, it goes on as before"),
+            )
+        }
+    })?;
     let Some((old, mut new)) = replaced else {
         println!("Sei daemon is not running; the next command starts version {version}.");
         return Ok(());
@@ -1469,31 +1500,16 @@ async fn send(
     Ok(())
 }
 
-/// Call the daemon, starting it if needed. A keyed write is retried once with the same key.
+/// Call the daemon, starting it if needed.
 async fn call(
     home: &Path,
     method: &str,
     params: serde_json::Value,
     key: Option<String>,
 ) -> Result<serde_json::Value, LinkError> {
-    let mut retried = false;
-    loop {
-        let mut connection = local::connect(home, true, Some(&launch))
-            .await?
-            .expect("started");
-        match connection
-            .call_keyed(method, params.clone(), key.clone())
-            .await
-        {
-            // Waiting only reads.
-            Err(LinkError::Unreachable(_))
-                if (key.is_some() || params["wait"] == true) && !retried =>
-            {
-                retried = true
-            }
-            other => return other,
-        }
-    }
+    let connection = local::connect(home, true, Some(&launch)).await?;
+    let mut connection = connection.expect("started");
+    connection.call_keyed(method, params, key).await
 }
 
 fn new_key() -> String {

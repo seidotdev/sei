@@ -1,7 +1,10 @@
 //! Turns in flight, so any number of clients can follow one, detach, and come back. A
 //! subscriber registers and takes the open blocks' text under one lock, so nothing published
 //! after its snapshot is missed and nothing before it is repeated.
-use sei_types::{envelope::Position, id::AgentId};
+use sei_types::{
+    envelope::Position,
+    id::{AgentId, PhysicalSessionId},
+};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -25,6 +28,12 @@ pub(crate) struct Frame {
 
 pub(crate) struct Turn {
     pub session: AgentId,
+    /// The first turn of the request it belongs to, which that request's key stands for.
+    pub request: PhysicalSessionId,
+    /// Whether the client that asked waits for it, so that the turn ends when that client goes.
+    pub foreground: bool,
+    /// Set when it cannot go on under another daemon.
+    pub pinned: std::sync::atomic::AtomicBool,
     tx: broadcast::Sender<Frame>,
     /// Open blocks: revision and the redacted text so far.
     blocks: Mutex<HashMap<String, (u64, String)>>,
@@ -40,9 +49,12 @@ pub(crate) struct Turn {
 pub(crate) type Registry = Arc<Mutex<HashMap<AgentId, Arc<Turn>>>>;
 
 impl Turn {
-    pub(crate) fn new(session: AgentId) -> Arc<Self> {
+    pub(crate) fn new(session: AgentId, request: PhysicalSessionId, foreground: bool) -> Arc<Self> {
         Arc::new(Self {
             session,
+            request,
+            foreground,
+            pinned: Default::default(),
             tx: broadcast::channel(BACKLOG).0,
             blocks: Mutex::default(),
             tools: Mutex::default(),
@@ -52,15 +64,18 @@ impl Turn {
         })
     }
 
-    /// Live text. The Worker sends a block's text in order; a new revision restarts it.
+    /// Live text. The Worker sends a block's text in order; a new revision restarts it. The rest
+    /// of a block whose start went to an earlier daemon is left to the committed fact.
     pub(crate) fn delta(&self, block: &str, revision: u64, offset: usize, text: &str) {
         let mut blocks = self.blocks.lock().unwrap();
-        let entry = blocks.entry(block.to_owned()).or_default();
-        if entry.0 != revision {
-            *entry = (revision, String::new());
-        }
-        if entry.1.len() == offset {
-            entry.1.push_str(text);
+        match blocks.get_mut(block) {
+            Some((known, said)) if *known == revision && said.len() == offset => {
+                said.push_str(text)
+            }
+            _ if offset == 0 => {
+                blocks.insert(block.to_owned(), (revision, text.to_owned()));
+            }
+            _ => return,
         }
         let data = json!({ "session_id": self.session, "block": block, "revision": revision,
             "offset": offset, "text": text });
@@ -95,6 +110,10 @@ impl Turn {
             },
             data: Value::Null,
         });
+    }
+
+    pub(crate) fn followed(&self) -> bool {
+        self.tx.receiver_count() > 0
     }
 
     /// Subscribe, with the open blocks' text at this point.

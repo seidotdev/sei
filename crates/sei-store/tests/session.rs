@@ -88,6 +88,32 @@ const E2: &str = "evt_01KD0000000000000000000002";
 const E3: &str = "evt_01KD0000000000000000000003";
 
 #[test]
+fn a_late_fact_that_is_told_twice_is_stored_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, session) = open(&dir.path().join("space"));
+    let end = TurnSettlement {
+        outcome: Outcome::Succeeded,
+        reason: "test".into(),
+        native_thread_id: Some("t1".into()),
+        turn_id: Some("u1".into()),
+        model: None,
+        verification: None,
+    };
+    block_on(pool.finish_session(&session, end)).unwrap();
+    let tell = |ids: &[&str]| {
+        let facts = ids.iter().map(|id| message(&session, id, id)).collect();
+        block_on(pool.append_late(&session, facts)).unwrap();
+        block_on(pool.stream_head(session.session_id))
+            .unwrap()
+            .stream_seq
+    };
+    let before = tell(&[]);
+    assert_eq!(tell(&[E1]), before + 1);
+    assert_eq!(tell(&[E1]), before + 1);
+    assert_eq!(tell(&[E1, E2]), before + 2);
+}
+
+#[test]
 fn event_batch_commit_rejects_stale_expected_end_seq_and_old_fencing_token() {
     let dir = tempfile::tempdir().unwrap();
     let space = dir.path().join("space");
@@ -202,11 +228,11 @@ fn a_turn_left_running_by_a_stopped_daemon_is_settled_as_lost_once() {
     drop(pool);
     let pool = StorePool::open(&space).unwrap();
     assert_eq!(
-        block_on(pool.reconcile_sessions()).unwrap(),
+        block_on(pool.reconcile_sessions(&[])).unwrap(),
         vec![session.session_id]
     );
     assert!(
-        block_on(pool.reconcile_sessions()).unwrap().is_empty(),
+        block_on(pool.reconcile_sessions(&[])).unwrap().is_empty(),
         "settled once"
     );
     drop(pool);
@@ -422,7 +448,7 @@ mod queue {
         // The daemon dies during the turn.
         drop(pool);
         let pool = StorePool::open(&space).unwrap();
-        block_on(pool.reconcile_sessions()).unwrap();
+        block_on(pool.reconcile_sessions(&[])).unwrap();
         let lost = block_on(pool.queue_item(a)).unwrap();
         assert!(lost.needs_review);
         assert_eq!(
@@ -512,20 +538,23 @@ mod queue {
 
         let given = take().unwrap();
         assert_eq!(given.queue_item_id, item);
-        assert_eq!(take(), None, "handed out once");
+        assert_eq!(take().unwrap(), given, "asked again: its answer was lost");
         assert_eq!(status(&pool, queued), Pending, "ordinary inputs still wait");
         let entry = || block_on(pool.queue_item(item)).unwrap();
         assert_eq!(entry().physical_session_id, Some(turn.physical_session_id));
         assert_eq!(entry().target_task_id.unwrap().to_string(), task);
         assert_eq!((entry().steer, entry().confirmed), (None, false));
         let note = |state| {
-            block_on(pool.note_steer(&turn, item, state, "why".into())).unwrap();
+            let say = || block_on(pool.note_steer(&turn, item, state, "why".into())).unwrap();
+            // Its answer may be lost too: said again, it is not a second fact.
+            assert_eq!(say(), say());
             (entry().steer, entry().confirmed)
         };
         assert_eq!(
             note(SteerState::HandedOver),
             (Some(SteerState::HandedOver), false)
         );
+        assert_eq!(take(), None, "handed out once");
         assert_eq!(note(SteerState::Read), (Some(SteerState::Read), true));
         // An answer that arrives after the evidence takes nothing back.
         assert_eq!(note(SteerState::HandedOver), (Some(SteerState::Read), true));
@@ -610,6 +639,7 @@ mod queue {
             "b"
         );
         assert_eq!(steer(b, &turn).unwrap().status, Dispatched);
+        block_on(pool.note_steer(&turn, b, SteerState::HandedOver, String::new())).unwrap();
         assert_eq!(block_on(pool.take_steer(&turn)).unwrap(), None);
 
         block_on(pool.recall(c)).unwrap();
@@ -651,7 +681,7 @@ mod queue {
         block_on(pool.take_steer(&turn)).unwrap().unwrap();
         drop(pool);
         let pool = StorePool::open(&space).unwrap();
-        block_on(pool.reconcile_sessions()).unwrap();
+        block_on(pool.reconcile_sessions(&[])).unwrap();
         let entry = block_on(pool.queue_item(item)).unwrap();
         assert_eq!(
             (entry.status, entry.steer, entry.confirmed),
@@ -1000,10 +1030,13 @@ mod handover {
             ),
             (Some("t1"), Some("me"))
         );
-        assert_eq!(texts(&given(&pool, &back, true))[1..], ["two"]);
+        let first = given(&pool, &back, true);
+        assert_eq!(texts(&first)[1..], ["two"]);
+        // Asked again because the answer was lost: the same handover, not another one.
+        assert_eq!(texts(&given(&pool, &back, true)), texts(&first));
         drop(pool);
         let pool = StorePool::open(&space).unwrap();
-        block_on(pool.reconcile_sessions()).unwrap();
+        block_on(pool.reconcile_sessions(&[])).unwrap();
         let db = db(&dir);
         assert_eq!(phases(&db), ["intent", "delivered", "intent", "unknown"]);
         let late = block_on(pool.note_handover(&back, Delivered, "t1")).unwrap_err();

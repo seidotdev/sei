@@ -585,12 +585,24 @@ fn project_owed(
         Some(text) => json!(text),
         None => json!(said),
     };
+    let digest = canonical_content_sha256(&delivered)?;
+    // Asked again because the answer never arrived: the same handover, not a second one.
+    if let Some((_, _, given)) = open(tx, turn.physical_session_id)? {
+        if given != digest {
+            return Err(StoreError::Conflict);
+        }
+        return Ok(Handover {
+            items: if injects { said } else { Vec::new() },
+            text,
+            ..nothing(tx, agent)?
+        });
+    }
     let handoff: Handoff = serde_json::from_value(json!({
         "phase": "intent", "handoff_id": format!("hnd_{}", ulid::Ulid::generate()),
         "target_physical_session_id": turn.physical_session_id, "target_native_id": resumed,
         "delivery_mode": if injects { "injected" } else { "inline" },
         "ranges": ranges, "exceptions": exceptions, "projection_version": 1,
-        "projection_digest": canonical_content_sha256(&delivered)?,
+        "projection_digest": digest,
     }))?;
     write(tx, agent, BindingAction::Attach, handoff)?;
     tx.execute(
@@ -611,7 +623,10 @@ fn project_owed(
 }
 
 /// The turn's handover that has no outcome yet.
-fn open(tx: &Transaction<'_>, turn: PhysicalSessionId) -> Result<Option<(EventId, String)>> {
+fn open(
+    tx: &Transaction<'_>,
+    turn: PhysicalSessionId,
+) -> Result<Option<(EventId, String, String)>> {
     let found: Option<(String, String, String)> = tx
         .query_row(
             "SELECT i.id,i.payload_json,i.content_sha256 FROM timeline_events i
@@ -626,13 +641,18 @@ fn open(tx: &Transaction<'_>, turn: PhysicalSessionId) -> Result<Option<(EventId
     let Some((id, json, hash)) = found else {
         return Ok(None);
     };
-    let Handoff::Intent { handoff_id, .. } = StoredHandoff::decode(&json, &hash, &id)?.handoff
+    let Handoff::Intent {
+        handoff_id,
+        projection_digest,
+        ..
+    } = StoredHandoff::decode(&json, &hash, &id)?.handoff
     else {
         return Err(StoreError::Reconcile);
     };
     Ok(Some((
         id.parse().map_err(|_| StoreError::Reconcile)?,
         handoff_id,
+        projection_digest,
     )))
 }
 
@@ -644,7 +664,7 @@ pub(super) fn close(
     state: HandoverState,
     native: Option<&str>,
 ) -> Result<Option<HandoverState>> {
-    let Some((intent, handoff_id)) = open(tx, turn)? else {
+    let Some((intent, handoff_id, _)) = open(tx, turn)? else {
         return Ok(None);
     };
     let mut state = state;
@@ -682,7 +702,11 @@ pub(super) fn note(
 ) -> Result<Option<Handover>> {
     let (agent, physical) = (turn.session_id, turn.physical_session_id);
     session::fenced(tx, physical, agent)?;
-    let noted = close(tx, agent, physical, state, Some(native))?.ok_or(StoreError::Conflict)?;
+    let noted = match close(tx, agent, physical, state, Some(native))? {
+        Some(noted) => noted,
+        // Said again because the answer never arrived.
+        None => last(tx, physical)?.ok_or(StoreError::Conflict)?,
+    };
     if noted != state {
         return Ok(None);
     }
@@ -696,6 +720,21 @@ pub(super) fn note(
         |r| r.get(0),
     )?;
     project_owed(tx, turn, &provider, resumed.as_deref(), came_back, false).map(Some)
+}
+
+/// What was last recorded of the turn's handovers.
+fn last(tx: &Transaction<'_>, turn: PhysicalSessionId) -> Result<Option<HandoverState>> {
+    let phase: Option<Value> = tx
+        .query_row(
+            "SELECT json_extract(payload_json,'$.handoff.phase') FROM timeline_events
+             WHERE physical_session_id=? AND kind='handoff' AND causation_event_id IS NOT NULL AND codec=0
+             ORDER BY seq DESC LIMIT 1",
+            [turn.to_string()],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .map(Value::String);
+    Ok(phase.map(serde_json::from_value).transpose()?)
 }
 
 /// Whether nobody knows if the turn's thread took what it was given.

@@ -46,6 +46,14 @@ def edit():
     send(item({"type": "agentMessage", "id": "i2", "text": "done"}))
     finish("completed")
 
+def big():
+    # An output that takes several uploads.
+    item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}}
+    command = {"type": "commandExecution", "id": "c1", "command": "cat big"}
+    send(item("started", dict(command, status="inProgress")))
+    send(item("completed", dict(command, aggregatedOutput="z" * 1_500_000, exitCode=0, status="completed")))
+    finish("completed")
+
 def stream():
     secret = os.environ.get("SYNTH_SECRET", "")
     item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}}
@@ -72,7 +80,9 @@ def flood():
     for n in range(700):
         command = {"type": "commandExecution", "id": "f%d" % n, "command": "true %d" % n}
         send(item("started", dict(command, status="inProgress")))
-        send(item("completed", dict(command, aggregatedOutput="ok\n", exitCode=0, status="completed")))
+        # Now and then more than a fact holds, so that it is stored apart.
+        output = "%d\n" % n * 90_000 if n % 100 == 50 else "ok\n"
+        send(item("completed", dict(command, aggregatedOutput=output, exitCode=0, status="completed")))
     send(item("completed", {"type": "agentMessage", "id": "m1", "text": "flooded"}))
     finish("completed")
 
@@ -91,15 +101,18 @@ def cheat():
     note("answer.txt", "1")
     finish("completed")
 
-def hang():
+def pids(**more):
     # Tell the crash tests which processes to look for: the Worker is this process's parent.
+    if os.environ.get("FAKE_TURNS_LOG"):
+        with open(os.environ["FAKE_TURNS_LOG"] + ".pids", "w") as f:
+            json.dump(dict(more, worker=os.getppid(), codex=os.getpid()), f)
+
+def hang():
     # The running "migration": a tool process that outlives this one unless its group is stopped.
     tool = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if os.environ.get("TMPDIR"):
         open(os.path.join(os.environ["TMPDIR"], "scratch"), "w").close()
-    if os.environ.get("FAKE_TURNS_LOG"):
-        with open(os.environ["FAKE_TURNS_LOG"] + ".pids", "w") as f:
-            json.dump({"worker": os.getppid(), "codex": os.getpid(), "tool": tool.pid}, f)
+    pids(tool=tool.pid)
     item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}}
     send(item("started", {"type": "commandExecution", "id": "c9", "command": "make migrate", "status": "inProgress"}))
     send({"method": "item/agentMessage/delta",
@@ -118,6 +131,7 @@ def hold():
 steers = []
 
 def tool():
+    pids()
     item = lambda kind, i: send({"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}})
     command = {"type": "commandExecution", "id": "c1", "command": "make test"}
     item("started", dict(command, status="inProgress"))
@@ -254,6 +268,8 @@ for line in sys.stdin:
             cheat()
         elif mode == "stream":
             stream()
+        elif mode == "big":
+            big()
         elif mode == "hang":
             hang()
         elif mode == "flood":

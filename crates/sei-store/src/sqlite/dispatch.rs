@@ -434,6 +434,10 @@ pub(super) fn pause_unconfirmed(pool: &super::StorePool) -> Result<()> {
                 "SELECT q.agent_id FROM agent_queue_items q WHERE q.agent_id>? AND q.status='pending'
                  AND EXISTS (SELECT 1 FROM agent_queue_items d WHERE d.agent_id=q.agent_id
                              AND d.status='dispatched' AND d.input_event_id IS NOT NULL)
+                 -- The next daemon may join this turn. If it does not, settling it pauses the rest.
+                 AND NOT EXISTS (SELECT 1 FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
+                                 WHERE a.id=q.agent_id AND a.kind='session' AND a.status='running'
+                                   AND p.status='delivering' AND a.deleted_at IS NULL)
                  ORDER BY q.agent_id LIMIT 1", [&after], |r| r.get::<_,String>(0),
             ).optional()?)
         })?;

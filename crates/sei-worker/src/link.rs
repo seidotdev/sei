@@ -1,5 +1,9 @@
 //! The Worker's side of its link to the daemon: claim one activity, run it, report the outcome.
 //! The link is the Worker's own stdin and stdout, which the daemon serves as `WorkerOnly`.
+//!
+//! A daemon may go without ending the work, because it crashed or a new version takes over. The
+//! turn then goes on, and for a limited time the next daemon can connect to the Worker's socket.
+//! A request nobody answered is sent again, unchanged; nothing the harness did is.
 use crate::{
     harness::{self, Engine, NotSent, Out, Pending, Runtime, TurnEnd, TurnOutcome},
     policy::Policy,
@@ -15,9 +19,16 @@ use sei_types::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
+    net::UnixListener,
     sync::{Notify, mpsc, watch},
 };
 
@@ -60,17 +71,97 @@ struct Activity {
     verify: Option<crate::verify::Check>,
 }
 
+/// The daemon's event that asks a Worker to end now. A link that ends without it may be joined
+/// by the next daemon.
+pub const LEAVE: &str = "worker.leave";
+/// Its event that asks for the running turn to be cancelled, and reported.
+pub const CANCEL: &str = "turn.cancel";
+/// How long a turn goes on without a daemon.
+pub const WINDOW: Duration = Duration::from_secs(60);
+
 /// Largest blob chunk per frame, well inside the link's frame limit.
 const BLOB_CHUNK: usize = 1024 * 1024;
 
-/// Requests to the daemon, one at a time, in order; replies come from the reader task.
-struct Link<W> {
-    writer: W,
-    replies: mpsc::Receiver<Envelope>,
-    next: u64,
+/// How the next daemon reaches this Worker, and for how long it may.
+pub struct Rejoin {
+    listener: UnixListener,
+    window: Duration,
 }
 
-impl<W: AsyncWrite + Unpin> Link<W> {
+impl Rejoin {
+    pub fn bind(path: &Path, window: Duration) -> io::Result<Self> {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        Ok(Self {
+            listener: UnixListener::bind(path)?,
+            window,
+        })
+    }
+
+    async fn next(&self) -> Option<tokio::net::UnixStream> {
+        tokio::time::timeout(self.window, async {
+            loop {
+                match sei_link::uds::accept(&self.listener).await {
+                    Ok(Some(stream)) => break stream,
+                    Ok(None) => {}
+                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        })
+        .await
+        .ok()
+    }
+}
+
+type Reader = Box<dyn AsyncRead + Unpin + Send>;
+type Writer = Box<dyn AsyncWrite + Unpin + Send>;
+
+enum Up {
+    Frame(Envelope),
+    /// The daemon is gone. The next one may still come.
+    Down,
+    Joined(Writer),
+}
+
+/// What a daemon that joins must know at once.
+#[derive(Default)]
+struct Known {
+    /// The last turn this Worker was given.
+    turn: String,
+    /// What goes on without a turn, and facts about it that a daemon may not have stored yet.
+    pending: Vec<Pending>,
+    late: Vec<Value>,
+    /// The last of each report that a later one replaces.
+    last: serde_json::Map<String, Value>,
+}
+
+impl Known {
+    fn tell(&self, facts: &[Value]) -> Envelope {
+        Envelope::Event {
+            sub_id: String::new(),
+            topic: "worker.background".into(),
+            position: sei_types::envelope::Position::Live {
+                ephemeral: sei_types::envelope::Flag,
+            },
+            data: json!({ "turn": self.turn, "pending": self.pending, "facts": facts,
+                "last": self.last }),
+        }
+    }
+}
+
+/// Requests to the daemon, one at a time, in order; replies come from the reader task.
+struct Link {
+    writer: Writer,
+    replies: mpsc::UnboundedReceiver<Up>,
+    next: u64,
+    /// How often another daemon took the link over.
+    joins: u64,
+    known: Arc<Mutex<Known>>,
+}
+
+impl Link {
     async fn send(&mut self, method: &str, params: Value) -> io::Result<String> {
         self.next += 1;
         let id = self.next.to_string();
@@ -87,31 +178,53 @@ impl<W: AsyncWrite + Unpin> Link<W> {
 
     /// Say what work goes on without a turn, with facts about work that ended. An event,
     /// so it can cross with the reply to a waiting claim.
-    async fn background(&mut self, pending: Vec<Pending>, facts: Vec<Value>) -> io::Result<()> {
-        let event = Envelope::Event {
-            sub_id: String::new(),
-            topic: "worker.background".into(),
-            position: sei_types::envelope::Position::Live {
-                ephemeral: sei_types::envelope::Flag,
-            },
-            data: json!({ "pending": pending, "facts": facts }),
+    async fn background(&mut self, pending: Vec<Pending>, facts: Vec<Value>) {
+        let event = {
+            let mut known = self.known.lock().unwrap();
+            known.pending = pending;
+            known.late.extend(facts.iter().cloned());
+            known.tell(&facts)
         };
-        frame::write(&mut self.writer, &event).await
+        // If the daemon is gone, the next one is told when it joins.
+        let _ = frame::write(&mut self.writer, &event).await;
+    }
+
+    async fn join(&mut self, writer: Writer) {
+        self.writer = writer;
+        self.joins += 1;
+        // Some of it may have been said to the last daemon after this one was greeted. A fact
+        // that was stored before is recognized by its ID.
+        let event = {
+            let known = self.known.lock().unwrap();
+            known.tell(&known.late)
+        };
+        let _ = frame::write(&mut self.writer, &event).await;
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Result<Value, Option<SeiError>> {
-        let id = self.send(method, params).await.map_err(|_| None)?;
-        match self.replies.recv().await {
-            Some(Envelope::Response {
-                id: got,
-                reply: Reply::Success { result, .. },
-            }) if got == id => Ok(result),
-            Some(Envelope::Response {
-                id: got,
-                reply: Reply::Failure { error, .. },
-            }) if got == id => Err(Some(error)),
-            // A closed link, or a frame the daemon never sends unasked.
-            _ => Err(None),
+        if matches!(method, "worker.process" | "worker.check" | "worker.running") {
+            let mut known = self.known.lock().unwrap();
+            known.last.insert(method.into(), params.clone());
+        }
+        let mut id = self.send(method, params.clone()).await.ok();
+        loop {
+            match self.replies.recv().await {
+                Some(Up::Frame(Envelope::Response { id: got, reply }))
+                    if Some(&got) == id.as_ref() =>
+                {
+                    return match reply {
+                        Reply::Success { result, .. } => Ok(result),
+                        Reply::Failure { error, .. } => Err(Some(error)),
+                    };
+                }
+                Some(Up::Down) => {}
+                Some(Up::Joined(writer)) => {
+                    self.join(writer).await;
+                    id = self.send(method, params.clone()).await.ok();
+                }
+                // No daemon came in time, or a frame the daemon never sends unasked.
+                _ => return Err(None),
+            }
         }
     }
 }
@@ -154,37 +267,78 @@ fn changed(
     paths
 }
 
-/// Serve activities until the daemon closes the link, `stop` resolves, a turn does not
-/// complete, or the daemon refuses a batch because this Worker no longer holds the write.
-/// Between turns the vendor process stays loaded. A running turn is cancelled first.
-pub async fn serve<R, W>(mut reader: R, writer: W, stop: impl Future<Output = ()>) -> io::Result<()>
+/// Serve activities until the daemon ends the link and no other one joins, `stop` resolves, a
+/// turn does not complete, or the daemon refuses a batch because this Worker no longer holds the
+/// write. Between turns the vendor process stays loaded. A running turn is cancelled first.
+pub async fn serve<R, W>(
+    reader: R,
+    writer: W,
+    rejoin: Option<Rejoin>,
+    stop: impl Future<Output = ()>,
+) -> io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (reply_tx, replies) = mpsc::channel(4);
+    let (up, replies) = mpsc::unbounded_channel();
     let (cancel, _) = watch::channel(false);
     let link_closed = cancel.clone();
     let steer = Arc::<Notify>::default();
     let kick = steer.clone();
+    let known = Arc::<Mutex<Known>>::default();
+    let greeting = known.clone();
     let reading = tokio::spawn(async move {
-        while let Ok(Some(frame)) = frame::read(&mut reader).await {
-            // The daemon's only event: guidance may be waiting for the running turn.
-            if matches!(frame, Envelope::Event { .. }) {
-                kick.notify_one();
-                continue;
+        let mut reader: Reader = Box::new(reader);
+        'linked: loop {
+            while let Ok(Some(frame)) = frame::read(&mut reader).await {
+                let sent = match frame {
+                    // It wants this Worker to end, so there is nothing to wait for.
+                    Envelope::Event { topic, .. } if topic == LEAVE => break 'linked,
+                    Envelope::Event { topic, .. } if topic == CANCEL => {
+                        let _ = link_closed.send(true);
+                        Ok(())
+                    }
+                    // The only other event: guidance may be waiting for the running turn.
+                    Envelope::Event { .. } => {
+                        kick.notify_one();
+                        Ok(())
+                    }
+                    frame => up.send(Up::Frame(frame)),
+                };
+                if sent.is_err() {
+                    break 'linked;
+                }
             }
-            if reply_tx.send(frame).await.is_err() {
+            let Some(rejoin) = &rejoin else { break };
+            if up.send(Up::Down).is_err() {
                 break;
             }
+            let Some(stream) = rejoin.next().await else {
+                break;
+            };
+            let (read, mut write) = stream.into_split();
+            reader = Box::new(read);
+            // From here, because the turn may have nothing to say for a long time.
+            let greeting = {
+                let known = greeting.lock().unwrap();
+                known.tell(&known.late)
+            };
+            let _ = frame::write(&mut write, &greeting).await;
+            if up.send(Up::Joined(Box::new(write))).is_err() {
+                break;
+            }
+            // The last daemon may have gone before it passed this on.
+            kick.notify_one();
         }
-        // The daemon is gone: cancel the turn even when no request is waiting for a reply.
+        // Nobody is left to work for: cancel the turn even when no request waits for a reply.
         let _ = link_closed.send(true);
     });
     let mut link = Link {
-        writer,
+        writer: Box::new(writer),
         replies,
         next: 0,
+        joins: 0,
+        known,
     };
     let working = async {
         let mut runtime = None;
@@ -207,7 +361,7 @@ where
         };
         if let Some(runtime) = runtime {
             let lost = runtime.stop().await;
-            let _ = link.background(Vec::new(), lost).await;
+            link.background(Vec::new(), lost).await;
         }
         end
     };
@@ -225,15 +379,13 @@ where
 
 /// Wait for the next activity, reporting meanwhile how the runtime's background work goes on.
 /// `None` when there will be none.
-async fn claim<W: AsyncWrite + Unpin>(
-    link: &mut Link<W>,
+async fn claim(
+    link: &mut Link,
     runtime: &mut Option<Runtime>,
     cancel: &watch::Sender<bool>,
 ) -> io::Result<Option<Activity>> {
     let mut cancelled = cancel.subscribe();
-    let Ok(id) = link.send("worker.claim", json!({})).await else {
-        return Ok(None);
-    };
+    let mut id = link.send("worker.claim", json!({})).await.ok();
     loop {
         let changed = async {
             match runtime.as_mut() {
@@ -245,30 +397,35 @@ async fn claim<W: AsyncWrite + Unpin>(
             biased;
             _ = cancelled.wait_for(|c| *c) => return Ok(None),
             reply = link.replies.recv() => return match reply {
-                Some(Envelope::Response { id: got, reply: Reply::Success { result, .. } })
-                    if got == id =>
+                Some(Up::Frame(Envelope::Response { id: got, reply: Reply::Success { result, .. } }))
+                    if Some(&got) == id.as_ref() =>
                 {
                     serde_json::from_value(result).map(Some).map_err(io::Error::other)
                 }
-                Some(Envelope::Response { reply: Reply::Failure { error, .. }, .. }) => {
+                Some(Up::Frame(Envelope::Response { reply: Reply::Failure { error, .. }, .. })) => {
                     Err(io::Error::other(error.message))
+                }
+                // Only work that still runs is worth waiting for another daemon.
+                Some(Up::Down) if !link.known.lock().unwrap().pending.is_empty() => continue,
+                Some(Up::Joined(writer)) => {
+                    link.join(writer).await;
+                    id = link.send("worker.claim", json!({})).await.ok();
+                    continue;
                 }
                 _ => Ok(None),
             },
             (facts, pending) = changed => {
                 // The vendor left by itself: nothing to keep, and the next turn needs a new one.
                 let Some(facts) = facts else { return Ok(None) };
-                if link.background(pending, facts).await.is_err() {
-                    return Ok(None);
-                }
+                link.background(pending, facts).await;
             }
         }
     }
 }
 
 /// Run one activity and report it.
-async fn work<W: AsyncWrite + Unpin>(
-    link: &mut Link<W>,
+async fn work(
+    link: &mut Link,
     runtime: &mut Option<Runtime>,
     cancel: &watch::Sender<bool>,
     steer: &Arc<Notify>,
@@ -277,6 +434,11 @@ async fn work<W: AsyncWrite + Unpin>(
     let cancelled = async || {
         let _ = cancel.subscribe().wait_for(|c| *c).await;
     };
+    {
+        let mut known = link.known.lock().unwrap();
+        known.turn.clone_from(&activity.run_marker);
+        known.last.retain(|method, _| method == "worker.process");
+    }
     let before = snapshot(&activity.cwd);
     let cwd = activity.cwd.clone();
     // The values of the approved variables are the secrets this turn must never show.
@@ -314,6 +476,8 @@ async fn work<W: AsyncWrite + Unpin>(
     let report_link = async {
         let mut head = activity.head;
         let mut fenced = None;
+        // Uploads that no stored fact cites yet; a daemon that joins knows nothing of them.
+        let mut uploads: Vec<(String, String)> = Vec::new();
         while let Some(item) = outs.recv().await {
             // The host writes a handover, and what became of it, on the same stream.
             let mut handover = |given: Value, answer: tokio::sync::oneshot::Sender<Handover>| {
@@ -337,12 +501,31 @@ async fn work<W: AsyncWrite + Unpin>(
                     .call("worker.delta", json!({ "block": d.block, "revision": d.revision, "offset": d.offset, "text": d.text }))
                     .await
                     .map(drop),
-                Out::Blob { sha256, text } => upload(link, &sha256, &text).await,
+                Out::Blob { sha256, text } => {
+                    let sent = upload(link, &sha256, &text).await;
+                    uploads.push((sha256, text));
+                    sent
+                }
                 Out::Facts(facts) => {
-                    let count = facts.len() as i64;
-                    let sent = link.call("worker.events", json!({ "head": head, "facts": facts })).await;
+                    let batch = json!({ "head": head, "facts": facts });
+                    let sent = loop {
+                        let joins = link.joins;
+                        let mut sent = link.call("worker.events", batch.clone()).await;
+                        if !matches!(sent, Err(Some(_))) || link.joins == joins || uploads.is_empty() {
+                            break sent;
+                        }
+                        for (sha256, text) in &uploads {
+                            if let Err(e) = upload(link, sha256, text).await {
+                                sent = Err(e);
+                            }
+                        }
+                        if matches!(sent, Err(None)) {
+                            break sent;
+                        }
+                    };
                     if sent.is_ok() {
-                        head.expected_end_seq += count;
+                        head.expected_end_seq += facts.len() as i64;
+                        uploads.clear();
                     }
                     sent.map(drop)
                 }
@@ -414,17 +597,20 @@ async fn work<W: AsyncWrite + Unpin>(
     };
     if let Some(runtime) = runtime.as_ref() {
         // Before the report: the daemon must know what is still running when the turn ends.
-        let _ = link.background(runtime.pending(), Vec::new()).await;
+        link.background(runtime.pending(), Vec::new()).await;
     }
     let report = json!({ "outcome": outcome, "verification": verification,
         "stays": runtime.is_some() });
     // The link may already be gone after a cancel; the daemon then settles the turn itself.
-    let _ = link.call("worker.report", report).await;
+    if link.call("worker.report", report).await.is_ok() {
+        // It answers once the turn's end is stored, and these with it.
+        link.known.lock().unwrap().late.clear();
+    }
     Ok(())
 }
 
-async fn verify<W: AsyncWrite + Unpin>(
-    link: &mut Link<W>,
+async fn verify(
+    link: &mut Link,
     check: &crate::verify::Check,
     cwd: &std::path::Path,
     env: &[(std::ffi::OsString, std::ffi::OsString)],
@@ -450,12 +636,20 @@ async fn verify<W: AsyncWrite + Unpin>(
     crate::verify::run(check, cwd, env, redactor, started, cancel).await
 }
 
+/// Send a blob. A daemon that joined halfway has only some of its chunks and refuses it, so it
+/// then gets the whole one.
+async fn upload(link: &mut Link, sha256: &str, text: &str) -> Result<(), Option<SeiError>> {
+    loop {
+        let joins = link.joins;
+        let sent = chunks(link, sha256, text).await;
+        if !matches!(sent, Err(Some(_))) || link.joins == joins {
+            return sent;
+        }
+    }
+}
+
 /// Send a blob in chunks that fit a frame, cut at character boundaries.
-async fn upload<W: AsyncWrite + Unpin>(
-    link: &mut Link<W>,
-    sha256: &str,
-    text: &str,
-) -> Result<(), Option<SeiError>> {
+async fn chunks(link: &mut Link, sha256: &str, text: &str) -> Result<(), Option<SeiError>> {
     let mut rest = text;
     loop {
         let mut cut = rest.len().min(BLOB_CHUNK);

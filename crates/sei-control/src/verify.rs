@@ -20,13 +20,16 @@ const MAX_REPAIRS: u64 = 3;
 const TIME_LIMIT: Duration = Duration::from_secs(600);
 
 /// A check frozen before the turn was accepted. Every run in the request uses this one.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Gate {
     check: Check,
     id: String,
     /// The command as history may show it.
     shown: String,
     limit: u64,
-    redactor: Arc<Redactor>,
+    /// Never written down. The next daemon sets its own; the Worker redacts in any case.
+    #[serde(skip)]
+    pub redactor: Arc<Redactor>,
     /// The checkpoint taken before the agent's first change.
     pub start: Option<CheckpointId>,
     runs: Vec<Value>,

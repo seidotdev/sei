@@ -67,13 +67,15 @@ async fn advance(shared: &Arc<Shared>, session: AgentId) -> Result<(), SeiError>
             return Ok(());
         };
         if let Some((session, prompt)) = shared.store.dispatch(next.queue_item_id).await? {
-            let turn = crate::live::Turn::new(session.session_id);
+            let turn =
+                crate::live::Turn::new(session.session_id, session.physical_session_id, false);
             let launch = Launch {
                 session,
                 prompt,
                 hold,
                 gate: None,
                 place: ready.place,
+                joined: None,
             };
             start_turn(shared, launch, turn);
             return Ok(());
@@ -180,6 +182,7 @@ pub(super) async fn wait(
     params: &Value,
 ) -> bool {
     let mut changed = shared.queues.subscribe();
+    let mut leaving = shared.leaving.subscribe();
     let (read, mut write) = stream.split();
     let settled = async {
         let session = session(shared, params).await?;
@@ -203,11 +206,16 @@ pub(super) async fn wait(
             if !waits {
                 return Ok(json!(entry));
             }
+            if shared.life.lock().unwrap().phase == super::Phase::Stopping {
+                let why = "the daemon was stopped; the input still waits";
+                return Err(error(ErrorCode::HostUnreachable, why));
+            }
             let _ = changed.changed().await;
         }
     };
     let result = tokio::select! {
         result = settled => result,
+        () = crate::worker::left(&mut leaving) => Err(moved_on()),
         () = closed(&read) => return false,
     };
     reply(&mut write, id, result).await.is_ok()

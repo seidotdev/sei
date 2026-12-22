@@ -800,7 +800,7 @@ fn confirmed(
     }))
 }
 
-fn reconcile(tx: &Transaction<'_>) -> Result<Vec<AgentId>> {
+fn reconcile(tx: &Transaction<'_>, adopted: &[PhysicalSessionId]) -> Result<Vec<AgentId>> {
     let open: Vec<(String, String)> = tx
         .prepare(
             "SELECT a.id,p.id FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
@@ -816,14 +816,16 @@ fn reconcile(tx: &Transaction<'_>) -> Result<Vec<AgentId>> {
         model: None,
         verification: None,
     };
-    open.into_iter()
-        .map(|(agent, physical)| {
-            let agent: AgentId = agent.parse().map_err(|_| StoreError::Reconcile)?;
-            let physical = physical.parse().map_err(|_| StoreError::Reconcile)?;
+    let mut settled = Vec::new();
+    for (agent, physical) in open {
+        let agent: AgentId = agent.parse().map_err(|_| StoreError::Reconcile)?;
+        let physical = physical.parse().map_err(|_| StoreError::Reconcile)?;
+        if !adopted.contains(&physical) {
             finish(tx, agent, physical, None, &lost)?;
-            Ok(agent)
-        })
-        .collect()
+            settled.push(agent);
+        }
+    }
+    Ok(settled)
 }
 
 impl SessionStore for StorePool {
@@ -880,9 +882,9 @@ impl SessionStore for StorePool {
         .map_err(Into::into)
     }
 
-    async fn reconcile_sessions(&self) -> StoreResult<Vec<AgentId>> {
-        let writer = self.writer.clone();
-        blocking::unblock(move || writer.transaction(None, reconcile))
+    async fn reconcile_sessions(&self, adopted: &[PhysicalSessionId]) -> StoreResult<Vec<AgentId>> {
+        let (writer, adopted) = (self.writer.clone(), adopted.to_vec());
+        blocking::unblock(move || writer.transaction(None, move |tx| reconcile(tx, &adopted)))
             .await
             .map_err(Into::into)
     }
@@ -901,7 +903,7 @@ impl SessionStore for StorePool {
     async fn append_late(
         &self,
         session: &DelegatedSession,
-        events: Vec<NewEvent>,
+        mut events: Vec<NewEvent>,
     ) -> StoreResult<()> {
         let writer = self.writer.clone();
         let (agent, physical) = (session.session_id, session.physical_session_id);
@@ -918,7 +920,18 @@ impl SessionStore for StorePool {
                 if !settled {
                     return Err(StoreError::Fenced);
                 }
-                append(tx, head(tx, agent)?, events).map(drop)
+                // A Worker says again what it does not know to be stored.
+                let mut stored = tx.prepare("SELECT EXISTS(SELECT 1 FROM timeline_events WHERE id=?)")?;
+                let mut fresh = Vec::new();
+                for event in events.drain(..) {
+                    if !stored.query_row([event.id.to_string()], |r| r.get::<_, bool>(0))? {
+                        fresh.push(event);
+                    }
+                }
+                if fresh.is_empty() {
+                    return Ok(());
+                }
+                append(tx, head(tx, agent)?, fresh).map(drop)
             })
         })
         .await

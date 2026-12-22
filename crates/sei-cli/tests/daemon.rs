@@ -298,10 +298,18 @@ fn a_space_from_a_newer_version_is_refused_with_a_reason_and_left_alone() {
     assert!(run(&["agents"]).status.success());
     wait_exit(&home);
     let path = home.join("sei.db");
+    // The newer version went without merging its log into the database.
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("PRAGMA user_version=99").unwrap();
+    db.execute_batch("PRAGMA wal_autocheckpoint=0; PRAGMA user_version=99")
+        .unwrap();
+    let log = home.join("sei.db-wal");
+    let kept = [&path, &log].map(|f| fs::read(f).unwrap());
     drop(db);
-    let before = fs::read(&path).unwrap();
+    for (file, bytes) in [&path, &log].into_iter().zip(&kept) {
+        fs::write(file, bytes).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(!kept[1].is_empty());
     for args in [
         &["agents"][..],
         &["daemon", "start"],
@@ -312,5 +320,5 @@ fn a_space_from_a_newer_version_is_refused_with_a_reason_and_left_alone() {
         assert_eq!(out.status.code(), Some(5), "{args:?}: {said}");
         assert!(said.contains("newer version of Sei"), "{said}");
     }
-    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!([&path, &log].map(|f| fs::read(f).unwrap()), kept);
 }

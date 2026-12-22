@@ -90,13 +90,19 @@ struct Life {
     seen_client: bool,
     /// Turns still running, foreground or background; each keeps the daemon up.
     turns: usize,
-    /// Requests being carried out.
+    /// Requests being carried out, and those that only watch.
     requests: usize,
+    watching: usize,
 }
 
 struct Shared {
     life: Mutex<Life>,
     changed: Notify,
+    /// Set when a successor takes over: turns are left to it.
+    leaving: tokio::sync::watch::Sender<bool>,
+    /// The file this daemon's endpoint is, and a new listener when that had to be put back.
+    endpoint: Mutex<(u64, u64)>,
+    relisten: Mutex<Option<tokio::net::UnixListener>>,
     generation: String,
     home: Value,
     path: std::path::PathBuf,
@@ -114,6 +120,8 @@ struct Shared {
     slots: sei_worker::session::Slots<AgentId, crate::worker::Runtime>,
     /// How long such a process may sit idle.
     idle: std::time::Duration,
+    /// How long a Worker goes on without a daemon.
+    window: std::time::Duration,
     /// Delegated turns, which outlive the request that started them until they are settled.
     turns: Mutex<tokio::task::JoinSet<()>>,
     /// The same turns, by Session, for subscribers and `session.stop`.
@@ -129,6 +137,26 @@ impl Shared {
     fn update(&self, f: impl FnOnce(&mut Life)) {
         f(&mut self.life.lock().unwrap());
         self.changed.notify_one();
+    }
+
+    /// Put this daemon's endpoint back if a successor that gave up had replaced it.
+    fn keep_endpoint(&self) {
+        let mut ours = self.endpoint.lock().unwrap();
+        if uds::endpoint(&self.path).is_ok_and(|now| now == *ours) {
+            return;
+        }
+        let back = uds::take_over(&self.path).and_then(|listener| {
+            listener.set_nonblocking(true)?;
+            *ours = uds::endpoint(&self.path)?;
+            tokio::net::UnixListener::from_std(listener)
+        });
+        match back {
+            Ok(listener) => {
+                *self.relisten.lock().unwrap() = Some(listener);
+                self.changed.notify_one();
+            }
+            Err(e) => eprintln!("sei: the endpoint was not put back: {e}"),
+        }
     }
 }
 
@@ -146,54 +174,107 @@ pub fn check_upgrade(home: &Path) -> Result<(), DaemonError> {
     StorePool::rehearse_upgrade(home, &scratch).map_err(DaemonError::Store)
 }
 
+/// Open the store. A successor waits for the daemon before it to let go of the writer lock;
+/// meanwhile requests queue at the endpoint.
+async fn open(home: &Path, succeeds: bool) -> Result<StorePool, DaemonError> {
+    let deadline = tokio::time::Instant::now() + crate::worker::STOP_GRACE * 4;
+    loop {
+        match StorePool::open(home) {
+            Err(sei_store::sqlite::StoreError::WriterActive)
+                if succeeds && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(sei_store::sqlite::StoreError::WriterActive) => return Err(DaemonError::Incumbent),
+            opened => return opened.map_err(DaemonError::Store),
+        }
+    }
+}
+
 /// Serve the Space at `home` until stopped. `explicit` marks a daemon the user started on purpose.
+/// `replaces` is the launch of the daemon this one takes over from, which has agreed to it.
 /// `ambient` is the launching environment less the base variables. It stays in memory: only
 /// the names an Owner approved for a project reach that project's Worker.
 pub async fn run(
     home: &Path,
     explicit: bool,
+    replaces: Option<String>,
     ambient: std::collections::HashMap<String, String>,
 ) -> Result<(), DaemonError> {
     let config = crate::provider::Config::read(home).map_err(DaemonError::Config)?;
-    let store = StorePool::open(home).map_err(|e| match e {
-        sei_store::sqlite::StoreError::WriterActive => DaemonError::Incumbent,
-        e => DaemonError::Store(e),
-    })?;
+    let taken = match &replaces {
+        Some(generation) => Some(
+            sei_link::local::take_over(home, generation)
+                .await
+                .map_err(|e| DaemonError::Io(io::Error::other(e.to_string())))?,
+        ),
+        None => None,
+    };
+    let store = open(home, taken.is_some()).await?;
     // Every Space has its `@sei` from the start.
     let space = store.init_space().await.map_err(DaemonError::Init)?;
-    // A turn the previous daemon left running is settled as lost before anyone can connect.
+    let home = home.canonicalize().map_err(DaemonError::Io)?;
+    // Turns that their Workers still have go on. Every other one that the previous daemon left
+    // running is settled as lost, before anyone can connect.
+    let mut joined = Vec::new();
+    for loaded in crate::worker::rejoin(&home).await {
+        match serde_json::from_value::<Kept>(loaded.runtime.context.clone()) {
+            Ok(kept) => joined.push((loaded, kept)),
+            Err(e) => {
+                eprintln!("sei: a Worker's turn was not taken over: {e}");
+                loaded.runtime.shutdown().await;
+            }
+        }
+    }
+    let turns: Vec<_> = (joined.iter())
+        .map(|(loaded, _)| loaded.runtime.session.physical_session_id)
+        .collect();
     store
-        .reconcile_sessions()
+        .reconcile_sessions(&turns)
         .await
         .map_err(DaemonError::Init)?;
     // Nobody reads yet, so this usually finishes at once.
     finish_purges(&store).await;
-    let home = home.canonicalize().map_err(DaemonError::Io)?;
-    // This daemon alone holds the Space now, so whatever is here was left by a dead one.
-    match std::fs::remove_dir_all(home.join(TMP)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+    // This daemon alone holds the Space now, so what no Worker uses was left by a dead one.
+    for file in std::fs::read_dir(home.join(TMP))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let path = file.path();
+        if joined.iter().any(|(l, _)| l.runtime.tmp() == Some(&path)) {
+            continue;
+        }
+        if let Err(e) = std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path)) {
             eprintln!("sei: old temporary files were not removed: {e}");
         }
-        _ => {}
     }
-    let listener = match uds::publish(&home) {
-        Ok(listener) => listener,
-        Err(uds::PublishError::Incumbent) => return Err(DaemonError::Incumbent),
-        Err(uds::PublishError::Io(e)) => return Err(DaemonError::Io(e)),
+    let listener = match taken {
+        Some(listener) => listener,
+        None => match uds::publish(&home) {
+            Ok(listener) => listener,
+            Err(uds::PublishError::Incumbent) => return Err(DaemonError::Incumbent),
+            Err(uds::PublishError::Io(e)) => return Err(DaemonError::Io(e)),
+        },
     };
+    let endpoint = uds::endpoint(&home).map_err(DaemonError::Io)?;
     listener.set_nonblocking(true).map_err(DaemonError::Io)?;
-    let listener = tokio::net::UnixListener::from_std(listener).map_err(DaemonError::Io)?;
+    let mut listener = tokio::net::UnixListener::from_std(listener).map_err(DaemonError::Io)?;
     let meta = std::fs::metadata(&home).map_err(DaemonError::Io)?;
-    let idle = ambient
-        .get("SEI_IDLE_UNLOAD_SECS")
-        .and_then(|s| s.parse().ok())
-        .map_or(sei_worker::session::IDLE, std::time::Duration::from_secs);
+    let secs = |name: &str, usual: Duration| {
+        (ambient.get(name).and_then(|s| s.parse().ok())).map_or(usual, Duration::from_secs)
+    };
+    let idle = secs("SEI_IDLE_UNLOAD_SECS", sei_worker::session::IDLE);
+    let window = secs("SEI_ORPHAN_SECS", sei_worker::link::WINDOW);
     let shared = Arc::new(Shared {
         life: Mutex::new(Life {
             resident: explicit,
             ..Life::default()
         }),
         changed: Notify::new(),
+        leaving: Default::default(),
+        endpoint: Mutex::new(endpoint),
+        relisten: Mutex::default(),
         generation: ulid::Ulid::generate().to_string(),
         home: json!({ "dev": meta.dev(), "ino": meta.ino() }),
         path: home.clone(),
@@ -214,6 +295,7 @@ pub async fn run(
         unclean: Default::default(),
         slots: Default::default(),
         idle,
+        window,
         turns: Mutex::default(),
         live: crate::live::Registry::default(),
         queues: Default::default(),
@@ -223,6 +305,11 @@ pub async fn run(
     // Nobody can create a workspace yet, so every directory without a record was left behind.
     if let Err(e) = shared.workspaces.quarantine_orphans().await {
         eprintln!("sei: leftover worktrees were not listed: {}", e.message);
+    }
+    for (loaded, kept) in joined {
+        adopt(&shared, loaded, kept)
+            .await
+            .map_err(DaemonError::Init)?;
     }
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(DaemonError::Io)?;
@@ -242,6 +329,9 @@ pub async fn run(
             _ = terminate.recv() => shared.update(|life| life.phase = Phase::Stopping),
             Some(_) = connections.join_next() => {}
         }
+        if let Some(back) = shared.relisten.lock().unwrap().take() {
+            listener = back;
+        }
         let mut life = shared.life.lock().unwrap();
         if life.phase < Phase::Closed
             && life.seen_client
@@ -255,17 +345,18 @@ pub async fn run(
             break;
         }
     }
-    // Refuse new connections, close the open ones, then flush the single writer.
+    // Refuse new connections, answer who waits on the open ones, then flush the single writer.
     drop(listener);
-    connections.shutdown().await;
-    // Workers and repository services never outlive the daemon that started them. A cancelled
-    // turn keeps what it streamed, stops its harness and settles before the store closes.
+    let leaving = *shared.leaving.borrow();
+    // Without a successor, Workers never outlive the daemon that stops, and repository services
+    // never do. A cancelled turn keeps what it streamed, stops its harness and settles before the
+    // store closes. A turn left to the successor is only let go of, between two of its requests.
     sweeping.abort();
     let settled = tokio::time::timeout(crate::worker::STOP_GRACE * 2, async {
         loop {
             // A queued input may just have started another one.
             for turn in shared.live.lock().unwrap().values() {
-                let _ = turn.cancel.send(true);
+                let _ = turn.cancel.send(!leaving || *turn.cancel.borrow());
             }
             let mut turns = std::mem::take(&mut *shared.turns.lock().unwrap());
             if turns.is_empty() {
@@ -276,12 +367,97 @@ pub async fn run(
     })
     .await
     .is_ok();
+    // Whoever watched a turn is told how it ended or where it went on. A client that only lost
+    // its connection would start the next daemon.
+    shared.queues.send_replace(());
+    let told = async {
+        while shared.life.lock().unwrap().watching > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(1), told).await;
+    connections.shutdown().await;
+    if leaving {
+        for session in shared.slots.keys() {
+            if let Some(mut lease) = shared.slots.try_acquire(&session)
+                && (lease.loaded().as_ref()).is_some_and(|l| l.hold.count() > 0)
+                && let Some(loaded) = lease.loaded().take()
+            {
+                loaded.runtime.leave();
+            }
+        }
+    }
     release(&shared, |_| true).await;
     shared.workspaces.running.stop_all().await;
     drop(store);
     // The public endpoint is left in place. A successor replaces it; it is never unlinked here.
     if !settled || shared.unclean.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(DaemonError::Cleanup);
+    }
+    Ok(())
+}
+
+/// What the next daemon needs, besides the Session, to go on with a turn.
+#[derive(serde::Deserialize)]
+struct Kept {
+    request: sei_types::id::PhysicalSessionId,
+    foreground: bool,
+    place: Place,
+    gate: Option<crate::verify::Gate>,
+    candidate: Option<sei_types::id::CheckpointId>,
+}
+
+/// How long the client of a foreground turn may take to come back after a change of daemon, if
+/// a Worker may be alone for that long.
+const RETURN: Duration = Duration::from_secs(10);
+
+/// Go on with what a Worker from an earlier daemon does.
+async fn adopt(shared: &Arc<Shared>, loaded: Loaded, kept: Kept) -> Result<(), SeiError> {
+    use sei_store::QueueStore;
+    let session = loaded.runtime.session.clone();
+    let id = session.session_id;
+    let running = shared.store.progress(id).await?;
+    let hold = shared.checkpoints.hold(kept.place.checkout)?;
+    if running.is_none_or(|now| now.turn != session.physical_session_id) {
+        // Its turn is settled. Only work that went on after it is worth keeping.
+        if loaded.hold.count() == 0 {
+            unload(shared, loaded).await;
+        } else {
+            loaded.hold.keep(hold);
+            *shared.slots.acquire(id).await.loaded() = Some(loaded);
+        }
+        return Ok(());
+    }
+    let turn = crate::live::Turn::new(id, kept.request, kept.foreground);
+    if let Ok(tools) = serde_json::from_value(loaded.runtime.tools.clone()) {
+        *turn.tools.lock().unwrap() = tools;
+    }
+    let mut lease = shared.slots.acquire(id).await;
+    *lease.loaded() = Some(loaded);
+    let mut gate = kept.gate;
+    if let Some(gate) = &mut gate {
+        let asked = json!({ "pass_env": kept.place.requested });
+        if let Ok((_, redactor)) = approved_env(shared, kept.place.project, &asked).await {
+            gate.redactor = redactor;
+        }
+    }
+    let launch = Launch {
+        session,
+        prompt: String::new(),
+        hold,
+        gate,
+        place: kept.place,
+        joined: Some((lease, kept.candidate)),
+    };
+    start_turn(shared, launch, turn.clone());
+    if turn.foreground {
+        let wait = RETURN.min(shared.window);
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            if !turn.followed() {
+                let _ = turn.cancel.send(true);
+            }
+        });
     }
     Ok(())
 }
@@ -297,6 +473,10 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
     else {
         return;
     };
+    if method == "daemon.yield" {
+        yielded(&mut stream, &shared, id, &params).await;
+        return;
+    }
     if method != "session.hello" {
         let _ = reply(
             &mut stream,
@@ -349,8 +529,13 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
     {
         // Watching changes nothing, so it holds nothing up.
         let watching = method == "session.attach" || params["wait"] == true;
-        let _request = match admit(&shared, &method) {
-            Ok(request) => (!watching).then_some(request),
+        let mut request = match admit(&shared, &method) {
+            Ok(mut request) => {
+                if watching {
+                    request.watch();
+                }
+                request
+            }
             Err(e) => {
                 if reply(&mut stream, id, Err(e)).await.is_err() {
                     return;
@@ -368,6 +553,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
                     &method,
                     params.clone(),
                     idempotency_key.clone(),
+                    &mut request,
                 )
                 .await,
             ),
@@ -394,11 +580,29 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
 }
 
 /// A request being carried out, counted until it is done.
-struct Request(Arc<Shared>);
+struct Request {
+    shared: Arc<Shared>,
+    watching: bool,
+}
+
+impl Request {
+    /// From now on it only watches a turn.
+    fn watch(&mut self) {
+        if !std::mem::replace(&mut self.watching, true) {
+            let mut life = self.shared.life.lock().unwrap();
+            life.requests -= 1;
+            life.watching += 1;
+        }
+    }
+}
 
 impl Drop for Request {
     fn drop(&mut self) {
-        self.0.life.lock().unwrap().requests -= 1;
+        let mut life = self.shared.life.lock().unwrap();
+        match self.watching {
+            true => life.watching -= 1,
+            false => life.requests -= 1,
+        }
     }
 }
 
@@ -414,19 +618,49 @@ fn admit(shared: &Arc<Shared>, method: &str) -> Result<Request, SeiError> {
         Phase::Draining if matches!(method, "session.exec" | "session.resume") => {
             return Err(error(
                 ErrorCode::DaemonDraining,
-                "an upgrade waits for running work to end, so no new turn starts now; \
+                "an upgrade is under way, so no new turn starts now; \
                  try again soon, or let the input wait with `sei session send`",
             ));
         }
         _ => {}
     }
     life.requests += 1;
-    Ok(Request(shared.clone()))
+    Ok(Request {
+        shared: shared.clone(),
+        watching: false,
+    })
 }
 
-/// Let what runs end, then close, so that the caller can start a successor. If it takes longer
-/// than the caller waits, or the caller leaves, everything goes on as before. Returns `false`
-/// when the connection is gone.
+/// How long commands under way may take once an upgrade refuses new ones.
+const FINISH: Duration = Duration::from_secs(5);
+
+fn moved_on() -> SeiError {
+    error(
+        ErrorCode::DaemonShuttingDown,
+        "a new version took over; ask it",
+    )
+}
+
+/// The successor has put its own endpoint in place of this one: leave the Space to it.
+async fn yielded(stream: &mut UnixStream, shared: &Shared, id: String, params: &Value) {
+    let agreed = params["generation"].as_str() == Some(shared.generation.as_str())
+        && shared.life.lock().unwrap().phase == Phase::Closed;
+    if !agreed {
+        shared.keep_endpoint();
+        let why = "this daemon has not agreed to leave";
+        let _ = reply(stream, id, Err(error(ErrorCode::Conflict, why))).await;
+        return;
+    }
+    if reply(stream, id, Ok(json!({}))).await.is_ok() {
+        shared.leaving.send_replace(true);
+        shared.update(|life| life.phase = Phase::Stopping);
+    }
+}
+
+/// Let what runs end for as long as the caller waits, then close, so that the caller can start a
+/// successor. What still runs then goes on under that one. If it cannot, or the caller leaves
+/// before the successor is there, everything goes on as before. Returns `false` when the
+/// connection is gone.
 async fn drain(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, params: &Value) -> bool {
     let refused = {
         let mut life = shared.life.lock().unwrap();
@@ -451,28 +685,48 @@ async fn drain(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, params
         // Counted first: once it is 0 no turn can start, so none can leave work behind unseen.
         let turns = shared.life.lock().unwrap().turns;
         release(shared, |loaded| loaded.hold.count() == 0).await;
-        let background: usize = (shared.slots.keys().iter())
-            .filter_map(|session| shared.slots.try_acquire(session))
-            .map(|mut lease| lease.loaded().as_ref().map_or(0, |l| l.hold.count()))
-            .sum();
-        {
-            let mut life = shared.life.lock().unwrap();
-            // This request is one of them.
-            if turns + life.turns + background == 0 && life.requests == 1 {
-                if life.phase == Phase::Draining {
-                    life.phase = Phase::Closed;
-                }
-                break Some(Ok(json!({ "launch_generation": shared.generation })));
+        let (mut background, mut pinned) = (0, 0);
+        for session in shared.slots.keys() {
+            if let Some(mut lease) = shared.slots.try_acquire(&session)
+                && let Some(loaded) = lease.loaded()
+            {
+                background += loaded.hold.count();
+                pinned += usize::from(loaded.hold.count() > 0 && loaded.runtime.pinned);
             }
         }
-        if tokio::time::Instant::now() >= deadline {
+        pinned += (shared.live.lock().unwrap().values())
+            .filter(|turn| turn.pinned.load(std::sync::atomic::Ordering::Relaxed))
+            .count();
+        let over = tokio::time::Instant::now() >= deadline;
+        let requests = {
+            let mut life = shared.life.lock().unwrap();
+            let done = turns + life.turns + background == 0;
+            if (done || over && pinned == 0) && life.phase == Phase::Draining {
+                life.phase = Phase::Closed;
+            }
+            // This request is one of them.
+            if life.phase == Phase::Closed && life.requests == 1 {
+                break Some(Ok(json!({ "launch_generation": shared.generation })));
+            }
+            life.requests - 1
+        };
+        if over && pinned > 0 {
             break Some(Err(error(
                 ErrorCode::Conflict,
                 &format!(
-                    "still working after {} s: {turns} turns and {background} background jobs. \
-                     Nothing was stopped, and this version goes on. `sei agents` lists what \
-                     runs; wait longer, or end it with `sei stop`",
-                    wait.as_secs()
+                    "{pinned} of the turns or background jobs that run cannot go on under another \
+                     version, because this Space's path is too long or cannot be written. Nothing \
+                     was stopped, and this version goes on. `sei agents` lists what runs; wait \
+                     longer with `--wait`, or end it with `sei stop`"
+                ),
+            )));
+        }
+        if tokio::time::Instant::now() >= deadline + FINISH {
+            break Some(Err(error(
+                ErrorCode::Conflict,
+                &format!(
+                    "{requests} commands are still being carried out. Nothing was stopped, and \
+                     this version goes on; try again when they are done"
                 ),
             )));
         }
@@ -487,20 +741,28 @@ async fn drain(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, params
         Some(result) => reply(&mut write, id, result).await.is_ok(),
         None => false,
     };
-    shared.update(|life| {
-        life.phase = match life.phase {
-            Phase::Stopping => Phase::Stopping,
-            _ if done && told => Phase::Stopping,
-            _ => Phase::Serving,
+    if done && told {
+        // The successor speaks for itself, see `yielded`. If it does not come, the caller leaves.
+        closed(&read).await;
+    }
+    let goes_on = {
+        let mut life = shared.life.lock().unwrap();
+        let goes_on = life.phase < Phase::Stopping;
+        if goes_on {
+            life.phase = Phase::Serving;
         }
-    });
+        goes_on
+    };
+    if goes_on {
+        shared.keep_endpoint();
+    }
     // Inputs that came free meanwhile did not go out.
     queue::pump_all(shared).await;
-    told
+    told && !done
 }
 
-/// Accept a turn, then either reply at once (background, or a retried key) or stream its
-/// live text and committed facts until it settles. A foreground client that goes away
+/// Accept a turn, then either reply at once (background, or a retried key whose turn is over) or
+/// stream its live text and committed facts until it settles. A foreground client that goes away
 /// cancels its turn; a background turn goes on. Returns `false` when the connection is gone.
 async fn exec_turn(
     stream: &mut UnixStream,
@@ -509,6 +771,7 @@ async fn exec_turn(
     method: &str,
     params: Value,
     key: Option<String>,
+    request: &mut Request,
 ) -> bool {
     let accepted = match method {
         "session.resume" => accept_resume(shared, &params, key).await,
@@ -518,16 +781,35 @@ async fn exec_turn(
         Ok(accepted) => accepted,
         Err(e) => return reply(stream, id, Err(e)).await.is_ok(),
     };
-    let Some(launch) = launch else {
-        return reply(stream, id, Ok(result)).await.is_ok();
+    let background = params["background"] == true;
+    let turn = match &launch {
+        Some(launch) => crate::live::Turn::new(
+            launch.session.session_id,
+            launch.session.physical_session_id,
+            !background,
+        ),
+        // Asked again, such as after an upgrade: what it started may still run.
+        None => {
+            let asked = &result["session"];
+            let live = (asked["session_id"].as_str())
+                .and_then(|id| id.parse().ok())
+                .and_then(|id: AgentId| shared.live.lock().unwrap().get(&id).cloned())
+                .filter(|turn| !background && asked["physical_session_id"] == json!(turn.request));
+            match live {
+                Some(turn) => turn,
+                None => return reply(stream, id, Ok(result)).await.is_ok(),
+            }
+        }
     };
-    let turn = crate::live::Turn::new(launch.session.session_id);
     let (mut frames, _) = turn.subscribe();
-    start_turn(shared, launch, turn.clone());
-    if params["background"] == true {
+    if let Some(launch) = launch {
+        start_turn(shared, launch, turn.clone());
+    }
+    if background {
         result["accepted"] = json!(true);
         return reply(stream, id, Ok(result)).await.is_ok();
     }
+    request.watch();
     let mut done = turn.done.subscribe();
     let (read, mut write) = stream.split();
     loop {
@@ -595,9 +877,15 @@ struct Launch {
     hold: crate::checkpoint::TurnHold,
     gate: Option<crate::verify::Gate>,
     place: Place,
+    /// The Worker that has the turn already, and the code captured before its check ran.
+    joined: Option<(
+        sei_worker::session::Lease<crate::worker::Runtime>,
+        Option<sei_types::id::CheckpointId>,
+    )>,
 }
 
 /// Where a Session's turns run and with what. The same for every turn of one request.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Place {
     project: ProjectId,
     checkout: sei_types::id::CheckoutId,
@@ -634,23 +922,27 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
         hold,
         mut gate,
         place,
+        mut joined,
     } = launch;
     // A series starts with a snapshot before the agent's first change here.
-    let start = shared
-        .checkpoints
-        .baseline(session.workspace_id, session.session_id)
-        .await;
-    match (start, &mut gate) {
-        (Ok(start), Some(gate)) => gate.start = Some(start),
-        (Ok(_), None) => {}
-        (Err(e), _) => eprintln!(
-            "sei: no baseline checkpoint for {}: {}",
-            session.workspace_id, e.message
-        ),
+    if joined.is_none() {
+        let start = shared
+            .checkpoints
+            .baseline(session.workspace_id, session.session_id)
+            .await;
+        match (start, &mut gate) {
+            (Ok(start), Some(gate)) => gate.start = Some(start),
+            (Ok(_), None) => {}
+            (Err(e), _) => eprintln!(
+                "sei: no baseline checkpoint for {}: {}",
+                session.workspace_id, e.message
+            ),
+        }
     }
     let mut stopped = None;
     let outcome = loop {
-        let outcome = one_turn(&shared, &session, &place, &prompt, &turn, &mut gate).await;
+        let joined = joined.take();
+        let outcome = one_turn(&shared, &session, &place, &prompt, &turn, &mut gate, joined).await;
         let Some((attempt, next)) = gate.as_ref().and_then(|g| g.repair()) else {
             break outcome;
         };
@@ -671,6 +963,7 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
         turn.committed();
     };
     drop(hold);
+    let parked = matches!(&outcome, Err(e) if e.code == ErrorCode::DaemonShuttingDown);
     let result = outcome.map(|outcome| {
         let mut result = json!({ "outcome": outcome });
         if let Some(gate) = &gate {
@@ -686,13 +979,15 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
         }
     }
     turn.done.send_replace(Some(result));
-    queue::pump(&shared, session.session_id);
+    if !parked {
+        queue::pump(&shared, session.session_id);
+    }
     shared.update(|life| life.turns -= 1);
 }
 
 /// Run one turn on the Session's Worker, settle it with its check in one transaction, and
 /// leave a checkpoint of the code. The Session's gate is held throughout, so an unload, a stop
-/// or another turn waits.
+/// or another turn waits. A turn left to a successor is not settled, and says so as an error.
 async fn one_turn(
     shared: &Shared,
     session: &sei_types::store::DelegatedSession,
@@ -700,6 +995,10 @@ async fn one_turn(
     prompt: &str,
     turn: &Arc<crate::live::Turn>,
     gate: &mut Option<crate::verify::Gate>,
+    joined: Option<(
+        sei_worker::session::Lease<crate::worker::Runtime>,
+        Option<sei_types::id::CheckpointId>,
+    )>,
 ) -> Result<Value, SeiError> {
     let checkpoints = gate.is_some().then_some(&shared.checkpoints);
     let mut host = crate::worker::TurnHost::new(
@@ -708,21 +1007,36 @@ async fn one_turn(
         turn.clone(),
         &shared.queues,
         checkpoints,
+        shared.leaving.subscribe(),
     );
-    let mut lease = shared.slots.acquire(session.session_id).await;
     // The Session is running, so facts an older process leaves wait until it is settled.
     let mut left = Vec::new();
-    let report = run_turn(
-        shared,
-        lease.loaded(),
-        place,
-        prompt,
-        gate,
-        &mut host,
-        &mut left,
-    )
-    .await;
+    let (mut lease, report) = match joined {
+        Some((mut lease, candidate)) => {
+            host.candidate = candidate;
+            let loaded = lease.loaded().as_mut().expect("joined");
+            let ended = loaded.runtime.turn(None, &mut host, &mut false).await;
+            (lease, ended.map_err(internal))
+        }
+        None => {
+            let mut lease = shared.slots.acquire(session.session_id).await;
+            let slot = lease.loaded();
+            let ended = run_turn(shared, slot, place, prompt, gate, &mut host, &mut left).await;
+            (lease, ended)
+        }
+    };
     let candidate = host.candidate;
+    if matches!(report, Ok(crate::worker::Ended::Parked)) {
+        let mut loaded = lease.loaded().take().expect("still loaded");
+        loaded.runtime.context["candidate"] = json!(candidate);
+        loaded.runtime.note(session);
+        loaded.runtime.leave();
+        return Err(moved_on());
+    }
+    let report = report.map(|ended| match ended {
+        crate::worker::Ended::Reported(report) => Some(report),
+        _ => None,
+    });
     let reported = report.as_ref().ok().and_then(Option::as_ref);
     // The host settles every turn exactly once, whether the Worker reported, failed or died.
     let mut settlement = crate::worker::settlement(reported, session);
@@ -799,7 +1113,7 @@ async fn run_turn(
     gate: &Option<crate::verify::Gate>,
     host: &mut crate::worker::TurnHost<'_>,
     left: &mut Vec<sei_types::store::NewEvent>,
-) -> Result<Option<Value>, SeiError> {
+) -> Result<crate::worker::Ended, SeiError> {
     let session = host.session;
     loop {
         if let Some(mut loaded) = slot.take() {
@@ -822,15 +1136,14 @@ async fn run_turn(
                 .iter()
                 .filter_map(|n| shared.ambient.get(n).map(|v| (n.into(), v.into())))
                 .collect();
-            let id = session.session_id.to_string();
             let started = crate::worker::Runtime::start(
                 session,
                 place.project,
                 place.choice.provider.clone(),
                 place.requested.clone(),
                 values,
-                // Short, because some tools put sockets here and those paths are limited.
-                shared.path.join(TMP).join(&id[id.len() - 10..]),
+                &shared.path,
+                shared.window,
             );
             *slot = Some(started.map_err(internal)?);
         }
@@ -851,17 +1164,18 @@ async fn run_turn(
             "capture": sei_types::event::CapturePolicy::default(),
             "verify": gate.as_ref().map(|g| g.check()),
         });
+        // Before it has the turn: from then on this daemon may go at any time.
+        loaded.runtime.context = json!({ "request": host.turn.request,
+            "foreground": host.turn.foreground, "place": place, "gate": gate });
+        loaded.runtime.note(session);
+        (host.turn.pinned).store(loaded.runtime.pinned, std::sync::atomic::Ordering::Relaxed);
         let mut given = false;
-        let cancel = host.turn.cancel.subscribe();
-        let report = loaded
-            .runtime
-            .turn(activity, host, cancel, &mut given)
-            .await;
+        let ended = loaded.runtime.turn(Some(activity), host, &mut given).await;
         // A Worker that had left before it got the turn did nothing; a new one can take it.
-        if reused && !given && matches!(report, Ok(None)) {
+        if reused && !given && matches!(ended, Ok(crate::worker::Ended::Gone)) {
             continue;
         }
-        return report.map_err(internal);
+        return ended.map_err(internal);
     }
 }
 
@@ -928,6 +1242,9 @@ async fn sweep(shared: Arc<Shared>) {
         queue::pump_all(&shared).await;
         shared.derived.catch_up().await;
         tokio::time::sleep(every).await;
+        if shared.life.lock().unwrap().phase == Phase::Serving {
+            shared.keep_endpoint();
+        }
         finish_purges(&shared.store).await;
         // Store what ended in the background; not only once the Session is idle for long.
         for session in shared.slots.keys() {
@@ -1628,6 +1945,7 @@ async fn accept_exec(
                 program,
                 instructions,
             },
+            joined: None,
         }),
     ))
 }
@@ -1701,6 +2019,7 @@ async fn accept_resume(
             hold,
             gate: None,
             place,
+            joined: None,
         }),
     ))
 }
@@ -1940,6 +2259,11 @@ async fn attach(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, param
             if forward(&mut write, &id, frame, &mut last).await.is_err() {
                 return false;
             }
+        }
+        let parked =
+            matches!(&*done.borrow(), Some(Err(e)) if e.code == ErrorCode::DaemonShuttingDown);
+        if parked {
+            return reply(&mut write, id, Err(moved_on())).await.is_ok();
         }
         // The host's settlement commits after the Worker's last batch; read it from history.
         last = match history(&mut write, shared, &id, session, last).await {
