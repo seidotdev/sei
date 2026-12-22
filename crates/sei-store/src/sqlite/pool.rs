@@ -28,6 +28,26 @@ pub(super) fn private_file(path: &Path) -> Result<File> {
     Ok(options.open(path)?)
 }
 
+/// Copy what `src` shows now into the empty file at `to`. `check` runs before each step.
+pub(super) fn copy(src: &Connection, to: &Path, check: impl Fn() -> Result<()>) -> Result<()> {
+    use rusqlite::backup::{Backup, StepResult};
+    let mut dst = Connection::open(to)?;
+    let snapshot = src.unchecked_transaction()?;
+    let backup = Backup::new(&snapshot, &mut dst)?;
+    loop {
+        check()?;
+        match backup.step(64)? {
+            StepResult::Done => break,
+            StepResult::More => {}
+            _ => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    }
+    drop(backup);
+    snapshot.commit()?;
+    dst.execute_batch("PRAGMA journal_mode=DELETE")?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct StorePool {
     pub(super) path: PathBuf,
@@ -42,7 +62,7 @@ pub struct StorePool {
 
 impl StorePool {
     pub fn open(home: &Path) -> Result<Self> {
-        Self::open_with_limits(home, 128 * 1024 * 1024, std::time::Duration::from_secs(60))
+        Self::open_with_limits(home, migrate::RESERVE, std::time::Duration::from_secs(60))
     }
 
     /// Set the available-space reserve and maximum duration of an active write.
@@ -81,7 +101,7 @@ impl StorePool {
         })?;
         migrate::probe(home).map_err(|e| StoreError::UnsupportedDirectory(e.to_string()))?;
         let path = home.canonicalize()?.join("sei.db");
-        let writer = migrate::open(&path)?;
+        let writer = migrate::open(&path, reserve_bytes)?;
         let writer = super::writer::Writer::start(
             writer,
             owner,
@@ -103,7 +123,26 @@ impl StorePool {
         super::purge::recover(&pool)?;
         super::repos::agent::recover_deliveries(&pool)?;
         super::dispatch::pause_unconfirmed(&pool)?;
+        // It may hold text that was purged since, so it goes as soon as nobody needs it.
+        match fs::remove_file(migrate::kept_copy(&pool.path)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
         Ok(pool)
+    }
+
+    /// Whether this program can serve the Space at `home`. Reads only, also while it is served.
+    pub fn inspect(home: &Path) -> Result<()> {
+        match home.canonicalize() {
+            Ok(home) => migrate::inspect(&home.join("sei.db")).map(drop),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Whether it can also be upgraded to this version, tried on a copy inside `scratch`.
+    pub fn rehearse_upgrade(home: &Path, scratch: &Path) -> Result<()> {
+        migrate::rehearse(&home.canonicalize()?.join("sei.db"), scratch)
     }
 
     pub(super) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -233,24 +272,10 @@ impl StorePool {
             .unwrap_or(Path::new("."));
         let tmp = tempfile::NamedTempFile::new_in(dir)?;
         self.read(|src| {
-            let mut dst = Connection::open(tmp.path())?;
-            let snapshot = src.unchecked_transaction()?;
-            let backup = rusqlite::backup::Backup::new(&snapshot, &mut dst)?;
-            loop {
-                use rusqlite::backup::StepResult;
+            copy(src, tmp.path(), || {
                 check()?;
-                self.writer.maintenance.check_space()?;
-                match backup.step(64)? {
-                    StepResult::Done => break,
-                    StepResult::More => {}
-                    _ => std::thread::sleep(std::time::Duration::from_millis(5)),
-                }
-            }
-            drop(backup);
-            snapshot.commit()?;
-            dst.execute_batch("PRAGMA journal_mode=DELETE")?;
-            drop(dst);
-            Ok(())
+                self.writer.maintenance.check_space()
+            })
         })?;
         tmp.as_file().sync_all()?;
         check()?;

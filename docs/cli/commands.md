@@ -11,6 +11,7 @@ You rarely start the daemon yourself. The first local command that needs it star
 | `sei daemon start` | Start the daemon, or keep an already running one, until you stop it |
 | `sei daemon stop` | Stop the daemon of the selected Space |
 | `sei daemon status` | Report whether the daemon runs, without starting it |
+| `sei daemon upgrade [--wait <seconds>]` | After you install a new version of Sei, let it take over from the running daemon. Sei first tries the upgrade on a copy of the Space's data; if that fails, nothing changes. Then no new turn starts, and running turns and background jobs get up to 10 minutes, or `--wait`, to end. If they need longer, the old version goes on and nothing is stopped. Queued inputs wait for the new version, and other commands do too for the moment the switch takes. Repository services stop, as with `sei daemon stop`. Run it where the variables that your projects receive are set, because the new daemon takes them from there. An older version of Sei does not open a Space that a newer one upgraded |
 | `sei daemon --no-worker` | Start a control-only server for multi-machine setups |
 | `sei daemon start --offline` | Keep Sei off the public network until the daemon stops: it installs, updates and looks up nothing. To make it permanent, put `offline = true` in `config.toml` in the Space directory. Sei never writes that file, and does not start while it holds a setting it does not know. A coding CLI still contacts its own model provider |
 | `sei daemon install-service` | Install `sei daemon` as an OS background service |

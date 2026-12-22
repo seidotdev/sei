@@ -504,3 +504,86 @@ fn a_space_in_recovery_cannot_open_for_service() {
         Err(sei_store::sqlite::StoreError::ForeignDatabase)
     ));
 }
+
+/// What must survive a change of version: history, queued inputs and answers already given.
+fn carried(db: &Connection) -> Vec<String> {
+    [
+        "SELECT json_array(seq,id,stream_seq,kind,payload_json,content_sha256) FROM timeline_events ORDER BY seq",
+        "SELECT json_array(id,agent_id,position,content,created_at) FROM agent_queue_items ORDER BY position",
+        "SELECT json_array(kind,caller_key,idempotency_key,payload_sha256,state,response_json) FROM rpc_idempotency_receipts ORDER BY seq",
+        "SELECT json_array(id,slug,title,path_version,head_segment_id) FROM agents ORDER BY id",
+    ]
+    .iter()
+    .flat_map(|sql| {
+        let mut query = db.prepare(sql).unwrap();
+        let rows = query.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<Vec<String>>>().unwrap()
+    })
+    .collect()
+}
+
+#[test]
+fn an_upgrade_that_fails_leaves_the_space_and_a_copy_as_they_were() {
+    let (root, space, db) = populated_run_database();
+    let path = space.join("sei.db");
+    let copy = space.join("sei.db.before-upgrade");
+    let scratch = root.path().join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let version = |path: &std::path::Path| -> i64 {
+        let db = Connection::open(path).unwrap();
+        db.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    };
+    // The last row belongs to no agent, which only the end of the upgrade notices.
+    db.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         INSERT INTO agent_queue_items(id,agent_id,position,content,created_at,updated_at)
+           SELECT 'que_kept',id,1,'waits','now','now' FROM agents;
+         INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json)
+           VALUES('task_submit','owner','k','task.submit','digest','completed','{\"task\":1}');
+         INSERT INTO agent_queue_items(id,agent_id,position,content,created_at,updated_at)
+           VALUES('que_stray','agt_gone',2,'stray','now','now');",
+    )
+    .unwrap();
+    let rows = carried(&db);
+    drop(db);
+    let bytes = fs::read(&path).unwrap();
+
+    // The rehearsal finds it without touching the database.
+    let foreign = |result| matches!(result, Err(sei_store::sqlite::StoreError::ForeignDatabase));
+    assert!(foreign(StorePool::rehearse_upgrade(&space, &scratch)));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+    for _ in 0..2 {
+        assert!(foreign(StorePool::open(&space).map(drop)));
+        for file in [&path, &copy] {
+            assert_eq!(version(file), 3);
+            assert_eq!(carried(&Connection::open(file).unwrap()), rows);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&copy).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    let db = Connection::open(&path).unwrap();
+    db.execute("DELETE FROM agent_queue_items WHERE id='que_stray'", [])
+        .unwrap();
+    let rows = carried(&db);
+    drop(db);
+    // Once it works the copy goes, so that nothing erased later lives on in it.
+    fs::write(space.join("sei.db.before-upgrade.new"), "cut short").unwrap();
+    StorePool::rehearse_upgrade(&space, &scratch).unwrap();
+    assert_eq!(version(&path), 3);
+    drop(StorePool::open(&space).unwrap());
+    assert_eq!(version(&path), 6);
+    assert_eq!(carried(&Connection::open(&path).unwrap()), rows);
+    let left = fs::read_dir(&space).unwrap();
+    assert!(
+        !left
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .any(|f| f.contains("before-upgrade"))
+    );
+}

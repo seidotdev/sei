@@ -26,8 +26,8 @@ fn sei(home: Option<&Path>, env_home: &Path, args: &[&str]) -> Output {
     command.args(args).output().unwrap()
 }
 
-fn launch(home: &Path) -> std::io::Result<Child> {
-    Command::new(SEI)
+fn launch(home: &Path) -> Result<Child, LinkError> {
+    Ok(Command::new(SEI)
         .arg("--home")
         .arg(home)
         .args(["daemon", "run"])
@@ -35,7 +35,7 @@ fn launch(home: &Path) -> std::io::Result<Child> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
-        .spawn()
+        .spawn()?)
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -286,4 +286,31 @@ fn back_to_back_commands_wait_for_the_previous_daemon_to_leave() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn a_space_from_a_newer_version_is_refused_with_a_reason_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("space");
+    let run = |args: &[&str]| sei(Some(&home), &home, args);
+    let out = run(&["daemon", "upgrade"]);
+    assert!(out.status.success(), "no daemon runs yet");
+    assert!(run(&["agents"]).status.success());
+    wait_exit(&home);
+    let path = home.join("sei.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA user_version=99").unwrap();
+    drop(db);
+    let before = fs::read(&path).unwrap();
+    for args in [
+        &["agents"][..],
+        &["daemon", "start"],
+        &["daemon", "upgrade"],
+    ] {
+        let out = run(args);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(5), "{args:?}: {said}");
+        assert!(said.contains("newer version of Sei"), "{said}");
+    }
+    assert_eq!(fs::read(&path).unwrap(), before);
 }

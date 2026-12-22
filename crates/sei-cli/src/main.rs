@@ -412,6 +412,13 @@ enum Daemon {
     },
     /// Stop the service.
     Stop,
+    /// Have this version of Sei take over from the running service.
+    Upgrade {
+        /// How many seconds running turns and background jobs may take to end. No new turn
+        /// starts meanwhile. If they take longer, the running version goes on.
+        #[arg(long, default_value_t = 600, value_name = "SECONDS")]
+        wait: u64,
+    },
     /// Report whether the service runs.
     Status,
     /// Run the service in this process (used when Sei starts it on demand).
@@ -567,6 +574,7 @@ fn main() -> ExitCode {
             }
             Daemon::Start { offline } => start(&home, offline).await.map_err(fail),
             Daemon::Stop => stop(&home).await.map_err(fail),
+            Daemon::Upgrade { wait } => upgrade(&home, wait).await,
             Daemon::Status => status(&home).await.map_err(fail),
         }
     });
@@ -1282,10 +1290,11 @@ fn space_home(flag: Option<PathBuf>) -> Option<PathBuf> {
 /// Start the daemon in the background, detached from this terminal. It starts with only the
 /// base environment, so nothing it runs inherits credentials; the rest of this environment goes
 /// over stdin into its memory, for the variables an Owner approves per project.
-fn launch(home: &Path) -> std::io::Result<Child> {
+fn launch(home: &Path) -> Result<Child, LinkError> {
     use std::io::Write;
-    // The daemon has no terminal to explain a bad configuration on.
+    // The daemon has no terminal to explain a bad configuration or a newer Space on.
     sei_control::Config::read(home)?;
+    sei_control::daemon::check_database(home).map_err(LinkError::Refused)?;
     let ambient: std::collections::BTreeMap<String, String> = std::env::vars()
         .filter(|(k, _)| !sei_worker::process::BASE_ENV.contains(&k.as_str()))
         .collect();
@@ -1302,7 +1311,7 @@ fn launch(home: &Path) -> std::io::Result<Child> {
         .process_group(0)
         .spawn()?;
     let mut stdin = child.stdin.take().expect("piped");
-    stdin.write_all(&serde_json::to_vec(&ambient)?)?;
+    stdin.write_all(&serde_json::to_vec(&ambient).map_err(std::io::Error::from)?)?;
     Ok(child)
 }
 
@@ -1331,6 +1340,30 @@ async fn stop(home: &Path) -> Result<(), LinkError> {
         .call("daemon.stop", json!({ "generation": generation }))
         .await?;
     println!("Sei daemon stopping (launch {generation}).");
+    Ok(())
+}
+
+async fn upgrade(home: &Path, wait: u64) -> Result<(), (u8, String)> {
+    let version = env!("CARGO_PKG_VERSION");
+    // Whatever cannot work must show while the old version still serves.
+    if home.exists() {
+        sei_control::daemon::check_upgrade(home).map_err(|e| {
+            let why = format!("this Space cannot be upgraded, and nothing was changed: {e}");
+            (e.exit_code(), why)
+        })?;
+    }
+    let wait = std::time::Duration::from_secs(wait);
+    let replaced = local::replace(home, &launch, wait).await.map_err(fail)?;
+    let Some((old, mut new)) = replaced else {
+        println!("Sei daemon is not running; the next command starts version {version}.");
+        return Ok(());
+    };
+    let generation = new.generation().to_owned();
+    if old["resident"] == true {
+        let same = json!({ "generation": generation, "offline": old["offline"] });
+        new.call("daemon.start", same).await.map_err(fail)?;
+    }
+    println!("Sei daemon now runs version {version} (launch {generation}).");
     Ok(())
 }
 
@@ -1452,7 +1485,12 @@ async fn call(
             .call_keyed(method, params.clone(), key.clone())
             .await
         {
-            Err(LinkError::Unreachable(_)) if key.is_some() && !retried => retried = true,
+            // Waiting only reads.
+            Err(LinkError::Unreachable(_))
+                if (key.is_some() || params["wait"] == true) && !retried =>
+            {
+                retried = true
+            }
             other => return other,
         }
     }

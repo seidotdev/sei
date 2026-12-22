@@ -1,11 +1,16 @@
 use super::{Result, StoreError};
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 pub(super) const INITIAL: &str = include_str!("../../migrations/0001_initial.sql");
 const APPLICATION: i64 = 0x53454931;
 const DATABASE_VERSION: i64 = 6;
+/// Free space that a write leaves alone.
+pub(super) const RESERVE: u64 = 128 * 1024 * 1024;
 const RUN_ENGINE: &str = include_str!("../../migrations/0002_run_engine.sql");
 
 fn legacy_needs_batch_proof(db: &Connection, version: i64) -> Result<bool> {
@@ -144,14 +149,13 @@ pub(super) fn probe(home: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn open(path: &Path) -> Result<Connection> {
+/// The version of the database at `path`, or 0 without one. Fails if this program cannot serve
+/// it, and never writes.
+pub(super) fn inspect(path: &Path) -> Result<i64> {
     let empty = match fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => m.len() == 0,
         Ok(_) => return Err(StoreError::ForeignDatabase),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            super::pool::private_file(path)?;
-            true
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e.into()),
     };
     check_sidecars(path)?;
@@ -178,7 +182,31 @@ pub(super) fn open(path: &Path) -> Result<Connection> {
     {
         return Err(StoreError::Reconcile);
     }
-    drop(reader);
+    Ok(version)
+}
+
+/// Run the upgrade on a copy inside `scratch`, so that one that cannot work is found out while
+/// the database is still in use.
+pub(super) fn rehearse(path: &Path, scratch: &Path) -> Result<()> {
+    let version = inspect(path)?;
+    if version == 0 || version == DATABASE_VERSION {
+        return Ok(());
+    }
+    let copy = tempfile::NamedTempFile::new_in(scratch)?;
+    let space = super::maintenance::Maintenance::new(path.to_owned(), RESERVE);
+    super::pool::copy(&read_only(path)?, copy.path(), || space.check_space())?;
+    let mut db = Connection::open(copy.path())?;
+    configure(&db, true)?;
+    install_schema(&mut db, version)
+}
+
+/// The database as it was before an upgrade. It stays until the upgraded one has opened.
+pub(super) fn kept_copy(path: &Path) -> PathBuf {
+    path.with_extension("db.before-upgrade")
+}
+
+pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
+    let version = inspect(path)?;
     super::pool::private_file(path)?;
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     if version == 0 {
@@ -187,6 +215,16 @@ pub(super) fn open(path: &Path) -> Result<Connection> {
     wal(&db)?;
     configure(&db, true)?;
     if version < DATABASE_VERSION {
+        if version > 0 {
+            let space = super::maintenance::Maintenance::new(path.to_owned(), reserve);
+            let new = path.with_extension("db.before-upgrade.new");
+            let file = super::pool::private_file(&new)?;
+            file.set_len(0)?;
+            super::pool::copy(&db, &new, || space.check_space())?;
+            file.sync_all()?;
+            // An older copy gives way only to a complete one.
+            fs::rename(new, kept_copy(path))?;
+        }
         install_schema(&mut db, version)?;
         if version == 0 {
             db.execute_batch("PRAGMA optimize=0x10002")?;

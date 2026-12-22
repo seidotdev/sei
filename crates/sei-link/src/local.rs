@@ -66,6 +66,8 @@ pub struct Connection {
     pub ready: Value,
     /// The daemon this connection cold-started, if it did.
     pub launched: Option<Child>,
+    /// How to reach the next daemon, for a caller that may start one.
+    again: Option<(PathBuf, bool, &'static Launcher)>,
 }
 
 impl Connection {
@@ -96,6 +98,36 @@ impl Connection {
         params: Value,
         idempotency_key: Option<String>,
         mut on_event: impl FnMut(&str, &Value),
+    ) -> Result<Value, LinkError> {
+        loop {
+            let sent = self.exchange(
+                method,
+                params.clone(),
+                idempotency_key.clone(),
+                &mut on_event,
+            );
+            match (sent.await, self.again.take()) {
+                // It was refused, not run, so the daemon that comes next can have it.
+                (Err(LinkError::Refused(e)), Some((home, keep_alive, start)))
+                    if e.code == ErrorCode::DaemonShuttingDown =>
+                {
+                    let next = connect(&home, keep_alive, Some(start)).await?;
+                    *self = next.expect("started");
+                }
+                (result, again) => {
+                    self.again = again;
+                    return result;
+                }
+            }
+        }
+    }
+
+    async fn exchange(
+        &mut self,
+        method: &str,
+        params: Value,
+        idempotency_key: Option<String>,
+        on_event: &mut impl FnMut(&str, &Value),
     ) -> Result<Value, LinkError> {
         self.next += 1;
         let id = self.next.to_string();
@@ -169,6 +201,7 @@ async fn probe(home: &Path, keep_alive: bool) -> Result<Probe, LinkError> {
         next: 0,
         ready: Value::Null,
         launched: None,
+        again: None,
     };
     let hello = json!({
         "protocol_version": PROTOCOL_VERSION,
@@ -176,7 +209,9 @@ async fn probe(home: &Path, keep_alive: bool) -> Result<Probe, LinkError> {
         "capabilities": [],
         "keep_alive": keep_alive,
     });
-    match connection.call("session.hello", hello).await {
+    let mut quiet = |_: &str, _: &Value| {};
+    let greeted = connection.exchange("session.hello", hello, None, &mut quiet);
+    match greeted.await {
         Ok(ready) => connection.ready = ready,
         Err(LinkError::Refused(e)) if e.code == ErrorCode::DaemonShuttingDown => {
             return Ok(Probe::Leaving);
@@ -203,7 +238,7 @@ async fn probe(home: &Path, keep_alive: bool) -> Result<Probe, LinkError> {
 }
 
 /// Starts the daemon for a Space directory and returns its process.
-pub type Launcher = dyn Fn(&Path) -> io::Result<Child>;
+pub type Launcher = dyn Fn(&Path) -> Result<Child, LinkError> + Sync;
 
 /// Connect to the Space's daemon. Without `start`, report `None` when no daemon runs.
 /// With `start`, one caller at a time may launch it under `run/start.lock`.
@@ -213,7 +248,45 @@ pub const EXIT_INCUMBENT: u8 = 75;
 pub async fn connect(
     home: &Path,
     keep_alive: bool,
-    start: Option<&Launcher>,
+    start: Option<&'static Launcher>,
+) -> Result<Option<Connection>, LinkError> {
+    connect_holding(home, keep_alive, start, None).await
+}
+
+/// Have `start` take over from the daemon that runs now, once that one has nothing left to
+/// finish, or `None` when no daemon runs. Until then it goes on serving, and still does if its
+/// work takes longer than `wait`. Returns its last status too.
+pub async fn replace(
+    home: &Path,
+    start: &'static Launcher,
+    wait: Duration,
+) -> Result<Option<(Value, Connection)>, LinkError> {
+    let Some(mut old) = connect(home, true, None).await? else {
+        return Ok(None);
+    };
+    let status = old.call("daemon.status", json!({})).await?;
+    if status["draining"] == true {
+        return Err(LinkError::Refused(SeiError {
+            code: ErrorCode::Conflict,
+            message: "another upgrade already waits for this daemon".into(),
+            retryable: true,
+            details: None,
+        }));
+    }
+    // Held until the next daemon answers, so that nobody else starts one in between.
+    let lock = start_lock(&home.canonicalize()?, Instant::now() + START_TIMEOUT).await?;
+    let request = json!({ "generation": old.generation(), "wait_secs": wait.as_secs() });
+    old.call("daemon.drain", request).await?;
+    drop(old);
+    let new = connect_holding(home, true, Some(start), Some(lock)).await?;
+    Ok(Some((status, new.expect("started"))))
+}
+
+async fn connect_holding(
+    home: &Path,
+    keep_alive: bool,
+    start: Option<&'static Launcher>,
+    mut lock: Option<fs::File>,
 ) -> Result<Option<Connection>, LinkError> {
     let home = match start {
         Some(_) => prepare_home(home)?,
@@ -224,12 +297,12 @@ pub async fn connect(
         },
     };
     let deadline = Instant::now() + START_TIMEOUT;
-    let mut lock = None;
     let mut child: Option<Child> = None;
     loop {
         match probe(&home, keep_alive).await? {
             Probe::Ready(mut connection) => {
                 connection.launched = child;
+                connection.again = start.map(|start| (home, keep_alive, start));
                 return Ok(Some(connection));
             }
             Probe::Missing if start.is_none() => return Ok(None),
@@ -290,25 +363,80 @@ async fn start_lock(home: &Path, deadline: Instant) -> Result<fs::File, LinkErro
 mod tests {
     use super::*;
 
+    /// The next request, less the parts that belong to one connection.
+    async fn asked(stream: &mut UnixStream) -> (String, Value) {
+        match frame::read(stream).await.unwrap() {
+            Some(Envelope::Request {
+                id,
+                method,
+                idempotency_key,
+                params,
+                ..
+            }) => (id, json!([method, idempotency_key, params])),
+            other => panic!("expected a request, got {other:?}"),
+        }
+    }
+
+    async fn answer(stream: &mut UnixStream, id: String, mut reply: Value) {
+        reply["t"] = json!("res");
+        reply["id"] = json!(id);
+        let reply = serde_json::from_value(reply).unwrap();
+        frame::write(stream, &reply).await.unwrap();
+    }
+
+    async fn greet(stream: &mut UnixStream, home: &Path) {
+        let (id, _) = asked(stream).await;
+        let meta = fs::metadata(home).unwrap();
+        let result = json!({ "home": { "dev": meta.dev(), "ino": meta.ino() } });
+        answer(stream, id, json!({ "ok": true, "result": result })).await;
+    }
+
+    #[tokio::test]
+    async fn a_request_that_a_closing_daemon_refused_goes_to_the_next_one_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = prepare_home(dir.path()).unwrap();
+        let listener = tokio::net::UnixListener::bind(home.join(uds::SOCKET)).unwrap();
+        let refused = SeiError {
+            code: ErrorCode::DaemonShuttingDown,
+            message: "the daemon is shutting down".into(),
+            retryable: true,
+            details: None,
+        };
+        let daemon = async {
+            let (mut closing, _) = listener.accept().await.unwrap();
+            greet(&mut closing, &home).await;
+            let (id, first) = asked(&mut closing).await;
+            answer(&mut closing, id, json!({ "ok": false, "error": refused })).await;
+            let (mut next, _) = listener.accept().await.unwrap();
+            greet(&mut next, &home).await;
+            let (id, second) = asked(&mut next).await;
+            assert_eq!(first, second);
+            answer(&mut next, id, json!({ "ok": true, "result": 7 })).await;
+            (closing, next)
+        };
+        let client = async {
+            let start: &'static Launcher = &|_| unreachable!("one answers already");
+            let mut connection = connect(&home, false, Some(start)).await.unwrap().unwrap();
+            let key = Some("k".to_owned());
+            connection.call_keyed("m", json!({ "a": 1 }), key).await
+        };
+        let both = async { tokio::join!(client, daemon) };
+        let both = tokio::time::timeout(Duration::from_secs(5), both).await;
+        let (got, _open) = both.expect("the next daemon was asked");
+        assert_eq!(got.unwrap(), 7);
+    }
+
     #[tokio::test]
     async fn a_daemon_that_leaves_before_reading_the_greeting_is_asked_again() {
         let dir = tempfile::tempdir().unwrap();
         let home = prepare_home(dir.path()).unwrap();
         let listener = tokio::net::UnixListener::bind(home.join(uds::SOCKET)).unwrap();
-        let meta = fs::metadata(&home).unwrap();
         let daemon = async {
             let (leaving, _) = listener.accept().await.unwrap();
             leaving.readable().await.unwrap();
             drop(leaving);
             let (mut stream, _) = listener.accept().await.unwrap();
-            let Some(Envelope::Request { id, .. }) = frame::read(&mut stream).await.unwrap() else {
-                panic!("expected a greeting");
-            };
-            let result = json!({ "home": { "dev": meta.dev(), "ino": meta.ino() } });
-            let reply = json!({ "t": "res", "id": id, "ok": true, "result": result });
-            frame::write(&mut stream, &serde_json::from_value(reply).unwrap())
-                .await
-                .unwrap();
+            greet(&mut stream, &home).await;
             stream
         };
         let client = async { connect(&home, false, None).await.unwrap() };

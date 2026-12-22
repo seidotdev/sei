@@ -91,7 +91,7 @@ pub enum StoreError {
     InvalidEvent,
     #[error(transparent)]
     Json(#[from] serde_json::Error),
-    #[error("the database uses a newer schema")]
+    #[error("a newer version of Sei wrote this; use that version for this Space")]
     NewerSchema,
     #[error("storage outcome unknown; close the daemon and inspect the database")]
     Unknown,

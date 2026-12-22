@@ -42,7 +42,7 @@ pub(super) async fn pump_all(shared: &Arc<Shared>) {
 async fn advance(shared: &Arc<Shared>, session: AgentId) -> Result<(), SeiError> {
     loop {
         // A turn in flight calls this again when it has ended.
-        if shared.life.lock().unwrap().stopping
+        if shared.life.lock().unwrap().phase != Phase::Serving
             || shared.live.lock().unwrap().contains_key(&session)
         {
             return Ok(());

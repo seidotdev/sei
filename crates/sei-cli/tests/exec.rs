@@ -2191,6 +2191,9 @@ fn bg_shell_and_live_grandchildren_keep_session_pending_until_settled() {
         text.split_whitespace().nth(1).unwrap().to_owned()
     };
     assert_eq!(state(), "pending");
+    let out = sei(dir.path(), "edit", &["daemon", "upgrade", "--wait", "0"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("0 turns and 1 background"), "{said}");
 
     // Its end and what the harness then said on its own are both in the history.
     fs::write(log.with_extension("log.go"), "").unwrap();
@@ -3284,4 +3287,109 @@ fn a_fork_leaves_its_running_source_alone_and_can_take_the_code_along() {
     };
     assert!(lines(other).contains("tool three") && lines(other).contains("edit five"));
     assert!(!lines(&id).contains("edit five") && !lines(&id).contains("edit four"));
+}
+
+#[test]
+fn single_writer_rolling_upgrade_hands_off_writer_lock_without_checkout_race() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let status = || -> serde_json::Value {
+        let out = sei(dir.path(), "hang", &["daemon", "status"]);
+        let line = String::from_utf8(out.stdout).unwrap();
+        serde_json::from_str(line.split_once(": ").unwrap().1).unwrap()
+    };
+    let upgrade = |wait: &str| {
+        let mut upgrade = command(dir.path(), "hang", &["daemon", "upgrade", "--wait", wait]);
+        upgrade.env("FAKE_TURNS_LOG", &log);
+        upgrade.stdout(Stdio::piped()).stderr(Stdio::piped());
+        upgrade.spawn().unwrap()
+    };
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let first = status();
+    let id = busy(dir.path(), &project, "fake:tool one", &log);
+    let mut args = vec!["exec", "--project", &project];
+    args.extend(PASS);
+    args.push("fake:edit idle");
+    let out = sei(dir.path(), "hang", &args);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let idle: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let idle = idle["session"]["session_id"].as_str().unwrap();
+
+    // Not within the time given: the turn and the daemon go on.
+    let out = upgrade("0").wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("1 turns and 0 background"));
+    // The one who asked is gone: the same.
+    let mut left = upgrade("60");
+    wait_for("the drain", || status()["draining"] == true);
+    left.kill().unwrap();
+    left.wait().unwrap();
+    wait_for("the daemon to serve again", || {
+        status()["draining"] == false
+    });
+    assert_eq!(status()["launch_generation"], first["launch_generation"]);
+    assert!(live(dir.path(), &id));
+
+    let waiting = upgrade("60");
+    wait_for("the drain", || status()["draining"] == true);
+    let out = upgrade("60").wait_with_output().unwrap();
+    assert!(text(&out.stderr).contains("another upgrade already waits"));
+    let mut args = vec!["exec", "--project", &project];
+    args.extend(PASS);
+    args.push("fake:edit refused");
+    let out = sei(dir.path(), "hang", &args);
+    assert!(
+        !out.status.success() && text(&out.stderr).contains("no new turn starts"),
+        "{}",
+        text(&out.stderr)
+    );
+    // An input can wait for the next daemon, and so can whoever waits for that input.
+    let item = queued(dir.path(), idle, "fake:edit two");
+    let mut waiter = command(
+        dir.path(),
+        "hang",
+        &["session", "queue", "list", idle, "--item", &item, "--wait"],
+    );
+    let mut waiter = waiter.stdout(Stdio::null()).spawn().unwrap();
+    let over = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // Whoever comes along meanwhile notices nothing.
+        let others: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut asked = 0;
+                    while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                        let (code, _, said) = session(dir.path(), &["status", &id]);
+                        assert_eq!(code, 0, "{said}");
+                        asked += 1;
+                    }
+                    asked
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(live(dir.path(), &id), "the turn was not cut short");
+        assert_eq!(turns(&log), ["tool", "edit"], "nor was the input sent");
+        fs::write(log.with_extension("log.go"), "").unwrap();
+        let out = waiting.wait_with_output().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        over.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        for other in others {
+            assert!(other.join().unwrap() > 0);
+        }
+    });
+    assert!(waiter.wait().unwrap().success());
+    let next = status();
+    assert_ne!(next["launch_generation"], first["launch_generation"]);
+    assert_eq!(next["resident"], true, "it stays, as the one before did");
+    assert_eq!(turns(&log), ["tool", "edit", "edit"]);
+    let prompts = sent(&log);
+    for prompt in ["prompt:fake:tool one", "prompt:fake:edit two"] {
+        assert_eq!(prompts.iter().filter(|p| *p == prompt).count(), 1);
+    }
+    let (_, said, _) = session(dir.path(), &["status", &id]);
+    assert!(!said.contains("interrupted"), "{said}");
 }

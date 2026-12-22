@@ -69,16 +69,29 @@ impl DaemonError {
 /// Temporary directories of loaded Workers, in the Space.
 pub(crate) const TMP: &str = "run/tmp";
 
+#[derive(Clone, Copy, Default, PartialEq, PartialOrd)]
+enum Phase {
+    #[default]
+    Serving,
+    /// A successor waits for what runs to end. No new turn starts.
+    Draining,
+    /// Nothing runs and nothing more is accepted; only the successor's reply is left to send.
+    Closed,
+    Stopping,
+}
+
 /// Keep-alive state. Admission and the final check share this lock, so a new request is
 /// either admitted before shutdown begins or refused after it.
 #[derive(Default)]
 struct Life {
+    phase: Phase,
     clients: usize,
     resident: bool,
-    stopping: bool,
     seen_client: bool,
     /// Turns still running, foreground or background; each keeps the daemon up.
     turns: usize,
+    /// Requests being carried out.
+    requests: usize,
 }
 
 struct Shared {
@@ -117,6 +130,20 @@ impl Shared {
         f(&mut self.life.lock().unwrap());
         self.changed.notify_one();
     }
+}
+
+/// Whether this version can serve the database at `home`. Reads only.
+pub fn check_database(home: &Path) -> Result<(), SeiError> {
+    Ok(StorePool::inspect(home)?)
+}
+
+/// Whether this version can take the Space at `home` over, found out while another one may still
+/// serve it.
+pub fn check_upgrade(home: &Path) -> Result<(), DaemonError> {
+    crate::provider::Config::read(home).map_err(DaemonError::Config)?;
+    let scratch = home.join(TMP);
+    std::fs::create_dir_all(&scratch).map_err(DaemonError::Io)?;
+    StorePool::rehearse_upgrade(home, &scratch).map_err(DaemonError::Store)
 }
 
 /// Serve the Space at `home` until stopped. `explicit` marks a daemon the user started on purpose.
@@ -212,19 +239,19 @@ pub async fn run(
             }
             _ = shared.changed.notified() => {}
             _ = &mut grace => shared.update(|life| life.seen_client = true),
-            _ = terminate.recv() => shared.update(|life| life.stopping = true),
+            _ = terminate.recv() => shared.update(|life| life.phase = Phase::Stopping),
             Some(_) = connections.join_next() => {}
         }
         let mut life = shared.life.lock().unwrap();
-        if !life.stopping
+        if life.phase < Phase::Closed
             && life.seen_client
             && life.clients == 0
             && life.turns == 0
             && !life.resident
         {
-            life.stopping = true;
+            life.phase = Phase::Stopping;
         }
-        if life.stopping {
+        if life.phase == Phase::Stopping {
             break;
         }
     }
@@ -282,11 +309,12 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
     let keep_alive = params["keep_alive"].as_bool().unwrap_or(false);
     let admitted = {
         let mut life = shared.life.lock().unwrap();
-        if !life.stopping && keep_alive {
+        let open = life.phase < Phase::Closed;
+        if open && keep_alive {
             life.clients += 1;
             life.seen_client = true;
         }
-        !life.stopping
+        open
     };
     if !admitted {
         let _ = reply(
@@ -319,7 +347,19 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
         ..
     })) = frame::read(&mut stream).await
     {
+        // Watching changes nothing, so it holds nothing up.
+        let watching = method == "session.attach" || params["wait"] == true;
+        let _request = match admit(&shared, &method) {
+            Ok(request) => (!watching).then_some(request),
+            Err(e) => {
+                if reply(&mut stream, id, Err(e)).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
         let streamed = match method.as_str() {
+            "daemon.drain" => Some(drain(&mut stream, &shared, id.clone(), &params).await),
             "session.exec" | "session.resume" => Some(
                 exec_turn(
                     &mut stream,
@@ -348,9 +388,115 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
             return;
         }
         if stop {
-            shared.update(|life| life.stopping = true);
+            shared.update(|life| life.phase = Phase::Stopping);
         }
     }
+}
+
+/// A request being carried out, counted until it is done.
+struct Request(Arc<Shared>);
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.0.life.lock().unwrap().requests -= 1;
+    }
+}
+
+fn admit(shared: &Arc<Shared>, method: &str) -> Result<Request, SeiError> {
+    let mut life = shared.life.lock().unwrap();
+    match life.phase {
+        Phase::Closed | Phase::Stopping => {
+            return Err(error(
+                ErrorCode::DaemonShuttingDown,
+                "the daemon is shutting down",
+            ));
+        }
+        Phase::Draining if matches!(method, "session.exec" | "session.resume") => {
+            return Err(error(
+                ErrorCode::DaemonDraining,
+                "an upgrade waits for running work to end, so no new turn starts now; \
+                 try again soon, or let the input wait with `sei session send`",
+            ));
+        }
+        _ => {}
+    }
+    life.requests += 1;
+    Ok(Request(shared.clone()))
+}
+
+/// Let what runs end, then close, so that the caller can start a successor. If it takes longer
+/// than the caller waits, or the caller leaves, everything goes on as before. Returns `false`
+/// when the connection is gone.
+async fn drain(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, params: &Value) -> bool {
+    let refused = {
+        let mut life = shared.life.lock().unwrap();
+        if params["generation"].as_str() != Some(shared.generation.as_str()) {
+            Some("the daemon was restarted; check its status again")
+        } else if life.phase != Phase::Serving {
+            Some("another upgrade already waits for this daemon")
+        } else {
+            life.phase = Phase::Draining;
+            None
+        }
+    };
+    if let Some(why) = refused {
+        return reply(stream, id, Err(error(ErrorCode::Conflict, why)))
+            .await
+            .is_ok();
+    }
+    let wait = Duration::from_secs(params["wait_secs"].as_u64().unwrap_or(0));
+    let deadline = tokio::time::Instant::now() + wait;
+    let (read, mut write) = stream.split();
+    let result = loop {
+        // Counted first: once it is 0 no turn can start, so none can leave work behind unseen.
+        let turns = shared.life.lock().unwrap().turns;
+        release(shared, |loaded| loaded.hold.count() == 0).await;
+        let background: usize = (shared.slots.keys().iter())
+            .filter_map(|session| shared.slots.try_acquire(session))
+            .map(|mut lease| lease.loaded().as_ref().map_or(0, |l| l.hold.count()))
+            .sum();
+        {
+            let mut life = shared.life.lock().unwrap();
+            // This request is one of them.
+            if turns + life.turns + background == 0 && life.requests == 1 {
+                if life.phase == Phase::Draining {
+                    life.phase = Phase::Closed;
+                }
+                break Some(Ok(json!({ "launch_generation": shared.generation })));
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break Some(Err(error(
+                ErrorCode::Conflict,
+                &format!(
+                    "still working after {} s: {turns} turns and {background} background jobs. \
+                     Nothing was stopped, and this version goes on. `sei agents` lists what \
+                     runs; wait longer, or end it with `sei stop`",
+                    wait.as_secs()
+                ),
+            )));
+        }
+        // shortcut: polls, because background jobs have no event to wait for; use one if they do.
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            () = closed(&read) => break None,
+        }
+    };
+    let done = matches!(result, Some(Ok(_)));
+    let told = match result {
+        Some(result) => reply(&mut write, id, result).await.is_ok(),
+        None => false,
+    };
+    shared.update(|life| {
+        life.phase = match life.phase {
+            Phase::Stopping => Phase::Stopping,
+            _ if done && told => Phase::Stopping,
+            _ => Phase::Serving,
+        }
+    });
+    // Inputs that came free meanwhile did not go out.
+    queue::pump_all(shared).await;
+    told
 }
 
 /// Accept a turn, then either reply at once (background, or a retried key) or stream its
@@ -588,7 +734,7 @@ async fn one_turn(
         )
     });
     if settlement.outcome == sei_types::event::Outcome::Cancelled
-        && shared.life.lock().unwrap().stopping
+        && shared.life.lock().unwrap().phase == Phase::Stopping
     {
         // Nobody asked for this turn to end, so it must not read as a user's cancel.
         settlement.outcome = sei_types::event::Outcome::Interrupted;
@@ -1024,7 +1170,7 @@ async fn handle(
             let life = shared.life.lock().unwrap();
             Ok(
                 json!({ "launch_generation": shared.generation, "resident": life.resident, "clients": life.clients,
-                        "offline": shared.providers.offline() }),
+                        "offline": shared.providers.offline(), "draining": life.phase == Phase::Draining }),
             )
         }
         "daemon.start" if current() => {
