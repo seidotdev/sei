@@ -203,6 +203,31 @@ fn a_move_that_was_given_up_lets_the_space_go_on() {
         secret(to.path(), &["space", "import", file], PASS),
         "not for this directory",
     );
+    // The database itself says that it is on its way, for whoever copies only that.
+    let state = || {
+        let db = rusqlite::Connection::open(from.path().join("space/sei.db")).unwrap();
+        db.query_row("SELECT transfer_state FROM space_state", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(state(), "frozen");
+    done(run(from.path(), &["space", "complete", &receipt]));
+    assert_ne!(state(), "frozen");
+
+    // Sent to the same machine once more, it is not let go by what that said the first time.
+    let again = done(run(to.path(), &["space", "receive"]));
+    assert_ne!(again, request);
+    let file = from.path().join("again.package");
+    let file = file.to_str().unwrap();
+    let send = ["space", "export", file, "--move-to", &again];
+    done(secret(from.path(), &send, PASS));
+    refused(
+        run(from.path(), &["space", "complete", &receipt]),
+        "not from the machine",
+    );
+    assert_eq!(state(), "frozen");
+    let receipt = done(run(to.path(), &["space", "receive", "--cancel"]));
     done(run(from.path(), &["space", "complete", &receipt]));
     turn(
         from.path(),
@@ -362,6 +387,12 @@ fn recovery_needs_the_code_and_the_last_state_and_ends_every_pairing() {
     done(recover(&code.to_lowercase().replace('-', " ")));
     refused(recover(&code), "no recovery code");
     assert!(!home.join("host-identity.json").exists());
+    let devices = done(run(dir.path(), &["device", "list"]));
+    let phone = devices.lines().find(|line| line.contains("phone"));
+    assert!(
+        phone.is_some_and(|line| line.contains("revoked")),
+        "{devices}"
+    );
     let (second, _) = paired(dir.path(), "new phone", &[]);
     assert_ne!(fs::read(home.join("host-identity.json")).unwrap(), before);
     assert_ne!(there(device.path(), &["agents"]).0, 0);

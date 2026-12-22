@@ -20,6 +20,11 @@ if ("--setting-sources=user" not in sys.argv
         or os.environ.get("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD") != "1"):
     sys.exit("started without the repository's instructions, or with its settings")
 
+if "--fork-session" in sys.argv:
+    print("claude screen", *(a for a in sys.argv if a.startswith("--resume=")), flush=True)
+    input()
+    sys.exit()
+
 log = os.environ.get("FAKE_TURNS_LOG")
 session, resumed, model = "", False, "claude-fake"
 for arg in sys.argv[1:]:

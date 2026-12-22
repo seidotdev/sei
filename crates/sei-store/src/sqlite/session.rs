@@ -871,6 +871,22 @@ impl SessionStore for StorePool {
         .map_err(Into::into)
     }
 
+    async fn thread(&self, agent: AgentId) -> StoreResult<Option<(String, String)>> {
+        let pool = self.clone();
+        blocking::unblock(move || {
+            pool.read(|db| {
+                let thread = "SELECT p.provider,p.native_thread_id FROM agents a
+                    JOIN physical_sessions p ON p.id=a.active_physical_session_id
+                    WHERE a.id=? AND p.status='closed' AND p.native_thread_id IS NOT NULL";
+                let found =
+                    db.query_row(thread, [agent.to_string()], |r| Ok((r.get(0)?, r.get(1)?)));
+                Ok(found.optional()?)
+            })
+        })
+        .await
+        .map_err(Into::into)
+    }
+
     async fn stream_head(&self, agent: AgentId) -> StoreResult<ExpectedHead> {
         let writer = self.writer.clone();
         blocking::unblock(move || writer.transaction(None, move |tx| head(tx, agent)))

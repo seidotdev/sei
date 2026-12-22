@@ -1,11 +1,14 @@
 //! Find the local daemon for one Space directory, starting it on demand.
 use crate::{
     blob::{self, Taken, Taking},
-    frame, uds,
+    frame,
+    terminal::{self, Said},
+    uds,
 };
 use sei_types::{
     envelope::{Envelope, Reply},
     error::{ErrorCode, SeiError},
+    id::WorkspaceSurfaceId,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -19,7 +22,7 @@ use std::{
     process::Child,
     time::Duration,
 };
-use tokio::{net::UnixStream, time::Instant};
+use tokio::{net::UnixStream, sync::mpsc, time::Instant};
 
 pub const PROTOCOL_VERSION: u64 = 1;
 // Measured cold start: 31 ms median, 271 ms worst over 20 launches including first-time
@@ -232,6 +235,48 @@ impl Connection {
             _ => LinkError::Io(e),
         })?;
         Ok(id)
+    }
+
+    /// Use a terminal until it ends, passing on what comes from `say` and giving what it shows to
+    /// `show`. Dropping this leaves the terminal, and the connection is of no more use then.
+    pub async fn terminal(
+        &mut self,
+        surface: WorkspaceSurfaceId,
+        size: Option<(u16, u16)>,
+        mut say: mpsc::Receiver<Vec<u8>>,
+        mut show: impl FnMut(Said<'_>) -> io::Result<()>,
+    ) -> Result<Value, LinkError> {
+        let (cols, rows) = size.unzip();
+        let params = json!({ "surface_id": surface, "cols": cols, "rows": rows });
+        let id = self.ask("surface.attach", params, None).await?;
+        let (mut read, mut write) = self.stream.split();
+        let saying = async {
+            while let Some(said) = say.recv().await {
+                // Why it does not go on, if so, is what comes from there.
+                if frame::write_body(&mut write, &said).await.is_err() {
+                    break;
+                }
+            }
+            std::future::pending().await
+        };
+        let shown = async {
+            loop {
+                let body = frame::read_body(&mut read).await?;
+                if let Some(said) = body.as_ref().and_then(|b| terminal::parse(surface, b)) {
+                    show(said)?;
+                    continue;
+                }
+                let frame = (body.map(|body| serde_json::from_slice(&body)).transpose())
+                    .map_err(io::Error::from)?;
+                if let Some(result) = answer(&id, frame, &mut |_, _| {})? {
+                    return Ok(result);
+                }
+            }
+        };
+        tokio::select! {
+            result = saying => result,
+            result = shown => result,
+        }
     }
 
     /// Get all that one event of a Session says into the file `to`, which appears only once all

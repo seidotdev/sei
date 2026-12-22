@@ -62,6 +62,21 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> (Vec<String>, Vec<(OsString, 
     (args, env.into())
 }
 
+/// Claude Code's own screen on a copy of `thread`, with the same settings kept out.
+pub fn screen(thread: &str, cwd: &Path) -> super::Program {
+    let args = [
+        "--setting-sources=user",
+        &format!("--add-dir={}", cwd.display()),
+        &format!("--resume={thread}"),
+        "--fork-session",
+    ];
+    let text = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD";
+    (
+        args.map(String::from).into(),
+        vec![(text.into(), "1".into())],
+    )
+}
+
 /// The process's stdio. Control frames go to the SDK, all others to the session.
 struct Pipe {
     child: Option<Child>,

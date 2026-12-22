@@ -212,7 +212,7 @@ fn device_scope_enforces_project_and_agent_allowlist() {
     ] {
         let (code, out, said) = there(device, &[&["session"], args].concat());
         assert!(code == 3 && out.is_empty(), "{args:?}: {code} {out} {said}");
-        assert!(said.contains("not confined"), "{args:?}: {said}");
+        assert!(said.contains("confined to its project"), "{args:?}: {said}");
     }
     let pending = "pending".to_owned();
     let both = [(first.clone(), pending.clone()), (second.clone(), pending)];

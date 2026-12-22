@@ -18,13 +18,15 @@ sei-claude-agent-sdk = "1.0.0"
 sei-codex-app-server-client = "1.1.0"
 sei-link = { path = "../sei-link" }
 sei-types = { path = "../sei-types" }
+portable-pty = "0.9.0"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+vt100 = "0.18.1"
 uuid = { version = "1", features = ["v4"] }
 ulid = { workspace = true, features = ["std"] }
 zstd = { version = "0.13", default-features = false }
-tokio = { version = "1", features = ["macros", "process", "sync", "time", "rt", "io-util"] }
+tokio = { version = "1", features = ["macros", "process", "sync", "time", "rt", "io-util", "net"] }
 
 [dev-dependencies]
 sei-types = { path = "../sei-types" }

@@ -110,6 +110,22 @@ Services and background hooks run until the workspace settles or is archived, or
 
 Archiving never deletes your own folder, even with `--force`. A worktree Sei created is deleted only when no other workspace uses it, an agent or task worked in it, and it holds nothing unsaved. If it has uncommitted files or commits that exist nowhere else, archiving stops and lists them; `--force` deletes anyway after you have reviewed that list. A worktree whose origin Sei cannot confirm is kept on disk and listed for you to handle. Every cleanup records who asked for it and why.
 
+## Terminals
+
+A terminal belongs to a workspace and runs your login shell in its folder. It is a tool beside the conversation: Sei stores none of what it shows, and it never counts as proof that a task is done.
+
+| Command | Description |
+|---|---|
+| `sei terminal open <workspace-id> [--name "..."] [--keep] [--detach]` | Open a terminal and use it here. `Ctrl+]` leaves it running. `--detach` only opens it and prints its ID. `--keep` keeps it when the workspace is settled |
+| `sei terminal list [--json]` | List open terminals |
+| `sei terminal attach <terminal-id>` | Use an open terminal. You see what it shows now, even if you were away or your connection could not keep up |
+| `sei terminal close <terminal-id>` | End a terminal and everything that runs in it |
+| `sei attach <session-id\|name> --ui tui [--pass-env <NAME>]` | Open Codex's or Claude Code's own screen on a copy of the Session's conversation. The Session itself stays as it was, and Sei records nothing of what is said on that screen. Not while a turn runs, not for Pi, and only on the Space's own machine |
+
+Terminals stay open when you leave, when Sei is upgraded, and for a minute after the daemon fails, which is long enough for your next command to pick them up. An open terminal keeps the daemon running. Settling the workspace, archiving it and `sei daemon stop` close them. A program that moves itself to a new session is outside Sei's reach. If a connection ends while you type, the last keys may not have arrived: attach again and look before you repeat them.
+
+A shell gets none of your credentials from Sei. It is not sandboxed: it can do what you can do on that machine.
+
 ## Checkpoints
 
 | Command | Description |

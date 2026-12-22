@@ -1,6 +1,7 @@
 //! The `sei` command.
 mod remote;
 mod request;
+mod terminal;
 use clap::{Parser, Subcommand};
 use sei_link::local::{self, Connection, LinkError};
 use serde_json::json;
@@ -63,6 +64,11 @@ enum Command_ {
         #[command(subcommand)]
         action: Workspace,
     },
+    /// Open and use terminals in workspaces.
+    Terminal {
+        #[command(subcommand)]
+        action: terminal::Terminal,
+    },
     /// List, take and roll back to snapshots of a workspace's code.
     Checkpoint {
         #[command(subcommand)]
@@ -109,6 +115,13 @@ enum Command_ {
     Attach {
         /// Full Session ID or exact name.
         target: String,
+        /// `tui` opens the harness's own screen instead, on a copy of the conversation as the
+        /// harness has it. Sei records nothing of what is said there.
+        #[arg(long, value_parser = ["chat", "tui"], default_value = "chat")]
+        ui: String,
+        /// A variable the harness needs there, as in `sei exec`.
+        #[arg(long = "pass-env", value_name = "NAME")]
+        pass_env: Vec<String>,
     },
     /// Print a Session's history.
     Logs {
@@ -172,6 +185,22 @@ enum Command_ {
         /// How many seconds it goes on without a daemon.
         #[arg(long = "window-secs", default_value_t = sei_worker::link::WINDOW.as_secs())]
         window: u64,
+    },
+    /// Host one terminal. Started by the daemon.
+    #[command(hide = true)]
+    PtyHost {
+        #[arg(long)]
+        surface: sei_types::id::WorkspaceSurfaceId,
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long = "window-secs")]
+        window: u64,
+        #[arg(long)]
+        cols: u16,
+        #[arg(long)]
+        rows: u16,
+        #[arg(last = true)]
+        program: Vec<String>,
     },
 }
 
@@ -657,7 +686,12 @@ fn main() -> ExitCode {
             }
             Command_::Diary { action } => return diary(&home, action).await,
             Command_::Session { action } => return session(&home, action).await,
-            Command_::Attach { target } => return follow(&home, &target, true, false).await,
+            Command_::Attach {
+                target,
+                ui,
+                pass_env,
+            } if ui == "tui" => return terminal::screen(&home, &target, &pass_env).await,
+            Command_::Attach { target, .. } => return follow(&home, &target, true, false).await,
             Command_::Logs {
                 target,
                 follow: live,
@@ -692,6 +726,25 @@ fn main() -> ExitCode {
                     prompt: Some(prompt),
                 };
                 return request::run(&home, request).await;
+            }
+            Command_::Terminal { action } => return terminal::run(&home, action).await,
+            Command_::PtyHost {
+                surface,
+                socket,
+                window,
+                cols,
+                rows,
+                program,
+            } => {
+                let spec = sei_worker::terminal::Spec {
+                    surface,
+                    socket,
+                    window: std::time::Duration::from_secs(window),
+                    cols,
+                    rows,
+                    program,
+                };
+                return (sei_worker::terminal::host(spec).await).map_err(|e| (1, e.to_string()));
             }
             Command_::Worker { rejoin, window } => {
                 let mut terminate =

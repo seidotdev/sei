@@ -73,6 +73,11 @@ macro_rules! define_entity_id {
             ) -> Result<Self, GenerationError> {
                 generator.next(millis, entropy).map(Self)
             }
+
+            /// The ID without its prefix, where text would be too long.
+            pub fn to_bytes(self) -> [u8; 16] {
+                self.0.to_bytes()
+            }
         }
 
         impl FromStr for $name {

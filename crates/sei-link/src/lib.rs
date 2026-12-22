@@ -8,4 +8,5 @@ pub mod notice;
 pub mod offer;
 pub mod remote;
 pub mod spaces;
+pub mod terminal;
 pub mod uds;

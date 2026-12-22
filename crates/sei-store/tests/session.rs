@@ -918,8 +918,10 @@ mod queue {
         assert!(stopped(&space));
         put_back(false);
         assert!(stopped(&space));
-        // Without any record there is nothing to tell it by.
+        // Without any record there is nothing else to tell it by.
         std::fs::remove_dir_all(space.join("revoked")).unwrap();
+        put_back(true);
+        assert!(StorePool::open(&space).unwrap().frozen().unwrap());
         put_back(false);
         let pool = StorePool::open(&space).unwrap();
         assert!(!pool.frozen().unwrap());

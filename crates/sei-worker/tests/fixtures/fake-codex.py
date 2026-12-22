@@ -22,6 +22,12 @@ if sys.argv[1:] == ["--version"]:
     print("codex-cli 0.179.0-alpha.5.1")
     sys.exit()
 
+# Its own screen, on a copy of a thread.
+if sys.argv[1:2] == ["fork"]:
+    print("codex screen", sys.argv[2:], "secret", os.environ.get("SYNTH_SECRET"), flush=True)
+    input()
+    sys.exit()
+
 mode = os.environ.get("FAKE_CODEX", "edit")
 cwd = os.getcwd()
 thread = "t1"

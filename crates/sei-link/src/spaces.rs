@@ -348,3 +348,62 @@ pub async fn probe(
         .map(|(_, standing, path)| serde_json::json!({ "standing": standing, "path": path }));
     Ok((dialled.probes, made))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{identity::Host, notice::Request};
+
+    #[test]
+    fn only_a_move_of_that_space_by_its_host_leads_elsewhere() {
+        let host = || {
+            let dir = tempfile::tempdir().unwrap();
+            Host::open(dir.path()).unwrap()
+        };
+        let (now, next, other) = (host(), host(), host());
+        let known = Known {
+            name: "work".into(),
+            key: now.keys().noise,
+            device_key: String::new(),
+            paths: Paths {
+                direct: vec!["127.0.0.1:1".into()],
+                relay: None,
+            },
+            is: Some(Itself {
+                space_id: "spc_one".into(),
+                signing: now.keys().signing,
+                generation: 4,
+                addressed_at: 0,
+            }),
+        };
+        let handoff = |kind, space_id: &str, generation| Handoff {
+            kind,
+            space_id: space_id.into(),
+            generation,
+            to: Some(Request {
+                transfer: "one".into(),
+                keys: next.keys(),
+            }),
+            snapshot: String::new(),
+        };
+        let moved = known
+            .moved(
+                &handoff(Kind::Move, "spc_one", 4)
+                    .sign(&now.signing)
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(moved.key, next.keys().noise);
+        assert!(moved.paths.direct.is_empty());
+        for (wrong, signer) in [
+            // Whoever got a copy is not the Space.
+            (handoff(Kind::Clone, "spc_one", 4), &now),
+            (handoff(Kind::Move, "spc_two", 4), &now),
+            // From before it came back.
+            (handoff(Kind::Move, "spc_one", 3), &now),
+            (handoff(Kind::Move, "spc_one", 4), &other),
+        ] {
+            assert!(known.moved(&wrong.sign(&signer.signing).unwrap()).is_err());
+        }
+    }
+}

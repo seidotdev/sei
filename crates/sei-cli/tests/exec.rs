@@ -2223,7 +2223,8 @@ fn signal(pid: u32, signal: nix::sys::signal::Signal) {
 }
 
 fn daemon_pid(dir: &Path) -> u32 {
-    let home = dir.join("space").canonicalize().unwrap();
+    // Without `/private` in front, this is part of the path however the daemon was started.
+    let home = dir.join("space");
     let out = Command::new("pgrep")
         .args(["-f", &format!("{} daemon run", home.display())])
         .output()
@@ -4516,6 +4517,9 @@ fn mid_stream_failure_reconciles_effects_before_any_continuation() {
 
 #[path = "exec/remote.rs"]
 mod remote;
+
+#[path = "exec/terminal.rs"]
+mod terminal;
 
 #[path = "exec/transfer.rs"]
 mod transfer;

@@ -12,4 +12,5 @@ pub mod policy;
 pub mod process;
 pub mod session;
 pub mod stream;
+pub mod terminal;
 pub mod verify;

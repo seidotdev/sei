@@ -106,6 +106,7 @@ pub struct Workspaces {
     home: PathBuf,
     store: StorePool,
     pub running: Running,
+    pub terminals: crate::terminal::Terminals,
     /// Serializes appends to the audit and quarantine files.
     files: tokio::sync::Mutex<()>,
 }
@@ -140,6 +141,7 @@ fn repo_name(root: &str) -> String {
 impl Workspaces {
     pub fn new(home: PathBuf, store: StorePool) -> Self {
         Self {
+            terminals: crate::terminal::Terminals::new(home.clone(), store.clone()),
             home,
             store,
             running: Running::default(),
@@ -463,7 +465,8 @@ impl Workspaces {
                 .map_err(io_error)?,
             Err(_) => Vec::new(),
         };
-        let stopped = self.running.stop(&key, true).await;
+        let mut stopped = self.running.stop(&key, true).await;
+        stopped.extend(self.terminals.stop_in(id, true).await);
         let workspace = self.store.settle_workspace(id).await?;
         Ok(json!({ "workspace": workspace, "hooks": hooks, "stopped": stopped }))
     }
@@ -595,6 +598,7 @@ impl Workspaces {
         }
         let key = id.to_string();
         self.running.stop(&key, false).await;
+        self.terminals.stop_in(id, false).await;
         let disk = if !view.managed {
             Disk::Kept {
                 why: "user_directory",

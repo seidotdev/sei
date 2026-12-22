@@ -32,6 +32,7 @@ mod branch;
 mod native;
 mod network;
 mod queue;
+mod terminal;
 
 /// How long a cold-started daemon waits for its launcher's first connection.
 // The launcher connects within milliseconds of a measured cold start; this covers slow disks.
@@ -103,6 +104,8 @@ struct Life {
     turns: usize,
     /// Devices may connect from elsewhere at any time.
     remote: bool,
+    /// Terminals open in workspaces.
+    terminals: usize,
     /// Requests being carried out, and those that only watch.
     requests: usize,
     watching: usize,
@@ -114,6 +117,7 @@ impl Life {
             && self.seen_client
             && self.clients == 0
             && self.turns == 0
+            && self.terminals == 0
             && !self.resident
             && !self.remote
         {
@@ -201,6 +205,8 @@ enum About {
     Session(&'static str),
     /// The Session that `queue_item_id` waits in.
     Input,
+    /// The workspace that `workspace_id` names, or the one that has the terminal `surface_id`.
+    Workspace,
     /// Many things, each of which is checked by itself.
     Each,
 }
@@ -228,6 +234,9 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "agent.fork"
         | "agent.rewind" => (WorkspaceWrite, About::Session("target")),
         "session.stop" => (WorkspaceWrite, About::Session("session_id")),
+        "surface.list" => (WorkspaceRead, About::Each),
+        "surface.attach" => (WorkspaceRead, About::Workspace),
+        "surface.open" | "surface.resize" | "surface.close" => (WorkspaceWrite, About::Workspace),
         "agent.queue_recall" | "agent.queue_move" | "agent.steer" => (WorkspaceWrite, About::Input),
         _ => return None,
     })
@@ -278,7 +287,8 @@ fn is_held(held: &Held) -> SeiError {
     error(ErrorCode::SchemaReadOnly, message)
 }
 
-/// Whether a method has a Session run something, now or once its queue goes on.
+/// Whether a method has a Session run something, now or once its queue goes on, or acts on a
+/// terminal, where anything can be run.
 fn runs(method: &str) -> bool {
     matches!(
         method,
@@ -287,6 +297,9 @@ fn runs(method: &str) -> bool {
             | "agent.queue_resume"
             | "agent.queue_move"
             | "agent.switch_provider"
+            | "surface.open"
+            | "surface.resize"
+            | "surface.close"
     )
 }
 
@@ -358,6 +371,13 @@ async fn view(
             let found = found.map_err(|_| forbidden("this device has no access to that input"))?;
             GrantTarget::Agent(found.session_id)
         }
+        About::Workspace => {
+            let project = terminal::project(shared, params).await;
+            // The same as for one it may not see.
+            let project =
+                project.map_err(|_| forbidden("this device has no access to that workspace"))?;
+            GrantTarget::Project(project)
+        }
     };
     let runs = runs(method);
     let view = view(shared.store.acting(device, permission, target, runs));
@@ -365,7 +385,8 @@ async fn view(
         // The same for a Session that it may read and one that it may not.
         ErrorCode::ScopeForbidden if runs => forbidden(
             "a device with access to only part of this Space may not have a Session run anything, \
-             because Sessions are not confined to their project yet. It can read, stop and recall",
+             nor use a terminal, because neither is confined to its project yet. It can read, stop \
+             and recall",
         ),
         _ => e,
     })?;
@@ -541,6 +562,8 @@ pub async fn run(
     let window = secs("SEI_ORPHAN_SECS", sei_worker::link::WINDOW);
     let (admitted, mut devices) = tokio::sync::mpsc::unbounded_channel();
     let network = network::Network::new(&config, admitted);
+    let mut workspaces = crate::workspace::Workspaces::new(home.clone(), store.clone());
+    workspaces.terminals.window = window;
     let shared = Arc::new(Shared {
         life: Mutex::new(Life {
             resident: explicit,
@@ -563,7 +586,7 @@ pub async fn run(
             store.clone(),
             config.time_zone.unwrap_or_else(crate::derived::system_zone),
         ),
-        workspaces: crate::workspace::Workspaces::new(home.clone(), store.clone()),
+        workspaces,
         checkpoints: crate::checkpoint::Checkpoints::new(
             home.clone(),
             store.clone(),
@@ -593,6 +616,10 @@ pub async fn run(
             .await
             .map_err(DaemonError::Init)?;
     }
+    if shared.held.is_none() {
+        (shared.workspaces.terminals.adopt().await).map_err(DaemonError::Init)?;
+    }
+    let mut terminals = shared.workspaces.terminals.count.subscribe();
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(DaemonError::Io)?;
     let grace = tokio::time::sleep(FIRST_CLIENT);
@@ -613,6 +640,7 @@ pub async fn run(
                 connections.spawn(serve(stream, shared.clone(), Caller::Device(device)));
             }
             _ = shared.changed.notified() => {}
+            _ = terminals.changed() => {}
             // Once over, it would be ready again on every pass.
             _ = &mut grace, if !grace.is_elapsed() => shared.update(|life| life.seen_client = true),
             _ = terminate.recv() => shared.update(|life| life.phase = Phase::Stopping),
@@ -622,6 +650,7 @@ pub async fn run(
             listener = back;
         }
         let mut life = shared.life.lock().unwrap();
+        life.terminals = *terminals.borrow();
         life.stop_if_unused();
         if life.phase == Phase::Stopping {
             break;
@@ -681,6 +710,10 @@ pub async fn run(
     }
     release(&shared, |_| true).await;
     shared.workspaces.running.stop_all().await;
+    if !leaving {
+        shared.workspaces.terminals.stop(|_| true).await;
+    }
+    shared.workspaces.terminals.leave();
     drop(store);
     // The public endpoint is left in place. A successor replaces it; it is never unlinked here.
     if !settled || shared.unclean.load(std::sync::atomic::Ordering::Relaxed) {
@@ -834,8 +867,10 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
             return;
         };
         // Watching changes nothing, so it holds nothing up.
-        let watching = matches!(method.as_str(), "session.attach" | "diary.event_body")
-            || params["wait"] == true;
+        let watching = matches!(
+            method.as_str(),
+            "session.attach" | "diary.event_body" | "surface.attach"
+        ) || params["wait"] == true;
         let admitted = match admit(&shared, &method) {
             Ok(request) => {
                 (view(&shared, caller, &method, &mut params).await).map(|v| (request, v))
@@ -872,6 +907,10 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
             ),
             "session.attach" => Some(attach(&mut stream, &view, id.clone(), &params).await),
             "diary.event_body" => Some(body(&mut stream, &view, id.clone(), &params).await),
+            "surface.attach" => {
+                terminal::attach(&mut stream, &view, id, &params).await;
+                return;
+            }
             "agent.queue_list" if params["wait"] == true => {
                 Some(queue::wait(&mut stream, &view, id.clone(), &params).await)
             }
@@ -1456,25 +1495,15 @@ async fn run_turn(
         }
         let reused = slot.is_some();
         if slot.is_none() {
-            let missing: Vec<&str> = (place.requested.iter().map(String::as_str))
-                .filter(|n| !shared.ambient.contains_key(*n))
-                .collect();
-            if !missing.is_empty() {
-                let reason = format!(
-                    "the running daemon was started without {}. Run `sei daemon stop`, then send \
-                     the prompt again from where that is set",
-                    missing.join(", ")
-                );
-                let end = json!({ "status": "failed", "reason": reason });
-                return Ok(crate::worker::Ended::Reported(
-                    json!({ "outcome": { "not_sent": "unavailable", "end": end } }),
-                ));
-            }
-            let values = place
-                .requested
-                .iter()
-                .filter_map(|n| shared.ambient.get(n).map(|v| (n.into(), v.into())))
-                .collect();
+            let values = match shared.values(&place.requested) {
+                Ok(values) => values,
+                Err(reason) => {
+                    let end = json!({ "status": "failed", "reason": reason });
+                    return Ok(crate::worker::Ended::Reported(
+                        json!({ "outcome": { "not_sent": "unavailable", "end": end } }),
+                    ));
+                }
+            };
             let started = crate::worker::Runtime::start(
                 session,
                 place.project,
@@ -1871,6 +1900,10 @@ async fn handle(
         "space.set_relay" => network::set_relay(shared, params).await,
         "device.pair_create" => network::invite(shared, params).await,
         "device.list" => network::list(shared).await,
+        "surface.open" => terminal::open(shared, params).await,
+        "surface.list" => terminal::list(shared).await,
+        "surface.resize" => terminal::resize(shared, params).await,
+        "surface.close" => terminal::close(shared, params).await,
         "device.revoke" => network::revoke(shared, params).await,
         "session.recent" => {
             let cwd = params["cwd"]
@@ -2242,6 +2275,27 @@ async fn prepare(
         .await?;
     Ok((program, instructions))
 }
+
+impl Shared {
+    /// The values of approved variables, or why some are not there.
+    fn values(&self, names: &[String]) -> Result<Vec<Variable>, String> {
+        let missing: Vec<&str> = (names.iter().map(String::as_str))
+            .filter(|n| !self.ambient.contains_key(*n))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "the running daemon was started without {}. Run `sei daemon stop`, then try again \
+                 from where that is set",
+                missing.join(", ")
+            ));
+        }
+        let values = names.iter().filter_map(|n| Some((n, self.ambient.get(n)?)));
+        Ok(values.map(|(n, v)| (n.into(), v.into())).collect())
+    }
+}
+
+/// An environment variable and its value.
+type Variable = (std::ffi::OsString, std::ffi::OsString);
 
 /// The variable that names another program for this harness.
 fn program_name(harness: &str) -> Option<&'static str> {

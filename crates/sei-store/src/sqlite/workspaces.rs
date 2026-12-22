@@ -5,9 +5,9 @@ use super::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
-    id::{CheckoutId, WorkspaceId},
+    id::{CheckoutId, WorkspaceId, WorkspaceSurfaceId},
     sanitize::canonical_content_sha256,
-    schema::{CheckoutKind, GrantTarget, Permission, WorkspaceTriageStatus},
+    schema::{CheckoutKind, GrantTarget, Permission, WorkspaceSurface, WorkspaceTriageStatus},
     store::{StoreCaller, StoreResult, WorkspaceCreate, WorkspaceStore, WorkspaceView},
 };
 
@@ -317,6 +317,88 @@ impl WorkspaceStore for StorePool {
                     .query_map([], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()
                     .map_err(Into::into)
+            })
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    async fn add_surface(&self, surface: &WorkspaceSurface) -> StoreResult<String> {
+        let (writer, s) = (self.writer.clone(), surface.clone());
+        blocking::unblock(move || {
+            writer.transaction(None, move |tx| {
+                let open = "SELECT 1 FROM workspaces WHERE id=? AND archived_at IS NULL AND deleted_at IS NULL";
+                if !tx.prepare(open)?.exists([s.workspace_id.to_string()])? {
+                    return Err(StoreError::Conflict);
+                }
+                let since = tx.query_row(
+                    &format!(
+                        "INSERT INTO workspace_surfaces(id,workspace_id,kind,name,cwd,port,preview_url,stop_on_settle,meta_json,created_at)
+                         VALUES(?,?,?,?,?,?,?,?,?,{NOW}) RETURNING created_at"
+                    ),
+                    (
+                        s.id.to_string(),
+                        s.workspace_id.to_string(),
+                        enum_text(s.kind)?,
+                        s.name,
+                        s.cwd,
+                        s.port,
+                        s.preview_url,
+                        s.stop_on_settle,
+                        s.meta_json.map(|m| m.to_string()),
+                    ),
+                    |r| r.get(0),
+                )?;
+                Ok(since)
+            })
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    async fn surfaces(&self) -> StoreResult<Vec<WorkspaceSurface>> {
+        let pool = self.clone();
+        blocking::unblock(move || {
+            pool.read(|db| {
+                let mut found = db.prepare(
+                    "SELECT id,workspace_id,kind,name,cwd,port,preview_url,stop_on_settle,meta_json,created_at
+                     FROM workspace_surfaces ORDER BY id",
+                )?;
+                let mut rows = found.query([])?;
+                let mut surfaces = Vec::new();
+                while let Some(r) = rows.next()? {
+                    let id = |i| -> Result<String> { Ok(r.get(i)?) };
+                    surfaces.push(WorkspaceSurface {
+                        id: id(0)?.parse().map_err(|_| StoreError::Reconcile)?,
+                        workspace_id: id(1)?.parse().map_err(|_| StoreError::Reconcile)?,
+                        kind: enum_value(id(2)?)?,
+                        name: r.get(3)?,
+                        cwd: r.get(4)?,
+                        port: r.get(5)?,
+                        preview_url: r.get(6)?,
+                        stop_on_settle: r.get(7)?,
+                        meta_json: (r.get::<_, Option<String>>(8)?)
+                            .map(|m| serde_json::from_str(&m))
+                            .transpose()?,
+                        created_at: r.get(9)?,
+                    });
+                }
+                Ok(surfaces)
+            })
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    async fn remove_surface(&self, id: WorkspaceSurfaceId) -> StoreResult<()> {
+        let writer = self.writer.clone();
+        blocking::unblock(move || {
+            writer.transaction(None, move |tx| {
+                tx.execute(
+                    "DELETE FROM workspace_surfaces WHERE id=?",
+                    [id.to_string()],
+                )?;
+                Ok(())
             })
         })
         .await

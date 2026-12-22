@@ -7,6 +7,7 @@ use crate::{
     blob, frame,
     local::LinkError,
     offer::{Paths, Relay},
+    terminal,
 };
 use futures_util::{
     SinkExt, StreamExt,
@@ -379,11 +380,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                 let opened = secure.lock().unwrap().open(&message).map_err(broken)?;
                 match opened {
                     Some((Channel::Rpc, body)) => frame::write_body(&mut write, &body).await?,
-                    Some((Channel::Blob, mut body)) => {
-                        body.insert(0, blob::MARK);
+                    Some((channel, mut body)) => {
+                        let mark = match channel {
+                            Channel::Terminal => terminal::MARK,
+                            _ => blob::MARK,
+                        };
+                        body.insert(0, mark);
                         frame::write_body(&mut write, &body).await?;
                     }
-                    Some(_) => return Err(broken(sei_crypto::Error::Unverified)),
                     None => {}
                 }
             }
@@ -446,6 +450,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Sealing<'_, S> {
     async fn seal(&mut self, body: &[u8]) -> Result<(), LinkError> {
         let (channel, body) = match body.split_first() {
             Some((&blob::MARK, piece)) => (Channel::Blob, piece),
+            Some((&terminal::MARK, said)) => (Channel::Terminal, said),
             _ => (Channel::Rpc, body),
         };
         let sealed = self.secure.lock().unwrap().seal(channel, body);

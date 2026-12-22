@@ -902,6 +902,8 @@ pub trait SessionStore {
         session: &DelegatedSession,
         settlement: TurnSettlement,
     ) -> StoreResult<()>;
+    /// The harness and ID of the vendor thread the Session goes on in, if there is one.
+    async fn thread(&self, agent: AgentId) -> StoreResult<Option<(String, String)>>;
     /// The stream position a Worker appends after.
     async fn stream_head(&self, agent: AgentId) -> StoreResult<ExpectedHead>;
     /// Append a Worker's batch. Refused unless `fence` is still the Session's active vendor
@@ -1180,6 +1182,10 @@ pub trait WorkspaceStore {
     async fn mark_checkout_cleaned(&self, id: crate::id::CheckoutId) -> StoreResult<()>;
     /// The path of every checkout Sei ever recorded as its own, cleaned ones included.
     async fn managed_checkouts(&self) -> StoreResult<Vec<String>>;
+    /// Note what is open in a workspace that is not archived. Gives when that was.
+    async fn add_surface(&self, surface: &crate::schema::WorkspaceSurface) -> StoreResult<String>;
+    async fn surfaces(&self) -> StoreResult<Vec<crate::schema::WorkspaceSurface>>;
+    async fn remove_surface(&self, id: crate::id::WorkspaceSurfaceId) -> StoreResult<()>;
 }
 
 /// Optional daily Markdown copy of a Bot's diary.

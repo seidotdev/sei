@@ -37,7 +37,7 @@ pub(crate) const STOP_GRACE: Duration = Duration::from_secs(8);
 /// How long a Worker whose socket answers may take to say who it is.
 const GREETING: Duration = Duration::from_secs(5);
 /// The longest socket path every supported system takes.
-const MAX_SOCKET_PATH: usize = 100;
+pub(crate) const MAX_SOCKET_PATH: usize = 100;
 
 /// Where a Worker waits for the next daemon: `<post>.sock` and `<post>.json`, outside the
 /// temporary directory, which its harness may write to.

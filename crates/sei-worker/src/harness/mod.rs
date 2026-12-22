@@ -30,6 +30,19 @@ use std::{
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 
+/// The arguments of a program, and the variables only it gets.
+pub type Program = (Vec<String>, Vec<(std::ffi::OsString, std::ffi::OsString)>);
+
+/// How to start a harness's own screen on a copy of `thread`, so that what is said there never
+/// makes the thread differ from the history Sei has of it. Pi would run commands unasked.
+pub fn screen(harness: &str, thread: &str, cwd: &std::path::Path) -> Option<Program> {
+    match harness {
+        "claude" => Some(claude::screen(thread, cwd)),
+        "codex" => Some((["fork", "--", thread].map(String::from).into(), Vec::new())),
+        _ => None,
+    }
+}
+
 /// What a harness driver reports to the daemon, in order.
 #[derive(Debug)]
 pub enum Out {
