@@ -234,6 +234,10 @@ enum Session {
         /// A model that harness knows. Without it, the harness chooses.
         #[arg(long)]
         model: Option<String>,
+        /// Also stop the turn that runs now, as `sei stop` does. Without it, that turn ends on
+        /// the harness it started on.
+        #[arg(long)]
+        now: bool,
     },
     /// Start a new Session from an earlier point of this one, which goes on unchanged. Prints
     /// the new Session's ID.
@@ -949,13 +953,18 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             target,
             harness,
             model,
+            now,
         } => {
             let params = json!({ "target": target, "harness": harness, "model": model,
                 "interactive": attended() });
             let key = Some(new_key());
-            let now = (call(home, "agent.switch_provider", params, key).await).map_err(fail)?;
+            // First, so that a harness that cannot run interrupts nothing.
+            let to = (call(home, "agent.switch_provider", params, key).await).map_err(fail)?;
             let text = |v: &serde_json::Value| line(v.as_str().unwrap_or_default());
-            println!("{}  {}", text(&now["session_id"]), next_line(&now["next"]));
+            println!("{}  {}", text(&to["session_id"]), next_line(&to["next"]));
+            if now && to["status"] == "running" {
+                return stop_session(home, to["session_id"].as_str().unwrap_or_default()).await;
+            }
             return Ok(());
         }
         Session::Fork {

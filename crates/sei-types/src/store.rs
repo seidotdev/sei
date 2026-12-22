@@ -1291,7 +1291,31 @@ pub struct OperationRecord {
     pub operation: Value,
 }
 
-/// Forking a Session and taking it back to an earlier point. Neither deletes anything.
+/// Ask that the model go on without anything it was given so far.
+#[derive(Clone, Debug, Serialize)]
+pub struct ContextReset {
+    #[serde(skip)]
+    pub idempotency_key: String,
+    pub agent_id: AgentId,
+    /// The Task a delegated Session runs, with the attempt that ends here. `None` for a Bot.
+    pub task: Option<DispatchTask>,
+    /// The boundary in force so far, 0 for none, so that no reset is made from an old view.
+    pub previous_seq: i64,
+    /// Kept in the history for the user. It never reaches the model.
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetDone {
+    pub event_id: EventId,
+    /// Models are given only what comes after this.
+    pub context_reset_seq: i64,
+    /// The attempt that goes on.
+    pub task: Option<DispatchTask>,
+}
+
+/// Forking a Session, taking it back to an earlier point, and starting its model over. None of
+/// them deletes anything.
 pub trait BranchStore {
     async fn preview_cut(&self, session: AgentId, point: CutPoint) -> StoreResult<Cut>;
     /// What this key's fork made, if it was already done.
@@ -1319,6 +1343,13 @@ pub trait BranchStore {
         caller: &StoreCaller,
         request: &SessionRewind,
     ) -> StoreResult<Rewound>;
+    /// Start the model over in the same Session. Refused while a turn runs, or while it is not
+    /// known what an earlier one did.
+    async fn reset_context(
+        &self,
+        caller: &StoreCaller,
+        request: &ContextReset,
+    ) -> StoreResult<ResetDone>;
     /// Every fork, rewind and rollback that affected the Session, oldest first.
     async fn operations(&self, session: AgentId) -> StoreResult<Vec<OperationRecord>>;
 }

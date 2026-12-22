@@ -982,7 +982,7 @@ fn upgrading_the_previous_layout_preserves_history_and_rolls_back_failed_ddl() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            7
+            8
         );
         assert_eq!(
             db.query_row(
@@ -1129,7 +1129,7 @@ fn interim_inline_layout_keeps_the_original_proof_and_requires_its_guard() {
     assert_eq!(proof(), original);
     db.execute_batch(&guard).unwrap();
     let pool = StorePool::open(&space).unwrap();
-    assert_eq!(version(), 7);
+    assert_eq!(version(), 8);
     assert_eq!(submit(&pool, batch()).unwrap(), receipt);
     assert_eq!(proof(), original);
 }
@@ -1958,6 +1958,15 @@ fn diary_grants_isolate_tasks_sharing_a_session_and_turn() {
         ..query.clone()
     };
     assert!(block_on(pool.diary_page(&reader, &wrong, Some(cursor), NonZeroU32::MIN)).is_err());
+    // A fork keeps the boundary its source had, also towards the Bot that asks.
+    let inherited = |seq: i64| {
+        let sql = "UPDATE agents SET fork_reset_seq=? WHERE id=?";
+        assert_eq!(db.execute(sql, (seq, source)).unwrap(), 1);
+    };
+    inherited(3);
+    let hidden = read(Some(cursor)).unwrap();
+    assert!(hidden.entries.is_empty());
+    inherited(0);
     db.execute(
         "UPDATE work_items SET context_reset_seq=2 WHERE id=?",
         [first],

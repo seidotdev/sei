@@ -1002,8 +1002,15 @@ mod handover {
 
         // Taken over, then handed back while the messages were on their way: nothing is claimed.
         let turn = resume(&pool, &first, "claude", "two").unwrap();
+        hold(None);
+        let early = block_on(pool.hand_over(&turn, &thread(&turn, true))).unwrap_err();
+        assert_eq!(early.code, ErrorCode::ScopeForbidden);
+        assert!(phases(&db).is_empty(), "it was handed back before that");
+        hold(Some("owner@local"));
         assert_eq!(texts(&given(&pool, &turn, true)).len(), 2);
         hold(None);
+        let again = block_on(pool.hand_over(&turn, &thread(&turn, true))).unwrap_err();
+        assert_eq!(again.code, ErrorCode::ScopeForbidden);
         let late = block_on(pool.note_handover(&turn, Delivered, "c1")).unwrap_err();
         assert_eq!(late.code, ErrorCode::Conflict);
         assert_eq!(phases(&db), ["intent", "unknown"]);
@@ -1173,10 +1180,11 @@ mod handover {
     mod branch {
         use super::*;
         use sei_store::{BranchStore, NativeStore, PurgeStore, QueueStore, TimelineStore};
-        use sei_types::schema::CheckpointKind;
+        use sei_types::schema::{CheckpointKind, QueueItemStatus};
         use sei_types::store::{
-            Cut, CutPoint, DiaryQuery, Forked, PurgeRequest, PurgeTarget, Rewound, SessionFork,
-            SessionImport, SessionRewind, SliceReader,
+            ContextReset, Cut, CutPoint, DiaryQuery, DispatchTask, Forked, InputOrigin,
+            PurgeRequest, PurgeTarget, QueueInput, ResetDone, Rewound, SessionFork, SessionImport,
+            SessionRewind, SliceReader,
         };
         type Answer<T> = Result<T, sei_types::error::SeiError>;
 
@@ -1671,6 +1679,327 @@ mod handover {
             open(SliceReader::Owner, own, E1).unwrap();
         }
 
+        const TASK: &str = "wrk_01KD0000000000000000000001";
+
+        /// The Session works on the first attempt of a run, and the Owner holds its Task.
+        fn with_task(db: &Connection, turn: &DelegatedSession) -> DispatchTask {
+            db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO work_items(id,kind,origin_role,title,active_agent_id,bound_agent_id,created_at,updated_at)
+                   VALUES('{TASK}','task','owner','T','{0}','{0}','now','now');
+                 INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,admitted_at)
+                   VALUES('run_1','{TASK}',1,'{{}}','1','{0}','owner','d','now');
+                 INSERT INTO run_attempts(run_id,attempt_no,physical_session_id,generation,reason,started_at)
+                   VALUES('run_1',1,'{1}',1,'first','now');
+                 INSERT INTO run_steps(run_id,step_name,kind,phase,attempts,max_attempts) VALUES('run_1','turn','agent_turn','running',1,3);
+                 INSERT INTO budget_ledgers(scope_kind,scope_id,window_key,limit_microusd,spent_microusd,updated_at)
+                   VALUES('work_item','{TASK}','lifetime',100,80,'now');
+                 UPDATE work_items SET held_by_member_id='owner@local';",
+                turn.session_id, turn.physical_session_id
+            ))
+            .unwrap();
+            DispatchTask {
+                task_id: TASK.parse().unwrap(),
+                run_id: "run_1".into(),
+                generation: 1.try_into().unwrap(),
+                attempt_no: 1.try_into().unwrap(),
+            }
+        }
+
+        fn reset(
+            pool: &StorePool,
+            key: &str,
+            agent_id: sei_types::id::AgentId,
+            task: Option<&DispatchTask>,
+            previous_seq: i64,
+        ) -> Answer<ResetDone> {
+            let request = ContextReset {
+                idempotency_key: key.into(),
+                agent_id,
+                task: task.cloned(),
+                previous_seq,
+                reason: "it kept a wrong assumption".into(),
+            };
+            block_on(pool.reset_context(&StoreCaller::Host, &request))
+        }
+
+        #[test]
+        fn after_a_reset_nothing_older_reaches_a_model_and_the_same_run_goes_on() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, first) = open(&dir.path().join("space"));
+            let own = first.session_id;
+            let me = |turn: &DelegatedSession| SliceReader::Turn(turn.physical_session_id);
+            given(&pool, &first, true);
+            say(&pool, &first, vec![message(&first, E1, "OLD")]);
+            end(&pool, &first, Outcome::Succeeded, "t1");
+            let away = resume(&pool, &first, "claude", "OLD away").unwrap();
+            given(&pool, &away, true);
+            block_on(pool.note_handover(&away, Delivered, "c1")).unwrap();
+            let db = db(&dir);
+            let task = with_task(&db, &first);
+
+            // Not while a turn may still act on what it was given.
+            let running = reset(&pool, "r", own, Some(&task), 0).unwrap_err();
+            assert_eq!(running.code, ErrorCode::Conflict);
+            end(&pool, &away, Outcome::Succeeded, "c1");
+            let waits = QueueInput {
+                idempotency_key: "q".into(),
+                session_id: own,
+                content: "asked before".into(),
+                pass_env: Vec::new(),
+                origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                steer: false,
+                turn: None,
+            };
+            let waits = block_on(pool.enqueue(&waits)).unwrap().queue_item_id;
+
+            let done = reset(&pool, "r", own, Some(&task), 0).unwrap();
+            let next = done.task.clone().unwrap();
+            assert_eq!((next.attempt_no.get(), next.generation.get()), (2, 2));
+            assert_eq!(reset(&pool, "r", own, Some(&task), 0).unwrap(), done);
+            // Made from an old view: of the attempt, or of the boundary.
+            for (key, task, previous) in [("a", &task, done.context_reset_seq), ("b", &next, 0)] {
+                let err = reset(&pool, key, own, Some(task), previous).unwrap_err();
+                assert_eq!(err.code, ErrorCode::Conflict, "{key}");
+            }
+            let attempts: String = db
+                .query_row(
+                    "SELECT group_concat(attempt_no||reason||(ended_at IS NULL)||(physical_session_id IS NULL)) FROM run_attempts",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(attempts, "1first00,2context_reset11");
+            // Its vendor sessions know what came before, so none of them is kept.
+            let kept: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM physical_sessions WHERE status<>'expired'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(kept, 0);
+            // Nothing that was spent or tried is given back.
+            let counted: (i64, i64, i64) = db
+                .query_row(
+                    "SELECT attempts,(SELECT spent_microusd FROM budget_ledgers),(SELECT count(*) FROM runs) FROM run_steps",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(counted, (1, 80, 1));
+            let queue = block_on(pool.queue(own)).unwrap();
+            assert_eq!(queue[0].status, QueueItemStatus::Paused);
+            block_on(pool.recall(waits)).unwrap();
+
+            // Neither harness goes on in its old thread, and neither is told what came before.
+            for (provider, thread) in [("codex", "t2"), ("claude", "c2"), ("codex", "t2")] {
+                let text = format!("NEW {provider} {thread} {}", shown(&db, own).len());
+                let turn = resume(&pool, &first, provider, &text).unwrap();
+                assert!(!matches!(
+                    turn.resume_thread_id.as_deref(),
+                    Some("t1" | "c1")
+                ));
+                let handover = given(&pool, &turn, true);
+                assert!(!texts(&handover).iter().any(|t| t.contains("OLD")));
+                if !handover.items.is_empty() {
+                    block_on(pool.note_handover(&turn, Delivered, thread)).unwrap();
+                }
+                let found = looked_up(&pool, me(&turn), own).unwrap();
+                assert!(found.iter().all(|t| t.starts_with("NEW")), "{found:?}");
+                assert!(
+                    with_words(&pool, me(&turn), own, &["OLD"])
+                        .unwrap()
+                        .is_empty()
+                );
+                block_on(pool.diary_event(me(&turn), own, E1.parse().unwrap())).unwrap_err();
+                end(&pool, &turn, Outcome::Succeeded, thread);
+            }
+            let exported = block_on(pool.conversation(own)).unwrap().events;
+            let exported = serde_json::to_string(&exported).unwrap();
+            assert!(exported.contains("NEW") && !exported.contains("OLD"));
+            // The user still sees all of it.
+            let all = looked_up(&pool, SliceReader::Owner, own).unwrap();
+            assert!(all.contains(&"OLD".to_owned()) && all.contains(&"OLD away".to_owned()));
+            let cut = look(&pool, &first, CutPoint::At(0)).unwrap();
+            assert!(
+                cut.fork_only
+                    .is_some_and(|why| why.contains("context reset"))
+            );
+
+            // A fork shows the user everything too, and its model starts where this one did,
+            // also in a fork of the fork, and whatever happens to the source later.
+            let before = task_reset(&db);
+            let forked = fork(&pool, &first, "f", end_of(&pool, &first)).unwrap();
+            let again = DelegatedSession {
+                session_id: forked.session_id,
+                ..first.clone()
+            };
+            let again = fork(&pool, &again, "ff", end_of(&pool, &again)).unwrap();
+            reset(&pool, "r2", own, Some(&next), before).unwrap();
+            for session in [forked.session_id, again.session_id] {
+                let turn = DelegatedSession {
+                    session_id: session,
+                    ..first.clone()
+                };
+                let turn = resume(&pool, &turn, "claude", &format!("FORK {session}")).unwrap();
+                let handover = given(&pool, &turn, true);
+                let told = texts(&handover);
+                assert!(told.iter().any(|t| t.contains("NEW")), "{told:?}");
+                assert!(!told.iter().any(|t| t.contains("OLD")), "{told:?}");
+                let all = looked_up(&pool, SliceReader::Owner, session).unwrap();
+                assert!(all.contains(&"OLD".to_owned()));
+                assert!(
+                    looked_up(&pool, me(&turn), session)
+                        .unwrap()
+                        .iter()
+                        .all(|t| !t.contains("OLD"))
+                );
+            }
+        }
+
+        fn task_reset(db: &Connection) -> i64 {
+            db.query_row("SELECT context_reset_seq FROM work_items", [], |r| r.get(0))
+                .unwrap()
+        }
+
+        #[test]
+        fn a_reset_waits_until_it_is_known_what_was_done_and_gives_no_attempt_back() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, first) = open(&dir.path().join("space"));
+            given(&pool, &first, true);
+            let own = first.session_id;
+            end(&pool, &first, Outcome::Succeeded, "t1");
+            let db = db(&dir);
+            let task = with_task(&db, &first);
+            let before = shown(&db, own);
+            let refused = |why: &str, task: Option<&DispatchTask>| {
+                let err = reset(&pool, why, own, task, 0).unwrap_err();
+                let same = (task_reset(&db), shown(&db, own));
+                assert_eq!(same, (0, before.clone()), "{why}");
+                let open: i64 = db
+                    .query_row(
+                        "SELECT count(*) FROM run_attempts WHERE ended_at IS NULL AND attempt_no=1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(open, 1, "{why}");
+                err.code
+            };
+            // A Session has no boundary but that of its Task.
+            assert_eq!(refused("no task", None), ErrorCode::Conflict);
+            for state in ["pending", "sending", "unknown"] {
+                db.execute(
+                    "INSERT INTO effect_receipts(id,operation_id,request_sha256,action,destination,payload_json,state,agent_id,work_item_id,created_at,updated_at)
+                     VALUES('eff_'||?1,'op_'||?1,printf('%064d',0),'mail','x','{}',?1,?2,?3,'now','now')",
+                    (state, own.to_string(), TASK),
+                )
+                .unwrap();
+                assert_eq!(refused(state, Some(&task)), ErrorCode::ResyncRequired);
+                db.execute("UPDATE effect_receipts SET state='withdrawn'", [])
+                    .unwrap();
+            }
+            db.execute("UPDATE run_steps SET attempts=3", []).unwrap();
+            assert_eq!(refused("used up", Some(&task)), ErrorCode::BudgetExceeded);
+            db.execute("UPDATE run_steps SET attempts=2", []).unwrap();
+            db.execute("UPDATE runs SET outcome='completed'", [])
+                .unwrap();
+            assert_eq!(refused("over", Some(&task)), ErrorCode::Conflict);
+        }
+
+        #[test]
+        fn a_reset_does_not_stand_in_for_looking_at_a_turn_nobody_saw_end() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, first) = open(&dir.path().join("space"));
+            given(&pool, &first, true);
+            end(&pool, &first, Outcome::Unknown, "t1");
+            let task = with_task(&db(&dir), &first);
+            let own = first.session_id;
+            let refused = reset(&pool, "early", own, Some(&task), 0).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::ResyncRequired);
+            // Asking for a new thread says that somebody looked.
+            let looked = SessionResumption {
+                idempotency_key: "looked".into(),
+                session_id: own,
+                provider: "codex".into(),
+                model: None,
+                switch: false,
+                prompt: Some("go on".into()),
+                author: ActorKind::User,
+                rebuild: true,
+            };
+            let second = block_on(pool.resume_session(&StoreCaller::Host, &looked)).unwrap();
+            given(&pool, &second, false);
+            end(&pool, &second, Outcome::Succeeded, "t2");
+            reset(&pool, "late", own, Some(&task), 0).unwrap();
+        }
+
+        #[test]
+        fn a_reset_leaves_a_lost_input_to_whoever_reviews_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let space = dir.path().join("space");
+            let (pool, first) = open(&space);
+            let own = first.session_id;
+            given(&pool, &first, true);
+            let waits = QueueInput {
+                idempotency_key: "q".into(),
+                session_id: own,
+                content: "may have run".into(),
+                pass_env: Vec::new(),
+                origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                steer: false,
+                turn: None,
+            };
+            let item = block_on(pool.enqueue(&waits)).unwrap().queue_item_id;
+            end(&pool, &first, Outcome::Succeeded, "t1");
+            block_on(pool.dispatch(item)).unwrap().unwrap();
+            // The daemon dies during the turn.
+            drop(pool);
+            let pool = StorePool::open(&space).unwrap();
+            block_on(pool.reconcile_sessions(&[])).unwrap();
+            let task = with_task(&db(&dir), &first);
+            let refused = reset(&pool, "early", own, Some(&task), 0).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::ResyncRequired);
+            block_on(pool.review(item)).unwrap();
+            reset(&pool, "late", own, Some(&task), 0).unwrap();
+        }
+
+        #[test]
+        fn a_bot_starts_over_without_a_run() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, _turn) = open(&dir.path().join("space"));
+            let db = db(&dir);
+            let bot = "SELECT id FROM agents WHERE bot_role='space_coordinator'";
+            let bot: String = db.query_row(bot, [], |r| r.get(0)).unwrap();
+            let bot: sei_types::id::AgentId = bot.parse().unwrap();
+            let status = |now: &str| {
+                db.execute(
+                    "UPDATE agents SET status=? WHERE id=?",
+                    (now, bot.to_string()),
+                )
+                .unwrap()
+            };
+            status("running");
+            let err = reset(&pool, "one", bot, None, 0).unwrap_err();
+            assert_eq!(err.code, ErrorCode::Conflict);
+            status("idle");
+            let first = reset(&pool, "one", bot, None, 0).unwrap();
+            assert_eq!(first.task, None);
+            let err = reset(&pool, "stale", bot, None, 0).unwrap_err();
+            assert_eq!(err.code, ErrorCode::Conflict);
+            let second = reset(&pool, "two", bot, None, first.context_reset_seq).unwrap();
+            assert!(second.context_reset_seq > first.context_reset_seq);
+            let stored: i64 = db
+                .query_row(
+                    "SELECT context_reset_seq FROM agents WHERE id=?",
+                    [bot.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, second.context_reset_seq);
+        }
+
         fn elsewhere(data: serde_json::Value) -> sei_types::transcript::Event {
             serde_json::from_value(json!({ "provenance": null, "data": data })).unwrap()
         }
@@ -2049,6 +2378,15 @@ mod recovery {
         assert_eq!((rows[0].0.as_str(), rows[0].1.as_str()), ("t1", "expired"));
         assert_eq!((rows[1].0.as_str(), rows[1].1.as_str()), ("t2", "closed"));
         assert_eq!(rows[1].2.as_deref(), Some("daily_rollover"));
+        // What the first try was given is recorded as never taken in.
+        let phases: String = db
+            .query_row(
+                "SELECT group_concat(json_extract(payload_json,'$.handoff.phase')) FROM (SELECT * FROM timeline_events WHERE kind='handoff' ORDER BY seq)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(phases, "intent,unsent,intent,delivered");
         let next = resume(&pool, &first, "codex", "three", false).unwrap();
         assert_eq!(next.resume_thread_id.as_deref(), Some("t2"));
 

@@ -6,7 +6,8 @@ use sei_types::{
     id::{AgentId, EventId, SpaceId},
     sanitize::canonical_content_sha256,
     store::{
-        CommitReceipt, DispatchTarget, RetryEvidenceRefs, RetryRequest, StorageWrite, StoreCaller,
+        CommitReceipt, DispatchTarget, DispatchTask, RetryEvidenceRefs, RetryRequest, StorageWrite,
+        StoreCaller,
     },
 };
 use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
@@ -315,21 +316,35 @@ pub(super) fn attempt_target(
     }
 }
 
-fn check_inventory(tx: &Transaction<'_>, closed: &ClosedAttempt) -> Result<()> {
-    let task = closed.target.task.as_ref();
-    let agent = closed.agent.to_string();
-    let task_id = task.map(|t| t.task_id.to_string());
-    let run = task.map(|t| &t.run_id);
+/// Refused while it is not known what an action towards the outside did.
+pub(super) fn effects_settled(
+    tx: &Transaction<'_>,
+    agent: &str,
+    task: Option<&DispatchTask>,
+) -> Result<()> {
     let unresolved: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM effect_receipts
         WHERE state IN ('pending','sending','unknown') AND (agent_id=?1 OR agent_id IS NULL)
           AND (work_item_id IS ?2 OR work_item_id IS NULL) AND (run_id IS ?3 OR run_id IS NULL))",
-        params![agent, task_id, run],
+        params![
+            agent,
+            task.map(|t| t.task_id.to_string()),
+            task.map(|t| &t.run_id)
+        ],
         |r| r.get(0),
     )?;
     if unresolved {
         return Err(StoreError::Reconcile);
     }
+    Ok(())
+}
+
+fn check_inventory(tx: &Transaction<'_>, closed: &ClosedAttempt) -> Result<()> {
+    let task = closed.target.task.as_ref();
+    let agent = closed.agent.to_string();
+    let task_id = task.map(|t| t.task_id.to_string());
+    let run = task.map(|t| &t.run_id);
+    effects_settled(tx, &agent, task)?;
     let mut verify = tx.prepare_cached(
         "SELECT 1 FROM effect_receipts WHERE operation_id=? AND request_sha256=?
         AND state IN ('withdrawn','dropped') AND (agent_id=? OR agent_id IS NULL)

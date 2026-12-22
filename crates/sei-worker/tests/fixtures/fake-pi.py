@@ -149,8 +149,10 @@ def crashed_gate(prompt):
     send({"type": "extension_error", "extensionPath": gate, "event": "tool_call", "error": "x"})
     aborted.wait(20)
 
+ZERO = {"input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "totalTokens": 0, "cost": {"total": 0}}
+
 def fail(prompt):
-    say("", "error", errorMessage="400 bad request")
+    say("", "error", errorMessage="400 bad request", usage=ZERO)
 
 def full(prompt):
     """Pi makes room once by itself; then the conversation still does not fit."""
@@ -163,7 +165,7 @@ def cut(prompt):
 
 def used(prompt):
     say("first", usage={"input": 100, "cacheRead": 300, "cacheWrite": 20, "output": 50, "totalTokens": 470, "cost": {"total": 0.001}})
-    say("then", usage={"input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "totalTokens": 0, "cost": {"total": 0}})
+    say("then", usage=ZERO)
     say("last", usage={"input": 10, "cacheRead": 470, "cacheWrite": 0, "output": 20, "totalTokens": 500, "cost": {"total": 0.0005}})
 
 def run(prompt):

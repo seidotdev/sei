@@ -432,7 +432,7 @@ fn task_scope(
     project: Option<ProjectId>,
     grant: DiaryReadGrant,
 ) -> Result<(i64, i64)> {
-    tx.query_row("SELECT s.path_version,max(t.context_reset_seq,b.context_reset_seq)
+    tx.query_row("SELECT s.path_version,max(t.context_reset_seq,b.context_reset_seq,s.fork_reset_seq)
         FROM agents s JOIN workspaces w ON w.id=s.workspace_id JOIN projects p ON p.id=w.project_id
         JOIN work_items t ON t.bound_agent_id=s.id JOIN agents b ON b.id=s.parent_agent_id
         WHERE s.id=?1 AND s.kind='session' AND s.deleted_at IS NULL

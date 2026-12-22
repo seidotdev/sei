@@ -3124,6 +3124,29 @@ fn switch_while_busy_leaves_the_running_turn_and_what_waits_on_their_harness() {
     assert_eq!(code, 0, "{said}");
 }
 
+#[test]
+fn switch_now_stops_the_running_turn_only_when_the_new_harness_can_run() {
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let id = busy(dir.path(), &project, "fake:hold one", &log);
+    queued(dir.path(), &id, "fake:edit two");
+    let refused = session(dir.path(), &["switch", &id, "--harness", "none", "--now"]);
+    assert_ne!(refused.0, 0);
+    assert!(live(dir.path(), &id));
+    let now = ["switch", &id, "--harness", "claude", "--now"];
+    let (code, out, said) = session(dir.path(), &now);
+    assert_eq!(code, 0, "{said}");
+    assert!(out.contains("next inputs run on claude"), "{out}");
+    assert!(out.contains(r#""stopped":true"#), "{out}");
+    assert!(!live(dir.path(), &id));
+    // What waited keeps its harness, and the user decides whether it still goes out.
+    let waits = session(dir.path(), &["queue", "list", &id]).1;
+    assert!(waits.contains("paused"), "{waits}");
+    assert_eq!(sent(&log), ["start", "prompt:fake:hold one"]);
+}
+
 /// The Session's stored steps, as `sei logs --positions` lists them: position, whether history
 /// can be cut there, and the rest of the line.
 fn positions(dir: &Path, id: &str) -> Vec<(i64, bool, String)> {

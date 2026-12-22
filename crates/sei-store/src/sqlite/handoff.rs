@@ -41,10 +41,11 @@ fn budget(tx: &Transaction<'_>, provider: &str, model: Option<&str>) -> Result<u
 /// How a takeover by the person at this computer is recorded.
 pub(super) const LOCAL_OWNER: &str = "owner@local";
 
-/// What the agent may still see starts after this: its own reset, or that of the Task it runs.
+/// What the agent may still see starts after this: its own reset, that of a Task it runs, or the
+/// one its source had when it was forked.
 pub(super) fn reset(tx: &Transaction<'_>, agent: &str) -> Result<i64> {
     Ok(tx.query_row(
-        "SELECT max(context_reset_seq,coalesce((SELECT max(context_reset_seq) FROM work_items WHERE bound_agent_id=?1),0))
+        "SELECT max(context_reset_seq,fork_reset_seq,coalesce((SELECT max(context_reset_seq) FROM work_items WHERE bound_agent_id=?1),0))
          FROM agents WHERE id=?1",
         [agent],
         |r| r.get(0),
@@ -546,7 +547,6 @@ pub(super) fn hand_over(
     }
     if let (Some(refused), None) = (&turn.resume_thread_id, resumed) {
         if opened.rollover {
-            controlled(tx, &id)?;
             // What the full thread was given in this turn never reached the model.
             close(tx, agent, physical, HandoverState::Unsent, Some(refused))?;
         }
