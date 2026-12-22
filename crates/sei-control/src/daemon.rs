@@ -1,6 +1,7 @@
 //! One daemon per Space directory: it holds the store's single-writer lock, publishes the
 //! local endpoint and stays up while any keep-alive condition holds.
 use crate::live::News;
+use crate::transfer::Held;
 use sei_link::{
     frame,
     local::{LinkError, PROTOCOL_VERSION},
@@ -162,6 +163,10 @@ struct Shared {
     /// Serializes read-modify-write of the recent-conversation file.
     recent: Mutex<()>,
     network: network::Network,
+    /// Why nothing here goes on, if so. It can be read all the same.
+    held: Option<Held>,
+    /// History copied from other Spaces. Only somebody on this machine reads it.
+    copied: Vec<StorePool>,
 }
 
 /// Who sends a connection's requests.
@@ -228,6 +233,51 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
     })
 }
 
+/// What may be done in a Space that is held: nothing that goes on with it. A device can still be
+/// kept out.
+fn harmless(method: &str) -> bool {
+    matches!(
+        method,
+        "session.ping"
+            | "daemon.status"
+            | "daemon.start"
+            | "daemon.stop"
+            | "daemon.drain"
+            | "provider.list"
+            | "device.list"
+            | "device.revoke"
+            | "session.list"
+            | "agent.queue_list"
+            | "usage.get"
+            | "diary.search"
+            | "checkpoint.list"
+    ) || of_a_copy(method).is_some()
+}
+
+/// What can be asked about a Session in copied history, and the parameter that names it.
+fn of_a_copy(method: &str) -> Option<&'static str> {
+    match method {
+        "session.attach" | "agent.get" => Some("target"),
+        "diary.read" | "diary.event_payload" | "diary.event_body" => Some("agent_id"),
+        _ => None,
+    }
+}
+
+fn is_held(held: &Held) -> SeiError {
+    let message = match held {
+        Held::Moved(_) => "this Space goes on on another machine; here it can only be read",
+        Held::Leaving => {
+            "this Space is on its way to another machine, so here it can only be read. \
+             `sei space complete` ends that, with the text from there"
+        }
+        Held::Copy => {
+            "this is a copy or an older state of a Space. What happened after it is not known \
+             here, so it can only be read"
+        }
+    };
+    error(ErrorCode::SchemaReadOnly, message)
+}
+
 /// Whether a method has a Session run something, now or once its queue goes on.
 fn runs(method: &str) -> bool {
     matches!(
@@ -253,7 +303,19 @@ async fn view(
         store,
         caller,
     };
+    if let Some(held) = shared.held.as_ref().filter(|_| !harmless(method)) {
+        return Err(is_held(held));
+    }
     let Caller::Device(device) = caller else {
+        if !shared.copied.is_empty()
+            && let Some(name) = of_a_copy(method)
+            && let Some(session) = (params[name].as_str()).and_then(|id| id.parse().ok())
+            && let Some(copy) = copy_with(shared, session).await?
+        {
+            // Nothing in it runs, and `sei -c` could not go on with it.
+            params["follow"] = json!(false);
+            return Ok(view(copy));
+        }
         return Ok(view(shared.store.clone()));
     };
     let forbidden = |message| error(ErrorCode::ScopeForbidden, message);
@@ -310,6 +372,17 @@ async fn view(
     Ok(view)
 }
 
+/// The copied history that has this Session, if the Space itself does not.
+async fn copy_with(shared: &Shared, session: AgentId) -> Result<Option<StorePool>, SeiError> {
+    for store in std::iter::once(&shared.store).chain(&shared.copied) {
+        let sessions = store.list_sessions().await?;
+        if sessions.iter().any(|s| s.session_id == session) {
+            return Ok((!std::ptr::eq(store, &shared.store)).then(|| store.clone()));
+        }
+    }
+    Ok(None)
+}
+
 impl View {
     /// For what does not go through the store: whether its caller may still have it.
     async fn still_allowed(&self) -> Result<(), SeiError> {
@@ -356,6 +429,7 @@ impl Shared {
 
 /// Whether this version can serve the database at `home`. Reads only.
 pub fn check_database(home: &Path) -> Result<(), SeiError> {
+    crate::transfer::check_start(home)?;
     Ok(StorePool::inspect(home)?)
 }
 
@@ -396,6 +470,7 @@ pub async fn run(
     ambient: std::collections::HashMap<String, String>,
 ) -> Result<(), DaemonError> {
     let config = crate::provider::Config::read(home).map_err(DaemonError::Config)?;
+    crate::transfer::check_start(home).map_err(DaemonError::Init)?;
     let taken = match &replaces {
         Some(generation) => Some(
             sei_link::local::take_over(home, generation)
@@ -408,6 +483,7 @@ pub async fn run(
     // Every Space has its `@sei` from the start.
     let space = store.init_space().await.map_err(DaemonError::Init)?;
     let home = home.canonicalize().map_err(DaemonError::Io)?;
+    let held = crate::transfer::held(&home, &store).map_err(DaemonError::Init)?;
     // Turns that their Workers still have go on. Every other one that the previous daemon left
     // running is settled as lost, before anyone can connect.
     let mut joined = Vec::new();
@@ -423,10 +499,13 @@ pub async fn run(
     let turns: Vec<_> = (joined.iter())
         .map(|(loaded, _)| loaded.runtime.session.physical_session_id)
         .collect();
-    store
-        .reconcile_sessions(&turns)
-        .await
-        .map_err(DaemonError::Init)?;
+    // How the turns in a copy ended is not known here.
+    if !matches!(held, Some(Held::Copy)) {
+        store
+            .reconcile_sessions(&turns)
+            .await
+            .map_err(DaemonError::Init)?;
+    }
     // Nobody reads yet, so this usually finishes at once.
     finish_purges(&store).await;
     // This daemon alone holds the Space now, so what no Worker uses was left by a dead one.
@@ -500,6 +579,8 @@ pub async fn run(
         ambient,
         recent: Mutex::default(),
         network,
+        held,
+        copied: crate::transfer::histories(&home),
     });
     let remote = network::wanted(&shared).await.map_err(DaemonError::Init)?;
     shared.update(|life| life.remote = remote);
@@ -1581,6 +1662,14 @@ async fn repair(
         .await
 }
 
+/// A Session as a copy shows it. A turn that ran then has ended since, and nobody here saw how.
+fn as_copied(mut row: Value) -> Value {
+    if row["status"] == "running" {
+        row["status"] = json!("unknown");
+    }
+    row
+}
+
 /// Counts a keep-alive client out when its connection ends, however it ends.
 struct Departure(Arc<Shared>);
 
@@ -1606,6 +1695,19 @@ async fn handle(
     match method {
         "session.ping" => Ok(json!({})),
         "session.list" => {
+            if params["copied"] == true && matches!(shared.caller, Caller::Local(_)) {
+                let mut found = Vec::new();
+                for copy in &shared.copied {
+                    let space = copy.facts()?.space_id;
+                    for session in copy.list_sessions().await? {
+                        let mut row = as_copied(json!(session));
+                        row["space_id"] = json!(space);
+                        found.push(row);
+                    }
+                }
+                return Ok(json!(found));
+            }
+            let copy = matches!(shared.held, Some(Held::Copy));
             let mut sessions = shared.store.list_sessions().await?;
             if let Caller::Device(device) = shared.caller {
                 use sei_store::DeviceStore;
@@ -1620,6 +1722,9 @@ async fn handle(
                     .map(|s| {
                         let running = live.contains_key(&s.session_id);
                         let mut row = json!(s);
+                        if copy {
+                            row = as_copied(row);
+                        }
                         row["live"] = json!(running);
                         // Work that went on after its turn: the Session is not finished.
                         row["background"] = json!(
@@ -1668,14 +1773,15 @@ async fn handle(
         }
         "usage.get" => {
             let agent = match params["target"].as_str() {
-                Some(target) => Some(resolve(shared, target).await?.session_id),
+                Some(target) => Some(resolve(&shared.store, target).await?.session_id),
                 None => None,
             };
             let provider = params["provider"].as_str().map(str::to_owned);
             Ok(json!({ "models": shared.store.usage(agent, provider).await? }))
         }
         "agent.get" => {
-            let summary = resolve(shared, params["target"].as_str().unwrap_or_default()).await?;
+            let summary =
+                resolve(&shared.store, params["target"].as_str().unwrap_or_default()).await?;
             use sei_store::QueueStore;
             let session = summary.session_id;
             let mut found = json!(summary);
@@ -1720,7 +1826,7 @@ async fn handle(
                 shared.store.pause_queue(session).await?;
                 shared.queues.send_replace(());
             }
-            let mut summary = resolve(shared, &session.to_string()).await?;
+            let mut summary = resolve(&shared.store, &session.to_string()).await?;
             let deadline = tokio::time::Instant::now() + crate::worker::STOP_GRACE;
             let turn = loop {
                 let turn = shared.live.lock().unwrap().get(&session).cloned();
@@ -1732,7 +1838,7 @@ async fn handle(
                     break turn;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
-                summary = resolve(shared, &session.to_string()).await?;
+                summary = resolve(&shared.store, &session.to_string()).await?;
             };
             let Some(turn) = turn else {
                 // No turn, but its process may still be running background work.
@@ -1761,6 +1867,8 @@ async fn handle(
             let outcome = settled.map(|settled| settled["outcome"].clone());
             Ok(json!({ "session_id": session, "stopped": true, "outcome": outcome }))
         }
+        "space.address" => network::address(shared).await,
+        "space.set_relay" => network::set_relay(shared, params).await,
         "device.pair_create" => network::invite(shared, params).await,
         "device.list" => network::list(shared).await,
         "device.revoke" => network::revoke(shared, params).await,
@@ -2263,7 +2371,7 @@ async fn accept_resume(
             "session.resume needs an idempotency key",
         )
     })?;
-    let summary = resolve(shared, params["target"].as_str().unwrap_or_default()).await?;
+    let summary = resolve(&shared.store, params["target"].as_str().unwrap_or_default()).await?;
     let session_id = summary.session_id;
     let asked = asked(params, &summary)?;
     let switch = asked.is_some();
@@ -2355,7 +2463,7 @@ fn asked(
 async fn switch(shared: &View, params: &Value, key: Option<String>) -> Result<Value, SeiError> {
     let invalid = |message| error(ErrorCode::InvalidParams, message);
     let key = key.ok_or_else(|| invalid("agent.switch_provider needs an idempotency key"))?;
-    let summary = resolve(shared, params["target"].as_str().unwrap_or_default()).await?;
+    let summary = resolve(&shared.store, params["target"].as_str().unwrap_or_default()).await?;
     let choice = asked(params, &summary)?.ok_or_else(|| invalid("name a harness or a model"))?;
     let session = summary.session_id;
     continuation(shared, summary, Some(choice.clone()), params).await?;
@@ -2408,11 +2516,11 @@ async fn continuation(
 /// Resolve a Session by its full ID or its exact, unique name. An ambiguous name never
 /// picks by recency; the caller is shown the candidates.
 async fn resolve(
-    shared: &Shared,
+    store: &StorePool,
     target: &str,
 ) -> Result<sei_types::store::SessionSummary, SeiError> {
     // shortcut: scans every Session; add an indexed lookup by ID and name once lists grow large.
-    let sessions = shared.store.list_sessions().await?;
+    let sessions = store.list_sessions().await?;
     if let Ok(id) = target.parse::<AgentId>() {
         return sessions
             .into_iter()
@@ -2472,7 +2580,8 @@ fn recent(shared: &Shared, cwd: &str) -> Option<String> {
 /// Stream a Session's history after `cursor`; with `follow`, then its live turn until it
 /// settles. Leaving never stops the turn.
 async fn attach(stream: &mut UnixStream, shared: &View, id: String, params: &Value) -> bool {
-    let summary = match resolve(shared, params["target"].as_str().unwrap_or_default()).await {
+    let summary = match resolve(&shared.store, params["target"].as_str().unwrap_or_default()).await
+    {
         Ok(summary) => summary,
         Err(e) => return reply(stream, id, Err(e)).await.is_ok(),
     };
@@ -2577,7 +2686,7 @@ async fn attach(stream: &mut UnixStream, shared: &View, id: String, params: &Val
             return false;
         }
     }
-    let status = match resolve(shared, &session.to_string()).await {
+    let status = match resolve(&shared.store, &session.to_string()).await {
         Ok(summary) => summary.status,
         Err(e) => return reply(&mut write, id, Err(e)).await.is_ok(),
     };

@@ -7,6 +7,7 @@ pub(crate) mod live;
 pub mod project;
 mod provider;
 pub use provider::Config;
+pub mod transfer;
 pub mod trust;
 mod verify;
 mod worker;

@@ -106,8 +106,15 @@ impl DeviceStore for StorePool {
     }
 
     async fn revoke_device(&self, id: DeviceId, reason: RevocationReason) -> StoreResult<()> {
-        self.queued(move |tx| topology::revoke(tx, id, reason))
-            .await
+        let revoked = self
+            .queued(move |tx| topology::revoke(tx, id, reason))
+            .await;
+        // Also when it was revoked before, but not written down.
+        let mut pool = self.clone();
+        // A device may give up its own access.
+        pool.writer.acting = None;
+        blocking::unblock(move || super::transfer::record_revocations(&pool)).await?;
+        revoked
     }
 
     async fn saw_device(&self, id: DeviceId, transport: DeviceTransport) -> StoreResult<()> {

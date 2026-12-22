@@ -5,6 +5,7 @@ use data_encoding::{BASE64, HEXLOWER};
 use sei_crypto::PublicKey;
 use sei_link::{
     identity::Host,
+    notice,
     offer::{Offer, Paths, Relay},
     remote::{self, Pair, Standing},
 };
@@ -31,8 +32,19 @@ const TRIES: u8 = 5;
 const OFFERS: usize = 16;
 /// Connections that have not proved who they are.
 const UNKNOWN: usize = 64;
-/// Whether the Owner switched the relay on. Never what is in it, only that.
+/// There if the Owner switched the relay on.
 const RELAY_ON: &str = "relay-on";
+
+/// Which relay, in that file. An empty one stands for the relay in `config.toml`, or the public one.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Switched {
+    /// Chosen with `sei space set-relay`.
+    url: Option<String>,
+    /// Those before it, for devices that have not heard of the change.
+    previous: Vec<String>,
+    /// When it changed. A device that was here later knows.
+    at: Option<String>,
+}
 
 /// An invitation that nobody has used yet.
 struct Open {
@@ -81,8 +93,24 @@ impl Network {
             .await
     }
 
-    fn relay_on(&self, shared: &Shared) -> bool {
-        !shared.providers.offline() && shared.path.join(RELAY_ON).exists()
+    fn relay_on(&self, shared: &Shared) -> Option<Switched> {
+        if shared.providers.offline() {
+            return None;
+        }
+        let text = std::fs::read(shared.path.join(RELAY_ON)).ok()?;
+        if text.is_empty() {
+            return Some(Switched::default());
+        }
+        (serde_json::from_slice(&text))
+            .inspect_err(|e| eprintln!("sei: the relay is off: {RELAY_ON} is damaged: {e}"))
+            .ok()
+    }
+
+    /// Where this daemon waits for devices.
+    fn endpoint(&self, switched: &Switched) -> String {
+        let usual = || (self.relay.as_ref()).map_or(PUBLIC_RELAY, |relay| &relay.endpoint);
+        let url = switched.url.as_deref().unwrap_or_else(usual);
+        url.trim_end_matches('/').to_owned()
     }
 
     /// Where devices can find this Space now.
@@ -112,12 +140,12 @@ impl Network {
             let url = |ip| format!("ws://{}", SocketAddr::new(ip, at.port()));
             paths.direct = ips.into_iter().map(url).collect();
         }
-        if self.relay_on(shared) {
-            let url = (self.relay.as_ref()).map_or(PUBLIC_RELAY, |relay| {
-                relay.public_endpoint.as_ref().unwrap_or(&relay.endpoint)
-            });
+        if let Some(switched) = self.relay_on(shared) {
+            let public = (self.relay.as_ref())
+                .and_then(|relay| relay.public_endpoint.clone())
+                .filter(|_| switched.url.is_none());
             paths.relay = Some(Relay {
-                url: url.to_owned(),
+                url: public.unwrap_or_else(|| self.endpoint(&switched)),
                 route: self.host(&shared.path).await?.route(),
             });
         }
@@ -148,7 +176,7 @@ pub(super) async fn run(shared: Arc<Shared>) {
     // Held by each connection.
     let busy = Arc::new(());
     let mut listener: Option<TcpListener> = None;
-    let mut relay: Option<tokio::task::JoinHandle<()>> = None;
+    let mut relays: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     loop {
         changed.mark_unchanged();
         let open = match wanted(&shared).await {
@@ -186,20 +214,26 @@ pub(super) async fn run(shared: Arc<Shared>) {
                 network.bound.send_replace(Some(told));
             }
         }
-        let through = open && network.relay_on(&shared);
-        match (&relay, through) {
-            (None, true) => {
-                relay = Some(tokio::spawn(through_relay(
+        let through = match open.then(|| network.relay_on(&shared)).flatten() {
+            Some(switched) => leave_previous(&shared, switched).await,
+            None => Vec::new(),
+        };
+        relays.retain(|url, task| {
+            let stays = through.contains(url);
+            if !stays {
+                task.abort();
+            }
+            stays
+        });
+        for url in through {
+            relays.entry(url.clone()).or_insert_with(|| {
+                tokio::spawn(through_relay(
                     shared.clone(),
+                    url,
                     known.clone(),
                     busy.clone(),
-                )));
-            }
-            (Some(task), false) => {
-                task.abort();
-                relay = None;
-            }
-            _ => {}
+                ))
+            });
         }
         loop {
             tokio::select! {
@@ -228,7 +262,7 @@ pub(super) async fn run(shared: Arc<Shared>) {
                     if again.is_some() => break,
                 () = async { let _ = closing.wait_for(|closing| *closing).await; } => {
                     drop(listener);
-                    if let Some(relay) = relay {
+                    for relay in relays.values() {
                         relay.abort();
                     }
                     // Each ends by itself once what it carries has been answered.
@@ -242,15 +276,108 @@ pub(super) async fn run(shared: Arc<Shared>) {
     }
 }
 
-/// Wait at the relay for devices, and meet each of them there.
-async fn through_relay(shared: Arc<Shared>, known: Arc<tokio::sync::Semaphore>, busy: Arc<()>) {
-    let url = (shared.network.relay.as_ref()).map_or(PUBLIC_RELAY, |relay| &relay.endpoint);
+/// The relays to wait at now. An earlier one is left once every device was here after the change.
+async fn leave_previous(shared: &Shared, mut switched: Switched) -> Vec<String> {
+    if !switched.previous.is_empty()
+        && let Ok(devices) = shared.store.devices().await
+        && (devices.iter().filter(|device| device.revoked_at.is_none()))
+            .all(|device| device.last_seen_at > switched.at)
+    {
+        switched.previous.clear();
+        if let Err(e) =
+            sei_link::identity::write_private(&shared.path.join(RELAY_ON), &switched, true)
+        {
+            eprintln!("sei: the change of relay is not finished: {e}");
+        }
+    }
+    let mut urls = vec![shared.network.endpoint(&switched)];
+    urls.append(&mut switched.previous);
+    urls
+}
+
+/// Have devices reach this Space through another relay from now on. Those that are away find it
+/// at the earlier one, or by the address that `space.address` gives.
+pub(super) async fn set_relay(shared: &View, params: &Value) -> Result<Value, SeiError> {
+    let invalid = |message: &str| error(ErrorCode::InvalidParams, message);
+    let network = &shared.network;
+    let url = params["url"].as_str().unwrap_or_default();
     let url = url.trim_end_matches('/');
+    if !url.starts_with("wss://") && !url.starts_with("ws://") {
+        return Err(invalid("a relay's address starts with wss:// or ws://"));
+    }
+    if shared.providers.offline() {
+        return Err(error(
+            ErrorCode::OfflineModeBlocked,
+            "this Space is offline, so it uses no relay",
+        ));
+    }
+    let host = network.host(&shared.path).await.map_err(internal)?;
+    // Devices are told of it, so a wrong one would lead all of them away.
+    remote::Waiting::at(url, &host.signing).await.map_err(|e| {
+        error(
+            ErrorCode::HostUnreachable,
+            &format!("nothing was changed, because that relay does not answer: {e}"),
+        )
+    })?;
+    let before = network.relay_on(shared);
+    let mut switched = Switched {
+        url: Some(url.to_owned()),
+        previous: Vec::new(),
+        at: Some(jiff::Timestamp::now().to_string()),
+    };
+    if let Some(before) = before {
+        switched.previous = vec![network.endpoint(&before)];
+        switched.previous.extend(before.previous);
+        switched.previous.retain(|previous| previous != url);
+    }
+    sei_link::identity::write_private(&shared.path.join(RELAY_ON), &switched, true)
+        .map_err(internal)?;
+    network.changed.send_replace(());
+    Ok(json!({ "relay": url, "previous": switched.previous }))
+}
+
+/// Where this Space is, signed, for devices that could not follow it by themselves.
+pub(super) async fn address(shared: &View) -> Result<Value, SeiError> {
+    let network = &shared.network;
+    if !wanted(shared).await? {
+        return Err(error(
+            ErrorCode::Conflict,
+            "no device is paired; invite one with `sei device pair`",
+        ));
+    }
+    let mut bound = network.bound.subscribe();
+    let _ = bound.wait_for(Option::is_some).await;
+    let host = network.host(&shared.path).await.map_err(internal)?;
+    let address = notice::Address {
+        space_id: shared.store.space_id().await?.to_string(),
+        generation: shared.store.facts()?.generation,
+        at: jiff::Timestamp::now().as_millisecond(),
+        paths: network.paths(shared).await.map_err(internal)?,
+    };
+    if address.paths == Paths::default() {
+        return Err(error(
+            ErrorCode::Conflict,
+            "devices cannot reach this Space now; set `listen` in config.toml or use a relay",
+        ));
+    }
+    let moves = crate::transfer::moves(&shared.path)?;
+    let notice = notice::Notice::new(moves, &address, &host.signing).map_err(internal)?;
+    let link = notice::encode(notice::LINK, &notice).map_err(internal)?;
+    Ok(json!({ "link": link, "paths": address.paths }))
+}
+
+/// Wait at the relay for devices, and meet each of them there.
+async fn through_relay(
+    shared: Arc<Shared>,
+    url: String,
+    known: Arc<tokio::sync::Semaphore>,
+    busy: Arc<()>,
+) {
     let mut wait = Duration::from_millis(250);
     let mut said = false;
     loop {
         let since = Instant::now();
-        let end = at_relay(&shared, url, &known, &busy).await;
+        let end = at_relay(&shared, &url, &known, &busy).await;
         if since.elapsed() > Duration::from_secs(60) {
             (wait, said) = (Duration::from_millis(250), false);
         }
@@ -339,7 +466,12 @@ async fn let_in<S: tokio::io::AsyncRead + AsyncWrite + Unpin>(
     if shared.network.admitted.send((ours, id)).is_err() {
         return Ok(());
     }
-    wire.carry(theirs, revoked(shared, key, changed)).await
+    let ended = wire.carry(theirs, revoked(shared, key, changed)).await;
+    // It was told of the present relay, so an earlier one may have served its purpose.
+    if (shared.network.relay_on(shared)).is_some_and(|relay| !relay.previous.is_empty()) {
+        shared.network.changed.send_replace(());
+    }
+    ended
 }
 
 async fn device(shared: &Shared, key: &PublicKey) -> Result<Option<PairedDevice>, LinkError> {
@@ -456,7 +588,9 @@ pub(super) async fn invite(shared: &Shared, params: &Value) -> Result<Value, Sei
                 "this Space is offline, so it uses no relay",
             ));
         }
-        std::fs::write(&marker, []).map_err(internal)?;
+        if !marker.exists() {
+            std::fs::write(&marker, []).map_err(internal)?;
+        }
     }
     let (id, token) = (random()?, random()?);
     let open = Open {
@@ -583,5 +717,16 @@ pub(super) async fn greeting(shared: &Shared, id: DeviceId) -> Result<Value, Sei
     let devices = shared.store.devices().await?;
     let device = devices.into_iter().find(|device| device.id == id);
     let paths = shared.network.paths(shared).await.map_err(internal)?;
-    Ok(json!({ "device": device, "space_id": shared.store.space_id().await?, "paths": paths }))
+    let host = shared.network.host(&shared.path).await.map_err(internal)?;
+    let mut greeting = json!({
+        "device": device,
+        "space_id": shared.store.space_id().await?,
+        "generation": shared.store.facts()?.generation,
+        "signing": host.keys().signing,
+        "paths": paths,
+    });
+    if let Some(Held::Moved(handoff)) = &shared.held {
+        greeting["moved"] = json!(handoff);
+    }
+    Ok(greeting)
 }

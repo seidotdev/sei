@@ -641,6 +641,16 @@ impl Checkpoints {
             Refs::Git { repos } => {
                 let (repos, base) = (repos.clone(), base.clone());
                 blocking(move || {
+                    // Such as after the Space moved without its folders. Nothing is written then.
+                    let here = |snap: &&disk::GitSnapshot| {
+                        disk::present(Path::new(&snap.repo_path), &snap.commit)
+                    };
+                    if let Some(lost) = repos.iter().find(|snap| !here(snap)) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("{}: snapshot {} is not there", lost.repo_path, lost.commit),
+                        ));
+                    }
                     let mut made: Vec<(PathBuf, PathBuf)> = Vec::new();
                     for (i, snap) in repos.iter().enumerate() {
                         let name = Path::new(&snap.repo_path).file_name().map_or_else(

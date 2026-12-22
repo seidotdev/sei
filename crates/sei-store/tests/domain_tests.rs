@@ -3595,7 +3595,17 @@ mod purge {
         }
         fs::copy(&before, space.join("sei.db")).unwrap();
         assert!(contains(&space.join("sei.db"), MARKER));
+        // As if the file had been copied by hand, so that it does not say it is a copy.
+        let unmark = "UPDATE space_state SET transfer_state='normal'";
+        assert_eq!(
+            Connection::open(space.join("sei.db"))
+                .unwrap()
+                .execute(unmark, [])
+                .unwrap(),
+            1
+        );
         let pool = StorePool::open(&space).unwrap();
+        assert!(pool.frozen().unwrap());
         let db = Connection::open(space.join("sei.db")).unwrap();
         assert_eq!(payload(&db, id), (254, "{}".into()));
         assert_eq!(

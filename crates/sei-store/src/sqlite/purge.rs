@@ -379,8 +379,11 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
-fn manifest_dir(home: &Path, create: bool) -> Result<Option<PathBuf>> {
-    let dir = home.join("purge");
+const PURGE: &str = "purge";
+
+/// A directory of the Space with records that never change once they are there.
+pub(super) fn record_dir(home: &Path, name: &str, create: bool) -> Result<Option<PathBuf>> {
+    let dir = home.join(name);
     if create {
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -405,7 +408,7 @@ fn file_name(order: u64) -> String {
     format!("{order:020}.json")
 }
 
-enum Published {
+pub(super) enum Published {
     Yes,
     /// Nothing durable exists. The request was not accepted.
     No(StoreError),
@@ -414,13 +417,17 @@ enum Published {
 }
 
 fn publish(home: &Path, manifest: &Manifest) -> Published {
-    let dir = match manifest_dir(home, true) {
-        Ok(Some(dir)) => dir,
-        Ok(None) => return Published::No(StoreError::Reconcile),
-        Err(e) => return Published::No(e),
-    };
-    let target = dir.join(file_name(manifest.order));
-    let tmp = dir.join(format!("{:020}.tmp", manifest.order));
+    let record = record_dir(home, PURGE, true)
+        .and_then(|dir| Ok((dir.ok_or(StoreError::Reconcile)?, manifest.encode()?)));
+    match record {
+        Ok((dir, bytes)) => publish_record(&dir, &file_name(manifest.order), &bytes),
+        Err(e) => Published::No(e),
+    }
+}
+
+pub(super) fn publish_record(dir: &Path, name: &str, bytes: &[u8]) -> Published {
+    let target = dir.join(name);
+    let tmp = target.with_extension("tmp");
     let staged = (|| -> Result<()> {
         let _ = fs::remove_file(&tmp);
         let mut options = File::options();
@@ -431,7 +438,7 @@ fn publish(home: &Path, manifest: &Manifest) -> Published {
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = options.open(&tmp)?;
-        file.write_all(&manifest.encode()?)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
     })();
@@ -447,10 +454,10 @@ fn publish(home: &Path, manifest: &Manifest) -> Published {
         Err(e) if e.kind() != ErrorKind::AlreadyExists && !target.exists() => {
             return Published::No(e.into());
         }
-        Err(_) if manifest.encode().ok() == fs::read(&target).ok() => {}
+        Err(_) if fs::read(&target).is_ok_and(|there| there == bytes) => {}
         Err(_) => return Published::Unknown,
     }
-    match File::open(&dir).and_then(|d| d.sync_all()) {
+    match File::open(dir).and_then(|d| d.sync_all()) {
         Ok(()) => Published::Yes,
         Err(_) => Published::Unknown,
     }
@@ -711,7 +718,7 @@ impl StorePool {
 pub(super) fn recover(pool: &StorePool) -> Result<()> {
     let home = pool.path.parent().unwrap().to_owned();
     let mut manifests = Vec::new();
-    if let Some(dir) = manifest_dir(&home, false)? {
+    if let Some(dir) = record_dir(&home, PURGE, false)? {
         let mut names = Vec::new();
         for entry in fs::read_dir(&dir)? {
             let name = entry?
@@ -780,6 +787,9 @@ pub(super) fn recover(pool: &StorePool) -> Result<()> {
                         (&order, &manifest.idempotency_key, METHOD, &manifest.scope_sha256),
                     )?;
                     apply(tx, manifest)?;
+                    // Its row is committed before the record is made, so this database is older than
+                    // the record. What else is missing from it cannot be known.
+                    super::transfer::set_frozen(tx, true)?;
                 }
                 Some((found, key, hash, json)) => {
                     if *found != order || *key != manifest.idempotency_key || *hash != manifest.scope_sha256 {

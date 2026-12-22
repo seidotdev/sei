@@ -121,8 +121,12 @@ impl StorePool {
         };
         // Apply durable purge records before any recovery path can read or deliver history.
         super::purge::recover(&pool)?;
-        super::repos::agent::recover_deliveries(&pool)?;
-        super::dispatch::pause_unconfirmed(&pool)?;
+        super::transfer::recover(&pool)?;
+        // A copy shows its queue and its turns as they were.
+        if !pool.frozen()? {
+            super::repos::agent::recover_deliveries(&pool)?;
+            super::dispatch::pause_unconfirmed(&pool)?;
+        }
         // It may hold text that was purged since, so it goes as soon as nobody needs it.
         match fs::remove_file(migrate::kept_copy(&pool.path)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -263,7 +267,8 @@ impl StorePool {
         self.wal_status()
     }
 
-    /// Publish a consistent snapshot without replacing any existing backup.
+    /// Publish a consistent snapshot without replacing any existing backup. It says of itself that
+    /// it is a copy: put in the place of the database, it can be read, but nothing in it goes on.
     pub fn backup(&self, target: &Path) -> Result<()> {
         self.backup_until(
             target,
@@ -298,6 +303,7 @@ impl StorePool {
                 self.writer.maintenance.check_space()
             })
         })?;
+        super::transfer::set_frozen(&Connection::open(tmp.path())?, true)?;
         tmp.as_file().sync_all()?;
         check()?;
         tmp.persist_noclobber(target).map_err(|e| e.error)?;

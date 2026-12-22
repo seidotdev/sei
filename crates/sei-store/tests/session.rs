@@ -874,6 +874,105 @@ mod queue {
     }
 
     #[test]
+    fn an_older_database_put_back_can_be_read_but_goes_on_with_nothing() {
+        use sei_store::DeviceStore;
+        use sei_types::schema::{PairedDevice, RevocationReason};
+        let dir = tempfile::tempdir().unwrap();
+        let space = dir.path().join("space");
+        let (pool, first) = open(&space);
+        end(&pool, &first, Outcome::Succeeded, Some("u1"));
+        let waits = send(&pool, &first, "k", "waits");
+        let device: PairedDevice = serde_json::from_value(json!({
+            "id": "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV", "host_id": block_on(pool.init_space()).unwrap().host_id,
+            "member_id": "owner", "label": "d", "device_kind": "cli", "noise_public_key": "k",
+            "role": "owner", "scopes_json": [], "paired_via": "cli_token", "created_at": "now",
+        }))
+        .unwrap();
+        block_on(pool.pair_device(device.clone())).unwrap();
+        let copy = dir.path().join("copy.db");
+        pool.backup(&copy).unwrap();
+        block_on(pool.revoke_device(device.id, RevocationReason::LostDevice)).unwrap();
+        drop(pool);
+        let put_back = |marked: bool| {
+            for ext in ["db-wal", "db-shm"] {
+                let _ = std::fs::remove_file(space.join("sei").with_extension(ext));
+            }
+            std::fs::copy(&copy, space.join("sei.db")).unwrap();
+            if !marked {
+                let db = Connection::open(space.join("sei.db")).unwrap();
+                db.execute("UPDATE space_state SET transfer_state='normal'", [])
+                    .unwrap();
+            }
+        };
+        let stopped = |space: &std::path::Path| {
+            let pool = StorePool::open(space).unwrap();
+            assert!(pool.frozen().unwrap());
+            // The queue is shown as it was, and nothing in it is sent.
+            assert_eq!(status(&pool, waits), Pending);
+            assert!(block_on(pool.dispatch(waits)).is_err());
+            assert!(block_on(pool.stream_head(first.session_id)).is_ok());
+            block_on(pool.devices()).unwrap()[0].revoked_at.is_some()
+        };
+        // Sei's own copies say what they are. One made by hand is found out by the revocation.
+        put_back(true);
+        assert!(stopped(&space));
+        put_back(false);
+        assert!(stopped(&space));
+        // Without any record there is nothing to tell it by.
+        std::fs::remove_dir_all(space.join("revoked")).unwrap();
+        put_back(false);
+        let pool = StorePool::open(&space).unwrap();
+        assert!(!pool.frozen().unwrap());
+        drop(pool);
+
+        // Another Space's record, or a damaged one, is not worked around.
+        std::fs::create_dir(space.join("revoked")).unwrap();
+        for text in [
+            "{}".to_owned(),
+            json!({ "version": 1, "space_id": "spc_01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+            "device_id": device.id, "reason": "rotated", "revoked_at": "now" })
+            .to_string(),
+        ] {
+            std::fs::write(space.join(format!("revoked/{}.json", device.id)), text).unwrap();
+            assert!(StorePool::open(&space).is_err());
+        }
+    }
+
+    #[test]
+    fn taking_over_leaves_the_former_host_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let space = dir.path().join("space");
+        let (pool, first) = open(&space);
+        assert_eq!(pool.facts().unwrap().running, 1);
+        end(&pool, &first, Outcome::Succeeded, Some("u1"));
+        let waits = send(&pool, &first, "k", "waits");
+        let before = pool.facts().unwrap();
+        assert_eq!((before.running, before.frozen), (0, false));
+        pool.freeze(true).unwrap();
+        assert!(block_on(pool.dispatch(waits)).is_err());
+        pool.take_over().unwrap();
+        let after = pool.facts().unwrap();
+        assert_eq!(after.space_id, before.space_id);
+        assert_eq!(
+            (after.generation, after.frozen),
+            (before.generation + 1, false)
+        );
+        assert_eq!(status(&pool, waits), Paused);
+        let db = Connection::open(space.join("sei.db")).unwrap();
+        let threads: i64 = db
+            .query_row(
+                "SELECT count(*) FROM physical_sessions WHERE status<>'expired'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(threads, 0);
+        // It goes on once its Owner lets it.
+        block_on(pool.resume_queue(first.session_id)).unwrap();
+        assert!(next(&pool, &first).is_some());
+    }
+
+    #[test]
     fn a_recall_racing_the_dispatch_has_one_winner() {
         for _ in 0..20 {
             let dir = tempfile::tempdir().unwrap();

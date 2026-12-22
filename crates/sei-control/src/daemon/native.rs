@@ -49,7 +49,7 @@ fn codex_provider(env: impl Fn(&str) -> Option<String>) -> String {
 pub(super) async fn export(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
     let to = format(params, "to")?;
     let out = absolute(params, "out")?;
-    let session = resolve(shared, params["target"].as_str().unwrap_or_default()).await?;
+    let session = resolve(&shared.store, params["target"].as_str().unwrap_or_default()).await?;
     let workspace = (session.workspace_id).ok_or_else(|| {
         conflict(
             "the Session's workspace is gone, and with it the directory the file would belong to",

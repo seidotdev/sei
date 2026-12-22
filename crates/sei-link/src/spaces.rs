@@ -1,9 +1,10 @@
 //! The Spaces on other machines that this one is paired with, in `$SEI_HOME/spaces.json`. Each
 //! knows this machine by a key of its own, so two of them cannot tell that they share a device.
 use crate::{
-    identity::{self, broken, key},
+    identity::{self, broken, key, route},
     local::{Connection, LinkError},
-    offer::{Offer, Paths},
+    notice::{Handoff, Kind, Notice, Signed},
+    offer::{Offer, Paths, Relay},
     remote::{self, Greeting, Pair, Probe, Standing},
 };
 use data_encoding::BASE64;
@@ -18,15 +19,32 @@ pub const FILE: &str = "spaces.json";
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Known {
     pub name: String,
-    /// What the Space must prove to be. It never changes on what a connection says.
+    /// What the Space must prove to be. Only a statement signed by its host changes it.
     pub key: String,
     device_key: String,
     #[serde(flatten)]
     pub paths: Paths,
+    /// What the Space said of itself over a connection with its key.
+    #[serde(default, flatten)]
+    is: Option<Itself>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Itself {
+    space_id: String,
+    /// The key its host signs with.
+    signing: String,
+    generation: i64,
+    /// When the last signed address was made that was taken over.
+    #[serde(default)]
+    addressed_at: i64,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct File {
+    /// The Space that commands use when none is named; none is the one on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current: Option<String>,
     spaces: Vec<Known>,
 }
 
@@ -38,7 +56,7 @@ fn read(home: &Path) -> io::Result<File> {
 }
 
 /// One change at a time, so that two commands do not lose each other's.
-fn change<T>(home: &Path, f: impl FnOnce(&mut Vec<Known>) -> io::Result<T>) -> io::Result<T> {
+fn change<T>(home: &Path, f: impl FnOnce(&mut File) -> io::Result<T>) -> io::Result<T> {
     let home = crate::local::prepare_home(home)?;
     let lock = fs::OpenOptions::new()
         .create(true)
@@ -47,7 +65,7 @@ fn change<T>(home: &Path, f: impl FnOnce(&mut Vec<Known>) -> io::Result<T>) -> i
         .open(home.join("run/spaces.lock"))?;
     lock.lock()?;
     let mut file = read(&home)?;
-    let done = f(&mut file.spaces)?;
+    let done = f(&mut file)?;
     identity::write_private(&home.join(FILE), &file, true)?;
     Ok(done)
 }
@@ -68,9 +86,46 @@ fn find(home: &Path, name: &str) -> io::Result<Known> {
 /// Forget a Space here. It goes on knowing this device until that is revoked there.
 pub fn remove(home: &Path, name: &str) -> io::Result<()> {
     find(home, name)?;
-    change(home, |spaces| {
-        spaces.retain(|known| known.name != name);
+    change(home, |file| {
+        file.spaces.retain(|known| known.name != name);
+        file.current.take_if(|current| current == name);
         Ok(())
+    })
+}
+
+/// The Space that commands use when none is named, if it is another machine's.
+pub fn current(home: &Path) -> io::Result<Option<String>> {
+    Ok(read(home)?.current)
+}
+
+/// Use a Space from now on. `local` is the one on this machine.
+pub fn switch(home: &Path, name: &str) -> io::Result<()> {
+    let current = match name {
+        "local" => None,
+        name => Some(find(home, name)?.name),
+    };
+    change(home, |file| {
+        file.current = current;
+        Ok(())
+    })
+}
+
+/// Take over where a paired Space says it is now. Gives the name it has here.
+pub fn follow(home: &Path, notice: &Notice) -> io::Result<String> {
+    change(home, |file| {
+        let mut why = broken("this machine is not paired with that Space");
+        for known in &mut file.spaces {
+            match known.follow(notice) {
+                Ok(moved) => {
+                    *known = moved;
+                    return Ok(known.name.clone());
+                }
+                // The others are not that Space at all.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => why = e,
+                Err(_) => {}
+            }
+        }
+        Err(why)
     })
 }
 
@@ -80,6 +135,63 @@ impl Known {
             Identity::from_private(&key(&self.device_key)?),
             key(&self.key)?,
         ))
+    }
+
+    /// This Space at the host its present one handed it to.
+    fn moved(&self, handoff: &Signed) -> io::Result<Self> {
+        let is = (self.is.as_ref()).ok_or_else(|| broken("that Space was never reached"))?;
+        let handoff = Handoff::open(handoff, &is.signing)?;
+        let to = (handoff.to)
+            .filter(|_| handoff.kind == Kind::Move && handoff.space_id == is.space_id)
+            .filter(|_| handoff.generation >= is.generation)
+            .ok_or_else(|| broken("that does not say where the Space went"))?;
+        let relay = self.paths.relay.as_ref().map(|relay| Relay {
+            url: relay.url.clone(),
+            route: key(&to.keys.signing)
+                .map(|key| route(&key))
+                .unwrap_or_default(),
+        });
+        Ok(Self {
+            key: to.keys.noise,
+            // Until the new host says more, only the relay may know it.
+            paths: Paths {
+                direct: Vec::new(),
+                relay,
+            },
+            is: Some(Itself {
+                space_id: is.space_id.clone(),
+                signing: to.keys.signing,
+                generation: handoff.generation + 1,
+                addressed_at: 0,
+            }),
+            ..self.clone()
+        })
+    }
+
+    fn follow(&self, notice: &Notice) -> io::Result<Self> {
+        let mut found = self.clone();
+        for handoff in &notice.moves {
+            // Those from before the host that is known here say nothing new.
+            if let Ok(moved) = found.moved(handoff) {
+                found = moved;
+            }
+        }
+        let is = (found.is.as_mut()).ok_or_else(|| broken("that Space was never reached"))?;
+        let address = notice.address(&is.signing)?;
+        if address.space_id != is.space_id {
+            return Err(broken("that is another Space"));
+        }
+        if (address.generation, address.at) <= (is.generation, is.addressed_at)
+            || address.generation < is.generation
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "this machine already knows a newer address of that Space",
+            ));
+        }
+        (is.generation, is.addressed_at) = (address.generation, address.at);
+        found.paths = address.paths;
+        Ok(found)
     }
 
     /// Try every way to the Space, and say how each one went.
@@ -116,17 +228,19 @@ pub async fn pair(
         key: offer.key.clone(),
         device_key: BASE64.encode(&*me.private()),
         paths: offer.paths.clone(),
+        is: None,
     };
     known.keys()?;
     // Kept before anything is sent: the Space may let this key in although its answer is lost.
-    change(home, |spaces| {
-        if name == "local" || name.is_empty() || spaces.iter().any(|known| known.name == name) {
+    change(home, |file| {
+        let taken = || file.spaces.iter().any(|known| known.name == name);
+        if name == "local" || name.is_empty() || taken() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("the name {name:?} is taken; choose another one with --name"),
             ));
         }
-        spaces.push(known.clone());
+        file.spaces.push(known.clone());
         Ok(())
     })?;
     let paired = enrol(&known, offer, label, kind).await;
@@ -164,9 +278,53 @@ async fn enrol(
     }
 }
 
-/// Connect to the Space called `name`, as its device.
+/// Connect to the Space called `name`, as its device. It is followed to where it moved.
 pub async fn connect(home: &Path, name: &str) -> Result<Connection, LinkError> {
-    let known = find(home, name)?;
+    // More moves than that were not made while a device was away.
+    for _ in 0..8 {
+        let known = find(home, name)?;
+        let connection = reach(&known).await?;
+        let is = &connection.ready;
+        let mut now = known.clone();
+        // Only the Space itself says this: it was sealed.
+        if let Ok(paths) = serde_json::from_value(is["paths"].clone()) {
+            now.paths = paths;
+        }
+        if let Ok(itself) = serde_json::from_value::<Itself>(is.clone()) {
+            let addressed_at = known.is.as_ref().map_or(0, |is| is.addressed_at);
+            now.is = Some(Itself {
+                addressed_at,
+                ..itself
+            });
+        }
+        let moved = serde_json::from_value(is["moved"].clone()).ok();
+        if let Some(handoff) = &moved {
+            now = now.moved(handoff)?;
+        }
+        if (&now.key, &now.paths, &now.is) != (&known.key, &known.paths, &known.is) {
+            change(home, |file| {
+                let found = (file.spaces.iter_mut()).find(|k| k.name == name && k.key == known.key);
+                if let Some(found) = found {
+                    *found = now;
+                }
+                Ok(())
+            })?;
+        }
+        if moved.is_none() {
+            return Ok(connection);
+        }
+    }
+    Err(LinkError::Unreachable("it moves around".into()))
+}
+
+async fn reach(known: &Known) -> Result<Connection, LinkError> {
+    if known.paths == Paths::default() {
+        return Err(LinkError::Unreachable(
+            "that Space moved to another machine. Run `sei space link` there, and `sei space add` \
+             with that link here"
+                .into(),
+        ));
+    }
     let (wire, standing, path) = known.dial(&Greeting::default()).await?.made?;
     if standing != Standing::Paired {
         return Err(LinkError::Unreachable("it only offers to pair".into()));
@@ -174,18 +332,6 @@ pub async fn connect(home: &Path, name: &str) -> Result<Connection, LinkError> {
     let (ours, theirs) = tokio::net::UnixStream::pair()?;
     tokio::spawn(wire.carry(theirs, std::future::pending()));
     let mut connection = Connection::greet(ours).await?;
-    // It says where else it can be reached now. Only the Space itself can: this was sealed.
-    if let Ok(paths) = serde_json::from_value::<Paths>(connection.ready["paths"].clone())
-        && paths != known.paths
-    {
-        change(home, |spaces| {
-            let found = (spaces.iter_mut()).find(|k| k.name == name && k.key == known.key);
-            if let Some(found) = found {
-                found.paths = paths;
-            }
-            Ok(())
-        })?;
-    }
     connection.ready["path"] = serde_json::to_value(path).map_err(io::Error::from)?;
     Ok(connection)
 }

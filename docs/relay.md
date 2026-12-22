@@ -110,7 +110,7 @@ This only says which relay to use. `sei device pair --relay` is what switches it
 
 `sei device pair --relay` puts the address for devices into the link, so they need no configuration of their own.
 
-### Switching Relays Without Re-Pairing (planned)
+### Switching Relays Without Re-Pairing
 
 Your Space's identity is tied to its keys, not to a relay address. To move to a different relay, run:
 
@@ -118,7 +118,9 @@ Your Space's identity is tied to its keys, not to a relay address. To move to a 
 sei space set-relay wss://relay.example.com
 ```
 
-Sei sends a signed update to every paired device, and they all reconnect through the new relay. You do not need to pair any device again.
+Sei first checks that the new relay answers. It then waits at both relays, and each paired device learns the new one the next time it connects. The earlier relay is left once every device has been there.
+
+If the earlier relay is gone already, run `sei space link` on the Space's machine and `sei space add <link>` on the device. The link is signed by the Space and gives no access by itself.
 
 ---
 

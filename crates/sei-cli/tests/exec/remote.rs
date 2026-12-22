@@ -4,7 +4,7 @@ use sei_link::{local::LinkError, offer::Offer};
 use sei_types::error::ErrorCode;
 
 /// A relay in this process, for the rest of the test run.
-fn relay() -> String {
+pub fn relay() -> String {
     let (told, at) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -20,7 +20,7 @@ fn relay() -> String {
     format!("ws://{}", at.recv().unwrap())
 }
 
-fn configure(dir: &Path, relay: Option<&str>) {
+pub fn configure(dir: &Path, relay: Option<&str>) {
     let relay = relay.map_or(String::new(), |url| {
         format!("[relay]\nendpoint = \"{url}\"\n")
     });
@@ -28,7 +28,7 @@ fn configure(dir: &Path, relay: Option<&str>) {
     fs::write(dir.join("space/config.toml"), config).unwrap();
 }
 
-fn run(dir: &Path, args: &[&str]) -> (i32, String, String) {
+pub fn run(dir: &Path, args: &[&str]) -> (i32, String, String) {
     let out = sei(dir, "hang", args);
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
     (
@@ -46,7 +46,7 @@ fn invite(dir: &Path, more: &[&str]) -> String {
 }
 
 /// Another machine, paired with the Space in `dir` as `work`, and its device ID there.
-fn paired(dir: &Path, label: &str, more: &[&str]) -> (tempfile::TempDir, String) {
+pub fn paired(dir: &Path, label: &str, more: &[&str]) -> (tempfile::TempDir, String) {
     let device = tempfile::tempdir().unwrap();
     let link = invite(dir, more);
     let add = ["space", "add", &link, "--name", "work", "--label", label];
@@ -66,7 +66,7 @@ fn devices(dir: &Path) -> Vec<serde_json::Value> {
 }
 
 /// `args` for the paired Space.
-fn there(device: &Path, args: &[&str]) -> (i32, String, String) {
+pub fn there(device: &Path, args: &[&str]) -> (i32, String, String) {
     run(device, &[&["--host", "work"], args].concat())
 }
 

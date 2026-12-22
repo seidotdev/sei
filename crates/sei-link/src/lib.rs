@@ -4,6 +4,7 @@ pub mod frame;
 pub mod identity;
 pub mod live;
 pub mod local;
+pub mod notice;
 pub mod offer;
 pub mod remote;
 pub mod spaces;

@@ -49,17 +49,17 @@ Independently shared results, provider transcripts, and backups or exports you m
 
 #### Restoring or copying a Space
 
-These recovery options are planned. A backup can pass verification and still predate a payment, a message or a revoked permission. Keep the original files until you know which recovery path is available.
+A backup can be whole and still be older than a payment, a message or a revoked permission. So Sei treats every copy as read-only, and only lets a Space go on where it can show that nothing is missing. The [commands](../cli/commands.md#moving-copying-and-recovering-a-space) follow three ways:
 
-You can purge content and revoke access on the host while offline. Neither action needs a second device. If the entire disk silently rolls back, including the records of those actions, Sei may be unable to detect it. A phone that saw a later change can reveal a stale copy. Matching records alone cannot prove that nothing changed afterward.
+- **Move** when the original machine is available. It stops the Space there before anything is copied and names the one directory that may go on. If the file or an answer is lost, the Space stays stopped until the other machine has it, or has given it up. Paired devices follow the signed handoff and need no new pairing. Inputs that waited are paused, and vendor conversations are rebuilt from Sei's history.
+- **Recover** when you no longer trust the Space's keys, or another machine may have had them. It needs the recovery code you made earlier, your confirmation that no other machine still runs the Space, and the Space's own directory in its last state. Sei makes new keys and ends every pairing. A copy is refused, because it cannot show which requests, spending or deliveries came after it.
+- **Clone** to read a Space's history in a new Space. It cannot be merged into an existing one. Credentials, approvals, scheduled work and queued messages stay behind. A message that waited when the copy was made may have been sent since, so check there first. Sei will not send it again.
 
-When you import a backup, Sei checks it in isolation. It must verify that the purge and revocation records are complete and current, then apply them before opening the history. If that check fails, the copy stays isolated. You can still start an empty Space.
+A backup is opened as a clone. Sei first adds what was purged and revoked since, from the directory it was made from. If that directory is gone, or older than the backup, nothing in the backup is shown. You can still start an empty Space.
 
-- **Move** when the original host is available. It stops accepting changes and authorizes the destination. Devices can stay paired after they verify the handoff.
-- **Recover** to keep the original Space only when the previous host can no longer write, you have independent recovery authorization and all records through the last committed change are accounted for. Confirm the takeover to rotate keys. A backup alone cannot establish that no requests, spending or deliveries are missing.
-- **Clone** to read verified history in a new Space. You cannot merge it into an existing Space. Old credentials, approvals, scheduled work and queued messages stay inactive. A message shown as pending at backup time might already have reached its destination. Check there before taking any further action. Sei will not resend it.
+You can purge content and revoke access on the host while offline. Neither action needs a second device. Sei keeps records of both outside the database, so an older database that is put back is noticed: the records are applied again, and the Space can only be read. If the entire disk silently rolls back, including those records, Sei may be unable to detect it.
 
-In a clone, select the material you need to create a new draft task. Old runs cannot be retried or restarted. Review the draft and its permissions separately. You can purge local history even though it is read-only. Once you confirm a copy, purging either Space does not erase the other copy.
+Nothing in a clone can be continued or retried. Purging either Space does not erase the other copy.
 
 ### 3. Progressive Sandbox Isolation
 Sei matches execution isolation to the trust level of each workload:

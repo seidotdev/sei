@@ -22,3 +22,9 @@ unsafe_code = "forbid"
 # Measure the bundled SQLite as shipped, so storage gates hold in every test run.
 [profile.dev.package.libsqlite3-sys]
 opt-level = 3
+
+# A passphrase costs the same to try in every build, so it must not take minutes in tests.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

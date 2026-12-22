@@ -42,7 +42,8 @@ pub(super) async fn pump_all(shared: &Arc<Shared>) {
 async fn advance(shared: &Arc<Shared>, session: AgentId) -> Result<(), SeiError> {
     loop {
         // A turn in flight calls this again when it has ended.
-        if shared.life.lock().unwrap().phase != Phase::Serving
+        if shared.held.is_some()
+            || shared.life.lock().unwrap().phase != Phase::Serving
             || shared.live.lock().unwrap().contains_key(&session)
         {
             return Ok(());
@@ -91,7 +92,7 @@ async fn advance(shared: &Arc<Shared>, session: AgentId) -> Result<(), SeiError>
 
 /// Whether a queued input could run now, with nobody at a terminal.
 async fn ready(shared: &Shared, session: AgentId, entry: &QueueEntry) -> Result<Ready, SeiError> {
-    let summary = resolve(shared, &session.to_string()).await?;
+    let summary = resolve(&shared.store, &session.to_string()).await?;
     let params = json!({ "pass_env": entry.pass_env, "background": true });
     continuation(shared, summary, entry.choice.clone(), &params).await
 }
@@ -118,7 +119,7 @@ pub(super) async fn send(
         return Err(invalid("only guidance is for one turn"));
     }
     let content = params["content"].as_str().unwrap_or_default().trim();
-    let summary = resolve(shared, params["target"].as_str().unwrap_or_default()).await?;
+    let summary = resolve(&shared.store, params["target"].as_str().unwrap_or_default()).await?;
     let session = summary.session_id;
     let harness = summary.provider.clone();
     let mut asked = params.clone();
@@ -260,7 +261,7 @@ pub(super) async fn reorder(shared: &View, params: &Value) -> Result<Value, SeiE
 /// Give an input that still waits to the running turn. If that cannot be done it goes on waiting.
 pub(super) async fn steer(shared: &View, params: &Value) -> Result<Value, SeiError> {
     let entry = item(shared, params, None).await?;
-    let session = resolve(shared, &entry.session_id.to_string()).await?;
+    let session = resolve(&shared.store, &entry.session_id.to_string()).await?;
     if session.provider != "codex" {
         return Err(error(
             ErrorCode::Conflict,
@@ -325,7 +326,7 @@ pub(super) async fn resume(shared: &View, params: &Value) -> Result<Value, SeiEr
 
 async fn session(shared: &Shared, params: &Value) -> Result<AgentId, SeiError> {
     let target = params["target"].as_str().unwrap_or_default();
-    Ok(resolve(shared, target).await?.session_id)
+    Ok(resolve(&shared.store, target).await?.session_id)
 }
 
 fn turn_id(params: &Value) -> Result<Option<PhysicalSessionId>, SeiError> {

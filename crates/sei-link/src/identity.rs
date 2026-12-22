@@ -66,7 +66,7 @@ pub fn key(text: &str) -> io::Result<[u8; KEY_LEN]> {
 }
 
 /// Refuses a link, and a file that anybody else can read or that is somebody else's.
-pub(crate) fn read_private<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
+pub fn read_private<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
     let mut file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits() | nix::fcntl::OFlag::O_NONBLOCK.bits())
@@ -89,7 +89,7 @@ pub(crate) fn read_private<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
 }
 
 /// Complete under its name or not there at all. Without `replace`, an existing file stays.
-pub(crate) fn write_private(path: &Path, value: &impl Serialize, replace: bool) -> io::Result<()> {
+pub fn write_private(path: &Path, value: &impl Serialize, replace: bool) -> io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", ulid::Ulid::generate()));
     let written = (|| {
         let mut file = fs::OpenOptions::new()

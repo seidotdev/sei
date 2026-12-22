@@ -25,7 +25,7 @@ pub(super) async fn fork(
     let at_seq = params["at_seq"]
         .as_i64()
         .ok_or_else(|| invalid("at_seq is required"))?;
-    let session_id = resolve(shared, params["target"].as_str().unwrap_or_default())
+    let session_id = resolve(&shared.store, params["target"].as_str().unwrap_or_default())
         .await?
         .session_id;
     let mut request = SessionFork {
@@ -44,7 +44,7 @@ pub(super) async fn fork(
         let cut = (shared.store.preview_cut(session_id, CutPoint::At(at_seq))).await?;
         let snapshot = cut.checkpoint_id.ok_or_else(|| conflict(NO_CODE))?;
         let (commit, head) = shared.checkpoints.commit_of(snapshot).await?;
-        let project = resolve(shared, &session_id.to_string())
+        let project = resolve(&shared.store, &session_id.to_string())
             .await?
             .project_id
             .ok_or_else(|| conflict("the Session's project is gone"))?;
@@ -82,7 +82,7 @@ pub(super) async fn rewind(
     key: Option<String>,
 ) -> Result<Value, SeiError> {
     let invalid = |message| error(ErrorCode::InvalidParams, message);
-    let session = resolve(shared, params["target"].as_str().unwrap_or_default())
+    let session = resolve(&shared.store, params["target"].as_str().unwrap_or_default())
         .await?
         .session_id;
     let point = match params["at_seq"].as_i64() {

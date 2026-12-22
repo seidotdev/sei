@@ -100,6 +100,9 @@ enum Command_ {
     Agents {
         #[arg(long)]
         json: bool,
+        /// List the history copied here from other Spaces instead, as it was then.
+        #[arg(long)]
+        copied: bool,
     },
     /// Follow a Session's history and live output until its turn settles. Leaving with
     /// Ctrl+C detaches; the turn goes on.
@@ -539,7 +542,9 @@ fn main() -> ExitCode {
             eprintln!("error: no home directory; set SEI_HOME or pass --home");
             return ExitCode::from(2);
         };
-        remote::choose(request.host.clone());
+        if let Err(e) = remote::choose(&home, request.host.clone()) {
+            return finish(Err((1, e.to_string())));
+        }
         let runtime = tokio::runtime::Runtime::new().expect("start the async runtime");
         return finish(runtime.block_on(request::run(&home, request)));
     }
@@ -557,7 +562,6 @@ fn main() -> ExitCode {
         eprintln!("error: no command given; see `sei --help`");
         return ExitCode::from(2);
     };
-    remote::choose(cli.host);
     let home = match space_home(cli.home) {
         Some(home) => home,
         None => {
@@ -565,6 +569,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Err(e) = remote::choose(&home, cli.host) {
+        return finish(Err((1, e.to_string())));
+    }
     let runtime = tokio::runtime::Runtime::new().expect("start the async runtime");
     let result = runtime.block_on(async {
         let action = match command {
@@ -576,7 +583,9 @@ fn main() -> ExitCode {
             Command_::Daemon { .. } if remote::chosen().is_some() => {
                 return Err((
                     2,
-                    "a service is started, stopped and upgraded on its own machine".into(),
+                    "a service is started, stopped and upgraded on its own machine; for the one here, \
+                     add `--host local`"
+                        .into(),
                 ));
             }
             Command_::Daemon { action } => action,
@@ -625,7 +634,7 @@ fn main() -> ExitCode {
                     "repair_attempts": verify.repair_attempts });
                 return exec(&home, params).await;
             }
-            Command_::Agents { json } => return agents(&home, json).await,
+            Command_::Agents { json, copied } => return agents(&home, json, copied).await,
             Command_::Usage {
                 agent,
                 provider,
@@ -840,10 +849,14 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
     }
 }
 
-async fn agents(home: &Path, as_json: bool) -> Result<(), (u8, String)> {
+async fn agents(home: &Path, as_json: bool, copied: bool) -> Result<(), (u8, String)> {
+    if copied && remote::chosen().is_some() {
+        let why = "copied history is only read on the machine it was copied to";
+        return Err((2, why.into()));
+    }
     let mut connection = open(home).await.map_err(fail)?;
     let sessions = connection
-        .call("session.list", json!({}))
+        .call("session.list", json!({ "copied": copied }))
         .await
         .map_err(fail)?;
     if as_json {
@@ -1509,6 +1522,14 @@ async fn foreground(
                 .into(),
         ));
     }
+    // A daemon that paired devices need stays up by design, so there is no exit to wait for. A CI
+    // job still has to see it gone.
+    if !ci && connection.launched.is_some() {
+        let status = connection.call("daemon.status", json!({})).await;
+        if status.map_err(fail)?["remote"] == true {
+            connection.launched = None;
+        }
+    }
     let interrupted = async {
         use tokio::signal::unix::{SignalKind, signal};
         let (Ok(mut int), Ok(mut term)) = (
@@ -1625,7 +1646,7 @@ fn launch_with(home: &Path, args: &[&str]) -> Result<Child, LinkError> {
     let mut child = Command::new(std::env::current_exe()?)
         .arg("--home")
         .arg(home)
-        .args(["daemon", "run", "--env-stdin"])
+        .args(["daemon", "run", "--env-stdin", "--host", "local"])
         .args(args)
         .env_clear()
         .envs(sei_worker::process::base_env())

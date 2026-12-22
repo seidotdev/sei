@@ -34,13 +34,14 @@ sei --home ~/.sei-work daemon status
 | `sei device pair [--relay] [--scope <id>,...] [--label <name>] [--json]` | Invite one device: prints a link, and a QR code in a terminal. It works once, for 5 minutes, and is gone after five wrong tokens. Whoever has it gets access, so do not post it anywhere. `--relay` also makes this Space reachable through the [relay](../relay.md) from now on. `--scope` gives access to only the projects and Sessions with these full IDs; such a device can read, stop, take inputs back, fork and rewind there, but cannot have anything run. Runs only on the Space's own machine. Only your own devices can be paired; another `--preset` than `owner` is refused |
 | `sei device list [--json]` | List paired devices, also the revoked ones, and when and how each was last connected |
 | `sei device revoke <dev-id> [--reason lost_device\|manual_revoke\|rotated]` | End a device's access. It is disconnected within a second and cannot come back. Turns that run go on; its inputs that still wait are paused, and are never sent |
-| `sei space add <link> --name <name> [--label <name>]` | On the other machine: accept the invitation and keep that Space as `<name>` |
+| `sei space add <link> [--name <name>] [--label <name>]` | On the other machine: accept the invitation and keep that Space as `<name>`. A link from `sei space link` gives a Space that is paired already its new address |
 | `sei space list` | List the Spaces this machine is paired with, and their addresses |
 | `sei space remove <name>` | Forget a paired Space on this machine. Revoke this device there as well |
 | `sei host ping <name>` | Try each way to a paired Space, in order, and say how each went: out of reach, not the same Space, or connected |
 | `sei --host <name> <command>` | Run a command on a paired Space. Exits with `3` for what this device was not given, or what is only done on that machine |
-| `sei space switch <name>` (planned) | Switch active Space in the CLI |
-| `sei space set-relay <url>` (planned) | Move a Space to another relay; paired devices reconnect without re-pairing |
+| `sei space switch <name>` | Use that paired Space for every command without `--host`. `sei space switch local` goes back to the one on this machine |
+| `sei space set-relay <url>` | Reach this Space through another relay from now on. Nothing changes if that relay does not answer. The Space also waits at the earlier relay until each paired device has been there once and learned the new one |
+| `sei space link` | Print where this Space is now, signed, for a paired device that lost it. The link gives no access, so it can be sent any way |
 
 A paired device can read and search Sessions, follow them, stop them, take waiting inputs back, fork a conversation and rewind. With access to the whole Space it can also send inputs, steer, reorder and release the queue, switch harness, list and revoke devices, see the daemon's status, and install or update coding CLIs. Everything that uses folders, repository hooks or credentials of the Space's machine is done there: adding projects, creating workspaces, `sei exec`, `--pass-env`, export and import, pairing, and starting or stopping the daemon.
 
@@ -51,14 +52,32 @@ listen = "0.0.0.0:7345"     # every private address of this machine; public ones
 host_names = ["desk.local"] # names, besides addresses, that devices may use for it
 ```
 
-### Backups and recovery (planned)
+### Moving, copying and recovering a Space
+
+Run these on the machine itself, with the Space stopped (`sei daemon stop`). Paired devices cannot run them. Which one to use is explained in [Restoring or copying a Space](../guide/security.md#restoring-or-copying-a-space).
+
+| Command | Description |
+|---|---|
+| `sei --home <empty-dir> space receive [--cancel]` | On the machine a Space goes to: print a text that names this directory. Nothing starts there until the Space has arrived. `--cancel` gives up and prints a text with which the Space goes on where it was |
+| `sei space export <file> --move-to <text>` | Stop this Space here and write it to an encrypted file that only that directory can open. Compare the number both machines show. If the file is lost, run it again with another file name |
+| `sei space export <file> --clone-to <text>` | Write a copy of the history only. This Space goes on |
+| `sei space export <file>` | Write a backup. The file alone never lets anybody go on with the Space |
+| `sei space import <file> [--records <dir>]` | Open the file. It is checked as a whole before anything in it can be seen. After a move it prints a text for the machine the Space came from; run it again to see that text again. A backup also needs `--records` |
+| `sei space complete <text>` | On the machine the Space left: end the move with the text from the other one |
+| `sei space recovery-code` | Print a new recovery code, once. Earlier ones end. Keep it away from this machine |
+| `sei space recover --old-host-is-off` | Go on under new keys, with the recovery code. Every device has to be paired again |
+| `sei agents --copied [--json]` | List the Sessions in copied history. `sei logs` and `sei diary read` read them by their full IDs |
+
+`export`, `import` and `recover` ask for the passphrase or code, or read it from the first line of stdin. A Space that left, and a copy, can still be read, and devices can still be revoked there. Everything else exits with `5`.
+
+A file holds the history with its attachments, and the records of what was purged and revoked. It does not hold keys, credentials, `config.toml`, approvals of repository files, or the folders of projects and workspaces. Put those folders at the same paths on the new machine. Until they are there, their Sessions can be read but not continued, and snapshots cannot be restored.
+
+#### Planned
 
 | Command | Purpose |
 |---|---|
 | `sei daemon db backup <path>` | Save a snapshot using the running daemon. Keep the referenced files with the backup. |
 | `sei daemon db verify` | Check database integrity and sample stored content. A pass does not establish that the copy contains the latest changes. |
-| `sei space export <file>` | Save an encrypted copy. Possession of the file does not authorize a takeover. |
-| `sei space import <file>` | Stage a copy in isolation. Check which [recovery options](../guide/security.md#restoring-or-copying-a-space) are available before proceeding. |
 
 ## Projects
 

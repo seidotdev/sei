@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-nix = { version = "0.31", features = ["hostname", "process"] }
+nix = { version = "0.31", features = ["hostname", "process", "term"] }
 qrcode = { version = "0.14", default-features = false }
 sei-control = { path = "../sei-control" }
 sei-link = { path = "../sei-link" }
