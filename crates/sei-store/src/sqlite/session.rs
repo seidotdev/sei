@@ -24,7 +24,7 @@ const METHOD: &str = "session.exec";
 const RESUME: &str = "session.resume";
 const SWITCH: &str = "session.switch";
 
-fn caller_key(tx: &Transaction<'_>, caller: &StoreCaller) -> Result<String> {
+pub(super) fn caller_key(tx: &Transaction<'_>, caller: &StoreCaller) -> Result<String> {
     Ok(match caller {
         StoreCaller::Host => "host".to_owned(),
         StoreCaller::Device { id, member_id } => {
@@ -325,8 +325,9 @@ pub(super) fn reopen(
         Some(choice) => choice.clone(),
         None => handoff::choice(tx, &session.to_string())?,
     };
-    // An idle Session whose latest vendor session closed with a thread continues it. Any other
-    // Session at rest needs a new one, and only when that was asked for.
+    // An idle Session whose latest vendor session closed with a thread continues it. One without
+    // any, after a fork, a rewind or a purge, starts one: that was the point. Any other Session
+    // at rest needs a new one, and only when that was asked for.
     // On another harness or model its thread does not matter, only that its last turn did end.
     type Last = (
         String,
@@ -335,24 +336,27 @@ pub(super) fn reopen(
         Option<String>,
         Option<String>,
         bool,
-        String,
+        Option<String>,
         Option<String>,
     );
     let (workspace, coordinator, ordinal, thread, host, same, last, account): Last = tx
         .query_row(
             "SELECT a.workspace_id,a.parent_agent_id,
-               (SELECT max(ordinal) FROM physical_sessions WHERE agent_id=a.id),p.native_thread_id,p.host_id,
-               p.provider=?2 AND (?3 IS NULL OR p.model IS ?3),p.id,p.account_ref
-             FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
+               (SELECT coalesce(max(ordinal),0) FROM physical_sessions WHERE agent_id=a.id),p.native_thread_id,
+               coalesce(p.host_id,(SELECT id FROM hosts WHERE kind='local' AND deleted_at IS NULL ORDER BY created_at LIMIT 1)),
+               coalesce(p.provider=?2 AND (?3 IS NULL OR p.model IS ?3),0),p.id,p.account_ref
+             FROM agents a LEFT JOIN physical_sessions p ON p.id=a.active_physical_session_id
              JOIN workspaces w ON w.id=a.workspace_id AND w.archived_at IS NULL AND w.deleted_at IS NULL
              WHERE a.id=?1 AND a.kind='session' AND a.status IN ('idle','error') AND a.deleted_at IS NULL
-               AND (a.status='idle' AND ((p.status='closed' AND p.native_thread_id IS NOT NULL)
-                 OR NOT (p.provider=?2 AND (?3 IS NULL OR p.model IS ?3))))<>?4",
+               AND CASE WHEN p.id IS NULL THEN a.status='idle' OR ?4 ELSE (a.status='idle' AND ((p.status='closed' AND p.native_thread_id IS NOT NULL)
+                 OR NOT (p.provider=?2 AND (?3 IS NULL OR p.model IS ?3))))<>?4 END",
             (session.to_string(), &choice.provider, &choice.model, rebuild),
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )
         .optional()?
         .ok_or(StoreError::Conflict)?;
+    // Without a thread there is nothing to come back to on any harness either.
+    let rebuild = rebuild || last.is_none();
     if !same || rebuild {
         handoff::controlled(tx, &session.to_string())?;
     }
@@ -407,10 +411,9 @@ pub(super) fn reopen(
         last_turn_id,
         model,
         returning_to: left.map(|left| left.account),
-        previous: match same || rebuild {
-            true => None,
-            false => Some(last.parse().map_err(|_| StoreError::Reconcile)?),
-        },
+        previous: (last.filter(|_| !same && !rebuild))
+            .map(|id| id.parse().map_err(|_| StoreError::Reconcile))
+            .transpose()?,
         previous_choice: None,
     })
 }
@@ -480,18 +483,25 @@ fn list(db: &rusqlite::Connection) -> Result<Vec<SessionSummary>> {
             text(3)?,
             text(4)?,
             r.get::<_, String>(5)?,
-            text(6)?.unwrap_or_default(),
+            text(6)?,
             r.get::<_, String>(7)?,
         ))
     })?;
     rows.map(|row| {
-        let (id, title, status, project, workspace, updated_at, provider, choice) = row?;
+        let (id, title, status, project, workspace, updated_at, ran_on, choice) = row?;
+        let next: Option<Choice> = serde_json::from_str(&choice).ok();
+        // A fork that has not run yet has only the choice.
+        let provider = match (ran_on, &next) {
+            (Some(ran_on), _) => ran_on,
+            (None, Some(next)) => next.provider.clone(),
+            (None, None) => String::new(),
+        };
         Ok(SessionSummary {
             session_id: id.parse().map_err(|_| StoreError::Reconcile)?,
             title,
             status,
             // Sessions from before there was a choice stay on the harness they ran on.
-            next: serde_json::from_str(&choice).unwrap_or_else(|_| Choice {
+            next: next.unwrap_or_else(|| Choice {
                 provider: provider.clone(),
                 model: None,
             }),

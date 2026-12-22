@@ -11,7 +11,7 @@ use sei_types::{
     schema::{ActorKind, Checkpoint, CheckpointKind, DiaryChannel, TrustRole},
     store::{CheckpointStore, NewCheckpoint, NewEvent, StoreResult},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const COLUMNS: &str = "id,workspace_id,agent_id,turn_id,parent_checkpoint_id,ordinal,kind,refs_json,status,captured_at";
 
@@ -59,6 +59,18 @@ fn record(tx: &Transaction<'_>, new: &NewCheckpoint) -> Result<Checkpoint> {
         )
         .optional()?;
     let kind = serde_json::to_value(new.kind)?;
+    // Where the conversation stood, so that a cut there finds this code.
+    let mut refs = new.refs_json.clone();
+    let at = head(tx, new.agent_id)?;
+    refs["at"] = tx
+        .query_row(
+            "SELECT seq FROM timeline_events WHERE segment_id=? AND stream_seq=?",
+            (at.head_segment_id, at.stream_seq),
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .map(|seq| json!({ "segment_id": at.head_segment_id, "stream_seq": at.stream_seq, "seq": seq }))
+        .into();
     tx.execute(
         "INSERT INTO checkpoints(id,workspace_id,agent_id,turn_id,parent_checkpoint_id,ordinal,kind,refs_json,captured_at)
          VALUES(?,?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
@@ -70,7 +82,7 @@ fn record(tx: &Transaction<'_>, new: &NewCheckpoint) -> Result<Checkpoint> {
             parent.as_ref().map(|p| p.0.as_str()),
             parent.as_ref().map_or(1, |p| p.1 + 1),
             kind.as_str().ok_or(StoreError::InvalidEvent)?,
-            new.refs_json.to_string(),
+            refs.to_string(),
         ),
     )?;
     one(tx, &new.id.to_string())

@@ -322,6 +322,15 @@ pub fn restore_isolated(target: &GitSnapshot, dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Leave what a snapshot commit holds as uncommitted work on `head`, as it was when it was
+/// taken. A worktree that already moved on is left alone.
+pub fn uncommit(dir: &Path, commit: &str, head: &str) -> io::Result<()> {
+    if head_of(dir).as_deref() == Some(commit) {
+        git(dir, &[], &["reset", "-q", "--mixed", head])?;
+    }
+    Ok(())
+}
+
 /// Remove a worktree `restore_isolated` made.
 pub fn remove_isolated(repo: &Path, dir: &Path) {
     let _ = git(

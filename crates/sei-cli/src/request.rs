@@ -40,6 +40,10 @@ pub struct Request {
     /// from the end of the stored history.
     #[arg(long, requires = "resume")]
     pub rebuild: bool,
+    /// With --continue or --resume: leave that Session as it is and go on in a new one that
+    /// starts with its history.
+    #[arg(long = "fork-session")]
+    pub fork_session: bool,
     #[arg(long = "output-format", value_enum, conflicts_with = "background")]
     pub output_format: Option<Format>,
     /// With --bg: print the acceptance as one JSON object.
@@ -106,6 +110,9 @@ pub async fn run(home: &Path, request: Request) -> Result<(), (u8, String)> {
             "--verify applies to a new request, not to --continue or --resume".into(),
         ));
     }
+    if request.fork_session && !request.continue_ && request.resume.is_none() {
+        return Err((2, "--fork-session needs --continue or --resume".into()));
+    }
     let mut connection = connect(home).await?;
     let target = match (&request.resume, request.continue_) {
         (Some(target), _) if target.is_empty() => {
@@ -135,7 +142,26 @@ pub async fn run(home: &Path, request: Request) -> Result<(), (u8, String)> {
         if request.print || request.background {
             return Err((2, "--print and --bg need a prompt".into()));
         }
-        return follow(&mut connection, &target, true, &cwd).await;
+        if request.fork_session {
+            return Err((2, "--fork-session needs a prompt".into()));
+        }
+        return follow(&mut connection, &target, true, false, &cwd).await;
+    };
+    let target = match target.as_ref().filter(|_| request.fork_session) {
+        None => target,
+        Some(source) => {
+            let look = json!({ "target": source, "preview": true });
+            let end = (connection.call("agent.rewind", look).await).map_err(crate::fail)?;
+            let params = json!({ "target": source, "at_seq": end["at_seq"] });
+            let key = Some(crate::new_key());
+            let forked = connection.call_keyed("agent.fork", params, key).await;
+            let forked = forked.map_err(crate::fail)?;
+            eprintln!(
+                "forked into {}",
+                forked["session_id"].as_str().unwrap_or_default()
+            );
+            forked["session_id"].as_str().map(str::to_owned)
+        }
     };
     let (method, mut params) = match &target {
         Some(target) => (
@@ -245,9 +271,13 @@ pub async fn follow(
     connection: &mut Connection,
     target: &str,
     live: bool,
+    positions: bool,
     cwd: &str,
 ) -> Result<(), (u8, String)> {
-    let mut printer = Printer::default();
+    let mut printer = Printer {
+        positions,
+        ..Printer::default()
+    };
     let mut cursor: Option<String> = None;
     for _ in 0..8 {
         printer.gap = false;
@@ -296,6 +326,7 @@ struct Printer {
     shown: HashMap<String, String>,
     printed: HashSet<String>,
     gap: bool,
+    positions: bool,
 }
 
 impl Printer {
@@ -362,6 +393,19 @@ impl Printer {
             return;
         }
         let text = event["payload_json"]["text"].as_str().unwrap_or_default();
+        if self.positions {
+            let whole = event["stream_seq"] == event["batch_end_stream_seq"];
+            let start: String = text.chars().take(60).collect();
+            let _ = writeln!(
+                out,
+                "{}{}  {}  {}",
+                event["seq"],
+                if whole { "*" } else { "" },
+                event["kind"].as_str().unwrap_or_default(),
+                crate::line(&start)
+            );
+            return;
+        }
         match event["kind"].as_str() {
             Some("message.user") => {
                 let _ = writeln!(out, "> {text}");

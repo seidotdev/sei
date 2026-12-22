@@ -94,6 +94,10 @@ enum Command_ {
         /// Keep following the running turn.
         #[arg(long)]
         follow: bool,
+        /// List every stored step with its position instead. `sei session fork` and `rewind` can
+        /// go on from the ones marked with `*`.
+        #[arg(long, conflicts_with = "follow")]
+        positions: bool,
     },
     /// Send inputs to a Session that already exists, and manage the ones that wait.
     Session {
@@ -211,6 +215,47 @@ enum Session {
         /// A model that harness knows. Without it, the harness chooses.
         #[arg(long)]
         model: Option<String>,
+    },
+    /// Start a new Session from an earlier point of this one, which goes on unchanged. Prints
+    /// the new Session's ID.
+    Fork {
+        /// Full Session ID or exact name.
+        target: String,
+        /// The last position to keep, as shown by `sei logs`.
+        #[arg(long, value_name = "N")]
+        at_seq: i64,
+        /// Also put the code as it was at that point into a new worktree. Without it, the new
+        /// Session works on the same files.
+        #[arg(long)]
+        code: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take a Session at rest back to an earlier point. Its history is kept and can be returned
+    /// to; what already happened outside is not undone. Prints the message that left first, to
+    /// change and send again.
+    Rewind {
+        /// Full Session ID or exact name.
+        target: String,
+        /// The last position to keep, as shown by `sei logs`. 0 keeps nothing.
+        #[arg(
+            long,
+            value_name = "N",
+            required_unless_present = "undo",
+            conflicts_with = "undo"
+        )]
+        at_seq: Option<i64>,
+        /// Return to where the Session was before its last rewind.
+        #[arg(long)]
+        undo: bool,
+        /// What goes back.
+        #[arg(long = "target", id = "mode", value_name = "WHAT", value_parser = ["chat", "code", "both"])]
+        mode: String,
+        /// Do it without asking. Without a terminal, nothing happens unless this is given.
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Show what the running turn is doing, as far as its harness reported it.
     Status {
@@ -461,11 +506,12 @@ fn main() -> ExitCode {
             Command_::Agents { json } => return agents(&home, json).await,
             Command_::Diary { action } => return diary(&home, action).await,
             Command_::Session { action } => return session(&home, action).await,
-            Command_::Attach { target } => return follow(&home, &target, true).await,
+            Command_::Attach { target } => return follow(&home, &target, true, false).await,
             Command_::Logs {
                 target,
                 follow: live,
-            } => return follow(&home, &target, live).await,
+                positions,
+            } => return follow(&home, &target, live, positions).await,
             Command_::Stop { session_id } => return stop_session(&home, &session_id).await,
             Command_::Resume {
                 session_id,
@@ -482,6 +528,7 @@ fn main() -> ExitCode {
                     continue_: false,
                     resume: Some(session_id),
                     rebuild,
+                    fork_session: false,
                     output_format: Some(request::Format::Json),
                     json: false,
                     project: None,
@@ -696,13 +743,18 @@ fn here() -> std::io::Result<String> {
     Ok(cwd.to_string_lossy().into_owned())
 }
 
-async fn follow(home: &Path, target: &str, live: bool) -> Result<(), (u8, String)> {
+async fn follow(
+    home: &Path,
+    target: &str,
+    live: bool,
+    positions: bool,
+) -> Result<(), (u8, String)> {
     let cwd = here().map_err(|e| (1, e.to_string()))?;
     let mut connection = local::connect(home, true, Some(&launch))
         .await
         .map_err(fail)?
         .expect("started");
-    request::follow(&mut connection, target, live, &cwd).await
+    request::follow(&mut connection, target, live, positions, &cwd).await
 }
 
 async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
@@ -750,6 +802,30 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             println!("{}  {}", text(&now["session_id"]), next_line(&now["next"]));
             return Ok(());
         }
+        Session::Fork {
+            target,
+            at_seq,
+            code,
+            json,
+        } => {
+            let params = json!({ "target": target, "at_seq": at_seq, "code": code });
+            let made = (call(home, "agent.fork", params, Some(new_key())).await).map_err(fail)?;
+            if json {
+                println!("{made}");
+            } else {
+                println!("{}", made["session_id"].as_str().unwrap_or_default());
+            }
+            open_tools(&made);
+            return Ok(());
+        }
+        Session::Rewind {
+            target,
+            at_seq,
+            undo,
+            mode,
+            yes,
+            json,
+        } => return rewind(home, target, at_seq, undo, mode, yes, json).await,
         Session::Status { target, json } => {
             let params = json!({ "target": target });
             let found = (call(home, "agent.get", params, None).await).map_err(fail)?;
@@ -784,6 +860,9 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             }
             for item in found["inputs"].as_array().into_iter().flatten() {
                 println!("{}", queue_line(item));
+            }
+            for done in found["operations"].as_array().into_iter().flatten() {
+                println!("{}", operation_line(done));
             }
             return Ok(());
         }
@@ -846,6 +925,108 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
         },
     };
     send(home, method, params, key).await.map_err(fail)
+}
+
+/// Tools whose effect nobody knows at the point a conversation goes on from.
+fn open_tools(cut: &serde_json::Value) {
+    for tool in cut["open_tools"].as_array().into_iter().flatten() {
+        eprintln!(
+            "had started without a result, and may have taken effect: {}",
+            line(tool.as_str().unwrap_or_default())
+        );
+    }
+}
+
+fn operation_line(done: &serde_json::Value) -> String {
+    let op = &done["operation"];
+    let what = match op["action"].as_str() {
+        Some("fork") => format!("forked at {} into {}", op["at_seq"], op["to"]["agent_id"]),
+        Some("rewind") if op["undoes"].is_string() => format!("rewind undone, to {}", op["at_seq"]),
+        Some("rewind") => format!("rewound to {}", op["at_seq"]),
+        _ => "code restored".into(),
+    };
+    let text = |key: &str| line(done[key].as_str().unwrap_or_default());
+    format!("{}  {}  {}", text("occurred_at"), text("id"), line(&what))
+}
+
+async fn rewind(
+    home: &Path,
+    target: String,
+    at_seq: Option<i64>,
+    undo: bool,
+    mode: String,
+    yes: bool,
+    json: bool,
+) -> Result<(), (u8, String)> {
+    let look = json!({ "target": target, "at_seq": at_seq, "undo": undo, "preview": true });
+    let cut = (call(home, "agent.rewind", look, None).await).map_err(fail)?;
+    if let Some(why) = cut["fork_only"].as_str() {
+        return Err((
+            1,
+            format!("{why}; use `sei session fork --at-seq {}`", cut["at_seq"]),
+        ));
+    }
+    let left: Vec<_> = cut["messages"].as_array().into_iter().flatten().collect();
+    if mode != "code" {
+        for message in &left {
+            let text: String = (message["text"].as_str().unwrap_or_default().chars())
+                .take(60)
+                .collect();
+            eprintln!(
+                "leaves the conversation: {}  {}",
+                message["seq"],
+                line(&text)
+            );
+        }
+        eprintln!(
+            "{} messages and {} tool calls leave; what the tools did outside stays done. \
+             The next input starts a new vendor thread from what is kept.",
+            left.len(),
+            cut["tool_calls"]
+        );
+        open_tools(&cut);
+    }
+    if mode != "chat" {
+        match cut["checkpoint_id"].as_str() {
+            Some(id) => eprintln!("the code goes back to checkpoint {id}"),
+            None => eprintln!("no snapshot holds the code exactly as it was at that point"),
+        }
+    }
+    if !yes {
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            return Err((2, "nothing was changed; pass --yes to do this".into()));
+        }
+        eprint!("Go back to {}? [y/N] ", cut["at_seq"]);
+        let mut answer = String::new();
+        let _ = std::io::stdin().read_line(&mut answer);
+        if !answer.trim().eq_ignore_ascii_case("y") {
+            eprintln!("Nothing was changed.");
+            return Ok(());
+        }
+    }
+    let params = json!({ "target": cut["session_id"], "at_seq": at_seq, "undo": undo, "mode": mode,
+        "path_version": cut["path_version"], "last_seq": cut["last_seq"] });
+    let done = (call(home, "agent.rewind", params, Some(new_key())).await).map_err(fail)?;
+    if json {
+        println!("{done}");
+        return Ok(());
+    }
+    for dir in done["code"]["dirs"].as_array().into_iter().flatten() {
+        eprintln!(
+            "the directory changed outside Sei, so the code was put into {} instead",
+            dir.as_str().unwrap_or_default()
+        );
+    }
+    if let Some(id) = done["code"]["protection_checkpoint_id"].as_str() {
+        eprintln!("the code as it was before is checkpoint {id}");
+    }
+    if mode != "code"
+        && let Some(first) = left.first()
+    {
+        println!("{}", first["text"].as_str().unwrap_or_default());
+    }
+    Ok(())
 }
 
 fn next_line(choice: &serde_json::Value) -> String {

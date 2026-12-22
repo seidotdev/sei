@@ -1126,4 +1126,381 @@ mod handover {
             refused.message
         );
     }
+
+    mod branch {
+        use super::*;
+        use sei_store::{BranchStore, PurgeStore, QueueStore, TimelineStore};
+        use sei_types::schema::CheckpointKind;
+        use sei_types::store::{
+            Cut, CutPoint, Forked, PurgeRequest, PurgeTarget, Rewound, SessionFork, SessionRewind,
+        };
+        type Answer<T> = Result<T, sei_types::error::SeiError>;
+
+        fn look(pool: &StorePool, turn: &DelegatedSession, point: CutPoint) -> Answer<Cut> {
+            block_on(pool.preview_cut(turn.session_id, point))
+        }
+
+        fn end_of(pool: &StorePool, turn: &DelegatedSession) -> i64 {
+            look(pool, turn, CutPoint::Latest).unwrap().at_seq
+        }
+
+        fn fork(
+            pool: &StorePool,
+            turn: &DelegatedSession,
+            key: &str,
+            at_seq: i64,
+        ) -> Answer<Forked> {
+            let request = SessionFork {
+                idempotency_key: key.into(),
+                session_id: turn.session_id,
+                at_seq,
+                workspace_id: None,
+                code: None,
+                with_code: false,
+                running: vec!["shell run c".into()],
+            };
+            block_on(pool.fork_session(&StoreCaller::Host, &request))
+        }
+
+        fn rewind(pool: &StorePool, key: &str, cut: &Cut, point: CutPoint) -> Answer<Rewound> {
+            let request = SessionRewind {
+                idempotency_key: key.into(),
+                session_id: cut.session_id,
+                point,
+                path_version: cut.path_version,
+                last_seq: cut.last_seq,
+                chat: true,
+                code: None,
+                with_code: false,
+            };
+            block_on(pool.rewind_session(&StoreCaller::Host, &request))
+        }
+
+        fn shown(db: &Connection, agent: impl ToString) -> Vec<String> {
+            let sql = "SELECT id FROM agent_events WHERE agent_id=? ORDER BY seq";
+            let mut query = db.prepare(sql).unwrap();
+            let rows = query.query_map([agent.to_string()], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        }
+
+        fn tool(turn: &DelegatedSession, id: &str, call: &str, done: bool) -> NewEvent {
+            let mut event = message(turn, id, "");
+            event.content = serde_json::from_value(match done {
+                false => json!({ "kind": "tool.call", "payload_json": {
+                    "tool_call_id": call, "tool_name": "shell", "input_is_raw_string": false, "input": { "command": format!("run {call}") },
+                    "producer": { "provider": null, "api": null, "model": null } } }),
+                true => json!({ "kind": "tool.result", "payload_json": {
+                    "tool_call_id": call, "content_blocks": [], "is_error": false } }),
+            })
+            .unwrap();
+            if done {
+                event.actor_kind = ActorKind::Tool;
+            }
+            event
+        }
+
+        #[test]
+        fn fork_at_seq_reads_exact_prefix_and_closes_open_tool_calls_with_forked_notice() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, turn) = open(&dir.path().join("space"));
+            let calls = [
+                tool(&turn, &id(1), "a", false),
+                tool(&turn, &id(2), "b", false),
+            ];
+            say(&pool, &turn, calls.into());
+            say(&pool, &turn, vec![tool(&turn, &id(3), "a", true)]);
+            let at = end_of(&pool, &turn);
+            say(&pool, &turn, vec![tool(&turn, &id(4), "b", true)]);
+            let source = shown(&db(&dir), turn.session_id);
+
+            // The source's turn is still running, and stays as it is.
+            let made = fork(&pool, &turn, "k", at).unwrap();
+            assert_eq!(shown(&db(&dir), turn.session_id), source);
+            assert_eq!(made.open_tools.len(), 2);
+            assert!(made.open_tools[0].contains("run b"), "{made:?}");
+            assert_eq!(
+                made.open_tools[1], "shell run c",
+                "still running in the source"
+            );
+            let child = shown(&db(&dir), made.session_id);
+            assert_eq!(child[..source.len() - 1], source[..source.len() - 1]);
+            assert_eq!(child.len(), source.len() + 1, "its origin and the notice");
+            let (operator, cause, notice): (String, String, String) = db(&dir)
+                .query_row(
+                    "SELECT json_extract(o.payload_json,'$.operator'),json_extract(o.payload_json,'$.open_tools.cause'),
+                       n.payload_json FROM timeline_events o JOIN timeline_events n ON n.agent_id=o.agent_id AND n.kind='context'
+                     WHERE o.id=?",
+                    [made.operation_id.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (operator.as_str(), cause.as_str()),
+                ("owner@local", "forked")
+            );
+            assert!(
+                notice.contains("run b")
+                    && notice.contains("run c")
+                    && !notice.contains("shell: run a"),
+                "{notice}"
+            );
+
+            // The reply was lost and the store reopened: one fork, and the key names no other.
+            drop(pool);
+            let pool = StorePool::open(&dir.path().join("space")).unwrap();
+            assert_eq!(fork(&pool, &turn, "k", at).unwrap(), made);
+            let other = fork(&pool, &turn, "k", end_of(&pool, &turn)).unwrap_err();
+            assert_eq!(other.code, ErrorCode::ConflictIdempotency);
+            let forks: i64 = db(&dir)
+                .query_row(
+                    "SELECT count(*) FROM agents WHERE fork_from_agent_id IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(forks, 1);
+
+            // Two calls were stored as one step, so history cannot be cut between them.
+            let within = fork(&pool, &turn, "within", at - 2).unwrap_err();
+            assert_eq!(within.code, ErrorCode::InvalidParams);
+            assert!(
+                within.message.ends_with(&format!("before is {}", at - 3)),
+                "{}",
+                within.message
+            );
+        }
+
+        #[test]
+        fn history_rewrite_expires_closed_physical_sessions_before_switch_back() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, first) = open(&dir.path().join("space"));
+            given(&pool, &first, true);
+            end(&pool, &first, Outcome::Succeeded, "t1");
+            let kept = end_of(&pool, &first);
+            let away = resume(&pool, &first, "claude", "two").unwrap();
+            given(&pool, &away, false);
+            block_on(pool.enqueue(&sei_types::store::QueueInput {
+                idempotency_key: "q".into(),
+                session_id: first.session_id,
+                content: "written for what is shown now".into(),
+                pass_env: Vec::new(),
+                origin: sei_types::store::InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                steer: false,
+                turn: None,
+            }))
+            .unwrap();
+            let running = look(&pool, &first, CutPoint::At(kept)).unwrap();
+            let busy = rewind(&pool, "busy", &running, CutPoint::At(kept)).unwrap_err();
+            assert_eq!(busy.code, ErrorCode::Conflict);
+            end(&pool, &away, Outcome::Succeeded, "c1");
+
+            // It went on since the caller looked.
+            let point = CutPoint::At(kept);
+            assert_eq!(
+                rewind(&pool, "k", &running, point).unwrap_err().code,
+                ErrorCode::Conflict
+            );
+            let cut = look(&pool, &first, point).unwrap();
+            assert_eq!(cut.messages.len(), 1);
+            let done = rewind(&pool, "k", &cut, point).unwrap();
+            assert_eq!(
+                rewind(&pool, "k", &cut, point).unwrap(),
+                done,
+                "a retry is the same rewind"
+            );
+            let left: Vec<(String, String)> = {
+                let db = db(&dir);
+                let mut query = db.prepare("SELECT p.status,coalesce(active_physical_session_id,'none') FROM physical_sessions p JOIN agents a ON a.id=p.agent_id").unwrap();
+                let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+                rows.map(Result::unwrap).collect()
+            };
+            assert_eq!(left, vec![("expired".into(), "none".into()); 2]);
+            let queue = block_on(pool.queue(first.session_id)).unwrap();
+            assert_eq!(queue[0].status, sei_types::schema::QueueItemStatus::Paused);
+            block_on(pool.recall(queue[0].queue_item_id)).unwrap();
+
+            // On either harness it starts over, with what was kept and nothing else.
+            let back = resume(&pool, &first, "codex", "three").unwrap();
+            assert_eq!(back.resume_thread_id, None);
+            assert_eq!(texts(&given(&pool, &back, true))[1..], ["fix the build"]);
+        }
+
+        #[test]
+        fn a_rewind_across_a_run_a_task_or_a_reset_is_only_offered_as_a_fork() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, first) = open(&dir.path().join("space"));
+            given(&pool, &first, true);
+            end(&pool, &first, Outcome::Succeeded, "t1");
+            let one = end_of(&pool, &first);
+            let second = resume(&pool, &first, "codex", "two").unwrap();
+            given(&pool, &second, true);
+            end(&pool, &second, Outcome::Succeeded, "t1");
+            let two = end_of(&pool, &first);
+            let third = resume(&pool, &first, "codex", "three").unwrap();
+            given(&pool, &third, true);
+            end(&pool, &third, Outcome::Succeeded, "t1");
+            let db = db(&dir);
+            db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            // One Task: its first Run had the first turn, its second Run the other two.
+            db.execute_batch(&format!(
+                "INSERT INTO work_items(id,kind,origin_role,title,active_agent_id,bound_agent_id,created_at,updated_at)
+                   VALUES('wrk_01KD0000000000000000000001','task','owner','T','{0}','{0}','now','now');
+                 INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,outcome,admitted_at)
+                   VALUES('run_1','wrk_01KD0000000000000000000001',1,'{{}}','1','{0}','owner','d','completed','2026-01-01'),
+                         ('run_2','wrk_01KD0000000000000000000001',1,'{{}}','2','{0}','owner','d',NULL,'2026-01-02');
+                 INSERT INTO run_attempts(run_id,attempt_no,physical_session_id,generation,reason,started_at)
+                   VALUES('run_1',1,'{1}',1,'first','now'),('run_2',1,'{2}',1,'first','now'),('run_2',2,'{3}',2,'retry','now');
+                 UPDATE work_items SET held_by_member_id='owner@local'",
+                first.session_id, first.physical_session_id, second.physical_session_id, third.physical_session_id
+            ))
+            .unwrap();
+            let refused = |at: i64, why: &str| {
+                let before = shown(&db, first.session_id);
+                let cut = look(&pool, &first, CutPoint::At(at)).unwrap();
+                assert!(
+                    cut.fork_only.as_ref().is_some_and(|w| w.contains(why)),
+                    "{cut:?}"
+                );
+                let err = rewind(&pool, why, &cut, CutPoint::At(at)).unwrap_err();
+                assert!(err.message.contains(why), "{}", err.message);
+                assert_eq!(shown(&db, first.session_id), before);
+            };
+            // Before the first turn, only the first Run's own turn would have to leave.
+            refused(0, "earlier run");
+            let runs = || -> i64 {
+                db.query_row("SELECT count(*) FROM runs", [], |r| r.get(0))
+                    .unwrap()
+            };
+            let forked = fork(&pool, &first, "f", one).unwrap();
+            assert_eq!(
+                (forked.at_seq, forked.open_tools.len()),
+                (one, 0),
+                "no turn runs here"
+            );
+            assert_eq!(runs(), 2, "a fork starts no Run");
+            // The end of the first Run removes nothing of it.
+            assert_eq!(
+                look(&pool, &first, CutPoint::At(one)).unwrap().fork_only,
+                None
+            );
+
+            db.execute("UPDATE work_items SET context_reset_seq=?", [two])
+                .unwrap();
+            refused(one, "context reset");
+            db.execute("UPDATE work_items SET held_by_member_id=NULL", [])
+                .unwrap();
+            refused(two, "somebody else");
+            db.execute("UPDATE work_items SET held_by_member_id='owner@local'", [])
+                .unwrap();
+            // The second Run's own last turn may go.
+            let cut = look(&pool, &first, CutPoint::At(two)).unwrap();
+            rewind(&pool, "in", &cut, CutPoint::At(two)).unwrap();
+            assert_eq!(runs(), 2);
+        }
+
+        #[test]
+        fn what_a_rewind_left_behind_can_still_be_erased_and_an_undo_does_not_bring_it_back() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, first) = open(&dir.path().join("space"));
+            given(&pool, &first, true);
+            end(&pool, &first, Outcome::Succeeded, "t1");
+            let kept = end_of(&pool, &first);
+            let second = resume(&pool, &first, "codex", "two").unwrap();
+            say(&pool, &second, vec![message(&second, E1, "THE-SECRET")]);
+            end(&pool, &second, Outcome::Succeeded, "t1");
+            let cut = look(&pool, &first, CutPoint::At(kept)).unwrap();
+            rewind(&pool, "k", &cut, CutPoint::At(kept)).unwrap();
+            assert!(!shown(&db(&dir), first.session_id).contains(&E1.to_owned()));
+
+            const DEVICE: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+            db(&dir)
+                .execute(
+                    "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+                     SELECT ?,id,'owner','d','cli','key','owner','[]','local_approval','now' FROM hosts",
+                    [DEVICE],
+                )
+                .unwrap();
+            let caller = StoreCaller::Device {
+                id: DEVICE.parse().unwrap(),
+                member_id: "owner".into(),
+            };
+            let target = PurgeTarget::Event {
+                agent: first.session_id,
+                event: E1.parse().unwrap(),
+            };
+            let denied = block_on(pool.purge_preview(&caller, &target)).unwrap_err();
+            assert_eq!(denied.code, ErrorCode::ScopeForbidden);
+            let grant =
+                json!([{ "permission": "history.purge", "target": { "agent": first.session_id } }]);
+            db(&dir)
+                .execute(
+                    "UPDATE paired_devices SET scopes_json=?",
+                    [grant.to_string()],
+                )
+                .unwrap();
+            let review = block_on(pool.purge_preview(&caller, &target)).unwrap();
+            let request = PurgeRequest {
+                target,
+                idempotency_key: "p".into(),
+                confirmed_scope_sha256: review.scope_sha256,
+            };
+            block_on(pool.purge(&caller, &request)).unwrap();
+            while !block_on(pool.collect_purges()).unwrap() {}
+
+            let cut = look(&pool, &first, CutPoint::Undo).unwrap();
+            rewind(&pool, "u", &cut, CutPoint::Undo).unwrap();
+            assert!(shown(&db(&dir), first.session_id).contains(&E1.to_owned()));
+            let path = block_on(pool.segments(first.session_id)).unwrap();
+            let read = path.iter().flat_map(|segment| {
+                let all = std::num::NonZeroU32::new(100).unwrap();
+                block_on(pool.read_page(first.session_id, segment, 0, all)).unwrap()
+            });
+            let read = serde_json::to_string(&read.collect::<Vec<_>>()).unwrap();
+            assert!(
+                read.contains("two") && !read.contains("THE-SECRET"),
+                "{read}"
+            );
+            // The undone rewind and its undo are both on record, whichever path is shown.
+            let done = block_on(pool.operations(first.session_id)).unwrap();
+            let actions: Vec<_> = done.iter().map(|op| &op.operation["action"]).collect();
+            assert_eq!(actions, ["rewind", "rewind"]);
+            assert_eq!(done[1].operation["undoes"], json!(done[0].id));
+        }
+
+        #[test]
+        fn a_cut_finds_only_a_snapshot_of_the_code_as_it_was_there() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, turn) = open(&dir.path().join("space"));
+            let snap = |kind| {
+                let new = sei_types::store::NewCheckpoint {
+                    id: format!("cpk_{}", ulid::Ulid::generate()).parse().unwrap(),
+                    workspace_id: turn.workspace_id,
+                    agent_id: turn.session_id,
+                    turn_id: None,
+                    kind,
+                    refs_json: json!({}),
+                };
+                block_on(sei_store::CheckpointStore::record_checkpoint(&pool, new))
+                    .unwrap()
+                    .id
+            };
+            let code = |at| look(&pool, &turn, CutPoint::At(at)).unwrap().checkpoint_id;
+            let start = end_of(&pool, &turn);
+            let before = snap(CheckpointKind::Baseline);
+            say(&pool, &turn, vec![tool(&turn, &id(1), "a", false)]);
+            let within = end_of(&pool, &turn);
+            say(&pool, &turn, vec![tool(&turn, &id(2), "a", true)]);
+            let done = end_of(&pool, &turn);
+            let after = snap(CheckpointKind::TurnEnd);
+            // Nothing acted since, but whoever took this one may have changed files by hand.
+            say(&pool, &turn, vec![context(&id(3), "note", "live", "later")]);
+            let later = end_of(&pool, &turn);
+            let by_hand = snap(CheckpointKind::Baseline);
+
+            assert_eq!(code(start), Some(before));
+            assert_eq!(code(within), None, "the tool was changing files");
+            assert_eq!(code(done), Some(after));
+            assert_eq!(code(later), Some(by_hand));
+        }
+    }
 }

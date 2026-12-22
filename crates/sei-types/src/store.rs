@@ -1056,6 +1056,151 @@ pub struct NewCheckpoint {
     pub refs_json: Value,
 }
 
+/// Where to go back to in a Session's history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CutPoint {
+    /// Everything up to this position stays. It must end a step that was stored whole; 0 keeps
+    /// nothing.
+    At(i64),
+    /// Where the Session was before its last rewind.
+    Undo,
+    /// The end of what is stored now, which a fork can start from.
+    Latest,
+}
+
+/// A message of the user's that a rewind takes off the path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftMessage {
+    pub seq: i64,
+    pub text: String,
+}
+
+/// What going back to a point would do. Looking changes nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cut {
+    pub session_id: AgentId,
+    pub at_seq: i64,
+    /// With `last_seq`, what the caller looked at. A change of either needs another look.
+    pub path_version: i64,
+    pub last_seq: i64,
+    pub messages: Vec<LeftMessage>,
+    pub tool_calls: u64,
+    /// Tools that had started at that point and had no result yet.
+    pub open_tools: Vec<String>,
+    /// The code as it was at that point, if a snapshot holds exactly that.
+    pub checkpoint_id: Option<crate::id::CheckpointId>,
+    /// Why only a fork can start there.
+    pub fork_only: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionFork {
+    pub idempotency_key: String,
+    pub session_id: AgentId,
+    pub at_seq: i64,
+    /// Where the new Session works. `None` shares the source's workspace.
+    pub workspace_id: Option<crate::id::WorkspaceId>,
+    /// How its code was restored, when it was.
+    pub code: Option<Value>,
+    /// Whether the code was asked for, which is part of what the key names.
+    pub with_code: bool,
+    /// Tools the source is running now. History holds a call only once it has its result.
+    pub running: Vec<String>,
+}
+
+impl SessionFork {
+    /// What a retry must repeat. How the code came back is a result, not part of the request.
+    pub fn identity(&self) -> Value {
+        serde_json::json!({ "session_id": self.session_id, "at_seq": self.at_seq, "code": self.with_code })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Forked {
+    pub session_id: AgentId,
+    pub source_session_id: AgentId,
+    pub workspace_id: crate::id::WorkspaceId,
+    pub operation_id: EventId,
+    pub at_seq: i64,
+    pub open_tools: Vec<String>,
+    pub code: Option<Value>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionRewind {
+    pub idempotency_key: String,
+    pub session_id: AgentId,
+    pub point: CutPoint,
+    pub path_version: i64,
+    pub last_seq: i64,
+    pub chat: bool,
+    /// How the code was restored, when it was.
+    pub code: Option<Value>,
+    pub with_code: bool,
+}
+
+impl SessionRewind {
+    pub fn identity(&self) -> Value {
+        serde_json::json!({ "session_id": self.session_id, "point": self.point, "chat": self.chat,
+            "code": self.with_code })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rewound {
+    pub session_id: AgentId,
+    /// `None` when only the code went back.
+    pub operation_id: Option<EventId>,
+    pub at_seq: i64,
+    /// The user's messages that left, oldest first, to send again if they want to.
+    pub messages: Vec<LeftMessage>,
+    pub open_tools: Vec<String>,
+    pub code: Option<Value>,
+}
+
+/// One operation on a Session's history or code, whether or not its path is shown now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationRecord {
+    pub id: EventId,
+    pub seq: i64,
+    pub session_id: AgentId,
+    pub occurred_at: String,
+    pub operation: Value,
+}
+
+/// Forking a Session and taking it back to an earlier point. Neither deletes anything.
+pub trait BranchStore {
+    async fn preview_cut(&self, session: AgentId, point: CutPoint) -> StoreResult<Cut>;
+    /// What this key's fork made, if it was already done.
+    async fn forked(
+        &self,
+        caller: &StoreCaller,
+        request: &SessionFork,
+    ) -> StoreResult<Option<Forked>>;
+    async fn rewound(
+        &self,
+        caller: &StoreCaller,
+        request: &SessionRewind,
+    ) -> StoreResult<Option<Rewound>>;
+    /// A new Session of the same Coordinator that inherits the history up to the cut. The
+    /// source, its turn, its queue and its Task stay as they are.
+    async fn fork_session(
+        &self,
+        caller: &StoreCaller,
+        request: &SessionFork,
+    ) -> StoreResult<Forked>;
+    /// Move a Session at rest to the cut. Its vendor threads are never used again and what
+    /// waits in its queue is paused, in the same transaction.
+    async fn rewind_session(
+        &self,
+        caller: &StoreCaller,
+        request: &SessionRewind,
+    ) -> StoreResult<Rewound>;
+    /// Every fork, rewind and rollback that affected the Session, oldest first.
+    async fn operations(&self, session: AgentId) -> StoreResult<Vec<OperationRecord>>;
+}
+
 /// Snapshots of a workspace's code, one numbered series per workspace and agent.
 pub trait CheckpointStore {
     /// Record a snapshot as the next in its series, after the one before it.

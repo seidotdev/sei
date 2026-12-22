@@ -1,5 +1,6 @@
 mod authorization;
 mod blob_fs;
+mod branch;
 mod cold;
 mod diary;
 mod dispatch;
@@ -76,6 +77,12 @@ pub enum StoreError {
         "a Task runs this Session for somebody else; its harness changes with a context reset or a new run"
     )]
     NotHeld,
+    #[error(
+        "history can only be cut where a step was stored whole; the closest such point before is {0}"
+    )]
+    NotACut(i64),
+    #[error("{0}; the Session cannot go back there itself, but a fork can start there")]
+    ForkOnly(String),
     #[error("what is in force in this Session does not fit into another thread")]
     ContextTooLarge,
     #[error("this vendor session no longer holds the write; stop")]
@@ -113,6 +120,7 @@ impl StoreError {
             | Self::ProjectRemoved(_)
             | Self::ProjectInUse(_)
             | Self::ContextTooLarge
+            | Self::ForkOnly(_)
             | Self::Fenced => ErrorCode::Conflict,
             Self::QueuePaused => ErrorCode::QueuePaused,
             Self::KeyConflict => ErrorCode::ConflictIdempotency,
@@ -121,7 +129,7 @@ impl StoreError {
             Self::CorruptSeal | Self::BackupCancelled | Self::DiskPressure => ErrorCode::Internal,
             Self::WriterActive => ErrorCode::Conflict,
             Self::BudgetExceeded => ErrorCode::BudgetExceeded,
-            Self::InvalidEvent | Self::SealedEvent => ErrorCode::InvalidParams,
+            Self::InvalidEvent | Self::SealedEvent | Self::NotACut(_) => ErrorCode::InvalidParams,
             Self::Json(_)
             | Self::ForeignDatabase
             | Self::UnsupportedDirectory(_)

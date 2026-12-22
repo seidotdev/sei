@@ -3007,3 +3007,281 @@ fn switch_while_busy_leaves_the_running_turn_and_what_waits_on_their_harness() {
     let (code, said, _) = go_on(dir.path(), &log, &id, "fake:edit five", &[]);
     assert_eq!(code, 0, "{said}");
 }
+
+/// The Session's stored steps, as `sei logs --positions` lists them: position, whether history
+/// can be cut there, and the rest of the line.
+fn positions(dir: &Path, id: &str) -> Vec<(i64, bool, String)> {
+    let out = sei(dir, "hang", &["logs", "--positions", id]);
+    assert!(out.status.success());
+    let lines = String::from_utf8(out.stdout).unwrap();
+    (lines.lines())
+        .map(|line| {
+            let (at, rest) = line.split_once("  ").unwrap();
+            let number = at.trim_end_matches('*').parse().unwrap();
+            (number, at.ends_with('*'), rest.to_owned())
+        })
+        .collect()
+}
+
+/// The last position before the prompt that contains `text`.
+fn before(dir: &Path, id: &str, text: &str) -> String {
+    let all = positions(dir, id);
+    let at = (all.iter().position(|(_, _, line)| line.contains(text))).unwrap();
+    let (number, whole, _) = &all[at - 1];
+    assert!(whole, "{all:?}");
+    number.to_string()
+}
+
+/// Every stored event, with its content, to show that nothing was deleted or changed.
+fn stored(dir: &Path) -> Vec<(String, String)> {
+    let db = rusqlite::Connection::open(dir.join("space/sei.db")).unwrap();
+    let mut query = db
+        .prepare("SELECT id,payload_json FROM timeline_events ORDER BY seq")
+        .unwrap();
+    let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    rows.collect::<rusqlite::Result<_>>().unwrap()
+}
+
+#[test]
+fn a_rewind_keeps_all_history_starts_a_clean_thread_and_can_be_undone() {
+    let (dir, repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let notes = || fs::read_to_string(repo.join("notes.txt")).unwrap();
+    fs::write(repo.join("notes.txt"), "start\n").unwrap();
+    let id = turn(
+        dir.path(),
+        &["exec", "--project", &project, "fake:edit one"],
+    );
+    for prompt in ["fake:edit two", "fake:edit three"] {
+        assert_eq!(go_on(dir.path(), &log, &id, prompt, &[]).0, 0);
+    }
+    let one = before(dir.path(), &id, "edit two");
+    let rewind = |more: &[&str]| {
+        let mut args = vec!["rewind", &id];
+        args.extend(more);
+        session(dir.path(), &args)
+    };
+
+    // Looking changes nothing, and says what would leave.
+    let history = stored(dir.path());
+    let (code, _, said) = rewind(&["--at-seq", &one, "--target", "both"]);
+    assert_eq!(code, 2, "{said}");
+    for part in ["edit two", "edit three", "2 messages", "checkpoint cpk_"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert_eq!(
+        (stored(dir.path()), notes().lines().count()),
+        (history.clone(), 4)
+    );
+
+    // Only the code goes back, behind a snapshot of what was there.
+    let (code, out, said) = rewind(&["--at-seq", &one, "--target", "code", "--yes"]);
+    assert_eq!((code, out.as_str()), (0, ""), "{said}");
+    assert_eq!(notes(), "start\nmore\n");
+    assert!(
+        positions(dir.path(), &id)
+            .iter()
+            .any(|(_, _, l)| l.contains("edit three"))
+    );
+    let protection = said.split("before is checkpoint ").nth(1).unwrap().trim();
+    let back = sei(dir.path(), "hang", &["checkpoint", "rollback", protection]);
+    assert!(back.status.success());
+    assert_eq!(notes().lines().count(), 4);
+
+    // Someone else's change to the files refuses both, however often it is tried.
+    fs::write(repo.join("notes.txt"), "mine\n").unwrap();
+    for _ in 0..2 {
+        let (code, _, said) = rewind(&["--at-seq", &one, "--target", "both", "--yes"]);
+        assert!(code != 0 && said.contains("changed outside Sei"), "{said}");
+        assert_eq!(notes(), "mine\n");
+        assert!(
+            positions(dir.path(), &id)
+                .iter()
+                .any(|(_, _, l)| l.contains("edit three"))
+        );
+    }
+    fs::write(repo.join("notes.txt"), "start\nmore\nmore\nmore\n").unwrap();
+
+    // Both go back. The message that left first is there to be sent again.
+    let (code, out, said) = rewind(&["--at-seq", &one, "--target", "both", "--yes"]);
+    assert_eq!((code, out.as_str()), (0, "fake:edit two"), "{said}");
+    assert_eq!(notes(), "start\nmore\n");
+    let now = positions(dir.path(), &id);
+    assert!(
+        !now.iter()
+            .any(|(_, _, l)| l.contains("edit two") || l.contains("edit three"))
+    );
+    assert!(stored(dir.path()).starts_with(&history));
+    let db = rusqlite::Connection::open(dir.path().join("space/sei.db")).unwrap();
+    let usable: i64 = db
+        .query_row(
+            "SELECT count(*) FROM physical_sessions WHERE status<>'expired'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(usable, 0);
+
+    // The next turn runs in a new thread that is told only what was kept.
+    let (code, said, given) = go_on(dir.path(), &log, &id, "fake:edit four", &[]);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(given[0], "start");
+    let given = given.join("\n");
+    for (text, told) in [("one", true), ("two", false), ("three", false)] {
+        assert_eq!(given.contains(&format!("edit {text}")), told, "{given}");
+    }
+
+    // Undone, it is where it was; the rewind and the turn after it stay on record.
+    let workers = || {
+        let daemon = daemon_pid(dir.path()).to_string();
+        let found = Command::new("pgrep")
+            .args(["-P", &daemon, "-f", " worker"])
+            .output();
+        found
+            .unwrap()
+            .stdout
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count()
+    };
+    assert_eq!(workers(), 1, "still loaded from the last turn");
+    let (code, _, said) = rewind(&["--undo", "--target", "chat", "--yes"]);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(workers(), 0, "it still knew what has left");
+    let now: Vec<_> = positions(dir.path(), &id)
+        .into_iter()
+        .map(|p| p.2)
+        .collect();
+    let has = |text: &str| now.iter().any(|line| line.contains(text));
+    assert!(has("edit three") && !has("edit four"), "{now:?}");
+    let status = session(dir.path(), &["status", &id]).1;
+    assert!(
+        status.contains(&format!("rewound to {one}")) && status.contains("rewind undone"),
+        "{status}"
+    );
+    assert!(
+        stored(dir.path())
+            .iter()
+            .any(|(_, payload)| payload.contains("edit four"))
+    );
+    let given = go_on(dir.path(), &log, &id, "fake:edit five", &[])
+        .2
+        .join("\n");
+    assert!(
+        given.starts_with("start") && given.contains("edit three") && !given.contains("edit four"),
+        "{given}"
+    );
+}
+
+#[test]
+fn a_fork_leaves_its_running_source_alone_and_can_take_the_code_along() {
+    let (dir, repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    fs::write(repo.join("notes.txt"), "start\n").unwrap();
+    let id = turn(
+        dir.path(),
+        &["exec", "--project", &project, "fake:edit one"],
+    );
+    let one = {
+        assert_eq!(go_on(dir.path(), &log, &id, "fake:edit two", &[]).0, 0);
+        before(dir.path(), &id, "edit two")
+    };
+    // The source is in the middle of a tool.
+    let mut args = vec!["--bg", "-r", &id];
+    args.extend(PASS);
+    args.push("fake:tool three");
+    assert!(sei(dir.path(), "hang", &args).status.success());
+    wait_for("the turn to start", || turns(&log).len() == 3);
+    let refused = session(
+        dir.path(),
+        &["rewind", &id, "--at-seq", &one, "--target", "chat", "--yes"],
+    );
+    assert!(
+        refused.0 != 0 && refused.2.contains("sei stop"),
+        "{refused:?}"
+    );
+
+    let (code, made, said) = session(
+        dir.path(),
+        &["fork", &id, "--at-seq", &one, "--code", "--json"],
+    );
+    assert_eq!(code, 0, "{said}");
+    let made: serde_json::Value = serde_json::from_str(&made).unwrap();
+    let child = made["session_id"].as_str().unwrap();
+    let worktree: String = rusqlite::Connection::open(dir.path().join("space/sei.db"))
+        .unwrap()
+        .query_row(
+            "SELECT c.root_path FROM workspaces w JOIN checkouts c ON c.id=w.checkout_id WHERE w.id=?",
+            [made["workspace_id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let read = |root: &Path| fs::read_to_string(root.join("notes.txt")).unwrap();
+    assert_eq!(read(Path::new(&worktree)), "start\nmore\n");
+    assert_eq!(read(&repo), "start\nmore\nmore\n");
+    // What nobody had committed is still uncommitted there.
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&worktree)
+            .args(args)
+            .output();
+        String::from_utf8(out.unwrap().stdout).unwrap()
+    };
+    assert!(git(&["status", "--porcelain"]).contains("notes.txt"));
+    assert!(!git(&["log", "--format=%s"]).contains("sei checkpoint"));
+    assert!(live(dir.path(), &id));
+
+    // From inside the turn, the fork is told about the tool that is still running there.
+    let all = positions(dir.path(), &id);
+    let latest = all.last().unwrap().0.to_string();
+    let (code, mid, said) = session(dir.path(), &["fork", &id, "--at-seq", &latest]);
+    assert!(
+        code == 0 && said.contains("may have taken effect"),
+        "{said}"
+    );
+    let (code, _, given) = go_on(dir.path(), &log, &mid, "fake:edit aside", &[]);
+    assert!(
+        code == 0 && given.join(" ").contains("had no result yet"),
+        "{given:?}"
+    );
+    fs::write(repo.join("notes.txt"), "start\nmore\nmore\n").unwrap();
+
+    // The fork goes on by itself, in its own thread and directory, with the shared history.
+    let (code, said, given) = go_on(dir.path(), &log, child, "fake:edit four", &[]);
+    assert_eq!(code, 0, "{said}");
+    let given = given.join("\n");
+    assert!(
+        given.starts_with("start") && given.contains("edit one") && !given.contains("edit two"),
+        "{given}"
+    );
+    assert_eq!(read(Path::new(&worktree)), "start\nmore\nmore\n");
+    assert_eq!(read(&repo), "start\nmore\nmore\n");
+    fs::write(log.with_extension("log.go"), "").unwrap();
+    wait_for("the source to finish", || !live(dir.path(), &id));
+
+    // From the end, in one command, on the same files.
+    let mut args = vec!["-p", "--output-format", "json", "-r", &id, "--fork-session"];
+    args.extend(PASS);
+    args.push("fake:edit five");
+    let out = sei(dir.path(), "hang", &args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let other = result["session"]["session_id"].as_str().unwrap();
+    assert_ne!(other, id);
+    let lines = |id: &str| -> String {
+        positions(dir.path(), id)
+            .into_iter()
+            .map(|p| p.2 + "\n")
+            .collect()
+    };
+    assert!(lines(other).contains("tool three") && lines(other).contains("edit five"));
+    assert!(!lines(&id).contains("edit five") && !lines(&id).contains("edit four"));
+}

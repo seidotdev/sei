@@ -47,46 +47,12 @@ pub(super) fn fork(
     cut: i64,
 ) -> Result<ForkResult> {
     check_head(tx, head)?;
-    // A purge between reservation and commit covers only its confirmed readers.
-    if tx
-        .prepare_cached(
-            "SELECT 1 FROM rpc_idempotency_receipts
-             WHERE kind='purge_outbox' AND caller_key LIKE 'purge/%' AND response_json IS NULL",
-        )?
-        .exists([])?
-    {
+    if child == head.agent_id {
         return Err(StoreError::Conflict);
     }
-    // The cut must lie on the parent's current path: in the head, or inside an ancestor's
-    // inherited range. The child then descends from the segment that really holds it.
+    // The child descends from the segment that really holds the cut.
     let source = from.unwrap_or(head.head_segment_id);
-    let visible: Option<Option<i64>> = tx
-        .query_row(
-            "SELECT end_seq FROM segment_paths WHERE segment_id=? AND member_id=?",
-            (head.head_segment_id, source),
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(end) = visible else {
-        return Err(StoreError::Conflict);
-    };
-    if child == head.agent_id || cut < 0 || cut > end.unwrap_or(head.stream_seq) {
-        return Err(StoreError::Conflict);
-    }
-    // Every inherited range must be complete, including ranges on older ancestors.
-    let complete: bool = tx.query_row(
-        "WITH prefix AS (
-            SELECT member_id, coalesce(end_seq,?2) AS last FROM segment_paths WHERE segment_id=?1
-         ) SELECT EXISTS(SELECT 1 FROM prefix WHERE member_id=?1)
-              AND NOT EXISTS(SELECT 1 FROM prefix p WHERE
-                (SELECT count(*) FROM timeline_events WHERE segment_id=p.member_id AND stream_seq<=p.last)<>p.last
-                OR (p.last>0 AND NOT EXISTS(SELECT 1 FROM timeline_events WHERE segment_id=p.member_id
-                    AND stream_seq=p.last AND batch_end_stream_seq=p.last)))",
-        (source, cut), |row| row.get(0),
-    )?;
-    if !complete {
-        return Err(StoreError::Conflict);
-    }
+    let new = branch(tx, head.head_segment_id, source, cut)?;
 
     // Attach the provisioned child only while its initial root is still empty.
     let untouched: bool = tx.query_row(
@@ -99,21 +65,6 @@ pub(super) fn fork(
     if !untouched {
         return Err(StoreError::Conflict);
     }
-
-    let new: i64 = tx.query_row(
-        "INSERT INTO segments(segment_uuid,parent_id,base_seq,created_at)
-         VALUES(lower(hex(randomblob(16))),?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now')) RETURNING segment_id",
-        (source, cut), |row| row.get(0),
-    )?;
-    tx.execute(
-        "INSERT INTO segment_paths(segment_id,member_id,end_seq)
-         SELECT ?1, member_id, coalesce(end_seq,?2) FROM segment_paths WHERE segment_id=?3",
-        (new, cut, source),
-    )?;
-    tx.execute(
-        "INSERT INTO segment_paths(segment_id,member_id,end_seq) VALUES(?,?,NULL)",
-        (new, new),
-    )?;
     let moved = tx.execute(
         "UPDATE agents SET head_segment_id=?, path_version=path_version+1 WHERE id=? AND path_version=0",
         (new, child.to_string()),
@@ -134,4 +85,60 @@ pub(super) fn fork(
         child_agent: child,
         child_segment,
     })
+}
+
+/// A new, empty segment that inherits `path` up to `cut` in `source`. Nobody is on it yet.
+pub(super) fn branch(tx: &Transaction<'_>, path: i64, source: i64, cut: i64) -> Result<i64> {
+    // A purge between reservation and commit covers only its confirmed readers.
+    if tx
+        .prepare_cached(
+            "SELECT 1 FROM rpc_idempotency_receipts
+             WHERE kind='purge_outbox' AND caller_key LIKE 'purge/%' AND response_json IS NULL",
+        )?
+        .exists([])?
+    {
+        return Err(StoreError::Conflict);
+    }
+    // The cut must lie on the path: in its last segment, or inside an ancestor's inherited range.
+    let end: Option<i64> = tx
+        .query_row(
+            "SELECT coalesce(end_seq,(SELECT max(stream_seq) FROM timeline_events WHERE segment_id=?2),0)
+             FROM segment_paths WHERE segment_id=?1 AND member_id=?2",
+            (path, source),
+            |r| r.get(0),
+        )
+        .optional()?;
+    if cut < 0 || end.is_none_or(|end| cut > end) {
+        return Err(StoreError::Conflict);
+    }
+    // Every inherited range must be complete, including ranges on older ancestors.
+    let complete: bool = tx.query_row(
+        "WITH prefix AS (
+            SELECT member_id, coalesce(end_seq,?2) AS last FROM segment_paths WHERE segment_id=?1
+         ) SELECT EXISTS(SELECT 1 FROM prefix WHERE member_id=?1)
+              AND NOT EXISTS(SELECT 1 FROM prefix p WHERE
+                (SELECT count(*) FROM timeline_events WHERE segment_id=p.member_id AND stream_seq<=p.last)<>p.last
+                OR (p.last>0 AND NOT EXISTS(SELECT 1 FROM timeline_events WHERE segment_id=p.member_id
+                    AND stream_seq=p.last AND batch_end_stream_seq=p.last)))",
+        (source, cut), |row| row.get(0),
+    )?;
+    if !complete {
+        return Err(StoreError::Conflict);
+    }
+
+    let new: i64 = tx.query_row(
+        "INSERT INTO segments(segment_uuid,parent_id,base_seq,created_at)
+         VALUES(lower(hex(randomblob(16))),?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now')) RETURNING segment_id",
+        (source, cut), |row| row.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO segment_paths(segment_id,member_id,end_seq)
+         SELECT ?1, member_id, coalesce(end_seq,?2) FROM segment_paths WHERE segment_id=?3",
+        (new, cut, source),
+    )?;
+    tx.execute(
+        "INSERT INTO segment_paths(segment_id,member_id,end_seq) VALUES(?,?,NULL)",
+        (new, new),
+    )?;
+    Ok(new)
 }

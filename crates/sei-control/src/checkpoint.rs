@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use tokio::sync::{OwnedRwLockReadGuard, RwLock};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 fn error(code: ErrorCode, message: impl Into<String>) -> SeiError {
     SeiError {
@@ -81,12 +81,17 @@ fn refs_of(c: &Checkpoint) -> Result<Refs, SeiError> {
 /// What the directory should hold now if nothing outside Sei touched it: the last snapshot,
 /// or what an in-place rollback after it put there.
 fn expected_state(last: &Checkpoint) -> Result<Vec<String>, SeiError> {
-    match last.refs_json.pointer("/rollback") {
-        Some(r) if r["mode"] == "in_place" && r.get("error").is_none() => {
-            Ok(serde_json::from_value(r["state"].clone()).unwrap_or_default())
-        }
-        _ => Ok(refs_of(last)?.state()),
+    if rolled_back(last) {
+        let state = last.refs_json["rollback"]["state"].clone();
+        return Ok(serde_json::from_value(state).unwrap_or_default());
     }
+    Ok(refs_of(last)?.state())
+}
+
+/// Whether the rollback this snapshot protects did change the directory.
+fn rolled_back(c: &Checkpoint) -> bool {
+    let rollback = &c.refs_json["rollback"];
+    rollback["mode"] == "in_place" && rollback.get("error").is_none()
 }
 
 fn hex(digest: [u8; 32]) -> String {
@@ -106,6 +111,20 @@ fn unhex(text: &str) -> io::Result<[u8; 32]> {
 
 /// A turn's hold on its checkout. While any turn holds one, the checkout cannot be rolled back.
 pub type TurnHold = OwnedRwLockReadGuard<()>;
+
+/// A checkout nobody else can work in while this is held.
+pub struct Alone {
+    ws: WorkspaceView,
+    _write: OwnedRwLockWriteGuard<()>,
+}
+
+/// See [`disk::uncommit`]. A snapshot of a repository without a commit stays as it is.
+pub async fn uncommit(dir: PathBuf, commit: String, head: Option<String>) -> Result<(), SeiError> {
+    match head {
+        Some(head) => blocking(move || disk::uncommit(&dir, &commit, &head)).await,
+        None => Ok(()),
+    }
+}
 
 pub struct Checkpoints {
     home: PathBuf,
@@ -456,10 +475,31 @@ impl Checkpoints {
         .await
     }
 
-    /// Roll a workspace back to `target`. A protection snapshot of the current state is taken
-    /// first and recorded, so the rollback can itself be rolled back; the outcome, success or
-    /// not, is written on it and on the agent's timeline.
+    /// The commit that holds a snapshot of one repository, and the commit it was made on.
+    pub async fn commit_of(
+        &self,
+        target: CheckpointId,
+    ) -> Result<(String, Option<String>), SeiError> {
+        match refs_of(&self.store.find_checkpoint(target).await?)? {
+            Refs::Git { mut repos } if repos.len() == 1 => {
+                let snap = repos.remove(0);
+                Ok((snap.commit, snap.head_sha))
+            }
+            _ => Err(error(
+                ErrorCode::Conflict,
+                "only the code of a single Git repository can be put into a new worktree",
+            )),
+        }
+    }
+
+    /// Roll a workspace back to `target`.
     pub async fn rollback(&self, target: CheckpointId) -> Result<Value, SeiError> {
+        let alone = self.alone(target).await?;
+        self.restore(&alone, target, false).await
+    }
+
+    /// Take the checkout `target` belongs to for a rollback. Refused while a turn works there.
+    pub async fn alone(&self, target: CheckpointId) -> Result<Alone, SeiError> {
         let goal = self.store.find_checkpoint(target).await?;
         if goal.status != CheckpointStatus::Ready {
             return Err(error(
@@ -480,7 +520,22 @@ impl Checkpoints {
                 "another session is working in this checkout; roll back when its turn ends",
             )
         })?;
-        let (git, dirs) = Self::targets(&ws)?;
+        Ok(Alone { ws, _write })
+    }
+
+    /// Put the code of `target` back. A protection snapshot of the current state is taken first
+    /// and recorded, so this can itself be rolled back; the outcome, success or not, is written
+    /// on it and on the agent's timeline. With `in_place_only`, a state that would need a
+    /// separate directory is refused instead.
+    pub async fn restore(
+        &self,
+        alone: &Alone,
+        target: CheckpointId,
+        in_place_only: bool,
+    ) -> Result<Value, SeiError> {
+        let ws = &alone.ws;
+        let goal = self.store.find_checkpoint(target).await?;
+        let (git, dirs) = Self::targets(ws)?;
         if git {
             let check = dirs.clone();
             let locked = blocking(move || {
@@ -502,10 +557,12 @@ impl Checkpoints {
         let last = earlier
             .iter()
             .filter(|c| c.agent_id == goal.agent_id)
+            // What a rollback that left the directory alone found there is not Sei's own work.
+            .filter(|c| c.kind != CheckpointKind::PreRollback || rolled_back(c))
             .max_by_key(|c| c.ordinal)
             .cloned();
         let pre = self
-            .record(&ws, goal.agent_id, CheckpointKind::PreRollback, None, None)
+            .record(ws, goal.agent_id, CheckpointKind::PreRollback, None, None)
             .await?;
         let pre_refs = refs_of(&pre)?;
 
@@ -522,6 +579,10 @@ impl Checkpoints {
             None => self.in_place(&goal_refs, &pre_refs, dirs[0].clone()).await.map(|()| {
                 json!({ "mode": "in_place", "state": goal_refs.state() })
             }),
+            Some(reason) if in_place_only => Err(error(
+                ErrorCode::Conflict,
+                format!("{reason}, so nothing was changed here; a fork can take the code along"),
+            )),
             Some(reason) => self.isolated(&goal_refs, &pre).await.map(|dirs| {
                 json!({ "mode": "isolated", "reason": reason, "dirs": dirs, "state": pre_refs.state() })
             }),

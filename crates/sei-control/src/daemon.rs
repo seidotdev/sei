@@ -19,6 +19,7 @@ use std::{
 };
 use tokio::{net::UnixStream, sync::Notify};
 
+mod branch;
 mod queue;
 
 /// How long a cold-started daemon waits for its launcher's first connection.
@@ -936,6 +937,8 @@ async fn handle(
             let mut found = json!(summary);
             found["turn"] = json!(shared.store.progress(session).await?);
             found["inputs"] = json!(shared.store.queue(session).await?);
+            found["operations"] =
+                json!(sei_store::BranchStore::operations(&shared.store, session).await?);
             // Whether this daemon still has the Worker that would report more.
             let live = shared.live.lock().unwrap().get(&session).cloned();
             found["live"] = json!(live.is_some());
@@ -951,6 +954,8 @@ async fn handle(
         "agent.steer" => queue::steer(shared, params).await,
         "agent.queue_resume" => queue::resume(shared, params).await,
         "agent.switch_provider" => switch(shared, params, key).await,
+        "agent.fork" => branch::fork(shared, params, key).await,
+        "agent.rewind" => branch::rewind(shared, params, key).await,
         // Only a full ID stops work; a name could match the wrong Session.
         "session.stop" => {
             let session: AgentId = params["session_id"]
@@ -1917,7 +1922,7 @@ async fn history(
                         .ok_or_else(|| internal("a batch without its last event"))?,
                     view: view.clone(),
                 };
-                let event = crate::live::event_view(
+                let mut event = crate::live::event_view(
                     row["id"].as_str().unwrap_or_default(),
                     &row["kind"],
                     &row["payload_json"],
@@ -1926,6 +1931,8 @@ async fn history(
                     row["turn_id"].as_str(),
                     row["raw_event_id"].as_str(),
                 );
+                // Unlike the position in its segment, this one names a point across a fork.
+                event["seq"] = row["seq"].clone();
                 let frame = crate::live::Frame {
                     topic: "agent.event",
                     position: sei_types::envelope::Position::Durable {

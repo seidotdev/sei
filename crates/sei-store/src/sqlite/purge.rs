@@ -126,6 +126,20 @@ fn resolve(tx: &Transaction<'_>, target: &PurgeTarget) -> Result<PurgeScope> {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
+            // What the Session itself wrote and then rewound past is still stored.
+            let left = row.is_none();
+            let row = match row {
+                Some(row) => Some(row),
+                None => tx
+                    .query_row(
+                        "SELECT e.agent_id,e.segment_id,e.stream_seq,e.seq,s.segment_uuid FROM timeline_events e
+                         JOIN agents a ON a.id=e.agent_id AND a.deleted_at IS NULL
+                         JOIN segments s ON s.segment_id=e.segment_id WHERE e.agent_id=? AND e.id=?",
+                        (agent.to_string(), event.to_string()),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .optional()?,
+            };
             let Some((writer, segment_id, stream_seq, seq, segment)) = row else {
                 // Archived history is visible only through its seal. Do not widen the request.
                 return if segment::require_hot_history(tx, *agent).is_err() {
@@ -142,12 +156,18 @@ fn resolve(tx: &Transaction<'_>, target: &PurgeTarget) -> Result<PurgeScope> {
             if sealed {
                 return Err(StoreError::SealedEvent);
             }
+            let mut readers = readers(tx, segment_id, stream_seq)?;
+            if left {
+                // It can go back there, so it needs the same permission as a reader.
+                readers.push(*agent);
+                readers.sort_by_key(ToString::to_string);
+            }
             Ok(PurgeScope::Event {
                 event_id: *event,
                 writer: parse(writer)?,
                 segment,
                 stream_seq,
-                readers: readers(tx, segment_id, stream_seq)?,
+                readers,
                 blobs: blob_refs(
                     tx,
                     "SELECT j.value FROM timeline_events e, json_tree(e.payload_json) j
@@ -214,7 +234,7 @@ fn review(
     ))
 }
 
-fn invalidate_bindings(tx: &Transaction<'_>, agents: &[AgentId]) -> Result<()> {
+pub(super) fn invalidate_bindings(tx: &Transaction<'_>, agents: &[AgentId]) -> Result<()> {
     for agent in agents {
         // Native handles may hold the erased text. The next turn starts from purged history.
         tx.execute(

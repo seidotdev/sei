@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 // one.
 const BUDGET: usize = 32 * 1024;
 /// How a takeover by the person at this computer is recorded.
-const LOCAL_OWNER: &str = "owner@local";
+pub(super) const LOCAL_OWNER: &str = "owner@local";
 
 /// What the agent may still see starts after this: its own reset, or that of the Task it runs.
 pub(super) fn reset(tx: &Transaction<'_>, agent: &str) -> Result<i64> {
@@ -39,7 +39,7 @@ pub(super) fn reset(tx: &Transaction<'_>, agent: &str) -> Result<i64> {
 }
 
 /// Refused unless a person controls the Session: they took over exactly the Task it has, or
-/// they started it and no Task ever ran on it. A Task's context starts at its reset boundary,
+/// they started or forked it and no Task ever ran on it. A Task's context starts at its reset boundary,
 /// which moving the conversation would step over; that it is idle just now proves nothing.
 pub(super) fn controlled(tx: &Transaction<'_>, agent: &str) -> Result<()> {
     let held: bool = tx.query_row(
@@ -48,7 +48,7 @@ pub(super) fn controlled(tx: &Transaction<'_>, agent: &str) -> Result<()> {
            THEN NOT EXISTS(SELECT 1 FROM tasks WHERE active_agent_id IS NOT ?1 OR held_by_member_id IS NOT ?2)
            ELSE NOT EXISTS(SELECT 1 FROM work_items WHERE bound_agent_id=?1)
              AND NOT EXISTS(SELECT 1 FROM runs WHERE agent_id=?1)
-             AND coalesce((SELECT actor_kind='user' AND kind='message.user' FROM timeline_events
+             AND coalesce((SELECT actor_kind='user' AND kind IN ('message.user','branch.created') FROM timeline_events
                WHERE agent_id=?1 ORDER BY seq LIMIT 1),0) END",
         (agent, LOCAL_OWNER),
         |r| r.get(0),
@@ -506,11 +506,9 @@ pub(super) fn hand_over(
         &format!("UPDATE physical_sessions SET account_ref=?,model=coalesce(model,?),native_thread_id=?,updated_at={NOW} WHERE id=?"),
         (&opened.account_ref, &opened.model, resumed, physical.to_string()),
     )?;
-    if ordinal == 1 {
-        return nothing(tx, agent);
-    }
     let (elsewhere, came_back): (bool, bool) = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM physical_sessions WHERE agent_id=?1 AND ordinal<?2 AND NOT (provider=?3 AND ?4 IS NOT NULL AND native_thread_id IS ?4)),
+        "SELECT EXISTS(SELECT 1 FROM physical_sessions WHERE agent_id=?1 AND ordinal<?2 AND NOT (provider=?3 AND ?4 IS NOT NULL AND native_thread_id IS ?4))
+             OR EXISTS(SELECT 1 FROM agents a JOIN segments s ON s.segment_id=a.head_segment_id WHERE a.id=?1 AND s.base_seq>0),
            NOT EXISTS(SELECT 1 FROM physical_sessions WHERE agent_id=?1 AND ordinal=?2-1 AND provider=?3 AND native_thread_id=?4)",
         (&id, ordinal, &provider, resumed),
         |r| Ok((r.get(0)?, r.get(1)?)),
