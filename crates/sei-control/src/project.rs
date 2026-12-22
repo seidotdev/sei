@@ -84,8 +84,7 @@ fn strip_git(path: &str) -> &str {
         .trim_end_matches('/')
 }
 
-/// `host/path` in lower case, without credentials, port or `.git`. Ported from t3code's
-/// `normalizeGitRemoteUrl`.
+/// `host/path` in lower case, without credentials, port or `.git`.
 // shortcut: no punycode or percent-decoding of hosts and paths; add both if two spellings of
 // one repository register as two projects.
 pub fn normalize_remote(url: &str) -> String {

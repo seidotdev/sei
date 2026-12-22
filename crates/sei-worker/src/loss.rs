@@ -1,4 +1,4 @@
-//! What deleting a checkout would lose. Ported from git-cow's cleanup checks, with Paseo's
+//! What deleting a checkout would lose. Ported from git-cow's cleanup checks, and a
 //! `--not --remotes` test for commits nobody else holds.
 use crate::checkout::git;
 use serde::Serialize;

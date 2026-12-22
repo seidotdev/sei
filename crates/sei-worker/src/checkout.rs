@@ -177,8 +177,7 @@ pub struct Member {
 }
 
 /// One worktree per repository under `root`. If any fails, the ones made so far are removed in
-/// reverse order and `root` goes too, so a failed attempt leaves nothing behind. Ported from
-/// Orca's task-folder materializer.
+/// reverse order and `root` goes too, so a failed attempt leaves nothing behind.
 pub fn create_task_folder(
     root: &Path,
     repos: &[(String, PathBuf, PathBuf)],
@@ -284,8 +283,8 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Link `shared` and copy `include` from the source checkout into a new worktree, as Orca
-/// does: only existing, gitignored entries that stay inside the source, never over an
+/// Link `shared` and copy `include` from the source checkout into a new worktree:
+/// only existing, gitignored entries that stay inside the source, never over an
 /// existing destination, sharing first. Paths come from the approved configuration.
 pub fn link_paths(
     source: &Path,

@@ -39,7 +39,7 @@ const FILE: &str = "trusted-repos.json";
 const INCLUDE: &str = "ignored files copied into new worktrees";
 
 /// The literal paths an include list names: one per line, `#` comments and blank lines
-/// skipped, globs and negations ignored, as Orca reads `.worktreeinclude`.
+/// skipped, globs and negations ignored.
 pub fn include_paths(bytes: &[u8]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in String::from_utf8_lossy(bytes).lines() {
@@ -449,7 +449,7 @@ fn load(home: &Path) -> io::Result<Approvals> {
     }
 }
 
-/// Write to a fresh private file, then rename it into place (Orca's trust-file pattern).
+/// Write to a fresh private file, then rename it into place.
 fn save(home: &Path, approvals: &Approvals) -> io::Result<()> {
     let temp: PathBuf = home.join(format!(".{FILE}.{}.tmp", ulid::Ulid::generate()));
     let result = (|| {

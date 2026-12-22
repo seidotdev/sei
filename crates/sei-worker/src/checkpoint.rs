@@ -120,7 +120,7 @@ pub fn forget(repo: &Path, id: &str) -> io::Result<()> {
 /// Snapshot the work tree, tracked and untracked files alike, minus ignored ones, and pin it
 /// under `refs/sei/checkpoints/<id>`.
 // shortcut: hashes every changed and untracked file on each capture; keep the scratch index
-// between captures (as t3code does) when large trees make this slow.
+// between captures when large trees make this slow.
 pub fn capture(repo: &Path, id: &str, previous: Option<&str>) -> io::Result<GitSnapshot> {
     let root = toplevel(repo)?;
     let head = head_of(&root);
