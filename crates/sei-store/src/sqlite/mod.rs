@@ -130,6 +130,10 @@ pub enum StoreError {
     Fenced,
     #[error("invalid event record")]
     InvalidEvent,
+    #[error(
+        "at most 32 variables can be allowed, named with letters, digits and `_`, and none whose name starts with SEI_"
+    )]
+    EnvNames,
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error("a newer version of Sei wrote this; use that version for this Space")]
@@ -179,7 +183,9 @@ impl StoreError {
             Self::CorruptSeal | Self::BackupCancelled | Self::DiskPressure => ErrorCode::Internal,
             Self::WriterActive => ErrorCode::Conflict,
             Self::BudgetExceeded | Self::OverBudget(_) => ErrorCode::BudgetExceeded,
-            Self::InvalidEvent | Self::SealedEvent | Self::NotACut(_) => ErrorCode::InvalidParams,
+            Self::InvalidEvent | Self::EnvNames | Self::SealedEvent | Self::NotACut(_) => {
+                ErrorCode::InvalidParams
+            }
             Self::Json(_)
             | Self::ForeignDatabase
             | Self::UnsupportedDirectory(_)

@@ -406,3 +406,22 @@ async fn a_failed_turn_says_why_and_zeros_pi_reports_are_not_counted() {
         (Some(500), Some(128_000))
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_41st_request_to_the_model_ends_a_pi_turn_before_its_tools() {
+    for (calls, tools) in [(40, 39 * 3), (41, 40 * 3)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (outcome, facts) = once(dir.path(), &format!("fake:calls {calls}")).await;
+        assert_eq!(of(&facts, "tool.call").len(), tools);
+        assert_eq!(sent(dir.path(), "asked").len(), calls);
+        assert_eq!(sent(dir.path(), "prompt:").len(), 1);
+        if calls == 40 {
+            assert_eq!(outcome.end, TurnEnd::Completed);
+            continue;
+        }
+        let end = format!("{:?}", outcome.end);
+        assert!(end.starts_with("Failed"), "{end}");
+        assert!(end.contains("more than 40 times"), "{end}");
+        assert_eq!(outcome.cause, Some(sei_types::store::Cause::TooLong));
+    }
+}

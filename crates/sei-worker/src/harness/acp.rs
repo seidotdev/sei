@@ -457,6 +457,11 @@ impl Session {
                 exit_code: None,
             },
         );
+        // shortcut: ACP names no requests, so tools of one answer that run one by one count as
+        // several; settle this per engine when the first one may start.
+        if !capture.unfinished() {
+            capture.rounds = capture.rounds.max(1) + 1;
+        }
         if let Some(outcome) = outcome {
             outcome.observed_tools.push(name);
             if done && access(call.kind) == Some(Access::Write) {

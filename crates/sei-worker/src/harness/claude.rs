@@ -47,6 +47,8 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> (Vec<String>, Vec<(OsString, 
         "--setting-sources=user",
         &format!("--settings={settings}"),
         &format!("--add-dir={}", spec.cwd.display()),
+        // Claude Code then stops by itself before it asks once more.
+        &format!("--max-turns={}", spec.limits.rounds),
         &format!("{session}={thread}"),
     ]
     .map(String::from)
@@ -328,7 +330,13 @@ impl Session {
             "system" => self.system(frame, capture),
             // What a subagent says inside its own call is not this conversation.
             "stream_event" | "assistant" | "user" if !frame["parent_tool_use_id"].is_null() => {}
-            "stream_event" => self.stream(&frame["event"], capture),
+            "stream_event" => {
+                // One for each request, also when Claude Code repeats one that broke off.
+                if mine && frame["event"]["type"] == "message_start" {
+                    capture.rounds += 1;
+                }
+                self.stream(&frame["event"], capture);
+            }
             "assistant" => self.assistant(frame, capture, outcome.filter(|_| mine)),
             "user" => results(frame, capture, outcome),
             "rate_limit_event" => {
@@ -510,6 +518,8 @@ impl Session {
         self.used(frame, capture);
         if how == "prompt_too_long" {
             capture.cause = Some(Cause::ContextFull);
+        } else if how == "max_turns" {
+            capture.cause = Some(Cause::TooLong);
         } else if capture.cause.is_none() {
             capture.cause = frame["api_error_status"].as_u64().and_then(by_status);
         }
@@ -520,8 +530,9 @@ impl Session {
             return Some(TurnEnd::Interrupted);
         }
         let errors = frame["errors"].as_array().into_iter().flatten();
-        let reason = frame["result"]
-            .as_str()
+        let reason = (how == "max_turns")
+            .then_some("the turn asked the model as often as it may and was not done, so it ended")
+            .or(frame["result"].as_str())
             .or_else(|| errors.filter_map(Value::as_str).next())
             .unwrap_or("the turn failed");
         Some(TurnEnd::Failed {

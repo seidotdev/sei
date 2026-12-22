@@ -388,6 +388,8 @@ impl Session {
                 let reason = format!("nothing worked on the prompt: {why}");
                 return Some(TurnEnd::Failed { reason });
             }
+            // Sent just before each request.
+            "turn_start" => capture.rounds += 1,
             "message_start" if frame["message"]["role"] == "assistant" => {
                 self.answers += 1;
                 capture.producer = producer(&frame["message"]);

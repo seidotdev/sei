@@ -14,7 +14,9 @@ read what turn/steer added), refuse (the same, but refuse turn/steer), mute (the
 answer turn/steer), diary (call the host tool that the prompt names after `fake:diary`, with the
 JSON arguments behind it), full (the first thread's context is full, a later one edits), error (fail with
 the JSON error behind it), acted and open (the same, after a command that finished or one that did
-not), used (report the JSON token counts behind it), busy (run one short command after the other until interrupted). With FAKE_TURNS_LOG set, every turn/start appends a
+not), used (report the JSON token counts behind it), calls and uncounted (ask the model as often as
+$FAKE_TURNS_LOG.calls says, each answer but the last with three commands, one after the other;
+`uncounted` reports no tokens). With FAKE_TURNS_LOG set, every turn/start appends a
 line to that file, outside the workspace."""
 import json, os, subprocess, sys, threading, time
 
@@ -179,14 +181,26 @@ def backoff():
     send({"method": "error", "params": dict(about, willRetry=True, error={"message": "stream disconnected"})})
     send({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": "u0", "status": "completed", "items": []}}})
 
-def busy():
+stopped = threading.Event()
+
+def calls_of_the_model():
     item = lambda kind, i: send({"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}})
+    total = int(state("calls"))
     def later():
-        for n in range(100):
-            command = {"type": "commandExecution", "id": "c%d" % n, "command": "make again"}
-            item("started", dict(command, status="inProgress"))
-            item("completed", dict(command, aggregatedOutput="ok\n", exitCode=0, status="completed"))
-            time.sleep(0.2)
+        for n in range(1, total + 1):
+            sent("asked")
+            # The last answers take their time, as a model does.
+            if stopped.wait(0.5 if n > total - 2 else 0.001):
+                return
+            for i in range(3 if n < total else 0):
+                command = {"type": "commandExecution", "id": "c%d.%d" % (n, i), "command": "make %d.%d" % (n, i)}
+                item("started", dict(command, status="inProgress"))
+                item("completed", dict(command, aggregatedOutput="ok\n", exitCode=0, status="completed"))
+            if mode == "calls":
+                used({"total": [400 * n, 0, 50 * n], "last": [400, 0, 50]})
+                used({"total": [400 * n, 0, 50 * n], "last": [400, 0, 50]})
+            send({"method": "account/rateLimits/updated", "params": {"rateLimits": {}}})
+        finish("completed")
     threading.Thread(target=later, daemon=True).start()
 
 def hold():
@@ -387,8 +401,8 @@ for line in sys.stdin:
             leave()
         elif mode in ("backoff", "deaf"):
             backoff()
-        elif mode == "busy":
-            busy()
+        elif mode in ("calls", "uncounted"):
+            calls_of_the_model()
         elif mode == "compact":
             compact()
         elif mode == "hold":
@@ -419,6 +433,7 @@ for line in sys.stdin:
             send({"id": ident, "result": {"turnId": "u1"}})
     elif method == "turn/interrupt":
         sent("interrupt:%s/%s" % (message["params"]["threadId"], message["params"]["turnId"]))
+        stopped.set()
         if mode != "deaf":
             send({"id": ident, "result": {}})
             finish("interrupted")

@@ -354,7 +354,11 @@ fn a_warm_daemon_gives_each_project_only_its_approved_variables() {
         "edit",
         &["project", "env", &pb, "--allow", "SEI_CODEX_BIN"],
     );
-    assert!(!reserved.status.success());
+    let why = String::from_utf8_lossy(&reserved.stderr);
+    assert!(
+        !reserved.status.success() && why.contains("starts with SEI_"),
+        "{why}"
+    );
 
     assert!(
         sei(dir.path(), "edit", &["daemon", "stop"])
@@ -778,9 +782,6 @@ fn configure(dir: &Path, log: &Path, up: Resident, config: &str) -> Resident {
     fs::write(dir.join("space/config.toml"), config).unwrap();
     resident(dir, log)
 }
-
-/// For a turn that calls hundreds of tools one after the other.
-const MANY_ROUNDS: &str = "[turn_limits]\nrounds = 1000\n";
 
 fn turns(log: &Path) -> Vec<String> {
     fs::read_to_string(log)
@@ -1468,8 +1469,7 @@ fn a_subscriber_that_falls_behind_loses_no_fact_and_sees_none_twice() {
     let (dir, _repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.path().join("turns.log");
-    let up = resident(dir.path(), &log);
-    let _daemon = configure(dir.path(), &log, up, MANY_ROUNDS);
+    let _daemon = resident(dir.path(), &log);
     let out = sei(
         dir.path(),
         "hang",
@@ -3867,8 +3867,7 @@ fn killing_the_daemon_again_and_again_loses_and_repeats_nothing_that_a_turn_repo
     let (dir, _repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.path().join("turns.log");
-    let up = resident(dir.path(), &log);
-    let _daemon = configure(dir.path(), &log, up, MANY_ROUNDS);
+    let _daemon = resident(dir.path(), &log);
     let id = busy(dir.path(), &project, "fake:flood", &log);
     let socket = dir.path().join("space/daemon.sock");
     let runtime = tokio::runtime::Builder::new_current_thread()

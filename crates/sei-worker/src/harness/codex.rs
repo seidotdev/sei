@@ -64,6 +64,20 @@ pub struct Session {
     before: Option<[Option<u64>; 3]>,
     /// What Codex says about the account, apart from any thread.
     account: tokio::sync::broadcast::Receiver<InboundNotification>,
+    /// The last of it about the account's limits.
+    limits: Value,
+    asked: Asked,
+}
+
+/// How often Codex asked the model in this turn. It says so only once an answer and its tools
+/// are done, with the thread's new token count. For a provider that counts no tokens, only the
+/// notice about the account's limits comes then.
+#[derive(Default)]
+struct Asked {
+    done: u32,
+    tokens: Option<u64>,
+    /// The answer called a tool, so the model is asked again as soon as it is reported.
+    called: bool,
 }
 
 /// A reply as JSON, also when it drifted from the pinned schema.
@@ -162,6 +176,8 @@ impl Session {
                     steered: Vec::new(),
                     before: None,
                     account,
+                    limits: Value::Null,
+                    asked: Asked::default(),
                 },
                 opened,
             ));
@@ -206,6 +222,8 @@ impl Session {
                 steered: Vec::new(),
                 before: None,
                 account,
+                limits: Value::Null,
+                asked: Asked::default(),
             },
             opened,
         ))
@@ -244,6 +262,8 @@ impl Session {
 
     pub async fn send(&mut self, prompt: &str) -> Result<String, Undelivered> {
         self.before = None;
+        self.notices();
+        self.asked = Asked::default();
         // Raw, so a reply that drifted from the pinned schema still yields the turn ID.
         let started = self
             .connection
@@ -366,6 +386,27 @@ impl Session {
             return None;
         }
         capture.turn_id.clone_from(&outcome.turn_id);
+        let notices = self.notices();
+        let tokens = params["tokenUsage"]["total"]["totalTokens"].as_u64();
+        let answers = match self.asked.tokens {
+            // A repeated report is no other answer.
+            before if tokens.is_some() && tokens != before => {
+                if before.is_none() {
+                    self.asked.done = 0;
+                }
+                self.asked.tokens = tokens;
+                1
+            }
+            None => notices,
+            Some(_) => 0,
+        };
+        if answers > 0 {
+            self.asked.done += answers;
+            capture.rounds = self.asked.done + u32::from(std::mem::take(&mut self.asked.called));
+        }
+        let kind = item["type"].as_str().unwrap_or_default();
+        self.asked.called |=
+            kind.ends_with("Call") || matches!(kind, "commandExecution" | "fileChange");
         match (method.as_str(), item["type"].as_str()) {
             ("item/agentMessage/delta", _) => capture.delta(
                 params["itemId"].as_str().unwrap_or_default(),
@@ -462,22 +503,28 @@ impl Session {
         None
     }
 
-    /// When the last of the limits the account has reached is over, as far as it was told.
-    fn limited_until(&mut self) -> Option<i64> {
+    /// Read what came about the account's limits, and say how often something did.
+    fn notices(&mut self) -> u32 {
         use tokio::sync::broadcast::error::TryRecvError;
-        let mut limits = Value::Null;
+        let mut notices = 0;
         loop {
             match self.account.try_recv() {
                 Ok(InboundNotification::Typed(said)) => {
                     if let Notification::AccountRateLimitsUpdated(now) = *said {
-                        limits = serde_json::to_value(now).unwrap_or_default();
+                        self.limits = serde_json::to_value(now).unwrap_or_default();
+                        notices += 1;
                     }
                 }
                 Ok(_) | Err(TryRecvError::Lagged(_)) => {}
-                Err(_) => break,
+                Err(_) => return notices,
             }
         }
-        let limits = &limits["rateLimits"];
+    }
+
+    /// When the last of the limits the account has reached is over, as far as it was told.
+    fn limited_until(&mut self) -> Option<i64> {
+        self.notices();
+        let limits = &self.limits["rateLimits"];
         ["primary", "secondary"]
             .iter()
             .map(|window| &limits[window])

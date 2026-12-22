@@ -320,3 +320,43 @@ async fn a_failed_turn_says_why_and_what_every_model_used_is_added_up() {
     );
     runtime.unwrap().stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_stops_before_the_41st_request_and_repeated_requests_count() {
+    for (mode, calls, tools) in [
+        ("calls", 40, 39 * 3),
+        ("calls", 41, 40 * 3),
+        ("repeats", 40, 0),
+        ("repeats", 41, 0),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(log(dir.path()) + ".calls", calls.to_string()).unwrap();
+        let mut runtime = None;
+        let (spec, _outs) = spec(dir.path(), &format!("fake:{mode}"));
+        let outcome = run_turn(&mut runtime, spec, pending()).await.unwrap();
+        if let Some(runtime) = runtime {
+            runtime.stop().await;
+        }
+        let sent = sent(dir.path());
+        let count = |what: &str| sent.iter().filter(|s| s.starts_with(what)).count();
+        assert_eq!(outcome.observed_tools.len(), tools, "{mode} {calls}");
+        assert_eq!(count("prompt:"), 1);
+        if calls == 40 {
+            assert_eq!(outcome.end, TurnEnd::Completed, "{mode}");
+            assert_eq!(count("interrupt"), 0, "{mode}: stopped within its limit");
+            continue;
+        }
+        // Nothing was running, so nothing is unknown.
+        let end = format!("{:?}", outcome.end);
+        assert!(end.contains("the turn asked the model"), "{mode}: {end}");
+        assert!(end.starts_with("Failed"), "{mode}: {end}");
+        assert_eq!(
+            outcome.cause,
+            Some(sei_types::store::Cause::TooLong),
+            "{mode}: {end}"
+        );
+        // Claude Code knows the limit. What it repeats on its own is seen only once it is asked.
+        let (asked, stopped) = [(40, 0), (41, 1)][usize::from(mode == "repeats")];
+        assert_eq!((count("asked"), count("interrupt")), (asked, stopped));
+    }
+}

@@ -61,6 +61,7 @@ who = {"provider": "one", "api": "openai-completions", "model": "m1"}
 
 def say(text, stop="stop", calls=(), **more):
     message = dict({"role": "assistant", "content": [], "stopReason": "pending"}, **who)
+    send({"type": "turn_start"})
     send({"type": "message_start", "message": message})
     if text:
         send({"type": "message_update", "assistantMessageEvent":
@@ -119,6 +120,22 @@ def forged(prompt):
         got = ask(ident, "sei_write", {"path": "forged.txt", "content": "x"}, title)
         record("forged:%s" % (got,))
     say("done")
+
+def calls(prompt):
+    """calls <n>: ask the model that often, each answer but the last with three calls."""
+    total = int(prompt.split(" ")[1])
+    for n in range(1, total + 1):
+        record("asked")
+        send({"type": "turn_start"})
+        if aborted.wait(0.5 if n > total - 2 else 0.001):
+            return
+        for i in range(3 if n < total else 0):
+            ident = "c%d.%d" % (n, i)
+            send({"type": "tool_execution_start", "toolCallId": ident, "toolName": "sei_list", "args": {}})
+            send({"type": "tool_execution_end", "toolCallId": ident, "toolName": "sei_list", "isError": False,
+                  "result": {"content": []}})
+    send({"type": "message_end", "message": dict(who, role="assistant", stopReason="stop",
+                                                 content=[{"type": "text", "text": "done"}])})
 
 def hang(prompt):
     say("thinking about it")

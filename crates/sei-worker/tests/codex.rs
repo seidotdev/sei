@@ -593,9 +593,36 @@ async fn a_turn_ends_when_the_model_takes_too_long_and_a_tool_is_none_of_its_tim
     assert_eq!(cause, None, "{end}");
     assert!(end.starts_with("Unknown"), "{end}");
     assert!(end.contains("the turn took more than 3 seconds"), "{end}");
-    let (cause, end) = ends("busy", 60, 60, 2).await;
-    assert_eq!(cause, Some(Cause::TooLong), "{end}");
-    assert!(end.contains("more than 2 times"), "{end}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_41st_request_to_the_model_ends_a_turn_however_many_tools_an_answer_calls() {
+    // Codex reports a request only when its answer and tools are done, and asks again at once.
+    // So the one too many is on its way when it is stopped, but none of its tools start.
+    for mode in ["calls", "uncounted"] {
+        for (calls, tools) in [(40, 39 * 3), (41, 40 * 3)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (spec, _) = logged(dir.path(), mode);
+            std::fs::write(format!("{}.calls", log(dir.path())), calls.to_string()).unwrap();
+            let mut runtime = None;
+            let outcome = run_turn(&mut runtime, spec, pending()).await.unwrap();
+            if let Some(runtime) = runtime {
+                runtime.stop().await;
+            }
+            let sent = sent(dir.path());
+            let count = |what: &str| sent.iter().filter(|s| s.starts_with(what)).count();
+            assert_eq!(outcome.observed_tools.len(), tools, "{mode} {calls}");
+            assert_eq!((count("asked"), count("prompt:")), (calls, 1), "{mode}");
+            if calls == 40 {
+                assert_eq!((outcome.end, outcome.cause), (TurnEnd::Completed, None));
+                continue;
+            }
+            let end = format!("{:?}", outcome.end);
+            assert!(end.starts_with("Failed"), "{mode}: {end}");
+            assert!(end.contains("more than 40 times"), "{mode}: {end}");
+            assert_eq!(outcome.cause, Some(Cause::TooLong));
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

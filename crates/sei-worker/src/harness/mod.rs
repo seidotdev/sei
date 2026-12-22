@@ -188,7 +188,7 @@ pub struct TurnLimits {
     pub answer_seconds: NonZeroU64,
     /// The whole turn, with its tools.
     pub turn_seconds: NonZeroU64,
-    /// How often the model is asked: with the prompt, and after the tools it called.
+    /// How often the model is asked: with the prompt, and again after the tools an answer calls.
     pub rounds: NonZeroU32,
 }
 
@@ -630,12 +630,6 @@ impl Runtime {
                 },
                 _ = window.tick() => {
                     capture.flush();
-                    if limit.is_none() && let Some(why) = capture.over(&spec.limits) {
-                        over = Some(why);
-                        approvals.close();
-                        interrupt = Some(session.interrupt(&turn));
-                        limit = Some(tokio::time::Instant::now() + CONFIRM);
-                    }
                     None
                 }
                 () = approvals.changed.notified(), if limit.is_none() => {
@@ -698,7 +692,17 @@ impl Runtime {
                 let _ = out.send(item).await;
             }
             match ended {
-                None => {}
+                // After every frame, so that hardly anything starts beyond a limit.
+                None => {
+                    if limit.is_none()
+                        && let Some(why) = capture.over(&spec.limits)
+                    {
+                        over = Some(why);
+                        approvals.close();
+                        interrupt = Some(session.interrupt(&turn));
+                        limit = Some(tokio::time::Instant::now() + CONFIRM);
+                    }
+                }
                 // The user asked for this end.
                 Some(TurnEnd::Interrupted) if limit.is_some() => break true,
                 Some(end) => {

@@ -349,7 +349,7 @@ fn set_harness_env(
             && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     };
     if names.len() > 32 || !names.iter().all(|n| valid(n)) {
-        return Err(StoreError::InvalidEvent);
+        return Err(StoreError::EnvNames);
     }
     names.sort();
     names.dedup();

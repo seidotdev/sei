@@ -81,7 +81,8 @@ pub struct Capture {
     pub retry_at: Option<i64>,
     /// How long the turn ran with no tool running, and since when it does so now.
     model: (Duration, Option<Instant>),
-    /// How often the model was asked: with the prompt, and after the tools it called.
+    /// How often the model was asked in this turn, by what the vendor says. One answer can
+    /// call several tools.
     pub rounds: u32,
     /// Reports in order, for the caller to send on.
     queue: Vec<Out>,
@@ -127,7 +128,6 @@ impl Capture {
     /// The prompt is on its way: the model's time starts.
     pub fn sent(&mut self) {
         self.model.1 = Some(Instant::now());
-        self.rounds += 1;
     }
 
     /// Which limit the turn is over, if any. A tool that runs is none of the model's time.

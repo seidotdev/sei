@@ -6,7 +6,9 @@ running, which ends once $FAKE_TURNS_LOG.go exists; then answer that on its own)
 (report a retry, compact, and send the end of something else before the prompt's own), vanish
 (take the prompt and exit), diary (call the host tool named after `fake:diary` with the JSON
 arguments behind it), error (fail as the JSON behind it says), used (two requests, with what
-they used). With FAKE_TURNS_LOG set, `<log>.sent` lists every session start,
+they used), calls (ask the model as often as $FAKE_TURNS_LOG.calls says, each answer but the last
+with three commands, and stop before --max-turns is passed), repeats (the same number of requests
+that broke off, each made again). With FAKE_TURNS_LOG set, `<log>.sent` lists every session start,
 instruction and prompt, and `<log>.claude` every process."""
 import json, os, sys, threading, time, uuid
 
@@ -78,6 +80,27 @@ def end(prompt=None, **more):
         result["user_message_uuid"] = prompt
     send(result)
     system("session_state_changed", state="idle")
+
+def calls(prompt, repeats=False):
+    total = int(open(str(log) + ".calls").read())
+    may = next(int(a[12:]) for a in sys.argv if a.startswith("--max-turns="))
+    begins = lambda n: send({"type": "stream_event", "parent_tool_use_id": None,
+                             "event": {"type": "message_start", "message": {"id": "msg_%d" % n}}})
+    for n in range(1, total + 1):
+        if n > may and not repeats:
+            return end(prompt, subtype="error_max_turns", is_error=True, terminal_reason="max_turns",
+                       result=None, errors=["Reached maximum number of turns (%d)" % may])
+        record(".sent", "asked")
+        begins(n)
+        # A subagent asks for itself.
+        send({"type": "stream_event", "parent_tool_use_id": "sub", "event": {"type": "message_start", "message": {"id": "s"}}})
+        for i in range(0 if repeats or n == total else 3):
+            tool("c%d.%d" % (n, i), "Bash", {"command": "make"})
+            answer("c%d.%d" % (n, i), "ok")
+    if repeats and total > may:
+        return
+    time.sleep(0.3)  # The last answer takes a moment, in which a turn over its limit is stopped.
+    end(prompt)
 
 def edit(prompt):
     with open("hello.txt", "w") as f:
@@ -223,5 +246,8 @@ for line in sys.stdin:
             diary(prompt, text)
         elif mode == "error":
             error(prompt, text)
+        elif mode in ("calls", "repeats"):
+            running = prompt
+            calls(prompt, mode == "repeats")
         else:
             {"used": used, "edit": edit, "leave": leave, "retry": retry}[mode](prompt)
