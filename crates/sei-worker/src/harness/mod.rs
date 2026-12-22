@@ -272,7 +272,9 @@ impl Runtime {
             Engine::Claude => claude::arguments(spec, &thread),
             Engine::Pi => {
                 let setup = setup.insert(pi::Setup::new(spec).map_err(unavailable)?);
-                (setup.arguments(&thread), Vec::new())
+                // Its loader would keep a copy of the gate for every folder it was started from.
+                let env = vec![("JITI_FS_CACHE".into(), "false".into())];
+                (setup.arguments(&thread), env)
             }
             Engine::Acp => {
                 acp::contained(&spec.program).map_err(unavailable)?;
