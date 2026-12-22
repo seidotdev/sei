@@ -105,8 +105,6 @@ struct Life {
     turns: usize,
     /// Devices may connect from elsewhere at any time.
     remote: bool,
-    /// Terminals open in workspaces.
-    terminals: usize,
     /// A run rests until a time that is set.
     resting: bool,
     /// Requests being carried out, and those that only watch.
@@ -115,12 +113,13 @@ struct Life {
 }
 
 impl Life {
-    fn stop_if_unused(&mut self) {
+    /// `terminals` is how many are open right now.
+    fn stop_if_unused(&mut self, terminals: usize) {
         if self.phase < Phase::Closed
             && self.seen_client
             && self.clients == 0
             && self.turns == 0
-            && self.terminals == 0
+            && terminals == 0
             && !self.resting
             && !self.resident
             && !self.remote
@@ -674,8 +673,7 @@ pub async fn run(
             listener = back;
         }
         let mut life = shared.life.lock().unwrap();
-        life.terminals = *terminals.borrow();
-        life.stop_if_unused();
+        life.stop_if_unused(*terminals.borrow());
         if life.phase == Phase::Stopping {
             break;
         }
@@ -1783,7 +1781,7 @@ impl Drop for Departure {
         // new daemon and not this one on its way out.
         self.0.update(|life| {
             life.clients -= 1;
-            life.stop_if_unused();
+            life.stop_if_unused(*self.0.workspaces.terminals.count.borrow());
         });
     }
 }
