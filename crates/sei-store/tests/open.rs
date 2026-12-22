@@ -448,7 +448,7 @@ fn upgrading_a_populated_run_database_installs_seals_and_effect_constraints() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            11
+            12
         );
         assert_eq!(
             db.query_row("SELECT count(*) FROM session_seals", [], |r| r
@@ -578,7 +578,7 @@ fn an_upgrade_that_fails_leaves_the_space_and_a_copy_as_they_were() {
     StorePool::rehearse_upgrade(&space, &scratch).unwrap();
     assert_eq!(version(&path), 3);
     drop(StorePool::open(&space).unwrap());
-    assert_eq!(version(&path), 11);
+    assert_eq!(version(&path), 12);
     assert_eq!(carried(&Connection::open(&path).unwrap()), rows);
     let left = fs::read_dir(&space).unwrap();
     assert!(
@@ -747,4 +747,21 @@ fn migration_0002_adds_run_engine_tables_and_work_item_columns_without_touching_
     refuses(&duty("2", "watching_batch"), "UNIQUE");
     allows("UPDATE coordination_duties SET status='fulfilled'");
     allows(&duty("2", "watching_batch"));
+}
+
+#[test]
+fn the_governance_migration_ends_with_34_tables() {
+    let db = Connection::open_in_memory().unwrap();
+    for sql in [
+        include_str!("../migrations/0001_initial.sql"),
+        include_str!("../migrations/0002_run_engine.sql"),
+        include_str!("../migrations/0003_session_seals.sql"),
+        include_str!("../migrations/0004_governance_ledgers.sql"),
+    ] {
+        db.execute_batch(sql).unwrap();
+    }
+    let count =
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'";
+    let count: i64 = db.query_row(count, [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 34);
 }

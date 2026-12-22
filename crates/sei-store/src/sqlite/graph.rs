@@ -488,7 +488,7 @@ pub(super) fn attach(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()>
     for (id, parent) in children() {
         tx.execute("UPDATE work_items SET parent_id=? WHERE id=?", (parent, id))?;
     }
-    Ok(())
+    super::budget::recount(tx, goal)
 }
 
 /// Let a Task that stands alone, with all of its parts and their Sessions, work towards `goal`.
@@ -697,6 +697,7 @@ fn change(
                 goal_id,
                 max_open,
                 max_drafts,
+                budget,
             } => {
                 refuse(against(tx, &id, &[])?)?;
                 // One may take the place of another.
@@ -718,6 +719,9 @@ fn change(
                         &format!("UPDATE work_items SET max_open=coalesce(?,max_open),max_drafts=coalesce(?,max_drafts),updated_at={NOW} WHERE id=?"),
                         (max_open, max_drafts, &id),
                     )?;
+                }
+                if let Some(asked) = budget {
+                    super::budget::set(tx, &id, asked)?;
                 }
             }
         }

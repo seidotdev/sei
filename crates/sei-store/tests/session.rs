@@ -1127,6 +1127,7 @@ mod handover {
 
     fn thread(turn: &DelegatedSession, injects: bool) -> Opened {
         Opened {
+            subscription: false,
             rollover: false,
             resumed: turn.resume_thread_id.is_some(),
             account_ref: Some("me".into()),
@@ -2398,6 +2399,7 @@ mod handover {
                 depends_on: Vec::new(),
                 draft: false,
                 from_task: None,
+                budget: None,
             }
         }
 
@@ -3697,7 +3699,13 @@ mod handover {
 
         mod graph {
             use super::*;
-            use sei_types::store::WorkItemChange::{self, Approve, Cancel, Complete, Update};
+            use sei_types::{
+                policy::Budget,
+                store::{
+                    BudgetView, Limit,
+                    WorkItemChange::{self, Approve, Cancel, Complete, Update},
+                },
+            };
 
             fn alone() -> (tempfile::TempDir, StorePool) {
                 let dir = tempfile::tempdir().unwrap();
@@ -3724,6 +3732,7 @@ mod handover {
                     goal_id: None,
                     max_open: Some(open),
                     max_drafts: None,
+                    budget: None,
                 }
             }
 
@@ -3734,6 +3743,7 @@ mod handover {
                     goal_id: None,
                     max_open: None,
                     max_drafts: None,
+                    budget: None,
                 }
             }
 
@@ -3744,6 +3754,7 @@ mod handover {
                     goal_id: Some(goal),
                     max_open: None,
                     max_drafts: None,
+                    budget: None,
                 }
             }
 
@@ -4727,6 +4738,255 @@ mod handover {
                     give(chain[7], own).unwrap();
                     give(chain[5], other).unwrap_err();
                 }
+            }
+
+            fn budget(usd: Option<f64>, tokens: Option<u64>) -> Budget {
+                Budget {
+                    max_usd_per_task_estimated: usd.map(|usd| usd.try_into().unwrap()),
+                    max_tokens_per_task: tokens,
+                    ..Budget::default()
+                }
+            }
+
+            fn limits(usd: Option<f64>, tokens: Option<u64>) -> WorkItemChange {
+                Update {
+                    depends_on: Vec::new(),
+                    not_depends_on: Vec::new(),
+                    goal_id: None,
+                    max_open: None,
+                    max_drafts: None,
+                    budget: Some(budget(usd, tokens)),
+                }
+            }
+
+            /// End a turn that cost so much, if anybody said so.
+            fn costs(pool: &StorePool, turn: &DelegatedSession, usd: Option<f64>) {
+                let mut end = settled(Outcome::Succeeded, 100);
+                end.usage = usd.map(|usd| Usage {
+                    cost_microusd: Some((usd * 1e6) as u64),
+                    ..end.usage.unwrap()
+                });
+                block_on(pool.finish_session(turn, end)).unwrap();
+            }
+
+            fn may(
+                pool: &StorePool,
+                turn: &DelegatedSession,
+                plan: bool,
+                day: f64,
+            ) -> Option<Limit> {
+                let day = Some(day.try_into().unwrap());
+                block_on(pool.may_send(turn, plan, day))
+                    .unwrap()
+                    .map(|no| no.why)
+            }
+
+            fn seen(pool: &StorePool, id: WorkItemId) -> Option<BudgetView> {
+                block_on(pool.work_items(Some(id)))
+                    .unwrap()
+                    .remove(0)
+                    .budget
+            }
+
+            #[test]
+            fn a_budget_counts_each_turn_once_for_its_task_and_its_goal_and_refuses_the_next() {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, task, first) = started(&dir.path().join("space"));
+                assert_eq!(seen(&pool, task), None);
+                costs(&pool, &first.session, Some(1.0));
+                // What was used before there was a limit counts too, also for a new Goal.
+                change(&pool, "a", task, limits(Some(1.5), None)).unwrap();
+                let new = WorkItemDraft {
+                    kind: WorkItemKind::Goal,
+                    from_task: Some(task),
+                    budget: Some(budget(Some(1.6), None)),
+                    ..draft(&pool, "goal")
+                };
+                let whole = create(&pool, new).unwrap();
+                let spent = |id| seen(&pool, id).unwrap().spent_microusd;
+                assert_eq!(
+                    (spent(task), spent(whole)),
+                    (Some(1_000_000), Some(1_000_000))
+                );
+                let second = run(&pool, &request(task, "two", None)).unwrap();
+                assert_eq!(may(&pool, &second.session, false, 9.0), None);
+                costs(&pool, &second.session, Some(0.5));
+                let again = settled(Outcome::Succeeded, 100);
+                assert!(block_on(pool.finish_session(&second.session, again)).is_err());
+                assert_eq!(
+                    (spent(task), spent(whole)),
+                    (Some(1_500_000), Some(1_500_000))
+                );
+                let refused = |key: &str| run(&pool, &request(task, key, None)).unwrap_err();
+                let no = refused("three");
+                assert_eq!(no.code, ErrorCode::BudgetExceeded);
+                assert!(
+                    no.message
+                        .contains("of the Task is used up: about $1.50 of $1.50")
+                );
+                // Nothing was written, so the same request goes through with a higher limit.
+                change(&pool, "b", task, limits(Some(9.0), None)).unwrap();
+                let third = run(&pool, &request(task, "three", None)).unwrap();
+                costs(&pool, &third.session, Some(0.1));
+                assert!(refused("four").message.contains("of the Goal"));
+                change(&pool, "c", whole, limits(None, None)).unwrap();
+                assert_eq!(seen(&pool, whole), None);
+                // A turn that does not say what it cost used something: it is no zero.
+                let fourth = run(&pool, &request(task, "four", None)).unwrap();
+                costs(&pool, &fourth.session, None);
+                let view = seen(&pool, task).unwrap();
+                assert_eq!(
+                    (view.spent_microusd, view.without_cost),
+                    (Some(1_600_000), true)
+                );
+                assert!(view.without_tokens);
+                assert_eq!(view.tokens, 300);
+                // Tokens are counted for harnesses that report no cost. The other limit stays.
+                change(&pool, "d", task, limits(None, Some(300))).unwrap();
+                assert!(refused("five").message.contains("300 of 300 tokens"));
+                assert_eq!(seen(&pool, task).unwrap().limit_microusd, Some(9_000_000));
+                // Another host that takes over gets neither the use back, nor an answer to what
+                // nobody saw the end of.
+                let db = db(&dir);
+                db.execute(
+                    "INSERT INTO effect_receipts(id,operation_id,work_item_id,action,destination,request_sha256,payload_json,state,created_at,updated_at)
+                     VALUES('eff_a','op',?,'email.send','a@example.com',?,'{}','unknown','now','now')",
+                    (task.to_string(), "0".repeat(64)),
+                )
+                .unwrap();
+                pool.take_over().unwrap();
+                let settle = "UPDATE effect_receipts SET state='sent' WHERE state='unknown'";
+                assert_eq!(db.execute(settle, []).unwrap(), 1);
+                assert!(refused("six").message.contains("300 of 300 tokens"));
+                assert_eq!(spent(task), Some(1_600_000));
+            }
+
+            #[test]
+            fn a_task_that_joins_a_goal_brings_what_it_already_used() {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, task, first) = started(&dir.path().join("space"));
+                costs(&pool, &first.session, Some(1.0));
+                let new = WorkItemDraft {
+                    kind: WorkItemKind::Goal,
+                    budget: Some(budget(Some(1.0), None)),
+                    ..draft(&pool, "goal")
+                };
+                let goal = create(&pool, new).unwrap();
+                let spent = |pool: &StorePool| seen(pool, goal).unwrap().spent_microusd;
+                assert_eq!(spent(&pool), Some(0));
+                let join = Update {
+                    depends_on: Vec::new(),
+                    not_depends_on: Vec::new(),
+                    goal_id: Some(goal),
+                    max_open: None,
+                    max_drafts: None,
+                    budget: None,
+                };
+                change(&pool, "join", task, join).unwrap();
+                assert_eq!(spent(&pool), Some(1_000_000));
+                let no = run(&pool, &request(task, "two", None)).unwrap_err();
+                assert!(
+                    no.message.contains("of the Goal is used up"),
+                    "{}",
+                    no.message
+                );
+            }
+
+            #[test]
+            fn a_limit_nobody_could_enforce_is_refused() {
+                let (_dir, pool) = alone();
+                let whole = create(&pool, draft(&pool, "whole")).unwrap();
+                part(&pool, "part", whole, &[]).unwrap();
+                says(
+                    change(&pool, "a", whole, limits(Some(1.0), None)),
+                    "split up",
+                );
+                let alone = create(&pool, draft(&pool, "alone")).unwrap();
+                says(
+                    change(&pool, "b", alone, limits(None, Some(u64::MAX))),
+                    "no such limit",
+                );
+                let mut day = limits(None, None);
+                if let Update {
+                    budget: Some(b), ..
+                } = &mut day
+                {
+                    b.max_usd_per_day = Some(1.0.try_into().unwrap());
+                }
+                says(change(&pool, "c", alone, day), "no such limit");
+                // No budget at all is a budget of zero: nothing runs.
+                change(&pool, "d", alone, limits(Some(0.0), None)).unwrap();
+                let no = run(&pool, &request(alone, "r", Some("codex"))).unwrap_err();
+                assert_eq!(no.code, ErrorCode::BudgetExceeded);
+            }
+
+            #[test]
+            fn a_budget_that_was_used_up_meanwhile_holds_the_prompt_of_a_turn_that_waits() {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, task, first) = started(&dir.path().join("space"));
+                change(&pool, "a", task, limits(Some(0.0), None)).unwrap();
+                assert_eq!(
+                    may(&pool, &first.session, true, 9.0),
+                    Some(Limit::OverBudget)
+                );
+                // Whoever lost the turn is told nothing about it.
+                costs(&pool, &first.session, None);
+                assert!(block_on(pool.may_send(&first.session, true, None)).is_err());
+            }
+
+            #[test]
+            fn a_daily_limit_counts_what_is_paid_by_use_and_no_plan() {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, task, first) = started(&dir.path().join("space"));
+                assert_eq!(may(&pool, &first.session, true, 1.0), None);
+                costs(&pool, &first.session, Some(5.0));
+                let turn = |key| run(&pool, &request(task, key, None)).unwrap().session;
+                let second = turn("two");
+                assert_eq!(may(&pool, &second, false, 1.0), None);
+                costs(&pool, &second, Some(1.0));
+                let third = turn("three");
+                assert_eq!(may(&pool, &third, false, 1.0), Some(Limit::OverBudget));
+                assert_eq!(may(&pool, &third, false, 1.1), None);
+                assert_eq!(may(&pool, &third, true, 1.0), None);
+                // Yesterday's use is not today's.
+                let db = db(&dir);
+                db.execute_batch(
+                    "UPDATE usage_attempts SET occurred_at='2020-01-01T00:00:00.000Z'",
+                )
+                .unwrap();
+                assert_eq!(may(&pool, &third, false, 1.0), None);
+            }
+
+            #[test]
+            fn two_silent_turns_in_a_row_hold_the_session_until_somebody_looked() {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, task, first) = started(&dir.path().join("space"));
+                let session = first.session.session_id;
+                let held = || block_on(pool.circuit_open(session)).unwrap();
+                let ends = |turn: &DelegatedSession, cause| {
+                    let mut end = settled(Outcome::Failed, 1);
+                    end.cause = cause;
+                    block_on(pool.finish_session(turn, end)).unwrap();
+                };
+                let turn = |key| run(&pool, &request(task, key, None)).unwrap().session;
+                ends(&first.session, Some(Cause::TimedOut));
+                assert!(!held());
+                // Another end in between starts the count again.
+                ends(&turn("two"), Some(Cause::RateLimited));
+                ends(&turn("three"), Some(Cause::TimedOut));
+                assert!(!held());
+                let fourth = turn("four");
+                assert_eq!(may(&pool, &fourth, false, 9.0), None);
+                ends(&fourth, Some(Cause::TimedOut));
+                assert!(held());
+                let fifth = turn("five");
+                assert_eq!(may(&pool, &fifth, false, 9.0), Some(Limit::CircuitOpen));
+                // A prompt that was not sent tells nothing about the model.
+                block_on(pool.finish_session(&fifth, settled(Outcome::NotRun, 0))).unwrap();
+                assert!(held());
+                block_on(pool.close_circuit(session)).unwrap();
+                assert!(!held());
+                assert_eq!(may(&pool, &turn("six"), false, 9.0), None);
             }
 
             #[test]
@@ -6122,6 +6382,7 @@ mod recovery {
             account_ref: Some("me".into()),
             model: Some("m".into()),
             injects: true,
+            subscription: false,
             rollover,
         }
     }

@@ -1,6 +1,6 @@
 //! Tasks, and the runs that carry them out one at a time in the Task's own Session.
 use super::{
-    Result, StoreError, StorePool, branch, dispatch, duties, effects, graph, handoff,
+    Result, StoreError, StorePool, branch, budget, dispatch, duties, effects, graph, handoff,
     project::{NOW, new_id},
     seal, session, steps,
 };
@@ -119,6 +119,9 @@ fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &WorkItemDraft) -> Re
     }
     if let Some(task) = new.from_task {
         graph::link(tx, &task.to_string(), &own)?;
+    }
+    if let Some(asked) = &new.budget {
+        budget::set(tx, &own, asked)?;
     }
     session::receipt(tx, &caller, &new.idempotency_key, CREATE, &digest, &id)?;
     Ok(id)
@@ -413,6 +416,9 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
             "the Task was changed just now; run it again",
         ));
     }
+    if let Some(why) = budget::used_up(tx, &id)? {
+        return Err(StoreError::OverBudget(why));
+    }
     if let Some(batch) = &req.batch {
         duties::expects(tx, batch, &id)?;
     }
@@ -642,6 +648,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             workspace_id: text(11)?.and_then(|v| v.parse().ok()),
             session_id: text(12)?.and_then(|v| v.parse().ok()),
             runs: Vec::new(),
+            budget: None,
         })
     })?;
     let mut needs = db.prepare(
@@ -650,6 +657,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
     rows.map(|row| {
         let mut view = row?;
         view.runs = runs(db, &view.id)?;
+        view.budget = budget::of(db, &view.id)?;
         view.depends_on = needs
             .query_map([&view.id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;

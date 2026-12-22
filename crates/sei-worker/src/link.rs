@@ -63,6 +63,8 @@ struct Activity {
     #[serde(default)]
     pass_env: Vec<String>,
     run_marker: String,
+    #[serde(default)]
+    limits: harness::TurnLimits,
     /// See [`harness::TurnSpec::allow`].
     #[serde(default)]
     allow: Vec<String>,
@@ -472,6 +474,7 @@ async fn work(
         resume_thread_id: activity.resume_thread_id,
         // Nobody answers approvals over this link yet: anything not granted fails closed.
         policy: Policy::default(),
+        limits: activity.limits,
         allow: activity.allow,
         capture: activity.capture,
         redactor: redactor.clone(),

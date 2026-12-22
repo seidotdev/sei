@@ -701,6 +701,8 @@ pub(crate) struct TurnHost<'a> {
     leaving: watch::Receiver<bool>,
     /// The user's IANA zone, which decides where a day ends.
     zone: &'a str,
+    /// What turns that no plan pays for may cost in a day.
+    pub daily: Option<sei_types::policy::SpendingLimit>,
 }
 
 fn invalid(message: &str) -> SeiError {
@@ -734,6 +736,7 @@ impl<'a> TurnHost<'a> {
             candidate: None,
             leaving,
             zone,
+            daily: None,
         }
     }
 
@@ -823,8 +826,20 @@ impl<'a> TurnHost<'a> {
                 }
             }
             "worker.opened" => {
-                let opened = serde_json::from_value(params)
+                let opened: sei_types::store::Opened = serde_json::from_value(params)
                     .map_err(|_| invalid("an open thread needs to say if it was resumed"))?;
+                // Only now is it known who pays. Nothing was sent yet.
+                let refused = (self
+                    .store
+                    .may_send(self.session, opened.subscription, self.daily))
+                .await?;
+                if refused.is_some() {
+                    let given = sei_types::store::Handover {
+                        refused,
+                        ..Default::default()
+                    };
+                    return Ok(json!(given));
+                }
                 let given = self.store.hand_over(self.session, &opened).await?;
                 self.told();
                 Ok(json!(given))
@@ -990,7 +1005,8 @@ pub(crate) fn settlement(report: Option<&Value>, session: &DelegatedSession) -> 
             // One that was opened in its place got nothing worth continuing.
             native_thread_id: session.resume_thread_id.clone().filter(|thread| {
                 let opened = outcome.and_then(|o| o["thread_id"].as_str());
-                why == "unavailable" && opened.is_none_or(|opened| opened == thread)
+                matches!(why, "over_budget" | "circuit_open")
+                    || why == "unavailable" && opened.is_none_or(|opened| opened == thread)
             }),
             turn_id: None,
             model: None,

@@ -1,0 +1,257 @@
+//! What Tasks, Goals and paid accounts may use, and what holds a Session whose model keeps taking
+//! too long. Nothing is reserved: a turn that started goes on, and the next one is not sent.
+use super::{Result, StoreError, StorePool, project::NOW, runs, session};
+use rusqlite::{Connection, OptionalExtension, Transaction};
+use sei_types::{
+    policy::{Budget, SpendingLimit},
+    store::{BudgetView, DelegatedSession, Limit, Refused, StoreResult},
+};
+
+/// After so many turns in a row that the model took too long in, somebody has to look at it.
+const TIMEOUTS: i64 = 2;
+
+fn microusd(limit: SpendingLimit) -> i64 {
+    (limit.usd() * 1_000_000.0).round() as i64
+}
+
+/// Open the ledger of a scope, or set its limit, counting what `used` selects of all usage.
+fn open(
+    tx: &Transaction<'_>,
+    (kind, id, window): (&str, &str, &str),
+    limit: i64,
+    used: &str,
+) -> Result<()> {
+    tx.execute(
+        &format!(
+            "INSERT INTO budget_ledgers(scope_kind,scope_id,window_key,limit_microusd,spent_microusd,has_unknown,updated_at)
+             SELECT ?1,?2,?3,?4,coalesce(sum(cost_microusd),0),coalesce(max(cost_microusd IS NULL),0),{NOW}
+             FROM usage_attempts WHERE {used}
+             ON CONFLICT DO UPDATE SET limit_microusd=excluded.limit_microusd,spent_microusd=excluded.spent_microusd,
+               has_unknown=excluded.has_unknown,updated_at=excluded.updated_at"
+        ),
+        (kind, id, window, limit),
+    )?;
+    Ok(())
+}
+
+/// The turns of a Task, or of every Task of a Goal.
+const ITS_OWN: &str =
+    "work_item_id=?2 OR work_item_id IN (SELECT id FROM work_items WHERE goal_id=?2)";
+
+/// Change the limits given in `asked`, or take all of them away if it names none.
+pub(super) fn set(tx: &Transaction<'_>, id: &str, asked: &Budget) -> Result<()> {
+    if asked.max_usd_per_day.is_some()
+        || asked.on_exceed.is_some()
+        || asked
+            .max_tokens_per_task
+            .is_some_and(|n| i64::try_from(n).is_err())
+    {
+        return Err(StoreError::CannotRun("a Task has no such limit"));
+    }
+    let split = "w.kind='task' AND EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)";
+    let why = "this Task is split up and uses nothing itself; limit its parts or its Goal";
+    if let Some(why) = runs::against(tx, id, &[(split, why)])? {
+        return Err(StoreError::CannotRun(why));
+    }
+    let kept: Option<String> =
+        tx.query_row("SELECT budget_json FROM work_items WHERE id=?", [id], |r| {
+            r.get(0)
+        })?;
+    let (usd, tokens) = (asked.max_usd_per_task_estimated, asked.max_tokens_per_task);
+    let mut budget = Budget::default();
+    if let Some(kept) = kept.filter(|_| usd.is_some() || tokens.is_some()) {
+        budget = serde_json::from_str(&kept)?;
+    }
+    budget.max_usd_per_task_estimated = usd.or(budget.max_usd_per_task_estimated);
+    budget.max_tokens_per_task = tokens.or(budget.max_tokens_per_task);
+    let limited =
+        budget.max_usd_per_task_estimated.is_some() || budget.max_tokens_per_task.is_some();
+    let json = limited
+        .then(|| serde_json::to_string(&budget))
+        .transpose()?;
+    tx.execute(
+        &format!("UPDATE work_items SET budget_json=?,updated_at={NOW} WHERE id=?"),
+        (json, id),
+    )?;
+    match budget.max_usd_per_task_estimated {
+        Some(limit) => open(tx, ("work_item", id, "lifetime"), microusd(limit), ITS_OWN),
+        None => {
+            tx.execute(
+                "DELETE FROM budget_ledgers WHERE scope_kind='work_item' AND scope_id=?",
+                [id],
+            )?;
+            Ok(())
+        }
+    }
+}
+
+/// Count again what a Goal used: a Task that already had runs works towards it now.
+pub(super) fn recount(tx: &Transaction<'_>, goal: &str) -> Result<()> {
+    let limit: Option<i64> = tx
+        .query_row(
+            "SELECT limit_microusd FROM budget_ledgers WHERE scope_kind='work_item' AND scope_id=? AND window_key='lifetime'",
+            [goal],
+            |r| r.get(0),
+        )
+        .optional()?;
+    limit.map_or(Ok(()), |limit| {
+        open(tx, ("work_item", goal, "lifetime"), limit, ITS_OWN)
+    })
+}
+
+/// The limits of a Task or a Goal and what counts against them, if it has any.
+pub(super) fn of(db: &Connection, id: &str) -> Result<Option<BudgetView>> {
+    Ok(db
+        .query_row(
+            "SELECT b.limit_microusd,b.spent_microusd,b.has_unknown,w.budget_json->>'$.maxTokensPerTask',
+               (SELECT coalesce(sum(coalesce(u.input_tokens,0)+coalesce(u.output_tokens,0)),0) FROM usage_attempts u
+                WHERE u.work_item_id=w.id OR u.work_item_id IN (SELECT id FROM work_items p WHERE p.goal_id=w.id)),
+               (SELECT count(*) FROM usage_attempts u WHERE u.usage_status='missing'
+                AND (u.work_item_id=w.id OR u.work_item_id IN (SELECT id FROM work_items p WHERE p.goal_id=w.id)))
+             FROM work_items w LEFT JOIN budget_ledgers b ON b.scope_kind='work_item' AND b.scope_id=w.id AND b.window_key='lifetime'
+             WHERE w.id=? AND w.budget_json IS NOT NULL",
+            [id],
+            |r| {
+                Ok(BudgetView {
+                    limit_microusd: r.get(0)?,
+                    spent_microusd: r.get(1)?,
+                    without_cost: r.get::<_, Option<bool>>(2)?.unwrap_or(false),
+                    max_tokens: r.get(3)?,
+                    tokens: r.get(4)?,
+                    without_tokens: r.get::<_, i64>(5)? > 0,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Which budget leaves nothing for another turn of the Task, if one does.
+pub(super) fn used_up(db: &Connection, task: &str) -> Result<Option<String>> {
+    let goal: Option<String> =
+        db.query_row("SELECT goal_id FROM work_items WHERE id=?", [task], |r| {
+            r.get(0)
+        })?;
+    for (whose, id) in [("Task", Some(task)), ("Goal", goal.as_deref())] {
+        let Some(id) = id else { continue };
+        let Some(budget) = of(db, id)? else { continue };
+        let used = if let (Some(limit), Some(spent)) =
+            (budget.limit_microusd, budget.spent_microusd)
+            && spent >= limit
+        {
+            format!("about {} of {}", usd(spent), usd(limit))
+        } else if let Some(max) = budget.max_tokens
+            && budget.tokens >= max
+        {
+            format!("{} of {max} tokens", budget.tokens)
+        } else {
+            continue;
+        };
+        return Ok(Some(format!(
+            "the budget of the {whose} is used up: {used}. Raise it with `sei tasks update {id}` to go on"
+        )));
+    }
+    Ok(None)
+}
+
+fn usd(microusd: i64) -> String {
+    format!("${:.2}", microusd as f64 / 1_000_000.0)
+}
+
+/// Why the prompt of a turn may not be sent, now that it is known who pays for it.
+fn refuses(
+    tx: &Transaction<'_>,
+    turn: &DelegatedSession,
+    subscription: bool,
+    daily: Option<SpendingLimit>,
+) -> Result<Option<Refused>> {
+    let (agent, physical) = (turn.session_id.to_string(), turn.physical_session_id);
+    session::fenced(tx, physical, turn.session_id)?;
+    tx.execute(
+        "UPDATE physical_sessions SET subscription=? WHERE id=?",
+        (subscription, physical.to_string()),
+    )?;
+    let because = |why, reason| Ok(Some(Refused { why, reason }));
+    if timeouts(tx, &agent)? >= TIMEOUTS {
+        let reason = format!(
+            "the model took too long to answer {TIMEOUTS} times in a row in this Session, so nothing \
+             more is sent. Check the harness and its service, then go on from a terminal"
+        );
+        return because(Limit::CircuitOpen, reason);
+    }
+    let task: Option<String> = tx
+        .query_row(
+            "SELECT id FROM work_items WHERE active_agent_id=?",
+            [&agent],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(reason) = task.map_or(Ok(None), |task| used_up(tx, &task))? {
+        return because(Limit::OverBudget, reason);
+    }
+    let Some(daily) = daily.filter(|_| !subscription) else {
+        return Ok(None);
+    };
+    let today: String = tx.query_row("SELECT strftime('%Y-%m-%d','now')", [], |r| r.get(0))?;
+    let scope = ("api_key_daily", "all", today.as_str());
+    let paid = "subscription=0 AND substr(occurred_at,1,10)=?3 AND ?2='all'";
+    open(tx, scope, microusd(daily), paid)?;
+    let spent: i64 = tx.query_row(
+        "SELECT spent_microusd FROM budget_ledgers WHERE scope_kind=? AND scope_id=? AND window_key=?",
+        scope,
+        |r| r.get(0),
+    )?;
+    if spent < microusd(daily) {
+        return Ok(None);
+    }
+    let reason = format!(
+        "today's limit for paid use is reached: about {} of {}. It counts again from midnight UTC; \
+         `api_usd_per_day` in config.toml sets it",
+        usd(spent),
+        usd(microusd(daily)),
+    );
+    because(Limit::OverBudget, reason)
+}
+
+fn timeouts(db: &Connection, agent: &str) -> Result<i64> {
+    Ok(
+        db.query_row("SELECT timeouts FROM agents WHERE id=?", [agent], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+impl StorePool {
+    /// Whether the thread that was opened for `turn` may get its prompt.
+    pub async fn may_send(
+        &self,
+        turn: &DelegatedSession,
+        subscription: bool,
+        daily: Option<SpendingLimit>,
+    ) -> StoreResult<Option<Refused>> {
+        let turn = turn.clone();
+        self.queued(move |tx| refuses(tx, &turn, subscription, daily))
+            .await
+    }
+
+    /// Whether the next turn of the Session waits for somebody to look at why the last ones ended.
+    pub async fn circuit_open(&self, session: sei_types::id::AgentId) -> StoreResult<bool> {
+        let pool = self.clone();
+        let agent = session.to_string();
+        blocking::unblock(move || pool.read(|db| timeouts(db, &agent)))
+            .await
+            .map(|n| n >= TIMEOUTS)
+            .map_err(Into::into)
+    }
+
+    /// Somebody looked at it and goes on.
+    pub async fn close_circuit(&self, session: sei_types::id::AgentId) -> StoreResult<()> {
+        self.queued(move |tx| {
+            tx.execute(
+                "UPDATE agents SET timeouts=0 WHERE id=? AND timeouts>0",
+                [session.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+}

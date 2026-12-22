@@ -164,6 +164,9 @@ struct Shared {
     idle: std::time::Duration,
     /// How long a Task's Session is at rest before its history is archived.
     archive_after: Duration,
+    turn_limits: sei_worker::harness::TurnLimits,
+    /// What turns that no plan pays for may cost in a day.
+    daily: Option<sei_types::policy::SpendingLimit>,
     /// How long a Worker goes on without a daemon.
     window: std::time::Duration,
     /// Delegated turns, which outlive the request that started them until they are settled.
@@ -627,6 +630,8 @@ pub async fn run(
         slots: Default::default(),
         idle,
         archive_after,
+        turn_limits: config.turn_limits,
+        daily: config.api_usd_per_day,
         window,
         turns: Mutex::default(),
         live: crate::live::Registry::default(),
@@ -1205,6 +1210,12 @@ async fn exec_turn(
     };
     let (mut news, _) = turn.subscribe();
     if let Some(launch) = launch {
+        // Somebody who sees how it goes starts it, or says that they looked.
+        if (attended(&params) || params["reviewed"] == true)
+            && let Err(e) = shared.store.close_circuit(session).await
+        {
+            eprintln!("sei: {session} still waits for somebody to look at it: {e}");
+        }
         start_turn(shared, launch, turn.clone());
     }
     if background {
@@ -1443,6 +1454,7 @@ async fn one_turn(
         shared.leaving.subscribe(),
         &shared.derived.zone,
     );
+    host.daily = shared.daily;
     // The Session is running, so facts an older process leaves wait until it is settled.
     let mut left = Vec::new();
     let (mut lease, report) = match joined {
@@ -1547,6 +1559,12 @@ async fn one_turn(
     if let Some(outcome) = outcome.as_object_mut() {
         // Shown by the gate, if one was opened.
         outcome.remove("approvable");
+        // A second turn in a row that the model took too long in.
+        if settlement.cause == Some(sei_types::store::Cause::TimedOut)
+            && shared.store.circuit_open(session.session_id).await?
+        {
+            outcome.insert("circuit_open".into(), json!(true));
+        }
     }
     Ok((outcome, run))
 }
@@ -1622,7 +1640,7 @@ async fn run_turn(
             "returning_to": session.returning_to, "rollover": rollover, "model": session.model,
             "engine": place.choice.provider, "instructions": place.instructions,
             "program": place.program, "allow": place.allow,
-            "run_marker": session.physical_session_id,
+            "run_marker": session.physical_session_id, "limits": shared.turn_limits,
             "head": { "segment_id": head.head_segment_id, "path_version": head.path_version,
                       "expected_end_seq": head.stream_seq },
             "capture": sei_types::event::CapturePolicy::default(),
@@ -2394,6 +2412,12 @@ fn clean_prompt(prompt: &str, redactor: &Arc<sei_worker::stream::Redactor>) -> S
     redactor.all(prompt).text.trim().to_owned()
 }
 
+/// Whether somebody waits for it at a terminal. That is the local client's word, and every local
+/// client is this user. A device's request never gets here saying so.
+fn attended(params: &Value) -> bool {
+    params["interactive"] == true && params["background"] != true
+}
+
 /// The CLI to run and the project's own instructions for it, before anything about the
 /// request is stored.
 async fn prepare(
@@ -2402,10 +2426,7 @@ async fn prepare(
     harness: &str,
     params: &Value,
 ) -> Result<(std::path::PathBuf, Option<String>), SeiError> {
-    // Whether someone is at a terminal is the local client's word, and every local client is this
-    // user. A device's request never gets here saying so.
-    let attended = params["interactive"] == true && params["background"] != true;
-    if harness == "pi" && !attended {
+    if harness == "pi" && !attended(params) {
         return Err(error(
             ErrorCode::ScopeForbidden,
             "Pi has no sandbox of its own, so it runs only while you wait for it at a terminal, \

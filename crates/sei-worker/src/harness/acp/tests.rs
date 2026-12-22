@@ -1,6 +1,6 @@
 //! The driver against a local stand-in over real stdio. These are unit tests because only a test
 //! build can start it: every other build refuses all engines of this kind.
-use super::super::{Engine, Out, Runtime, run_turn};
+use super::super::{Engine, Out, Runtime, TurnLimits, run_turn};
 use super::*;
 use crate::{
     policy::{Grant, Policy},
@@ -44,6 +44,7 @@ fn spec(dir: &Path, like: &str, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         model: None,
         env: clean_env(host, &given, "run-1"),
         policy,
+        limits: TurnLimits::default(),
         allow: Vec::new(),
         capture: Default::default(),
         redactor: Redactor::new([]),
@@ -296,4 +297,19 @@ async fn a_lost_or_garbled_connection_leaves_the_turn_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let (outcome, _) = once(dir.path(), "resume", "fake:cut").await;
     assert!(matches!(outcome.end, TurnEnd::Failed { .. }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_engine_that_says_nothing_for_too_long_is_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut spec, _outs) = spec(dir.path(), "resume", "fake:cancel-error");
+    spec.limits.answer_seconds = 1.try_into().unwrap();
+    let mut runtime = None;
+    let never = std::future::pending();
+    let outcome = run_turn(&mut runtime, spec, never).await.unwrap();
+    assert_eq!(outcome.cause, Some(sei_types::store::Cause::TimedOut));
+    assert_eq!(log(dir.path()).matches("session/prompt").count(), 1);
+    if let Some(runtime) = runtime {
+        runtime.stop().await;
+    }
 }

@@ -1,5 +1,5 @@
 //! What an installed Sei does with an engine it cannot confine: it never starts it.
-use sei_worker::harness::{Engine, NotSent, TurnSpec, UNCONTAINED, registry, run_turn};
+use sei_worker::harness::{Engine, NotSent, TurnLimits, TurnSpec, UNCONTAINED, registry, run_turn};
 use std::{fs, future::pending, os::unix::fs::PermissionsExt};
 
 #[tokio::test]
@@ -23,6 +23,7 @@ async fn an_engine_without_a_sandbox_is_refused_before_anything_starts() {
             model: None,
             env: Vec::new(),
             policy: Default::default(),
+            limits: TurnLimits::default(),
             allow: Vec::new(),
             capture: Default::default(),
             redactor: sei_worker::stream::Redactor::new([]),

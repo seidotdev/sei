@@ -848,6 +848,9 @@ pub struct Opened {
     /// It can take history as separate messages, without a turn.
     #[serde(default)]
     pub injects: bool,
+    /// A plan pays for it. What is not known to be paid that way counts as paid by use.
+    #[serde(default)]
+    pub subscription: bool,
     /// This thread replaces one whose context window is full or fuller than the user wants.
     #[serde(default)]
     pub rollover: bool,
@@ -864,6 +867,9 @@ pub struct Handover {
     pub text: Option<String>,
     /// Where the Session's stream ends now.
     pub expected_end_seq: i64,
+    /// Nothing may be sent, neither this nor the prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<Refused>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -944,6 +950,38 @@ pub enum Cause {
     ServiceDown,
     /// It asked for something that nobody could approve then.
     NeedsApproval,
+    /// The host ended it: the model took longer over one answer than it may.
+    TimedOut,
+    /// The host ended it: it took longer, or went on more often, than one turn may.
+    TooLong,
+}
+
+/// Why the host does not let a prompt be sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Limit {
+    OverBudget,
+    /// The model took too long to answer in the last turns.
+    CircuitOpen,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refused {
+    pub why: Limit,
+    pub reason: String,
+}
+
+/// The limits of a Task or a Goal, and what its turns used. Costs are what harnesses estimate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BudgetView {
+    pub limit_microusd: Option<i64>,
+    pub spent_microusd: Option<i64>,
+    /// Some turns did not say what they cost, so more was spent.
+    pub without_cost: bool,
+    pub max_tokens: Option<i64>,
+    pub tokens: i64,
+    /// Some turns did not say how many tokens they used.
+    pub without_tokens: bool,
 }
 
 /// How a delegated turn ended, as the host records it. `Unknown` means the host lost sight of
@@ -1512,6 +1550,8 @@ pub struct WorkItemDraft {
     /// For a new Goal: a Task that stands alone, which works towards it from now on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from_task: Option<crate::id::WorkItemId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<crate::policy::Budget>,
 }
 
 /// What somebody decides about a Task or a Goal that exists.
@@ -1531,6 +1571,9 @@ pub enum WorkItemChange {
         /// Of a Goal: how many of its Tasks may be open, and how many may wait to be approved.
         max_open: Option<u32>,
         max_drafts: Option<u32>,
+        /// New limits for it. One that names none takes all of them away.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        budget: Option<crate::policy::Budget>,
     },
 }
 
@@ -1770,6 +1813,7 @@ pub struct WorkItemView {
     pub session_id: Option<AgentId>,
     /// Newest first.
     pub runs: Vec<RunView>,
+    pub budget: Option<BudgetView>,
 }
 
 /// Tasks, and the runs that carry them out one at a time in the Task's own Session.

@@ -88,6 +88,8 @@ async fn about(connection: &Connection, thread: &Value) -> Opened {
             .flatten(),
         model: thread["model"].as_str().map(str::to_owned),
         injects: true,
+        // Another provider, such as a gateway, is not paid for by the plan.
+        subscription: read["account"]["type"] == "chatgpt" && thread["modelProvider"] == "openai",
         rollover: false,
     }
 }

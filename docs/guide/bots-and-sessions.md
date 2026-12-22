@@ -82,7 +82,17 @@ Each wake includes short summaries of the top new items, not just an unread coun
 
 ## Budgets & Quotas
 
-- **Observe & Admission Budget Caps**: Sei tracks per-window API spend and in-flight estimates with atomic admission cutoffs across daily, per-Bot, and per-task budgets. When a crash leaves an in-flight call unsettled, Sei marks that window explicitly as partial rather than hiding or zeroing the unknown cost.
+- **Budgets for Tasks and Goals**: `sei tasks create` and `sei tasks update` take `--budget-usd` and `--budget-tokens`. Before each turn, Sei checks what the Task and its Goal have used. When a budget is used up, nothing more is sent and the command exits `6`. A turn under way is not cut off, so the last one can go over. Costs are what the harness estimates, also on a subscription. A turn that does not say what it cost is never counted as free: `sei tasks board` then says *at least*. Codex names no cost, so limit it by tokens. Budgets for Bots are *planned*.
+- **A Day's Limit for Paid Use**: Put `api_usd_per_day = 20` in `config.toml` in the Space directory to send nothing more on a day, counted in UTC, whose turns cost that much. It counts only turns that no subscription pays for, and only those are held back. When Sei cannot tell who pays, it counts the turn.
+- **Turn Limits**: Sei ends a turn when the model takes more than 5 minutes over one answer, when the whole turn takes more than 20 minutes, or when it asks the model more than 40 times. While a tool runs, the clock for the answer stands still. Nothing is sent again by itself. After two turns in a row in which an answer took too long, that Session starts no more turns until you go on with it from a terminal, or run its Task again with `--reviewed`. For longer work, put other limits in `config.toml`:
+
+  ```toml
+  [turn_limits]
+  answer_seconds = 300
+  turn_seconds = 7200
+  rounds = 200
+  ```
+
 - **Two-Lane Quota Pools**: Combine personal provider subscriptions and API key pools in one workspace. Sei preserves prompt caches via sticky account routing, fails over seamlessly before the first token on transient errors, and pauses background patrols and auto-dispatched runs when subscription headroom drops below 20% so your foreground Bot turns and human-held takeover sessions keep the final 15–20% reserve.
 - **Independent Cross-Provider Review**: Goals and high-risk tasks undergo read-only independent verification in a fresh context, preferring a different authorized provider so the agent that wrote a change does not grade its own work.
 - **Pin Accounts per Project or Bot**: Assign a specific account to a project or Bot (for example, work and personal), so several accounts run in parallel without switching.

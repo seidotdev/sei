@@ -25,9 +25,9 @@ pub(super) fn record(
     tx.execute(
         &format!(
             "INSERT OR IGNORE INTO usage_attempts(attempt_id,agent_id,work_item_id,provider,model,account_fingerprint,
-               input_tokens,output_tokens,cached_tokens,cost_microusd,usage_status,occurred_at,context_tokens,context_window,model_ms)
+               input_tokens,output_tokens,cached_tokens,cost_microusd,usage_status,occurred_at,context_tokens,context_window,model_ms,run_id,subscription)
              SELECT id,agent_id,(SELECT id FROM work_items WHERE active_agent_id=?2),provider,coalesce(model,'unknown'),account_ref,
-               ?3,?4,?5,?6,?7,{NOW},?8,?9,?10 FROM physical_sessions WHERE id=?1"
+               ?3,?4,?5,?6,?7,{NOW},?8,?9,?10,(SELECT id FROM runs WHERE agent_id=?2 AND outcome IS NULL),subscription FROM physical_sessions WHERE id=?1"
         ),
         (
             turn.to_string(),

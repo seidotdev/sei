@@ -310,6 +310,9 @@ pub(super) async fn resume(shared: &View, params: &Value) -> Result<Value, SeiEr
         shared.queues.send_replace(());
         return Ok(json!({ "session_id": session, "recalled": recalled }));
     }
+    if attended(params) {
+        shared.store.close_circuit(session).await?;
+    }
     // Say now what would only pause it again.
     if let Some(first) = queue.iter().find(waiting) {
         ready(shared, session, first).await?;

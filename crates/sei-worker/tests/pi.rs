@@ -2,7 +2,7 @@
 //! file gate, no file beyond the workspace, and nothing of one turn in another.
 mod host;
 use sei_worker::{
-    harness::{Engine, NotSent, Out, TurnEnd, TurnOutcome, TurnSpec, run_turn},
+    harness::{Engine, NotSent, Out, TurnEnd, TurnLimits, TurnOutcome, TurnSpec, run_turn},
     policy::Policy,
     process::clean_env,
     stream::Redactor,
@@ -35,6 +35,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         resume_thread_id: None,
         env: clean_env(host, &["FAKE_TURNS_LOG".into()], "run-1"),
         policy: Policy::default(),
+        limits: TurnLimits::default(),
         allow: Vec::new(),
         capture: Default::default(),
         redactor: Redactor::new([]),

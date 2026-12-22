@@ -2,7 +2,9 @@
 //! what ends a turn, what goes on after it, and what is never sent twice.
 mod host;
 use sei_worker::{
-    harness::{Engine, NotSent, Out, PendingKind, Runtime, TurnEnd, TurnSpec, run_turn},
+    harness::{
+        Engine, NotSent, Out, PendingKind, Runtime, TurnEnd, TurnLimits, TurnSpec, run_turn,
+    },
     policy::Policy,
     process::clean_env,
     stream::Redactor,
@@ -32,6 +34,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, tokio::sync::mpsc::UnboundedRece
         resume_thread_id: None,
         env: clean_env(host, &["FAKE_TURNS_LOG".into()], "run-1"),
         policy: Policy::default(),
+        limits: TurnLimits::default(),
         allow: Vec::new(),
         capture: Default::default(),
         redactor: Redactor::new([]),
@@ -218,6 +221,32 @@ async fn a_prompt_with_an_unknown_fate_is_not_sent_again_and_a_lost_session_gets
         .filter(|s| s.starts_with("prompt:"))
         .collect();
     assert_eq!(prompts, ["prompt:fake:vanish"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_pays_only_when_no_key_does() {
+    for (payer, plan) in [
+        (
+            json!({ "subscriptionType": "max", "apiKeySource": "none" }),
+            true,
+        ),
+        (
+            json!({ "subscriptionType": "max", "apiKeySource": "ANTHROPIC_API_KEY" }),
+            false,
+        ),
+        (json!({ "apiKeySource": "ANTHROPIC_API_KEY" }), false),
+        (json!({}), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (turn, outs) = spec(dir.path(), "fake:edit");
+        fs::write(log(dir.path()) + ".payer", payer.to_string()).unwrap();
+        run_turn(&mut None, turn, pending()).await.unwrap();
+        let paid = host::all(outs).into_iter().find_map(|out| match out {
+            Out::Opened(opened, _) => Some(opened.subscription),
+            _ => None,
+        });
+        assert_eq!(paid, Some(plan), "{payer}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

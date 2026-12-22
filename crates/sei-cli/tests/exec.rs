@@ -772,6 +772,16 @@ fn resident(dir: &Path, log: &Path) -> Resident {
     Resident(dir.to_owned())
 }
 
+/// The daemon reads its settings when it starts.
+fn configure(dir: &Path, log: &Path, up: Resident, config: &str) -> Resident {
+    drop(up);
+    fs::write(dir.join("space/config.toml"), config).unwrap();
+    resident(dir, log)
+}
+
+/// For a turn that calls hundreds of tools one after the other.
+const MANY_ROUNDS: &str = "[turn_limits]\nrounds = 1000\n";
+
 fn turns(log: &Path) -> Vec<String> {
     fs::read_to_string(log)
         .unwrap_or_default()
@@ -1458,7 +1468,8 @@ fn a_subscriber_that_falls_behind_loses_no_fact_and_sees_none_twice() {
     let (dir, _repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.path().join("turns.log");
-    let _daemon = resident(dir.path(), &log);
+    let up = resident(dir.path(), &log);
+    let _daemon = configure(dir.path(), &log, up, MANY_ROUNDS);
     let out = sei(
         dir.path(),
         "hang",
@@ -3856,7 +3867,8 @@ fn killing_the_daemon_again_and_again_loses_and_repeats_nothing_that_a_turn_repo
     let (dir, _repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.path().join("turns.log");
-    let _daemon = resident(dir.path(), &log);
+    let up = resident(dir.path(), &log);
+    let _daemon = configure(dir.path(), &log, up, MANY_ROUNDS);
     let id = busy(dir.path(), &project, "fake:flood", &log);
     let socket = dir.path().join("space/daemon.sock");
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4548,6 +4560,9 @@ fn mid_stream_failure_reconciles_effects_before_any_continuation() {
     let (code, _, given) = go_on(dir.path(), &log, &id, "fake:edit three", &[]);
     assert_eq!((code, given.len()), (1, 0), "{given:?}");
 }
+
+#[path = "exec/budgets.rs"]
+mod budgets;
 
 #[path = "exec/purge.rs"]
 mod purging;

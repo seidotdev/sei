@@ -19,12 +19,13 @@ pub use acp::UNCONTAINED;
 use capture::Capture;
 pub use capture::{Pending, PendingKind};
 use sei_types::store::{
-    Asked as Wanted, Cause, Handover, HandoverState, Opened, Said, SteerState, Usage,
+    Asked as Wanted, Cause, Handover, HandoverState, Limit, Opened, Said, SteerState, Usage,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     io,
+    num::{NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
@@ -173,6 +174,32 @@ pub enum NotSent {
     /// Nobody knows whether the thread took the earlier conversation it was given first, so
     /// nothing more goes to it.
     HandoverLost,
+    /// A budget is used up.
+    OverBudget,
+    /// The model took too long in the last turns, and nobody looked at why.
+    CircuitOpen,
+}
+
+/// How long and how often a model may work on one turn before the host ends it.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TurnLimits {
+    /// One answer of the model. Its clock stops while a tool runs.
+    pub answer_seconds: NonZeroU64,
+    /// The whole turn, with its tools.
+    pub turn_seconds: NonZeroU64,
+    /// How often the model is asked: with the prompt, and after the tools it called.
+    pub rounds: NonZeroU32,
+}
+
+impl Default for TurnLimits {
+    fn default() -> Self {
+        Self {
+            answer_seconds: const { NonZeroU64::new(300).unwrap() },
+            turn_seconds: const { NonZeroU64::new(20 * 60).unwrap() },
+            rounds: const { NonZeroU32::new(40).unwrap() },
+        }
+    }
 }
 
 impl TurnOutcome {
@@ -235,6 +262,7 @@ pub struct TurnSpec {
     /// The complete child environment, from [`process::clean_env`].
     pub env: Vec<(OsString, OsString)>,
     pub policy: Policy,
+    pub limits: TurnLimits,
     /// Digests of what a person approved for this turn. Each holds for one request.
     pub allow: Vec<String>,
     pub capture: sei_types::event::CapturePolicy,
@@ -545,6 +573,16 @@ impl Runtime {
             outcome.not_sent = Some(lost);
             return (outcome, false);
         };
+        if let Some(refused) = handover.refused {
+            outcome.end = TurnEnd::Failed {
+                reason: refused.reason,
+            };
+            outcome.not_sent = Some(match refused.why {
+                Limit::OverBudget => NotSent::OverBudget,
+                Limit::CircuitOpen => NotSent::CircuitOpen,
+            });
+            return (outcome, true);
+        }
         let prompt = match handover.text {
             Some(earlier) => format!("{earlier}\n\n{}", spec.prompt),
             None => spec.prompt.clone(),
@@ -570,6 +608,8 @@ impl Runtime {
         let mut window = tokio::time::interval(LIVE_WINDOW);
         let mut interrupt: Option<Boxed<()>> = None;
         let mut limit = None;
+        // Why the host ends the turn itself.
+        let mut over = None;
         // At most one at a time, so guidance arrives in the order it was given.
         let mut claim: Option<oneshot::Receiver<Option<Guidance>>> = None;
         let mut steering: Option<(String, Boxed<Result<(), Undelivered>>)> = None;
@@ -590,6 +630,12 @@ impl Runtime {
                 },
                 _ = window.tick() => {
                     capture.flush();
+                    if limit.is_none() && let Some(why) = capture.over(&spec.limits) {
+                        over = Some(why);
+                        approvals.close();
+                        interrupt = Some(session.interrupt(&turn));
+                        limit = Some(tokio::time::Instant::now() + CONFIRM);
+                    }
                     None
                 }
                 () = approvals.changed.notified(), if limit.is_none() => {
@@ -665,18 +711,18 @@ impl Runtime {
                     outcome.end = match end {
                         // What the call did is not known, so this must not read as a failure
                         // that is safe to try again.
-                        TurnEnd::Failed { reason } if capture.unfinished() => TurnEnd::Unknown {
-                            reason: format!(
-                                "{reason}. A tool was still running then, and nobody saw what it \
-                                 did; nothing was run again"
-                            ),
-                        },
+                        TurnEnd::Failed { reason } => cut_short(reason, capture.unfinished()),
                         end => end,
                     };
                     break true;
                 }
             }
         };
+        // One that was done just then is done.
+        let over = over.filter(|_| outcome.end != TurnEnd::Completed);
+        if let Some((_, why)) = &over {
+            outcome.end = cut_short(format!("{why}, so it was ended"), capture.unfinished());
+        }
         approvals.close();
         if let Some(claim) = claim
             && let Ok(Some(guidance)) = claim.await
@@ -700,8 +746,8 @@ impl Runtime {
                 _ => false,
             };
         if matches!(outcome.end, TurnEnd::Failed { .. }) {
-            outcome.cause = capture.cause;
-            let limited = matches!(capture.cause, Some(Cause::RateLimited | Cause::QuotaUsedUp));
+            outcome.cause = over.map_or(capture.cause, |(cause, _)| Some(cause));
+            let limited = matches!(outcome.cause, Some(Cause::RateLimited | Cause::QuotaUsedUp));
             outcome.retry_at = capture.retry_at.filter(|_| limited);
         }
         if let TurnEnd::Blocked { .. } = &outcome.end {
@@ -728,6 +774,19 @@ impl Runtime {
             let _ = out.send(item).await;
         }
         (outcome, stays)
+    }
+}
+
+/// How a turn that did not succeed ended, by whether a tool still ran then.
+fn cut_short(reason: String, tool: bool) -> TurnEnd {
+    if !tool {
+        return TurnEnd::Failed { reason };
+    }
+    TurnEnd::Unknown {
+        reason: format!(
+            "{reason}. A tool was still running then, and nobody saw what it did; nothing was run \
+             again"
+        ),
     }
 }
 

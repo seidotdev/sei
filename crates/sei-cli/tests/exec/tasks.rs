@@ -2,7 +2,7 @@
 use super::*;
 use serde_json::Value;
 
-fn tasks(dir: &Path, args: &[&str]) -> (i32, Value, String) {
+pub(super) fn tasks(dir: &Path, args: &[&str]) -> (i32, Value, String) {
     let mut all = vec!["tasks"];
     all.extend(args);
     let out = sei(dir, "hang", &all);
@@ -13,7 +13,7 @@ fn tasks(dir: &Path, args: &[&str]) -> (i32, Value, String) {
     )
 }
 
-fn create(dir: &Path, project: &str, args: &[&str]) -> String {
+pub(super) fn create(dir: &Path, project: &str, args: &[&str]) -> String {
     let mut all = vec!["create", "--project", project];
     all.extend(args);
     let (code, made, said) = tasks(dir, &all);
@@ -21,7 +21,7 @@ fn create(dir: &Path, project: &str, args: &[&str]) -> String {
     made["work_item_id"].as_str().unwrap().to_owned()
 }
 
-fn run(dir: &Path, task: &str, more: &[&str]) -> (i32, Value, String) {
+pub(super) fn run(dir: &Path, task: &str, more: &[&str]) -> (i32, Value, String) {
     let mut all = vec!["run", task];
     all.extend(more);
     all.extend(PASS);
@@ -29,14 +29,14 @@ fn run(dir: &Path, task: &str, more: &[&str]) -> (i32, Value, String) {
 }
 
 /// How the Task's runs ended, newest first, as `sei run list` says.
-fn ended(dir: &Path, task: &str) -> Vec<String> {
+pub(super) fn ended(dir: &Path, task: &str) -> Vec<String> {
     let out = sei(dir, "hang", &["run", "list", "--task", task, "--json"]);
     let runs: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
     let of = |run: &Value| run["outcome"].as_str().unwrap_or("running").to_owned();
     runs.iter().map(of).collect()
 }
 
-fn ready() -> (tempfile::TempDir, String, PathBuf, Resident) {
+pub(super) fn ready() -> (tempfile::TempDir, String, PathBuf, Resident) {
     ready_with(&[])
 }
 

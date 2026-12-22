@@ -925,6 +925,9 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
         Some("cancelled") => Err((130, "the turn was cancelled".into())),
         // A retried key reports the original turn, which is not run again.
         None if result["session"]["fresh"] == false => Ok(()),
+        _ if matches!(not_sent, "over_budget" | "circuit_open") => {
+            Err((6, format!("the prompt was not sent: {reason}")))
+        }
         // It was to go to another harness or model than the turn before it.
         _ if !not_sent.is_empty() && result["session"]["previous"].is_string() => Err((
             1,
@@ -971,7 +974,12 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
                     ),
                 ));
             }
-            Err((1, format!("{why}. {help}").trim_end().to_owned()))
+            // This was the last one that starts without somebody looking at it.
+            let code = match result["outcome"]["circuit_open"] == true {
+                true => 6,
+                false => 1,
+            };
+            Err((code, format!("{why}. {help}").trim_end().to_owned()))
         }
     }
 }
@@ -1328,7 +1336,8 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
                 discard,
             } => (
                 "agent.queue_resume",
-                json!({ "target": target, "reviewed": reviewed, "discard": discard }),
+                json!({ "target": target, "reviewed": reviewed, "discard": discard,
+                    "interactive": attended() }),
                 None,
             ),
         },
@@ -1510,6 +1519,12 @@ fn remedy(cause: &str, vendor: &str) -> String {
              harness with `sei session switch`"
             .into(),
         "not_signed_in" => format!("The thread is kept: sign in to {vendor}, then resume"),
+        "timed_out" => "The thread is kept, and nothing was sent again. After two such turns in a \
+             row only somebody at a terminal can go on with this Session"
+            .into(),
+        "too_long" => "The thread is kept: check what the turn did, then resume. `turn_limits` in \
+             config.toml sets how much one turn may take"
+            .into(),
         "service_down" => "The thread is kept: check what the turn did, then resume".into(),
         _ => String::new(),
     }

@@ -14,7 +14,7 @@ read what turn/steer added), refuse (the same, but refuse turn/steer), mute (the
 answer turn/steer), diary (call the host tool that the prompt names after `fake:diary`, with the
 JSON arguments behind it), full (the first thread's context is full, a later one edits), error (fail with
 the JSON error behind it), acted and open (the same, after a command that finished or one that did
-not), used (report the JSON token counts behind it). With FAKE_TURNS_LOG set, every turn/start appends a
+not), used (report the JSON token counts behind it), busy (run one short command after the other until interrupted). With FAKE_TURNS_LOG set, every turn/start appends a
 line to that file, outside the workspace."""
 import json, os, subprocess, sys, threading, time
 
@@ -179,6 +179,16 @@ def backoff():
     send({"method": "error", "params": dict(about, willRetry=True, error={"message": "stream disconnected"})})
     send({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": "u0", "status": "completed", "items": []}}})
 
+def busy():
+    item = lambda kind, i: send({"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}})
+    def later():
+        for n in range(100):
+            command = {"type": "commandExecution", "id": "c%d" % n, "command": "make again"}
+            item("started", dict(command, status="inProgress"))
+            item("completed", dict(command, aggregatedOutput="ok\n", exitCode=0, status="completed"))
+            time.sleep(0.2)
+    threading.Thread(target=later, daemon=True).start()
+
 def hold():
     while not os.path.exists(os.environ["FAKE_TURNS_LOG"] + ".go"):
         time.sleep(0.02)
@@ -271,7 +281,7 @@ def state(name):
     except (KeyError, OSError):
         return ""
 
-about = {"modelProvider": "openai"}
+about = {"modelProvider": state("provider") or "openai"}
 
 if os.environ.get("FAKE_TURNS_LOG"):
     with open(os.environ["FAKE_TURNS_LOG"] + ".codex", "a") as f:
@@ -377,6 +387,8 @@ for line in sys.stdin:
             leave()
         elif mode in ("backoff", "deaf"):
             backoff()
+        elif mode == "busy":
+            busy()
         elif mode == "compact":
             compact()
         elif mode == "hold":

@@ -807,6 +807,10 @@ fn settle(
     )?;
     if !unsent {
         super::usage::record(tx, session, physical, end.usage.as_ref())?;
+        tx.execute(
+            "UPDATE agents SET timeouts=iif(?,timeouts+1,0) WHERE id=?",
+            (end.cause == Some(Cause::TimedOut), session.to_string()),
+        )?;
     }
     // A thread the harness could still open would have been kept.
     let gone = before.and_then(|turn| turn.resume_thread_id.as_ref());

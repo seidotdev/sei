@@ -2,8 +2,9 @@
 //! without a vendor account.
 mod host;
 use sei_codex_app_server_client::ClientError;
+use sei_types::store::{Cause, Handover, Limit, Refused};
 use sei_worker::{
-    harness::{Engine, NotSent, Out, TurnEnd, TurnOutcome, TurnSpec, run_turn},
+    harness::{Engine, NotSent, Out, TurnEnd, TurnLimits, TurnOutcome, TurnSpec, run_turn},
     policy::Policy,
     process::clean_env,
     stream::Redactor,
@@ -53,6 +54,7 @@ fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, Kept) {
         resume_thread_id: None,
         env: clean_env(host, &["FAKE_CODEX".into(), "SYNTH_SECRET".into()], "run-1"),
         policy: Policy::default(),
+        limits: TurnLimits::default(),
         allow: Vec::new(),
         capture: Default::default(),
         redactor: Redactor::new([SECRET.to_owned()]),
@@ -559,4 +561,68 @@ async fn a_turn_counts_only_its_own_tokens_of_a_thread_that_adds_up() {
     let usage = turn(json!([])).await;
     assert_eq!((usage.input_tokens, usage.context_tokens), (None, None));
     runtime.unwrap().stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_ends_when_the_model_takes_too_long_and_a_tool_is_none_of_its_time() {
+    let ends = async |mode: &str, answer: u64, turn: u64, rounds: u32| {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut spec, _) = logged(dir.path(), mode);
+        spec.limits = TurnLimits {
+            answer_seconds: answer.try_into().unwrap(),
+            turn_seconds: turn.try_into().unwrap(),
+            rounds: rounds.try_into().unwrap(),
+        };
+        let mut runtime = None;
+        let outcome = run_turn(&mut runtime, spec, pending()).await.unwrap();
+        assert!(runtime.is_none(), "{mode} left its process");
+        // Asked to stop once, and nothing was sent again.
+        assert_eq!(sent(dir.path()).len(), 3, "{:?}", sent(dir.path()));
+        (outcome.cause, format!("{:?}", outcome.end))
+    };
+    // Whether the harness confirms it or not.
+    for mode in ["backoff", "deaf"] {
+        let (cause, end) = ends(mode, 1, 60, 9).await;
+        assert_eq!(cause, Some(Cause::TimedOut), "{end}");
+        assert!(end.starts_with("Failed"), "{end}");
+        assert!(end.contains("more than 1 seconds to answer"), "{end}");
+    }
+    // The command that runs is not waited for longer than a turn may take, and nobody saw what
+    // it did.
+    let (cause, end) = ends("hang", 1, 3, 9).await;
+    assert_eq!(cause, None, "{end}");
+    assert!(end.starts_with("Unknown"), "{end}");
+    assert!(end.contains("the turn took more than 3 seconds"), "{end}");
+    let (cause, end) = ends("busy", 60, 60, 2).await;
+    assert_eq!(cause, Some(Cause::TooLong), "{end}");
+    assert!(end.contains("more than 2 times"), "{end}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_the_host_refuses_is_not_sent_and_the_host_learns_who_pays() {
+    for (provider, plan) in [("openai", true), ("gateway", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut spec, _) = logged(dir.path(), "edit");
+        std::fs::write(format!("{}.provider", log(dir.path())), provider).unwrap();
+        let refused = Handover {
+            refused: Some(Refused {
+                why: Limit::OverBudget,
+                reason: "used up".into(),
+            }),
+            ..Handover::default()
+        };
+        let (out, outs) = tokio::sync::mpsc::channel(1024);
+        spec.out = out;
+        let outs = host::host(outs, Some(refused), None);
+        let outcome = run_turn(&mut None, spec, pending()).await.unwrap();
+        assert_eq!(outcome.not_sent, Some(NotSent::OverBudget));
+        let reason = "used up".into();
+        assert_eq!(outcome.end, TurnEnd::Failed { reason });
+        assert!(!sent(dir.path()).iter().any(|s| s.starts_with("prompt")));
+        let paid = host::all(outs).into_iter().find_map(|out| match out {
+            Out::Opened(opened, _) => Some(opened.subscription),
+            _ => None,
+        });
+        assert_eq!(paid, Some(plan), "{provider}");
+    }
 }

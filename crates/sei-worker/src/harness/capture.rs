@@ -1,6 +1,6 @@
 //! What a harness has said so far, turned into live text and facts. The same for every vendor:
 //! a driver translates its protocol into these calls and never builds a fact itself.
-use super::{Out, TurnOutcome};
+use super::{Out, TurnLimits, TurnOutcome};
 use crate::stream::{self, Block, Redactor};
 use sei_types::store::{Cause, ToolProgress, Usage};
 use serde::{Deserialize, Serialize};
@@ -81,6 +81,8 @@ pub struct Capture {
     pub retry_at: Option<i64>,
     /// How long the turn ran with no tool running, and since when it does so now.
     model: (Duration, Option<Instant>),
+    /// How often the model was asked: with the prompt, and after the tools it called.
+    pub rounds: u32,
     /// Reports in order, for the caller to send on.
     queue: Vec<Out>,
 }
@@ -103,6 +105,7 @@ impl Capture {
             cause: None,
             retry_at: None,
             model: (Duration::ZERO, None),
+            rounds: 0,
             queue: Vec::new(),
         }
     }
@@ -118,11 +121,31 @@ impl Capture {
         self.cause = None;
         self.retry_at = None;
         self.model = (Duration::ZERO, None);
+        self.rounds = 0;
     }
 
     /// The prompt is on its way: the model's time starts.
     pub fn sent(&mut self) {
         self.model.1 = Some(Instant::now());
+        self.rounds += 1;
+    }
+
+    /// Which limit the turn is over, if any. A tool that runs is none of the model's time.
+    pub fn over(&self, limits: &TurnLimits) -> Option<(Cause, String)> {
+        let seconds = |since: Instant| since.elapsed().as_secs();
+        let (answer, turn, rounds) = (limits.answer_seconds, limits.turn_seconds, limits.rounds);
+        if self.model.1.map(seconds) >= Some(answer.get()) {
+            let reason = format!("the model took more than {answer} seconds to answer");
+            Some((Cause::TimedOut, reason))
+        } else if seconds(self.started) >= turn.get() {
+            let reason = format!("the turn took more than {turn} seconds");
+            Some((Cause::TooLong, reason))
+        } else if self.rounds > rounds.get() {
+            let reason = format!("the turn asked the model more than {rounds} times");
+            Some((Cause::TooLong, reason))
+        } else {
+            None
+        }
     }
 
     fn model_stops(&mut self) {

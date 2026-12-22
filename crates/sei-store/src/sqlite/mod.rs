@@ -2,6 +2,7 @@ mod authorization;
 mod backup;
 mod blob_fs;
 mod branch;
+mod budget;
 mod cold;
 mod devices;
 mod diary;
@@ -71,6 +72,8 @@ pub enum StoreError {
     DiskPressure,
     #[error("the current budget does not permit another attempt")]
     BudgetExceeded,
+    #[error("{0}")]
+    OverBudget(String),
     #[error("an archived event can only be purged with its whole sealed archive")]
     SealedEvent,
     #[error("the purge scope changed after review; confirm the new scope")]
@@ -175,7 +178,7 @@ impl StoreError {
             Self::Unknown => ErrorCode::StorageOutcomeUnknown,
             Self::CorruptSeal | Self::BackupCancelled | Self::DiskPressure => ErrorCode::Internal,
             Self::WriterActive => ErrorCode::Conflict,
-            Self::BudgetExceeded => ErrorCode::BudgetExceeded,
+            Self::BudgetExceeded | Self::OverBudget(_) => ErrorCode::BudgetExceeded,
             Self::InvalidEvent | Self::SealedEvent | Self::NotACut(_) => ErrorCode::InvalidParams,
             Self::Json(_)
             | Self::ForeignDatabase

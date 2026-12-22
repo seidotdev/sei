@@ -35,6 +35,10 @@ fn item(params: &Value, name: &str) -> Result<Option<WorkItemId>, SeiError> {
     id.map_err(|_| invalid(&format!("{name} must be a full Task or Goal ID")))
 }
 
+fn budget(params: &Value) -> Result<Option<sei_types::policy::Budget>, SeiError> {
+    serde_json::from_value(params["budget"].clone()).map_err(|e| invalid(&format!("budget: {e}")))
+}
+
 pub(super) async fn create(
     shared: &Shared,
     params: &Value,
@@ -70,6 +74,7 @@ pub(super) async fn create(
         depends_on: items(params, "depends_on")?,
         draft: params["draft"].as_bool().unwrap_or(false),
         from_task: item(params, "from_task_id")?,
+        budget: budget(params)?,
     };
     let id = (shared.store.create_work_item(&StoreCaller::Host, &draft)).await?;
     Ok(json!({ "work_item_id": id }))
@@ -100,6 +105,7 @@ pub(super) async fn change(
             goal_id: item(params, "goal_id")?,
             max_open: limit("max_open")?,
             max_drafts: limit("max_drafts")?,
+            budget: budget(params)?,
         },
     };
     let store = &shared.store;

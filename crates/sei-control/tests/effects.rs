@@ -157,6 +157,7 @@ async fn fixture(space: &Path) -> (StorePool, AgentId, EffectIntent) {
         depends_on: Vec::new(),
         draft: false,
         from_task: None,
+        budget: None,
     };
     let task_id = store.create_work_item(host, &task).await.unwrap();
     let run = RunRequest {

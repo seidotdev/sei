@@ -59,6 +59,11 @@ def say(ident, text):
     assistant(ident, {"type": "text", "text": text})
     event(type="content_block_stop", index=0)
 
+def payer():
+    # What a test says about who pays, in the words of the real one.
+    path = (log or "") + ".payer"
+    return json.load(open(path)) if os.path.exists(path) else {}
+
 def tool(ident, name, given):
     assistant("msg_" + ident, {"type": "tool_use", "id": ident, "name": name, "input": given})
 
@@ -174,7 +179,7 @@ for line in sys.stdin:
             servers = request.get("sdkMcpServers") or []
         send({"type": "control_response", "response": {
             "subtype": "success", "request_id": message["request_id"],
-            "response": {"account": {"email": "one@example.test", "apiProvider": "firstParty"}}}})
+            "response": {"account": dict({"email": "one@example.test", "apiProvider": "firstParty"}, **payer())}}})
         if request["subtype"] == "interrupt" and running:
             record(".sent", "interrupt")
             answer("t3", "interrupted", True)

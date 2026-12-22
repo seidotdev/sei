@@ -32,6 +32,11 @@ pub struct Config {
     pub context_limit_tokens: Option<u32>,
     /// Archive the history of a Task's Session this long after its last run, 30 days by default.
     pub archive_after_days: Option<std::num::NonZeroU32>,
+    /// How long and how often a model may work on one turn before Sei ends it.
+    pub turn_limits: sei_worker::harness::TurnLimits,
+    /// Send nothing more on a day whose turns cost this much, by what the harnesses estimate.
+    /// Turns that a plan pays for do not count, and are not held back.
+    pub api_usd_per_day: Option<sei_types::policy::SpendingLimit>,
     /// Where paired devices can connect. Only this machine itself can unless another of its
     /// private addresses is named here, or `0.0.0.0` for all of them.
     pub listen: Option<std::net::SocketAddr>,

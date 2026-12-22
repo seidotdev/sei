@@ -255,6 +255,12 @@ impl Session {
             account_ref: (about.email.is_some())
                 .then(|| account(&json!(["claude", who])))
                 .flatten(),
+            // With a key, a plan that is there as well does not pay.
+            subscription: about.subscription_type.is_some()
+                && matches!(
+                    about.api_key_source.as_deref(),
+                    None | Some("none" | "oauth")
+                ),
             ..Opened::default()
         };
         Ok((

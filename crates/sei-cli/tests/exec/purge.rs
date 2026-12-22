@@ -266,7 +266,7 @@ fn who_is_still_reading_the_history_gets_no_more_of_it_after_the_purge() {
     allow(dir, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.join("turns.log");
     fs::write(log.with_extension("log.go"), "").unwrap();
-    let _daemon = resident(dir, &log);
+    let _daemon = configure(dir, &log, resident(dir, &log), MANY_ROUNDS);
     let id = turn(dir, &["exec", "--project", &project, "fake:flood"]);
     let args = ["session", "purge", &id];
     let grant = permit(dir, &args, &format!("allow {}", end(&id)));

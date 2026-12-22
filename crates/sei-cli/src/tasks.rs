@@ -1,5 +1,6 @@
 //! `sei tasks` and `sei run`: what is to be done, and each time it was tried.
 use crate::{Verify, attended, call, exec, fail, line, new_key, send};
+use sei_types::policy::SpendingLimit;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -32,6 +33,13 @@ pub enum Tasks {
         /// When it is done, for the model.
         #[arg(long, value_name = "TEXT")]
         done_when: Option<String>,
+        /// Start no more turns once they cost this much, by what the harness estimates. Codex
+        /// does not say what a turn costs, so there only `--budget-tokens` limits it.
+        #[arg(long, value_name = "USD", value_parser = usd)]
+        budget_usd: Option<SpendingLimit>,
+        /// Start no more turns once they used this many tokens, in and out.
+        #[arg(long, value_name = "N")]
+        budget_tokens: Option<u64>,
         #[command(flatten)]
         verify: Verify,
         title: String,
@@ -48,7 +56,7 @@ pub enum Tasks {
         #[arg(long)]
         json: bool,
     },
-    /// Change what a Task waits for, or give it a Goal; or how many Tasks a Goal may have.
+    /// Change what a Task waits for or may use, or give it a Goal; or how many Tasks a Goal may have.
     Update {
         id: String,
         /// A Task that has to be completed first. Repeat for each.
@@ -66,6 +74,16 @@ pub enum Tasks {
         /// For a Goal: how many drafts may wait for you at once. It is 5 at first.
         #[arg(long, value_name = "N")]
         max_drafts: Option<u32>,
+        /// Start no more turns once they cost this much, by what the harness estimates. Codex
+        /// does not say what a turn costs, so there only `--budget-tokens` limits it.
+        #[arg(long, value_name = "USD", value_parser = usd)]
+        budget_usd: Option<SpendingLimit>,
+        /// Start no more turns once they used this many tokens, in and out.
+        #[arg(long, value_name = "N")]
+        budget_tokens: Option<u64>,
+        /// Take its budget away.
+        #[arg(long, conflicts_with_all = ["budget_usd", "budget_tokens"])]
+        no_budget: bool,
     },
     /// Let a draft become an open Task.
     Approve { task: String },
@@ -204,12 +222,15 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             from_task,
             objective,
             done_when,
+            budget_usd,
+            budget_tokens,
             verify,
             title,
         } => {
             let params = json!({ "project_id": project, "kind": kind, "parent_id": parent,
                 "goal_id": goal, "title": title, "objective": objective, "done_when": done_when,
                 "depends_on": depends_on, "draft": draft, "from_task_id": from_task,
+                "budget": budget(budget_usd, budget_tokens),
                 "verify": verify.command, "repair_attempts": verify.repair_attempts });
             let sent = send(home, "work_item.create", params, Some(new_key())).await;
             sent.map_err(fail)
@@ -237,6 +258,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 if let Some(why) = item["held_back"].as_str() {
                     println!("    {why}");
                 }
+                used(&item["budget"], |told| println!("    {told}"));
             }
             Ok(())
         }
@@ -267,10 +289,17 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             goal,
             max_open,
             max_drafts,
+            budget_usd,
+            budget_tokens,
+            no_budget,
         } => {
+            let budget = match no_budget {
+                true => json!({}),
+                false => budget(budget_usd, budget_tokens),
+            };
             let params = json!({ "work_item_id": id, "depends_on": depends_on,
                 "not_depends_on": not_depends_on, "goal_id": goal, "max_open": max_open,
-                "max_drafts": max_drafts });
+                "max_drafts": max_drafts, "budget": budget });
             change(home, "work_item.update", params).await
         }
         Tasks::Approve { task } => {
@@ -298,6 +327,39 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 "background": no_wait, "interactive": attended() });
             exec(home, "work_item.run_again", params).await
         }
+    }
+}
+
+fn usd(given: &str) -> Result<SpendingLimit, String> {
+    let given: f64 = (given.parse()).map_err(|_| "give an amount in US dollars, such as 2.50")?;
+    Ok(given.try_into()?)
+}
+
+/// The limits that were named, or null.
+fn budget(usd: Option<SpendingLimit>, tokens: Option<u64>) -> Value {
+    match (usd, tokens) {
+        (None, None) => Value::Null,
+        _ => json!({ "maxUsdPerTaskEstimated": usd, "maxTokensPerTask": tokens }),
+    }
+}
+
+/// What counts against a budget. Turns that did not say what they used make it a lower bound.
+fn used(budget: &Value, mut tell: impl FnMut(String)) {
+    let least = |unknown: &Value| if *unknown == true { "at least " } else { "" };
+    if let (Some(limit), Some(spent)) = (
+        budget["limit_microusd"].as_f64(),
+        budget["spent_microusd"].as_f64(),
+    ) {
+        tell(format!(
+            "used {}about ${:.2} of ${:.2}",
+            least(&budget["without_cost"]),
+            spent / 1e6,
+            limit / 1e6
+        ));
+    }
+    if let Some(max) = budget["max_tokens"].as_u64() {
+        let least = least(&budget["without_tokens"]);
+        tell(format!("used {least}{} of {max} tokens", budget["tokens"]));
     }
 }
 
