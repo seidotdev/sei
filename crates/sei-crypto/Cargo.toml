@@ -1,0 +1,15 @@
+[package]
+name = "sei-crypto"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+curve25519-dalek = { version = "5", default-features = false, features = ["zeroize"] }
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
+thiserror.workspace = true
+zeroize = { version = "1.9", features = ["derive"] }
+zstd = { version = "0.13", default-features = false }
+
+[lints]
+workspace = true
