@@ -47,6 +47,14 @@ impl Authority<'_> {
         }
     }
 
+    /// Check that `agent` may be made to run something. Nothing confines what runs in a Session
+    /// yet, so it can do all that this machine's user can, far outside of one project. That takes
+    /// access to the whole Space.
+    pub(super) fn may_run(&self, agent: AgentId) -> Result<()> {
+        self.require(Permission::WorkspaceWrite, GrantTarget::Agent(agent))?;
+        self.require(Permission::WorkspaceWrite, GrantTarget::Space(self.space))
+    }
+
     // A Space manager or a direct Agent manager can remove a stale grant even after deletion.
     fn manage_existing_source(&self, source: AgentId) -> Result<()> {
         if self.grants.iter().any(|grant| {
@@ -242,11 +250,19 @@ pub(in crate::sqlite) struct Acting {
     pub device: sei_types::id::DeviceId,
     pub permission: Permission,
     pub target: GrantTarget,
+    /// Whether it leads to something being run there.
+    pub runs: bool,
 }
 
 impl Acting {
     pub fn check(&self, db: &Connection) -> Result<()> {
-        (authority_of(db, self.device)?.0).require(self.permission, self.target)
+        let (auth, _) = authority_of(db, self.device)?;
+        auth.require(self.permission, self.target)?;
+        match self.target {
+            GrantTarget::Agent(agent) if self.runs => auth.may_run(agent),
+            _ if self.runs => Err(StoreError::Forbidden),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -281,7 +297,7 @@ pub(super) fn input_origin(
         InputOrigin::LocalUser(_) => Err(StoreError::Forbidden),
         InputOrigin::Device(id) => {
             let (auth, member) = authority_of(tx, id)?;
-            auth.require(Permission::WorkspaceWrite, GrantTarget::Agent(agent))?;
+            auth.may_run(agent)?;
             Ok(Some(member))
         }
     }
@@ -351,7 +367,7 @@ pub(super) fn authorize(
                 (req.target.queue_item_id.to_string(),agent.to_string(),device.to_string(),
                     req.target.task.as_ref().map(|t|t.task_id.to_string())), |r|r.get(0)).optional()?.ok_or(StoreError::Forbidden)?;
             let auth = device_authority(tx, device, &member)?;
-            auth.require(Permission::WorkspaceWrite, GrantTarget::Agent(agent))?;
+            auth.may_run(agent)?;
             if let Some(task) = &req.target.task {
                 let project = auth.agent_project(agent)?;
                 if !tx.query_row("SELECT EXISTS(SELECT 1 FROM work_items t
@@ -453,7 +469,7 @@ pub(super) fn authorize(
                 if !live {
                     return Err(StoreError::Forbidden);
                 }
-                auth.require(WorkspaceWrite, Agent(agent))?;
+                auth.may_run(agent)?;
             }
             StorageWrite::PairDevice(device) => {
                 auth.require(AccessManage, Space(auth.space))?;

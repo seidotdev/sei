@@ -17,7 +17,7 @@ sei device list
 sei device revoke <device-id>
 ```
 
-- **Give a device less than everything**: `sei device pair --scope <id>,...` limits it to the projects and Sessions you name. Sei checks that again for every read, every change, and when an input that waited is finally sent. Inputs are the limit of this: whoever may send a prompt to a Session can have its coding CLI do what you could do there, because Sessions on your own machine are not sandboxed. Scope keeps a device out of your other Sessions in Sei; it does not confine what a prompt makes the CLI do on that machine.
+- **Give a device less than everything**: `sei device pair --scope <id>,...` limits it to the projects and Sessions you name. Sei checks that again for every read, every change, and when an input that waited is finally sent. Such a device can read and stop, but it cannot have anything run: not by a prompt, guidance, the queue or another harness. Sessions on your own machine are not sandboxed yet, so a prompt could reach far outside of the project. An input that already waits is paused when its device loses access to the whole Space. A device with access to the whole Space can prompt any Session, and through it do what you could do on that machine, so pair only devices you trust that much. No device can run Pi, which works only for somebody at the machine's own terminal.
 
 - **Headless servers, managed from your app**: From a paired app, you can unlock a headless server's secrets vault and approve new devices and Workers remotely. No desktop session is needed on the server. Sei also runs no hardware-fingerprinting probes at startup, so endpoint security tools do not flag it.
 

@@ -228,6 +228,18 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
     })
 }
 
+/// Whether a method has a Session run something, now or once its queue goes on.
+fn runs(method: &str) -> bool {
+    matches!(
+        method,
+        "agent.send"
+            | "agent.steer"
+            | "agent.queue_resume"
+            | "agent.queue_move"
+            | "agent.switch_provider"
+    )
+}
+
 /// Let one request in, with the store as its caller may use it.
 async fn view(
     shared: &Arc<Shared>,
@@ -285,8 +297,16 @@ async fn view(
             GrantTarget::Agent(found.session_id)
         }
     };
-    let view = view(shared.store.acting(device, permission, target));
-    view.still_allowed().await?;
+    let runs = runs(method);
+    let view = view(shared.store.acting(device, permission, target, runs));
+    view.still_allowed().await.map_err(|e| match e.code {
+        // The same for a Session that it may read and one that it may not.
+        ErrorCode::ScopeForbidden if runs => forbidden(
+            "a device with access to only part of this Space may not have a Session run anything, \
+             because Sessions are not confined to their project yet. It can read, stop and recall",
+        ),
+        _ => e,
+    })?;
     Ok(view)
 }
 

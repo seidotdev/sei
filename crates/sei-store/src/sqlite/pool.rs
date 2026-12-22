@@ -131,19 +131,22 @@ impl StorePool {
         Ok(pool)
     }
 
-    /// The same store for one request of a device, which must hold `permission` on `target`. That
-    /// is checked again by every read and inside every write made with it.
+    /// The same store for one request of a device, which must hold `permission` on `target`, and
+    /// what it takes to have something run there if the request `runs` any. That is checked again
+    /// by every read and inside every write made with it.
     pub fn acting(
         &self,
         device: sei_types::id::DeviceId,
         permission: sei_types::schema::Permission,
         target: sei_types::schema::GrantTarget,
+        runs: bool,
     ) -> Self {
         let mut pool = self.clone();
         pool.writer.acting = Some(super::authorization::Acting {
             device,
             permission,
             target,
+            runs,
         });
         pool
     }

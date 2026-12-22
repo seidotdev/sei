@@ -2195,7 +2195,10 @@ const DISPATCH_QUEUE: &str = "que_01ARZ3NDEKTSV4RRFFQ69G5FAV";
 
 fn create_dispatch_queue(db: &Connection, agent: &str) {
     let (device, binding, queue) = (DISPATCH_DEVICE, DISPATCH_BINDING, DISPATCH_QUEUE);
-    let grants = serde_json::json!([{"permission":"workspace.write","target":{"agent":agent}}]);
+    let space: String = db
+        .query_row("SELECT space_id FROM space_state", [], |r| r.get(0))
+        .unwrap();
+    let grants = serde_json::json!([{"permission":"workspace.write","target":{"space":space}}]);
     db.execute("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
         SELECT ?,id,'owner','device','cli','key','owner',?,'local_approval','now' FROM hosts",(device,grants.to_string())).unwrap();
     db.execute("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,native_session_id,created_at,updated_at)

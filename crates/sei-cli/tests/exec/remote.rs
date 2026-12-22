@@ -194,6 +194,35 @@ fn device_scope_enforces_project_and_agent_allowlist() {
     let search = ["diary", "search", "edit", "--agent"];
     assert_eq!(there(device, &[&search[..], &[&shown]].concat()).0, 0);
 
+    // It may watch, stop and take back, but have nothing run: that could reach the other project.
+    let running = busy(dir.path(), &project, "fake:hang first", &log);
+    let (first, second) = (
+        queued(dir.path(), &running, "fake:edit one"),
+        queued(dir.path(), &running, "fake:edit two"),
+    );
+    for args in [
+        &["send", &running, "fake:edit stolen"][..],
+        &["send", &running, "stolen", "--urgency", "steer"],
+        &["send", &shown, "fake:edit stolen"],
+        &["switch", &shown, "--harness", "claude"],
+        &["queue", "resume", &running],
+        &["queue", "steer", &first],
+        &["queue", "jump", &second],
+        &["queue", "move", &second, "--before", &first],
+    ] {
+        let (code, out, said) = there(device, &[&["session"], args].concat());
+        assert!(code == 3 && out.is_empty(), "{args:?}: {code} {out} {said}");
+        assert!(said.contains("not confined"), "{args:?}: {said}");
+    }
+    let pending = "pending".to_owned();
+    let both = [(first.clone(), pending.clone()), (second.clone(), pending)];
+    assert_eq!(waiting(dir.path(), &running), both);
+    assert_eq!(there(device, &["session", "queue", "recall", &first]).0, 0);
+    assert_eq!(there(device, &["stop", &running]).0, 0);
+    assert!(!live(dir.path(), &running));
+    assert_eq!(turns(&log).last().unwrap(), "hang");
+    assert_eq!(session(dir.path(), &["queue", "recall", &second]).0, 0);
+
     // What it was not given, by every way to it. Names lead nowhere either.
     let title = list[0]["title"]
         .as_str()
@@ -248,7 +277,7 @@ fn device_scope_enforces_project_and_agent_allowlist() {
     let (all, _) = paired(dir.path(), "all", &[]);
     let (_, list, _) = there(all.path(), &["agents", "--json"]);
     let list: Vec<serde_json::Value> = serde_json::from_str(&list).unwrap();
-    assert_eq!(list.len(), 2);
+    assert_eq!(list.len(), 3);
     assert_eq!(there(all.path(), &["device", "list"]).0, 0);
     assert_eq!(there(all.path(), &["device", "pair"]).0, 3);
     assert_eq!(there(all.path(), &["project", "add", path]).0, 3);
@@ -352,6 +381,74 @@ fn device_revoke_disconnects_within_1s_and_leaves_every_other_device_alone() {
     );
     let _ = following[1].0.kill();
     let _ = following[1].0.wait();
+}
+
+/// Pi runs only for somebody at this machine's terminal. A device cannot say that it is one.
+#[test]
+fn a_device_cannot_pass_for_somebody_at_the_terminal() {
+    let (dir, repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    configure(dir.path(), None);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let mut start = command(
+        dir.path(),
+        "",
+        &[
+            "exec",
+            "--project",
+            &project,
+            "--harness",
+            "pi",
+            "--pass-env",
+            "FAKE_TURNS_LOG",
+            "hello",
+        ],
+    );
+    start.env("FAKE_TURNS_LOG", &log);
+    let (code, shown) = at_terminal(start);
+    assert_eq!(code, 0, "{shown}");
+    let from = shown.find("agt_").unwrap();
+    let on_pi = shown[from..from + 30].to_owned();
+    let on_codex = turn(dir.path(), &["exec", "--project", &project, "fake:edit a"]);
+    let (device, _) = paired(dir.path(), "all", &[]);
+    let write = r#"fake:files [["sei_write", {"path": "made.txt", "content": "far"}]]"#;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let home = device.path().join("space");
+        let mut link = sei_link::spaces::connect(&home, "work").await.unwrap();
+        for (n, (method, params)) in [
+            (
+                "agent.send",
+                serde_json::json!({ "target": on_pi, "content": write, "interactive": true, "background": false }),
+            ),
+            (
+                "agent.switch_provider",
+                serde_json::json!({ "target": on_codex, "harness": "pi", "interactive": true }),
+            ),
+            (
+                "session.resume",
+                serde_json::json!({ "target": on_pi, "prompt": write, "interactive": true }),
+            ),
+            (
+                "session.exec",
+                serde_json::json!({ "project_id": project, "harness": "pi", "prompt": write, "interactive": true }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            match link.call_keyed(method, params, Some(format!("k{n}"))).await {
+                Err(LinkError::Refused(e)) => assert_eq!(e.code, ErrorCode::ScopeForbidden, "{method}"),
+                got => panic!("{method}: {got:?}"),
+            }
+        }
+    });
+    assert!(!repo.join("made.txt").exists());
+    assert!(waiting(dir.path(), &on_pi).is_empty());
 }
 
 /// A phone gets the start of what is large, and all of it only when it asks.

@@ -746,6 +746,7 @@ mod queue {
 
     #[test]
     fn rights_are_checked_again_when_an_input_is_sent() {
+        use sei_store::DeviceStore;
         let dir = tempfile::tempdir().unwrap();
         let space = dir.path().join("space");
         let (pool, first) = open(&space);
@@ -761,10 +762,15 @@ mod queue {
             let err = block_on(pool.enqueue(&input(&first, "x", "x", unknown))).unwrap_err();
             assert_eq!(err.code, ErrorCode::ScopeForbidden);
         }
-        let grants =
-            json!([{ "permission": "workspace.write", "target": { "agent": first.session_id } }]);
+        let grants = |target| json!([{ "permission": "workspace.write", "target": target }]);
+        let narrow = grants(json!({ "agent": first.session_id }));
+        let whole = grants(json!({ "space": block_on(pool.space_id()).unwrap() }));
         edit(&format!("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
-            SELECT '{DEVICE}',id,'owner','d','cli','key','owner','{grants}','local_approval','now' FROM hosts"));
+            SELECT '{DEVICE}',id,'owner','d','cli','key','owner','{narrow}','local_approval','now' FROM hosts"));
+        // What runs in a Session is not confined to it, so access to it alone starts nothing.
+        let err = block_on(pool.enqueue(&input(&first, "x", "x", device))).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ScopeForbidden);
+        edit(&format!("UPDATE paired_devices SET scopes_json='{whole}'"));
         let remote = |key: &str| {
             block_on(pool.enqueue(&input(&first, key, key, device)))
                 .unwrap()
@@ -775,7 +781,7 @@ mod queue {
         end(&pool, &first, Outcome::Succeeded, Some("u1"));
         // Deleting a device clears its reference. What is left must not pass for the local user.
         edit(&format!(
-            "PRAGMA foreign_keys=ON; UPDATE paired_devices SET scopes_json='[]';
+            "PRAGMA foreign_keys=ON; UPDATE paired_devices SET scopes_json='{narrow}';
              UPDATE agent_queue_items SET origin_device_id=NULL WHERE id='{deleted}'"
         ));
         let db = Connection::open(space.join("sei.db")).unwrap();
@@ -801,8 +807,9 @@ mod queue {
         let (pool, first) = open(&dir.path().join("space"));
         let target = GrantTarget::Agent(first.session_id);
         let pair = |id: &str, permissions: &[Permission]| {
+            let space = block_on(pool.space_id()).unwrap();
             let grants: Vec<_> = (permissions.iter())
-                .map(|permission| json!({ "permission": permission, "target": target }))
+                .map(|permission| json!({ "permission": permission, "target": { "space": space } }))
                 .collect();
             let device: PairedDevice = serde_json::from_value(json!({
                 "id": id, "host_id": block_on(pool.init_space()).unwrap().host_id, "member_id": "owner",
@@ -820,8 +827,8 @@ mod queue {
             .unwrap()
             .queue_item_id;
         let (reads, writes) = (
-            pool.acting(writer, read, target),
-            pool.acting(writer, write, target),
+            pool.acting(writer, read, target, false),
+            pool.acting(writer, write, target, true),
         );
         let all = |pool: &StorePool| {
             [
@@ -836,7 +843,7 @@ mod queue {
         block_on(writes.pause_queue(first.session_id)).unwrap();
         block_on(writes.resume_queue(first.session_id)).unwrap();
         // What it may do is part of what is checked, not only who it is.
-        let err = block_on(pool.acting(reader, write, target).recall(waits)).unwrap_err();
+        let err = block_on(pool.acting(reader, write, target, false).recall(waits)).unwrap_err();
         assert_eq!(err.code, ErrorCode::ScopeForbidden);
 
         block_on(pool.revoke_device(writer, RevocationReason::LostDevice)).unwrap();
@@ -853,7 +860,7 @@ mod queue {
         }
         assert_eq!(status(&pool, waits), Paused);
         assert!(
-            all(&pool.acting(reader, read, target))
+            all(&pool.acting(reader, read, target, false))
                 .iter()
                 .all(Result::is_ok)
         );

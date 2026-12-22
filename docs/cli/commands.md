@@ -31,7 +31,7 @@ sei --home ~/.sei-work daemon status
 
 | Command | Description |
 |---|---|
-| `sei device pair [--relay] [--scope <id>,...] [--label <name>] [--json]` | Invite one device: prints a link, and a QR code in a terminal. It works once, for 5 minutes, and is gone after five wrong tokens. Whoever has it gets access, so do not post it anywhere. `--relay` also makes this Space reachable through the [relay](../relay.md) from now on. `--scope` gives access to only the projects and Sessions with these full IDs. Runs only on the Space's own machine. Only your own devices can be paired; another `--preset` than `owner` is refused |
+| `sei device pair [--relay] [--scope <id>,...] [--label <name>] [--json]` | Invite one device: prints a link, and a QR code in a terminal. It works once, for 5 minutes, and is gone after five wrong tokens. Whoever has it gets access, so do not post it anywhere. `--relay` also makes this Space reachable through the [relay](../relay.md) from now on. `--scope` gives access to only the projects and Sessions with these full IDs; such a device can read, stop, take inputs back, fork and rewind there, but cannot have anything run. Runs only on the Space's own machine. Only your own devices can be paired; another `--preset` than `owner` is refused |
 | `sei device list [--json]` | List paired devices, also the revoked ones, and when and how each was last connected |
 | `sei device revoke <dev-id> [--reason lost_device\|manual_revoke\|rotated]` | End a device's access. It is disconnected within a second and cannot come back. Turns that run go on; its inputs that still wait are paused, and are never sent |
 | `sei space add <link> --name <name> [--label <name>]` | On the other machine: accept the invitation and keep that Space as `<name>` |
@@ -42,7 +42,7 @@ sei --home ~/.sei-work daemon status
 | `sei space switch <name>` (planned) | Switch active Space in the CLI |
 | `sei space set-relay <url>` (planned) | Move a Space to another relay; paired devices reconnect without re-pairing |
 
-A paired device can read and search Sessions, follow them, send and manage inputs, steer, stop, switch harness, fork a conversation and rewind. With access to the whole Space it can also list and revoke devices, see the daemon's status, and install or update coding CLIs. Everything that uses folders, repository hooks or credentials of the Space's machine is done there: adding projects, creating workspaces, `sei exec`, `--pass-env`, export and import, pairing, and starting or stopping the daemon.
+A paired device can read and search Sessions, follow them, stop them, take waiting inputs back, fork a conversation and rewind. With access to the whole Space it can also send inputs, steer, reorder and release the queue, switch harness, list and revoke devices, see the daemon's status, and install or update coding CLIs. Everything that uses folders, repository hooks or credentials of the Space's machine is done there: adding projects, creating workspaces, `sei exec`, `--pass-env`, export and import, pairing, and starting or stopping the daemon.
 
 The daemon stays up while a device is paired. By default it listens on this machine only, so devices need `--relay` or a private address in `config.toml`:
 
