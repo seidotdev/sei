@@ -1,6 +1,6 @@
 # Security & Approvals
 
-> Purge and recovery controls are planned features.
+> Purging is a planned feature.
 
 Sei is designed so you can delegate real engineering work to AI agents without handing over unrestricted access to your keys, repositories, or devices.
 
@@ -45,7 +45,10 @@ After you confirm, Sei saves the scope of the purge outside the database so it c
 
 When you restore a backup, Sei reapplies purge records before allowing access. If it cannot verify that those records are complete and current, the restored data stays isolated.
 
-Independently shared results, provider transcripts, and backups or exports you made yourself may remain. Review the separate transcript deletion option before confirming.
+The confirmation also names two limits:
+
+- **Independent copies stay.** Results that were shared, provider transcripts, clones of the Space, and backups or exports you made yourself may still hold the text. Review the separate transcript deletion option before confirming.
+- **A whole disk that silently goes back in time.** If a disk or virtual machine is put back to an earlier state, Sei's records of the purge go back with it. Sei may be unable to notice, and the purged text may be readable there again.
 
 #### Restoring or copying a Space
 
@@ -57,7 +60,9 @@ A backup can be whole and still be older than a payment, a message or a revoked 
 
 A backup is opened as a clone. Sei first adds what was purged and revoked since, from the directory it was made from. If that directory is gone, or older than the backup, nothing in the backup is shown. You can still start an empty Space.
 
-You can purge content and revoke access on the host while offline. Neither action needs a second device. Sei keeps records of both outside the database, so an older database that is put back is noticed: the records are applied again, and the Space can only be read. If the entire disk silently rolls back, including those records, Sei may be unable to detect it.
+You can purge content and revoke access on the host while offline. Neither action needs a second device. Sei keeps records of both outside the database, so an older database that is put back is noticed: the records are applied again, and the Space can only be read. If some of those records are missing or damaged, the Space does not open at all, and it cannot be cloned.
+
+**What a backup cannot protect you from.** If the entire disk silently rolls back, including those records, Sei may be unable to detect it. Text purged after that point can then be readable again, and access revoked after it can work again. After you restore a disk or virtual machine yourself, purge and revoke again what you had since. Every backup, clone and export is also a copy of its own: a later purge in Sei does not reach it, so delete the ones you no longer need.
 
 Nothing in a clone can be continued or retried. Purging either Space does not erase the other copy.
 

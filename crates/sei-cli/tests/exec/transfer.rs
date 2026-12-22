@@ -352,6 +352,80 @@ fn a_backup_opens_only_with_what_was_purged_since() {
 }
 
 #[test]
+fn an_older_database_put_back_is_read_only_with_all_records_and_closed_without_them() {
+    let (dir, project, session) = used();
+    stop(dir.path());
+    let home = dir.path().join("space");
+    let events: Vec<String> = {
+        let db = rusqlite::Connection::open(home.join("sei.db")).unwrap();
+        db.pragma_update(None, "wal_checkpoint", "TRUNCATE")
+            .unwrap();
+        let mut query = db
+            .prepare("SELECT id FROM timeline_events WHERE kind LIKE 'message.%' LIMIT 2")
+            .unwrap();
+        let ids = query.query_map([], |r| r.get(0)).unwrap();
+        ids.map(Result::unwrap).collect()
+    };
+    let older = dir.path().join("older.db");
+    fs::copy(home.join("sei.db"), &older).unwrap();
+    for event in &events {
+        purge(&home, &session, event);
+    }
+    let put_back = || {
+        for ext in ["-wal", "-shm"] {
+            let _ = fs::remove_file(home.join(format!("sei.db{ext}")));
+        }
+        fs::copy(&older, home.join("sei.db")).unwrap();
+    };
+    let clone = || {
+        let (_to, text) = receive();
+        let file = dir.path().join("clone.package");
+        let args = [
+            "space",
+            "export",
+            file.to_str().unwrap(),
+            "--clone-to",
+            &text,
+        ];
+        let refused = secret(dir.path(), &args, PASS);
+        assert!(!file.exists());
+        refused
+    };
+
+    put_back();
+    let logs = done(run(dir.path(), &["logs", &session]));
+    assert!(!logs.contains("first"), "{logs}");
+    let more = ["exec", "--project", &project, "fake:edit more"];
+    assert_eq!(run(dir.path(), &more).0, 5);
+    stop(dir.path());
+    refused(clone(), "older state of a Space");
+
+    // The later record still shows that the database is an older one, but not what else is gone.
+    let mut records: Vec<_> = (fs::read_dir(home.join("purge")).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    records.sort();
+    assert_eq!(records.len(), 2);
+    let first = fs::read(&records[0]).unwrap();
+    for damaged in [None, Some(&first[..first.len() / 2])] {
+        put_back();
+        fs::remove_file(&records[0]).unwrap();
+        if let Some(damaged) = damaged {
+            fs::write(&records[0], damaged).unwrap();
+        }
+        let (code, out, _) = run(dir.path(), &["logs", &session]);
+        assert!(code != 0 && out.is_empty(), "{code}: {out}");
+        let (code, out, _) = clone();
+        assert!(code != 0 && out.is_empty(), "{code}: {out}");
+        assert_eq!(
+            fs::read(home.join("sei.db")).unwrap(),
+            fs::read(&older).unwrap()
+        );
+        fs::write(&records[0], &first).unwrap();
+    }
+}
+
+#[test]
 fn recovery_needs_the_code_and_the_last_state_and_ends_every_pairing() {
     let (dir, project, session) = used();
     configure(dir.path(), None);

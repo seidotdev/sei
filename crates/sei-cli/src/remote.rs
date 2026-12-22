@@ -301,7 +301,7 @@ pub async fn space(home: &Path, action: Space) -> Result<(), LinkError> {
                 );
             }
             let passphrase = secret("Passphrase for the file: ", true)?;
-            let moves = matches!(to, To::Move(_));
+            let (moves, backup) = (matches!(to, To::Move(_)), matches!(to, To::Backup));
             transfer::export(home, &file, &passphrase, to).map_err(LinkError::Refused)?;
             println!("Wrote {}.", file.display());
             if moves {
@@ -312,8 +312,16 @@ pub async fn space(home: &Path, action: Space) -> Result<(), LinkError> {
             }
             eprintln!(
                 "Not in it: keys, credentials, config.toml, approvals, and the folders of \
-                 projects and workspaces. What you purge here later stays in the file."
+                 projects and workspaces. What you purge here later stays in the file and in \
+                 every other copy."
             );
+            if backup {
+                eprintln!(
+                    "To open it, Sei needs the records in this Space's directory. If that whole \
+                     disk is silently put back to an earlier state, Sei may not notice that they \
+                     are old."
+                );
+            }
         }
         Space::Import { file, records } => {
             let passphrase = secret("Passphrase of the file: ", false)?;

@@ -61,7 +61,7 @@ Run these on the machine itself, with the Space stopped (`sei daemon stop`). Pai
 | `sei --home <empty-dir> space receive [--cancel]` | On the machine a Space goes to: print a text that names this directory. Nothing starts there until the Space has arrived. `--cancel` gives up and prints a text with which the Space goes on where it was |
 | `sei space export <file> --move-to <text>` | Stop this Space here and write it to an encrypted file that only that directory can open. Compare the number both machines show. If the file is lost, run it again with another file name |
 | `sei space export <file> --clone-to <text>` | Write a copy of the history only. This Space goes on |
-| `sei space export <file>` | Write a backup. The file alone never lets anybody go on with the Space |
+| `sei space export <file>` | Write a backup. The file alone never lets anybody go on with the Space. It is a copy of its own: a later purge does not reach it. [What a backup cannot protect you from](../guide/security.md#restoring-or-copying-a-space) |
 | `sei space import <file> [--records <dir>]` | Open the file. It is checked as a whole before anything in it can be seen. After a move it prints a text for the machine the Space came from; run it again to see that text again. A backup also needs `--records` |
 | `sei space complete <text>` | On the machine the Space left: end the move with the text from the other one |
 | `sei space recovery-code` | Print a new recovery code, once. Earlier ones end. Keep it away from this machine |

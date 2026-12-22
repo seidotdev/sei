@@ -1408,7 +1408,8 @@ fn purge(home: &Path, session: &str, event: &str) {
         home,
         &format!(
             "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
-             SELECT '{device}',primary_host_id,'owner','phone','ios','key','owner',?,'local_approval','now' FROM space_state"
+             SELECT '{device}',primary_host_id,'owner','phone','ios','key','owner',?,'local_approval','now' FROM space_state WHERE true
+             ON CONFLICT DO UPDATE SET label=excluded.label"
         ),
         &grants.to_string(),
     );
@@ -1428,7 +1429,7 @@ fn purge(home: &Path, session: &str, event: &str) {
             let review = store.purge_preview(&caller, &target).await.unwrap();
             let request = sei_types::store::PurgeRequest {
                 target,
-                idempotency_key: "erase".into(),
+                idempotency_key: format!("erase-{event}"),
                 confirmed_scope_sha256: review.scope_sha256,
             };
             store.purge(&caller, &request).await.unwrap();
