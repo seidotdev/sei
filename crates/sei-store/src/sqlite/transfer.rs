@@ -178,6 +178,7 @@ impl StorePool {
     /// threads stay where they were made, and what waited goes out only when it is released.
     pub fn take_over(&self) -> Result<()> {
         self.writer.transaction(None, |tx: &Transaction<'_>| {
+            super::steps::drop_all(tx, "the Space went to another host; run the Task again")?;
             tx.execute_batch(
                 "UPDATE space_state SET space_generation=space_generation+1;
                  UPDATE physical_sessions SET status='expired' WHERE status IN ('delivering','active','closed');

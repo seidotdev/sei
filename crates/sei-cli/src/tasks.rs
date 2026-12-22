@@ -191,7 +191,12 @@ async fn board(home: &Path, only: Option<&str>) -> Result<Vec<Value>, (u8, Strin
 }
 
 fn outcome(run: &Value) -> &str {
-    run["outcome"].as_str().unwrap_or("running")
+    let steps = run["steps"].as_array();
+    match (run["outcome"].as_str(), steps.and_then(|all| all.last())) {
+        (Some(outcome), _) => outcome,
+        (None, Some(step)) if step["phase"] == "sleeping" => "resting",
+        _ => "running",
+    }
 }
 
 fn text<'a>(from: &'a Value, key: &str) -> &'a str {

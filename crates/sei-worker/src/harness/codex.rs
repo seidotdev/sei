@@ -62,6 +62,8 @@ pub struct Session {
     steered: Vec<String>,
     /// What the thread had used before this turn, by [`COUNTS`].
     before: Option<[Option<u64>; 3]>,
+    /// What Codex says about the account, apart from any thread.
+    account: tokio::sync::broadcast::Receiver<InboundNotification>,
 }
 
 /// A reply as JSON, also when it drifted from the pinned schema.
@@ -147,6 +149,7 @@ impl Session {
             settings["model"] = json!(model);
         }
         let Some(id) = &spec.resume_thread_id else {
+            let account = connection.subscribe_global();
             let started = connection.thread_start(params(settings)?).await;
             let started = started.map_err(unavailable)?;
             let opened = about(&connection, &reply(started.response).unwrap_or_default()).await;
@@ -156,11 +159,13 @@ impl Session {
                     thread: started.handle,
                     steered: Vec::new(),
                     before: None,
+                    account,
                 },
                 opened,
             ));
         };
         settings["threadId"] = json!(id);
+        let account = connection.subscribe_global();
         let resumed = connection
             .thread_resume(params(settings)?)
             .await
@@ -198,6 +203,7 @@ impl Session {
                 thread: resumed.handle,
                 steered: Vec::new(),
                 before: None,
+                account,
             },
             opened,
         ))
@@ -427,6 +433,7 @@ impl Session {
             }
             ("turn/completed", _) => {
                 capture.cause = cause(&turn["error"]);
+                capture.retry_at = self.limited_until();
                 return Some(match turn["status"].as_str() {
                     Some("completed") => {
                         capture.leave_running();
@@ -451,6 +458,34 @@ impl Session {
             _ => {}
         }
         None
+    }
+
+    /// When the last of the limits the account has reached is over, as far as it was told.
+    fn limited_until(&mut self) -> Option<i64> {
+        use tokio::sync::broadcast::error::TryRecvError;
+        let mut limits = Value::Null;
+        loop {
+            match self.account.try_recv() {
+                Ok(InboundNotification::Typed(said)) => {
+                    if let Notification::AccountRateLimitsUpdated(now) = *said {
+                        limits = serde_json::to_value(now).unwrap_or_default();
+                    }
+                }
+                Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+        let limits = &limits["rateLimits"];
+        ["primary", "secondary"]
+            .iter()
+            .map(|window| &limits[window])
+            .filter(|window| {
+                window["usedPercent"]
+                    .as_i64()
+                    .is_some_and(|used| used >= 100)
+            })
+            .filter_map(|window| window["resetsAt"].as_i64())
+            .max()
     }
 
     pub fn interrupt(&self, turn: &str) -> Boxed<()> {

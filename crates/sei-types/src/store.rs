@@ -1427,6 +1427,8 @@ pub struct RunRequest {
     pub fresh_context: Option<String>,
     /// Somebody checked what a turn left behind whose end nobody saw.
     pub reviewed: bool,
+    /// What the daemon needs to go on with it after a restart. The store only keeps it.
+    pub launch: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1448,6 +1450,43 @@ pub struct AttemptView {
     pub ended_at: Option<String>,
 }
 
+/// What a run does after the turn that just ended.
+#[derive(Clone, Debug)]
+pub struct NextStep {
+    pub prompt: String,
+    /// See [`RunRequest::launch`].
+    pub launch: Value,
+    /// The same step goes on at this time, and rests until then. `None` is a new step, now.
+    pub at: Option<String>,
+}
+
+/// Where a run is after one of its steps ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunState {
+    pub run_id: String,
+    /// `None` while it goes on.
+    pub outcome: Option<String>,
+    /// It rests until then.
+    pub wakes_at: Option<String>,
+}
+
+/// A step that is to be carried out now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DueStep {
+    pub session_id: AgentId,
+    pub launch: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StepView {
+    pub step: String,
+    pub phase: String,
+    /// How often a daemon died during it since it last got further.
+    pub restarts: i64,
+    pub wakes_at: Option<String>,
+    pub reason: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RunView {
     pub run_id: String,
@@ -1459,6 +1498,7 @@ pub struct RunView {
     /// The Task as it was when the run started.
     pub definition: Value,
     pub attempts: Vec<AttemptView>,
+    pub steps: Vec<StepView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1496,9 +1536,42 @@ pub trait TaskStore {
     /// Admit one run and open its turn, in one transaction. The same key never starts a second.
     async fn run_task(&self, caller: &StoreCaller, request: &RunRequest)
     -> StoreResult<RunStarted>;
-    /// Close the Session's open run by how its last turn and check are on record. `None` when it
-    /// has none, or its turn still runs.
-    async fn end_run(&self, session: AgentId) -> StoreResult<Option<(String, String)>>;
+    /// Take the run's step that `turn` carries out. After this, a daemon that dies leaves it to
+    /// the turn's Worker or to nobody: it is never carried out twice. A turn that is of no run
+    /// needs no step.
+    async fn claim_step(&self, turn: &DelegatedSession, owner: &str) -> StoreResult<()>;
+    /// `finish_session`, and what the run does next, in one transaction. A run without a next
+    /// step ends with this one. `None` when the turn is of no run.
+    async fn finish_step(
+        &self,
+        turn: &DelegatedSession,
+        settlement: TurnSettlement,
+        next: Option<NextStep>,
+    ) -> StoreResult<Option<RunState>>;
+    /// Open the turn of the Session's waiting step, or return the one opened before a restart.
+    async fn open_step(&self, session: AgentId) -> StoreResult<(DelegatedSession, String)>;
+    /// End a step that waits or rests, and its run. `None` when there is none.
+    async fn drop_step(
+        &self,
+        session: AgentId,
+        cancelled: bool,
+        reason: &str,
+    ) -> StoreResult<Option<RunState>>;
+    /// This daemon leaves on purpose while the turn's Worker goes on, so it is no crash.
+    async fn park_step(&self, turn: &DelegatedSession) -> StoreResult<()>;
+    /// Take over what a previous daemon left, before anything else is settled. `adopted` are the
+    /// turns whose Worker was found. Returns those of them that kept killing daemons: their
+    /// Workers are to be stopped.
+    async fn recover_steps(
+        &self,
+        owner: &str,
+        adopted: &[crate::id::PhysicalSessionId],
+    ) -> StoreResult<Vec<crate::id::PhysicalSessionId>>;
+    /// Steps whose time has come, at most a batch of them. With `left`, first those that a
+    /// previous daemon never got to.
+    async fn due_steps(&self, left: bool) -> StoreResult<Vec<DueStep>>;
+    /// Milliseconds until the first resting step is due.
+    async fn next_wake(&self) -> StoreResult<Option<i64>>;
 }
 
 /// A conversation taken over from a vendor CLI's own session file.

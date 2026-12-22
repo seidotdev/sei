@@ -1,11 +1,16 @@
-//! Tasks and Goals as a client creates and reads them, and how a run of one is accepted.
+//! Tasks and Goals as a client creates and reads them, how a run of one is accepted, and how it
+//! goes from one step to the next, across restarts and while it rests.
 use super::*;
+use crate::verify::Gate;
 use sei_store::TaskStore;
 use sei_types::{
     id::WorkItemId,
     schema::WorkItemKind,
-    store::{RunRequest, WorkItemDraft, WorkItemView},
+    store::{
+        DelegatedSession, DueStep, NextStep, RunRequest, RunState, WorkItemDraft, WorkItemView,
+    },
 };
+use std::time::SystemTime;
 
 fn invalid(message: &str) -> SeiError {
     error(ErrorCode::InvalidParams, message)
@@ -37,7 +42,7 @@ pub(super) async fn create(
     let title = text("title").ok_or_else(|| invalid("a title is required"))?;
     let root = shared.store.project(project).await?.root_path;
     // Every run freezes the check again, against the files as they are then.
-    let gate = crate::verify::Gate::requested(params, &root, &redactor).await?;
+    let gate = Gate::requested(params, &root, &redactor).await?;
     let draft = WorkItemDraft {
         idempotency_key: key,
         kind,
@@ -47,7 +52,7 @@ pub(super) async fn create(
         title,
         objective: text("objective"),
         done_when: text("done_when"),
-        verify: gate.as_ref().map(crate::verify::Gate::request),
+        verify: gate.as_ref().map(Gate::request),
     };
     let id = (shared.store.create_work_item(&StoreCaller::Host, &draft)).await?;
     Ok(json!({ "work_item_id": id }))
@@ -125,7 +130,7 @@ pub(super) async fn accept_run(
     let hold = shared.checkpoints.hold(place.checkout)?;
     let check = task.verify.unwrap_or_default();
     let check = json!({ "verify": check["command"], "repair_attempts": check["repair_attempts"] });
-    let gate = crate::verify::Gate::requested(&check, &place.cwd, &redactor).await?;
+    let gate = Gate::requested(&check, &place.cwd, &redactor).await?;
     let fresh_context = match &params["fresh_context"] {
         Value::Null => None,
         why => Some(
@@ -146,6 +151,7 @@ pub(super) async fn accept_run(
         choice,
         fresh_context,
         reviewed,
+        launch: launch(&place, &gate),
     };
     let started = shared.store.run_task(&StoreCaller::Host, &request).await?;
     let session = started.session;
@@ -160,4 +166,174 @@ pub(super) async fn accept_run(
         joined: None,
     });
     Ok((result, launch))
+}
+
+/// What a later step, or a later daemon, needs to go on with a run. Names of variables, never
+/// their values.
+#[derive(serde::Deserialize)]
+struct Left {
+    place: Place,
+    gate: Option<Gate>,
+}
+
+fn launch(place: &Place, gate: &Option<Gate>) -> Value {
+    json!({ "place": place, "gate": gate })
+}
+
+/// Go on when a limit of the account is over, `at` that many seconds since 1970.
+pub(super) fn rest(at: i64, place: &Place, gate: &Option<Gate>) -> Option<NextStep> {
+    Some(NextStep {
+        prompt: "The usage limit that stopped you is over. Go on where you left off.".into(),
+        launch: launch(place, gate),
+        at: Some(jiff::Timestamp::from_second(at).ok()?.to_string()),
+    })
+}
+
+/// Give the failed check's output back.
+pub(super) fn repair(place: &Place, gate: &Option<Gate>) -> Option<NextStep> {
+    let (_, prompt) = gate.as_ref()?.repair()?;
+    Some(NextStep {
+        prompt,
+        launch: launch(place, gate),
+        at: None,
+    })
+}
+
+/// Open the turn of the run's next step. The project's approvals are read again, so one withdrawn
+/// since the last turn stops it.
+pub(super) async fn next_step(
+    shared: &Shared,
+    session: &DelegatedSession,
+    place: &Place,
+) -> Result<(DelegatedSession, String), String> {
+    let asked = json!({ "pass_env": place.requested });
+    let approved = approved_env(shared, place.project, &asked).await;
+    approved.map_err(|e| e.message)?;
+    let opened = shared.store.open_step(session.session_id).await;
+    opened.map_err(|e| e.message)
+}
+
+/// End the run at a step that is not carried out.
+pub(super) async fn drop_step(
+    shared: &Shared,
+    session: &DelegatedSession,
+    cancelled: bool,
+    why: &str,
+) -> Option<RunState> {
+    let dropped = (shared.store.drop_step(session.session_id, cancelled, why)).await;
+    // One that is still open is taken up by the next daemon.
+    dropped.unwrap_or_else(|e| {
+        eprintln!("sei: a run was not closed: {}", e.message);
+        None
+    })
+}
+
+/// The steps that an earlier daemon never got to or that came due since, and how many
+/// milliseconds the next one still rests.
+pub(super) async fn left(store: &StorePool) -> Result<(Vec<DueStep>, Option<i64>), SeiError> {
+    Ok((store.due_steps(true).await?, store.next_wake().await?))
+}
+
+/// Start what an earlier daemon `left`, then each step that rests when its time has come. However
+/// many rest, there is one timer, and nothing about them is kept here.
+pub(super) async fn wake(shared: Arc<Shared>, mut left: Vec<DueStep>) {
+    if !shared.life.lock().unwrap().resting {
+        shared.alarm.notified().await;
+    }
+    loop {
+        let serving = shared.held.is_none() && shared.life.lock().unwrap().phase == Phase::Serving;
+        let next = match serving {
+            // The end of a drain says so.
+            false => None,
+            true => {
+                // Cleared before it is read, so that a run that comes to rest meanwhile counts.
+                // Until then this look keeps the daemon up.
+                shared.update(|life| {
+                    life.turns += 1;
+                    life.resting = false;
+                });
+                let next = match due(&shared, std::mem::take(&mut left)).await {
+                    Ok(next) => next,
+                    Err(e) => {
+                        eprintln!("sei: what is due was not read: {}", e.message);
+                        Some(sei_worker::session::SWEEP)
+                    }
+                };
+                shared.update(|life| {
+                    life.turns -= 1;
+                    life.resting |= next.is_some();
+                });
+                next
+            }
+        };
+        let until = next.map(|next| SystemTime::now() + next);
+        // Timers stand still while the machine sleeps, so the clock is looked at now and then.
+        loop {
+            let rest = until.map(|until| until.duration_since(SystemTime::now()));
+            let sleep = match rest {
+                Some(Err(_)) => break,
+                Some(Ok(rest)) => rest.min(sei_worker::session::SWEEP),
+                None => Duration::MAX,
+            };
+            tokio::select! {
+                () = tokio::time::sleep(sleep) => {}
+                () = shared.alarm.notified() => break,
+            }
+        }
+    }
+}
+
+/// Start what was `left` and what is due, and say how long the next one rests.
+async fn due(shared: &Arc<Shared>, left: Vec<DueStep>) -> Result<Option<Duration>, SeiError> {
+    let due = shared.store.due_steps(false).await;
+    for step in left.into_iter().chain(due.iter().flatten().cloned()) {
+        shared.update(|life| life.turns += 1);
+        let own = shared.clone();
+        shared.turns.lock().unwrap().spawn(async move {
+            let session = step.session_id;
+            if let Err(e) = go_on(&own, step).await {
+                match own.store.drop_step(session, false, &e.message).await {
+                    Ok(_) => eprintln!("sei: the run of {session} did not go on: {}", e.message),
+                    Err(e) => eprintln!("sei: a run was not closed: {}", e.message),
+                }
+            }
+            own.update(|life| life.turns -= 1);
+        });
+    }
+    due?;
+    let next = shared.store.next_wake().await?;
+    Ok(next.map(|ms| Duration::from_millis(ms.max(0) as u64)))
+}
+
+/// Carry out a step without anybody waiting for it. All that a new turn is checked for is checked
+/// again.
+async fn go_on(shared: &Arc<Shared>, step: DueStep) -> Result<(), SeiError> {
+    let Left { place, mut gate } = serde_json::from_value(step.launch).map_err(internal)?;
+    let summary = resolve(&shared.store, &step.session_id.to_string()).await?;
+    let asked = json!({ "pass_env": place.requested, "background": true });
+    let ready = continuation(shared, summary, Some(place.choice), &asked).await?;
+    if let Some(gate) = &mut gate {
+        gate.redactor = ready.redactor;
+    }
+    let hold = loop {
+        match shared.checkpoints.hold(ready.place.checkout) {
+            Ok(hold) => break hold,
+            // It stays due for the next daemon.
+            Err(_) if shared.life.lock().unwrap().phase >= Phase::Closed => return Ok(()),
+            // A rollback is changing the code, which does not take long.
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+    let (session, prompt) = shared.store.open_step(step.session_id).await?;
+    let turn = crate::live::Turn::new(session.session_id, session.physical_session_id, false);
+    let launch = Launch {
+        session,
+        prompt,
+        hold,
+        gate,
+        place: ready.place,
+        joined: None,
+    };
+    start_turn(shared, launch, turn);
+    Ok(())
 }

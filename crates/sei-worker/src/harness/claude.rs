@@ -325,6 +325,11 @@ impl Session {
             "stream_event" => self.stream(&frame["event"], capture),
             "assistant" => self.assistant(frame, capture, outcome.filter(|_| mine)),
             "user" => results(frame, capture, outcome),
+            "rate_limit_event" => {
+                let limit = &frame["rate_limit_info"];
+                let over = limit["status"] == "rejected";
+                capture.retry_at = limit["resetsAt"].as_i64().filter(|_| over);
+            }
             "result" => return self.result(frame, capture),
             _ => {}
         }

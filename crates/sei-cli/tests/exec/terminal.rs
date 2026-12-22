@@ -209,13 +209,15 @@ fn terminals_are_apart_and_outlive_who_uses_them_and_their_daemon() {
     let mut b = Used::at(dir, &two);
     b.types("echo $x; exit 7");
     b.ends(7);
+    // Looked at before a command starts another daemon, which would tidy up too.
+    let db = rusqlite::Connection::open(dir.join("space/sei.db")).unwrap();
+    let rows = "SELECT count(*) FROM workspace_surfaces";
+    wait_for("the last terminal to be forgotten", || {
+        db.query_row(rows, [], |r| r.get::<_, i64>(0)).unwrap() == 0
+    });
     assert!(listed(dir).is_empty());
 
     // None of it is history.
-    let db = rusqlite::Connection::open(dir.join("space/sei.db")).unwrap();
-    let rows = "SELECT count(*) FROM workspace_surfaces";
-    let rows: i64 = db.query_row(rows, [], |r| r.get(0)).unwrap();
-    assert_eq!(rows, 0);
     for file in ["sei.db", "sei.db-wal"] {
         let bytes = fs::read(dir.join("space").join(file)).unwrap_or_default();
         assert!(!bytes.windows(6).any(|bytes| bytes == b"one-42"), "{file}");

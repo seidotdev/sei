@@ -2,7 +2,7 @@
 use super::{
     Result, StoreError, StorePool, branch, dispatch, handoff,
     project::{NOW, new_id},
-    session,
+    session, steps,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
@@ -10,8 +10,9 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     schema::{ActorKind, WorkItemKind},
     store::{
-        AttemptView, DispatchTask, RunRequest, RunStarted, RunView, StoreCaller, StoreResult,
-        TaskStore, WorkItemDraft, WorkItemView,
+        AttemptView, DelegatedSession, DispatchTask, DueStep, NextStep, RunRequest, RunStarted,
+        RunState, RunView, StepView, StoreCaller, StoreResult, TaskStore, TurnSettlement,
+        WorkItemDraft, WorkItemView,
     },
 };
 use serde_json::{Value, json};
@@ -354,6 +355,8 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
     )?;
     let input = session::prompt(tx, agent, physical, &prompt, ActorKind::User)?;
     session.prompt_event_id = Some(input);
+    let agent = agent.to_string();
+    steps::register(tx, &run_id, &agent, &prompt, &req.launch, Some(&session))?;
     let started = RunStarted {
         run_id,
         task_id: req.task_id,
@@ -389,50 +392,15 @@ pub(super) fn moved_to(tx: &Transaction<'_>, agent: AgentId, to: PhysicalSession
     Ok(())
 }
 
-fn end(tx: &Transaction<'_>, agent: AgentId) -> Result<Option<(String, String)>> {
-    let agent = agent.to_string();
-    type Now = (String, String, Option<String>, bool);
-    let now: Option<Now> = tx
-        .query_row(
-            "SELECT r.id,r.task_id,ra.physical_session_id,coalesce(json_type(r.definition_snapshot_json,'$.verify')='object',0)
-             FROM runs r JOIN run_attempts ra ON ra.run_id=r.id AND ra.attempt_no=r.attempt_no
-             JOIN agents a ON a.id=r.agent_id AND a.status<>'running' WHERE r.agent_id=? AND r.outcome IS NULL",
-            [&agent],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    let Some((run, task, physical, checked)) = now else {
-        return Ok(None);
-    };
-    // What the host itself recorded about the last turn, and about the check on it.
-    let said = |scope: &str| -> Result<Option<String>> {
-        Ok(tx
-            .query_row(
-                "SELECT json_extract(payload_json,'$.outcome') FROM timeline_events
-                 WHERE physical_session_id=? AND kind='execution.observed' AND actor_kind='system' AND subagent_key IS NULL
-                   AND codec=0 AND json_extract(payload_json,'$.scope')=? AND json_extract(payload_json,'$.outcome') IS NOT NULL
-                 ORDER BY seq DESC LIMIT 1",
-                (&physical, scope),
-                |r| r.get(0),
-            )
-            .optional()?)
-    };
-    let turn = said("turn")?;
-    let outcome = match turn.as_deref() {
-        Some("succeeded") if !checked || said("verification")?.as_deref() == Some("succeeded") => {
-            "completed"
-        }
-        Some("cancelled") => "cancelled",
-        None | Some("unknown") => "faulted",
-        _ => "failed",
-    };
+pub(super) fn end(tx: &Transaction<'_>, run: &str, outcome: &str) -> Result<RunState> {
     tx.execute(
         &format!("UPDATE run_attempts SET ended_at={NOW} WHERE run_id=? AND ended_at IS NULL"),
-        [&run],
+        [run],
     )?;
-    tx.execute(
-        &format!("UPDATE runs SET outcome=?,ended_at={NOW} WHERE id=?"),
-        (outcome, &run),
+    let (task, agent): (String, Option<String>) = tx.query_row(
+        &format!("UPDATE runs SET outcome=?,ended_at={NOW} WHERE id=? RETURNING task_id,agent_id"),
+        (outcome, run),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     tx.execute(
         &format!("UPDATE work_items SET active_agent_id=NULL,last_progress_at={NOW},updated_at={NOW} WHERE id=? AND active_agent_id=?"),
@@ -444,19 +412,11 @@ fn end(tx: &Transaction<'_>, agent: AgentId) -> Result<Option<(String, String)>>
          WHERE agent_id=? AND target_task_id=? AND status IN ('pending','paused')"),
         (&agent, &task),
     )?;
-    Ok(Some((run, outcome.to_owned())))
-}
-
-/// Close every run whose turn is over, after a daemon died before it could.
-pub(super) fn end_left(tx: &Transaction<'_>) -> Result<()> {
-    let left: Vec<String> = tx
-        .prepare("SELECT agent_id FROM runs WHERE outcome IS NULL AND agent_id IS NOT NULL")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for agent in left {
-        end(tx, agent.parse().map_err(|_| StoreError::Reconcile)?)?;
-    }
-    Ok(())
+    Ok(RunState {
+        run_id: run.to_owned(),
+        outcome: Some(outcome.to_owned()),
+        wakes_at: None,
+    })
 }
 
 fn runs(db: &rusqlite::Connection, task: &str) -> Result<Vec<RunView>> {
@@ -474,12 +434,17 @@ fn runs(db: &rusqlite::Connection, task: &str) -> Result<Vec<RunView>> {
                 ended_at: r.get(4)?,
                 definition: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
                 attempts: Vec::new(),
+                steps: Vec::new(),
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut attempts = db.prepare(
         "SELECT attempt_no,reason,physical_session_id,started_at,ended_at FROM run_attempts
          WHERE run_id=? ORDER BY attempt_no",
+    )?;
+    let mut steps = db.prepare(
+        "SELECT step_name,phase,restart_count,next_wake_at,json_extract(result_json,'$.reason') FROM run_steps
+         WHERE run_id=? ORDER BY rowid",
     )?;
     for run in &mut all {
         run.attempts = attempts
@@ -490,6 +455,17 @@ fn runs(db: &rusqlite::Connection, task: &str) -> Result<Vec<RunView>> {
                     physical_session_id: r.get(2)?,
                     started_at: r.get(3)?,
                     ended_at: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        run.steps = steps
+            .query_map([&run.run_id], |r| {
+                Ok(StepView {
+                    step: r.get(0)?,
+                    phase: r.get(1)?,
+                    restarts: r.get(2)?,
+                    wakes_at: r.get(3)?,
+                    reason: r.get(4)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -556,7 +532,49 @@ impl TaskStore for StorePool {
         self.queued(move |tx| run(tx, &caller, &request)).await
     }
 
-    async fn end_run(&self, session: AgentId) -> StoreResult<Option<(String, String)>> {
-        self.queued(move |tx| end(tx, session)).await
+    async fn claim_step(&self, turn: &DelegatedSession, owner: &str) -> StoreResult<()> {
+        self.step_claimed(turn, owner).await
+    }
+
+    async fn finish_step(
+        &self,
+        turn: &DelegatedSession,
+        settlement: TurnSettlement,
+        next: Option<NextStep>,
+    ) -> StoreResult<Option<RunState>> {
+        self.step_finished(turn, settlement, next).await
+    }
+
+    async fn open_step(&self, session: AgentId) -> StoreResult<(DelegatedSession, String)> {
+        self.step_opened(session).await
+    }
+
+    async fn drop_step(
+        &self,
+        session: AgentId,
+        cancelled: bool,
+        reason: &str,
+    ) -> StoreResult<Option<RunState>> {
+        self.step_dropped(session, cancelled, reason).await
+    }
+
+    async fn park_step(&self, turn: &DelegatedSession) -> StoreResult<()> {
+        self.step_parked(turn).await
+    }
+
+    async fn recover_steps(
+        &self,
+        owner: &str,
+        adopted: &[PhysicalSessionId],
+    ) -> StoreResult<Vec<PhysicalSessionId>> {
+        self.steps_recovered(owner, adopted).await
+    }
+
+    async fn due_steps(&self, left: bool) -> StoreResult<Vec<DueStep>> {
+        self.steps_due(left).await
+    }
+
+    async fn next_wake(&self) -> StoreResult<Option<i64>> {
+        self.step_wakes().await
     }
 }

@@ -142,6 +142,9 @@ pub struct TurnOutcome {
     /// Why it failed, when the vendor said so in a way that tells what can help.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<Cause>,
+    /// When the limit that ended it is over, in seconds since 1970, if the vendor said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     /// The turn went on in a new thread, because this one was full or over the limit set for it.
@@ -181,6 +184,7 @@ impl TurnOutcome {
             pending: Vec::new(),
             not_sent: None,
             cause: None,
+            retry_at: None,
             usage: None,
             left_thread: None,
         }
@@ -685,6 +689,8 @@ impl Runtime {
             };
         if matches!(outcome.end, TurnEnd::Failed { .. }) {
             outcome.cause = capture.cause;
+            let limited = matches!(capture.cause, Some(Cause::RateLimited | Cause::QuotaUsedUp));
+            outcome.retry_at = capture.retry_at.filter(|_| limited);
         }
         if outcome.not_sent.is_none() {
             outcome.usage = Some(capture.used());

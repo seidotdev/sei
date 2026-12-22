@@ -913,6 +913,16 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
                 "" => "the turn did not complete",
                 reason => reason.trim_end_matches('.'),
             };
+            if let Some(at) = result["run"]["wakes_at"].as_str() {
+                return Err((
+                    1,
+                    format!(
+                        "{why}. The run rests until {at} and then goes on by itself, also after a \
+                         restart of the daemon. `sei stop {}` ends it",
+                        result["session"]["session_id"].as_str().unwrap_or_default()
+                    ),
+                ));
+            }
             Err((1, format!("{why}. {help}").trim_end().to_owned()))
         }
     }
@@ -1606,10 +1616,22 @@ async fn foreground(
         };
         tokio::select! { _ = int.recv() => {}, _ = term.recv() => {} }
     };
-    let result = tokio::select! {
+    let mut result = tokio::select! {
         result = call(&mut connection) => result.map_err(fail),
         () = interrupted => Err((130, "the turn was cancelled".into())),
     };
+    if let Ok(result) = &mut result
+        && result["run"]["wakes_at"].is_string()
+    {
+        // The daemon stays for it, which a CI job cannot have.
+        if ci {
+            let stop = json!({ "session_id": result["session"]["session_id"] });
+            let stopped = connection.call("session.stop", stop).await.map_err(fail)?;
+            result["run"] = stopped["run"].clone();
+        } else {
+            connection.launched = None;
+        }
+    }
     let launched = connection.launched.take();
     // Closing the connection cancels a turn that is still running, and lets the daemon exit.
     drop(connection);

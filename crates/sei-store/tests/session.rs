@@ -2361,8 +2361,8 @@ mod handover {
             id::WorkItemId,
             schema::WorkItemKind,
             store::{
-                Choice, HandoverState, InputOrigin, QueueInput, RunRequest, RunStarted,
-                VerificationFact, WorkItemDraft,
+                Cause, Choice, HandoverState, InputOrigin, NextStep, QueueInput, RunRequest,
+                RunStarted, RunState, RunView, Usage, VerificationFact, WorkItemDraft,
             },
         };
 
@@ -2400,6 +2400,7 @@ mod handover {
                 }),
                 fresh_context: None,
                 reviewed: false,
+                launch: json!({ "place": "here" }),
             }
         }
 
@@ -2420,12 +2421,74 @@ mod handover {
             (pool, task, run)
         }
 
-        fn close(pool: &StorePool, run: &RunStarted) -> Option<String> {
-            let ended = block_on(pool.end_run(run.session.session_id)).unwrap();
-            ended.map(|(id, outcome)| {
-                assert_eq!(id, run.run_id);
-                outcome
-            })
+        fn of(pool: &StorePool, id: &str) -> RunView {
+            let all = block_on(pool.work_items(None)).unwrap();
+            let mut runs = all.into_iter().flat_map(|item| item.runs);
+            runs.find(|run| run.run_id == id).unwrap()
+        }
+
+        fn closed(pool: &StorePool, run: &RunStarted) -> Option<String> {
+            of(pool, &run.run_id).outcome
+        }
+
+        /// The run's steps in order: name, phase, and how often a daemon died during it.
+        fn steps(pool: &StorePool, run: &RunStarted) -> Vec<(String, String, i64)> {
+            let steps = of(pool, &run.run_id).steps.into_iter();
+            steps.map(|s| (s.step, s.phase, s.restarts)).collect()
+        }
+
+        fn step(name: &str, phase: &str, restarts: i64) -> (String, String, i64) {
+            (name.into(), phase.into(), restarts)
+        }
+
+        fn take(pool: &StorePool, turn: &DelegatedSession) -> Answer<()> {
+            block_on(pool.claim_step(turn, "d"))
+        }
+
+        fn settled(outcome: Outcome, output: u64) -> TurnSettlement {
+            TurnSettlement {
+                outcome,
+                reason: "test".into(),
+                native_thread_id: Some("t1".into()),
+                turn_id: None,
+                model: None,
+                verification: None,
+                usage: Some(Usage {
+                    output_tokens: Some(output),
+                    ..Usage::default()
+                }),
+                cause: (outcome == Outcome::Failed).then_some(Cause::RateLimited),
+            }
+        }
+
+        fn next(prompt: &str, at: Option<&str>) -> NextStep {
+            NextStep {
+                prompt: prompt.into(),
+                launch: json!({ "place": "there" }),
+                at: at.map(str::to_owned),
+            }
+        }
+
+        fn now(prompt: &str) -> NextStep {
+            next(prompt, None)
+        }
+
+        fn finish(
+            pool: &StorePool,
+            turn: &DelegatedSession,
+            end: TurnSettlement,
+            then: Option<NextStep>,
+        ) -> Answer<Option<RunState>> {
+            block_on(pool.finish_step(turn, end, then))
+        }
+
+        /// What a daemon does first: take over the turns that go on, then settle the others.
+        fn starts(space: &Path, name: &str, adopted: &[&DelegatedSession]) -> (StorePool, usize) {
+            let pool = StorePool::open(space).unwrap();
+            let adopted: Vec<_> = adopted.iter().map(|t| t.physical_session_id).collect();
+            let broken = block_on(pool.recover_steps(name, &adopted)).unwrap();
+            block_on(pool.reconcile_sessions(&adopted)).unwrap();
+            (pool, broken.len())
         }
 
         fn why(answer: Answer<RunStarted>) -> String {
@@ -2481,12 +2544,16 @@ mod handover {
                 )
             };
             assert!(child(&pool, "c").unwrap_err().message.contains("under way"));
-            assert_eq!(close(&pool, &first), None);
-            end(&pool, &first.session, Outcome::Succeeded, "t1");
+            assert_eq!(closed(&pool, &first), None);
+            // Between two of its turns the run still has the Session.
+            let failed = settled(Outcome::Failed, 1);
+            finish(&pool, &first.session, failed, Some(now("go on"))).unwrap();
             let prompt = resume(&pool, &first.session, "codex", "on top").unwrap_err();
             assert_eq!(prompt.code, ErrorCode::Conflict);
-            assert_eq!(close(&pool, &first).as_deref(), Some("completed"));
-            assert_eq!(close(&pool, &first), None);
+            assert_eq!(closed(&pool, &first), None);
+            let (again, _) = block_on(pool.open_step(first.session.session_id)).unwrap();
+            end(&pool, &again, Outcome::Succeeded, "t1");
+            assert_eq!(closed(&pool, &first).as_deref(), Some("completed"));
             assert_eq!(run(&pool, &one).unwrap().session.status, "idle");
             assert_eq!(count(), 1);
 
@@ -2565,7 +2632,8 @@ mod handover {
             assert_eq!(count(), 1);
 
             // A Task that was split up only groups its parts, which have its Goal.
-            run(&pool, &next).unwrap();
+            let last = run(&pool, &next).unwrap();
+            take(&pool, &last.session).unwrap();
             block_on(pool.reconcile_sessions(&[])).unwrap();
             let part = child(&pool, "c").unwrap();
             assert!(why(run(&pool, &request(task, "three", None))).contains("split up"));
@@ -2608,10 +2676,12 @@ mod handover {
                 turn: Some(first.session.physical_session_id),
             };
             let steer = block_on(pool.enqueue(&steer)).unwrap().queue_item_id;
-            end(&pool, &first.session, Outcome::Succeeded, "t1");
-            // Not sent by itself while the run could still repair what its check finds.
+            // Not sent by itself while the run goes on to repair what its check found.
+            let failed = settled(Outcome::Failed, 1);
+            finish(&pool, &first.session, failed, Some(now("repair"))).unwrap();
             assert!(block_on(pool.dispatch(steer)).unwrap().is_none());
-            close(&pool, &first);
+            let (repair, _) = block_on(pool.open_step(session)).unwrap();
+            end(&pool, &repair, Outcome::Succeeded, "t1");
             let entry = block_on(pool.queue_item(steer)).unwrap();
             assert_eq!(json!(entry.status), "paused");
             assert_eq!(entry.target_task_id, None);
@@ -2642,7 +2712,7 @@ mod handover {
                 second.prompt
             );
             end(&pool, &second.session, Outcome::Failed, "t1");
-            assert_eq!(close(&pool, &second).as_deref(), Some("failed"));
+            assert_eq!(closed(&pool, &second).as_deref(), Some("failed"));
 
             // On another harness it is still that Session, which passes on what it knows.
             let third = run(&pool, &request(task, "three", Some("claude"))).unwrap();
@@ -2663,7 +2733,7 @@ mod handover {
             // Nobody may copy the thread while a turn works in it.
             assert_eq!(block_on(pool.thread(session)).unwrap(), None);
             end(&pool, &third.session, Outcome::Cancelled, "c1");
-            assert_eq!(close(&pool, &third).as_deref(), Some("cancelled"));
+            assert_eq!(closed(&pool, &third).as_deref(), Some("cancelled"));
 
             // Starting over leaves it the Session and the Task, and nothing it was told before.
             let fresh = RunRequest {
@@ -2692,6 +2762,7 @@ mod handover {
             assert_eq!(boundary(), at);
 
             // The daemon dies: nobody saw the end, and only somebody who looked goes on.
+            take(&pool, &fourth.session).unwrap();
             block_on(pool.reconcile_sessions(&[])).unwrap();
             let view = || block_on(pool.work_items(Some(task))).unwrap().remove(0);
             let outcomes: Vec<_> = view()
@@ -2761,43 +2832,380 @@ mod handover {
                     },
                 )
                 .unwrap();
-                let settle = |turn: &DelegatedSession, check| {
+                let settle = |turn: &DelegatedSession, check, then| {
                     let end = TurnSettlement {
-                        outcome: Outcome::Succeeded,
-                        reason: "test".into(),
-                        native_thread_id: Some("t1".into()),
-                        turn_id: Some(format!("u-{}", turn.physical_session_id)),
-                        model: None,
                         verification: check,
-                        usage: None,
-                        cause: None,
+                        ..settled(Outcome::Succeeded, 1)
                     };
-                    block_on(pool.finish_session(turn, end)).unwrap();
+                    finish(&pool, turn, end, then).unwrap().unwrap()
                 };
-                settle(&started.session, Some(verified(Outcome::Failed)));
+                let failed = Some(verified(Outcome::Failed));
+                let goes_on = settle(&started.session, failed, Some(now("fix it")));
+                assert_eq!(goes_on.outcome, None);
                 // The repair is a turn of the same attempt, and its check is the one that counts.
-                let repair = block_on(pool.resume_session(
-                    &StoreCaller::Host,
-                    &SessionResumption {
-                        idempotency_key: "repair".into(),
-                        session_id: started.session.session_id,
-                        provider: "codex".into(),
-                        model: None,
-                        switch: false,
-                        prompt: Some("fix it".into()),
-                        author: ActorKind::System,
-                        rebuild: false,
-                    },
-                ))
-                .unwrap();
-                settle(&repair, check.map(verified));
-                assert_eq!(close(&pool, &started).as_deref(), Some(said), "{check:?}");
+                let (repair, prompt) =
+                    block_on(pool.open_step(started.session.session_id)).unwrap();
+                assert_eq!(prompt, "fix it");
+                let ended = settle(&repair, check.map(verified), None);
+                assert_eq!(ended.outcome.as_deref(), Some(said), "{check:?}");
                 let view = block_on(pool.work_items(Some(task))).unwrap();
                 let attempt = &view[0].runs[0].attempts[0];
                 assert_eq!(
                     attempt.physical_session_id,
                     Some(repair.physical_session_id.to_string())
                 );
+            }
+        }
+
+        #[test]
+        fn sigkill_at_every_phase_boundary_advances_each_step_exactly_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let space = dir.path().join("space");
+            let (pool, _, run) = started(&space);
+            let session = run.session.session_id;
+            let left = |pool: &StorePool| block_on(pool.due_steps(true)).unwrap();
+            let open = |pool: &StorePool| block_on(pool.open_step(session)).unwrap();
+
+            // It was accepted and never carried out: the next daemon does that, in the same turn.
+            drop(pool);
+            let (pool, _) = starts(&space, "b", &[]);
+            let due = left(&pool);
+            assert_eq!(due.len(), 1);
+            assert_eq!(due[0].launch, json!({ "place": "here" }));
+            let (turn, prompt) = open(&pool);
+            assert_eq!(turn.physical_session_id, run.session.physical_session_id);
+            assert_eq!(prompt, run.prompt);
+            take(&pool, &turn).unwrap();
+            // It is taken once, and its prompt is not kept for a second time.
+            let again = take(&pool, &turn).unwrap_err();
+            assert_eq!(again.code, ErrorCode::Conflict);
+            assert!(block_on(pool.open_step(session)).is_err());
+            assert!(left(&pool).is_empty());
+
+            // Its end and what follows are one: a daemon that dies then goes on with the repair.
+            let failed = settled(Outcome::Failed, 1);
+            finish(&pool, &turn, failed, Some(now("repair it"))).unwrap();
+            drop(pool);
+            let (pool, _) = starts(&space, "c", &[]);
+            assert_eq!(left(&pool)[0].launch, json!({ "place": "there" }));
+            let (repair, prompt) = open(&pool);
+            assert_eq!(prompt, "repair it");
+            assert_ne!(repair.physical_session_id, turn.physical_session_id);
+            // It died after the turn was opened, before it was sent.
+            drop(pool);
+            let (pool, _) = starts(&space, "d", &[]);
+            assert_eq!(left(&pool).len(), 1);
+            assert_eq!(open(&pool), (repair.clone(), prompt));
+            let told: i64 = db(&dir)
+                .query_row(
+                    "SELECT count(*) FROM timeline_events WHERE json_extract(payload_json,'$.text')='repair it'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(told, 1);
+
+            // It died after that was sent: nobody knows what it did, and nobody sends it again.
+            take(&pool, &repair).unwrap();
+            drop(pool);
+            let (pool, _) = starts(&space, "e", &[]);
+            assert!(left(&pool).is_empty());
+            assert_eq!(closed(&pool, &run).as_deref(), Some("faulted"));
+            assert_eq!(
+                steps(&pool, &run),
+                [
+                    step("1/turn", "failed", 1),
+                    step("1/repair-1", "faulted", 2)
+                ]
+            );
+        }
+
+        #[test]
+        fn ten_thousand_sleeping_steps_hold_zero_heap_and_one_alarm() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, _, run) = started(&dir.path().join("space"));
+            take(&pool, &run.session).unwrap();
+            let rest = Some(next("go on", Some("2999-01-01T00:00:00Z")));
+            let state = finish(&pool, &run.session, settled(Outcome::Failed, 1), rest);
+            let wakes = state.unwrap().unwrap().wakes_at.unwrap();
+            assert_eq!(wakes, "2999-01-01T00:00:00.000Z");
+            // The same run many times over, each a second later than the last.
+            let db = db(&dir);
+            db.execute_batch(
+                "PRAGMA foreign_keys=OFF; BEGIN; DROP TRIGGER trg_runs_admission_guard;
+                 CREATE TEMP TABLE n AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<9999) SELECT i FROM n;",
+            )
+            .unwrap();
+            for (table, ids) in [
+                (
+                    "work_items",
+                    "id=printf('wrk_01KD%022d',i),bound_agent_id=NULL,active_agent_id=NULL",
+                ),
+                (
+                    "runs",
+                    "id=printf('run_01KD%022d',i),task_id=printf('wrk_01KD%022d',i),agent_id=printf('agt_01KD%022d',i),trigger_key='k'||i",
+                ),
+                (
+                    "run_steps",
+                    "run_id=printf('run_01KD%022d',i),agent_id=printf('agt_01KD%022d',i),next_wake_at=strftime('%Y-%m-%dT%H:%M:%fZ',next_wake_at,'+'||i||' seconds')",
+                ),
+            ] {
+                let computed = match table {
+                    "work_items" => "ALTER TABLE c DROP COLUMN bound_goal_key;",
+                    _ => "",
+                };
+                db.execute_batch(&format!(
+                    "CREATE TEMP TABLE c AS SELECT t.*,n.i FROM {table} t,n WHERE t.rowid=(SELECT max(rowid) FROM {table});
+                     UPDATE c SET {ids}; ALTER TABLE c DROP COLUMN i; {computed} INSERT INTO {table} SELECT * FROM c; DROP TABLE c;"
+                ))
+                .unwrap_or_else(|e| panic!("{table}: {e}"));
+            }
+            db.execute_batch("COMMIT").unwrap();
+
+            // All a daemon has of them is when the first one is due, found without a look at the others.
+            let sleeping = "SELECT count(*),count(DISTINCT next_wake_at) FROM run_steps WHERE phase='sleeping'";
+            let found = db.query_row(sleeping, [], |r| Ok((r.get(0)?, r.get(1)?)));
+            assert_eq!(found.unwrap(), (10_000, 10_000));
+            let wake = block_on(pool.next_wake()).unwrap().unwrap();
+            let first: jiff::Timestamp = wakes.parse().unwrap();
+            let expected = first.as_millisecond() - jiff::Timestamp::now().as_millisecond();
+            assert!((wake - expected).abs() < 5_000, "{wake} {expected}");
+            assert!(block_on(pool.due_steps(false)).unwrap().is_empty());
+            let plan: String = db
+                .query_row(
+                    "EXPLAIN QUERY PLAN SELECT min(next_wake_at) FROM run_steps WHERE phase='sleeping'",
+                    [],
+                    |r| r.get(3),
+                )
+                .unwrap();
+            assert!(plan.starts_with("SEARCH"), "{plan}");
+
+            // When they are all due at once they come in batches, each of them once.
+            db.execute(
+                "UPDATE run_steps SET next_wake_at='2000-01-01T00:00:00.000Z' WHERE rowid%50=0",
+                [],
+            )
+            .unwrap();
+            assert!(block_on(pool.next_wake()).unwrap().unwrap() < 0);
+            let mut woken = std::collections::HashSet::new();
+            let mut batches = Vec::new();
+            loop {
+                let due = block_on(pool.due_steps(false)).unwrap();
+                if due.is_empty() {
+                    break;
+                }
+                batches.push(due.len());
+                for step in due {
+                    assert!(woken.insert(step.session_id), "twice");
+                }
+            }
+            assert_eq!(batches, [64, 64, 64, 8]);
+        }
+
+        #[test]
+        fn stale_fencing_token_from_pre_restart_worker_is_rejected_and_kept_as_evidence() {
+            let dir = tempfile::tempdir().unwrap();
+            let space = dir.path().join("space");
+            let (pool, _, run) = started(&space);
+            take(&pool, &run.session).unwrap();
+            let token = || -> (i64, Option<String>) {
+                let sql = "SELECT fencing_token,lease_owner FROM run_steps";
+                let row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
+                db(&dir).query_row(sql, [], row).unwrap()
+            };
+            assert_eq!(token(), (1, Some("d".into())));
+            // Whoever takes over a turn that goes on has a lease of its own.
+            drop(pool);
+            let (pool, _) = starts(&space, "e", &[&run.session]);
+            assert_eq!(token(), (2, Some("e".into())));
+            assert_eq!(closed(&pool, &run), None);
+            // The next one does not find its Worker, and settles it.
+            drop(pool);
+            let (pool, _) = starts(&space, "f", &[]);
+            assert_eq!(closed(&pool, &run).as_deref(), Some("faulted"));
+
+            let before = (steps(&pool, &run), token());
+            let head = block_on(pool.stream_head(run.session.session_id)).unwrap();
+            let late = || vec![message(&run.session, E1, "it is done")];
+            let stale = pool.append_turn(run.session.physical_session_id, head, late());
+            assert_eq!(block_on(stale).unwrap_err().code, ErrorCode::Conflict);
+            let done = settled(Outcome::Succeeded, 1);
+            let stale = finish(&pool, &run.session, done, Some(now("more")));
+            assert_eq!(stale.unwrap_err().code, ErrorCode::Conflict);
+            assert_eq!(
+                take(&pool, &run.session).unwrap_err().code,
+                ErrorCode::Conflict
+            );
+            for _ in 0..2 {
+                block_on(pool.append_late(&run.session, late())).unwrap();
+            }
+            let kept: i64 = db(&dir)
+                .query_row(
+                    "SELECT count(*) FROM timeline_events WHERE id=?",
+                    [E1],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(kept, 1);
+            assert_eq!((steps(&pool, &run), token()), before);
+            assert_eq!(closed(&pool, &run).as_deref(), Some("faulted"));
+        }
+
+        #[test]
+        fn crash_loop_trips_restart_limit_5_and_graceful_or_quota_pauses_do_not_count() {
+            let why = |pool: &StorePool, run: &RunStarted| {
+                let steps = of(pool, &run.run_id).steps;
+                steps.last().unwrap().reason.clone()
+            };
+            // During a turn that its Worker carries on with.
+            let dir = tempfile::tempdir().unwrap();
+            let space = dir.path().join("space");
+            let (mut pool, _, run) = started(&space);
+            take(&pool, &run.session).unwrap();
+            for died in 1..5 {
+                // One that leaves in order says so first.
+                for _ in 0..3 {
+                    block_on(pool.park_step(&run.session)).unwrap();
+                    drop(pool);
+                    let (next, broken) = starts(&space, "e", &[&run.session]);
+                    assert_eq!((broken, steps(&next, &run)[0].2), (0, died - 1));
+                    pool = next;
+                }
+                drop(pool);
+                let (next, broken) = starts(&space, "e", &[&run.session]);
+                assert_eq!((broken, steps(&next, &run)[0].2), (0, died));
+                pool = next;
+            }
+            // It got further, so that is another reason to die than before.
+            say(
+                &pool,
+                &run.session,
+                vec![message(&run.session, E1, "step 2")],
+            );
+            for died in 1..5 {
+                drop(pool);
+                let (next, broken) = starts(&space, "e", &[&run.session]);
+                assert_eq!((broken, steps(&next, &run)[0].2), (0, died));
+                pool = next;
+            }
+            drop(pool);
+            let (pool, broken) = starts(&space, "e", &[&run.session]);
+            assert_eq!(broken, 1);
+            assert_eq!(closed(&pool, &run).as_deref(), Some("faulted"));
+            assert_eq!(why(&pool, &run).as_deref(), Some("restart_limit"));
+
+            // One that kills each daemon before it is even sent, and one that only rests.
+            let dir = tempfile::tempdir().unwrap();
+            let space = dir.path().join("space");
+            let (mut pool, _, run) = started(&space);
+            take(&pool, &run.session).unwrap();
+            let rest = Some(next("go on", Some("2999-01-01T00:00:00Z")));
+            finish(&pool, &run.session, settled(Outcome::Failed, 1), rest).unwrap();
+            for _ in 0..7 {
+                drop(pool);
+                pool = starts(&space, "e", &[]).0;
+            }
+            assert_eq!(steps(&pool, &run), [step("1/turn", "sleeping", 0)]);
+            db(&dir)
+                .execute(
+                    "UPDATE run_steps SET next_wake_at='2000-01-01T00:00:00.000Z'",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(block_on(pool.due_steps(false)).unwrap().len(), 1);
+            for died in 1..5 {
+                drop(pool);
+                pool = starts(&space, "e", &[]).0;
+                assert_eq!(steps(&pool, &run), [step("1/turn", "pending", died)]);
+            }
+            drop(pool);
+            let (pool, broken) = starts(&space, "e", &[]);
+            assert_eq!(broken, 0);
+            assert_eq!(closed(&pool, &run).as_deref(), Some("faulted"));
+            assert_eq!(why(&pool, &run).as_deref(), Some("restart_limit"));
+        }
+
+        #[test]
+        fn a_run_that_rests_goes_on_in_its_thread_a_few_times_and_not_against_anybody() {
+            let past = || Some(next("go on", Some("2000-01-01T00:00:00Z")));
+            let dir = tempfile::tempdir().unwrap();
+            let space = dir.path().join("space");
+            let (pool, _, run) = started(&space);
+            let id = run.session.session_id;
+            let mut turn = run.session.clone();
+            // It got nothing done three times, then something, then nothing three times again.
+            for (output, goes_on) in [
+                (0, true),
+                (0, true),
+                (9, true),
+                (0, true),
+                (0, true),
+                (0, false),
+            ] {
+                take(&pool, &turn).unwrap();
+                let state = finish(&pool, &turn, settled(Outcome::Failed, output), past());
+                let state = state.unwrap().unwrap();
+                assert_eq!(state.outcome.is_none(), goes_on, "{state:?}");
+                if goes_on {
+                    // Nothing else runs in its Session meanwhile.
+                    let other = resume(&pool, &turn, "codex", "on top").unwrap_err();
+                    assert_eq!(other.code, ErrorCode::Conflict);
+                    assert!(block_on(pool.open_step(id)).is_err());
+                    assert_eq!(block_on(pool.due_steps(false)).unwrap().len(), 1);
+                    let (opened, prompt) = block_on(pool.open_step(id)).unwrap();
+                    assert_eq!(prompt, "go on");
+                    assert_eq!(opened.resume_thread_id.as_deref(), Some("t1"));
+                    turn = opened;
+                }
+            }
+            assert_eq!(steps(&pool, &run), [step("1/turn", "failed", 0)]);
+            assert_eq!(of(&pool, &run.run_id).attempts.len(), 1);
+
+            // A turn that was cancelled, or that nobody saw end, is never followed by another.
+            for (outcome, said) in [
+                (Outcome::Cancelled, "cancelled"),
+                (Outcome::Unknown, "faulted"),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, _, run) = started(&dir.path().join("space"));
+                take(&pool, &run.session).unwrap();
+                let state = finish(&pool, &run.session, settled(outcome, 1), past());
+                assert_eq!(state.unwrap().unwrap().outcome.as_deref(), Some(said));
+            }
+
+            // It is looked at again before it goes on, and anybody may end it while it rests.
+            for (set, said) in [
+                (
+                    "work_items SET held_by_member_id='somebody'",
+                    Some("took the Task over"),
+                ),
+                ("work_items SET lifecycle='archived'", Some("closed")),
+                ("space_state SET estop_at='now'", Some("emergency stop")),
+                ("space_state SET estop_at=NULL", None),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, _, run) = started(&dir.path().join("space"));
+                take(&pool, &run.session).unwrap();
+                finish(&pool, &run.session, settled(Outcome::Failed, 1), past()).unwrap();
+                db(&dir).execute(&format!("UPDATE {set}"), []).unwrap();
+                match said {
+                    Some(said) => {
+                        assert!(block_on(pool.due_steps(false)).unwrap().is_empty());
+                        assert_eq!(closed(&pool, &run).as_deref(), Some("failed"));
+                        let steps = of(&pool, &run.run_id).steps;
+                        assert!(
+                            steps[0].reason.as_ref().unwrap().contains(said),
+                            "{steps:?}"
+                        );
+                    }
+                    None => {
+                        let id = run.session.session_id;
+                        let dropped = block_on(pool.drop_step(id, true, "stopped")).unwrap();
+                        assert_eq!(dropped.unwrap().outcome.as_deref(), Some("cancelled"));
+                        assert_eq!(block_on(pool.drop_step(id, true, "stopped")).unwrap(), None);
+                        assert_eq!(block_on(pool.next_wake()).unwrap(), None);
+                    }
+                }
             }
         }
     }

@@ -77,6 +77,8 @@ pub struct Capture {
     pub usage: Usage,
     /// What the vendor named as the reason a model request failed.
     pub cause: Option<Cause>,
+    /// When a limit it is over ends, in seconds since 1970, if the vendor said so.
+    pub retry_at: Option<i64>,
     /// How long the turn ran with no tool running, and since when it does so now.
     model: (Duration, Option<Instant>),
     /// Reports in order, for the caller to send on.
@@ -99,6 +101,7 @@ impl Capture {
             acted: false,
             usage: Usage::default(),
             cause: None,
+            retry_at: None,
             model: (Duration::ZERO, None),
             queue: Vec::new(),
         }
@@ -113,6 +116,7 @@ impl Capture {
         self.acted = false;
         self.usage = Usage::default();
         self.cause = None;
+        self.retry_at = None;
         self.model = (Duration::ZERO, None);
     }
 

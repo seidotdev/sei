@@ -115,6 +115,9 @@ def retry(prompt):
 
 def error(prompt, text):
     how = json.loads(text.rsplit("fake:error", 1)[1])
+    if "resetsIn" in how:
+        limit = {"status": how.pop("limit", "rejected"), "resetsAt": int(time.time()) + how.pop("resetsIn"), "rateLimitType": "five_hour"}
+        send({"type": "rate_limit_event", "rate_limit_info": limit, "uuid": str(uuid.uuid4())})
     send({"type": "assistant", "parent_tool_use_id": None, "uuid": str(uuid.uuid4()), "error": how.pop("error", None),
           "message": {"id": "msg_e", "role": "assistant", "model": "<synthetic>", "usage": {"input_tokens": 0},
                       "content": [{"type": "text", "text": "API Error"}]}})

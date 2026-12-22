@@ -396,6 +396,20 @@ async fn a_failed_turn_says_why_and_a_command_nobody_saw_end_makes_it_unknown() 
         assert!(matches!(outcome.end, TurnEnd::Failed { .. }), "{error}");
         assert_eq!(outcome.cause, cause, "{error}");
     }
+    // Of two limits only the one that was reached says when it can go on.
+    for (kind, known) in [("usageLimitExceeded", true), ("serverOverloaded", false)] {
+        let (mut spec, _outs) = logged(dir.path(), "edit");
+        let mut error = named(kind);
+        error["resetsIn"] = json!(900);
+        spec.prompt = format!("fake:error {error}");
+        let outcome = run_turn(&mut None, spec, pending()).await.unwrap();
+        let rest = (outcome.retry_at).map(|at| at - jiff::Timestamp::now().as_second());
+        assert_eq!(
+            rest.is_some_and(|s| (880..=900).contains(&s)),
+            known,
+            "{rest:?}"
+        );
+    }
     // The connection broke while a command ran: it may have published.
     let (mut spec, _outs) = logged(dir.path(), "edit");
     spec.rollover = Some(false);

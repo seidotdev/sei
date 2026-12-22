@@ -2,6 +2,7 @@
 use super::{
     Result, StoreError, StorePool, authorization, group_commit, handoff,
     project::{NOW, new_id},
+    steps,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
@@ -13,8 +14,9 @@ use sei_types::{
     schema::{ActorKind, DiaryChannel, GrantTarget, Permission, TrustRole},
     store::{
         Cause, Choice, CommitReceipt, DelegatedSession, ExpectedHead, Handover, HandoverState,
-        NewEvent, Opened, SessionDelegation, SessionResumption, SessionStore, SessionSummary,
-        StorageWrite, StoreCaller, StoreResult, ToolProgress, TurnProgress, TurnSettlement,
+        NewEvent, NextStep, Opened, RunState, SessionDelegation, SessionResumption, SessionStore,
+        SessionSummary, StorageWrite, StoreCaller, StoreResult, ToolProgress, TurnProgress,
+        TurnSettlement,
     },
     transcript::Sourced,
 };
@@ -284,10 +286,6 @@ fn resume(
     };
     let before = handoff::choice(tx, &req.session_id.to_string())?;
     let mut resumed = reopen(tx, req.session_id, Some(&choice), Some(req.rebuild))?;
-    if req.author != ActorKind::User {
-        // A repair belongs to the attempt it repairs.
-        super::runs::moved_to(tx, req.session_id, resumed.physical_session_id)?;
-    }
     if req.switch && before != choice {
         choose(tx, req.session_id, &choice)?;
         resumed.previous_choice = Some(before);
@@ -598,8 +596,45 @@ pub(super) fn fenced(tx: &Transaction<'_>, fence: PhysicalSessionId, agent: Agen
     }
 }
 
-/// `before` is the turn as it was opened, when that is known.
+/// Settle a turn and, in the same transaction, the step of the run it is of. `before` is the
+/// turn as it was opened, when that is known.
 fn finish(
+    tx: &Transaction<'_>,
+    session: AgentId,
+    physical: PhysicalSessionId,
+    before: Option<&DelegatedSession>,
+    end: &TurnSettlement,
+    next: Option<NextStep>,
+) -> Result<Option<RunState>> {
+    settle(tx, session, physical, before, end)?;
+    steps::settle(tx, session, physical, end, end.outcome, next)
+}
+
+/// Settle a turn that nothing reports on. `step` is what that means for the run it is of.
+pub(super) fn settle_unseen(
+    tx: &Transaction<'_>,
+    turn: &DelegatedSession,
+    outcome: Outcome,
+    step: Outcome,
+    reason: &str,
+) -> Result<Option<RunState>> {
+    let end = TurnSettlement {
+        outcome,
+        reason: reason.to_owned(),
+        // One that was never sent left its thread as it was.
+        native_thread_id: (turn.resume_thread_id.clone()).filter(|_| outcome == Outcome::NotRun),
+        turn_id: None,
+        model: None,
+        verification: None,
+        usage: None,
+        cause: None,
+    };
+    let (session, physical) = (turn.session_id, turn.physical_session_id);
+    settle(tx, session, physical, Some(turn), &end)?;
+    steps::settle(tx, session, physical, &end, step, None)
+}
+
+fn settle(
     tx: &Transaction<'_>,
     session: AgentId,
     physical: PhysicalSessionId,
@@ -847,11 +882,14 @@ fn confirmed(
     }))
 }
 
+/// Settle every turn that was sent and that no Worker still has. One that a run opened and never
+/// sent is still to be carried out.
 fn reconcile(tx: &Transaction<'_>, adopted: &[PhysicalSessionId]) -> Result<Vec<AgentId>> {
     let open: Vec<(String, String)> = tx
         .prepare(
             "SELECT a.id,p.id FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
-             WHERE a.kind='session' AND a.status='running' AND p.status='delivering' AND a.deleted_at IS NULL",
+             WHERE a.kind='session' AND a.status='running' AND p.status='delivering' AND a.deleted_at IS NULL
+               AND NOT EXISTS(SELECT 1 FROM run_steps s WHERE s.agent_id=a.id AND s.phase='pending')",
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
@@ -870,12 +908,27 @@ fn reconcile(tx: &Transaction<'_>, adopted: &[PhysicalSessionId]) -> Result<Vec<
         let agent: AgentId = agent.parse().map_err(|_| StoreError::Reconcile)?;
         let physical = physical.parse().map_err(|_| StoreError::Reconcile)?;
         if !adopted.contains(&physical) {
-            finish(tx, agent, physical, None, &lost)?;
+            finish(tx, agent, physical, None, &lost, None)?;
             settled.push(agent);
         }
     }
-    super::runs::end_left(tx)?;
     Ok(settled)
+}
+
+impl StorePool {
+    pub(super) async fn step_finished(
+        &self,
+        turn: &DelegatedSession,
+        end: TurnSettlement,
+        next: Option<NextStep>,
+    ) -> StoreResult<Option<RunState>> {
+        let turn = turn.clone();
+        self.queued(move |tx| {
+            let physical = turn.physical_session_id;
+            finish(tx, turn.session_id, physical, Some(&turn), &end, next)
+        })
+        .await
+    }
 }
 
 impl SessionStore for StorePool {
@@ -901,7 +954,15 @@ impl SessionStore for StorePool {
         blocking::unblock(move || {
             writer.transaction(None, move |tx| {
                 let physical = turn.physical_session_id;
-                finish(tx, turn.session_id, physical, Some(&turn), &settlement)
+                finish(
+                    tx,
+                    turn.session_id,
+                    physical,
+                    Some(&turn),
+                    &settlement,
+                    None,
+                )
+                .map(drop)
             })
         })
         .await

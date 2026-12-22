@@ -107,6 +107,8 @@ struct Life {
     remote: bool,
     /// Terminals open in workspaces.
     terminals: usize,
+    /// A run rests until a time that is set.
+    resting: bool,
     /// Requests being carried out, and those that only watch.
     requests: usize,
     watching: usize,
@@ -119,6 +121,7 @@ impl Life {
             && self.clients == 0
             && self.turns == 0
             && self.terminals == 0
+            && !self.resting
             && !self.resident
             && !self.remote
         {
@@ -162,6 +165,8 @@ struct Shared {
     turns: Mutex<tokio::task::JoinSet<()>>,
     /// The same turns, by Session, for subscribers and `session.stop`.
     live: crate::live::Registry,
+    /// Told whenever another run may rest, or fewer do.
+    alarm: Notify,
     /// Told whenever a queued input may have changed.
     queues: tokio::sync::watch::Sender<()>,
     ambient: std::collections::HashMap<String, String>,
@@ -522,8 +527,16 @@ pub async fn run(
     let turns: Vec<_> = (joined.iter())
         .map(|(loaded, _)| loaded.runtime.session.physical_session_id)
         .collect();
+    let generation = ulid::Ulid::generate().to_string();
     // How the turns in a copy ended is not known here.
     if !matches!(held, Some(Held::Copy)) {
+        use sei_store::TaskStore;
+        let broken = (store.recover_steps(&generation, &turns).await).map_err(DaemonError::Init)?;
+        for (loaded, _) in joined.extract_if(.., |(loaded, _)| {
+            broken.contains(&loaded.runtime.session.physical_session_id)
+        }) {
+            loaded.runtime.shutdown().await;
+        }
         store
             .reconcile_sessions(&turns)
             .await
@@ -566,9 +579,16 @@ pub async fn run(
     let network = network::Network::new(&config, admitted);
     let mut workspaces = crate::workspace::Workspaces::new(home.clone(), store.clone());
     workspaces.terminals.window = window;
+    // Looked at before anybody can connect: a daemon that has nothing to wake leaves with its
+    // first client, and one that has does not.
+    let (left, next) = match held {
+        None => tasks::left(&store).await.map_err(DaemonError::Init)?,
+        Some(_) => Default::default(),
+    };
     let shared = Arc::new(Shared {
         life: Mutex::new(Life {
             resident: explicit,
+            resting: !left.is_empty() || next.is_some(),
             ..Life::default()
         }),
         changed: Notify::new(),
@@ -576,7 +596,7 @@ pub async fn run(
         closing: Default::default(),
         endpoint: Mutex::new(endpoint),
         relisten: Mutex::default(),
-        generation: ulid::Ulid::generate().to_string(),
+        generation,
         home: json!({ "dev": meta.dev(), "ino": meta.ino() }),
         path: home.clone(),
         store: store.clone(),
@@ -600,6 +620,7 @@ pub async fn run(
         window,
         turns: Mutex::default(),
         live: crate::live::Registry::default(),
+        alarm: Notify::new(),
         queues: Default::default(),
         ambient,
         recent: Mutex::default(),
@@ -627,6 +648,7 @@ pub async fn run(
     let grace = tokio::time::sleep(FIRST_CLIENT);
     tokio::pin!(grace);
     let sweeping = tokio::spawn(sweep(shared.clone()));
+    let waking = tokio::spawn(tasks::wake(shared.clone(), left));
     let mut reachable = tokio::spawn(network::run(shared.clone()));
     let mut connections = tokio::task::JoinSet::new();
     loop {
@@ -665,6 +687,7 @@ pub async fn run(
     // never do. A cancelled turn keeps what it streamed, stops its harness and settles before the
     // store closes. A turn left to the successor is only let go of, between two of its requests.
     sweeping.abort();
+    waking.abort();
     let settled = tokio::time::timeout(crate::worker::STOP_GRACE * 2, async {
         loop {
             // A queued input may just have started another one.
@@ -1117,7 +1140,8 @@ async fn drain(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, params
     if goes_on {
         shared.keep_endpoint();
     }
-    // Inputs that came free meanwhile did not go out.
+    // What came due meanwhile did not go out.
+    shared.alarm.notify_one();
     queue::pump_all(shared).await;
     told && !done
 }
@@ -1302,7 +1326,8 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
             .baseline(session.workspace_id, session.session_id)
             .await;
         match (start, &mut gate) {
-            (Ok(start), Some(gate)) => gate.start = Some(start),
+            // A step that went on later was checked against the same start before.
+            (Ok(start), Some(gate)) => drop(gate.start.get_or_insert(start)),
             (Ok(_), None) => {}
             (Err(e), _) => eprintln!(
                 "sei: no baseline checkpoint for {}: {}",
@@ -1311,23 +1336,36 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
         }
     }
     let mut stopped = None;
+    let mut run = None;
     let outcome = loop {
         let joined = joined.take();
-        let outcome = one_turn(&shared, &session, &place, &prompt, &turn, &mut gate, joined).await;
+        let ended = one_turn(&shared, &session, &place, &prompt, &turn, &mut gate, joined).await;
+        let outcome = match ended {
+            Ok((outcome, of)) => {
+                run = of;
+                Ok(outcome)
+            }
+            Err(e) => break Err(e),
+        };
         let Some((attempt, next)) = gate.as_ref().and_then(|g| g.repair()) else {
             break outcome;
         };
-        if outcome.is_err() {
-            break outcome;
-        }
-        if *turn.cancel.borrow() {
-            stopped = Some("cancelled before the next repair".to_owned());
-            break outcome;
-        }
-        match repair(&shared, &session, &place, attempt, &next).await {
-            Ok(resumed) => (session, prompt) = (resumed, next),
-            Err(e) => {
-                stopped = Some(e.message);
+        let cancelled = *turn.cancel.borrow();
+        let resumed = if cancelled {
+            Err("cancelled before the next repair".to_owned())
+        } else if run.is_some() {
+            tasks::next_step(&shared, &session, &place).await
+        } else {
+            let resumed = repair(&shared, &session, &place, attempt, &next).await;
+            (resumed.map(|session| (session, next))).map_err(|e| e.message)
+        };
+        match resumed {
+            Ok(resumed) => (session, prompt) = resumed,
+            Err(why) => {
+                if let Some(ended) = tasks::drop_step(&shared, &session, cancelled, &why).await {
+                    run = Some(ended);
+                }
+                stopped = Some(why);
                 break outcome;
             }
         }
@@ -1335,25 +1373,20 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
     };
     drop(hold);
     let parked = matches!(&outcome, Err(e) if e.code == ErrorCode::DaemonShuttingDown);
-    let mut result = outcome.map(|outcome| {
+    let result = outcome.map(|outcome| {
         let mut result = json!({ "outcome": outcome });
         if let Some(gate) = &gate {
             result["verification"] = gate.result(stopped);
         }
+        if let Some(run) = &run {
+            result["run"] = json!(run);
+        }
         result
     });
-    if !parked {
-        use sei_store::TaskStore;
-        // One that is not closed here is closed when the next daemon starts.
-        match shared.store.end_run(session.session_id).await {
-            Ok(Some((run, outcome))) => {
-                if let Ok(result) = &mut result {
-                    result["run"] = json!({ "run_id": run, "outcome": outcome });
-                }
-            }
-            Ok(None) => {}
-            Err(e) => eprintln!("sei: a run was not closed: {}", e.message),
-        }
+    if run.is_some_and(|run| run.wakes_at.is_some()) {
+        // Before this turn is counted out, or nothing would keep the daemon up.
+        shared.update(|life| life.resting = true);
+        shared.alarm.notify_one();
     }
     {
         let mut live = shared.live.lock().unwrap();
@@ -1372,6 +1405,7 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
 /// Run one turn on the Session's Worker, settle it with its check in one transaction, and
 /// leave a checkpoint of the code. The Session's gate is held throughout, so an unload, a stop
 /// or another turn waits. A turn left to a successor is not settled, and says so as an error.
+/// Says too how that leaves the run the turn is of, if any.
 async fn one_turn(
     shared: &Shared,
     session: &sei_types::store::DelegatedSession,
@@ -1383,7 +1417,8 @@ async fn one_turn(
         sei_worker::session::Lease<crate::worker::Runtime>,
         Option<sei_types::id::CheckpointId>,
     )>,
-) -> Result<Value, SeiError> {
+) -> Result<(Value, Option<sei_types::store::RunState>), SeiError> {
+    use sei_store::TaskStore;
     let checkpoints = gate.is_some().then_some(&shared.checkpoints);
     let mut host = crate::worker::TurnHost::new(
         &shared.store,
@@ -1416,6 +1451,9 @@ async fn one_turn(
         loaded.runtime.context["candidate"] = json!(candidate);
         loaded.runtime.note(session);
         loaded.runtime.leave();
+        if let Err(e) = shared.store.park_step(session).await {
+            eprintln!("sei: a step was not left in order: {}", e.message);
+        }
         return Err(moved_on());
     }
     let report = report.map(|ended| match ended {
@@ -1425,6 +1463,9 @@ async fn one_turn(
     let reported = report.as_ref().ok().and_then(Option::as_ref);
     // The host settles every turn exactly once, whether the Worker reported, failed or died.
     let mut settlement = crate::worker::settlement(reported, session);
+    // The check has not judged a turn that only stopped at a limit.
+    let until = reported.and_then(|r| r["outcome"]["retry_at"].as_i64());
+    let rest = until.and_then(|at| tasks::rest(at, place, gate));
     settlement.verification = gate.as_mut().map(|gate| {
         gate.record(
             reported,
@@ -1440,9 +1481,11 @@ async fn one_turn(
         settlement.reason = "the daemon was stopped during the turn".into();
     }
     let lost = settlement.outcome == sei_types::event::Outcome::Unknown;
+    let next = rest.or_else(|| tasks::repair(place, gate));
+    let next = next.filter(|_| !*turn.cancel.borrow());
     let finished = shared
         .store
-        .finish_session(session, settlement.clone())
+        .finish_step(session, settlement.clone(), next)
         .await;
     store_late(shared, session, left).await;
     if candidate.is_none()
@@ -1479,12 +1522,12 @@ async fn one_turn(
             unload(shared, loaded).await;
         }
     }
-    finished?;
+    let run = finished?;
     let report = report?;
     if lost {
         return Err(error(ErrorCode::Internal, &settlement.reason));
     }
-    Ok(report.map_or(Value::Null, |r| r["outcome"].clone()))
+    Ok((report.map_or(Value::Null, |r| r["outcome"].clone()), run))
 }
 
 type Loaded = sei_worker::session::Loaded<crate::worker::Runtime>;
@@ -1500,6 +1543,13 @@ async fn run_turn(
     left: &mut Vec<sei_types::store::NewEvent>,
 ) -> Result<crate::worker::Ended, SeiError> {
     let session = host.session;
+    let not_sent = |reason: &str| {
+        let end = json!({ "status": "failed", "reason": reason });
+        Ok(crate::worker::Ended::Reported(
+            json!({ "outcome": { "not_sent": "unavailable", "end": end } }),
+        ))
+    };
+    let mut claimed = false;
     loop {
         if let Some(mut loaded) = slot.take() {
             // A loaded process keeps the variables it was started with and its own thread.
@@ -1518,12 +1568,7 @@ async fn run_turn(
         if slot.is_none() {
             let values = match shared.values(&place.requested) {
                 Ok(values) => values,
-                Err(reason) => {
-                    let end = json!({ "status": "failed", "reason": reason });
-                    return Ok(crate::worker::Ended::Reported(
-                        json!({ "outcome": { "not_sent": "unavailable", "end": end } }),
-                    ));
-                }
+                Err(reason) => return not_sent(&reason),
             };
             let started = crate::worker::Runtime::start(
                 session,
@@ -1567,6 +1612,14 @@ async fn run_turn(
             "foreground": host.turn.foreground, "place": place, "gate": gate });
         loaded.runtime.note(session);
         (host.turn.pinned).store(loaded.runtime.pinned, std::sync::atomic::Ordering::Relaxed);
+        // On record before the Worker can have it, so that no other daemon sends it again.
+        if !claimed {
+            use sei_store::TaskStore;
+            if let Err(e) = (shared.store.claim_step(session, &shared.generation)).await {
+                return not_sent(&e.message);
+            }
+            claimed = true;
+        }
         let mut given = false;
         let ended = loaded.runtime.turn(Some(activity), host, &mut given).await;
         // A Worker that had left before it got the turn did nothing; a new one can take it.
@@ -1891,6 +1944,12 @@ async fn handle(
                 summary = resolve(&shared.store, &session.to_string()).await?;
             };
             let Some(turn) = turn else {
+                use sei_store::TaskStore;
+                // Between two steps a run has no turn.
+                let run = (shared.store.drop_step(session, true, "it was stopped")).await?;
+                if run.is_some() {
+                    shared.alarm.notify_one();
+                }
                 // No turn, but its process may still be running background work.
                 let mut background = 0;
                 // The gate is free or being settled; only a turn started just now holds it long.
@@ -1907,8 +1966,10 @@ async fn handle(
                     background = loaded.hold.count();
                     unload(shared, loaded).await;
                 }
-                return Ok(json!({ "session_id": session, "stopped": background > 0,
-                    "background_stopped": background, "status": summary.status }));
+                return Ok(
+                    json!({ "session_id": session, "stopped": background > 0 || run.is_some(),
+                    "background_stopped": background, "status": summary.status, "run": run }),
+                );
             };
             let _ = turn.cancel.send(true);
             let mut done = turn.done.subscribe();

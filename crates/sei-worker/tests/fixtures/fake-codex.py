@@ -48,6 +48,10 @@ FULL = {"message": "Codex ran out of room in the model's context window.", "code
 def fail(error, tool=None):
     item = lambda kind, i: send({"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}})
     command = {"type": "commandExecution", "id": "c1", "command": "make publish"}
+    if "resetsIn" in error:
+        window = {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": int(time.time()) + error.pop("resetsIn")}
+        other = {"usedPercent": 40, "windowDurationMins": 10080, "resetsAt": int(time.time()) + 500000}
+        send({"method": "account/rateLimits/updated", "params": {"rateLimits": {"primary": window, "secondary": other}}})
     if tool in ("acted", "open"):
         item("started", dict(command, status="inProgress"))
     if tool == "acted":
@@ -327,6 +331,8 @@ for line in sys.stdin:
             mode = prompt.rsplit("fake:", 1)[1].split()[0]
         if prompt.startswith("The acceptance check failed"):
             mode = "count"
+        if prompt.startswith("The usage limit"):
+            mode = state("later") or "edit"
         if mode == "vanish":
             os._exit(1)
         send({"id": ident, "result": {"turn": {"id": "u1", "status": "inProgress", "items": []}}})

@@ -185,3 +185,118 @@ fn a_task_has_one_run_at_a_time_and_one_nobody_saw_end_is_looked_at_first() {
     assert!(said.contains("--reviewed"), "{said}");
     assert_eq!(sent(&log).len(), given);
 }
+
+/// A Task whose first turn stops at a limit of the account that is over in so many seconds.
+fn limited(dir: &Path, project: &str, seconds: u32) -> String {
+    let limit = serde_json::json!({ "message": "You've hit your usage limit.",
+        "codexErrorInfo": "usageLimitExceeded", "resetsIn": seconds });
+    let objective = format!("fake:error {limit}");
+    let check = ["--verify", "test -f hello.txt", "Limited"];
+    create(
+        dir,
+        project,
+        &[&["--objective", objective.as_str()], &check[..]].concat(),
+    )
+}
+
+fn shown(dir: &Path, task: &str) -> Value {
+    let out = sei(dir, "hang", &["run", "list", "--task", task, "--json"]);
+    let runs: Value = serde_json::from_slice(&out.stdout).unwrap();
+    runs[0].clone()
+}
+
+#[test]
+fn a_run_rests_until_its_limit_is_over_and_goes_on_after_a_crash_or_until_it_is_stopped() {
+    let (dir, project, log, up) = ready();
+    let dir = dir.path();
+    let task = limited(dir, &project, 3600);
+    let (code, result, said) = run(dir, &task, &[]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("rests until"), "{said}");
+    assert!(result["run"]["wakes_at"].is_string(), "{result}");
+    let id = result["session"]["session_id"].as_str().unwrap();
+    let resting = shown(dir, &task);
+    assert_eq!(resting["steps"][0]["phase"], "sleeping", "{resting}");
+    let out = sei(dir, "hang", &["run", "list"]);
+    assert!(text(&out.stdout).contains("  resting  "));
+    // The check judges what is finished, not where the limit stopped it.
+    assert!(run(dir, &task, &[]).2.contains("under way"));
+
+    // The daemon dies just when the time had come, before the turn was opened.
+    let all = Command::new("ps").args(["-axo", "pid=,command="]).output();
+    let all = text(&all.unwrap().stdout);
+    let home = dir.join("space").display().to_string();
+    let ours = |line: &&str| line.contains(&home) && line.contains("daemon run");
+    let line = all.lines().find(ours).unwrap().trim().to_owned();
+    let pid = line.split(' ').next().unwrap().parse().unwrap();
+    let pid = nix::unistd::Pid::from_raw(pid);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).unwrap();
+    wait_for("the daemon to be gone", || daemon_gone(dir));
+    let db = rusqlite::Connection::open(dir.join("space/sei.db")).unwrap();
+    let woken = "UPDATE run_steps SET phase='pending',next_wake_at=NULL WHERE phase='sleeping'";
+    assert_eq!(db.execute(woken, []).unwrap(), 1);
+    drop(db);
+    let before = sent(&log).len();
+    let out = command(dir, "hang", &["daemon", "start"])
+        .env("FAKE_TURNS_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    wait_for("the run to be completed", || {
+        ended(dir, &task) == ["completed"]
+    });
+    let told = &sent(&log)[before..];
+    assert_eq!(told[0], "resume:t1");
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[1].starts_with("prompt:The usage limit"), "{told:?}");
+    let done = shown(dir, &task);
+    assert_eq!(done["attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(done["steps"].as_array().unwrap().len(), 1, "{done}");
+
+    // One that rests can be stopped, and then its Session takes prompts again.
+    let task = limited(dir, &project, 3600);
+    let (_, result, _) = run(dir, &task, &[]);
+    let other = result["session"]["session_id"].as_str().unwrap();
+    assert_ne!(other, id);
+    assert!(sei(dir, "hang", &["stop", other]).status.success());
+    assert_eq!(ended(dir, &task), ["cancelled"]);
+    assert_eq!(run(dir, &task, &["--no-wait"]).0, 0);
+    drop(up);
+}
+
+#[test]
+fn a_resting_run_keeps_its_daemon_until_it_is_over_but_not_in_a_ci_job() {
+    let (dir, _, project) = space();
+    let dir = dir.path();
+    allow(dir, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.join("turns.log");
+    let task = limited(dir, &project, 4);
+    wait_for("the first daemon to go", || daemon_gone(dir));
+    let start = |ci: Option<&str>, task: &str| {
+        let mut all = vec!["tasks", "run", task];
+        all.extend(PASS);
+        let mut run = command(dir, "hang", &all);
+        run.env("FAKE_TURNS_LOG", &log);
+        if let Some(ci) = ci {
+            run.env("CI", ci);
+        }
+        run.output().unwrap()
+    };
+    let out = start(None, &task);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("rests until"));
+    // Nobody is connected and nothing runs, and still it goes on in time. Then it is over.
+    assert!(!daemon_gone(dir));
+    wait_for("the run to be over and the daemon with it", || {
+        daemon_gone(dir)
+    });
+    assert_eq!(ended(dir, &task), ["completed"]);
+
+    let task = limited(dir, &project, 3600);
+    wait_for("the last daemon to go", || daemon_gone(dir));
+    let out = start(Some("true"), &task);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!text(&out.stderr).contains("rests until"));
+    assert!(daemon_gone(dir));
+    assert_eq!(ended(dir, &task), ["cancelled"]);
+}

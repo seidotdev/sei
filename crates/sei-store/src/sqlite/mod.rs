@@ -20,6 +20,7 @@ mod replay;
 mod retry;
 mod runs;
 mod session;
+mod steps;
 mod workspaces;
 pub use retry::{ClosedAttempt, JournalRecord, RetryBilling, RetryEvidenceSource};
 mod repos;

@@ -7,7 +7,7 @@ use sei_worker::{
     process::clean_env,
     stream::Redactor,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{ffi::OsString, fs, future::pending, path::Path, time::Duration};
 
 fn spec(dir: &Path, prompt: &str) -> (TurnSpec, tokio::sync::mpsc::UnboundedReceiver<Out>) {
@@ -246,6 +246,21 @@ async fn a_failed_turn_says_why_and_what_every_model_used_is_added_up() {
         let outcome = run_turn(&mut runtime, turn, pending()).await.unwrap();
         assert!(matches!(outcome.end, TurnEnd::Failed { .. }), "{how}");
         assert_eq!(outcome.cause, cause, "{how}");
+    }
+    // It can go on when a limit it has reached is over, not when it was only warned of one.
+    for (limit, known) in [("rejected", true), ("allowed_warning", false)] {
+        let how = json!({ "error": "rate_limit", "api_error_status": 429, "limit": limit, "resetsIn": 900 });
+        let (turn, _outs) = spec(dir.path(), &format!("fake:error {how}"));
+        let outcome = run_turn(&mut runtime, turn, pending()).await.unwrap();
+        let rest = outcome
+            .retry_at
+            .map(|at| at - jiff::Timestamp::now().as_second());
+        assert_eq!(
+            rest.is_some_and(|s| (880..=900).contains(&s)),
+            known,
+            "{rest:?}"
+        );
+        assert!(known || rest.is_none());
     }
     let (turn, _outs) = spec(dir.path(), "fake:used");
     let outcome = run_turn(&mut runtime, turn, pending()).await.unwrap();

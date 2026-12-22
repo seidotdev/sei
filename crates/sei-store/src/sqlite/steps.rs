@@ -1,0 +1,472 @@
+//! The steps of a run. Each is stored before it is carried out and settled with what it did, so a
+//! daemon that starts later goes on where the last one stopped. One that rests costs nothing.
+use super::{Result, StoreError, StorePool, project::NOW, runs, session};
+use rusqlite::{OptionalExtension, Transaction};
+use sei_types::{
+    event::Outcome,
+    id::{AgentId, PhysicalSessionId},
+    schema::ActorKind,
+    store::{DelegatedSession, DueStep, NextStep, RunState, StoreResult, TurnSettlement},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// A daemon is given at most this many steps at once.
+const BATCH: usize = 64;
+
+/// What it takes to carry out a step, for as long as it is open.
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    /// Empty once the step was taken: it is never sent again.
+    prompt: String,
+    launch: Value,
+    /// Its turn, once that is open.
+    #[serde(default)]
+    turn: Option<DelegatedSession>,
+    /// How much of the turn was stored when a daemon last took it over.
+    #[serde(default)]
+    seen: i64,
+}
+
+struct Step {
+    run: String,
+    name: String,
+    phase: String,
+    tried: i64,
+    may_try: i64,
+    restarts: i64,
+    restart_limit: i64,
+    leased: bool,
+    /// The Task as it was admitted has a check, which must pass.
+    checked: bool,
+    state: State,
+}
+
+impl Step {
+    fn is_of(&self, physical: PhysicalSessionId) -> bool {
+        (self.state.turn.as_ref()).is_some_and(|turn| turn.physical_session_id == physical)
+    }
+
+    fn store(&self, tx: &Transaction<'_>) -> Result<()> {
+        tx.execute(
+            "UPDATE run_steps SET state_json=?,restart_count=? WHERE run_id=? AND step_name=?",
+            (
+                serde_json::to_string(&self.state)?,
+                self.restarts,
+                &self.run,
+                &self.name,
+            ),
+        )?;
+        Ok(())
+    }
+}
+
+/// The step a run is at. It has one at most.
+fn current(tx: &Transaction<'_>, agent: &str) -> Result<Option<Step>> {
+    type Row = (Step, String);
+    let row: Option<Row> = tx
+        .query_row(
+            "SELECT s.run_id,s.step_name,s.phase,s.attempts,s.max_attempts,s.restart_count,s.restart_limit,
+               s.lease_owner IS NOT NULL,coalesce(json_type(r.definition_snapshot_json,'$.verify')='object',0),s.state_json
+             FROM runs r JOIN run_steps s ON s.run_id=r.id AND s.ended_at IS NULL AND s.state_json IS NOT NULL
+             WHERE r.agent_id=? AND r.outcome IS NULL",
+            [agent],
+            |r| {
+                let step = Step {
+                    run: r.get(0)?,
+                    name: r.get(1)?,
+                    phase: r.get(2)?,
+                    tried: r.get(3)?,
+                    may_try: r.get(4)?,
+                    restarts: r.get(5)?,
+                    restart_limit: r.get(6)?,
+                    leased: r.get(7)?,
+                    checked: r.get(8)?,
+                    state: State::default(),
+                };
+                Ok((step, r.get(9)?))
+            },
+        )
+        .optional()?;
+    let Some((mut step, state)) = row else {
+        return Ok(None);
+    };
+    step.state = serde_json::from_str(&state)?;
+    Ok(Some(step))
+}
+
+pub(super) fn register(
+    tx: &Transaction<'_>,
+    run: &str,
+    agent: &str,
+    prompt: &str,
+    launch: &Value,
+    turn: Option<&DelegatedSession>,
+) -> Result<()> {
+    let state = State {
+        prompt: prompt.to_owned(),
+        launch: launch.clone(),
+        turn: turn.cloned(),
+        ..State::default()
+    };
+    // Every attempt has one turn; each further step repairs what the check on the last one found.
+    tx.execute(
+        "INSERT INTO run_steps(run_id,step_name,kind,phase,agent_id,state_json)
+         SELECT r.id,r.attempt_no || CASE n WHEN 0 THEN '/turn' ELSE '/repair-' || n END,'agent_turn','pending',?2,?3
+         FROM runs r,(SELECT count(*) AS n FROM run_steps s JOIN runs o ON o.id=s.run_id
+           WHERE o.id=?1 AND s.step_name LIKE o.attempt_no || '/%') WHERE r.id=?1",
+        (run, agent, serde_json::to_string(&state)?),
+    )?;
+    Ok(())
+}
+
+fn close(tx: &Transaction<'_>, step: &Step, phase: &str, said: &Value) -> Result<()> {
+    // What was sent to the model stays in the Session's history only.
+    tx.execute(
+        &format!("UPDATE run_steps SET phase=?,result_json=?,lease_owner=NULL,next_wake_at=NULL,state_json=NULL,ended_at={NOW}
+         WHERE run_id=? AND step_name=?"),
+        (phase, said.to_string(), &step.run, &step.name),
+    )?;
+    Ok(())
+}
+
+/// The step ends with its turn, or rests until it can go on. The run ends with its last step.
+/// `outcome` is what the turn's end means for the step.
+pub(super) fn settle(
+    tx: &Transaction<'_>,
+    agent: AgentId,
+    physical: PhysicalSessionId,
+    end: &TurnSettlement,
+    outcome: Outcome,
+    next: Option<NextStep>,
+) -> Result<Option<RunState>> {
+    let agent = agent.to_string();
+    let Some(mut step) = current(tx, &agent)?.filter(|step| step.is_of(physical)) else {
+        return Ok(None);
+    };
+    let passed = (end.verification.as_ref()).is_some_and(|v| v.outcome == Outcome::Succeeded);
+    let phase = match outcome {
+        Outcome::Succeeded if passed || !step.checked => "completed",
+        Outcome::Cancelled => "cancelled",
+        Outcome::Unknown => "faulted",
+        _ => "failed",
+    };
+    let said = json!({ "outcome": outcome, "reason": end.reason });
+    // A turn whose end nobody saw, or that somebody ended, is never followed by another.
+    let next = next.filter(|_| phase == "failed");
+    if let Some(NextStep {
+        prompt,
+        launch,
+        at: Some(at),
+    }) = &next
+    {
+        // Getting further makes up for the tries before.
+        let worked = (end.usage.as_ref()).is_some_and(|u| u.output_tokens.is_some_and(|n| n > 0));
+        let tried = if worked { 0 } else { step.tried };
+        if tried < step.may_try {
+            step.state = State {
+                prompt: prompt.clone(),
+                launch: launch.clone(),
+                ..State::default()
+            };
+            step.restarts = 0;
+            step.store(tx)?;
+            let wakes_at = tx.query_row(
+                "UPDATE run_steps SET phase='sleeping',attempts=?,result_json=?,lease_owner=NULL,
+                   next_wake_at=strftime('%Y-%m-%dT%H:%M:%fZ',?) WHERE run_id=? AND step_name=? RETURNING next_wake_at",
+                (tried, said.to_string(), at, &step.run, &step.name),
+                |r| r.get(0),
+            )?;
+            return Ok(Some(RunState {
+                run_id: step.run,
+                outcome: None,
+                wakes_at,
+            }));
+        }
+    }
+    close(tx, &step, phase, &said)?;
+    if let Some(NextStep {
+        prompt,
+        launch,
+        at: None,
+    }) = &next
+    {
+        register(tx, &step.run, &agent, prompt, launch, None)?;
+        return Ok(Some(RunState {
+            run_id: step.run,
+            outcome: None,
+            wakes_at: None,
+        }));
+    }
+    runs::end(tx, &step.run, phase).map(Some)
+}
+
+fn claim(tx: &Transaction<'_>, turn: &DelegatedSession, owner: &str) -> Result<()> {
+    // Somebody may have ended it just now.
+    session::fenced(tx, turn.physical_session_id, turn.session_id)?;
+    let Some(mut step) = current(tx, &turn.session_id.to_string())? else {
+        return Ok(());
+    };
+    if step.phase != "pending" || !step.is_of(turn.physical_session_id) {
+        return Err(StoreError::Fenced);
+    }
+    step.state.prompt.clear();
+    step.store(tx)?;
+    tx.execute(
+        &format!("UPDATE run_steps SET phase='running',lease_owner=?,fencing_token=fencing_token+1,attempts=attempts+1,
+           started_at=coalesce(started_at,{NOW}) WHERE run_id=? AND step_name=?"),
+        (owner, &step.run, &step.name),
+    )?;
+    Ok(())
+}
+
+fn open(tx: &Transaction<'_>, session: AgentId) -> Result<(DelegatedSession, String)> {
+    let mut step = current(tx, &session.to_string())?
+        .filter(|step| step.phase == "pending")
+        .ok_or(StoreError::Conflict)?;
+    if let Some(turn) = step.state.turn {
+        return Ok((turn, step.state.prompt));
+    }
+    let mut turn = session::reopen(tx, session, None, None)?;
+    let physical = turn.physical_session_id;
+    // It belongs to the attempt that is under way.
+    runs::moved_to(tx, session, physical)?;
+    let input = session::prompt(tx, session, physical, &step.state.prompt, ActorKind::System)?;
+    turn.prompt_event_id = Some(input);
+    step.state.turn = Some(turn.clone());
+    step.store(tx)?;
+    Ok((turn, step.state.prompt))
+}
+
+/// End a step no turn was opened for.
+pub(super) fn abandon(
+    tx: &Transaction<'_>,
+    agent: &str,
+    phase: &str,
+    reason: &str,
+) -> Result<Option<RunState>> {
+    let waits = |step: &Step| step.phase != "running" && step.state.turn.is_none();
+    let Some(step) = current(tx, agent)?.filter(waits) else {
+        return Ok(None);
+    };
+    close(tx, &step, phase, &json!({ "reason": reason }))?;
+    runs::end(tx, &step.run, phase).map(Some)
+}
+
+/// End the Session's step if nothing carries it out.
+fn drop_step(
+    tx: &Transaction<'_>,
+    agent: &str,
+    cancelled: bool,
+    reason: &str,
+) -> Result<Option<RunState>> {
+    let opened = current(tx, agent)?.filter(|step| step.phase == "pending");
+    if let Some(turn) = opened.and_then(|step| step.state.turn) {
+        let how = match cancelled {
+            true => Outcome::Cancelled,
+            false => Outcome::NotRun,
+        };
+        return session::settle_unseen(tx, &turn, Outcome::NotRun, how, reason);
+    }
+    let phase = if cancelled { "cancelled" } else { "failed" };
+    abandon(tx, agent, phase, reason)
+}
+
+/// The Space goes on somewhere else, where nothing starts by itself.
+pub(super) fn drop_all(tx: &Transaction<'_>, reason: &str) -> Result<()> {
+    for agent in all(tx)? {
+        drop_step(tx, &agent, false, reason)?;
+    }
+    Ok(())
+}
+
+/// Every Session whose run is at a step.
+fn all(tx: &Transaction<'_>) -> Result<Vec<String>> {
+    let found = tx
+        .prepare(
+            "SELECT r.agent_id FROM runs r JOIN run_steps s ON s.run_id=r.id AND s.ended_at IS NULL
+             WHERE r.outcome IS NULL AND r.agent_id IS NOT NULL",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(found)
+}
+
+fn recover(
+    tx: &Transaction<'_>,
+    owner: &str,
+    adopted: &[PhysicalSessionId],
+) -> Result<Vec<PhysicalSessionId>> {
+    const LIMIT: &str = "restart_limit";
+    let mut broken = Vec::new();
+    for agent in all(tx)? {
+        let Some(mut step) = current(tx, &agent)? else {
+            continue;
+        };
+        let turn = step.state.turn.clone();
+        let goes_on = (turn.as_ref()).is_some_and(|t| adopted.contains(&t.physical_session_id));
+        // One that rests was not cut short, and one whose Worker is gone is settled as lost.
+        if step.phase == "sleeping" || step.phase == "running" && !goes_on {
+            continue;
+        }
+        // A daemon that left on purpose gave its lease back.
+        if step.leased || step.phase == "pending" {
+            let stored: i64 = match &turn {
+                Some(turn) => tx.query_row(
+                    "SELECT count(*) FROM timeline_events WHERE physical_session_id=?",
+                    [turn.physical_session_id.to_string()],
+                    |r| r.get(0),
+                )?,
+                None => 0,
+            };
+            let further = step.phase == "running" && stored > step.state.seen;
+            step.restarts = if further { 1 } else { step.restarts + 1 };
+            step.state.seen = stored;
+            step.store(tx)?;
+        }
+        if step.restarts >= step.restart_limit {
+            match turn {
+                Some(turn) if step.phase == "running" => {
+                    broken.push(turn.physical_session_id);
+                    session::settle_unseen(tx, &turn, Outcome::Unknown, Outcome::Unknown, LIMIT)?;
+                }
+                // It was never sent, but nobody knows what keeps killing the daemon.
+                Some(turn) => {
+                    session::settle_unseen(tx, &turn, Outcome::NotRun, Outcome::Unknown, LIMIT)?;
+                }
+                None => {
+                    abandon(tx, &agent, "faulted", LIMIT)?;
+                }
+            }
+        } else if step.phase == "running" {
+            tx.execute(
+                "UPDATE run_steps SET lease_owner=?,fencing_token=fencing_token+1 WHERE run_id=? AND step_name=?",
+                (owner, &step.run, &step.name),
+            )?;
+        }
+    }
+    Ok(broken)
+}
+
+fn due(tx: &Transaction<'_>, left: bool) -> Result<Vec<DueStep>> {
+    let ready: Vec<(String, String, Option<&'static str>)> = {
+        let mut query = tx.prepare(
+            "SELECT s.agent_id,s.phase,w.held_by_member_id IS NOT NULL,
+               w.lifecycle<>'open' OR EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND g.lifecycle<>'open'),
+               w.estop_at IS NOT NULL OR EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND g.estop_at IS NOT NULL)
+                 OR EXISTS(SELECT 1 FROM space_state WHERE estop_at IS NOT NULL)
+             FROM run_steps s JOIN runs r ON r.id=s.run_id AND r.outcome IS NULL JOIN work_items w ON w.id=r.task_id
+             WHERE s.ended_at IS NULL AND ((s.phase='sleeping' AND s.next_wake_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+               OR (?1 AND s.phase='pending')) ORDER BY s.next_wake_at LIMIT ?2",
+        )?;
+        let limit = if left { -1 } else { BATCH as i64 };
+        query
+            .query_map((left, limit), |r| {
+                let against = match (r.get(2)?, r.get(3)?, r.get(4)?) {
+                    (true, _, _) => Some("somebody took the Task over"),
+                    (_, true, _) => Some("the Task or its Goal is closed"),
+                    (_, _, true) => Some("an emergency stop is in force"),
+                    _ => None,
+                };
+                Ok((r.get(0)?, r.get(1)?, against))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut due = Vec::new();
+    for (agent, phase, against) in ready {
+        // One that rests is looked at again: much may have changed since it was admitted.
+        if let Some(why) = against.filter(|_| phase == "sleeping") {
+            abandon(tx, &agent, "failed", why)?;
+            continue;
+        }
+        let step = current(tx, &agent)?.ok_or(StoreError::Reconcile)?;
+        tx.execute(
+            "UPDATE run_steps SET phase='pending',next_wake_at=NULL WHERE run_id=? AND step_name=?",
+            (&step.run, &step.name),
+        )?;
+        due.push(DueStep {
+            session_id: agent.parse().map_err(|_| StoreError::Reconcile)?,
+            launch: step.state.launch,
+        });
+    }
+    Ok(due)
+}
+
+impl StorePool {
+    pub(super) async fn step_claimed(
+        &self,
+        turn: &DelegatedSession,
+        owner: &str,
+    ) -> StoreResult<()> {
+        let (turn, owner) = (turn.clone(), owner.to_owned());
+        self.queued(move |tx| claim(tx, &turn, &owner)).await
+    }
+
+    pub(super) async fn step_opened(
+        &self,
+        session: AgentId,
+    ) -> StoreResult<(DelegatedSession, String)> {
+        self.queued(move |tx| open(tx, session)).await
+    }
+
+    pub(super) async fn step_dropped(
+        &self,
+        session: AgentId,
+        cancelled: bool,
+        reason: &str,
+    ) -> StoreResult<Option<RunState>> {
+        let reason = reason.to_owned();
+        self.queued(move |tx| drop_step(tx, &session.to_string(), cancelled, &reason))
+            .await
+    }
+
+    pub(super) async fn step_parked(&self, turn: &DelegatedSession) -> StoreResult<()> {
+        let turn = turn.clone();
+        self.queued(move |tx| {
+            let step = current(tx, &turn.session_id.to_string())?;
+            if let Some(step) = step.filter(|step| step.is_of(turn.physical_session_id)) {
+                tx.execute(
+                    "UPDATE run_steps SET lease_owner=NULL WHERE run_id=? AND step_name=?",
+                    (&step.run, &step.name),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn steps_recovered(
+        &self,
+        owner: &str,
+        adopted: &[PhysicalSessionId],
+    ) -> StoreResult<Vec<PhysicalSessionId>> {
+        let (owner, adopted) = (owner.to_owned(), adopted.to_vec());
+        self.queued(move |tx| recover(tx, &owner, &adopted)).await
+    }
+
+    pub(super) async fn steps_due(&self, left: bool) -> StoreResult<Vec<DueStep>> {
+        self.queued(move |tx| due(tx, left)).await
+    }
+
+    pub(super) async fn step_wakes(&self) -> StoreResult<Option<i64>> {
+        let pool = self.clone();
+        blocking::unblock(move || {
+            pool.read(|db| {
+                let first: Option<String> = db.query_row(
+                    "SELECT min(next_wake_at) FROM run_steps WHERE phase='sleeping'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let Some(first) = first else {
+                    return Ok(None);
+                };
+                let first: jiff::Timestamp = first.parse().map_err(|_| StoreError::Reconcile)?;
+                let now = jiff::Timestamp::now();
+                // Not a moment too early: it would be found asleep.
+                Ok(Some(first.as_millisecond() - now.as_millisecond() + 1))
+            })
+        })
+        .await
+        .map_err(Into::into)
+    }
+}
