@@ -1392,6 +1392,115 @@ pub trait BranchStore {
     async fn operations(&self, session: AgentId) -> StoreResult<Vec<OperationRecord>>;
 }
 
+/// A new Task or Goal of a project. Its text is stored as given.
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkItemDraft {
+    #[serde(skip)]
+    pub idempotency_key: String,
+    pub kind: crate::schema::WorkItemKind,
+    pub project_id: crate::id::ProjectId,
+    /// A Task with children only groups them; it never runs itself.
+    pub parent_id: Option<crate::id::WorkItemId>,
+    /// Children always have the Goal of their parent.
+    pub goal_id: Option<crate::id::WorkItemId>,
+    pub title: String,
+    pub objective: Option<String>,
+    pub done_when: Option<String>,
+    /// The check every run has to pass, as `session.exec` takes it.
+    pub verify: Option<Value>,
+}
+
+/// Run a Task once, from its definition as it is now.
+#[derive(Clone, Debug)]
+pub struct RunRequest {
+    pub idempotency_key: String,
+    /// What was asked for, which a retry must repeat.
+    pub request: Value,
+    pub task_id: crate::id::WorkItemId,
+    /// The revision the caller prepared the run for.
+    pub revision: i64,
+    /// Where the Task's Session is opened. Only its first run uses this.
+    pub workspace_id: Option<crate::id::WorkspaceId>,
+    /// `None` stays on what the Session last ran on.
+    pub choice: Option<Choice>,
+    /// Why the model starts over, without anything from earlier runs.
+    pub fresh_context: Option<String>,
+    /// Somebody checked what a turn left behind whose end nobody saw.
+    pub reviewed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunStarted {
+    pub run_id: String,
+    pub task_id: crate::id::WorkItemId,
+    pub task_revision: i64,
+    /// What the harness is given, made from the frozen definition.
+    pub prompt: String,
+    pub session: DelegatedSession,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AttemptView {
+    pub attempt_no: i64,
+    pub reason: String,
+    pub physical_session_id: Option<String>,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RunView {
+    pub run_id: String,
+    pub task_revision: i64,
+    /// `None` while it goes on.
+    pub outcome: Option<String>,
+    pub admitted_at: String,
+    pub ended_at: Option<String>,
+    /// The Task as it was when the run started.
+    pub definition: Value,
+    pub attempts: Vec<AttemptView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WorkItemView {
+    pub id: String,
+    pub kind: String,
+    pub project_id: Option<crate::id::ProjectId>,
+    pub parent_id: Option<String>,
+    pub goal_id: Option<String>,
+    pub revision: i64,
+    pub lifecycle: String,
+    pub title: String,
+    pub objective: Option<String>,
+    pub done_when: Option<String>,
+    pub verify: Option<Value>,
+    pub workspace_id: Option<crate::id::WorkspaceId>,
+    /// The Session every run of the Task uses.
+    pub session_id: Option<AgentId>,
+    /// Newest first.
+    pub runs: Vec<RunView>,
+}
+
+/// Tasks, and the runs that carry them out one at a time in the Task's own Session.
+pub trait TaskStore {
+    async fn create_work_item(
+        &self,
+        caller: &StoreCaller,
+        draft: &WorkItemDraft,
+    ) -> StoreResult<crate::id::WorkItemId>;
+    /// Every Task and Goal with its runs, newest first, or only the one asked for.
+    async fn work_items(
+        &self,
+        only: Option<crate::id::WorkItemId>,
+    ) -> StoreResult<Vec<WorkItemView>>;
+    /// Admit one run and open its turn, in one transaction. The same key never starts a second.
+    async fn run_task(&self, caller: &StoreCaller, request: &RunRequest)
+    -> StoreResult<RunStarted>;
+    /// Close the Session's open run by how its last turn and check are on record. `None` when it
+    /// has none, or its turn still runs.
+    async fn end_run(&self, session: AgentId) -> StoreResult<Option<(String, String)>>;
+}
+
 /// A conversation taken over from a vendor CLI's own session file.
 #[derive(Clone, Debug)]
 pub struct SessionImport {

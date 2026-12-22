@@ -4518,6 +4518,9 @@ fn mid_stream_failure_reconciles_effects_before_any_continuation() {
 #[path = "exec/remote.rs"]
 mod remote;
 
+#[path = "exec/tasks.rs"]
+mod tasks;
+
 #[path = "exec/terminal.rs"]
 mod terminal;
 

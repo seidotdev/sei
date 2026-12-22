@@ -727,10 +727,11 @@ fn dispatch(tx: &Transaction<'_>, item: QueueItemId) -> Result<Option<(Delegated
         }
         Err(e) => return Err(e),
     };
-    if dispatch::unresolved(tx, &agent.to_string())? {
+    // Between two turns of a run the Session is only idle for a moment.
+    if dispatch::unresolved(tx, &agent.to_string())? || super::runs::open(tx, agent)? {
         return Ok(None);
     }
-    let mut session = match session::reopen(tx, agent, queued.choice.as_ref(), false) {
+    let mut session = match session::reopen(tx, agent, queued.choice.as_ref(), Some(false)) {
         Err(StoreError::Conflict) => return Ok(None),
         // Somebody else took the Session over since: it waits until that is settled.
         Err(StoreError::NotHeld) => {

@@ -18,6 +18,7 @@ mod purge;
 mod queue;
 mod replay;
 mod retry;
+mod runs;
 mod session;
 mod workspaces;
 pub use retry::{ClosedAttempt, JournalRecord, RetryBilling, RetryEvidenceSource};
@@ -94,6 +95,8 @@ pub enum StoreError {
     ConversationTooLarge,
     #[error("Sei already has this session as {0}, with the history that is valid here")]
     AlreadyHere(String),
+    #[error("{0}")]
+    CannotRun(&'static str),
     #[error("this vendor session no longer holds the write; stop")]
     Fenced,
     #[error("invalid event record")]
@@ -132,6 +135,7 @@ impl StoreError {
             | Self::ConversationTooLarge
             | Self::AlreadyHere(_)
             | Self::ForkOnly(_)
+            | Self::CannotRun(_)
             | Self::Fenced => ErrorCode::Conflict,
             Self::QueuePaused => ErrorCode::QueuePaused,
             Self::KeyConflict => ErrorCode::ConflictIdempotency,

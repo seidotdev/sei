@@ -544,25 +544,55 @@ fn reset(tx: &Transaction<'_>, caller: &StoreCaller, req: &ContextReset) -> Resu
     if !at_rest {
         return Err(StoreError::Conflict);
     }
-    // A turn that came through no queue leaves nothing there to review, only how it ended.
-    let unseen: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agents a JOIN timeline_events s ON s.physical_session_id=a.active_physical_session_id
-           JOIN timeline_events i ON i.id=s.causation_event_id AND i.kind='message.user'
-           WHERE a.id=?1 AND a.status='error' AND s.kind='execution.observed' AND s.actor_kind='system' AND s.codec=0
-             AND json_extract(s.payload_json,'$.outcome')='unknown')",
-        [&id],
-        |r| r.get(0),
-    )?;
-    if unseen || dispatch::unresolved(tx, &id)? {
+    if unseen(tx, &id)? || dispatch::unresolved(tx, &id)? {
         return Err(StoreError::Reconcile);
     }
     super::retry::effects_settled(tx, &id, task)?;
     let next = task.map(|t| next_attempt(tx, &id, t)).transpose()?;
+    let (event, seq) = restart(
+        tx,
+        req.agent_id,
+        next.as_ref(),
+        req.previous_seq,
+        &req.reason,
+    )?;
+    let reset = ResetDone {
+        event_id: event,
+        context_reset_seq: seq,
+        task: next,
+    };
+    session::receipt(tx, &caller, &req.idempotency_key, RESET, &digest, &reset)?;
+    Ok(reset)
+}
+
+/// Whether nobody saw how the Session's last turn ended. One that came through no queue leaves
+/// nothing there to review.
+pub(super) fn unseen(tx: &Transaction<'_>, agent: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agents a JOIN timeline_events s ON s.physical_session_id=a.active_physical_session_id
+           JOIN timeline_events i ON i.id=s.causation_event_id AND i.kind='message.user'
+           WHERE a.id=?1 AND a.status='error' AND s.kind='execution.observed' AND s.actor_kind='system' AND s.codec=0
+             AND json_extract(s.payload_json,'$.outcome')='unknown')",
+        [agent],
+        |r| r.get(0),
+    )?)
+}
+
+/// Write the boundary, for the attempt of the Task that goes on after it, and give up every
+/// thread that knows what came before.
+pub(super) fn restart(
+    tx: &Transaction<'_>,
+    agent: AgentId,
+    task: Option<&DispatchTask>,
+    previous_seq: i64,
+    reason: &str,
+) -> Result<(EventId, i64)> {
+    let id = agent.to_string();
     let event: EventId = new_id("evt_");
     let what = json!({ "kind": "context.reset", "payload_json": {
-        "reason": req.reason, "task": next, "previous_seq": req.previous_seq,
+        "reason": reason, "task": task, "previous_seq": previous_seq,
     }});
-    let head = session::head(tx, req.agent_id)?;
+    let head = session::head(tx, agent)?;
     session::append(tx, head, vec![fact(event, ActorKind::System, what)?])?;
     let seq: i64 = tx.query_row(
         "SELECT seq FROM timeline_events WHERE id=?",
@@ -572,27 +602,21 @@ fn reset(tx: &Transaction<'_>, caller: &StoreCaller, req: &ContextReset) -> Resu
     let moved = match task {
         Some(t) => tx.execute(
             &format!("UPDATE work_items SET context_reset_seq=?1,updated_at={NOW} WHERE id=?2 AND bound_agent_id=?3 AND context_reset_seq=?4"),
-            (seq, t.task_id.to_string(), &id, req.previous_seq),
+            (seq, t.task_id.to_string(), &id, previous_seq),
         )?,
         None => tx.execute(
             &format!("UPDATE agents SET context_reset_seq=?1,updated_at={NOW} WHERE id=?2 AND context_reset_seq=?3"),
-            (seq, &id, req.previous_seq),
+            (seq, &id, previous_seq),
         )?,
     };
     if moved != 1 {
         return Err(StoreError::Conflict);
     }
     // Every thread it had knows what came before, so none is returned to.
-    purge::invalidate_bindings(tx, &[req.agent_id])?;
+    purge::invalidate_bindings(tx, &[agent])?;
     tx.execute("UPDATE agents SET status='idle' WHERE id=?", [&id])?;
-    queue::pause(tx, req.agent_id)?;
-    let reset = ResetDone {
-        event_id: event,
-        context_reset_seq: seq,
-        task: next,
-    };
-    session::receipt(tx, &caller, &req.idempotency_key, RESET, &digest, &reset)?;
-    Ok(reset)
+    queue::pause(tx, agent)?;
+    Ok((event, seq))
 }
 
 /// End the attempt that `now` names and open the next one of the same run. Whoever still holds

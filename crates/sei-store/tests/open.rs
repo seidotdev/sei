@@ -587,3 +587,164 @@ fn an_upgrade_that_fails_leaves_the_space_and_a_copy_as_they_were() {
             .any(|f| f.contains("before-upgrade"))
     );
 }
+
+/// What the database itself refuses about Tasks and their runs, whatever code writes to it.
+#[test]
+fn migration_0002_adds_run_engine_tables_and_work_item_columns_without_touching_0001() {
+    let db = Connection::open_in_memory().unwrap();
+    let names = |kind: &str| -> Vec<String> {
+        db.prepare("SELECT name FROM sqlite_master WHERE type=? AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap()
+            .query_map([kind], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    db.execute_batch(include_str!("../migrations/0001_initial.sql"))
+        .unwrap();
+    // A Bot, a Session of it under one Goal, and a Task written before the upgrade.
+    db.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         INSERT INTO segments(segment_id,segment_uuid,base_seq,created_at) VALUES(1,'a',0,'now'),(2,'b',0,'now');
+         INSERT INTO work_items(id,kind,origin_role,title,created_at,updated_at)
+           VALUES('wrk_a','goal','owner','A','now','now'),('wrk_old','task','owner','old','now','now');
+         INSERT INTO agents(id,kind,head_segment_id,title,model_config_json,created_at,updated_at) VALUES('agt_b','bot',1,'b','{}','now','now');
+         INSERT INTO agents(id,kind,workspace_id,parent_agent_id,goal_id,head_segment_id,title,model_config_json,created_at,updated_at)
+           VALUES('agt_s','session','wsp_1','agt_b','wrk_a',2,'s','{}','now','now');
+         PRAGMA foreign_keys=ON;",
+    )
+    .unwrap();
+    let (tables, triggers) = (names("table"), names("trigger"));
+    db.execute_batch(include_str!("../migrations/0002_run_engine.sql"))
+        .unwrap();
+    let added: Vec<_> = (names("table").into_iter())
+        .filter(|name| !tables.contains(name))
+        .collect();
+    assert_eq!(
+        added,
+        [
+            "coordination_duties",
+            "run_attempts",
+            "run_pool_places",
+            "run_signals",
+            "run_steps",
+            "runs",
+            "work_item_edges"
+        ]
+    );
+    assert_eq!((tables.len(), names("table").len()), (20, 27));
+    assert!(triggers.iter().all(|t| names("trigger").contains(t)));
+    let old: (String, String, Option<String>, Option<String>, i64) = db
+        .query_row(
+            "SELECT title,execution_mode,held_by_member_id,estop_at,context_reset_seq FROM work_items WHERE id='wrk_old'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(old, ("old".into(), "deliver".into(), None, None, 0));
+
+    let allows = |sql: &str| {
+        db.execute_batch(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    };
+    let refuses = |sql: &str, says: &str| {
+        let e = db.execute_batch(sql).expect_err(sql).to_string();
+        assert!(e.contains(says), "{sql}: {e}");
+    };
+    let task = |id: &str, more: &str, values: &str| {
+        format!(
+            "INSERT INTO work_items(id,kind,origin_role,title,created_at,updated_at{more}) VALUES('wrk_{id}','task','owner','t','now','now'{values});"
+        )
+    };
+    let run = |id: &str, task: &str, trigger: &str| {
+        format!("INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,initiator_member_id,input_sha256,admitted_at)
+            VALUES('run_{id}','wrk_{task}',1,'{{}}','{trigger}','m','h','now');")
+    };
+
+    // Only a Task that nobody holds and that has no parts gets a run, one at a time.
+    let no = "eligible leaf";
+    allows(&task(
+        "patrol",
+        ",goal_id,execution_mode",
+        ",'wrk_a','wake_bot'",
+    ));
+    refuses(&run("1", "a", "k"), no);
+    refuses(&run("1", "patrol", "k"), no);
+    allows("UPDATE work_items SET held_by_member_id='m' WHERE id='wrk_old'");
+    refuses(&run("1", "old", "k"), no);
+    allows("UPDATE work_items SET held_by_member_id=NULL WHERE id='wrk_old'");
+    allows(&run("1", "old", "k"));
+    refuses(&run("2", "old", "other"), "UNIQUE");
+    refuses(&task("part", ",parent_id", ",'wrk_old'"), "open run");
+    allows("UPDATE runs SET outcome='failed',dispatch_batch_id='d'");
+    refuses(&run("2", "old", "k"), "UNIQUE");
+    // A failed run may be tried again, but not once its Task was split up.
+    allows("UPDATE runs SET outcome=NULL; UPDATE runs SET outcome='failed';");
+    allows(&task("part", ",parent_id", ",'wrk_old'"));
+    refuses("UPDATE runs SET outcome=NULL", "retry requires");
+    refuses(&run("2", "old", "other"), no);
+    refuses("UPDATE runs SET task_id='wrk_part'", "immutable");
+    refuses("UPDATE runs SET definition_snapshot_json=NULL", "NOT NULL");
+    allows(
+        "INSERT INTO run_attempts(run_id,attempt_no,generation,reason,started_at) VALUES('run_1',1,1,'first','now')",
+    );
+    refuses("DELETE FROM run_attempts", "never physically deleted");
+    refuses("DELETE FROM runs", "never physically deleted");
+    refuses(
+        "INSERT INTO run_steps(run_id,step_name,kind,phase) VALUES('run_1','s','merge_train','pending')",
+        "CHECK",
+    );
+
+    // A patrol stays one, alone under its Goal. The other two modes may change.
+    refuses(
+        "UPDATE work_items SET execution_mode='deliver' WHERE id='wrk_patrol'",
+        "patrol",
+    );
+    refuses(
+        "UPDATE work_items SET execution_mode='wake_bot' WHERE id='wrk_part'",
+        "patrol",
+    );
+    refuses(
+        "UPDATE work_items SET bound_agent_id='agt_s' WHERE id='wrk_patrol'",
+        "patrol",
+    );
+    let same = "Session of the same Goal";
+    refuses(
+        "UPDATE work_items SET bound_agent_id='agt_b' WHERE id='wrk_part'",
+        same,
+    );
+    refuses(
+        "UPDATE work_items SET bound_agent_id='agt_s' WHERE id='wrk_part'",
+        same,
+    );
+    allows("UPDATE work_items SET execution_mode='ephemeral_session' WHERE id='wrk_part'");
+    allows("UPDATE work_items SET execution_mode='deliver' WHERE id='wrk_part'");
+
+    // Dependencies go in no circle.
+    let edge = |a: &str, b: &str| {
+        format!(
+            "INSERT INTO work_item_edges(task_id,depends_on_id,created_at) VALUES('wrk_{a}','wrk_{b}','now')"
+        )
+    };
+    for id in ["x", "y", "w"] {
+        allows(&task(id, "", ""));
+    }
+    allows(&edge("x", "y"));
+    allows(&edge("y", "w"));
+    refuses(&edge("w", "x"), "cycle");
+    refuses(&edge("x", "patrol"), "wake_bot");
+    refuses(
+        "DELETE FROM work_items WHERE id='wrk_w'",
+        "never physically deleted",
+    );
+
+    // A patrol that was escalated still takes the only place.
+    let duty = |id: &str, status: &str| {
+        format!("INSERT INTO coordination_duties(id,work_item_id,batch_id,duty_kind,lead_agent_id,status,created_at,updated_at)
+            VALUES('dty_{id}','wrk_patrol','{id}','patrol','agt_b','{status}','now','now')")
+    };
+    allows(&duty("1", "escalated"));
+    refuses(&duty("2", "watching_batch"), "UNIQUE");
+    allows("UPDATE coordination_duties SET status='fulfilled'");
+    allows(&duty("2", "watching_batch"));
+}

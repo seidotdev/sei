@@ -133,7 +133,7 @@ pub(in crate::sqlite) fn switch_session(
                 ..
             },
         ) if running == Some(target.to_string()) => {
-            super::super::handoff::controlled(tx, &agent)?;
+            super::super::handoff::may_hand_over(tx, &agent)?;
             check_coverage(tx, op.expected.agent_id, &change.handoff)?;
             let native = target_native_id.as_ref().map(|id| id.as_str());
             let (session, thread) = handles(change.handle_kind, native);
@@ -267,7 +267,7 @@ pub(in crate::sqlite) fn switch_session(
             }
             if running == Some(target.to_string()) {
                 if status == "active" {
-                    super::super::handoff::controlled(tx, &agent)?;
+                    super::super::handoff::may_hand_over(tx, &agent)?;
                     check_coverage(tx, op.expected.agent_id, &original)?;
                     check_untaken(tx, *target, session, thread, true)?;
                 }

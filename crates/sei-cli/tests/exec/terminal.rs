@@ -166,7 +166,10 @@ fn terminals_are_apart_and_outlive_who_uses_them_and_their_daemon() {
     let mut a = Used::at(dir, &one);
     a.sees("one-42");
     // It has seen nothing but this terminal, and types into nothing else.
-    a.types("(sleep 300; true) & echo job=$! ; echo shell=$$");
+    // The job does not end when it is only asked to.
+    a.types("sh -c 'trap \"\" HUP TERM; echo job=$$; sleep 300; true' &");
+    a.types("echo shell=$$; echo run-by-$SEI_CLI_RUN.");
+    a.sees("run-by-terminal.");
     let (job, shell) = (a.number("job"), a.number("shell"));
 
     // A new version takes them over as they are.
@@ -209,10 +212,32 @@ fn terminals_are_apart_and_outlive_who_uses_them_and_their_daemon() {
     assert!(listed(dir).is_empty());
 
     // None of it is history.
+    let db = rusqlite::Connection::open(dir.join("space/sei.db")).unwrap();
+    let rows = "SELECT count(*) FROM workspace_surfaces";
+    let rows: i64 = db.query_row(rows, [], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 0);
     for file in ["sei.db", "sei.db-wal"] {
         let bytes = fs::read(dir.join("space").join(file)).unwrap_or_default();
         assert!(!bytes.windows(6).any(|bytes| bytes == b"one-42"), "{file}");
     }
+}
+
+#[test]
+fn a_terminal_does_not_get_what_the_daemon_was_started_with() {
+    let (dir, _repo, project) = space();
+    let dir = dir.path();
+    wait_for("no daemon", || daemon_gone(dir));
+    let _stop = Resident(dir.to_owned());
+    // As a service manager starts it, and not a command that hands its variables over.
+    let mut daemon = plain(dir, &["daemon", "run"]);
+    let mut daemon = daemon.env("SYNTH_SECRET", SECRET).spawn().unwrap();
+    wait_for("the daemon", || !daemon_gone(dir));
+    let id = open(dir, &workspace(dir, &project), &[]);
+    let mut used = Used::at(dir, &id);
+    used.types("echo has-[$SYNTH_SECRET]");
+    used.sees("has-[]");
+    done(plain(dir, &["daemon", "stop"]));
+    daemon.wait().unwrap();
 }
 
 /// Types into a command at a terminal of its own, waits for `seen`, and then types `last`.
@@ -317,7 +342,8 @@ fn a_device_types_only_with_the_whole_space_and_never_after_it_is_revoked() {
     let other = dir.join("other");
     git_repo(&other);
     let other = add(dir, &other);
-    let shown = open(dir, &workspace(dir, &project), &[]);
+    let shown_in = workspace(dir, &project);
+    let shown = open(dir, &shown_in, &[]);
     let hidden_in = workspace(dir, &other);
     let hidden = open(dir, &hidden_in, &[]);
     let (full, full_id) = paired(dir, "full", &["--relay"]);
@@ -357,6 +383,7 @@ fn a_device_types_only_with_the_whole_space_and_never_after_it_is_revoked() {
     assert!(says.contains("not type"), "{says}");
     for args in [
         &["attach", &hidden][..],
+        &["open", &shown_in, "--detach"],
         &["open", &hidden_in, "--detach"],
         &["open", "wks_01KD0000000000000000000001", "--detach"],
         &["close", &shown],

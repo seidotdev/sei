@@ -15,10 +15,9 @@ use sei_types::{
 use serde_json::json;
 use std::path::Path;
 
-fn open(space: &Path) -> (StorePool, DelegatedSession) {
-    let pool = StorePool::open(space).unwrap();
-    block_on(pool.init_space()).unwrap();
-    let project = block_on(pool.register_project(
+/// The one project there is, registered on first use.
+fn project(pool: &StorePool) -> sei_types::id::ProjectId {
+    block_on(pool.register_project(
         &StoreCaller::Host,
         &ProjectRegistration {
             idempotency_key: "p".into(),
@@ -28,12 +27,19 @@ fn open(space: &Path) -> (StorePool, DelegatedSession) {
             root_path: "/work/demo".into(),
         },
     ))
-    .unwrap();
+    .unwrap()
+    .project_id
+}
+
+fn open(space: &Path) -> (StorePool, DelegatedSession) {
+    let pool = StorePool::open(space).unwrap();
+    block_on(pool.init_space()).unwrap();
+    let project = project(&pool);
     let workspace = block_on(pool.create_workspace(
         &StoreCaller::Host,
         &WorkspaceCreate {
             idempotency_key: "w".into(),
-            project_id: project.project_id,
+            project_id: project,
             title: "w".into(),
             kind: CheckoutKind::LocalCheckout,
             root_path: "/work/demo".into(),
@@ -2344,6 +2350,455 @@ mod handover {
             )
             .unwrap();
             assert_eq!(held().0, Vec::<String>::new());
+        }
+    }
+
+    mod runs {
+        use super::*;
+        use sei_store::{QueueStore, TaskStore};
+        use sei_types::{
+            event::Outcome,
+            id::WorkItemId,
+            schema::WorkItemKind,
+            store::{
+                Choice, HandoverState, InputOrigin, QueueInput, RunRequest, RunStarted,
+                VerificationFact, WorkItemDraft,
+            },
+        };
+
+        type Answer<T> = Result<T, sei_types::error::SeiError>;
+
+        fn draft(pool: &StorePool, key: &str) -> WorkItemDraft {
+            let project = project(pool);
+            WorkItemDraft {
+                idempotency_key: key.into(),
+                kind: WorkItemKind::Task,
+                project_id: project,
+                parent_id: None,
+                goal_id: None,
+                title: "Tidy up".into(),
+                objective: Some("Remove dead code.".into()),
+                done_when: None,
+                verify: None,
+            }
+        }
+
+        fn create(pool: &StorePool, draft: WorkItemDraft) -> Answer<WorkItemId> {
+            block_on(pool.create_work_item(&StoreCaller::Host, &draft))
+        }
+
+        fn request(task: WorkItemId, key: &str, provider: Option<&str>) -> RunRequest {
+            RunRequest {
+                idempotency_key: key.into(),
+                request: json!({ "harness": provider }),
+                task_id: task,
+                revision: 1,
+                workspace_id: None,
+                choice: provider.map(|provider| Choice {
+                    provider: provider.into(),
+                    model: None,
+                }),
+                fresh_context: None,
+                reviewed: false,
+            }
+        }
+
+        fn run(pool: &StorePool, request: &RunRequest) -> Answer<RunStarted> {
+            block_on(pool.run_task(&StoreCaller::Host, request))
+        }
+
+        /// A Space with one Task, and its first run under way.
+        fn started(space: &Path) -> (StorePool, WorkItemId, RunStarted) {
+            let (pool, other) = open(space);
+            end(&pool, &other, Outcome::Succeeded, "t0");
+            let task = create(&pool, draft(&pool, "t")).unwrap();
+            let first = RunRequest {
+                workspace_id: Some(other.workspace_id),
+                ..request(task, "one", Some("codex"))
+            };
+            let run = run(&pool, &first).unwrap();
+            (pool, task, run)
+        }
+
+        fn close(pool: &StorePool, run: &RunStarted) -> Option<String> {
+            let ended = block_on(pool.end_run(run.session.session_id)).unwrap();
+            ended.map(|(id, outcome)| {
+                assert_eq!(id, run.run_id);
+                outcome
+            })
+        }
+
+        fn why(answer: Answer<RunStarted>) -> String {
+            let e = answer.unwrap_err();
+            assert_eq!(e.code, ErrorCode::Conflict, "{}", e.message);
+            e.message
+        }
+
+        #[test]
+        fn same_trigger_admits_one_run_and_second_active_run_of_a_task_is_refused() {
+            let dir = tempfile::tempdir().unwrap();
+            let space = dir.path().join("space");
+            let (pool, task, first) = started(&space);
+            let db = db(&dir);
+            db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let count = || -> i64 {
+                db.query_row("SELECT count(*) FROM runs", [], |r| r.get(0))
+                    .unwrap()
+            };
+            let one = RunRequest {
+                workspace_id: Some(first.session.workspace_id),
+                ..request(task, "one", Some("codex"))
+            };
+            // The same request again names the run it made, however long ago that was.
+            db.execute(
+                "UPDATE rpc_idempotency_receipts SET expires_at='2020-01-01' WHERE expires_at IS NOT NULL AND method<>'project.register'",
+                [],
+            )
+            .unwrap();
+            let again = run(&pool, &one).unwrap();
+            assert_eq!(
+                (again.run_id.as_str(), again.session.fresh),
+                (first.run_id.as_str(), false)
+            );
+            let other = RunRequest {
+                request: json!({}),
+                ..one.clone()
+            };
+            assert_eq!(
+                run(&pool, &other).unwrap_err().code,
+                ErrorCode::ConflictIdempotency
+            );
+            let next = request(task, "two", None);
+            assert!(why(run(&pool, &next)).contains("under way"));
+            // Nor is it split up, prompted or switched while it runs.
+            let child = |pool: &StorePool, key: &str| {
+                create(
+                    pool,
+                    WorkItemDraft {
+                        parent_id: Some(task),
+                        ..draft(pool, key)
+                    },
+                )
+            };
+            assert!(child(&pool, "c").unwrap_err().message.contains("under way"));
+            assert_eq!(close(&pool, &first), None);
+            end(&pool, &first.session, Outcome::Succeeded, "t1");
+            let prompt = resume(&pool, &first.session, "codex", "on top").unwrap_err();
+            assert_eq!(prompt.code, ErrorCode::Conflict);
+            assert_eq!(close(&pool, &first).as_deref(), Some("completed"));
+            assert_eq!(close(&pool, &first), None);
+            assert_eq!(run(&pool, &one).unwrap().session.status, "idle");
+            assert_eq!(count(), 1);
+
+            // Each of these refuses it, and leaves nothing behind.
+            for (set, unset, says) in [
+                (
+                    "work_items SET held_by_member_id='somebody'",
+                    "work_items SET held_by_member_id=NULL",
+                    "took this Task over",
+                ),
+                (
+                    "work_items SET lifecycle='completed'",
+                    "work_items SET lifecycle='open'",
+                    "closed",
+                ),
+                (
+                    "work_items SET plan_status='draft'",
+                    "work_items SET plan_status='ready'",
+                    "not ready",
+                ),
+                (
+                    "space_state SET estop_at='now'",
+                    "space_state SET estop_at=NULL",
+                    "emergency",
+                ),
+                (
+                    "projects SET deleted_at='now'",
+                    "projects SET deleted_at=NULL",
+                    "removed",
+                ),
+            ] {
+                db.execute(&format!("UPDATE {set}"), []).unwrap();
+                assert!(why(run(&pool, &next)).contains(says), "{says}");
+                db.execute(&format!("UPDATE {unset}"), []).unwrap();
+            }
+            db.execute("UPDATE work_items SET held_by_member_id='somebody'", [])
+                .unwrap();
+            drop(pool);
+            let pool = StorePool::open(&space).unwrap();
+            assert!(why(run(&pool, &next)).contains("took this Task over"));
+            db.execute("UPDATE work_items SET held_by_member_id=NULL", [])
+                .unwrap();
+
+            // What it depends on, what its actions outside did, and what it is.
+            let before = create(&pool, draft(&pool, "before")).unwrap();
+            db.execute(
+                "INSERT INTO work_item_edges(task_id,depends_on_id,created_at) VALUES(?,?,'now')",
+                (task.to_string(), before.to_string()),
+            )
+            .unwrap();
+            assert!(why(run(&pool, &next)).contains("depends on"));
+            db.execute("DELETE FROM work_item_edges", []).unwrap();
+            db.execute(
+                "INSERT INTO effect_receipts(id,operation_id,work_item_id,action,destination,request_sha256,payload_json,state,created_at,updated_at)
+                 VALUES('eff_1','o',?,'send','x',?,'{}','unknown','now','now')",
+                (task.to_string(), "0".repeat(64)),
+            )
+            .unwrap();
+            assert!(why(run(&pool, &next)).contains("outside"));
+            db.execute("UPDATE effect_receipts SET state='sent'", [])
+                .unwrap();
+            let goal = WorkItemDraft {
+                kind: WorkItemKind::Goal,
+                ..draft(&pool, "goal")
+            };
+            let goal = create(&pool, goal).unwrap();
+            assert!(why(run(&pool, &request(goal, "g", None))).contains("Goal"));
+            let patrol = create(
+                &pool,
+                WorkItemDraft {
+                    goal_id: Some(goal),
+                    ..draft(&pool, "patrol")
+                },
+            )
+            .unwrap();
+            assert_eq!(count(), 1);
+
+            // A Task that was split up only groups its parts, which have its Goal.
+            run(&pool, &next).unwrap();
+            block_on(pool.reconcile_sessions(&[])).unwrap();
+            let part = child(&pool, "c").unwrap();
+            assert!(why(run(&pool, &request(task, "three", None))).contains("split up"));
+            let view = block_on(pool.work_items(Some(part))).unwrap();
+            assert_eq!(view[0].parent_id, Some(task.to_string()));
+            let under = create(
+                &pool,
+                WorkItemDraft {
+                    parent_id: Some(patrol),
+                    ..draft(&pool, "u")
+                },
+            )
+            .unwrap();
+            let view = block_on(pool.work_items(Some(under))).unwrap();
+            assert_eq!(view[0].goal_id, Some(goal.to_string()));
+            assert_eq!(count(), 2);
+        }
+
+        #[test]
+        fn later_runs_of_a_task_use_the_bound_session() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, task, first) = started(&dir.path().join("space"));
+            let db = db(&dir);
+            db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let session = first.session.session_id;
+            given(&pool, &first.session, true);
+            say(
+                &pool,
+                &first.session,
+                vec![message(&first.session, E1, "OLD ANSWER")],
+            );
+            // Guidance the run never takes waits for its sender.
+            let steer = QueueInput {
+                idempotency_key: "q".into(),
+                session_id: session,
+                content: "faster".into(),
+                pass_env: Vec::new(),
+                origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                steer: true,
+                turn: Some(first.session.physical_session_id),
+            };
+            let steer = block_on(pool.enqueue(&steer)).unwrap().queue_item_id;
+            end(&pool, &first.session, Outcome::Succeeded, "t1");
+            // Not sent by itself while the run could still repair what its check finds.
+            assert!(block_on(pool.dispatch(steer)).unwrap().is_none());
+            close(&pool, &first);
+            let entry = block_on(pool.queue_item(steer)).unwrap();
+            assert_eq!(json!(entry.status), "paused");
+            assert_eq!(entry.target_task_id, None);
+            block_on(pool.recall(steer)).unwrap();
+            // Only a run may change its harness, a person who did not take it over may not.
+            assert_eq!(
+                resume(&pool, &first.session, "claude", "x")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ScopeForbidden
+            );
+
+            // The definition is the one of its own time.
+            db.execute("UPDATE work_items SET title='Tidy more',revision=2", [])
+                .unwrap();
+            // One prepared for what the Task was before is refused.
+            assert!(why(run(&pool, &request(task, "two", None))).contains("changed"));
+            let request = |task, key: &str, provider| RunRequest {
+                revision: 2,
+                ..request(task, key, provider)
+            };
+            let second = run(&pool, &request(task, "two", None)).unwrap();
+            assert_eq!(second.session.session_id, session);
+            assert_eq!(second.session.resume_thread_id.as_deref(), Some("t1"));
+            assert!(
+                second.prompt.starts_with("Tidy more\n\nRemove"),
+                "{}",
+                second.prompt
+            );
+            end(&pool, &second.session, Outcome::Failed, "t1");
+            assert_eq!(close(&pool, &second).as_deref(), Some("failed"));
+
+            // On another harness it is still that Session, which passes on what it knows.
+            let third = run(&pool, &request(task, "three", Some("claude"))).unwrap();
+            assert_eq!(
+                (
+                    third.session.session_id,
+                    third.session.resume_thread_id.clone()
+                ),
+                (session, None)
+            );
+            let told = given(&pool, &third.session, true);
+            assert!(
+                texts(&told).iter().any(|t| t.contains("OLD ANSWER")),
+                "{:?}",
+                texts(&told)
+            );
+            block_on(pool.note_handover(&third.session, HandoverState::Delivered, "c1")).unwrap();
+            // Nobody may copy the thread while a turn works in it.
+            assert_eq!(block_on(pool.thread(session)).unwrap(), None);
+            end(&pool, &third.session, Outcome::Cancelled, "c1");
+            assert_eq!(close(&pool, &third).as_deref(), Some("cancelled"));
+
+            // Starting over leaves it the Session and the Task, and nothing it was told before.
+            let fresh = RunRequest {
+                fresh_context: Some("it went astray".into()),
+                ..request(task, "four", None)
+            };
+            let fourth = run(&pool, &fresh).unwrap();
+            assert_eq!(
+                (
+                    fourth.session.session_id,
+                    fourth.session.resume_thread_id.clone()
+                ),
+                (session, None)
+            );
+            assert_eq!(
+                texts(&given(&pool, &fourth.session, true)),
+                Vec::<&str>::new()
+            );
+            let boundary = || -> i64 {
+                db.query_row("SELECT context_reset_seq FROM work_items", [], |r| r.get(0))
+                    .unwrap()
+            };
+            let at = boundary();
+            assert!(at > 0);
+            run(&pool, &fresh).unwrap();
+            assert_eq!(boundary(), at);
+
+            // The daemon dies: nobody saw the end, and only somebody who looked goes on.
+            block_on(pool.reconcile_sessions(&[])).unwrap();
+            let view = || block_on(pool.work_items(Some(task))).unwrap().remove(0);
+            let outcomes: Vec<_> = view()
+                .runs
+                .into_iter()
+                .map(|r| r.outcome.unwrap())
+                .collect();
+            assert_eq!(outcomes, ["faulted", "cancelled", "failed", "completed"]);
+            let next = request(task, "five", None);
+            assert!(why(run(&pool, &next)).contains("reviewed"));
+            let next = RunRequest {
+                reviewed: true,
+                ..next
+            };
+            run(&pool, &next).unwrap();
+
+            let view = view();
+            assert_eq!((view.session_id, view.runs.len()), (Some(session), 5));
+            assert_eq!(view.runs[4].definition["title"], "Tidy up");
+            assert_eq!(view.runs[3].definition["title"], "Tidy more");
+            assert!(view.runs.iter().all(|r| r.attempts.len() == 1));
+            assert_eq!(boundary(), at);
+
+            // The database itself keeps to it.
+            let refuses = |sql: &str, says: &str| {
+                let e = db.execute(sql, []).unwrap_err().to_string();
+                assert!(e.contains(says), "{e}");
+            };
+            refuses(
+                "UPDATE work_items SET bound_agent_id=(SELECT id FROM agents WHERE kind='session' AND id<>bound_agent_id)",
+                "immutable",
+            );
+            refuses("DELETE FROM runs", "never physically deleted");
+        }
+
+        #[test]
+        fn a_run_is_only_completed_when_its_check_passed() {
+            let verified = |outcome| VerificationFact {
+                candidate_revision: "c".into(),
+                check_id: "k".into(),
+                outcome,
+                reason: "test".into(),
+                detail: json!({ "type": "verification" }),
+            };
+            for (check, said) in [
+                (Some(Outcome::Succeeded), "completed"),
+                (Some(Outcome::Failed), "failed"),
+                (Some(Outcome::TimedOut), "failed"),
+                (None, "failed"),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, other) = open(&dir.path().join("space"));
+                let verify = json!({ "command": "true", "repair_attempts": 1 });
+                let task = create(
+                    &pool,
+                    WorkItemDraft {
+                        verify: Some(verify),
+                        ..draft(&pool, "t")
+                    },
+                )
+                .unwrap();
+                let started = run(
+                    &pool,
+                    &RunRequest {
+                        workspace_id: Some(other.workspace_id),
+                        ..request(task, "one", Some("codex"))
+                    },
+                )
+                .unwrap();
+                let settle = |turn: &DelegatedSession, check| {
+                    let end = TurnSettlement {
+                        outcome: Outcome::Succeeded,
+                        reason: "test".into(),
+                        native_thread_id: Some("t1".into()),
+                        turn_id: Some(format!("u-{}", turn.physical_session_id)),
+                        model: None,
+                        verification: check,
+                        usage: None,
+                        cause: None,
+                    };
+                    block_on(pool.finish_session(turn, end)).unwrap();
+                };
+                settle(&started.session, Some(verified(Outcome::Failed)));
+                // The repair is a turn of the same attempt, and its check is the one that counts.
+                let repair = block_on(pool.resume_session(
+                    &StoreCaller::Host,
+                    &SessionResumption {
+                        idempotency_key: "repair".into(),
+                        session_id: started.session.session_id,
+                        provider: "codex".into(),
+                        model: None,
+                        switch: false,
+                        prompt: Some("fix it".into()),
+                        author: ActorKind::System,
+                        rebuild: false,
+                    },
+                ))
+                .unwrap();
+                settle(&repair, check.map(verified));
+                assert_eq!(close(&pool, &started).as_deref(), Some(said), "{check:?}");
+                let view = block_on(pool.work_items(Some(task))).unwrap();
+                let attempt = &view[0].runs[0].attempts[0];
+                assert_eq!(
+                    attempt.physical_session_id,
+                    Some(repair.physical_session_id.to_string())
+                );
+            }
         }
     }
 }

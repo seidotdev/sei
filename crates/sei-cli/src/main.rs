@@ -1,6 +1,7 @@
 //! The `sei` command.
 mod remote;
 mod request;
+mod tasks;
 mod terminal;
 use clap::{Parser, Subcommand};
 use sei_link::local::{self, Connection, LinkError};
@@ -101,6 +102,16 @@ enum Command_ {
         #[command(flatten)]
         verify: Verify,
         prompt: String,
+    },
+    /// Tasks and Goals of a project, and running a Task.
+    Tasks {
+        #[command(subcommand)]
+        action: tasks::Tasks,
+    },
+    /// The runs of Tasks.
+    Run {
+        #[command(subcommand)]
+        action: tasks::Runs,
     },
     /// List delegated Sessions and whether a turn is running in each.
     Agents {
@@ -661,8 +672,13 @@ fn main() -> ExitCode {
                     "harness": harness, "model": model, "prompt": prompt, "pass_env": pass_env,
                     "background": no_wait, "interactive": attended(), "cwd": here().ok(), "verify": verify.command,
                     "repair_attempts": verify.repair_attempts });
-                return exec(&home, params).await;
+                if params["project_id"].is_null() == params["workspace_id"].is_null() {
+                    return Err((2, "pass exactly one of --project or --workspace".into()));
+                }
+                return exec(&home, "session.exec", params).await;
             }
+            Command_::Tasks { action } => return tasks::run(&home, action).await,
+            Command_::Run { action } => return tasks::runs(&home, action).await,
             Command_::Agents { json, copied } => return agents(&home, json, copied).await,
             Command_::Usage {
                 agent,
@@ -1517,15 +1533,12 @@ async fn stop_session(home: &Path, session_id: &str) -> Result<(), (u8, String)>
 }
 
 /// Exit code of a delegated turn: 0 completed, 3 blocked on an approval, 130 cancelled, 1 else.
-async fn exec(home: &Path, params: serde_json::Value) -> Result<(), (u8, String)> {
-    if params["project_id"].is_null() == params["workspace_id"].is_null() {
-        return Err((2, "pass exactly one of --project or --workspace".into()));
-    }
+async fn exec(home: &Path, method: &str, params: serde_json::Value) -> Result<(), (u8, String)> {
     let mut connection = open(home).await.map_err(fail)?;
     if params["background"] == true {
         // Acceptance only; the turn keeps the daemon up and runs on after this exits.
         let accepted = connection
-            .call_keyed("session.exec", params, Some(new_key()))
+            .call_keyed(method, params, Some(new_key()))
             .await
             .map_err(fail)?;
         println!(
@@ -1537,7 +1550,7 @@ async fn exec(home: &Path, params: serde_json::Value) -> Result<(), (u8, String)
     // Live text goes to stderr as it streams; stdout carries only the final JSON.
     let call = async |connection: &mut local::Connection| {
         connection
-            .call_streaming("session.exec", params, Some(new_key()), |topic, data| {
+            .call_streaming(method, params, Some(new_key()), |topic, data| {
                 if topic == "agent.delta"
                     && let Some(text) = data["text"].as_str()
                 {

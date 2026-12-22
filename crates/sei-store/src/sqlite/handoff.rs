@@ -70,6 +70,23 @@ pub(super) fn controlled(tx: &Transaction<'_>, agent: &str) -> Result<()> {
     held.then_some(()).ok_or(StoreError::NotHeld)
 }
 
+/// Whether the running turn may give its harness what the Session holds: a person controls the
+/// Session, or the turn is that of its Task's open run, which nobody took over.
+pub(super) fn may_hand_over(tx: &Transaction<'_>, agent: &str) -> Result<()> {
+    let of_its_run: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs r JOIN work_items w ON w.id=r.task_id AND w.active_agent_id=r.agent_id
+           JOIN run_attempts ra ON ra.run_id=r.id AND ra.attempt_no=r.attempt_no AND ra.ended_at IS NULL
+           JOIN agents a ON a.id=r.agent_id AND a.active_physical_session_id=ra.physical_session_id
+           WHERE r.agent_id=? AND r.outcome IS NULL AND w.held_by_member_id IS NULL)",
+        [agent],
+        |r| r.get(0),
+    )?;
+    if of_its_run {
+        return Ok(());
+    }
+    controlled(tx, agent)
+}
+
 /// What the Session's next input runs on.
 pub(super) fn choice(db: &rusqlite::Connection, agent: &str) -> Result<Choice> {
     let (config, provider): (String, Option<String>) = db.query_row(
@@ -643,7 +660,7 @@ fn project_owed(
     else {
         return nothing(tx, agent);
     };
-    controlled(tx, &id)?;
+    may_hand_over(tx, &id)?;
     let text = (!injects).then(|| inline(&said));
     let delivered = match &text {
         Some(text) => json!(text),

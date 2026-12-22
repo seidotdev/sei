@@ -32,6 +32,7 @@ mod branch;
 mod native;
 mod network;
 mod queue;
+mod tasks;
 mod terminal;
 
 /// How long a cold-started daemon waits for its launcher's first connection.
@@ -260,6 +261,7 @@ fn harmless(method: &str) -> bool {
             | "usage.get"
             | "diary.search"
             | "checkpoint.list"
+            | "work_item.board"
     ) || of_a_copy(method).is_some()
 }
 
@@ -893,7 +895,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
         };
         let streamed = match method.as_str() {
             "daemon.drain" => Some(drain(&mut stream, &shared, id.clone(), &params).await),
-            "session.exec" | "session.resume" => Some(
+            "session.exec" | "session.resume" | "work_item.run_again" => Some(
                 exec_turn(
                     &mut stream,
                     &shared,
@@ -965,7 +967,12 @@ fn admit(shared: &Arc<Shared>, method: &str) -> Result<Request, SeiError> {
         Phase::Closed | Phase::Stopping => {
             return Err(shutting_down());
         }
-        Phase::Draining if matches!(method, "session.exec" | "session.resume") => {
+        Phase::Draining
+            if matches!(
+                method,
+                "session.exec" | "session.resume" | "work_item.run_again"
+            ) =>
+        {
             return Err(error(
                 ErrorCode::DaemonDraining,
                 "an upgrade is under way, so no new turn starts now; \
@@ -1129,6 +1136,7 @@ async fn exec_turn(
 ) -> bool {
     let accepted = match method {
         "session.resume" => accept_resume(shared, &params, key).await,
+        "work_item.run_again" => tasks::accept_run(shared, &params, key).await,
         _ => accept_exec(shared, &params, key).await,
     };
     let (mut result, launch) = match accepted {
@@ -1327,13 +1335,26 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
     };
     drop(hold);
     let parked = matches!(&outcome, Err(e) if e.code == ErrorCode::DaemonShuttingDown);
-    let result = outcome.map(|outcome| {
+    let mut result = outcome.map(|outcome| {
         let mut result = json!({ "outcome": outcome });
         if let Some(gate) = &gate {
             result["verification"] = gate.result(stopped);
         }
         result
     });
+    if !parked {
+        use sei_store::TaskStore;
+        // One that is not closed here is closed when the next daemon starts.
+        match shared.store.end_run(session.session_id).await {
+            Ok(Some((run, outcome))) => {
+                if let Ok(result) = &mut result {
+                    result["run"] = json!({ "run_id": run, "outcome": outcome });
+                }
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("sei: a run was not closed: {}", e.message),
+        }
+    }
     {
         let mut live = shared.live.lock().unwrap();
         // Once it was settled, the next turn may already have taken its place.
@@ -1936,6 +1957,8 @@ async fn handle(
         "provider.check_updates" => shared.providers.list(true).await,
         "provider.install" => shared.providers.install(name(params)?).await,
         "provider.update" => shared.providers.update(name(params)?).await,
+        "work_item.create" => tasks::create(shared, params, key).await,
+        "work_item.board" => tasks::board(shared, params).await,
         "project.register" => {
             let path = params["path"]
                 .as_str()

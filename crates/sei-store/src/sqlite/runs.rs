@@ -1,0 +1,562 @@
+//! Tasks, and the runs that carry them out one at a time in the Task's own Session.
+use super::{
+    Result, StoreError, StorePool, branch, dispatch, handoff,
+    project::{NOW, new_id},
+    session,
+};
+use rusqlite::{OptionalExtension, Transaction};
+use sei_types::{
+    id::{AgentId, PhysicalSessionId, WorkItemId, WorkspaceId},
+    sanitize::canonical_content_sha256,
+    schema::{ActorKind, WorkItemKind},
+    store::{
+        AttemptView, DispatchTask, RunRequest, RunStarted, RunView, StoreCaller, StoreResult,
+        TaskStore, WorkItemDraft, WorkItemView,
+    },
+};
+use serde_json::{Value, json};
+use std::num::NonZeroU64;
+
+const CREATE: &str = "work_item.create";
+const RUN: &str = "work_item.run_again";
+
+fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &WorkItemDraft) -> Result<WorkItemId> {
+    let caller = session::caller_key(tx, caller)?;
+    let goal = matches!(new.kind, WorkItemKind::Goal);
+    if new.idempotency_key.trim().is_empty()
+        || new.title.trim().is_empty()
+        || (goal && (new.parent_id.is_some() || new.goal_id.is_some() || new.verify.is_some()))
+    {
+        return Err(StoreError::InvalidEvent);
+    }
+    let digest = canonical_content_sha256(&serde_json::to_value(new)?)?;
+    if let Some(json) = session::prior_receipt(tx, &caller, &new.idempotency_key, CREATE, &digest)?
+    {
+        return Ok(serde_json::from_str(&json)?);
+    }
+    let project = new.project_id.to_string();
+    let coordinator: String = tx
+        .query_row(
+            "SELECT a.id FROM projects p JOIN agents a ON a.project_id=p.id AND a.bot_role='project_coordinator'
+             WHERE p.id=? AND p.deleted_at IS NULL",
+            [&project],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(StoreError::Conflict)?;
+    let mut goal_id = new.goal_id.map(|id| id.to_string());
+    if let Some(parent) = new.parent_id {
+        type Parent = (Option<String>, bool, bool);
+        let (of, open, running): Parent = tx
+            .query_row(
+                "SELECT goal_id,lifecycle='open',EXISTS(SELECT 1 FROM runs WHERE task_id=w.id AND outcome IS NULL)
+                 FROM work_items w WHERE id=? AND project_id=? AND kind='task' AND execution_mode<>'wake_bot'",
+                (parent.to_string(), &project),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or(StoreError::CannotRun("the parent is not a Task of this project"))?;
+        if running || !open {
+            return Err(StoreError::CannotRun(if running {
+                "the parent has a run under way, so it cannot be split up now"
+            } else {
+                "the parent is closed"
+            }));
+        }
+        if goal_id.is_some() && goal_id != of {
+            return Err(StoreError::CannotRun("a Task has the Goal of its parent"));
+        }
+        goal_id = of;
+    }
+    if let Some(id) = &goal_id {
+        let open: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM work_items WHERE id=? AND kind='goal' AND lifecycle='open' AND project_id=?)",
+            (id, &project),
+            |r| r.get(0),
+        )?;
+        if !open {
+            return Err(StoreError::CannotRun("this project has no such open Goal"));
+        }
+    }
+    let id: WorkItemId = new_id("wrk_");
+    tx.execute(
+        &format!("INSERT INTO work_items(id,kind,parent_id,goal_id,origin_role,owner_agent_id,project_id,title,objective_md,done_when_md,verifier_json,created_at,updated_at)
+         VALUES(?,?,?,?,'owner',?,?,?,?,?,?,{NOW},{NOW})"),
+        rusqlite::params![
+            id.to_string(),
+            if goal { "goal" } else { "task" },
+            new.parent_id.map(|id| id.to_string()),
+            goal_id,
+            coordinator,
+            project,
+            new.title.trim(),
+            new.objective,
+            new.done_when,
+            new.verify.as_ref().map(Value::to_string),
+        ],
+    )?;
+    session::receipt(tx, &caller, &new.idempotency_key, CREATE, &digest, &id)?;
+    Ok(id)
+}
+
+/// A Task that may run now.
+struct Runnable {
+    revision: i64,
+    title: String,
+    objective: Option<String>,
+    done_when: Option<String>,
+    workspace: Option<String>,
+    goal: Option<String>,
+    bound: Option<String>,
+    reset_seq: i64,
+    definition: Value,
+}
+
+impl Runnable {
+    fn prompt(&self) -> String {
+        let mut text = self.title.clone();
+        for part in [
+            self.objective.clone(),
+            (self.done_when.as_ref()).map(|done| format!("It is done when:\n{done}")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            text.push_str("\n\n");
+            text.push_str(&part);
+        }
+        text
+    }
+}
+
+fn runnable(tx: &Transaction<'_>, task: WorkItemId) -> Result<Runnable> {
+    let id = task.to_string();
+    // The first that holds is why it cannot run.
+    let against = [
+        (
+            "w.kind<>'task'",
+            "a Goal groups Tasks and does not run itself",
+        ),
+        (
+            "w.execution_mode='wake_bot'",
+            "this Task only wakes its Bot, so it has no runs",
+        ),
+        (
+            "EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)",
+            "this Task is split up; run its parts",
+        ),
+        (
+            "w.lifecycle<>'open' OR (g.id IS NOT NULL AND g.lifecycle<>'open')",
+            "the Task or its Goal is closed",
+        ),
+        (
+            "NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=w.project_id AND p.deleted_at IS NULL)",
+            "the Task's project was removed",
+        ),
+        (
+            "w.held_by_member_id IS NOT NULL",
+            "somebody took this Task over; it runs again once it is given back",
+        ),
+        (
+            "w.estop_at IS NOT NULL OR g.estop_at IS NOT NULL OR (SELECT estop_at FROM space_state WHERE singleton=1) IS NOT NULL",
+            "an emergency stop is in force",
+        ),
+        (
+            "w.plan_status<>'ready' OR w.blocked_by IS NOT NULL",
+            "the Task is not ready",
+        ),
+        (
+            "EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND (q.work_item_id IN (w.id,w.goal_id) OR q.agent_id=w.bound_agent_id))",
+            "the Task waits for an answer",
+        ),
+        (
+            "EXISTS(SELECT 1 FROM work_item_edges e JOIN work_items d ON d.id=e.depends_on_id WHERE e.task_id=w.id AND d.lifecycle<>'completed')",
+            "a Task it depends on is not completed",
+        ),
+        (
+            "EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL)",
+            "a run of this Task is under way",
+        ),
+        (
+            "EXISTS(SELECT 1 FROM effect_receipts f WHERE f.state IN ('pending','sending','unknown') AND (f.work_item_id=w.id OR f.agent_id=w.bound_agent_id))",
+            "it is not known yet what an action towards the outside did",
+        ),
+    ];
+    for (holds, why) in against {
+        let refused: Option<bool> = tx
+            .query_row(
+                &format!("SELECT coalesce({holds},0) FROM work_items w LEFT JOIN work_items g ON g.id=w.goal_id WHERE w.id=?"),
+                [&id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if refused.ok_or(StoreError::CannotRun("there is no such Task"))? {
+            return Err(StoreError::CannotRun(why));
+        }
+    }
+    let json = |r: &rusqlite::Row<'_>, i: usize| -> rusqlite::Result<Value> {
+        let text: Option<String> = r.get(i)?;
+        Ok(text
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default())
+    };
+    Ok(tx.query_row(
+        "SELECT revision,title,objective_md,done_when_md,workspace_id,goal_id,bound_agent_id,context_reset_seq,
+           verifier_json,budget_json,execution_mode FROM work_items WHERE id=?",
+        [&id],
+        |r| {
+            let mut task = Runnable {
+                revision: r.get(0)?,
+                title: r.get(1)?,
+                objective: r.get(2)?,
+                done_when: r.get(3)?,
+                workspace: r.get(4)?,
+                goal: r.get(5)?,
+                bound: r.get(6)?,
+                reset_seq: r.get(7)?,
+                definition: Value::Null,
+            };
+            task.definition = json!({
+                "title": task.title, "objective": task.objective, "done_when": task.done_when,
+                "goal_id": task.goal, "verify": json(r, 8)?, "budget": json(r, 9)?,
+                "execution_mode": r.get::<_, String>(10)?,
+            });
+            Ok(task)
+        },
+    )?)
+}
+
+/// A bound Session that can take another turn now.
+fn at_rest(tx: &Transaction<'_>, agent: &str, reviewed: bool) -> Result<()> {
+    let busy: bool = tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM agents WHERE id=?1 AND deleted_at IS NULL AND status IN ('idle','error'))
+           OR EXISTS(SELECT 1 FROM physical_sessions WHERE agent_id=?1 AND status='delivering')
+           OR EXISTS(SELECT 1 FROM work_items WHERE active_agent_id=?1)",
+        [agent],
+        |r| r.get(0),
+    )?;
+    if busy {
+        return Err(StoreError::CannotRun("the Task's Session is at work"));
+    }
+    if dispatch::unresolved(tx, agent)? {
+        return Err(StoreError::QueuePaused);
+    }
+    if !reviewed && branch::unseen(tx, agent)? {
+        return Err(StoreError::CannotRun(
+            "nobody saw how the Session's last turn ended; check what it left behind, then run \
+             the Task again with `--reviewed`",
+        ));
+    }
+    Ok(())
+}
+
+fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<RunStarted> {
+    let caller_key = session::caller_key(tx, caller)?;
+    if req.idempotency_key.trim().is_empty() {
+        return Err(StoreError::InvalidEvent);
+    }
+    let digest = canonical_content_sha256(&json!({ "task": req.task_id, "asked": req.request }))?;
+    // Kept as long as the run itself: asked again after days, it still starts nothing.
+    let prior: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT method,payload_sha256,response_json FROM rpc_idempotency_receipts
+             WHERE kind='run_lifetime' AND caller_key=? AND idempotency_key=?",
+            (&caller_key, &req.idempotency_key),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((method, hash, json)) = prior {
+        if method != RUN || hash != digest {
+            return Err(StoreError::KeyConflict);
+        }
+        let mut original: RunStarted = serde_json::from_str(&json)?;
+        original.session.fresh = false;
+        original.session.status = tx.query_row(
+            "SELECT status FROM agents WHERE id=?",
+            [original.session.session_id.to_string()],
+            |r| r.get(0),
+        )?;
+        return Ok(original);
+    }
+    let task = runnable(tx, req.task_id)?;
+    if task.revision != req.revision {
+        return Err(StoreError::CannotRun(
+            "the Task was changed just now; run it again",
+        ));
+    }
+    let id = req.task_id.to_string();
+    let run_id = format!("run_{}", ulid::Ulid::generate());
+    let prompt = task.prompt();
+    let member = match caller {
+        StoreCaller::Host => handoff::LOCAL_OWNER,
+        StoreCaller::Device { member_id, .. } => member_id,
+    };
+    let admit = |agent: &str| {
+        let mut definition = task.definition.clone();
+        definition["choice"] = json!(req.choice);
+        tx.execute(
+            &format!("INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,budget_json,admitted_at)
+             VALUES(?,?,?,?,?,?,?,?,(SELECT budget_json FROM work_items WHERE id=?2),{NOW})"),
+            (&run_id, &id, task.revision, definition.to_string(), format!("manual:{caller_key}:{}", req.idempotency_key), agent, member,
+             canonical_content_sha256(&json!(prompt))?),
+        )?;
+        Ok::<_, StoreError>(())
+    };
+    let mut session = match &task.bound {
+        Some(agent) => {
+            at_rest(tx, agent, req.reviewed)?;
+            admit(agent)?;
+            let agent: AgentId = agent.parse().map_err(|_| StoreError::Reconcile)?;
+            if let Some(reason) = &req.fresh_context {
+                let first = DispatchTask {
+                    task_id: req.task_id,
+                    run_id: run_id.clone(),
+                    generation: NonZeroU64::MIN,
+                    attempt_no: NonZeroU64::MIN,
+                };
+                branch::restart(tx, agent, Some(&first), task.reset_seq, reason)?;
+            }
+            let opened = session::reopen(tx, agent, req.choice.as_ref(), None)?;
+            if let Some(choice) = &req.choice {
+                tx.execute(
+                    "UPDATE agents SET model_config_json=? WHERE id=?",
+                    (serde_json::to_string(choice)?, agent.to_string()),
+                )?;
+            }
+            opened
+        }
+        None => {
+            let own = |id: &String| id.parse::<WorkspaceId>().ok();
+            let workspace = (req.workspace_id.or(task.workspace.as_ref().and_then(own)))
+                .ok_or(StoreError::InvalidEvent)?;
+            let choice = req.choice.as_ref().ok_or(StoreError::InvalidEvent)?;
+            let title: String = task.title.chars().take(60).collect();
+            let session = session::create(tx, workspace, &title, choice, task.goal.as_deref())?;
+            let agent = session.session_id.to_string();
+            // From here on this is the Task's Session, whatever becomes of the run.
+            tx.execute(
+                "UPDATE work_items SET bound_agent_id=?,workspace_id=? WHERE id=?",
+                (&agent, workspace.to_string(), &id),
+            )?;
+            admit(&agent)?;
+            session
+        }
+    };
+    let (agent, physical) = (session.session_id, session.physical_session_id);
+    tx.execute(
+        &format!("INSERT INTO run_attempts(run_id,attempt_no,physical_session_id,execution_host_id,generation,reason,started_at)
+         SELECT ?1,1,id,host_id,1,'first',{NOW} FROM physical_sessions WHERE id=?2"),
+        (&run_id, physical.to_string()),
+    )?;
+    tx.execute(
+        &format!("UPDATE work_items SET active_agent_id=?,updated_at={NOW} WHERE id=?"),
+        (agent.to_string(), &id),
+    )?;
+    let input = session::prompt(tx, agent, physical, &prompt, ActorKind::User)?;
+    session.prompt_event_id = Some(input);
+    let started = RunStarted {
+        run_id,
+        task_id: req.task_id,
+        task_revision: task.revision,
+        prompt,
+        session,
+    };
+    tx.execute(
+        "INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json)
+         VALUES('run_lifetime',?,?,?,?,'completed',?)",
+        (&caller_key, &req.idempotency_key, RUN, digest, serde_json::to_string(&started)?),
+    )?;
+    Ok(started)
+}
+
+/// Whether a run of the Session's Task is under way that nobody took over.
+pub(super) fn open(tx: &Transaction<'_>, agent: AgentId) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs r JOIN work_items w ON w.id=r.task_id
+           WHERE r.agent_id=? AND r.outcome IS NULL AND w.held_by_member_id IS NULL)",
+        [agent.to_string()],
+        |r| r.get(0),
+    )?)
+}
+
+/// The open run's attempt goes on in this vendor session.
+pub(super) fn moved_to(tx: &Transaction<'_>, agent: AgentId, to: PhysicalSessionId) -> Result<()> {
+    tx.execute(
+        "UPDATE run_attempts SET physical_session_id=?1 WHERE ended_at IS NULL AND (run_id,attempt_no)=
+           (SELECT id,attempt_no FROM runs WHERE agent_id=?2 AND outcome IS NULL)",
+        (to.to_string(), agent.to_string()),
+    )?;
+    Ok(())
+}
+
+fn end(tx: &Transaction<'_>, agent: AgentId) -> Result<Option<(String, String)>> {
+    let agent = agent.to_string();
+    type Now = (String, String, Option<String>, bool);
+    let now: Option<Now> = tx
+        .query_row(
+            "SELECT r.id,r.task_id,ra.physical_session_id,coalesce(json_type(r.definition_snapshot_json,'$.verify')='object',0)
+             FROM runs r JOIN run_attempts ra ON ra.run_id=r.id AND ra.attempt_no=r.attempt_no
+             JOIN agents a ON a.id=r.agent_id AND a.status<>'running' WHERE r.agent_id=? AND r.outcome IS NULL",
+            [&agent],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((run, task, physical, checked)) = now else {
+        return Ok(None);
+    };
+    // What the host itself recorded about the last turn, and about the check on it.
+    let said = |scope: &str| -> Result<Option<String>> {
+        Ok(tx
+            .query_row(
+                "SELECT json_extract(payload_json,'$.outcome') FROM timeline_events
+                 WHERE physical_session_id=? AND kind='execution.observed' AND actor_kind='system' AND subagent_key IS NULL
+                   AND codec=0 AND json_extract(payload_json,'$.scope')=? AND json_extract(payload_json,'$.outcome') IS NOT NULL
+                 ORDER BY seq DESC LIMIT 1",
+                (&physical, scope),
+                |r| r.get(0),
+            )
+            .optional()?)
+    };
+    let turn = said("turn")?;
+    let outcome = match turn.as_deref() {
+        Some("succeeded") if !checked || said("verification")?.as_deref() == Some("succeeded") => {
+            "completed"
+        }
+        Some("cancelled") => "cancelled",
+        None | Some("unknown") => "faulted",
+        _ => "failed",
+    };
+    tx.execute(
+        &format!("UPDATE run_attempts SET ended_at={NOW} WHERE run_id=? AND ended_at IS NULL"),
+        [&run],
+    )?;
+    tx.execute(
+        &format!("UPDATE runs SET outcome=?,ended_at={NOW} WHERE id=?"),
+        (outcome, &run),
+    )?;
+    tx.execute(
+        &format!("UPDATE work_items SET active_agent_id=NULL,last_progress_at={NOW},updated_at={NOW} WHERE id=? AND active_agent_id=?"),
+        (&task, &agent),
+    )?;
+    // Guidance the run never took was meant for it alone. Its sender decides what becomes of it.
+    tx.execute(
+        &format!("UPDATE agent_queue_items SET target_task_id=NULL,urgency='queued',status='paused',updated_at={NOW}
+         WHERE agent_id=? AND target_task_id=? AND status IN ('pending','paused')"),
+        (&agent, &task),
+    )?;
+    Ok(Some((run, outcome.to_owned())))
+}
+
+/// Close every run whose turn is over, after a daemon died before it could.
+pub(super) fn end_left(tx: &Transaction<'_>) -> Result<()> {
+    let left: Vec<String> = tx
+        .prepare("SELECT agent_id FROM runs WHERE outcome IS NULL AND agent_id IS NOT NULL")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for agent in left {
+        end(tx, agent.parse().map_err(|_| StoreError::Reconcile)?)?;
+    }
+    Ok(())
+}
+
+fn runs(db: &rusqlite::Connection, task: &str) -> Result<Vec<RunView>> {
+    let mut all: Vec<RunView> = db
+        .prepare(
+            "SELECT id,task_revision,outcome,admitted_at,ended_at,definition_snapshot_json FROM runs
+             WHERE task_id=? ORDER BY admitted_at DESC,id DESC",
+        )?
+        .query_map([task], |r| {
+            Ok(RunView {
+                run_id: r.get(0)?,
+                task_revision: r.get(1)?,
+                outcome: r.get(2)?,
+                admitted_at: r.get(3)?,
+                ended_at: r.get(4)?,
+                definition: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                attempts: Vec::new(),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut attempts = db.prepare(
+        "SELECT attempt_no,reason,physical_session_id,started_at,ended_at FROM run_attempts
+         WHERE run_id=? ORDER BY attempt_no",
+    )?;
+    for run in &mut all {
+        run.attempts = attempts
+            .query_map([&run.run_id], |r| {
+                Ok(AttemptView {
+                    attempt_no: r.get(0)?,
+                    reason: r.get(1)?,
+                    physical_session_id: r.get(2)?,
+                    started_at: r.get(3)?,
+                    ended_at: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+    }
+    Ok(all)
+}
+
+fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<WorkItemView>> {
+    let mut query = db.prepare(
+        "SELECT id,kind,project_id,parent_id,goal_id,revision,lifecycle,title,objective_md,done_when_md,verifier_json,
+           workspace_id,bound_agent_id FROM work_items WHERE ?1 IS NULL OR id=?1 ORDER BY created_at DESC,id DESC",
+    )?;
+    let rows = query.query_map([only.map(|id| id.to_string())], |r| {
+        let text = |i: usize| r.get::<_, Option<String>>(i);
+        let verify = text(10)?.and_then(|v| serde_json::from_str(&v).ok());
+        Ok(WorkItemView {
+            id: r.get(0)?,
+            kind: r.get(1)?,
+            project_id: text(2)?.and_then(|v| v.parse().ok()),
+            parent_id: r.get(3)?,
+            goal_id: r.get(4)?,
+            revision: r.get(5)?,
+            lifecycle: r.get(6)?,
+            title: r.get(7)?,
+            objective: r.get(8)?,
+            done_when: r.get(9)?,
+            verify,
+            workspace_id: text(11)?.and_then(|v| v.parse().ok()),
+            session_id: text(12)?.and_then(|v| v.parse().ok()),
+            runs: Vec::new(),
+        })
+    })?;
+    rows.map(|row| {
+        let mut view = row?;
+        view.runs = runs(db, &view.id)?;
+        Ok(view)
+    })
+    .collect()
+}
+
+impl TaskStore for StorePool {
+    async fn create_work_item(
+        &self,
+        caller: &StoreCaller,
+        draft: &WorkItemDraft,
+    ) -> StoreResult<WorkItemId> {
+        let (caller, draft) = (caller.clone(), draft.clone());
+        self.queued(move |tx| create(tx, &caller, &draft)).await
+    }
+
+    async fn work_items(&self, only: Option<WorkItemId>) -> StoreResult<Vec<WorkItemView>> {
+        let pool = self.clone();
+        blocking::unblock(move || pool.read(|db| views(db, only)))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn run_task(
+        &self,
+        caller: &StoreCaller,
+        request: &RunRequest,
+    ) -> StoreResult<RunStarted> {
+        let (caller, request) = (caller.clone(), request.clone());
+        self.queued(move |tx| run(tx, &caller, &request)).await
+    }
+
+    async fn end_run(&self, session: AgentId) -> StoreResult<Option<(String, String)>> {
+        self.queued(move |tx| end(tx, session)).await
+    }
+}

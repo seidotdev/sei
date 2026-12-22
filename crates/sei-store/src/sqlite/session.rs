@@ -8,7 +8,7 @@ use sei_types::{
     event::{
         Capture, Completeness, EventContent, Message, Observation, Outcome, Phase, Source, Subject,
     },
-    id::{AgentId, EventId, PhysicalSessionId},
+    id::{AgentId, EventId, PhysicalSessionId, WorkspaceId},
     sanitize::canonical_content_sha256,
     schema::{ActorKind, DiaryChannel, GrantTarget, Permission, TrustRole},
     store::{
@@ -101,7 +101,7 @@ pub(super) fn receipt(
 }
 
 /// The turn's input, committed once with the vendor session that will receive it.
-fn prompt(
+pub(super) fn prompt(
     tx: &Transaction<'_>,
     agent: AgentId,
     physical: PhysicalSessionId,
@@ -162,6 +162,39 @@ fn delegate(
     if let Some(original) = replayed(tx, &caller_key, &req.idempotency_key, METHOD, &digest)? {
         return Ok(original);
     }
+    let choice = Choice {
+        provider: req.provider.clone(),
+        model: req.model.clone(),
+    };
+    let mut delegated = create(tx, req.workspace_id, &req.title, &choice, None)?;
+    let physical = delegated.physical_session_id;
+    let input = prompt(
+        tx,
+        delegated.session_id,
+        physical,
+        &req.prompt,
+        ActorKind::User,
+    )?;
+    delegated.prompt_event_id = Some(input);
+    receipt(
+        tx,
+        &caller_key,
+        &req.idempotency_key,
+        METHOD,
+        &digest,
+        &delegated,
+    )?;
+    Ok(delegated)
+}
+
+/// A new Session of the workspace's project, with its first turn open and no input yet.
+pub(super) fn create(
+    tx: &Transaction<'_>,
+    workspace: WorkspaceId,
+    title: &str,
+    choice: &Choice,
+    goal: Option<&str>,
+) -> Result<DelegatedSession> {
     // The workspace must be live and its project active; the coordinator delegates.
     let (project, coordinator, host): (String, String, Option<String>) = tx
         .query_row(
@@ -169,7 +202,7 @@ fn delegate(
              FROM workspaces w JOIN projects p ON p.id=w.project_id AND p.deleted_at IS NULL
              JOIN agents a ON a.project_id=p.id AND a.bot_role='project_coordinator'
              WHERE w.id=? AND w.archived_at IS NULL AND w.deleted_at IS NULL",
-            [req.workspace_id.to_string()],
+            [workspace.to_string()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
@@ -183,41 +216,31 @@ fn delegate(
     )?;
     tx.execute("INSERT INTO segment_paths VALUES(?1,?1,NULL)", [segment])?;
     tx.execute(
-        &format!("INSERT INTO agents(id,kind,workspace_id,project_id,head_segment_id,parent_agent_id,title,status,active_physical_session_id,model_config_json,created_at,updated_at)
-         VALUES(?,'session',?,?,?,?,?,'running',?,?,{NOW},{NOW})"),
-        (session.to_string(), req.workspace_id.to_string(), &project, segment, &coordinator, req.title.trim(), physical.to_string(),
-         serde_json::to_string(&Choice { provider: req.provider.clone(), model: req.model.clone() })?),
+        &format!("INSERT INTO agents(id,kind,workspace_id,project_id,head_segment_id,parent_agent_id,title,status,active_physical_session_id,model_config_json,goal_id,created_at,updated_at)
+         VALUES(?,'session',?,?,?,?,?,'running',?,?,?,{NOW},{NOW})"),
+        (session.to_string(), workspace.to_string(), &project, segment, &coordinator, title.trim(), physical.to_string(),
+         serde_json::to_string(choice)?, goal),
     )?;
     tx.execute(
         &format!("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,model,host_id,status,created_at,updated_at)
          VALUES(?,?,1,?,?,?,'delivering',{NOW},{NOW})"),
-        (physical.to_string(), session.to_string(), &req.provider, &req.model, host),
+        (physical.to_string(), session.to_string(), &choice.provider, &choice.model, host),
     )?;
-    let prompt_event_id = Some(prompt(tx, session, physical, &req.prompt, ActorKind::User)?);
-    let delegated = DelegatedSession {
+    Ok(DelegatedSession {
         session_id: session,
         physical_session_id: physical,
         coordinator_id: coordinator.parse().map_err(|_| StoreError::Reconcile)?,
-        workspace_id: req.workspace_id,
+        workspace_id: workspace,
         fresh: true,
         status: "running".into(),
-        prompt_event_id,
+        prompt_event_id: None,
         resume_thread_id: None,
         last_turn_id: None,
-        model: req.model.clone(),
+        model: choice.model.clone(),
         returning_to: None,
         previous: None,
         previous_choice: None,
-    };
-    receipt(
-        tx,
-        &caller_key,
-        &req.idempotency_key,
-        METHOD,
-        &digest,
-        &delegated,
-    )?;
-    Ok(delegated)
+    })
 }
 
 fn resume(
@@ -250,6 +273,9 @@ fn resume(
         return Ok(original);
     }
     if req.author == ActorKind::User {
+        if super::runs::open(tx, req.session_id)? {
+            return Err(StoreError::Conflict);
+        }
         super::queue::check_bypass(tx, req.session_id, req.rebuild)?;
     }
     let choice = Choice {
@@ -257,7 +283,11 @@ fn resume(
         model: req.model.clone(),
     };
     let before = handoff::choice(tx, &req.session_id.to_string())?;
-    let mut resumed = reopen(tx, req.session_id, Some(&choice), req.rebuild)?;
+    let mut resumed = reopen(tx, req.session_id, Some(&choice), Some(req.rebuild))?;
+    if req.author != ActorKind::User {
+        // A repair belongs to the attempt it repairs.
+        super::runs::moved_to(tx, req.session_id, resumed.physical_session_id)?;
+    }
     if req.switch && before != choice {
         choose(tx, req.session_id, &choice)?;
         resumed.previous_choice = Some(before);
@@ -314,12 +344,13 @@ fn switch(
 }
 
 /// Open a new vendor session on a Session at rest and mark it running. Its input is still to
-/// be written.
+/// be written. A new run of its Task says nothing about `rebuild`: it goes on in the thread there
+/// is, or starts one, and on any harness.
 pub(super) fn reopen(
     tx: &Transaction<'_>,
     session: AgentId,
     choice: Option<&Choice>,
-    rebuild: bool,
+    rebuild: Option<bool>,
 ) -> Result<DelegatedSession> {
     let choice = match choice {
         Some(choice) => choice.clone(),
@@ -338,26 +369,31 @@ pub(super) fn reopen(
         bool,
         Option<String>,
         Option<String>,
+        bool,
     );
-    let (workspace, coordinator, ordinal, thread, host, same, last, account): Last = tx
+    let (workspace, coordinator, ordinal, thread, host, same, last, account, goes_on): Last = tx
         .query_row(
             "SELECT a.workspace_id,a.parent_agent_id,
                (SELECT coalesce(max(ordinal),0) FROM physical_sessions WHERE agent_id=a.id),p.native_thread_id,
                coalesce(p.host_id,(SELECT id FROM hosts WHERE kind='local' AND deleted_at IS NULL ORDER BY created_at LIMIT 1)),
-               coalesce(p.provider=?2 AND (?3 IS NULL OR p.model IS ?3),0),p.id,p.account_ref
+               coalesce(p.provider=?2 AND (?3 IS NULL OR p.model IS ?3),0),p.id,p.account_ref,
+               a.status='idle' AND (p.id IS NULL OR (p.status='closed' AND p.native_thread_id IS NOT NULL)
+                 OR NOT (p.provider=?2 AND (?3 IS NULL OR p.model IS ?3)))
              FROM agents a LEFT JOIN physical_sessions p ON p.id=a.active_physical_session_id
              JOIN workspaces w ON w.id=a.workspace_id AND w.archived_at IS NULL AND w.deleted_at IS NULL
-             WHERE a.id=?1 AND a.kind='session' AND a.status IN ('idle','error') AND a.deleted_at IS NULL
-               AND CASE WHEN p.id IS NULL THEN a.status='idle' OR ?4 ELSE (a.status='idle' AND ((p.status='closed' AND p.native_thread_id IS NOT NULL)
-                 OR NOT (p.provider=?2 AND (?3 IS NULL OR p.model IS ?3))))<>?4 END",
-            (session.to_string(), &choice.provider, &choice.model, rebuild),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+             WHERE a.id=?1 AND a.kind='session' AND a.status IN ('idle','error') AND a.deleted_at IS NULL",
+            (session.to_string(), &choice.provider, &choice.model),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
         )
         .optional()?
         .ok_or(StoreError::Conflict)?;
+    if rebuild.is_some_and(|asked| asked == goes_on && !(asked && last.is_none())) {
+        return Err(StoreError::Conflict);
+    }
+    let by_run = rebuild.is_none();
     // Without a thread there is nothing to come back to on any harness either.
-    let rebuild = rebuild || last.is_none();
-    if !same || rebuild {
+    let rebuild = rebuild.unwrap_or(!goes_on) || last.is_none();
+    if !by_run && (!same || rebuild) {
         handoff::controlled(tx, &session.to_string())?;
     }
     let left = match same || rebuild {
@@ -838,6 +874,7 @@ fn reconcile(tx: &Transaction<'_>, adopted: &[PhysicalSessionId]) -> Result<Vec<
             settled.push(agent);
         }
     }
+    super::runs::end_left(tx)?;
     Ok(settled)
 }
 
