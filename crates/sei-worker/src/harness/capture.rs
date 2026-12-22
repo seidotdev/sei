@@ -52,6 +52,9 @@ pub struct Capture {
     policy: sei_types::event::CapturePolicy,
     pub redactor: Arc<Redactor>,
     started: Instant,
+    /// Which provider, API and model answered, as the vendor reported it. Never guessed: what
+    /// it did not say stays null.
+    pub producer: Value,
     /// The vendor's turn that answers the prompt; `None` while it does something else.
     pub turn_id: Option<String>,
     /// Messages that have started streaming and not yet completed.
@@ -70,6 +73,7 @@ impl Capture {
             policy: late_policy(),
             redactor: Redactor::new([]),
             started: Instant::now(),
+            producer: json!({ "provider": null, "api": null, "model": null }),
             turn_id: None,
             blocks: HashMap::new(),
             tools: HashMap::new(),
@@ -140,9 +144,10 @@ impl Capture {
 
     /// A finished message. Its full text replaces what was streamed.
     pub fn message(&mut self, id: &str, text: &str, outcome: Option<&mut TurnOutcome>) {
-        let fact = self
+        let mut fact = self
             .block(id)
             .complete(text, &self.redactor, Instant::now());
+        fact["payload_json"]["producer"] = self.producer.clone();
         if let Some(outcome) = outcome {
             outcome.message = fact["payload_json"]["text"]
                 .as_str()
@@ -184,7 +189,7 @@ impl Capture {
         }
         let call = json!({ "kind": "tool.call", "payload_json": {
             "tool_call_id": id, "tool_name": name,
-            "producer": { "provider": null, "api": null, "model": null },
+            "producer": self.producer,
             "input": input, "input_is_raw_string": false,
         } });
         // One batch, so the history never holds one without the other.
@@ -306,7 +311,8 @@ impl Capture {
         let now = Instant::now();
         let earlier = self.queue.len();
         for (id, block) in std::mem::take(&mut self.blocks) {
-            let frozen = block.interrupt(&self.redactor, now);
+            let mut frozen = block.interrupt(&self.redactor, now);
+            frozen["payload_json"]["producer"] = self.producer.clone();
             self.fact(Some(format!("{id}#partial")), frozen);
         }
         let stopped = format!("{} was stopped before it reported a result", self.vendor);

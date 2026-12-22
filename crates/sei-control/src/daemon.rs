@@ -1261,14 +1261,26 @@ async fn prepare(
     shared: &Shared,
     project: ProjectId,
     harness: &str,
+    params: &Value,
 ) -> Result<(std::path::PathBuf, Option<String>), SeiError> {
+    // shortcut: whether someone is at a terminal is the local client's word, and every local
+    // client is this user. Take it from the authenticated session once remote clients exist.
+    let attended = params["interactive"] == true && params["background"] != true;
+    if harness == "pi" && !attended {
+        return Err(error(
+            ErrorCode::ScopeForbidden,
+            "Pi has no sandbox of its own, so it runs only while you wait for it at a terminal, \
+             not in the background, from a script or for another agent",
+        ));
+    }
     let told = match harness {
         "codex" => "SEI_CODEX_BIN",
         "claude" => "SEI_CLAUDE_BIN",
+        "pi" => "SEI_PI_BIN",
         _ => {
             return Err(error(
                 ErrorCode::InvalidParams,
-                &format!("no turn can run on {harness} yet; use codex or claude"),
+                &format!("no turn can run on {harness}; use codex, claude or pi"),
             ));
         }
     };
@@ -1314,7 +1326,7 @@ async fn accept_exec(
     }
     let title: String = stored.chars().take(60).collect();
     let harness = params["harness"].as_str().unwrap_or("codex").to_owned();
-    let (program, instructions) = prepare(shared, project, &harness).await?;
+    let (program, instructions) = prepare(shared, project, &harness, params).await?;
     let workspace = match existing {
         Some(workspace) => workspace,
         // The project's own checkout, the default local isolation.
@@ -1405,7 +1417,7 @@ async fn accept_resume(
         .await?;
     let (requested, redactor) = approved_env(shared, project, params).await?;
     let harness = summary.provider;
-    let (program, instructions) = prepare(shared, project, &harness).await?;
+    let (program, instructions) = prepare(shared, project, &harness, params).await?;
     let hold = shared.checkpoints.hold(workspace.checkout_id)?;
     // Resuming only to watch is `attach`; a resumed turn always has something to send.
     let prompt = params["prompt"]

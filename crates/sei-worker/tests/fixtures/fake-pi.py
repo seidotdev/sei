@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""A stand-in for `pi --mode rpc`, with the frames Pi 1.5.0 sends. It runs the file gate's part
+itself, as the real extension does. The prompt picks the behavior with `fake:<mode>`; see the
+functions below. With FAKE_TURNS_LOG set, `<log>.sent` lists every session start and prompt and
+every answer the gate got, `<log>.session` keeps the session, and `<log>.break` names a way to
+start wrong: no-gate, extra-tool, extra-command, mute, bad-json."""
+import json, os, sys, threading, time
+
+if sys.argv[1:] == ["--version"]:
+    print("1.5.0")
+    sys.exit()
+
+def option(name):
+    return sys.argv[sys.argv.index(name) + 1]
+
+for flag in ("--no-approve", "--no-extensions", "--no-mcp", "--no-skills", "--no-builtin-tools",
+             "--no-prompt-templates", "--no-context-files"):
+    if flag not in sys.argv:
+        sys.exit("started without " + flag)
+gate, session = option("--extension"), option("--session-id")
+tools = option("--tools").split(",")
+if "registerTool" not in open(gate).read() or os.stat(os.path.dirname(gate)).st_mode & 0o077:
+    sys.exit("the gate is missing or open to others")
+
+log = os.environ["FAKE_TURNS_LOG"]
+lock, answers, aborted = threading.Lock(), {}, threading.Event()
+came = threading.Condition()
+serial = [0]
+
+def record(line):
+    with open(log + ".sent", "a") as f:
+        f.write(line.replace("\n", " ") + "\n")
+
+def kept():
+    try:
+        return json.load(open(log + ".session"))
+    except FileNotFoundError:
+        return {"id": session, "turns": []}
+
+def broken():
+    try:
+        return open(log + ".break").read()
+    except FileNotFoundError:
+        return ""
+
+def send(frame):
+    with lock:
+        sys.stdout.write(json.dumps(frame) + "\n")
+        sys.stdout.flush()
+
+def respond(command, data=None, error=None):
+    frame = {"id": command.get("id"), "type": "response", "command": command["type"],
+             "success": error is None}
+    if data is not None:
+        frame["data"] = data
+    if error is not None:
+        frame["error"] = error
+    send(frame)
+
+who = {"provider": "one", "api": "openai-completions", "model": "m1"}
+
+def say(text, stop="stop", calls=(), **more):
+    message = dict({"role": "assistant", "content": [], "stopReason": "pending"}, **who)
+    send({"type": "message_start", "message": message})
+    if text:
+        send({"type": "message_update", "assistantMessageEvent":
+              {"type": "text_delta", "contentIndex": 0, "delta": text[:2]}})
+    content = [{"type": "text", "text": text}] if text else []
+    send({"type": "message_end", "message": dict(message, content=content + list(calls),
+                                                 stopReason=stop, **more)})
+
+def call(name, given):
+    """One tool call as Pi runs it; returns what the gate heard."""
+    serial[0] += 1
+    ident = "call_%d" % serial[0]
+    say("", "toolUse", [{"type": "toolCall", "id": ident, "name": name, "arguments": given}])
+    send({"type": "tool_execution_start", "toolCallId": ident, "toolName": name, "args": given})
+    if name not in tools:
+        ok, text = False, "Tool %s not found" % name
+    else:
+        ok, text = ask(ident, name, given)
+    send({"type": "tool_execution_end", "toolCallId": ident, "toolName": name, "isError": not ok,
+          "result": {"content": [{"type": "text", "text": text}], "details": {}}})
+    record("%s:%s:%s" % (name, "ok" if ok else "refused", text))
+    return ident
+
+def ask(ident, name, given, title="sei.file"):
+    request = "ui_%s_%d" % (ident, time.monotonic_ns())
+    send({"type": "extension_ui_request", "id": request, "method": "input", "title": title,
+          "placeholder": json.dumps({"id": ident, "tool": name, "params": given})})
+    with came:
+        came.wait_for(lambda: request in answers or aborted.is_set(), 20)
+    value = answers.get(request, {}).get("value")
+    if value is None:
+        return False, "not authorized"
+    answer = json.loads(value)
+    return answer["ok"], answer["text"]
+
+def files(prompt):
+    """files <json>: one call after another, each [tool, params]."""
+    for name, given in json.loads(prompt.split(" ", 1)[1]):
+        call(name, given)
+    say("done")
+
+def two(prompt):
+    """The same conversation answered by another provider, then by one that names nothing."""
+    global who
+    say("from one")
+    who = {"provider": "two", "api": "anthropic-messages", "model": "m2"}
+    call("sei_list", {})
+    say("from two")
+    who = {}
+    say("from nobody")
+
+def forged(prompt):
+    """Asks for a file outside of any call, for a finished call again, and as another dialog."""
+    done = call("sei_write", {"path": "once.txt", "content": "1"})
+    for ident, title in ((done, "sei.file"), ("call_99", "sei.file"), (done, "else")):
+        got = ask(ident, "sei_write", {"path": "forged.txt", "content": "x"}, title)
+        record("forged:%s" % (got,))
+    say("done")
+
+def hang(prompt):
+    say("thinking about it")
+    aborted.wait(60)
+    call("sei_write", {"path": "late.txt", "content": "x"})
+    say("", "aborted")
+
+def noise(prompt):
+    """A response nobody asked for, a retry and a compaction, before the answer."""
+    send({"id": "sei-0", "type": "response", "command": "prompt", "success": False, "error": "late"})
+    send({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "errorMessage": "529"})
+    send({"type": "compaction_end", "reason": "threshold", "result": {"summary": "s"}})
+    say("after the summary")
+
+def torn(prompt):
+    say("before")
+    sys.stdout.write('{"type":"agent_settled","abor')
+    sys.stdout.flush()
+    os._exit(1)
+
+def garbage(prompt):
+    say("before")
+    sys.stdout.write('{"type":"message_end"\n')
+    send({"type": "agent_settled", "aborted": False})
+    time.sleep(30)
+
+def crashed_gate(prompt):
+    send({"type": "extension_error", "extensionPath": gate, "event": "tool_call", "error": "x"})
+    aborted.wait(20)
+
+def fail(prompt):
+    say("", "error", errorMessage="400 bad request")
+
+def run(prompt):
+    mode = prompt.split(" ")[0].removeprefix("fake:").replace("-", "_")
+    send({"type": "agent_start"})
+    globals().get(mode, lambda p: say("done"))(prompt)
+    send({"type": "agent_settled", "aborted": aborted.is_set()})
+    aborted.clear()
+
+def prompt(command):
+    text = command["message"]
+    if text.startswith("/sei-gate ") and broken() != "no-gate":
+        turn = text.split(" ")[1]
+        state = kept()
+        state["turns"].append(turn)
+        json.dump(state, open(log + ".session", "w"))
+        names = [{"name": t, "path": gate} for t in tools]
+        if broken() == "extra-tool":
+            names.append({"name": "codemode", "path": "<builtin:codemode>"})
+        if broken() != "mute":
+            send({"type": "extension_ui_request", "id": "n", "method": "notify", "message":
+                  json.dumps({"gate": turn, "active": tools, "tools": names})})
+        return respond(command, {"disposition": "handled"})
+    record("prompt:" + text)
+    if text == "fake:refuse":
+        return respond(command, error="No model selected")
+    respond(command, {"disposition": "started"})
+    threading.Thread(target=run, args=(text,), daemon=True).start()
+
+record("start")
+record("instructions:" + open(option("--append-system-prompt")).read())
+for line in sys.stdin:
+    command = json.loads(line)
+    kind = command["type"]
+    if kind == "extension_ui_response":
+        with came:
+            answers[command["id"]] = command
+            came.notify_all()
+    elif kind == "get_state":
+        if broken() == "bad-json":
+            print("pi: warning, not a record", flush=True)
+        respond(command, {"sessionId": session, "isStreaming": False})
+    elif kind == "get_entries":
+        entries, last = [], None
+        for turn in kept()["turns"]:
+            entries.append({"type": "custom", "customType": "sei.turn", "data": {"id": turn},
+                            "id": "e%d" % len(entries), "parentId": last})
+            last = entries[-1]["id"]
+        # A turn on a branch the user left.
+        entries.append({"type": "custom", "customType": "sei.turn", "data": {"id": "left"},
+                        "id": "side", "parentId": None})
+        respond(command, {"entries": entries, "leafId": last})
+    elif kind == "get_commands":
+        ours = {"name": "sei-gate", "source": "extension", "sourceInfo": {"path": gate}}
+        other = {"name": "mine", "source": "extension", "sourceInfo": {"path": "/x.js"}}
+        listed = {"no-gate": [], "extra-command": [ours, other]}.get(broken(), [ours])
+        respond(command, {"commands": listed})
+    elif kind == "prompt":
+        prompt(command)
+    elif kind == "abort":
+        aborted.set()
+        with came:
+            came.notify_all()
+        respond(command)
+    else:
+        respond(command, {})

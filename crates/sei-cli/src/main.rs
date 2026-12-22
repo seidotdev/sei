@@ -59,7 +59,8 @@ enum Command_ {
         /// Work in this workspace instead of the project's own checkout.
         #[arg(long)]
         workspace: Option<String>,
-        /// What runs the turn: codex or claude.
+        /// What runs the turn: codex, claude or pi. Pi has no sandbox, so it edits workspace files
+        /// but runs no commands, and only while you wait at a terminal.
         #[arg(long, value_name = "NAME", default_value = "codex")]
         harness: String,
         /// Let the harness see this environment variable, such as the credential its own
@@ -341,7 +342,7 @@ fn main() -> ExitCode {
             } => {
                 let params = json!({ "project_id": project, "workspace_id": workspace,
                     "harness": harness, "prompt": prompt, "pass_env": pass_env,
-                    "background": no_wait, "cwd": here().ok(), "verify": verify.command,
+                    "background": no_wait, "interactive": attended(), "cwd": here().ok(), "verify": verify.command,
                     "repair_attempts": verify.repair_attempts });
                 return exec(&home, params).await;
             }
@@ -419,6 +420,15 @@ fn finish(result: Result<(), (u8, String)>) -> ExitCode {
     }
 }
 
+/// Whether a person started this command at a terminal and can see what it does. A harness's
+/// own commands carry its run marker, also when it gives them a terminal.
+pub fn attended() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
+        && std::io::stderr().is_terminal()
+        && std::env::var_os("SEI_CLI_RUN").is_none()
+}
+
 /// A completed turn succeeds only when the check it was asked to pass did pass.
 fn verified(check: &serde_json::Value) -> Result<(), (u8, String)> {
     let status = match check["status"].as_str() {
@@ -454,6 +464,7 @@ fn verified(check: &serde_json::Value) -> Result<(), (u8, String)> {
 fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
     let vendor = match result["harness"].as_str() {
         Some("claude") => "Claude Code",
+        Some("pi") => "Pi",
         _ => "Codex",
     };
     let not_sent = result["outcome"]["not_sent"].as_str().unwrap_or_default();

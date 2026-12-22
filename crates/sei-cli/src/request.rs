@@ -49,7 +49,7 @@ pub struct Request {
     pub project: Option<String>,
     #[arg(long)]
     pub workspace: Option<String>,
-    /// What runs a new Session: codex (the default) or claude.
+    /// What runs a new Session: codex (the default), claude or pi.
     #[arg(long, value_name = "NAME", conflicts_with_all = ["resume", "continue_"])]
     pub harness: Option<String>,
     #[arg(long = "pass-env", value_name = "NAME")]
@@ -153,6 +153,7 @@ pub async fn run(home: &Path, request: Request) -> Result<(), (u8, String)> {
     params["pass_env"] = json!(request.pass_env);
     params["cwd"] = json!(cwd);
     params["background"] = json!(request.background);
+    params["interactive"] = json!(crate::attended());
     params["verify"] = json!(request.verify.command);
     params["repair_attempts"] = json!(request.verify.repair_attempts);
     let key = crate::new_key();

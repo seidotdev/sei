@@ -12,7 +12,7 @@ async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false }
 git-cow = "0.7.1"
 jiff = "1.0.3"
-nix = { version = "0.31", features = ["signal"] }
+nix = { version = "0.31", features = ["dir", "fs", "signal"] }
 sei-claude-agent-sdk = "1.0.0"
 sei-codex-app-server-client = "1.1.0"
 sei-link = { path = "../sei-link" }
@@ -26,7 +26,7 @@ tokio = { version = "1", features = ["macros", "process", "sync", "time", "rt", 
 
 [dev-dependencies]
 sei-types = { path = "../sei-types" }
-nix = { version = "0.31", features = ["signal"] }
+nix = { version = "0.31", features = ["dir", "fs", "signal"] }
 serde_json.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }

@@ -4,6 +4,8 @@ mod capture;
 mod claude;
 mod codex;
 pub mod installer;
+mod lines;
+mod pi;
 
 use crate::{
     policy::{Access, Decision, Policy},
@@ -120,6 +122,7 @@ pub enum Engine {
     #[default]
     Codex,
     Claude,
+    Pi,
 }
 
 pub struct TurnSpec {
@@ -170,11 +173,13 @@ enum Undelivered {
 enum Session {
     Codex(codex::Session),
     Claude(claude::Session),
+    Pi(pi::Session),
 }
 
 enum Frame {
     Codex(sei_codex_app_server_client::ThreadEnvelope),
     Claude(serde_json::Value),
+    Pi(serde_json::Value),
 }
 
 impl Session {
@@ -182,6 +187,7 @@ impl Session {
         match self {
             Self::Codex(s) => s.thread_id(),
             Self::Claude(s) => s.thread_id(),
+            Self::Pi(s) => s.thread_id(),
         }
     }
 
@@ -190,6 +196,7 @@ impl Session {
         match self {
             Self::Codex(s) => s.send(prompt).await,
             Self::Claude(s) => s.send(prompt).await,
+            Self::Pi(s) => s.send(prompt).await,
         }
     }
 
@@ -198,6 +205,7 @@ impl Session {
         match self {
             Self::Codex(s) => s.next().await.map(Frame::Codex),
             Self::Claude(s) => s.next().await.map(Frame::Claude),
+            Self::Pi(s) => s.next().await.map(Frame::Pi),
         }
     }
 
@@ -211,6 +219,7 @@ impl Session {
         match (self, frame) {
             (Self::Codex(s), Frame::Codex(frame)) => s.observe(frame, capture, outcome),
             (Self::Claude(s), Frame::Claude(frame)) => s.observe(&frame, capture, outcome),
+            (Self::Pi(s), Frame::Pi(frame)) => s.observe(&frame, capture, outcome),
             _ => None,
         }
     }
@@ -220,6 +229,7 @@ impl Session {
         match self {
             Self::Codex(s) => s.interrupt(turn),
             Self::Claude(s) => s.interrupt(),
+            Self::Pi(s) => s.interrupt(),
         }
     }
 
@@ -241,12 +251,17 @@ impl Runtime {
     /// Start the vendor and open its thread. Nothing of the process is left when this fails.
     async fn start(spec: &TurnSpec) -> Result<Self, (NotSent, io::Error)> {
         let approvals = Arc::new(Approvals::new(spec.policy.clone(), spec.cwd.clone()));
-        // Claude Code takes the ID of a new session; Codex gives one.
+        // Claude Code and Pi take the ID of a new session; Codex gives one.
         let thread = spec.resume_thread_id.clone();
         let thread = thread.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let mut setup = None;
         let (args, mut env) = match spec.engine {
             Engine::Codex => (codex::arguments(), Vec::new()),
             Engine::Claude => claude::arguments(spec, &thread),
+            Engine::Pi => {
+                let setup = setup.insert(pi::Setup::new(spec).map_err(unavailable)?);
+                (setup.arguments(&thread), Vec::new())
+            }
         };
         env.extend(spec.env.iter().cloned());
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -264,6 +279,12 @@ impl Runtime {
             Engine::Claude => claude::Session::open(child, spec, thread, approvals.clone())
                 .await
                 .map(|s| (Session::Claude(s), "Claude Code")),
+            Engine::Pi => {
+                let setup = setup.expect("made above");
+                pi::Session::open(child, spec, thread, setup, approvals.clone())
+                    .await
+                    .map(|s| (Session::Pi(s), "Pi"))
+            }
         };
         match opened {
             Ok((session, vendor)) => Ok(Self {
@@ -421,6 +442,12 @@ impl Runtime {
                 // The user asked for this end.
                 Some(TurnEnd::Interrupted) if limit.is_some() => break true,
                 Some(end) => {
+                    // The vendor can be done before its refused request is noticed here.
+                    let requests = approvals.blocked();
+                    if limit.is_none() && !requests.is_empty() {
+                        outcome.end = TurnEnd::Blocked { requests };
+                        break false;
+                    }
                     outcome.end = end;
                     break true;
                 }
@@ -528,6 +555,11 @@ impl Approvals {
 
     fn close(&self) {
         self.state.lock().unwrap().open = false;
+    }
+
+    /// Whether a turn is running that may still be given anything.
+    fn running(&self) -> bool {
+        self.state.lock().unwrap().open
     }
 
     fn blocked(&self) -> Vec<String> {

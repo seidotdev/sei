@@ -3,6 +3,7 @@
 use super::{
     Approvals, Boxed, NotSent, PendingKind, TurnEnd, TurnOutcome, TurnSpec, Undelivered,
     capture::{Capture, Done},
+    lines::{Lines, feed},
     unavailable,
 };
 use crate::policy::Access;
@@ -18,14 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout},
-    sync::mpsc,
-};
-
-/// A longer line ends the connection instead of growing without bound.
-const MAX_LINE: usize = 64 * 1024 * 1024;
+use tokio::{process::Child, sync::mpsc};
 
 /// How Claude Code is started. Only the user's own settings are loaded: a repository's settings
 /// and MCP servers start commands before anything is asked, and nobody approved those. Its
@@ -68,17 +62,8 @@ struct Pipe {
     child: Option<Child>,
     /// Feeds the task that writes stdin, so a write never waits for Claude Code to read.
     input: Option<mpsc::UnboundedSender<Vec<u8>>>,
-    output: Option<BufReader<ChildStdout>>,
-    line: Vec<u8>,
+    output: Option<Lines>,
     frames: Option<mpsc::UnboundedSender<Value>>,
-}
-
-async fn feed(mut stdin: ChildStdin, mut lines: mpsc::UnboundedReceiver<Vec<u8>>) {
-    while let Some(line) = lines.recv().await {
-        if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
-            break;
-        }
-    }
 }
 
 fn broken(what: &str) -> sei_claude_agent_sdk::ClaudeSDKError {
@@ -99,34 +84,9 @@ impl Pipe {
         Ok(Self {
             child: Some(child),
             input: Some(input),
-            output: Some(BufReader::new(stdout)),
-            line: Vec::new(),
+            output: Some(Lines::new(stdout)),
             frames: Some(frames),
         })
-    }
-
-    /// One line, without its end. Cancel safe: what was read stays in `self.line`.
-    async fn line(&mut self) -> io::Result<Option<Vec<u8>>> {
-        let Some(output) = &mut self.output else {
-            return Ok(None);
-        };
-        loop {
-            let chunk = output.fill_buf().await?;
-            if chunk.is_empty() {
-                // A line without its end was cut off, so it is not a frame.
-                return Ok(None);
-            }
-            let end = chunk.iter().position(|b| *b == b'\n');
-            let taken = end.unwrap_or(chunk.len());
-            self.line.extend_from_slice(&chunk[..taken]);
-            output.consume(end.map_or(taken, |end| end + 1));
-            if self.line.len() > MAX_LINE {
-                return Err(io::Error::other("a frame is too long"));
-            }
-            if end.is_some() {
-                return Ok(Some(std::mem::take(&mut self.line)));
-            }
-        }
     }
 }
 
@@ -151,7 +111,10 @@ impl Transport for Pipe {
 
     async fn read(&mut self) -> sei_claude_agent_sdk::Result<Option<Vec<u8>>> {
         loop {
-            let line = match self.line().await {
+            let Some(output) = &mut self.output else {
+                return Ok(None);
+            };
+            let line = match output.next().await {
                 Ok(Some(line)) => line,
                 Ok(None) => {
                     self.frames = None;

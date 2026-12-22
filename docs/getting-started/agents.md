@@ -11,6 +11,8 @@ Sei connects natively to:
 - **Pi**
 - **Any ACP-compatible coding agent** (with automatic capability detection and graceful degradation)
 
+Codex and Claude Code run commands in their own sandboxes. Pi has none, so Sei gives it less: it works only while you wait at a terminal, and it can read and edit files in the workspace but cannot run commands. It does not follow symbolic links, never touches Git's own files, and does not change files that configure agents, editors or hooks, such as `sei.json`, `.claude` or `.vscode`. This limits what Pi offers its model. It is not a sandbox around the Pi program itself, so use it with a Pi you trust.
+
 ## Detecting or Installing Agents
 
 When you first open Sei, the onboarding flow scans your machine for installed coding CLIs and lets you install missing ones into their standard locations.
@@ -35,7 +37,7 @@ Sei reads quota status only from real responses and from sources you authorize. 
 
 ## Repository Instructions & Git Identity
 
-- **Local overrides**: Besides the shared instruction files in a repository, Sei reads a gitignored `AGENTS.local.md` in the project's root for your personal additions, up to 64 KiB. They are added after your own Codex or Claude Code instructions and never replace them, and they also reach managed worktrees, where nothing is written. A file that links outside the project is refused.
+- **Local overrides**: Besides the shared instruction files in a repository, Sei reads a gitignored `AGENTS.local.md` in the project's root for your personal additions, up to 64 KiB. They are added after your own Codex, Claude Code or Pi instructions and never replace them, and they also reach managed worktrees, where nothing is written. A file that links outside the project is refused.
 - **Git identity per connection**: Give each Space or connection its own Git commit author. Sei sets it per run and never edits your `~/.gitconfig`.
 
 ## Using One Set of Credentials Across Multiple Machines

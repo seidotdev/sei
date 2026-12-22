@@ -84,6 +84,7 @@ fn command(dir: &Path, mode: &str, args: &[&str]) -> Command {
             "SEI_CLAUDE_BIN",
             fake_codex().with_file_name("fake-claude.py"),
         )
+        .env("SEI_PI_BIN", fake_codex().with_file_name("fake-pi.py"))
         .env("FAKE_CODEX", mode)
         // Set by the runner of these tests; a job of its own must be isolated.
         .env_remove("CI")
@@ -2321,4 +2322,70 @@ fn a_finished_turn_is_searchable_at_once_and_a_bots_mirror_is_written_by_the_dae
             fs::read_to_string(day.unwrap().path()).is_ok_and(|text| text.contains("good morning"))
         })
     });
+}
+
+/// Run `sei` at a terminal of its own; returns its exit code and everything shown there.
+fn at_terminal(mut command: Command) -> (i32, String) {
+    let spawn = "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))";
+    let mut python = Command::new("python3");
+    python.args(["-c", spawn]).arg(command.get_program());
+    python.args(command.get_args()).stdin(Stdio::null());
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => python.env(key, value),
+            None => python.env_remove(key),
+        };
+    }
+    command = python;
+    let out = command.output().unwrap();
+    let shown = String::from_utf8_lossy(&out.stdout).into_owned();
+    (out.status.code().unwrap(), shown)
+}
+
+#[test]
+fn pi_edits_files_for_someone_at_a_terminal_and_runs_for_nobody_else() {
+    let (dir, repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_TURNS_LOG"]);
+    let log = dir.path().join("log");
+    let run = |args: &[&str], prompt: &str| {
+        let mut all = args.to_vec();
+        all.extend(["--pass-env", "FAKE_TURNS_LOG", prompt]);
+        let mut command = command(dir.path(), "", &all);
+        command.env("FAKE_TURNS_LOG", &log);
+        command
+    };
+    let exec = ["exec", "--project", &project, "--harness", "pi"];
+    let write = r#"fake:files [["sei_write", {"path": "made.txt", "content": "by pi"}]]"#;
+    let refused = |mut command: Command| {
+        let out = command.output().unwrap();
+        let told = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(3), "{told}");
+        assert!(told.contains("no sandbox"), "{told}");
+    };
+    // A script, a harness's own command that was given a terminal, and background work.
+    refused(run(&exec, write));
+    let mut nested = run(&exec, write);
+    nested.env("SEI_CLI_RUN", "run-1");
+    assert_eq!(at_terminal(nested).0, 3);
+    let background = ["--bg", "--project", &project, "--harness", "pi"];
+    assert_eq!(at_terminal(run(&background, write)).0, 3);
+    assert!(!log.with_extension("sent").exists(), "Pi was started");
+
+    let (code, shown) = at_terminal(run(&exec, write));
+    assert_eq!(code, 0, "{shown}");
+    assert_eq!(fs::read_to_string(repo.join("made.txt")).unwrap(), "by pi");
+    let from = shown.find("agt_").unwrap();
+    let session = &shown[from..from + 30];
+
+    // The same rule for going on, whoever started the Session.
+    refused(run(&["resume", session], "more"));
+    let (code, shown) = at_terminal(run(&["resume", session], "more"));
+    assert_eq!(code, 0, "{shown}");
+    let shell = r#"fake:files [["bash", {"command": "touch ran.txt"}]]"#;
+    let (code, shown) = at_terminal(run(&["resume", session], shell));
+    assert_eq!(code, 3, "{shown}");
+    assert!(shown.contains("Pi asked for something not authorized"));
+    assert!(!repo.join("ran.txt").exists());
+    let all = fs::read_to_string(log.with_extension("sent")).unwrap();
+    assert_eq!(all.lines().filter(|line| *line == "start").count(), 3);
 }

@@ -26,8 +26,8 @@ pub struct Harness {
     package: &'static str,
     /// Asks whether an account is signed in, by exit code, without changing anything.
     account: Option<&'static [&'static str]>,
-    /// The oldest version a driver here works with. `None`: no driver yet.
-    minimum: Option<&'static str>,
+    /// The oldest version a driver here works with.
+    minimum: &'static str,
 }
 
 pub const NATIVE: [Harness; 3] = [
@@ -38,7 +38,7 @@ pub const NATIVE: [Harness; 3] = [
         package: "@anthropic-ai/claude-code",
         account: Some(&["auth", "status"]),
         // The version whose frames the driver was checked against.
-        minimum: Some("2.1.354"),
+        minimum: "2.1.354",
     },
     Harness {
         name: "codex",
@@ -47,7 +47,7 @@ pub const NATIVE: [Harness; 3] = [
         package: "@openai/codex",
         account: Some(&["login", "status"]),
         // What the client library was tested against; older servers may lack methods it calls.
-        minimum: Some(sei_codex_app_server_client::TESTED_CODEX_CLI_VERSION),
+        minimum: sei_codex_app_server_client::TESTED_CODEX_CLI_VERSION,
     },
     Harness {
         name: "pi",
@@ -55,7 +55,9 @@ pub const NATIVE: [Harness; 3] = [
         installer: "https://pi.dev/install.sh",
         package: "@earendil-works/pi-coding-agent",
         account: None,
-        minimum: None,
+        // The version whose frames, and whose handling of the file gate, the driver was checked
+        // against.
+        minimum: "1.5.0",
     },
 ];
 
@@ -155,9 +157,7 @@ impl Harness {
     /// Why a CLI reporting `version` cannot be given work, if it cannot. A pre-release of the
     /// minimum passes: it is what the minimum was tested with.
     pub fn refuses(&self, version: &str) -> Option<String> {
-        let Some(minimum) = self.minimum else {
-            return Some(format!("Sei cannot run {} yet", self.name));
-        };
+        let minimum = self.minimum;
         (numbers(version) < numbers(minimum)).then(|| {
             format!(
                 "{} {version} is older than {minimum}, the oldest version Sei works with; \
@@ -357,7 +357,7 @@ mod tests {
         assert!(codex.refuses("0.99.0").is_some());
         assert_eq!(codex.refuses("0.179.0-alpha.5.1"), None);
         assert_eq!(codex.refuses("1.0.0"), None);
-        assert!(named("pi").unwrap().refuses("9.9.9").is_some());
+        assert!(named("pi").unwrap().refuses("1.4.9").is_some());
     }
 
     #[test]
