@@ -1,0 +1,49 @@
+//! The link that lets one device pair. Everything in it sits behind the `#`, which browsers never
+//! send to a server.
+use data_encoding::BASE64URL_NOPAD;
+use serde::{Deserialize, Serialize};
+use std::io;
+
+const PREFIX: &str = "https://app.sei.dev/#pair=";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Offer {
+    /// The Space's key. Whoever answers must prove to hold it.
+    pub key: String,
+    pub offer: String,
+    /// Good for one device, once.
+    pub token: String,
+    #[serde(flatten)]
+    pub paths: Paths,
+}
+
+/// Where a Space may be reached.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Paths {
+    /// `ws://` addresses on the local network or a private one.
+    #[serde(default)]
+    pub direct: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<Relay>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Relay {
+    pub url: String,
+    pub route: String,
+}
+
+impl Offer {
+    pub fn link(&self) -> io::Result<String> {
+        Ok(PREFIX.to_owned() + &BASE64URL_NOPAD.encode(&serde_json::to_vec(self)?))
+    }
+
+    pub fn parse(link: &str) -> io::Result<Self> {
+        (link.trim().split_once("#pair="))
+            .and_then(|(_, text)| BASE64URL_NOPAD.decode(text.as_bytes()).ok())
+            .and_then(|json| serde_json::from_slice(&json).ok())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "this is not a pairing link")
+            })
+    }
+}

@@ -1436,7 +1436,7 @@ fn purge(home: &Path, session: &str, event: &str) {
 }
 
 #[test]
-fn a_subscriber_that_falls_behind_is_told_to_resync_and_recovers_every_fact_once() {
+fn a_subscriber_that_falls_behind_loses_no_fact_and_sees_none_twice() {
     let (dir, _repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.path().join("turns.log");
@@ -1495,20 +1495,77 @@ fn a_subscriber_that_falls_behind_is_told_to_resync_and_recovers_every_fact_once
             (result, events)
         })
     };
-    let (result, _) = follow(true);
-    match result {
-        Err(sei_link::local::LinkError::Refused(e)) => {
-            assert_eq!(e.code, sei_types::error::ErrorCode::ResyncRequired)
-        }
-        other => panic!("a lagging subscriber was not told to resync: {other:?}"),
-    }
-    // A fresh snapshot carries every committed fact exactly once.
-    let (result, events) = follow(false);
+    let (result, behind) = follow(true);
     result.unwrap();
-    let unique: std::collections::HashSet<_> = events.iter().collect();
-    assert_eq!(unique.len(), events.len());
+    let unique: std::collections::HashSet<_> = behind.iter().collect();
+    assert_eq!(unique.len(), behind.len());
     // The prompt, 700 calls and results, the message, the vendor's receipt and the settlement.
-    assert_eq!(events.len(), 1 + 1400 + 1 + 2);
+    assert_eq!(behind.len(), 1 + 1400 + 1 + 2);
+    // It saw what somebody sees who asks only now, in the same order.
+    let (result, snapshot) = follow(false);
+    result.unwrap();
+    assert_eq!(behind, snapshot);
+}
+
+#[test]
+fn a_subscriber_that_falls_behind_gets_the_live_text_anew() {
+    use sei_link::live::{Applied, LiveView};
+    let (dir, _repo, project) = space();
+    allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.path().join("turns.log");
+    let _daemon = resident(dir.path(), &log);
+    let args = [&["--bg", "--project", &project][..], &PASS, &["fake:gush"]].concat();
+    let out = sei(dir.path(), "hang", &args);
+    let session = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let home = dir.path().join("space");
+    let (mut view, mut said, mut stalled) = (LiveView::default(), String::new(), false);
+    let (mut anew, mut last) = (0, String::new());
+    runtime.block_on(async {
+        let link = sei_link::local::connect(&home, false, None).await;
+        let mut link = link.unwrap().unwrap();
+        let params = serde_json::json!({ "target": session, "follow": true });
+        let following = link.call_streaming("session.attach", params, None, |topic, data| {
+            if topic == "agent.event" && data["event"]["kind"] == "message.assistant" {
+                last = data["event"]["payload_json"]["text"].to_string();
+            }
+            if topic == "stream.caught_up" && !std::mem::replace(&mut stalled, true) {
+                fs::write(log.with_extension("log.go"), "").unwrap();
+                wait_for("all of it", || log.with_extension("log.sent").exists());
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            if topic != "agent.delta" {
+                return;
+            }
+            let block = data["block"].as_str().unwrap();
+            let revision = data["revision"].as_u64().unwrap();
+            let text = data["text"].as_str().unwrap();
+            let applied = if data["snapshot"] == true {
+                anew += 1;
+                view.snapshot(block, revision, text)
+            } else {
+                let offset = data["offset"].as_u64().unwrap() as usize;
+                view.delta(block, revision, offset, text)
+            };
+            match applied {
+                Applied::Append(more) => said.push_str(&more),
+                Applied::Replace(all) => said = all,
+                Applied::Ignored => {}
+                Applied::Gap => panic!("text is missing"),
+            }
+            if said.ends_with("The end.") {
+                fs::write(log.with_extension("log.seen"), "").unwrap();
+            }
+        });
+        let following = tokio::time::timeout(Duration::from_secs(30), following);
+        following.await.expect("the text never came").unwrap();
+    });
+    assert!(anew > 0, "it never fell behind");
+    assert!(said.starts_with("The start. 0123") && said.len() == 19 + 3_000_000);
+    assert_eq!(last, "\"Never mind.\"");
 }
 
 #[test]
@@ -4256,6 +4313,8 @@ fn offline_export_and_import_native_enforces_loss_manifest_and_no_clobber() {
         kept.matches("\"tool_result\"").count()
     );
     drop(daemon);
+    // The purge paired a device, so the daemon of the next command stays.
+    let _stays = Resident(dir.path().to_owned());
 
     // The format of a version nobody tried is not guessed.
     let newer = dir.path().join("newer-claude");
@@ -4454,3 +4513,6 @@ fn mid_stream_failure_reconciles_effects_before_any_continuation() {
     let (code, _, given) = go_on(dir.path(), &log, &id, "fake:edit three", &[]);
     assert_eq!((code, given.len()), (1, 0), "{given:?}");
 }
+
+#[path = "exec/remote.rs"]
+mod remote;

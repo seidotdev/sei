@@ -1,12 +1,17 @@
 //! One daemon per Space directory: it holds the store's single-writer lock, publishes the
 //! local endpoint and stays up while any keep-alive condition holds.
-use sei_link::{frame, local::PROTOCOL_VERSION, uds};
+use crate::live::News;
+use sei_link::{
+    frame,
+    local::{LinkError, PROTOCOL_VERSION},
+    uds,
+};
 use sei_store::{CheckpointStore, ProjectStore, SessionStore, WorkspaceStore, sqlite::StorePool};
 use sei_types::{
     envelope::{Envelope, Flag, Reply},
     error::{ErrorCode, SeiError},
-    id::{AgentId, HostId, ProjectId, WorkspaceId},
-    schema::CheckoutKind,
+    id::{AgentId, DeviceId, HostId, ProjectId, WorkspaceId},
+    schema::{CheckoutKind, GrantTarget, Permission},
     store::{Choice, ProjectRegistration, SessionDelegation, StoreCaller},
 };
 use serde_json::{Value, json};
@@ -17,10 +22,14 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{net::UnixStream, sync::Notify};
+use tokio::{
+    net::UnixStream,
+    sync::{Notify, broadcast::error::RecvError},
+};
 
 mod branch;
 mod native;
+mod network;
 mod queue;
 
 /// How long a cold-started daemon waits for its launcher's first connection.
@@ -91,6 +100,8 @@ struct Life {
     seen_client: bool,
     /// Turns still running, foreground or background; each keeps the daemon up.
     turns: usize,
+    /// Devices may connect from elsewhere at any time.
+    remote: bool,
     /// Requests being carried out, and those that only watch.
     requests: usize,
     watching: usize,
@@ -103,6 +114,7 @@ impl Life {
             && self.clients == 0
             && self.turns == 0
             && !self.resident
+            && !self.remote
         {
             self.phase = Phase::Stopping;
         }
@@ -149,6 +161,150 @@ struct Shared {
     ambient: std::collections::HashMap<String, String>,
     /// Serializes read-modify-write of the recent-conversation file.
     recent: Mutex<()>,
+    network: network::Network,
+}
+
+/// Who sends a connection's requests.
+#[derive(Clone, Copy)]
+enum Caller {
+    /// Somebody on this machine, by the user ID that the kernel gives.
+    Local(u32),
+    /// A paired device, by the key it proved to hold.
+    Device(DeviceId),
+}
+
+/// What one request works with: everything this daemon has, but the store as its caller may use
+/// it. For a device every read and write made through that checks its access again.
+struct View {
+    shared: Arc<Shared>,
+    store: StorePool,
+    caller: Caller,
+}
+
+impl std::ops::Deref for View {
+    type Target = Arc<Shared>;
+
+    fn deref(&self) -> &Arc<Shared> {
+        &self.shared
+    }
+}
+
+/// What a request is about, for the check whether a device may make it.
+enum About {
+    Space,
+    /// The Session that this parameter names, by its full ID.
+    Session(&'static str),
+    /// The Session that `queue_item_id` waits in.
+    Input,
+    /// Many things, each of which is checked by itself.
+    Each,
+}
+
+/// What a device needs for a method. Everything that is not here can only be done on the Space's
+/// own machine: it uses paths, programs, repository hooks or credentials there, or gives access.
+fn remote_right(method: &str) -> Option<(Permission, About)> {
+    use Permission::*;
+    Some(match method {
+        "session.ping" | "daemon.status" | "provider.list" => (DaemonRead, About::Space),
+        "provider.check_updates" | "provider.install" | "provider.update" => {
+            (DaemonManage, About::Space)
+        }
+        "device.list" | "device.revoke" => (AccessManage, About::Space),
+        "session.list" => (WorkspaceRead, About::Each),
+        "session.attach" | "agent.get" | "agent.queue_list" | "usage.get" => {
+            (WorkspaceRead, About::Session("target"))
+        }
+        "diary.read" | "diary.event_payload" | "diary.event_body" | "diary.search" => {
+            (WorkspaceRead, About::Session("agent_id"))
+        }
+        "agent.send"
+        | "agent.queue_resume"
+        | "agent.switch_provider"
+        | "agent.fork"
+        | "agent.rewind" => (WorkspaceWrite, About::Session("target")),
+        "session.stop" => (WorkspaceWrite, About::Session("session_id")),
+        "agent.queue_recall" | "agent.queue_move" | "agent.steer" => (WorkspaceWrite, About::Input),
+        _ => return None,
+    })
+}
+
+/// Let one request in, with the store as its caller may use it.
+async fn view(
+    shared: &Arc<Shared>,
+    caller: Caller,
+    method: &str,
+    params: &mut Value,
+) -> Result<View, SeiError> {
+    use sei_store::{DeviceStore, QueueStore};
+    let view = |store| View {
+        shared: shared.clone(),
+        store,
+        caller,
+    };
+    let Caller::Device(device) = caller else {
+        return Ok(view(shared.store.clone()));
+    };
+    let forbidden = |message| error(ErrorCode::ScopeForbidden, message);
+    let (permission, about) = remote_right(method).ok_or_else(|| {
+        forbidden("this can only be done on the Space's own machine, not from a paired device")
+    })?;
+    // Neither its folders nor its environment mean anything here.
+    if let Some(params) = params.as_object_mut() {
+        params.remove("cwd");
+        params.remove("interactive");
+    }
+    if params["pass_env"]
+        .as_array()
+        .is_some_and(|names| !names.is_empty())
+        || (method == "agent.fork" && params["code"] == true)
+    {
+        return Err(forbidden(
+            "this uses credentials or folders of the Space's own machine, so it is only done there",
+        ));
+    }
+    let session = |key: &str| {
+        (params[key].as_str().and_then(|id| id.parse().ok()))
+            .map(GrantTarget::Agent)
+            .ok_or_else(|| error(ErrorCode::InvalidParams, "a full Session ID is required"))
+    };
+    let target = match about {
+        About::Each => {
+            // Refuses a device without any access left.
+            shared.store.readable(device, Vec::new()).await?;
+            return Ok(view(shared.store.clone()));
+        }
+        About::Space => GrantTarget::Space(shared.store.space_id().await?),
+        About::Session(key) => session(key)?,
+        About::Input => {
+            let item = (params["queue_item_id"].as_str()).and_then(|id| id.parse().ok());
+            let item =
+                item.ok_or_else(|| error(ErrorCode::InvalidParams, "a queue item ID is required"))?;
+            let found = shared.store.queue_item(item).await;
+            // The same as for one it may not see.
+            let found = found.map_err(|_| forbidden("this device has no access to that input"))?;
+            GrantTarget::Agent(found.session_id)
+        }
+    };
+    let view = view(shared.store.acting(device, permission, target));
+    view.still_allowed().await?;
+    Ok(view)
+}
+
+impl View {
+    /// For what does not go through the store: whether its caller may still have it.
+    async fn still_allowed(&self) -> Result<(), SeiError> {
+        use sei_store::DeviceStore;
+        match self.caller {
+            Caller::Local(_) => Ok(()),
+            Caller::Device(id) => {
+                (self.store.readable(id, Vec::new()).await).map_err(|e| match e.code {
+                    ErrorCode::ScopeForbidden => error(e.code, "this device may not do that here"),
+                    _ => e,
+                })?;
+                Ok(())
+            }
+        }
+    }
 }
 
 impl Shared {
@@ -284,6 +440,8 @@ pub async fn run(
     };
     let idle = secs("SEI_IDLE_UNLOAD_SECS", sei_worker::session::IDLE);
     let window = secs("SEI_ORPHAN_SECS", sei_worker::link::WINDOW);
+    let (admitted, mut devices) = tokio::sync::mpsc::unbounded_channel();
+    let network = network::Network::new(&config, admitted);
     let shared = Arc::new(Shared {
         life: Mutex::new(Life {
             resident: explicit,
@@ -321,7 +479,10 @@ pub async fn run(
         queues: Default::default(),
         ambient,
         recent: Mutex::default(),
+        network,
     });
+    let remote = network::wanted(&shared).await.map_err(DaemonError::Init)?;
+    shared.update(|life| life.remote = remote);
     // Nobody can create a workspace yet, so every directory without a record was left behind.
     if let Err(e) = shared.workspaces.quarantine_orphans().await {
         eprintln!("sei: leftover worktrees were not listed: {}", e.message);
@@ -336,13 +497,19 @@ pub async fn run(
     let grace = tokio::time::sleep(FIRST_CLIENT);
     tokio::pin!(grace);
     let sweeping = tokio::spawn(sweep(shared.clone()));
+    let mut reachable = tokio::spawn(network::run(shared.clone()));
     let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             accepted = uds::accept(&listener) => {
-                if let Ok(Some(stream)) = accepted {
-                    connections.spawn(serve(stream, shared.clone()));
+                if let Ok(Some(stream)) = accepted
+                    && let Ok(peer) = stream.peer_cred()
+                {
+                    connections.spawn(serve(stream, shared.clone(), Caller::Local(peer.uid())));
                 }
+            }
+            Some((stream, device)) = devices.recv() => {
+                connections.spawn(serve(stream, shared.clone(), Caller::Device(device)));
             }
             _ = shared.changed.notified() => {}
             // Once over, it would be ready again on every pass.
@@ -394,6 +561,13 @@ pub async fn run(
     let told = async { while connections.join_next().await.is_some() {} };
     let _ = tokio::time::timeout(Duration::from_secs(1), told).await;
     connections.shutdown().await;
+    // What devices were told last still has to get out.
+    if tokio::time::timeout(Duration::from_secs(1), &mut reachable)
+        .await
+        .is_err()
+    {
+        reachable.abort();
+    }
     if leaving {
         for session in shared.slots.keys() {
             if let Some(mut lease) = shared.slots.try_acquire(&session)
@@ -479,18 +653,16 @@ async fn adopt(shared: &Arc<Shared>, loaded: Loaded, kept: Kept) -> Result<(), S
     Ok(())
 }
 
-async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
-    // Who this is, from the kernel; nothing a client says about itself counts.
-    let Ok(peer) = stream.peer_cred().map(|peer| peer.uid()) else {
-        return;
-    };
+/// Answer one connection. `caller` comes from the kernel or a proven key; nothing a client says
+/// about itself counts.
+async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
     let Ok(Ok(Some(Envelope::Request {
         id, method, params, ..
     }))) = tokio::time::timeout(HELLO, frame::read(&mut stream)).await
     else {
         return;
     };
-    if method == "daemon.yield" {
+    if method == "daemon.yield" && matches!(caller, Caller::Local(_)) {
         yielded(&mut stream, &shared, id, &params).await;
         return;
     }
@@ -503,7 +675,9 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
         .await;
         return;
     }
-    let keep_alive = params["keep_alive"].as_bool().unwrap_or(false);
+    // Being paired keeps the daemon up for a device, whether it is connected or not.
+    let keep_alive =
+        params["keep_alive"].as_bool().unwrap_or(false) && matches!(caller, Caller::Local(_));
     let admitted = {
         let mut life = shared.life.lock().unwrap();
         let open = life.phase < Phase::Closed;
@@ -518,14 +692,23 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
         return;
     }
     let _guard = keep_alive.then(|| Departure(shared.clone()));
-    let ready = json!({
+    let mut ready = json!({
         "protocol_version": PROTOCOL_VERSION,
         "daemon_version": env!("CARGO_PKG_VERSION"),
         "launch_generation": shared.generation,
         "home": shared.home,
         "server_capabilities": [],
     });
-    if reply(&mut stream, id, Ok(ready)).await.is_err() {
+    let ready = match caller {
+        Caller::Local(_) => Ok(ready),
+        Caller::Device(device) => network::greeting(&shared, device).await.map(|more| {
+            for (key, value) in more.as_object().into_iter().flatten() {
+                ready[key] = value.clone();
+            }
+            ready
+        }),
+    };
+    if reply(&mut stream, id, ready).await.is_err() {
         return;
     }
     let mut closing = shared.closing.subscribe();
@@ -542,7 +725,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
         let Ok(Some(Envelope::Request {
             id,
             method,
-            params,
+            mut params,
             idempotency_key,
             ..
         })) = asked
@@ -550,13 +733,20 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
             return;
         };
         // Watching changes nothing, so it holds nothing up.
-        let watching = method == "session.attach" || params["wait"] == true;
-        let mut request = match admit(&shared, &method) {
-            Ok(mut request) => {
+        let watching = matches!(method.as_str(), "session.attach" | "diary.event_body")
+            || params["wait"] == true;
+        let admitted = match admit(&shared, &method) {
+            Ok(request) => {
+                (view(&shared, caller, &method, &mut params).await).map(|v| (request, v))
+            }
+            Err(e) => Err(e),
+        };
+        let (mut request, view) = match admitted {
+            Ok((mut request, view)) => {
                 if watching {
                     request.watch();
                 }
-                request
+                (request, view)
             }
             Err(e) => {
                 if reply(&mut stream, id, Err(e)).await.is_err() {
@@ -579,9 +769,10 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
                 )
                 .await,
             ),
-            "session.attach" => Some(attach(&mut stream, &shared, id.clone(), &params).await),
+            "session.attach" => Some(attach(&mut stream, &view, id.clone(), &params).await),
+            "diary.event_body" => Some(body(&mut stream, &view, id.clone(), &params).await),
             "agent.queue_list" if params["wait"] == true => {
-                Some(queue::wait(&mut stream, &shared, id.clone(), &params).await)
+                Some(queue::wait(&mut stream, &view, id.clone(), &params).await)
             }
             _ => None,
         };
@@ -590,7 +781,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>) {
             Some(false) => return,
             None => {}
         }
-        let result = handle(&shared, &method, &params, idempotency_key, peer).await;
+        let result = handle(&view, &method, &params, idempotency_key).await;
         let stop = method == "daemon.stop" && result.is_ok();
         if reply(&mut stream, id, result).await.is_err() {
             return;
@@ -824,7 +1015,13 @@ async fn exec_turn(
             }
         }
     };
-    let (mut frames, _) = turn.subscribe();
+    // What it hears of starts here: its own prompt is stored already.
+    let session = turn.session;
+    let mut last = match shared.store.stream_head(session).await {
+        Ok(head) => Some((head.head_segment_id, head.stream_seq)),
+        Err(e) => return reply(stream, id, Err(e)).await.is_ok(),
+    };
+    let (mut news, _) = turn.subscribe();
     if let Some(launch) = launch {
         start_turn(shared, launch, turn.clone());
     }
@@ -836,34 +1033,37 @@ async fn exec_turn(
     let mut done = turn.done.subscribe();
     let (read, mut write) = stream.split();
     loop {
-        tokio::select! {
+        let told = tokio::select! {
             biased;
-            frame = frames.recv() => match frame {
-                Ok(frame) if frame.topic == crate::live::COMMITTED => {}
-                Ok(frame) => {
-                    if write_frame(&mut write, &id, frame).await.is_err() {
-                        let _ = turn.cancel.send(true);
-                        return false;
-                    }
-                }
-                // The result still arrives; only live text was dropped.
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
-            },
+            told = news.recv() => told,
             () = async { let _ = done.wait_for(Option::is_some).await; } => break,
             () = closed(&read) => {
                 let _ = turn.cancel.send(true);
                 return false;
             }
-        }
-    }
-    // Frames published before the result keep their order.
-    while let Ok(frame) = frames.try_recv() {
-        if frame.topic != crate::live::COMMITTED
-            && write_frame(&mut write, &id, frame).await.is_err()
-        {
+        };
+        let sent = match told {
+            Ok(News::Text(data)) => write_frame(&mut write, &id, crate::live::text(data)).await,
+            // Only live text was missed.
+            Ok(News::Committed) | Err(RecvError::Lagged(_)) => {
+                match history(&mut write, &shared.store, &id, session, last, false).await {
+                    Ok(new) => {
+                        last = new.map(|c| (c.segment, c.seq)).or(last);
+                        Ok(())
+                    }
+                    Err(e) => Err(io::Error::other(e)),
+                }
+            }
+            Err(RecvError::Closed) => break,
+        };
+        if sent.is_err() {
+            let _ = turn.cancel.send(true);
             return false;
         }
+    }
+    // The rest, up to how it was settled.
+    if (history(&mut write, &shared.store, &id, session, last, false).await).is_err() {
+        return false;
     }
     let settled = turn.done.borrow().clone().expect("settled");
     let result = settled.map(|settled| {
@@ -983,7 +1183,7 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
                 break outcome;
             }
         }
-        turn.committed();
+        turn.committed([]);
     };
     drop(hold);
     let parked = matches!(&outcome, Err(e) if e.code == ErrorCode::DaemonShuttingDown);
@@ -1376,18 +1576,23 @@ impl Drop for Departure {
 }
 
 async fn handle(
-    shared: &Arc<Shared>,
+    shared: &View,
     method: &str,
     params: &Value,
     key: Option<String>,
-    peer: u32,
 ) -> Result<Value, SeiError> {
     // Explicit start and stop apply only to the launch the caller observed.
     let current = || params["generation"].as_str() == Some(shared.generation.as_str());
     match method {
         "session.ping" => Ok(json!({})),
         "session.list" => {
-            let sessions = shared.store.list_sessions().await?;
+            let mut sessions = shared.store.list_sessions().await?;
+            if let Caller::Device(device) = shared.caller {
+                use sei_store::DeviceStore;
+                let ids = sessions.iter().map(|s| s.session_id).collect();
+                let readable = shared.store.readable(device, ids).await?;
+                sessions.retain(|s| readable.contains(&s.session_id));
+            }
             let live = shared.live.lock().unwrap();
             Ok(json!(
                 sessions
@@ -1467,7 +1672,7 @@ async fn handle(
             }
             Ok(found)
         }
-        "agent.send" => queue::send(shared, params, key, peer).await,
+        "agent.send" => queue::send(shared, params, key).await,
         "agent.queue_list" => queue::list(shared, params).await,
         "agent.queue_recall" => queue::recall(shared, params).await,
         "agent.queue_move" => queue::reorder(shared, params).await,
@@ -1536,6 +1741,9 @@ async fn handle(
             let outcome = settled.map(|settled| settled["outcome"].clone());
             Ok(json!({ "session_id": session, "stopped": true, "outcome": outcome }))
         }
+        "device.pair_create" => network::invite(shared, params).await,
+        "device.list" => network::list(shared).await,
+        "device.revoke" => network::revoke(shared, params).await,
         "session.recent" => {
             let cwd = params["cwd"]
                 .as_str()
@@ -1546,7 +1754,8 @@ async fn handle(
             let life = shared.life.lock().unwrap();
             Ok(
                 json!({ "launch_generation": shared.generation, "resident": life.resident, "clients": life.clients,
-                        "offline": shared.providers.offline(), "draining": life.phase == Phase::Draining }),
+                        "remote": life.remote, "offline": shared.providers.offline(),
+                        "draining": life.phase == Phase::Draining }),
             )
         }
         "daemon.start" if current() => {
@@ -1874,8 +2083,8 @@ async fn prepare(
     harness: &str,
     params: &Value,
 ) -> Result<(std::path::PathBuf, Option<String>), SeiError> {
-    // shortcut: whether someone is at a terminal is the local client's word, and every local
-    // client is this user. Take it from the authenticated session once remote clients exist.
+    // Whether someone is at a terminal is the local client's word, and every local client is this
+    // user. A device's request never gets here saying so.
     let attended = params["interactive"] == true && params["background"] != true;
     if harness == "pi" && !attended {
         return Err(error(
@@ -2123,7 +2332,7 @@ fn asked(
 
 /// Choose what the Session's next inputs run on. A harness that could not run now changes
 /// nothing. The conversation moves with the next input, not before.
-async fn switch(shared: &Shared, params: &Value, key: Option<String>) -> Result<Value, SeiError> {
+async fn switch(shared: &View, params: &Value, key: Option<String>) -> Result<Value, SeiError> {
     let invalid = |message| error(ErrorCode::InvalidParams, message);
     let key = key.ok_or_else(|| invalid("agent.switch_provider needs an idempotency key"))?;
     let summary = resolve(shared, params["target"].as_str().unwrap_or_default()).await?;
@@ -2242,7 +2451,7 @@ fn recent(shared: &Shared, cwd: &str) -> Option<String> {
 
 /// Stream a Session's history after `cursor`; with `follow`, then its live turn until it
 /// settles. Leaving never stops the turn.
-async fn attach(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, params: &Value) -> bool {
+async fn attach(stream: &mut UnixStream, shared: &View, id: String, params: &Value) -> bool {
     let summary = match resolve(shared, params["target"].as_str().unwrap_or_default()).await {
         Ok(summary) => summary,
         Err(e) => return reply(stream, id, Err(e)).await.is_ok(),
@@ -2255,10 +2464,10 @@ async fn attach(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, param
     // Subscribe before reading history: whatever commits meanwhile arrives on both and the
     // durable position drops the repeat.
     let turn = shared.live.lock().unwrap().get(&session).cloned();
-    let (mut frames, open, mut done) = match &turn {
+    let (mut news, open, mut done) = match &turn {
         Some(turn) if follow => {
-            let (frames, open) = turn.subscribe();
-            (Some(frames), open, Some(turn.done.subscribe()))
+            let (news, open) = turn.subscribe();
+            (Some(news), open, Some(turn.done.subscribe()))
         }
         _ => (None, Vec::new(), None),
     };
@@ -2270,8 +2479,11 @@ async fn attach(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, param
         None => None,
     };
     let (read, mut write) = stream.split();
-    let mut last = match history(&mut write, shared, &id, session, after).await {
-        Ok(last) => last,
+    // A device far away gets what is large only when it asks for it.
+    let bounded = matches!(shared.caller, Caller::Device(_));
+    let from = after.as_ref().map(|c| (c.segment, c.seq));
+    let mut last = match history(&mut write, &shared.store, &id, session, from, bounded).await {
+        Ok(new) => new.or(after),
         Err(e) => return reply(&mut write, id, Err(e)).await.is_ok(),
     };
     if caught_up(&mut write, &id, session, last.as_ref())
@@ -2280,54 +2492,50 @@ async fn attach(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, param
     {
         return false;
     }
-    for block in open {
-        let frame = crate::live::Frame {
-            topic: "agent.delta",
-            position: sei_types::envelope::Position::Live {
-                ephemeral: sei_types::envelope::Flag,
-            },
-            data: block,
-        };
-        if write_frame(&mut write, &id, frame).await.is_err() {
-            return false;
-        }
+    if texts(&mut write, &id, open).await.is_err() {
+        return false;
     }
-    if let (Some(frames), Some(done)) = (frames.as_mut(), done.as_mut()) {
+    if let (Some(turn), Some(news), Some(done)) = (&turn, news.as_mut(), done.as_mut()) {
         loop {
-            let frame = tokio::select! {
+            let told = tokio::select! {
                 biased;
-                frame = frames.recv() => frame,
+                told = news.recv() => told,
                 () = async { let _ = done.wait_for(Option::is_some).await; } => break,
                 () = closed(&read) => return false,
             };
-            match frame {
-                Ok(frame) if frame.topic == crate::live::COMMITTED => {
-                    last = match history(&mut write, shared, &id, session, last).await {
-                        Ok(last) => last,
-                        Err(e) => return reply(&mut write, id, Err(e)).await.is_ok(),
-                    };
-                }
-                Ok(frame) => {
-                    if forward(&mut write, &id, frame, &mut last).await.is_err() {
+            // Live text does not come from the store.
+            if let Err(e) = shared.still_allowed().await {
+                return reply(&mut write, id, Err(e)).await.is_ok();
+            }
+            let open = match told {
+                Ok(News::Text(data)) => {
+                    if texts(&mut write, &id, vec![data]).await.is_err() {
                         return false;
                     }
+                    continue;
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    let e = error(
-                        ErrorCode::ResyncRequired,
-                        "this client fell behind; subscribe again from its last cursor",
-                    );
-                    return reply(&mut write, id, Err(e)).await.is_ok();
+                Ok(News::Committed) => Vec::new(),
+                // It fell behind, which costs it nothing but live text: that of the blocks still
+                // open comes anew, after the facts that replace the others.
+                Err(RecvError::Lagged(_)) => {
+                    let open;
+                    (*news, open) = turn.subscribe();
+                    open
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Err(RecvError::Closed) => break,
+            };
+            let from = last.as_ref().map(|c| (c.segment, c.seq));
+            match history(&mut write, &shared.store, &id, session, from, bounded).await {
+                Ok(new) => last = new.or(last),
+                Err(e) => return reply(&mut write, id, Err(e)).await.is_ok(),
+            }
+            if texts(&mut write, &id, open).await.is_err() {
+                return false;
             }
         }
-        while let Ok(frame) = frames.try_recv() {
-            // The history read below covers this marker's facts and everything after them.
-            if frame.topic == crate::live::COMMITTED {
-                break;
-            }
-            if forward(&mut write, &id, frame, &mut last).await.is_err() {
+        // Text after a commit belongs behind its facts, which the history read below has.
+        while let Ok(News::Text(data)) = news.try_recv() {
+            if texts(&mut write, &id, vec![data]).await.is_err() {
                 return false;
             }
         }
@@ -2337,10 +2545,11 @@ async fn attach(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, param
             return reply(&mut write, id, Err(moved_on())).await.is_ok();
         }
         // The host's settlement commits after the Worker's last batch; read it from history.
-        last = match history(&mut write, shared, &id, session, last).await {
-            Ok(last) => last,
+        let from = last.as_ref().map(|c| (c.segment, c.seq));
+        match history(&mut write, &shared.store, &id, session, from, bounded).await {
+            Ok(new) => last = new.or(last),
             Err(e) => return reply(&mut write, id, Err(e)).await.is_ok(),
-        };
+        }
         if caught_up(&mut write, &id, session, last.as_ref())
             .await
             .is_err()
@@ -2357,25 +2566,60 @@ async fn attach(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, param
     reply(&mut write, id, Ok(result)).await.is_ok()
 }
 
-/// Forward a live frame unless history already delivered it.
-async fn forward(
+async fn texts(
     write: &mut (impl tokio::io::AsyncWrite + Unpin),
     id: &str,
-    frame: crate::live::Frame,
-    last: &mut Option<crate::live::Cursor>,
+    texts: Vec<Value>,
 ) -> io::Result<()> {
-    if let sei_types::envelope::Position::Durable { seq, cursor, .. } = &frame.position {
-        let seq = i64::try_from(seq.get()).unwrap_or(i64::MAX);
-        if last.as_ref().is_some_and(|c| seq <= c.seq) {
-            return Ok(());
+    for data in texts {
+        write_frame(write, id, crate::live::text(data)).await?;
+    }
+    Ok(())
+}
+
+/// Send all of one event's text, as large as it is, from `offset` on.
+async fn body(stream: &mut UnixStream, view: &View, id: String, params: &Value) -> bool {
+    let mut closing = view.closing.subscribe();
+    let mut sending = match crate::diary::event_body(&view.store, params).await {
+        Ok(sending) => sending,
+        Err(e) => return reply(stream, id, Err(e)).await.is_ok(),
+    };
+    let promise = crate::live::Frame {
+        topic: "blob.open",
+        position: sei_types::envelope::Position::Live {
+            ephemeral: sei_types::envelope::Flag,
+        },
+        data: json!(sending.promise()),
+    };
+    if write_frame(stream, &id, promise).await.is_err() {
+        return false;
+    }
+    loop {
+        // It may have been erased, or the device revoked, since the last pieces.
+        if let Err(e) = crate::diary::still_there(&view.store, params).await {
+            return reply(stream, id, Err(e)).await.is_ok();
         }
-        if let Some(cursor) = crate::live::Cursor::decode(cursor)
-            && cursor.seq == seq
-        {
-            *last = Some(cursor);
+        let pieces = match sending.window().await {
+            Ok(Some(pieces)) => pieces,
+            Ok(None) => return reply(stream, id, Ok(json!({}))).await.is_ok(),
+            Err(e) => return reply(stream, id, Err(internal(e))).await.is_ok(),
+        };
+        for piece in pieces {
+            if frame::write_body(stream, &piece).await.is_err() {
+                return false;
+            }
+        }
+        if sending.ended() {
+            continue;
+        }
+        let answer = tokio::select! {
+            answer = frame::read_body(stream) => answer,
+            () = async { let _ = closing.wait_for(|c| *c).await; } => return false,
+        };
+        if !matches!(answer, Ok(Some(answer)) if sending.confirmed(&answer)) {
+            return false;
         }
     }
-    write_frame(write, id, frame).await
 }
 
 async fn caught_up(
@@ -2394,32 +2638,32 @@ async fn caught_up(
     write_frame(write, id, frame).await
 }
 
-/// Send the Session's committed history after `after`, one frozen page at a time. Returns
-/// the cursor of the last complete batch sent.
+/// Send the Session's committed history after a position in a segment, one frozen page at a time.
+/// Returns the cursor of the last complete batch sent, if there was any.
 async fn history(
     write: &mut (impl tokio::io::AsyncWrite + Unpin),
-    shared: &Shared,
+    store: &StorePool,
     id: &str,
     session: AgentId,
-    after: Option<crate::live::Cursor>,
+    after: Option<(i64, i64)>,
+    bounded: bool,
 ) -> Result<Option<crate::live::Cursor>, SeiError> {
     use sei_store::TimelineStore;
-    let mut last = after.clone();
-    let view = crate::live::view(&shared.store).await?;
-    for segment in shared.store.segments(session).await? {
+    let mut last = None;
+    let view = crate::live::view(store).await?;
+    for segment in store.segments(session).await? {
         let segment_id = i64::try_from(segment.bounds.segment_id).map_err(internal)?;
         let mut from = 0;
-        if let Some(cursor) = &after {
-            if segment_id < cursor.segment {
+        if let Some((segment, seq)) = after {
+            if segment_id < segment {
                 continue;
             }
-            if segment_id == cursor.segment {
-                from = u64::try_from(cursor.seq).map_err(internal)?;
+            if segment_id == segment {
+                from = u64::try_from(seq).map_err(internal)?;
             }
         }
         loop {
-            let page = shared
-                .store
+            let page = store
                 .read_page(
                     session,
                     &segment,
@@ -2463,17 +2707,14 @@ async fn history(
                         .ok_or_else(|| internal("a batch without its last event"))?,
                     view: view.clone(),
                 };
-                let mut event = crate::live::event_view(
-                    row["id"].as_str().unwrap_or_default(),
-                    &row["kind"],
-                    &row["payload_json"],
-                    seq,
-                    end,
-                    row["turn_id"].as_str(),
-                    row["raw_event_id"].as_str(),
-                );
-                // Unlike the position in its segment, this one names a point across a fork.
-                event["seq"] = row["seq"].clone();
+                let payload = match bounded {
+                    true => crate::diary::bounded(&row["kind"], &row["payload_json"]),
+                    false => row["payload_json"].clone(),
+                };
+                // Unlike the position in its segment, `seq` names a point across a fork.
+                let event = json!({ "id": row["id"], "kind": row["kind"], "payload_json": payload,
+                    "stream_seq": seq, "batch_end_stream_seq": end, "turn_id": row["turn_id"],
+                    "raw_event_id": row["raw_event_id"], "seq": row["seq"] });
                 let frame = crate::live::Frame {
                     topic: "agent.event",
                     position: sei_types::envelope::Position::Durable {

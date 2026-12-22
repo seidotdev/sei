@@ -36,7 +36,7 @@ Your Project Coordinator dispatches an isolated delegated **Session** with a Git
 
 Pair additional devices directly using cryptographic public keys — no cloud account required:
 
-1. On your computer, run `sei pair` (or click **Pair Device** in Settings).
+1. On your computer, run `sei device pair --relay`.
 2. Scan the QR code or paste the one-time pairing link in the Sei app on iOS, Android, or another desktop.
 3. Your devices connect end-to-end encrypted — whether you are on the same Wi-Fi, on Tailscale, or on cellular data through the open-source relay.
 

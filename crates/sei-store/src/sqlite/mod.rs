@@ -2,6 +2,7 @@ mod authorization;
 mod blob_fs;
 mod branch;
 mod cold;
+mod devices;
 mod diary;
 mod dispatch;
 pub use diary::DiaryCursor;

@@ -780,7 +780,7 @@ fn dispatch(tx: &Transaction<'_>, item: QueueItemId) -> Result<Option<(Delegated
 }
 
 impl StorePool {
-    async fn queued<T: Send + 'static>(
+    pub(super) async fn queued<T: Send + 'static>(
         &self,
         change: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
     ) -> StoreResult<T> {

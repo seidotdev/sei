@@ -21,7 +21,6 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     io,
-    num::NonZeroU64,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -849,7 +848,7 @@ impl<'a> TurnHost<'a> {
 
     /// The host itself wrote about an input: followers read it from history.
     fn told(&self) {
-        self.turn.committed();
+        self.turn.committed([]);
         self.queues.send_replace(());
     }
 
@@ -901,49 +900,13 @@ impl<'a> TurnHost<'a> {
         for fact in facts {
             events.push(new_event(self.session, fact, &self.uploaded)?);
         }
-        let view = crate::live::view(self.store).await?;
         let receipt = self
             .store
             .append_turn(self.session.physical_session_id, expected, events)
             .await?;
-        // Only committed facts reach subscribers, each with its batch's cursor.
-        let end = expected.stream_seq + facts.len() as i64;
-        let cursor = crate::live::Cursor {
-            session: self.session.session_id,
-            segment: expected.head_segment_id,
-            path_version: expected.path_version,
-            seq: end,
-            event: receipt
-                .appended
-                .last()
-                .copied()
-                .ok_or_else(|| invalid("empty batch"))?,
-            view,
-        }
-        .encode();
-        for (i, fact) in facts.iter().enumerate() {
-            let seq = expected.stream_seq + i as i64 + 1;
-            let position = Position::Durable {
-                ephemeral: Flag,
-                seq: NonZeroU64::new(u64::try_from(seq).unwrap_or(1)).unwrap_or(NonZeroU64::MIN),
-                cursor: cursor.clone(),
-            };
-            let raw = fact["raw_event_id"].as_str();
-            let event = crate::live::event_view(
-                fact["id"].as_str().unwrap_or_default(),
-                &fact["content"]["kind"],
-                &fact["content"]["payload_json"],
-                seq,
-                end,
-                fact["turn_id"].as_str(),
-                raw,
-            );
-            self.turn.event(
-                raw.and_then(sei_link::live::block_of),
-                position,
-                json!({ "session_id": self.session.session_id, "event": event }),
-            );
-        }
+        // Only what is committed ends live text.
+        let ended = (facts.iter()).filter_map(|fact| fact["raw_event_id"].as_str());
+        (self.turn).committed(ended.filter_map(sei_link::live::block_of));
         Ok(json!({ "appended": receipt.appended }))
     }
 }
@@ -1230,7 +1193,9 @@ mod tests {
         let start = pool.stream_head(session.session_id).await.unwrap();
         let head = json!({ "segment_id": start.head_segment_id,
                            "path_version": start.path_version, "expected_end_seq": start.stream_seq });
-        let fact = |id: &str, content: Value| json!({ "id": id, "occurred_at": "2026-12-21T20:00:00Z", "content": content });
+        let now = jiff::Timestamp::now().to_string();
+        let fact =
+            |id: &str, content: Value| json!({ "id": id, "occurred_at": now, "content": content });
         let batch = |facts: Vec<Value>| json!({ "head": head, "facts": facts });
 
         // Settling the turn is the host's: a Worker's claim that it succeeded is refused.
@@ -1287,16 +1252,11 @@ mod tests {
         host.handle("worker.events", batch(vec![cited(sha)]))
             .await
             .unwrap();
-        // Subscribers see the fact only now, at its durable position.
-        let Some(crate::live::Frame {
-            topic,
-            position: Position::Durable { seq, .. },
-            ..
-        }) = frames.try_recv().ok()
-        else {
-            panic!("the committed fact was not forwarded");
-        };
-        assert_eq!((topic, seq.get()), ("agent.event", 2));
+        // Subscribers are told only now, and read it from history.
+        assert!(matches!(
+            frames.try_recv(),
+            Ok(crate::live::News::Committed)
+        ));
         assert_eq!(
             pool.get(&{
                 let mut d = [0u8; 32];

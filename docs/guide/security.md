@@ -7,15 +7,17 @@ Sei is designed so you can delegate real engineering work to AI agents without h
 ## Key Protections
 
 ### 1. Zero-Account Public-Key Security
-Every connection between your devices, remote Workers, and `sei daemon` is authenticated and end-to-end encrypted using **device-local cryptographic public keys**, paired directly via QR code or one-time pairing link (`sei pair`) with zero cloud account required:
+Every connection between your devices, remote Workers, and `sei daemon` is authenticated and end-to-end encrypted using **device-local cryptographic public keys**, paired directly via QR code or one-time pairing link (`sei device pair`) with zero cloud account required:
 
 - **Dedicated keys — your `~/.ssh` keys stay untouched**: Sei generates its own purpose-separated encryption and signing keys and never reads or reuses your personal `~/.ssh` private keys. On desktop, mobile, and Web apps, keys are generated as non-exportable hardware-backed keys in your OS Keychain / Secure Enclave / Android Keystore / WebCrypto. Unattended background `sei daemon` and remote `sei worker` services store dedicated owner-only (`0600`) identity files so headless servers restart cleanly without interactive unlock prompts, while a local Worker on the same machine communicates over an owner-only local socket with no extra keys (co-located same-user interactive processes share the owner's local trust domain; capability isolation and anti-self-approval apply strictly to sandboxed executions and remote Workers).
 - **Works offline and across networks**: Once paired, your devices connect directly over LAN, Tailscale, or the open-source `sei-relay` using their pinned public keys, and you can revoke any individual device immediately:
 
 ```bash
-sei devices list
-sei devices revoke <device-id>
+sei device list
+sei device revoke <device-id>
 ```
+
+- **Give a device less than everything**: `sei device pair --scope <id>,...` limits it to the projects and Sessions you name. Sei checks that again for every read, every change, and when an input that waited is finally sent. Inputs are the limit of this: whoever may send a prompt to a Session can have its coding CLI do what you could do there, because Sessions on your own machine are not sandboxed. Scope keeps a device out of your other Sessions in Sei; it does not confine what a prompt makes the CLI do on that machine.
 
 - **Headless servers, managed from your app**: From a paired app, you can unlock a headless server's secrets vault and approve new devices and Workers remotely. No desktop session is needed on the server. Sei also runs no hardware-fingerprinting probes at startup, so endpoint security tools do not flag it.
 

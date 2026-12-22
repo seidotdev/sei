@@ -1,0 +1,587 @@
+//! How paired devices reach this Space: the listener, the way through a relay, and invitations.
+//! A connection that got through is served like one on the Space's own socket, but as its device.
+use super::*;
+use data_encoding::{BASE64, HEXLOWER};
+use sei_crypto::PublicKey;
+use sei_link::{
+    identity::Host,
+    offer::{Offer, Paths, Relay},
+    remote::{self, Pair, Standing},
+};
+use sei_store::DeviceStore;
+use sei_types::{
+    id::DeviceId,
+    schema::{
+        DeviceGrant, DeviceRole, DeviceTransport, GrantTarget, PairedDevice, PairingMethod,
+        Permission, RevocationReason,
+    },
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+};
+use tokio::{io::AsyncWrite, net::TcpListener, sync::watch, time::Instant};
+
+const PORT: u16 = 7345;
+const PUBLIC_RELAY: &str = "wss://relay.sei.dev";
+const OFFER_LIFE: Duration = Duration::from_secs(5 * 60);
+/// Wrong tokens an invitation outlives.
+const TRIES: u8 = 5;
+const OFFERS: usize = 16;
+/// Connections that have not proved who they are.
+const UNKNOWN: usize = 64;
+/// Whether the Owner switched the relay on. Never what is in it, only that.
+const RELAY_ON: &str = "relay-on";
+
+/// An invitation that nobody has used yet.
+struct Open {
+    token: [u8; 32],
+    until: Instant,
+    failures: u8,
+    label: Option<String>,
+    grants: Vec<DeviceGrant>,
+}
+
+pub(super) struct Network {
+    listen: SocketAddr,
+    names: Vec<String>,
+    relay: Option<crate::provider::Relay>,
+    host: tokio::sync::OnceCell<Host>,
+    offers: Mutex<HashMap<String, Open>>,
+    /// Told whenever devices, invitations or the relay switch changed.
+    changed: watch::Sender<()>,
+    /// Where it listens now, or why it does not.
+    bound: watch::Sender<Option<Result<SocketAddr, String>>>,
+    /// Connections for the daemon to serve.
+    pub admitted: tokio::sync::mpsc::UnboundedSender<(UnixStream, DeviceId)>,
+}
+
+impl Network {
+    pub fn new(
+        config: &crate::provider::Config,
+        admitted: tokio::sync::mpsc::UnboundedSender<(UnixStream, DeviceId)>,
+    ) -> Self {
+        Self {
+            listen: (config.listen).unwrap_or((Ipv4Addr::LOCALHOST, PORT).into()),
+            names: config.host_names.clone(),
+            relay: config.relay.clone(),
+            host: Default::default(),
+            offers: Mutex::default(),
+            changed: Default::default(),
+            bound: Default::default(),
+            admitted,
+        }
+    }
+
+    /// The Space's keys. They are made with the first invitation, not before.
+    async fn host(&self, home: &Path) -> io::Result<&Host> {
+        self.host
+            .get_or_try_init(|| async { Host::open(home) })
+            .await
+    }
+
+    fn relay_on(&self, shared: &Shared) -> bool {
+        !shared.providers.offline() && shared.path.join(RELAY_ON).exists()
+    }
+
+    /// Where devices can find this Space now.
+    async fn paths(&self, shared: &Shared) -> io::Result<Paths> {
+        let mut paths = Paths::default();
+        if let Some(Ok(at)) = &*self.bound.borrow() {
+            let every = || {
+                (nix::ifaddrs::getifaddrs().into_iter().flatten())
+                    .filter_map(|found| {
+                        let address = found.address?;
+                        let v4 = address.as_sockaddr_in().map(|a| IpAddr::from(a.ip()));
+                        v4.or_else(|| address.as_sockaddr_in6().map(|a| a.ip().into()))
+                    })
+                    // Without its zone, a link-local address leads nowhere.
+                    .filter(|ip| {
+                        remote::private(*ip)
+                            && !ip.is_loopback()
+                            && !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+                            && (ip.is_ipv4() || at.is_ipv6())
+                    })
+                    .collect()
+            };
+            let ips: Vec<IpAddr> = match at.ip().is_unspecified() {
+                true => every(),
+                false => vec![at.ip()],
+            };
+            let url = |ip| format!("ws://{}", SocketAddr::new(ip, at.port()));
+            paths.direct = ips.into_iter().map(url).collect();
+        }
+        if self.relay_on(shared) {
+            let url = (self.relay.as_ref()).map_or(PUBLIC_RELAY, |relay| {
+                relay.public_endpoint.as_ref().unwrap_or(&relay.endpoint)
+            });
+            paths.relay = Some(Relay {
+                url: url.to_owned(),
+                route: self.host(&shared.path).await?.route(),
+            });
+        }
+        Ok(paths)
+    }
+
+    fn expire(&self) -> Option<Instant> {
+        let mut offers = self.offers.lock().unwrap();
+        offers.retain(|_, offer| offer.until > Instant::now());
+        offers.values().map(|offer| offer.until).min()
+    }
+}
+
+/// Whether anybody may connect from elsewhere: a device that is paired, or one about to be. This
+/// also keeps the daemon up, for a phone that is only out of reach now.
+pub(super) async fn wanted(shared: &Shared) -> Result<bool, SeiError> {
+    let invited = shared.network.expire().is_some();
+    let devices = shared.store.devices().await?;
+    Ok(invited || devices.iter().any(|device| device.revoked_at.is_none()))
+}
+
+/// Keep the Space reachable for as long as that is wanted.
+pub(super) async fn run(shared: Arc<Shared>) {
+    let network = &shared.network;
+    let mut changed = network.changed.subscribe();
+    let mut closing = shared.closing.subscribe();
+    let known = Arc::new(tokio::sync::Semaphore::new(UNKNOWN));
+    // Held by each connection.
+    let busy = Arc::new(());
+    let mut listener: Option<TcpListener> = None;
+    let mut relay: Option<tokio::task::JoinHandle<()>> = None;
+    loop {
+        changed.mark_unchanged();
+        let open = match wanted(&shared).await {
+            Ok(open) => open,
+            Err(e) => {
+                eprintln!("sei: paired devices were not read: {}", e.message);
+                false
+            }
+        };
+        shared.update(|life| life.remote = open);
+        let mut again = network.expire();
+        if !open {
+            listener = None;
+            network.bound.send_replace(None);
+        } else if listener.is_none() {
+            // The daemon before this one may still have it.
+            again = Some(Instant::now() + Duration::from_millis(200));
+            let bound = match network.host(&shared.path).await {
+                Ok(_) => TcpListener::bind(network.listen).await,
+                Err(e) => Err(e),
+            };
+            let bound = bound.and_then(|bound| Ok((bound.local_addr()?, bound)));
+            let told = match bound {
+                Ok((at, bound)) => {
+                    listener = Some(bound);
+                    again = network.expire();
+                    Ok(at)
+                }
+                Err(e) => Err(format!("{} cannot be used: {e}", network.listen)),
+            };
+            if network.bound.borrow().as_ref() != Some(&told) {
+                if let Err(why) = &told {
+                    eprintln!("sei: devices cannot connect directly: {why}");
+                }
+                network.bound.send_replace(Some(told));
+            }
+        }
+        let through = open && network.relay_on(&shared);
+        match (&relay, through) {
+            (None, true) => {
+                relay = Some(tokio::spawn(through_relay(
+                    shared.clone(),
+                    known.clone(),
+                    busy.clone(),
+                )));
+            }
+            (Some(task), false) => {
+                task.abort();
+                relay = None;
+            }
+            _ => {}
+        }
+        loop {
+            tokio::select! {
+                accepted = async { listener.as_ref().expect("checked").accept().await },
+                    if listener.is_some() =>
+                {
+                    let Ok((stream, peer)) = accepted else {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    };
+                    let ip = peer.ip().to_canonical();
+                    let Some(slot) = known.clone().try_acquire_owned().ok()
+                        .filter(|_| remote::private(ip)) else { continue };
+                    let shared = shared.clone();
+                    let busy = busy.clone();
+                    tokio::spawn(async move {
+                        let _busy = busy;
+                        if let Ok(ws) = remote::accept(stream, &shared.network.names).await {
+                            let path = remote::network(ip);
+                            let _ = let_in(&shared, ws, path, slot).await;
+                        }
+                    });
+                }
+                _ = changed.changed() => break,
+                () = async { tokio::time::sleep_until(again.expect("checked")).await },
+                    if again.is_some() => break,
+                () = async { let _ = closing.wait_for(|closing| *closing).await; } => {
+                    drop(listener);
+                    if let Some(relay) = relay {
+                        relay.abort();
+                    }
+                    // Each ends by itself once what it carries has been answered.
+                    while Arc::strong_count(&busy) > 1 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Wait at the relay for devices, and meet each of them there.
+async fn through_relay(shared: Arc<Shared>, known: Arc<tokio::sync::Semaphore>, busy: Arc<()>) {
+    let url = (shared.network.relay.as_ref()).map_or(PUBLIC_RELAY, |relay| &relay.endpoint);
+    let url = url.trim_end_matches('/');
+    let mut wait = Duration::from_millis(250);
+    let mut said = false;
+    loop {
+        let since = Instant::now();
+        let end = at_relay(&shared, url, &known, &busy).await;
+        if since.elapsed() > Duration::from_secs(60) {
+            (wait, said) = (Duration::from_millis(250), false);
+        }
+        if let Err(e) = end
+            && !std::mem::replace(&mut said, true)
+        {
+            eprintln!("sei: the relay at {url} is out of reach, trying again: {e}");
+        }
+        // Not all Spaces at once when a relay comes back.
+        let jitter = sei_crypto::random::<1>().map_or(0, |[byte]| u32::from(byte));
+        tokio::time::sleep(wait + wait * jitter / 512).await;
+        wait = (wait * 2).min(Duration::from_secs(30));
+    }
+}
+
+async fn at_relay(
+    shared: &Arc<Shared>,
+    url: &str,
+    known: &Arc<tokio::sync::Semaphore>,
+    busy: &Arc<()>,
+) -> Result<(), LinkError> {
+    let host = shared.network.host(&shared.path).await?;
+    let mut told = remote::Waiting::at(url, &host.signing).await?;
+    loop {
+        let visit = told.next().await?;
+        let Ok(slot) = known.clone().try_acquire_owned() else {
+            continue;
+        };
+        let (shared, busy) = (shared.clone(), busy.clone());
+        tokio::spawn(async move {
+            let _busy = busy;
+            if let Ok(Ok(ws)) = tokio::time::timeout(remote::HANDSHAKE, visit).await {
+                let _ = let_in(&shared, ws, DeviceTransport::E2eeRelay, slot).await;
+            }
+        });
+    }
+}
+
+/// Find out who connects, and serve a paired device until it leaves or loses its access.
+async fn let_in<S: tokio::io::AsyncRead + AsyncWrite + Unpin>(
+    shared: &Arc<Shared>,
+    ws: remote::Socket<S>,
+    path: DeviceTransport,
+    unknown: tokio::sync::OwnedSemaphorePermit,
+) -> Result<(), LinkError> {
+    let host = shared.network.host(&shared.path).await?;
+    let caller = remote::greet(ws, &host.noise).await?;
+    let key = *caller.peer();
+    let found = device(shared, &key).await?;
+    let id = match found {
+        Some(device) if device.revoked_at.is_some() => {
+            caller.revoked().await;
+            return Ok(());
+        }
+        Some(device) => device.id,
+        None => {
+            let Some(pair) = caller.greeting().pair else {
+                caller.turn_away().await;
+                return Ok(());
+            };
+            // Nothing it said counts until it answers what only it can read.
+            let mut wire = caller.admit(Standing::Pairing).await?;
+            let answer = match enrol(shared, &key, pair, path).await {
+                Ok(id) => json!({ "device_id": id }),
+                Err(e) => json!({ "error": e }),
+            };
+            wire.send(&answer).await?;
+            wire.close().await;
+            return Ok(());
+        }
+    };
+    let wire = caller.admit(Standing::Paired).await?;
+    drop(unknown);
+    // Told of any change from before the check that follows.
+    let changed = shared.network.changed.subscribe();
+    let now = device(shared, &key).await?;
+    if now.is_none_or(|device| device.revoked_at.is_some()) {
+        return Ok(());
+    }
+    shared
+        .store
+        .saw_device(id, path)
+        .await
+        .map_err(LinkError::Refused)?;
+    let (ours, theirs) = UnixStream::pair()?;
+    if shared.network.admitted.send((ours, id)).is_err() {
+        return Ok(());
+    }
+    wire.carry(theirs, revoked(shared, key, changed)).await
+}
+
+async fn device(shared: &Shared, key: &PublicKey) -> Result<Option<PairedDevice>, LinkError> {
+    let found = shared.store.device_by_key(&BASE64.encode(key)).await;
+    found.map_err(LinkError::Refused)
+}
+
+/// Waits until the device has no access any more, and gives what it is told then.
+async fn revoked(shared: &Shared, key: PublicKey, mut changed: watch::Receiver<()>) -> Vec<u8> {
+    loop {
+        let _ = changed.changed().await;
+        if matches!(device(shared, &key).await, Ok(Some(device)) if device.revoked_at.is_none()) {
+            continue;
+        }
+        let error = error(
+            ErrorCode::DeviceRevoked,
+            "this device was revoked; pair it again to use it",
+        );
+        let reply = Reply::Failure { ok: Flag, error };
+        // It names no request: whatever the device still waits for is not answered.
+        let last = Envelope::Response {
+            id: String::new(),
+            reply,
+        };
+        return serde_json::to_vec(&last).unwrap_or_default();
+    }
+}
+
+/// Use an invitation up for the device that holds `key`.
+async fn enrol(
+    shared: &Shared,
+    key: &PublicKey,
+    pair: Pair,
+    path: DeviceTransport,
+) -> Result<DeviceId, SeiError> {
+    let refused = |message| error(ErrorCode::Unauthorized, message);
+    let network = &shared.network;
+    network.expire();
+    let offer = {
+        let mut offers = network.offers.lock().unwrap();
+        let gone = || refused("this invitation was used, withdrawn or is too old; make a new one");
+        let offer = offers.get_mut(&pair.offer).ok_or_else(gone)?;
+        if <[u8; 32]>::from(Sha256::digest(&pair.token)) != offer.token {
+            offer.failures += 1;
+            if offer.failures >= TRIES {
+                offers.remove(&pair.offer);
+            }
+            return Err(refused("that is not this invitation's token"));
+        }
+        // Taken before it is stored, so that two devices cannot both have it.
+        offers.remove(&pair.offer).expect("just found")
+    };
+    let now = jiff::Timestamp::now();
+    let id: DeviceId = (format!("dev_{}", ulid::Ulid::generate()).parse()).map_err(internal)?;
+    let device = PairedDevice {
+        id,
+        host_id: shared.host,
+        member_id: owner(shared).await?,
+        label: offer.label.clone().unwrap_or(pair.label),
+        device_kind: pair.kind,
+        noise_public_key: BASE64.encode(key),
+        signing_public_key: None,
+        role: DeviceRole::Owner,
+        scopes_json: offer.grants.clone(),
+        paired_via: PairingMethod::CliToken,
+        last_transport: Some(path),
+        last_seen_at: Some(now.to_string()),
+        created_at: now.to_string(),
+        revoked_at: None,
+        revoked_reason: None,
+    };
+    if let Err(e) = shared.store.pair_device(device).await {
+        network.offers.lock().unwrap().insert(pair.offer, offer);
+        return Err(e);
+    }
+    network.changed.send_replace(());
+    Ok(id)
+}
+
+/// Every device belongs to the one Owner.
+async fn owner(shared: &Shared) -> Result<String, SeiError> {
+    let devices = shared.store.devices().await?;
+    Ok((devices.into_iter().next()).map_or(LOCAL_OWNER.to_owned(), |device| device.member_id))
+}
+
+/// Invite one device. Only on the Space's own machine: whoever could do this from elsewhere
+/// could give more than it was given.
+pub(super) async fn invite(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let invalid = |message: &str| error(ErrorCode::InvalidParams, message);
+    if params["preset"]
+        .as_str()
+        .is_some_and(|preset| preset != "owner")
+    {
+        return Err(error(
+            ErrorCode::ScopeForbidden,
+            "only your own devices can be paired; use --preset owner",
+        ));
+    }
+    let targets = match &params["scope"] {
+        Value::Null => Vec::new(),
+        scope => (scope.as_array())
+            .and_then(|scope| scope.iter().map(|id| target(id.as_str()?)).collect())
+            .ok_or_else(|| invalid("scope is a list of project and Session IDs"))?,
+    };
+    let grants = grants(shared.store.space_id().await?, targets);
+    shared.store.check_grants(grants.clone()).await?;
+    let network = &shared.network;
+    let host = network.host(&shared.path).await.map_err(internal)?;
+    let marker = shared.path.join(RELAY_ON);
+    if params["relay"] == true {
+        if shared.providers.offline() {
+            return Err(error(
+                ErrorCode::OfflineModeBlocked,
+                "this Space is offline, so it uses no relay",
+            ));
+        }
+        std::fs::write(&marker, []).map_err(internal)?;
+    }
+    let (id, token) = (random()?, random()?);
+    let open = Open {
+        token: Sha256::digest(&token).into(),
+        until: Instant::now() + OFFER_LIFE,
+        failures: 0,
+        label: params["label"].as_str().map(str::to_owned),
+        grants,
+    };
+    {
+        let mut offers = network.offers.lock().unwrap();
+        offers.retain(|_, offer| offer.until > Instant::now());
+        if offers.len() >= OFFERS {
+            return Err(error(
+                ErrorCode::RateLimited,
+                "too many invitations are open; each one ends after 5 minutes",
+            ));
+        }
+        offers.insert(id.clone(), open);
+    }
+    let mut bound = network.bound.subscribe();
+    network.changed.send_replace(());
+    let _ = bound.wait_for(Option::is_some).await;
+    let direct = bound.borrow_and_update().clone().expect("just seen");
+    let paths = network.paths(shared).await.map_err(internal)?;
+    if let (Err(why), None) = (&direct, &paths.relay) {
+        network.offers.lock().unwrap().remove(&id);
+        network.changed.send_replace(());
+        return Err(error(
+            ErrorCode::Conflict,
+            &format!("devices could not connect: {why}. Set another `listen` in config.toml"),
+        ));
+    }
+    let offer = Offer {
+        key: BASE64.encode(&host.noise.public()),
+        offer: id,
+        token,
+        paths: paths.clone(),
+    };
+    Ok(json!({
+        "link": offer.link().map_err(internal)?,
+        "expires_in_secs": OFFER_LIFE.as_secs(),
+        "paths": paths,
+        "direct_error": direct.err(),
+    }))
+}
+
+fn random() -> Result<String, SeiError> {
+    let bytes = sei_crypto::random::<32>().map_err(internal)?;
+    Ok(HEXLOWER.encode(&bytes))
+}
+
+fn target(id: &str) -> Option<GrantTarget> {
+    let project = id.parse().map(GrantTarget::Project).ok();
+    project.or_else(|| id.parse().map(GrantTarget::Agent).ok())
+}
+
+/// What a device may do: everything on the whole Space, except to purge history for good, or
+/// only to work with the projects and Sessions named.
+fn grants(space: sei_types::id::SpaceId, targets: Vec<GrantTarget>) -> Vec<DeviceGrant> {
+    use Permission::*;
+    let (targets, permissions): (_, &[Permission]) = match targets.is_empty() {
+        true => (
+            vec![GrantTarget::Space(space)],
+            &[
+                DaemonRead,
+                DaemonManage,
+                AccessManage,
+                WorkspaceRead,
+                WorkspaceWrite,
+                WorkspaceManage,
+                AutomationManage,
+                GateApprove,
+            ],
+        ),
+        false => (targets, &[WorkspaceRead, WorkspaceWrite, GateApprove]),
+    };
+    let each = |target| {
+        permissions
+            .iter()
+            .map(move |&permission| (permission, target))
+    };
+    (targets.into_iter().flat_map(each))
+        .map(|(permission, target)| DeviceGrant { permission, target })
+        .collect()
+}
+
+pub(super) async fn list(view: &View) -> Result<Value, SeiError> {
+    Ok(json!({ "devices": view.store.devices().await? }))
+}
+
+pub(super) async fn revoke(view: &View, params: &Value) -> Result<Value, SeiError> {
+    let id: DeviceId = (params["device_id"].as_str())
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| error(ErrorCode::InvalidParams, "a full device ID is required"))?;
+    let reason = match &params["reason"] {
+        Value::Null => RevocationReason::ManualRevoke,
+        reason => serde_json::from_value(reason.clone()).map_err(|_| {
+            error(
+                ErrorCode::InvalidParams,
+                "reason is lost_device, manual_revoke or rotated",
+            )
+        })?,
+    };
+    if let Err(e) = view.store.revoke_device(id, reason).await {
+        // Asked again, such as after a lost answer.
+        let devices = view.store.devices().await?;
+        let device = devices.into_iter().find(|device| device.id == id);
+        if device.is_none() {
+            return Err(error(ErrorCode::InvalidParams, "no such device"));
+        }
+        if device.is_some_and(|device| device.revoked_at.is_none()) {
+            return Err(e);
+        }
+    }
+    view.network.changed.send_replace(());
+    // Its inputs that waited are paused now.
+    view.queues.send_replace(());
+    Ok(json!({ "device_id": id, "revoked": true }))
+}
+
+/// What a device learns when it connects.
+pub(super) async fn greeting(shared: &Shared, id: DeviceId) -> Result<Value, SeiError> {
+    let devices = shared.store.devices().await?;
+    let device = devices.into_iter().find(|device| device.id == id);
+    let paths = shared.network.paths(shared).await.map_err(internal)?;
+    Ok(json!({ "device": device, "space_id": shared.store.space_id().await?, "paths": paths }))
+}

@@ -224,6 +224,50 @@ pub(super) fn device_authority<'a>(
     authority(tx, grants)
 }
 
+fn authority_of(tx: &Connection, id: sei_types::id::DeviceId) -> Result<(Authority<'_>, String)> {
+    let member: String = tx
+        .query_row(
+            "SELECT member_id FROM paired_devices WHERE id=?",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(StoreError::Forbidden)?;
+    Ok((device_authority(tx, id, &member)?, member))
+}
+
+/// What a device asked to do, and where.
+#[derive(Clone, Copy)]
+pub(in crate::sqlite) struct Acting {
+    pub device: sei_types::id::DeviceId,
+    pub permission: Permission,
+    pub target: GrantTarget,
+}
+
+impl Acting {
+    pub fn check(&self, db: &Connection) -> Result<()> {
+        (authority_of(db, self.device)?.0).require(self.permission, self.target)
+    }
+}
+
+/// Which of `agents` the device may read now.
+pub(super) fn readable(
+    db: &Connection,
+    device: sei_types::id::DeviceId,
+    agents: Vec<AgentId>,
+) -> Result<Vec<AgentId>> {
+    let (auth, _) = authority_of(db, device)?;
+    let mut found = Vec::new();
+    for agent in agents {
+        match auth.require(Permission::WorkspaceRead, GrantTarget::Agent(agent)) {
+            Ok(()) => found.push(agent),
+            Err(StoreError::Forbidden) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(found)
+}
+
 /// Check that `origin` may give `agent` an input now. Returns the member a device belongs to.
 pub(super) fn input_origin(
     tx: &Transaction<'_>,
@@ -236,16 +280,8 @@ pub(super) fn input_origin(
         InputOrigin::LocalUser(uid) if uid == nix::unistd::geteuid().as_raw() => Ok(None),
         InputOrigin::LocalUser(_) => Err(StoreError::Forbidden),
         InputOrigin::Device(id) => {
-            let member: String = tx
-                .query_row(
-                    "SELECT member_id FROM paired_devices WHERE id=?",
-                    [id.to_string()],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .ok_or(StoreError::Forbidden)?;
-            device_authority(tx, id, &member)?
-                .require(Permission::WorkspaceWrite, GrantTarget::Agent(agent))?;
+            let (auth, member) = authority_of(tx, id)?;
+            auth.require(Permission::WorkspaceWrite, GrantTarget::Agent(agent))?;
             Ok(Some(member))
         }
     }

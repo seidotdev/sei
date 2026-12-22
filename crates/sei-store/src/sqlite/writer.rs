@@ -250,6 +250,47 @@ impl Writer {
     }
 }
 
+/// The writer as one caller may use it.
+#[derive(Clone)]
+pub(super) struct Handle {
+    pub writer: std::sync::Arc<Writer>,
+    /// What a device was let in for. Checked again in every transaction made with this handle.
+    pub acting: Option<super::authorization::Acting>,
+}
+
+impl From<Writer> for Handle {
+    fn from(writer: Writer) -> Self {
+        Self {
+            writer: writer.into(),
+            acting: None,
+        }
+    }
+}
+
+impl std::ops::Deref for Handle {
+    type Target = Writer;
+
+    fn deref(&self) -> &Writer {
+        &self.writer
+    }
+}
+
+impl Handle {
+    pub fn transaction<T: Send + 'static>(
+        &self,
+        stream: Option<sei_types::id::AgentId>,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let Some(acting) = self.acting else {
+            return self.writer.transaction(stream, f);
+        };
+        self.writer.transaction(stream, move |tx| {
+            acting.check(tx)?;
+            f(tx)
+        })
+    }
+}
+
 impl Drop for Writer {
     fn drop(&mut self) {
         drop(self.stop.take());

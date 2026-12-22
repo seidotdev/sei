@@ -1,15 +1,19 @@
 //! Find the local daemon for one Space directory, starting it on demand.
-use crate::{frame, uds};
+use crate::{
+    blob::{self, Taken, Taking},
+    frame, uds,
+};
 use sei_types::{
     envelope::{Envelope, Reply},
     error::{ErrorCode, SeiError},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     os::{
         fd::AsFd,
-        unix::fs::{DirBuilderExt, MetadataExt},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
     process::Child,
@@ -91,6 +95,34 @@ impl Drop for Connection {
 }
 
 impl Connection {
+    fn over(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            next: 0,
+            ready: Value::Null,
+            launched: None,
+            again: None,
+        }
+    }
+
+    async fn hello(&mut self, keep_alive: bool) -> Result<Value, LinkError> {
+        let hello = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "client": { "kind": "cli", "version": env!("CARGO_PKG_VERSION") },
+            "capabilities": [],
+            "keep_alive": keep_alive,
+        });
+        self.exchange("session.hello", hello, None, &mut |_, _| {})
+            .await
+    }
+
+    /// Greet a Space on another machine over `stream`, which leads to it.
+    pub(crate) async fn greet(stream: UnixStream) -> Result<Self, LinkError> {
+        let mut connection = Self::over(stream);
+        connection.ready = connection.hello(false).await?;
+        Ok(connection)
+    }
+
     pub fn generation(&self) -> &str {
         self.ready["launch_generation"].as_str().unwrap_or_default()
     }
@@ -162,6 +194,21 @@ impl Connection {
         idempotency_key: Option<String>,
         on_event: &mut impl FnMut(&str, &Value),
     ) -> Result<Value, LinkError> {
+        let id = self.ask(method, params, idempotency_key).await?;
+        loop {
+            let frame = frame::read(&mut self.stream).await?;
+            if let Some(result) = answer(&id, frame, on_event)? {
+                return Ok(result);
+            }
+        }
+    }
+
+    async fn ask(
+        &mut self,
+        method: &str,
+        params: Value,
+        idempotency_key: Option<String>,
+    ) -> Result<String, LinkError> {
         self.next += 1;
         let id = self.next.to_string();
         let request = Envelope::Request {
@@ -184,33 +231,118 @@ impl Connection {
             }
             _ => LinkError::Io(e),
         })?;
+        Ok(id)
+    }
+
+    /// Get all that one event of a Session says into the file `to`, which appears only once all
+    /// of it arrived and proved to be right. What an earlier try got stays next to it, and this
+    /// one goes on from there.
+    pub async fn fetch(&mut self, agent: &str, event: &str, to: &Path) -> Result<(), LinkError> {
+        let mut part = to.as_os_str().to_owned();
+        part.push(".part");
+        let part = PathBuf::from(part);
+        let mut file = fs::File::options()
+            .read(true)
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&part)?;
+        let mut hash = Sha256::new();
+        let offset = io::copy(&mut file, &mut hash)?;
+        let params = json!({ "agent_id": agent, "event_id": event, "offset": offset });
+        let got = self.take(params, offset, hash, &mut file).await;
+        match &got {
+            Ok(()) => {
+                file.sync_all()?;
+                fs::rename(&part, to)?;
+            }
+            // Going on from what is wrong would never end well.
+            Err(LinkError::Io(e)) if e.kind() == io::ErrorKind::InvalidData => {
+                fs::remove_file(&part)?;
+            }
+            Err(LinkError::Refused(e)) if e.code == ErrorCode::InvalidParams => {
+                fs::remove_file(&part)?;
+            }
+            Err(_) => {}
+        }
+        got
+    }
+
+    async fn take(
+        &mut self,
+        params: Value,
+        offset: u64,
+        hash: Sha256,
+        to: &mut fs::File,
+    ) -> Result<(), LinkError> {
+        let id = self.ask("diary.event_body", params, None).await?;
+        let (mut taking, mut hash, mut whole) = (None, Some(hash), false);
         loop {
-            match frame::read(&mut self.stream).await? {
-                // It names no request: the daemon closes, and read nothing more.
-                Some(Envelope::Response {
-                    id,
-                    reply: Reply::Failure { error, .. },
-                }) if id.is_empty() => return Err(LinkError::Refused(error)),
-                Some(Envelope::Response { id: got, reply }) if got == id => {
-                    return match reply {
-                        Reply::Success { result, .. } => Ok(result),
-                        Reply::Failure { error, .. } => Err(LinkError::Refused(error)),
-                    };
+            let body = frame::read_body(&mut self.stream).await?;
+            if let Some(piece) = body.as_ref().filter(|b| b.first() == Some(&blob::MARK)) {
+                let taking: &mut Taking = taking
+                    .as_mut()
+                    .ok_or(io::ErrorKind::InvalidData)
+                    .map_err(io::Error::from)?;
+                match taking.take(piece, to)? {
+                    Taken::More => {}
+                    Taken::Confirm(confirm) => {
+                        frame::write_body(&mut self.stream, &confirm).await?;
+                    }
+                    Taken::Whole => whole = true,
                 }
-                Some(Envelope::Event {
-                    sub_id,
-                    topic,
-                    data,
-                    ..
-                }) if sub_id == id => on_event(&topic, &data),
-                Some(_) => {}
-                None => {
-                    return Err(LinkError::Unreachable(
-                        "the daemon closed the connection".into(),
-                    ));
+                continue;
+            }
+            let frame = (body.map(|body| serde_json::from_slice(&body)).transpose())
+                .map_err(io::Error::from)?;
+            let mut promise = None;
+            let done = answer(&id, frame, &mut |topic, data| {
+                if topic == "blob.open" {
+                    promise = serde_json::from_value(data.clone()).ok();
                 }
+            })?;
+            if let (Some(promise), Some(hash)) = (promise, hash.take()) {
+                taking = Some(Taking::new(promise, offset, hash)?);
+            }
+            match done {
+                Some(_) if whole => return Ok(()),
+                Some(_) => return Err(io::Error::from(io::ErrorKind::InvalidData).into()),
+                None => {}
             }
         }
+    }
+}
+
+/// What a frame says about request `id`: its result, or nothing yet.
+fn answer(
+    id: &str,
+    frame: Option<Envelope>,
+    on_event: &mut impl FnMut(&str, &Value),
+) -> Result<Option<Value>, LinkError> {
+    match frame {
+        // It names no request: the daemon closes, and read nothing more.
+        Some(Envelope::Response {
+            id,
+            reply: Reply::Failure { error, .. },
+        }) if id.is_empty() => Err(LinkError::Refused(error)),
+        Some(Envelope::Response { id: got, reply }) if got == id => match reply {
+            Reply::Success { result, .. } => Ok(Some(result)),
+            Reply::Failure { error, .. } => Err(LinkError::Refused(error)),
+        },
+        Some(Envelope::Event {
+            sub_id,
+            topic,
+            data,
+            ..
+        }) if sub_id == id => {
+            on_event(&topic, &data);
+            Ok(None)
+        }
+        Some(_) => Ok(None),
+        None => Err(LinkError::Unreachable(
+            "the daemon closed the connection".into(),
+        )),
     }
 }
 
@@ -245,21 +377,8 @@ async fn probe(home: &Path, keep_alive: bool) -> Result<Probe, LinkError> {
         Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(Probe::Leaving),
         Err(e) => return Err(LinkError::Unreachable(e.to_string())),
     };
-    let mut connection = Connection {
-        stream,
-        next: 0,
-        ready: Value::Null,
-        launched: None,
-        again: None,
-    };
-    let hello = json!({
-        "protocol_version": PROTOCOL_VERSION,
-        "client": { "kind": "cli", "version": env!("CARGO_PKG_VERSION") },
-        "capabilities": [],
-        "keep_alive": keep_alive,
-    });
-    let mut quiet = |_: &str, _: &Value| {};
-    let greeted = connection.exchange("session.hello", hello, None, &mut quiet);
+    let mut connection = Connection::over(stream);
+    let greeted = connection.hello(keep_alive);
     match greeted.await {
         Ok(ready) => connection.ready = ready,
         Err(LinkError::Refused(e)) if e.code == ErrorCode::DaemonShuttingDown => {

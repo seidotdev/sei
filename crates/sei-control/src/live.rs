@@ -12,18 +12,37 @@ use std::{
 };
 use tokio::sync::{Notify, broadcast, watch};
 
-/// Frames a slow subscriber may fall behind before it must resynchronize.
-const BACKLOG: usize = 1024;
+/// What a slow subscriber may fall behind, at most 2 MiB. It only ever misses live text, and
+/// gets the text of the open blocks anew.
+const BACKLOG: usize = 512;
+const DELTA: usize = 4096;
+/// Most text of an open block in one frame, which holds more bytes once some are escaped.
+const SNAPSHOT: usize = 256 * 1024;
 
-/// Tells subscribers that the host committed facts they should read from history. Never sent
-/// to a client.
-pub(crate) const COMMITTED: &str = "stream.committed";
-
-#[derive(Clone, Debug)]
 pub(crate) struct Frame {
     pub topic: &'static str,
     pub position: Position,
     pub data: Value,
+}
+
+/// What subscribers are told while a turn runs.
+#[derive(Clone, Debug)]
+pub(crate) enum News {
+    /// Live text, which nobody can ask for again.
+    Text(Value),
+    /// Facts were committed. They are read from history, so that they wait for nobody here.
+    Committed,
+}
+
+/// A frame of live text.
+pub(crate) fn text(data: Value) -> Frame {
+    Frame {
+        topic: "agent.delta",
+        position: Position::Live {
+            ephemeral: sei_types::envelope::Flag,
+        },
+        data,
+    }
 }
 
 pub(crate) struct Turn {
@@ -34,7 +53,7 @@ pub(crate) struct Turn {
     pub foreground: bool,
     /// Set when it cannot go on under another daemon.
     pub pinned: std::sync::atomic::AtomicBool,
-    tx: broadcast::Sender<Frame>,
+    tx: broadcast::Sender<News>,
     /// Open blocks: revision and the redacted text so far.
     blocks: Mutex<HashMap<String, (u64, String)>>,
     /// Tool calls that run now, as the Worker last reported them.
@@ -77,39 +96,38 @@ impl Turn {
             }
             _ => return,
         }
-        let data = json!({ "session_id": self.session, "block": block, "revision": revision,
-            "offset": offset, "text": text });
-        let _ = self.tx.send(Frame {
-            topic: "agent.delta",
-            position: Position::Live {
-                ephemeral: sei_types::envelope::Flag,
-            },
-            data,
-        });
-    }
-
-    /// A committed fact. It ends its block's live text, if it finalizes one.
-    pub(crate) fn event(&self, block: Option<&str>, position: Position, data: Value) {
-        let mut blocks = self.blocks.lock().unwrap();
-        if let Some(block) = block {
-            blocks.remove(block);
+        for data in self.pieces(block, revision, offset, text, DELTA) {
+            let _ = self.tx.send(News::Text(data));
         }
-        let _ = self.tx.send(Frame {
-            topic: "agent.event",
-            position,
-            data,
-        });
     }
 
-    /// The host itself committed facts between two turns of one request.
-    pub(crate) fn committed(&self) {
-        let _ = self.tx.send(Frame {
-            topic: COMMITTED,
-            position: Position::Live {
-                ephemeral: sei_types::envelope::Flag,
-            },
-            data: Value::Null,
-        });
+    fn pieces(
+        &self,
+        block: &str,
+        revision: u64,
+        offset: usize,
+        text: &str,
+        most: usize,
+    ) -> Vec<Value> {
+        let (mut pieces, mut from) = (Vec::new(), 0);
+        while from < text.len() {
+            let to = text.floor_char_boundary(from + most);
+            pieces.push(
+                json!({ "session_id": self.session, "block": block, "revision": revision,
+                "offset": offset + from, "text": text[from..to] }),
+            );
+            from = to;
+        }
+        pieces
+    }
+
+    /// Facts were committed, which end the live text of `blocks`.
+    pub(crate) fn committed<'a>(&self, blocks: impl IntoIterator<Item = &'a str>) {
+        let mut open = self.blocks.lock().unwrap();
+        for block in blocks {
+            open.remove(block);
+        }
+        let _ = self.tx.send(News::Committed);
     }
 
     pub(crate) fn followed(&self) -> bool {
@@ -117,13 +135,16 @@ impl Turn {
     }
 
     /// Subscribe, with the open blocks' text at this point.
-    pub(crate) fn subscribe(&self) -> (broadcast::Receiver<Frame>, Vec<Value>) {
+    pub(crate) fn subscribe(&self) -> (broadcast::Receiver<News>, Vec<Value>) {
         let blocks = self.blocks.lock().unwrap();
         let open = blocks
             .iter()
-            .map(|(block, (revision, text))| {
-                json!({ "session_id": self.session, "block": block, "revision": revision,
-                    "offset": 0, "text": text, "snapshot": true })
+            .flat_map(|(block, (revision, text))| {
+                let mut pieces = self.pieces(block, *revision, 0, text, SNAPSHOT);
+                if let Some(first) = pieces.first_mut() {
+                    first["snapshot"] = json!(true);
+                }
+                pieces
             })
             .collect();
         (self.tx.subscribe(), open)
@@ -180,16 +201,41 @@ impl Cursor {
     }
 }
 
-/// An event as clients see it, whether read from history or committed live.
-pub(crate) fn event_view(
-    id: &str,
-    kind: &Value,
-    payload: &Value,
-    seq: i64,
-    batch_end: i64,
-    turn_id: Option<&str>,
-    raw_event_id: Option<&str>,
-) -> Value {
-    json!({ "id": id, "kind": kind, "payload_json": payload, "stream_seq": seq,
-        "batch_end_stream_seq": batch_end, "turn_id": turn_id, "raw_event_id": raw_event_id })
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sei_link::live::{Applied, LiveView};
+
+    #[test]
+    fn long_live_text_in_pieces_joins_up_again() {
+        let ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let (agent, request) = (format!("agt_{ulid}"), format!("psn_{ulid}"));
+        let turn = Turn::new(agent.parse().unwrap(), request.parse().unwrap(), false);
+        let (mut news, _) = turn.subscribe();
+        let text = "é1".repeat(SNAPSHOT / 2);
+        turn.delta("b", 1, 0, "start ");
+        turn.delta("b", 1, 6, &text);
+        let mut live = Vec::new();
+        while let Ok(News::Text(data)) = news.try_recv() {
+            live.push(data);
+        }
+        for pieces in [live, turn.subscribe().1] {
+            assert!(pieces.len() > 1);
+            let (mut view, mut said) = (LiveView::default(), String::new());
+            for piece in pieces {
+                let text = piece["text"].as_str().unwrap();
+                let applied = if piece["snapshot"] == true {
+                    view.snapshot("b", 1, text)
+                } else {
+                    view.delta("b", 1, piece["offset"].as_u64().unwrap() as usize, text)
+                };
+                match applied {
+                    Applied::Append(more) => said.push_str(&more),
+                    Applied::Replace(all) => said = all,
+                    _ => panic!("the pieces do not fit"),
+                }
+            }
+            assert!(said == format!("start {text}"));
+        }
+    }
 }

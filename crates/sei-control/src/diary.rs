@@ -1,6 +1,7 @@
 //! Reading what a Session said and did. The model's tools, the RPC methods and the CLI all come
 //! through here, so each gets the same and no more than that.
 use crate::daemon::error;
+use sei_link::blob::Sending;
 use sei_store::{BlobStore, TimelineStore, sqlite::StorePool};
 use sei_types::{
     error::{ErrorCode, SeiError},
@@ -8,7 +9,9 @@ use sei_types::{
     store::{DiaryQuery, SliceReader},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::num::NonZeroU32;
+use tokio::io::AsyncRead;
 
 /// Most text of one event a single answer holds.
 const MOST: usize = 16 * 1024;
@@ -121,14 +124,12 @@ pub async fn event_payload(
     params: &Value,
 ) -> Result<Value, SeiError> {
     let source = source(own, params)?;
-    let event: EventId = text(params, "event_id")?
-        .and_then(|id| id.parse().ok())
-        .ok_or_else(|| invalid("event_id is required"))?;
+    let event = event_id(params)?;
     let part = Part::from(params)?;
     let found = json!(store.diary_event(reader, source, event).await?);
     let payload = &found["payload_json"];
-    let whole = match (payload["blob_sha256"].as_str(), found["kind"].as_str()) {
-        (Some(sha), _) => {
+    let whole = match payload["blob_sha256"].as_str() {
+        Some(sha) => {
             let digest =
                 crate::checkpoint::unhex(sha).map_err(|_| invalid("the event is damaged"))?;
             let bytes = (store.get(&digest).await?)
@@ -137,16 +138,7 @@ pub async fn event_payload(
             store.diary_event(reader, source, event).await?;
             String::from_utf8_lossy(&bytes).into_owned()
         }
-        (None, Some("tool.result")) => {
-            let blocks = payload["content_blocks"].as_array().into_iter().flatten();
-            let texts: Vec<_> = blocks.filter_map(|b| b["text"].as_str()).collect();
-            texts.join("\n")
-        }
-        (None, Some("tool.call")) => format!("{:#}", payload["input"]),
-        _ => match payload["text"].as_str() {
-            Some(text) => text.to_owned(),
-            None => format!("{payload:#}"),
-        },
+        None => said(&found["kind"], payload),
     };
     let (text, next, more) = part.of(&whole);
     let mut answer = json!({ "event_id": event, "kind": found["kind"],
@@ -155,6 +147,97 @@ pub async fn event_payload(
         answer["next_offset"] = json!(next);
     }
     Ok(answer)
+}
+
+fn event_id(params: &Value) -> Result<EventId, SeiError> {
+    text(params, "event_id")?
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| invalid("event_id is required"))
+}
+
+/// The text that an event holds itself.
+fn said(kind: &Value, payload: &Value) -> String {
+    match kind.as_str() {
+        Some("tool.result") => {
+            let blocks = payload["content_blocks"].as_array().into_iter().flatten();
+            let texts: Vec<_> = blocks.filter_map(|b| b["text"].as_str()).collect();
+            texts.join("\n")
+        }
+        Some("tool.call") => format!("{:#}", payload["input"]),
+        _ => match payload["text"].as_str() {
+            Some(text) => text.to_owned(),
+            None => format!("{payload:#}"),
+        },
+    }
+}
+
+/// An event's payload for a device far away: of what a tool got or gave only the start, with
+/// what it takes to ask for the rest and to know it.
+pub(crate) fn bounded(kind: &Value, payload: &Value) -> Value {
+    let part = match kind.as_str() {
+        Some("tool.result") => "content_blocks",
+        Some("tool.call") => "input",
+        _ => return payload.clone(),
+    };
+    let text = said(kind, payload);
+    let (byte_length, sha256) = match payload["blob_sha256"].as_str() {
+        Some(sha256) => (payload["byte_length"].clone(), sha256.to_owned()),
+        None if text.len() <= MOST => return payload.clone(),
+        None => {
+            let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(&text));
+            (json!(text.len()), digest)
+        }
+    };
+    let mut less = payload.clone();
+    let fields = less.as_object_mut().expect("a tool's payload has fields");
+    for key in [part, "blob_sha256"] {
+        fields.remove(key);
+    }
+    less["head"] = json!(text[..text.floor_char_boundary(MOST)]);
+    less["byte_length"] = byte_length;
+    less["sha256"] = json!(sha256);
+    less["truncated"] = json!(true);
+    less
+}
+
+/// All that an event says, from `offset` on, as large as it is.
+pub(crate) async fn event_body(
+    store: &StorePool,
+    params: &Value,
+) -> Result<Sending<Box<dyn AsyncRead + Send + Unpin>>, SeiError> {
+    let found = still_there(store, params).await?;
+    let offset = number(params, "offset")?.unwrap_or(0).unsigned_abs();
+    let payload = &found["payload_json"];
+    let (from, byte_length, sha256): (Box<dyn AsyncRead + Send + Unpin>, _, _) =
+        match payload["blob_sha256"].as_str() {
+            Some(sha256) => {
+                let digest = crate::checkpoint::unhex(sha256)
+                    .map_err(|_| invalid("the event is damaged"))?;
+                let (file, length) = (store.open_blob(&digest).await?)
+                    .ok_or_else(|| invalid("the event's full output is gone"))?;
+                let file = tokio::fs::File::from_std(file);
+                (Box::new(file), length, sha256.to_owned())
+            }
+            None => {
+                let text = said(&found["kind"], payload).into_bytes();
+                let sha256 = data_encoding::HEXLOWER.encode(&Sha256::digest(&text));
+                let length = text.len() as u64;
+                (Box::new(std::io::Cursor::new(text)), length, sha256)
+            }
+        };
+    if offset > byte_length {
+        return Err(invalid("offset is behind the end"));
+    }
+    Sending::new(from, byte_length, sha256, offset).map_err(|e| invalid(&e.to_string()))
+}
+
+/// The event that `params` name, as long as it is there and may be read.
+pub(crate) async fn still_there(store: &StorePool, params: &Value) -> Result<Value, SeiError> {
+    let source = source(None, params)?;
+    let event = event_id(params)?;
+    Ok(json!(
+        store.diary_event(SliceReader::Owner, source, event).await?
+    ))
 }
 
 enum Part<'a> {

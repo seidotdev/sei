@@ -1,4 +1,5 @@
 //! The `sei` command.
+mod remote;
 mod request;
 use clap::{Parser, Subcommand};
 use sei_link::local::{self, Connection, LinkError};
@@ -15,6 +16,9 @@ struct Cli {
     /// Space directory. Overrides SEI_HOME; defaults to ~/.sei.
     #[arg(long, global = true, value_name = "PATH")]
     home: Option<PathBuf>,
+    /// Use the Space on another machine that is paired under this name.
+    #[arg(long, global = true, value_name = "NAME")]
+    host: Option<String>,
     /// Print the version and exit.
     #[arg(short = 'v', long)]
     version: bool,
@@ -28,6 +32,21 @@ enum Command_ {
     Daemon {
         #[command(subcommand)]
         action: Daemon,
+    },
+    /// Pair, list and revoke devices that may use this Space from elsewhere.
+    Device {
+        #[command(subcommand)]
+        action: remote::Device,
+    },
+    /// Manage the Spaces on other machines that this one is paired with.
+    Space {
+        #[command(subcommand)]
+        action: remote::Space,
+    },
+    /// Check the ways to a paired Space.
+    Host {
+        #[command(subcommand)]
+        action: remote::Host,
     },
     /// See, install and update the coding CLIs on this machine.
     Provider {
@@ -520,6 +539,7 @@ fn main() -> ExitCode {
             eprintln!("error: no home directory; set SEI_HOME or pass --home");
             return ExitCode::from(2);
         };
+        remote::choose(request.host.clone());
         let runtime = tokio::runtime::Runtime::new().expect("start the async runtime");
         return finish(runtime.block_on(request::run(&home, request)));
     }
@@ -537,6 +557,7 @@ fn main() -> ExitCode {
         eprintln!("error: no command given; see `sei --help`");
         return ExitCode::from(2);
     };
+    remote::choose(cli.host);
     let home = match space_home(cli.home) {
         Some(home) => home,
         None => {
@@ -547,7 +568,21 @@ fn main() -> ExitCode {
     let runtime = tokio::runtime::Runtime::new().expect("start the async runtime");
     let result = runtime.block_on(async {
         let action = match command {
+            Command_::Daemon {
+                action: Daemon::Status,
+            } if remote::chosen().is_some() => {
+                return send(&home, "daemon.status", json!({}), None).await.map_err(fail);
+            }
+            Command_::Daemon { .. } if remote::chosen().is_some() => {
+                return Err((
+                    2,
+                    "a service is started, stopped and upgraded on its own machine".into(),
+                ));
+            }
             Command_::Daemon { action } => action,
+            Command_::Device { action } => return remote::device(&home, action).await.map_err(fail),
+            Command_::Space { action } => return remote::space(&home, action).await.map_err(fail),
+            Command_::Host { action } => return remote::host(&home, action).await.map_err(fail),
             Command_::Provider { action } => return provider(&home, action).await,
             Command_::Project { action } => return project(&home, action).await.map_err(fail),
             Command_::Workspace { action } => return workspace(&home, action).await.map_err(fail),
@@ -630,6 +665,7 @@ fn main() -> ExitCode {
             } => {
                 let request = request::Request {
                     home: None,
+                    host: None,
                     print: true,
                     background: false,
                     continue_: false,
@@ -805,10 +841,7 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
 }
 
 async fn agents(home: &Path, as_json: bool) -> Result<(), (u8, String)> {
-    let mut connection = local::connect(home, true, Some(&launch))
-        .await
-        .map_err(fail)?
-        .expect("started");
+    let mut connection = open(home).await.map_err(fail)?;
     let sessions = connection
         .call("session.list", json!({}))
         .await
@@ -862,10 +895,7 @@ async fn diary(home: &Path, action: Diary) -> Result<(), (u8, String)> {
             ("diary.read", params, json)
         }
     };
-    let mut connection = local::connect(home, true, Some(&launch))
-        .await
-        .map_err(fail)?
-        .expect("started");
+    let mut connection = open(home).await.map_err(fail)?;
     let found = connection.call(method, params).await.map_err(fail)?;
     if json {
         println!("{found}");
@@ -910,10 +940,7 @@ async fn follow(
     positions: bool,
 ) -> Result<(), (u8, String)> {
     let cwd = here().map_err(|e| (1, e.to_string()))?;
-    let mut connection = local::connect(home, true, Some(&launch))
-        .await
-        .map_err(fail)?
-        .expect("started");
+    let mut connection = open(home).await.map_err(fail)?;
     request::follow(&mut connection, target, live, positions, &cwd).await
 }
 
@@ -1414,10 +1441,7 @@ fn waited(item: &serde_json::Value) -> Result<(), (u8, String)> {
 }
 
 async fn stop_session(home: &Path, session_id: &str) -> Result<(), (u8, String)> {
-    let mut connection = local::connect(home, true, Some(&launch))
-        .await
-        .map_err(fail)?
-        .expect("started");
+    let mut connection = open(home).await.map_err(fail)?;
     let result = connection
         .call("session.stop", json!({ "session_id": session_id }))
         .await
@@ -1431,10 +1455,7 @@ async fn exec(home: &Path, params: serde_json::Value) -> Result<(), (u8, String)
     if params["project_id"].is_null() == params["workspace_id"].is_null() {
         return Err((2, "pass exactly one of --project or --workspace".into()));
     }
-    let mut connection = local::connect(home, true, Some(&launch))
-        .await
-        .map_err(fail)?
-        .expect("started");
+    let mut connection = open(home).await.map_err(fail)?;
     if params["background"] == true {
         // Acceptance only; the turn keeps the daemon up and runs on after this exits.
         let accepted = connection
@@ -1693,10 +1714,7 @@ async fn status(home: &Path) -> Result<(), LinkError> {
 
 /// Each harness is reported by itself, and one that fails does not stop the next.
 async fn provider(home: &Path, action: Provider) -> Result<(), (u8, String)> {
-    let mut connection = local::connect(home, true, Some(&launch))
-        .await
-        .map_err(fail)?
-        .expect("started");
+    let mut connection = open(home).await.map_err(fail)?;
     let (method, names) = match action {
         Provider::List { check_updates } => {
             let method = match check_updates {
@@ -1790,9 +1808,19 @@ async fn call(
     params: serde_json::Value,
     key: Option<String>,
 ) -> Result<serde_json::Value, LinkError> {
-    let connection = local::connect(home, true, Some(&launch)).await?;
-    let mut connection = connection.expect("started");
+    let mut connection = open(home).await?;
     connection.call_keyed(method, params, key).await
+}
+
+/// Connect to the chosen Space: the one here, which this may start, or one on another machine.
+async fn open(home: &Path) -> Result<Connection, LinkError> {
+    match remote::chosen() {
+        Some(name) => sei_link::spaces::connect(home, name).await,
+        None => {
+            let connection = local::connect(home, true, Some(&launch)).await?;
+            Ok(connection.expect("started"))
+        }
+    }
 }
 
 fn new_key() -> String {

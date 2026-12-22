@@ -16,7 +16,7 @@ const NO_CODE: &str = "no snapshot holds the code exactly as it was at that poin
                        only the conversation can go back there";
 
 pub(super) async fn fork(
-    shared: &Shared,
+    shared: &View,
     params: &Value,
     key: Option<String>,
 ) -> Result<Value, SeiError> {
@@ -77,7 +77,7 @@ pub(super) async fn fork(
 /// With `preview`, only say what would happen. Otherwise do it, if the Session is still as the
 /// caller saw it.
 pub(super) async fn rewind(
-    shared: &Arc<Shared>,
+    shared: &View,
     params: &Value,
     key: Option<String>,
 ) -> Result<Value, SeiError> {
@@ -127,7 +127,7 @@ pub(super) async fn rewind(
     done
 }
 
-async fn apply(shared: &Shared, request: &mut SessionRewind) -> Result<Value, SeiError> {
+async fn apply(shared: &View, request: &mut SessionRewind) -> Result<Value, SeiError> {
     const RUNNING: &str = "the Session is working; stop it with `sei stop` first, then look again";
     let session = request.session_id;
     if shared.live.lock().unwrap().contains_key(&session) {
@@ -165,6 +165,8 @@ async fn apply(shared: &Shared, request: &mut SessionRewind) -> Result<Value, Se
         unload(shared, loaded).await;
     }
     if let (Some(alone), Some(snapshot)) = (&alone, snapshot) {
+        // Waiting for all that took a while, and files are not in the store.
+        shared.still_allowed().await?;
         // With the conversation it must be this directory or nothing.
         request.code = Some(
             shared

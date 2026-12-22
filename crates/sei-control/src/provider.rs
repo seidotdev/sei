@@ -30,6 +30,22 @@ pub struct Config {
     /// Start a new vendor thread once a turn ends with this many tokens in the model's context,
     /// such as where its price goes up.
     pub context_limit_tokens: Option<u32>,
+    /// Where paired devices can connect. Only this machine itself can unless another of its
+    /// private addresses is named here, or `0.0.0.0` for all of them.
+    pub listen: Option<std::net::SocketAddr>,
+    /// Names, besides plain addresses, by which devices may reach this machine.
+    pub host_names: Vec<String>,
+    pub relay: Option<Relay>,
+}
+
+/// The relay that `sei device pair --relay` uses instead of the public one.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Relay {
+    /// Where this daemon connects to, such as `wss://relay.internal.example.com:8443`.
+    pub endpoint: String,
+    /// Where devices connect to, if that is another address.
+    pub public_endpoint: Option<String>,
 }
 
 impl Config {
@@ -48,6 +64,21 @@ impl Config {
             && jiff::tz::TimeZone::get(zone).is_err()
         {
             return Err(invalid(&format!("time_zone: {zone} is not an IANA zone")));
+        }
+        if let Some(listen) = &config.listen
+            && !listen.ip().is_unspecified()
+            && !sei_link::remote::private(listen.ip())
+        {
+            return Err(invalid(
+                "listen: that address is public; use a private one, and a relay for the rest",
+            ));
+        }
+        for url in (config.relay.iter())
+            .flat_map(|r| std::iter::once(&r.endpoint).chain(&r.public_endpoint))
+        {
+            if !url.starts_with("ws://") && !url.starts_with("wss://") {
+                return Err(invalid("relay: an endpoint starts with wss:// or ws://"));
+            }
         }
         // What a harness puts in front of every conversation would fill less than this.
         if config

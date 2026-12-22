@@ -201,6 +201,24 @@ impl BlobStore for StorePool {
 }
 
 impl StorePool {
+    /// An object to read piece by piece, with its length. Nothing verified it yet: whoever reads
+    /// it compares its digest at the end.
+    pub async fn open_blob(&self, digest: &[u8; 32]) -> StoreResult<Option<(File, u64)>> {
+        self.check_blob_health()?;
+        let home = self.path.with_file_name("");
+        let name = format!("{:x}", sha2::digest::Output::<Sha256>::from(*digest));
+        let opened = blocking::unblock(move || {
+            let file = open_private(&shard(&home, &name, false)?.join(name))?;
+            let length = file.metadata()?.len();
+            Ok::<_, io::Error>((file, length))
+        });
+        match opened.await {
+            Ok(opened) => Ok(Some(opened)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(failed(e)),
+        }
+    }
+
     fn check_blob_health(&self) -> StoreResult<()> {
         self.writer.health.check().map_err(|e| SeiError {
             code: e.code(),

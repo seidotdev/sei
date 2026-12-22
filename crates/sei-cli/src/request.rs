@@ -2,7 +2,7 @@
 use clap::{Parser, ValueEnum};
 use sei_link::{
     live::{Applied, LiveView, block_of},
-    local::{self, Connection, LinkError},
+    local::{Connection, LinkError},
 };
 use serde_json::{Value, json};
 use std::{
@@ -24,6 +24,8 @@ pub enum Format {
 pub struct Request {
     #[arg(long, value_name = "PATH")]
     pub home: Option<PathBuf>,
+    #[arg(long, value_name = "NAME")]
+    pub host: Option<String>,
     /// Wait for the result, print it and exit.
     #[arg(short = 'p', long = "print", conflicts_with = "background")]
     pub print: bool,
@@ -86,7 +88,7 @@ pub fn wanted(args: &[String]) -> bool {
         if word == "--" {
             return false;
         }
-        if word == "--home" {
+        if word == "--home" || word == "--host" {
             words.next();
             continue;
         }
@@ -218,10 +220,7 @@ pub async fn run(home: &Path, request: Request) -> Result<(), (u8, String)> {
 }
 
 async fn connect(home: &Path) -> Result<Connection, (u8, String)> {
-    Ok(local::connect(home, true, Some(&crate::launch))
-        .await
-        .map_err(crate::fail)?
-        .expect("started"))
+    crate::open(home).await.map_err(crate::fail)
 }
 
 async fn turn(

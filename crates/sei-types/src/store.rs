@@ -1123,6 +1123,38 @@ pub trait QueueStore {
     async fn progress(&self, session: AgentId) -> StoreResult<Option<TurnProgress>>;
 }
 
+/// Devices that may reach this Space from elsewhere. Each acts for its Owner, within its grants.
+pub trait DeviceStore {
+    async fn devices(&self) -> StoreResult<Vec<crate::schema::PairedDevice>>;
+    /// Also finds a revoked one: a key that was revoked is never let in again.
+    async fn device_by_key(
+        &self,
+        noise_public_key: &str,
+    ) -> StoreResult<Option<crate::schema::PairedDevice>>;
+    async fn space_id(&self) -> StoreResult<crate::id::SpaceId>;
+    /// Refuses grants on something that does not exist.
+    async fn check_grants(&self, grants: Vec<crate::schema::DeviceGrant>) -> StoreResult<()>;
+    async fn pair_device(&self, device: crate::schema::PairedDevice) -> StoreResult<()>;
+    /// Revoke one device and pause what it sent that still waits. Conflicts when it has no
+    /// access any more.
+    async fn revoke_device(
+        &self,
+        id: crate::id::DeviceId,
+        reason: crate::schema::RevocationReason,
+    ) -> StoreResult<()>;
+    async fn saw_device(
+        &self,
+        id: crate::id::DeviceId,
+        transport: crate::schema::DeviceTransport,
+    ) -> StoreResult<()>;
+    /// Which of `agents` the device may read now.
+    async fn readable(
+        &self,
+        device: crate::id::DeviceId,
+        agents: Vec<AgentId>,
+    ) -> StoreResult<Vec<AgentId>>;
+}
+
 /// Workspaces and the checkouts they use.
 pub trait WorkspaceStore {
     /// The workspace an earlier call with this key created, if any. Different parameters

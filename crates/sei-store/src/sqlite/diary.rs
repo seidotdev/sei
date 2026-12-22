@@ -109,7 +109,7 @@ fn read(
     cursor: Option<DiaryCursor>,
     limit: NonZeroU32,
 ) -> Result<DiaryPage<DiaryCursor>> {
-    let store = Arc::downgrade(&pool.writer);
+    let store = Arc::downgrade(&pool.writer.writer);
     if cursor
         .as_ref()
         .is_some_and(|c| !store.ptr_eq(&c.store) || reader != c.reader || query != c.query)

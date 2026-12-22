@@ -97,10 +97,9 @@ async fn ready(shared: &Shared, session: AgentId, entry: &QueueEntry) -> Result<
 }
 
 pub(super) async fn send(
-    shared: &Arc<Shared>,
+    shared: &View,
     params: &Value,
     key: Option<String>,
-    peer: u32,
 ) -> Result<Value, SeiError> {
     let invalid = |message| error(ErrorCode::InvalidParams, message);
     let key = key.ok_or_else(|| invalid("agent.send needs an idempotency key"))?;
@@ -135,7 +134,10 @@ pub(super) async fn send(
         session_id: session,
         content: stored.clone(),
         pass_env: ready.place.requested,
-        origin: InputOrigin::LocalUser(peer),
+        origin: match shared.caller {
+            Caller::Local(peer) => InputOrigin::LocalUser(peer),
+            Caller::Device(device) => InputOrigin::Device(device),
+        },
         steer: steer && harness == "codex",
         turn,
     };
@@ -165,7 +167,7 @@ pub(super) async fn send(
 }
 
 /// One input by its ID, or everything that waits, runs or needs a review.
-pub(super) async fn list(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+pub(super) async fn list(shared: &View, params: &Value) -> Result<Value, SeiError> {
     let session = session(shared, params).await?;
     if params["queue_item_id"].is_null() {
         return Ok(json!({ "session_id": session, "items": shared.store.queue(session).await? }));
@@ -177,7 +179,7 @@ pub(super) async fn list(shared: &Shared, params: &Value) -> Result<Value, SeiEr
 /// not be idle then. Giving up the wait changes nothing.
 pub(super) async fn wait(
     stream: &mut UnixStream,
-    shared: &Shared,
+    shared: &View,
     id: String,
     params: &Value,
 ) -> bool {
@@ -222,14 +224,14 @@ pub(super) async fn wait(
     reply(&mut write, id, result).await.is_ok()
 }
 
-pub(super) async fn recall(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+pub(super) async fn recall(shared: &View, params: &Value) -> Result<Value, SeiError> {
     let entry = item(shared, params, None).await?;
     let entry = shared.store.recall(entry.queue_item_id).await?;
     shared.queues.send_replace(());
     Ok(json!(entry))
 }
 
-pub(super) async fn reorder(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+pub(super) async fn reorder(shared: &View, params: &Value) -> Result<Value, SeiError> {
     let entry = item(shared, params, None).await?;
     let before = match (&params["before"], params["first"] == true) {
         (Value::Null, false) => None,
@@ -256,7 +258,7 @@ pub(super) async fn reorder(shared: &Shared, params: &Value) -> Result<Value, Se
 }
 
 /// Give an input that still waits to the running turn. If that cannot be done it goes on waiting.
-pub(super) async fn steer(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+pub(super) async fn steer(shared: &View, params: &Value) -> Result<Value, SeiError> {
     let entry = item(shared, params, None).await?;
     let session = resolve(shared, &entry.session_id.to_string()).await?;
     if session.provider != "codex" {
@@ -280,7 +282,7 @@ pub(super) async fn steer(shared: &Shared, params: &Value) -> Result<Value, SeiE
 
 /// Let paused inputs go on, or take them all back with `discard`. `reviewed` names the input
 /// whose outcome was unknown and that the user has checked; nothing goes past it otherwise.
-pub(super) async fn resume(shared: &Arc<Shared>, params: &Value) -> Result<Value, SeiError> {
+pub(super) async fn resume(shared: &View, params: &Value) -> Result<Value, SeiError> {
     let session = session(shared, params).await?;
     if !params["reviewed"].is_null() {
         let found = item(
@@ -342,11 +344,7 @@ fn item_id(id: &Value) -> Result<QueueItemId, SeiError> {
         .ok_or_else(|| error(ErrorCode::InvalidParams, "a full queue item ID is required"))
 }
 
-async fn item(
-    shared: &Shared,
-    params: &Value,
-    of: Option<AgentId>,
-) -> Result<QueueEntry, SeiError> {
+async fn item(shared: &View, params: &Value, of: Option<AgentId>) -> Result<QueueEntry, SeiError> {
     let found = shared
         .store
         .queue_item(item_id(&params["queue_item_id"])?)

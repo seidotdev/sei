@@ -74,6 +74,32 @@ def big():
     send(item("completed", dict(command, aggregatedOutput="z" * 1_500_000, exitCode=0, status="completed")))
     finish("completed")
 
+def gush():
+    # More live text than a subscriber may fall behind, then nothing until somebody has all of it.
+    log = os.environ.get("FAKE_TURNS_LOG", "")
+    def until(what):
+        while not os.path.exists(log + what):
+            time.sleep(0.02)
+    until(".go")
+    for text in ["The start. "] + ["0123456789" * 10_000] * 30 + ["The end."]:
+        send({"method": "item/agentMessage/delta",
+              "params": {"threadId": thread, "turnId": "u1", "itemId": "m1", "delta": text}})
+    open(log + ".sent", "w").close()
+    until(".seen")
+    send({"method": "item/completed", "params": {"threadId": thread, "turnId": "u1",
+          "item": {"type": "agentMessage", "id": "m1", "text": "Never mind."}}})
+    finish("completed")
+
+def sizes():
+    # What fits on a line, what a fact still holds itself, and what is stored apart.
+    item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}}
+    for lines in (10, 9_000, 200_000):
+        command = {"type": "commandExecution", "id": "s%d" % lines, "command": "seq %d" % lines}
+        send(item("started", dict(command, status="inProgress")))
+        output = "".join("%d\n" % n for n in range(lines))
+        send(item("completed", dict(command, aggregatedOutput=output, exitCode=0, status="completed")))
+    finish("completed")
+
 def stream():
     secret = os.environ.get("SYNTH_SECRET", "")
     item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}}
@@ -316,6 +342,10 @@ for line in sys.stdin:
             stream()
         elif mode == "big":
             big()
+        elif mode == "gush":
+            gush()
+        elif mode == "sizes":
+            sizes()
         elif mode == "hang":
             hang()
         elif mode == "flood":

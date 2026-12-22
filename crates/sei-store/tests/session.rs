@@ -794,6 +794,79 @@ mod queue {
     }
 
     #[test]
+    fn a_request_already_let_in_stops_at_its_next_step_once_its_device_is_revoked() {
+        use sei_store::{BranchStore, DeviceStore, TimelineStore};
+        use sei_types::schema::{GrantTarget, PairedDevice, Permission, RevocationReason};
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, first) = open(&dir.path().join("space"));
+        let target = GrantTarget::Agent(first.session_id);
+        let pair = |id: &str, permissions: &[Permission]| {
+            let grants: Vec<_> = (permissions.iter())
+                .map(|permission| json!({ "permission": permission, "target": target }))
+                .collect();
+            let device: PairedDevice = serde_json::from_value(json!({
+                "id": id, "host_id": block_on(pool.init_space()).unwrap().host_id, "member_id": "owner",
+                "label": "d", "device_kind": "cli", "noise_public_key": id, "role": "owner",
+                "scopes_json": grants, "paired_via": "cli_token", "created_at": "now",
+            }))
+            .unwrap();
+            block_on(pool.pair_device(device.clone())).unwrap();
+            device.id
+        };
+        let (read, write) = (Permission::WorkspaceRead, Permission::WorkspaceWrite);
+        let writer = pair("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV", &[read, write]);
+        let reader = pair("dev_01ARZ3NDEKTSV4RRFFQ69G5FAW", &[read]);
+        let waits = block_on(pool.enqueue(&input(&first, "a", "a", InputOrigin::Device(writer))))
+            .unwrap()
+            .queue_item_id;
+        let (reads, writes) = (
+            pool.acting(writer, read, target),
+            pool.acting(writer, write, target),
+        );
+        let all = |pool: &StorePool| {
+            [
+                block_on(pool.segments(first.session_id)).map(drop),
+                block_on(pool.queue(first.session_id)).map(drop),
+                block_on(pool.progress(first.session_id)).map(drop),
+                block_on(pool.operations(first.session_id)).map(drop),
+                block_on(pool.list_sessions()).map(drop),
+            ]
+        };
+        assert!(all(&reads).iter().all(Result::is_ok));
+        block_on(writes.pause_queue(first.session_id)).unwrap();
+        block_on(writes.resume_queue(first.session_id)).unwrap();
+        // What it may do is part of what is checked, not only who it is.
+        let err = block_on(pool.acting(reader, write, target).recall(waits)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ScopeForbidden);
+
+        block_on(pool.revoke_device(writer, RevocationReason::LostDevice)).unwrap();
+        for refused in all(&reads) {
+            assert_eq!(refused.unwrap_err().code, ErrorCode::DeviceRevoked);
+        }
+        for refused in [
+            block_on(writes.recall(waits)).map(drop),
+            block_on(writes.resume_queue(first.session_id)).map(drop),
+            block_on(writes.enqueue(&input(&first, "b", "b", InputOrigin::Device(writer))))
+                .map(drop),
+        ] {
+            assert_eq!(refused.unwrap_err().code, ErrorCode::DeviceRevoked);
+        }
+        assert_eq!(status(&pool, waits), Paused);
+        assert!(
+            all(&pool.acting(reader, read, target))
+                .iter()
+                .all(Result::is_ok)
+        );
+        // Its key stays known as revoked, and gives nothing back.
+        let known = block_on(pool.device_by_key("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV")).unwrap();
+        assert!(known.unwrap().revoked_at.is_some());
+        end(&pool, &first, Outcome::Succeeded, Some("u1"));
+        block_on(pool.resume_queue(first.session_id)).unwrap();
+        assert!(next(&pool, &first).is_none());
+        assert_eq!(status(&pool, waits), Paused);
+    }
+
+    #[test]
     fn a_recall_racing_the_dispatch_has_one_winner() {
         for _ in 0..20 {
             let dir = tempfile::tempdir().unwrap();

@@ -51,7 +51,7 @@ pub(super) fn copy(src: &Connection, to: &Path, check: impl Fn() -> Result<()>) 
 #[derive(Clone)]
 pub struct StorePool {
     pub(super) path: PathBuf,
-    pub(super) writer: std::sync::Arc<super::writer::Writer>,
+    pub(super) writer: super::writer::Handle,
     pub(super) retry_source: Option<(String, std::sync::Arc<dyn super::RetryEvidenceSource>)>,
     readers: std::sync::Arc<std::sync::Mutex<Vec<Connection>>>,
     pub(super) purge_lock: std::sync::Arc<std::sync::Mutex<()>>,
@@ -131,6 +131,23 @@ impl StorePool {
         Ok(pool)
     }
 
+    /// The same store for one request of a device, which must hold `permission` on `target`. That
+    /// is checked again by every read and inside every write made with it.
+    pub fn acting(
+        &self,
+        device: sei_types::id::DeviceId,
+        permission: sei_types::schema::Permission,
+        target: sei_types::schema::GrantTarget,
+    ) -> Self {
+        let mut pool = self.clone();
+        pool.writer.acting = Some(super::authorization::Acting {
+            device,
+            permission,
+            target,
+        });
+        pool
+    }
+
     /// Whether this program can serve the Space at `home`. Reads only, also while it is served.
     pub fn inspect(home: &Path) -> Result<()> {
         match home.canonicalize() {
@@ -157,7 +174,8 @@ impl StorePool {
             }
         };
         let _active = self.writer.maintenance.reading();
-        let result = f(&reader);
+        let allowed = (self.writer.acting).map_or(Ok(()), |acting| acting.check(&reader));
+        let result = allowed.and_then(|()| f(&reader));
         self.writer.health.check()?;
         if reader.is_autocommit() {
             let mut cache = self.readers.lock().unwrap();

@@ -8,10 +8,16 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+data-encoding = "2"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 nix = { version = "0.31", features = ["fs", "user"] }
+sei-crypto = { path = "../sei-crypto" }
 sei-types = { path = "../sei-types" }
+serde.workspace = true
 serde_json.workspace = true
-tokio = { version = "1", features = ["io-util", "net", "time"] }
+sha2.workspace = true
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 ulid = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
