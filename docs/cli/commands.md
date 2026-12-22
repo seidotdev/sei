@@ -90,8 +90,63 @@ A new Space already has its built-in coordinator, `@sei`. Adding a project also 
 | `sei project remove <project-id>` | Remove a project and archive its coordinator. Its history stays. Archive the project's workspaces first; a running agent blocks removal |
 | `sei project restore <project-id>` | Bring back a removed project and its coordinator under the same IDs. Adding a removed project's folder again points you here |
 | `sei project env <project-id> [--allow <NAME>]... [--clear]` | Show or set which variables this project's harnesses may receive. Values come from the environment the daemon started in, never from the request, and stay in the daemon's memory: repository hooks, git and other child processes start without them. `SEI_` names are reserved |
+| `sei project outbound <project-id> [--allow <PERMISSION>]... [--clear]` | Show or set what this project's harnesses may do with the [credentials that Sei keeps](#credentials-that-sei-keeps): `llm:<credential>:<model>` to ask that model, `svc:<credential>:/<path>` to read exactly that path, `git:<credential>:fetch`, or `git:<credential>:push:refs/heads/<branch>`. There is no wildcard. Taking a permission away also ends a request under way |
 
 Repository configuration stays disabled until you approve its exact content on this machine. Any change to those files, or to the project's identity, needs a new approval. Sei records approvals in your Space directory and never writes them into the repository.
+
+A command that an agent runs cannot change `sei project env` or `sei project outbound`. Sei recognizes it by the variables that harnesses set, so a program that removes them could.
+
+### Credentials that Sei keeps
+
+With `--pass-env`, a harness holds the key itself. Instead, name the key in `config.toml` in the Space directory, and only the daemon ever has it:
+
+```toml
+[[credentials]]
+name = "work"
+kind = "llm"
+harness = "codex"                          # or "claude"
+url = "https://api.openai.com/v1"          # Claude Code: https://api.anthropic.com
+auth = "env://OPENAI_API_KEY"              # Claude Code also needs: header = "x-api-key"
+
+[[credentials]]
+name = "tickets"
+kind = "service"
+url = "https://tickets.example.com/api"
+auth = "op://Work/tickets/token"
+
+[[credentials]]
+name = "github"
+kind = "git"
+url = "https://github.com"
+auth = "keychain://github-token/me"
+```
+
+`auth` says where the key is kept: `env://NAME` for the environment the daemon starts in, `op://vault/item/field` for the 1Password CLI, or `keychain://service/account` for the system's keyring. Sei refuses a `config.toml` that holds the key itself. It is sent as a bearer token unless `header` names another header. Restart the daemon after a change, then allow each project what it needs:
+
+```sh
+sei project outbound <project-id> --allow llm:work:gpt-5.4 --allow "svc:tickets:/open?page=1"
+```
+
+The harness asks its model through Sei, with a permission that works only while one of the Session's turns runs. Sei checks each request, and again twice a second while it is answered. Anything else gets `SCOPE_FORBIDDEN` and is not sent. Sei also refuses addresses on this machine or a private network and answers that lead elsewhere, with `SSRF_BLOCKED`. If an answer repeats the key, Sei overwrites it.
+
+- Model credentials are for Codex and Claude Code. Without one, a harness uses its own login as before, and its own screen (`sei attach --ui tui`) always does.
+- Use of a model credential counts towards `api_usd_per_day`, because no plan pays for it.
+- Commands find a service in `SEI_SVC_<NAME>_URL` and send `SEI_SVC_<NAME>_LEASE` as the bearer token. Codex and Claude Code run commands in their own sandboxes, which usually have no network, so a command may not reach it.
+- The same limit holds for the Git address below.
+- Harnesses run as your user. This keeps a key out of their environment, files and history. It does not stop a program that can read your other files or talk to your keyring.
+
+#### Fetch and push with a login that Sei keeps
+
+Git in the harness's environment then goes through Sei for that host, for `https://` addresses and the usual SSH ones. Neither your Git settings nor the repository's change, and Git gets no other login and no SSH. Only the project's own repository can be reached.
+
+- **What a push may do:** move or create one branch or tag, without dropping a commit that is there. Sei refuses deletions, forced pushes, several refs at once and push options. It judges by the commits in the Session's folder, so fetch first.
+- **A push that the project's list does not allow** opens a gate that shows the commit, the ref and the address. `sei gate approve <gate-id>` allows exactly that, once, to the Session that asked. The harness then pushes again.
+- **A lost answer:** Sei never sends a push twice. It looks up where the branch is, also after a crash. If that does not tell, the same push is refused until this is settled.
+
+| Command | What it does |
+|---------|--------------|
+| `sei outbound list` | Show the pushes that are not settled |
+| `sei outbound settle <operation-id> --arrived\|--failed` | Look at the host once more, and if that does not tell, take your word for it. An agent cannot do this |
 
 A link inside one of those files may point elsewhere in the project. Sei refuses to review a link that leads outside the project, a special file such as a pipe, or files too large to review. Hooks and services run from the exact content you approved; approving never runs anything by itself.
 

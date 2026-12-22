@@ -17,7 +17,6 @@ use sei_types::store::{Cause, Opened, Usage};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    ffi::OsString,
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -29,9 +28,23 @@ use tokio::{process::Child, sync::mpsc};
 /// `CLAUDE.md` is only text and is read, which `--add-dir` does without the settings. Edits
 /// are free inside the workspace, commands run in Claude Code's sandbox, and everything else
 /// is asked for.
-pub fn arguments(spec: &TurnSpec, thread: &str) -> (Vec<String>, Vec<(OsString, OsString)>) {
-    let settings = json!({ "sandbox": { "enabled": true, "autoAllowBashIfSandboxed": true,
+pub fn arguments(spec: &TurnSpec, thread: &str) -> io::Result<super::Program> {
+    let mut settings = json!({ "sandbox": { "enabled": true, "autoAllowBashIfSandboxed": true,
         "allowUnsandboxedCommands": false, "failIfUnavailable": true } });
+    // The user's own settings may name another provider, and only these come before them. They
+    // hold a permission then, so they do not go where every process can read them.
+    let settings = match spec.model_proxy() {
+        None => settings.to_string(),
+        Some((url, token)) => {
+            settings["env"] = json!({ "ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": token });
+            let path = std::env::temp_dir().join("claude-settings.json");
+            let mut file = std::fs::OpenOptions::new();
+            std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+            let mut file = file.write(true).create(true).truncate(true).open(&path)?;
+            io::Write::write_all(&mut file, settings.to_string().as_bytes())?;
+            path.display().to_string()
+        }
+    };
     let session = match spec.resume_thread_id {
         Some(_) => "--resume",
         None => "--session-id",
@@ -61,7 +74,7 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> (Vec<String>, Vec<(OsString, 
         ("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1"),
     ]
     .map(|(k, v)| (k.into(), v.into()));
-    (args, env.into())
+    Ok((args, env.into()))
 }
 
 /// Claude Code's own screen on a copy of `thread`, with the same settings kept out.

@@ -687,7 +687,7 @@ fn review(tx: &Transaction<'_>, item: QueueItemId) -> Result<QueueEntry> {
 }
 
 /// Who queued it, if that is on record; nothing else is ever sent.
-fn origin(device: Option<String>, uid: Option<u32>) -> Result<InputOrigin> {
+pub(super) fn origin(device: Option<String>, uid: Option<u32>) -> Result<InputOrigin> {
     match (device, uid) {
         (Some(id), None) => id.parse().ok().map(InputOrigin::Device),
         (None, Some(uid)) => Some(InputOrigin::LocalUser(uid)),

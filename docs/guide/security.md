@@ -22,6 +22,8 @@ sei device revoke <device-id>
 - **Headless servers, managed from your app**: From a paired app, you can unlock a headless server's secrets vault and approve new devices and Workers remotely. No desktop session is needed on the server. Sei also runs no hardware-fingerprinting probes at startup, so endpoint security tools do not flag it.
 
 ### 2. Centralized Credential Isolation
+On this machine, a coding CLI uses its own login unless you [give the key to Sei](../cli/commands.md#credentials-that-sei-keeps) and allow each project what it may be used for.
+
 API keys, OAuth tokens, and authorized provider subscriptions stay on your `sei daemon` host. Remote Workers and collaborators' sessions never receive plaintext keys on disk or in environment variables (if the Owner explicitly enables the per-provider *"each Worker signs in by itself"* fallback on Owner-trusted Workers, the zero-plaintext guarantee applies strictly to proxied providers while that provider's credentials live in an isolated Sei-managed directory mounted solely for that provider and never shared with non-Owner roles). Every outbound request made on behalf of an agent is checked against explicit named grants and protected against private-network and cloud metadata SSRF attacks. Sei rejects wildcard grants (such as access to every repository) when you save them.
 
 - **Secrets stripped from agent environments**: Even in interactive local Sessions, Sei removes secret-shaped environment variables (such as `*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PASSWORD`, `AWS_*`, `GH_TOKEN`, and `GITHUB_TOKEN`) from agent processes by default. A prompt-injected `env` command therefore cannot leak your shell secrets. Allow a variable per project when an agent really needs it.

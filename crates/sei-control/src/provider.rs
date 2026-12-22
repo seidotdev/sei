@@ -43,6 +43,8 @@ pub struct Config {
     /// Names, besides plain addresses, by which devices may reach this machine.
     pub host_names: Vec<String>,
     pub relay: Option<Relay>,
+    /// Credentials that only the daemon ever has. Harnesses ask it to make their requests.
+    pub credentials: Vec<sei_proxy::Credential>,
 }
 
 /// The relay that `sei device pair --relay` uses instead of the public one.
@@ -85,6 +87,19 @@ impl Config {
         {
             if !url.starts_with("ws://") && !url.starts_with("wss://") {
                 return Err(invalid("relay: an endpoint starts with wss:// or ws://"));
+            }
+        }
+        for (i, credential) in config.credentials.iter().enumerate() {
+            let named = |why: &str| invalid(&format!("credentials: {}: {why}", credential.name));
+            (credential.check(cfg!(debug_assertions))).map_err(named)?;
+            let before = &config.credentials[..i];
+            if before.iter().any(|c| c.name == credential.name) {
+                return Err(named("there are two of that name"));
+            }
+            if credential.harness.is_some()
+                && before.iter().any(|c| c.harness == credential.harness)
+            {
+                return Err(named("its harness has another one already"));
             }
         }
         // What a harness puts in front of every conversation would fill less than this.

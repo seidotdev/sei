@@ -1,0 +1,515 @@
+//! Requests to outside services with credentials that never leave this process. A Worker holds
+//! only a permission that Sei made up. It is worth something while a turn of its Session runs,
+//! for exactly what its project may do.
+use super::{Shared, error, internal};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{Method, Request, Response, StatusCode, body::Incoming, header, server::conn::http1};
+use hyper_util::rt::TokioIo;
+use sei_proxy::{Credential, Egress, Kind, Refused, Secret, git as git_format, through};
+use sei_store::ProjectStore;
+use sei_types::{
+    error::{ErrorCode, SeiError},
+    id::{AgentId, ProjectId},
+    policy::{AuthRef, OutboundGrant},
+};
+use sei_worker::proxy::{Class, Given, Lease};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap},
+    convert::Infallible,
+    io,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{UnixListener, UnixStream},
+};
+use url::Position;
+
+pub(super) mod git;
+
+/// How the address ends that takes a push.
+const PUSH: &str = "/git-receive-pack";
+const SOCKET: &str = "proxy.sock";
+/// More than a full context window with pictures.
+const MAX_REQUEST: usize = 32 * 1024 * 1024;
+/// How soon a request under way ends once it is no longer allowed.
+const RECHECK: Duration = Duration::from_millis(500);
+/// How long whoever was refused may go on sending what nobody reads.
+const LINGER: Duration = Duration::from_secs(5);
+
+/// What one permission is for.
+#[derive(Clone)]
+struct Held {
+    session: AgentId,
+    project: ProjectId,
+    credential: String,
+}
+
+type Registry = Arc<Mutex<HashMap<String, Held>>>;
+
+/// The permissions of one Worker, by credential. They end with this. Only their hashes are kept.
+#[derive(Default)]
+pub(crate) struct Leases {
+    pub hashes: BTreeMap<String, String>,
+    registry: Registry,
+}
+
+impl Drop for Leases {
+    fn drop(&mut self) {
+        let mut registry = self.registry.lock().unwrap();
+        for hash in self.hashes.values() {
+            registry.remove(hash);
+        }
+    }
+}
+
+pub(super) struct Proxy {
+    credentials: Vec<Credential>,
+    egress: Egress,
+    registry: Registry,
+    /// What was fetched from where it is kept, until a service refuses it.
+    secrets: tokio::sync::Mutex<HashMap<String, Secret>>,
+}
+
+fn hash(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token))
+}
+
+fn class(kind: Kind) -> Option<(Class, &'static str)> {
+    match kind {
+        Kind::Llm => Some((Class::Llm, "llm")),
+        Kind::Service => Some((Class::Svc, "svc")),
+        Kind::Git => Some((Class::Git, "git")),
+    }
+}
+
+impl Proxy {
+    pub fn new(
+        credentials: Vec<Credential>,
+        ambient: &HashMap<String, String>,
+    ) -> io::Result<Self> {
+        // Tests have their services on this machine. A release has no such door.
+        let loopback = cfg!(debug_assertions) && ambient.contains_key("SEI_TEST_LOOPBACK");
+        Ok(Self {
+            credentials,
+            egress: Egress::new(loopback)?,
+            registry: Registry::default(),
+            secrets: Default::default(),
+        })
+    }
+
+    /// Check permissions somebody wants to give: each names a credential there is, and one thing.
+    pub fn check(&self, grants: &[OutboundGrant]) -> Result<(), SeiError> {
+        for grant in grants {
+            let mut parts = grant.as_str().splitn(3, ':');
+            let named = (parts.next(), parts.next(), parts.next());
+            let (Some(kind), Some(name), Some(what)) = named else {
+                return Err(shape(grant));
+            };
+            let kept = (self.credentials.iter())
+                .find(|c| c.name == name && class(c.kind).is_some_and(|(_, k)| k == kind));
+            if kept.is_none() {
+                return Err(error(
+                    ErrorCode::InvalidParams,
+                    &format!(
+                        "{:?}: config.toml has no credential {name:?} of that kind",
+                        grant.as_str()
+                    ),
+                ));
+            }
+            let fits = match kind {
+                "svc" => plain_path(what),
+                "git" => {
+                    what == "fetch"
+                        || (what.strip_prefix("push:refs/"))
+                            .is_some_and(|name| !name.is_empty() && plain_path(&format!("/{name}")))
+                }
+                _ => !what.is_empty() && !what.contains(|c: char| c.is_whitespace()),
+            };
+            if !fits {
+                return Err(shape(grant));
+            }
+        }
+        Ok(())
+    }
+
+    /// The credential that a variable's value is, if Sei keeps that one to itself.
+    pub fn keeps(&self, variable: &str) -> bool {
+        (self.credentials.iter()).any(|c| matches!(&c.auth, AuthRef::Env(name) if name == variable))
+    }
+
+    /// Every credential known by now, to be removed from text.
+    pub async fn known(&self, ambient: &HashMap<String, String>) -> Vec<String> {
+        let fetched = self.secrets.lock().await;
+        let fetched = fetched.values().map(|secret| secret.text().to_owned());
+        let named = self.credentials.iter().filter_map(|c| match &c.auth {
+            AuthRef::Env(name) => ambient.get(name).cloned(),
+            _ => None,
+        });
+        fetched.chain(named).collect()
+    }
+
+    /// A prompt as a harness gets it: as it was typed, but without a credential that stays here.
+    pub async fn without(&self, prompt: &str, ambient: &HashMap<String, String>) -> String {
+        let known = self.known(ambient).await.into_iter();
+        known
+            .filter(|secret| secret.len() >= 8)
+            .fold(prompt.to_owned(), |text, secret| {
+                text.replace(&secret, "[REDACTED]")
+            })
+    }
+
+    /// The credentials a Worker for `harness` may use in this project, by name.
+    pub fn wanted(&self, harness: &str, grants: &[OutboundGrant]) -> Vec<&Credential> {
+        let used = |c: &&Credential| {
+            class(c.kind).is_some_and(|(_, kind)| {
+                let prefix = format!("{kind}:{}:", c.name);
+                grants.iter().any(|g| g.as_str().starts_with(&prefix))
+            }) && c.harness.as_deref().is_none_or(|h| h == harness)
+        };
+        self.credentials.iter().filter(used).collect()
+    }
+
+    /// Make a Worker's permissions, and the variable that carries them to it.
+    pub fn lease(
+        &self,
+        home: &Path,
+        session: AgentId,
+        project: ProjectId,
+        wanted: &[&Credential],
+    ) -> Result<(Leases, Option<super::Variable>), SeiError> {
+        if wanted.is_empty() {
+            return Ok(Default::default());
+        }
+        let mut hashes = BTreeMap::new();
+        let mut leases = BTreeMap::new();
+        for credential in wanted {
+            let Some((class, _)) = class(credential.kind) else {
+                continue;
+            };
+            let token = format!("sei_{}", super::network::random()?);
+            hashes.insert(credential.name.clone(), hash(&token));
+            let host = (class == Class::Git)
+                .then(|| credential.url[Position::BeforeHost..Position::AfterPort].to_owned());
+            leases.insert(credential.name.clone(), Lease { class, token, host });
+        }
+        let given = Given {
+            socket: home.join(SOCKET),
+            leases,
+        };
+        let given = serde_json::to_string(&given).map_err(internal)?;
+        let variable = (sei_worker::proxy::VARIABLE.into(), given.into());
+        Ok((self.resume(session, project, hashes), Some(variable)))
+    }
+
+    /// Put permissions in force, also those of a Worker that an earlier daemon started.
+    pub fn resume(
+        &self,
+        session: AgentId,
+        project: ProjectId,
+        hashes: BTreeMap<String, String>,
+    ) -> Leases {
+        let mut registry = self.registry.lock().unwrap();
+        for (credential, hash) in &hashes {
+            let held = Held {
+                session,
+                project,
+                credential: credential.clone(),
+            };
+            registry.insert(hash.clone(), held);
+        }
+        drop(registry);
+        Leases {
+            hashes,
+            registry: self.registry.clone(),
+        }
+    }
+
+    async fn send(
+        &self,
+        credential: &Credential,
+        url: &url::Url,
+        secret: &Secret,
+        request: Request<through::Body>,
+    ) -> Result<Response<through::Body>, Denied> {
+        let name = &credential.name;
+        let unavailable = |message: String| Denied(StatusCode::BAD_GATEWAY, "UNAVAILABLE", message);
+        let sent = through::send(&self.egress, url, secret, request).await;
+        let answer = sent.map_err(|refused| match refused {
+            Refused::Address(why) => Denied(StatusCode::FORBIDDEN, "SSRF_BLOCKED", why.into()),
+            Refused::Unreached(why) => unavailable(format!("{name} was not reached: {why}")),
+            Refused::Lost(why) => unavailable(format!("{name} gave no usable answer: {why}")),
+        })?;
+        if answer.status() == StatusCode::UNAUTHORIZED {
+            // It may have been replaced where it is kept.
+            self.secrets.lock().await.remove(name);
+        }
+        Ok(answer)
+    }
+
+    async fn secret(
+        &self,
+        credential: &Credential,
+        ambient: &HashMap<String, String>,
+    ) -> Result<Secret, String> {
+        let mut secrets = self.secrets.lock().await;
+        if let Some(secret) = secrets.get(&credential.name) {
+            return Ok(secret.clone());
+        }
+        let secret = credential.secret(ambient).await?;
+        secrets.insert(credential.name.clone(), secret.clone());
+        Ok(secret)
+    }
+}
+
+fn shape(grant: &OutboundGrant) -> SeiError {
+    error(
+        ErrorCode::InvalidParams,
+        &format!(
+            "{:?} is no permission; use llm:<credential>:<model>, svc:<credential>:/<path> to read \
+             exactly that, git:<credential>:fetch, or git:<credential>:push:refs/heads/<branch>",
+            grant.as_str()
+        ),
+    )
+}
+
+/// Whether everybody reads this path, with its query, as the same one.
+fn plain_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/-._~?=&+,".contains(c))
+        && !path.contains("//")
+        && !path
+            .split(['/', '?'])
+            .any(|part| matches!(part, "." | ".."))
+}
+
+/// Take requests until the daemon ends. The file may still be a daemon's before this one.
+pub(super) fn listen(home: &Path) -> io::Result<UnixListener> {
+    let staged = home.join("proxy.new");
+    let _ = std::fs::remove_file(&staged);
+    let listener = UnixListener::bind(&staged)?;
+    std::fs::set_permissions(&staged, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    std::fs::rename(&staged, home.join(SOCKET))?;
+    Ok(listener)
+}
+
+pub(super) async fn run(shared: Arc<Shared>, listener: Option<UnixListener>) {
+    // Before anything new is sent, so that only what an earlier daemon left is looked up.
+    if shared.held.is_none() {
+        git::look_up_left(&shared).await;
+    }
+    let Some(listener) = listener else { return };
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => drop(tokio::spawn(serve(shared.clone(), stream))),
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
+/// The permission a connection's request goes by, and what for.
+type Current = Arc<Mutex<Option<(String, String)>>>;
+
+async fn serve(shared: Arc<Shared>, stream: UnixStream) {
+    let own = nix::unistd::geteuid().as_raw();
+    if !stream.peer_cred().is_ok_and(|peer| peer.uid() == own) {
+        return;
+    }
+    let current = Current::default();
+    let answering = hyper::service::service_fn(|request| {
+        let (shared, current) = (shared.clone(), current.clone());
+        Box::pin(async move {
+            let path = request.uri().path().to_owned();
+            let answer = match pass(&shared, &current, request).await {
+                Ok(answer) => answer,
+                Err(refused) if path.starts_with("/git/") => refused.git_answer(&path),
+                Err(refused) => refused.answer(),
+            };
+            Ok::<_, Infallible>(answer)
+        })
+    });
+    // One request each: when a connection that was used before dies, many clients, Git's among
+    // them, make the request again by themselves.
+    let mut serving =
+        (http1::Builder::new().keep_alive(false)).serve_connection(TokioIo::new(stream), answering);
+    loop {
+        tokio::select! {
+            done = std::future::poll_fn(|cx| serving.poll_without_shutdown(cx)) => match done {
+                Ok(()) => break,
+                Err(_) => return,
+            },
+            () = tokio::time::sleep(RECHECK) => {}
+        }
+        let now = current.lock().unwrap().clone();
+        // Leaving here drops the connection to the service as well.
+        if let Some((lease, what)) = now
+            && allowed(&shared, &lease, &what).await.is_err()
+        {
+            return;
+        }
+    }
+    // A refusal can come before the whole request was read. Closing with the rest unread would
+    // take the refusal away from whoever is still sending.
+    let mut stream = serving.into_parts().io.into_inner();
+    let _ = stream.shutdown().await;
+    let rest = async { tokio::io::copy(&mut stream, &mut tokio::io::sink()).await };
+    let _ = tokio::time::timeout(LINGER, rest).await;
+}
+
+struct Denied(StatusCode, &'static str, String);
+
+impl Denied {
+    fn scope(message: impl Into<String>) -> Self {
+        Self(StatusCode::FORBIDDEN, "SCOPE_FORBIDDEN", message.into())
+    }
+
+    /// As Git shows it.
+    fn git_answer(self, path: &str) -> Response<through::Body> {
+        let Self(status, code, message) = self;
+        let message = format!("Sei: {code}: {message}");
+        if path.ends_with(PUSH) {
+            return git::answer(git_format::refusal(&message));
+        }
+        let mut answer = Response::new(whole(message));
+        *answer.status_mut() = status;
+        let plain = header::HeaderValue::from_static("text/plain");
+        answer.headers_mut().insert(header::CONTENT_TYPE, plain);
+        answer
+    }
+
+    /// In the shape that both providers' clients read a message from.
+    fn answer(self) -> Response<through::Body> {
+        let Self(status, code, message) = self;
+        let body = serde_json::json!({ "type": "error",
+            "error": { "type": code, "code": code, "message": format!("Sei: {message}") } });
+        let mut answer = Response::new(whole(body.to_string()));
+        *answer.status_mut() = status;
+        let json = header::HeaderValue::from_static("application/json");
+        answer.headers_mut().insert(header::CONTENT_TYPE, json);
+        answer
+    }
+}
+
+fn whole(body: impl Into<Bytes>) -> through::Body {
+    let body = Full::new(body.into());
+    body.map_err(|never| match never {}).boxed()
+}
+
+/// Whether the holder of this permission may do this right now. `git:<credential>:` alone is any
+/// of what it may do there.
+async fn allowed(shared: &Shared, lease: &str, what: &str) -> Result<Held, Denied> {
+    let held = shared.proxy.registry.lock().unwrap().get(lease).cloned();
+    let held = held.ok_or_else(|| Denied::scope("this permission is not in force"))?;
+    let grants = shared.store.outbound_now(held.project, held.session).await;
+    let grants = grants
+        .map_err(|_| Denied::scope("no turn runs here that may use this, so nothing was sent"))?;
+    let any = what.starts_with("git:") && what.ends_with(':');
+    let fits = |grant: &str| grant == what || (any && grant.starts_with(what));
+    if !grants.iter().any(|grant| fits(grant.as_str())) {
+        return Err(Denied::scope(format!(
+            "this project may not use {what}; an Owner can allow it with `sei project outbound`"
+        )));
+    }
+    Ok(held)
+}
+
+/// Requests to a model that a harness makes; everything else at a provider is out of reach.
+fn asks_model(harness: Option<&str>, path: &str) -> bool {
+    match harness {
+        Some("claude") => matches!(path, "/v1/messages" | "/v1/messages/count_tokens"),
+        _ => matches!(path, "/responses" | "/responses/compact"),
+    }
+}
+
+async fn pass(
+    shared: &Arc<Shared>,
+    current: &Current,
+    request: Request<Incoming>,
+) -> Result<Response<through::Body>, Denied> {
+    let given = (request.headers().get(header::AUTHORIZATION))
+        .and_then(|value| value.to_str().ok()?.strip_prefix("Bearer "))
+        .or_else(|| request.headers().get("x-api-key")?.to_str().ok());
+    let lease = hash(given.unwrap_or_default());
+    let asked = request.uri().to_string();
+    let mut parts = asked.splitn(4, '/').skip(1);
+    let (kind, name) = (parts.next(), parts.next().unwrap_or_default());
+    let rest = format!("/{}", parts.next().unwrap_or_default());
+    // The same words for a credential that is not there: nothing is told to a stranger.
+    let wrong = || Denied::scope("this permission is for something else, or not in force");
+    let of = shared.proxy.registry.lock().unwrap().get(&lease).cloned();
+    let credential = (shared.proxy.credentials.iter())
+        .find(|c| c.name == name && class(c.kind).map(|(_, class)| class) == kind)
+        .filter(|c| (of.as_ref()).is_some_and(|held| held.credential == c.name))
+        .ok_or_else(wrong)?;
+    if credential.kind == Kind::Git {
+        return git::pass(shared, current, credential, &lease, &rest, request).await;
+    }
+    if request.headers().contains_key(header::CONTENT_ENCODING) {
+        let message = "a packed request cannot be checked";
+        return Err(Denied(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "INVALID_PARAMS",
+            message.into(),
+        ));
+    }
+    let (mut head, body) = request.into_parts();
+    let body = Limited::new(body, MAX_REQUEST).collect().await;
+    let body = body.map_err(|_| {
+        let message = "the request is too large or broke off";
+        Denied(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "INVALID_PARAMS",
+            message.into(),
+        )
+    })?;
+    let body = body.to_bytes();
+    let what = match credential.kind {
+        Kind::Llm => {
+            #[derive(serde::Deserialize)]
+            struct Asked {
+                model: String,
+            }
+            let path = rest.split('?').next().unwrap_or_default();
+            if head.method != Method::POST || !asks_model(credential.harness.as_deref(), path) {
+                return Err(Denied::scope("only a model can be asked here"));
+            }
+            // A second `model` is an error, so the service cannot read another one than this.
+            let asked: Asked = serde_json::from_slice(&body)
+                .map_err(|_| Denied::scope("the request names no model"))?;
+            format!("llm:{name}:{}", asked.model)
+        }
+        _ => {
+            if head.method != Method::GET || !body.is_empty() || !plain_path(&rest) {
+                return Err(Denied::scope("a service can only be read here"));
+            }
+            format!("svc:{name}:{rest}")
+        }
+    };
+    allowed(shared, &lease, &what).await?;
+    *current.lock().unwrap() = Some((lease.clone(), what.clone()));
+    let unavailable = |message: String| Denied(StatusCode::BAD_GATEWAY, "UNAVAILABLE", message);
+    let base = credential.url.as_str().trim_end_matches('/');
+    let url: url::Url =
+        (format!("{base}{rest}").parse()).map_err(|_| Denied::scope("the address is not valid"))?;
+    let secret = shared.proxy.secret(credential, &shared.ambient).await;
+    let secret = secret.map_err(unavailable)?;
+    // Asking for the credential can take a person's time.
+    allowed(shared, &lease, &what).await?;
+    // The length is that of the body again, whatever the request said.
+    head.headers.remove(header::CONTENT_LENGTH);
+    shared
+        .proxy
+        .send(
+            credential,
+            &url,
+            &secret,
+            Request::from_parts(head, whole(body)),
+        )
+        .await
+}

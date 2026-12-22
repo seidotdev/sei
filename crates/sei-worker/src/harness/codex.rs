@@ -23,10 +23,23 @@ use tokio::{
     process::ChildStdin,
 };
 
-pub fn arguments() -> Vec<String> {
-    ["app-server", "--listen", "stdio://"]
+/// The name under which Codex knows Sei as its model provider, and the variable it reads.
+const PROVIDER: &str = "sei";
+const TOKEN: &str = "SEI_LLM_TOKEN";
+
+pub fn arguments(spec: &TurnSpec) -> super::Program {
+    let mut args = ["app-server", "--listen", "stdio://"]
         .map(String::from)
-        .into()
+        .to_vec();
+    let Some((url, token)) = spec.model_proxy() else {
+        return (args, Vec::new());
+    };
+    let provider = format!(
+        "model_providers.{PROVIDER}={{name=\"{PROVIDER}\",base_url=\"{url}\",env_key=\"{TOKEN}\",wire_api=\"responses\"}}"
+    );
+    let default = format!("model_provider=\"{PROVIDER}\"");
+    args.extend(["-c".into(), provider, "-c".into(), default]);
+    (args, vec![(TOKEN.into(), token.into())])
 }
 
 /// Offer our own tools with `thread/start`, whose pinned schema has no field for them. Codex
@@ -163,6 +176,10 @@ impl Session {
         }
         if let Some(model) = &spec.model {
             settings["model"] = json!(model);
+        }
+        // A thread keeps the provider it was started with, unless told.
+        if spec.model_proxy().is_some() {
+            settings["modelProvider"] = json!(PROVIDER);
         }
         let Some(id) = &spec.resume_thread_id else {
             let account = connection.subscribe_global();

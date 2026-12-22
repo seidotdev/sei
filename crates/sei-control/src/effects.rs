@@ -34,8 +34,18 @@ pub async fn reconcile(
     store: &impl EffectStore,
     remote: &impl Remote,
 ) -> Result<Vec<EffectView>, SeiError> {
+    let left = store.unsettled_effects().await?;
+    settle(store, remote, left).await
+}
+
+/// [`reconcile`] for what `unsettled_effects` returned before anything new could be stored.
+pub async fn settle(
+    store: &impl EffectStore,
+    remote: &impl Remote,
+    left: Vec<EffectView>,
+) -> Result<Vec<EffectView>, SeiError> {
     let mut settled = Vec::new();
-    for effect in store.unsettled_effects().await? {
+    for effect in left {
         settled.push(if effect.state == "pending" {
             send(store, remote, effect).await?
         } else {

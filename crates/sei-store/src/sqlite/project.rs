@@ -3,6 +3,7 @@ use super::{Result, StoreError, StorePool, authorization};
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
     id::{AgentId, HostId, ProjectHostId, ProjectId, SpaceId},
+    policy::OutboundGrant,
     sanitize::canonical_content_sha256,
     schema::{GrantTarget, Permission},
     store::{
@@ -311,26 +312,72 @@ fn restore(tx: &Transaction<'_>, caller: &StoreCaller, id: &str) -> Result<Regis
     load(tx, id)
 }
 
-fn harness_env(db: &rusqlite::Connection, id: &str) -> Result<Vec<String>> {
-    let meta: Option<Option<String>> = db
+/// A list that an Owner keeps for a project, empty if there is none.
+fn listed<T: serde::de::DeserializeOwned>(
+    db: &rusqlite::Connection,
+    id: &str,
+    key: &str,
+) -> Result<Vec<T>> {
+    let list: Option<Option<String>> = db
         .query_row(
-            "SELECT meta_json FROM projects WHERE id=? AND deleted_at IS NULL",
-            [id],
+            "SELECT json_extract(meta_json,'$.'||?) FROM projects WHERE id=? AND deleted_at IS NULL",
+            [key, id],
             |r| r.get(0),
         )
         .optional()?;
-    let meta = meta.ok_or(StoreError::Conflict)?;
-    let meta: serde_json::Value = meta
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()?
-        .unwrap_or_default();
-    Ok(meta["harness_env"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|n| n.as_str().map(str::to_owned))
-        .collect())
+    let list = list.ok_or(StoreError::Conflict)?;
+    Ok(list.map_or(Ok(Vec::new()), |list| serde_json::from_str(&list))?)
+}
+
+fn set_listed<T: serde::Serialize>(
+    tx: &Transaction<'_>,
+    id: &str,
+    key: &str,
+    list: &[T],
+) -> Result<()> {
+    let changed = tx.execute(
+        &format!("UPDATE projects SET meta_json=json_set(coalesce(meta_json,'{{}}'),'$.'||?,json(?)),updated_at={NOW}
+                  WHERE id=? AND deleted_at IS NULL"),
+        (key, serde_json::to_string(list)?, id),
+    )?;
+    if changed == 0 {
+        return Err(StoreError::Conflict);
+    }
+    Ok(())
+}
+
+const HARNESS_ENV: &str = "harness_env";
+const OUTBOUND: &str = "outbound";
+
+pub(super) fn outbound_now(
+    db: &rusqlite::Connection,
+    id: &str,
+    session: AgentId,
+) -> Result<Vec<OutboundGrant>> {
+    let turn: Option<String> = db
+        .query_row(
+            "SELECT p.id FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
+             JOIN space_state s ON s.singleton=1 AND s.estop_at IS NULL AND s.transfer_state='normal'
+             WHERE a.id=? AND a.status='running' AND p.status='delivering' AND a.deleted_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM work_items w LEFT JOIN work_items g ON g.id=w.goal_id
+                 WHERE w.active_agent_id=a.id AND (w.estop_at IS NOT NULL OR g.estop_at IS NOT NULL))",
+            [session.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let turn = turn.ok_or(StoreError::Forbidden)?;
+    let from: Vec<(Option<String>, Option<u32>)> = db
+        .prepare(
+            "SELECT q.origin_device_id,q.origin_local_uid FROM agent_queue_items q
+             JOIN timeline_events e ON e.id=q.input_event_id
+             WHERE q.agent_id=? AND q.status='dispatched' AND e.physical_session_id=?",
+        )?
+        .query_map([session.to_string(), turn], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (device, uid) in from {
+        super::authorization::input_origin(db, session, super::queue::origin(device, uid)?)?;
+    }
+    listed(db, id, OUTBOUND)
 }
 
 fn set_harness_env(
@@ -353,11 +400,7 @@ fn set_harness_env(
     }
     names.sort();
     names.dedup();
-    harness_env(tx, id)?;
-    tx.execute(
-        &format!("UPDATE projects SET meta_json=json_set(coalesce(meta_json,'{{}}'),'$.harness_env',json(?)),updated_at={NOW} WHERE id=?"),
-        (serde_json::to_string(&names)?, id),
-    )?;
+    set_listed(tx, id, HARNESS_ENV, &names)?;
     Ok(names)
 }
 
@@ -406,7 +449,7 @@ impl ProjectStore for StorePool {
 
     async fn harness_env(&self, id: ProjectId) -> StoreResult<Vec<String>> {
         let pool = self.clone();
-        blocking::unblock(move || pool.read(|db| harness_env(db, &id.to_string())))
+        blocking::unblock(move || pool.read(|db| listed(db, &id.to_string(), HARNESS_ENV)))
             .await
             .map_err(Into::into)
     }
@@ -425,6 +468,37 @@ impl ProjectStore for StorePool {
         })
         .await
         .map_err(Into::into)
+    }
+
+    async fn outbound(&self, id: ProjectId) -> StoreResult<Vec<OutboundGrant>> {
+        self.reading(move |db| listed(db, &id.to_string(), OUTBOUND))
+            .await
+    }
+
+    async fn set_outbound(
+        &self,
+        caller: &StoreCaller,
+        id: ProjectId,
+        mut grants: Vec<OutboundGrant>,
+    ) -> StoreResult<Vec<OutboundGrant>> {
+        grants.sort();
+        grants.dedup();
+        let caller = caller.clone();
+        self.queued(move |tx| {
+            authorize(tx, &caller)?;
+            set_listed(tx, &id.to_string(), OUTBOUND, &grants)?;
+            Ok(grants.clone())
+        })
+        .await
+    }
+
+    async fn outbound_now(
+        &self,
+        id: ProjectId,
+        session: AgentId,
+    ) -> StoreResult<Vec<OutboundGrant>> {
+        self.reading(move |db| outbound_now(db, &id.to_string(), session))
+            .await
     }
 
     async fn project(&self, id: ProjectId) -> StoreResult<RegisteredProject> {

@@ -347,6 +347,7 @@ where
         joins: 0,
         known,
     };
+    let proxy = crate::proxy::Local::open().await?;
     let working = async {
         let mut runtime = None;
         let mut served = false;
@@ -354,7 +355,9 @@ where
             match claim(&mut link, &mut runtime, &cancel).await {
                 Ok(Some(activity)) => {
                     served = true;
-                    if let Err(e) = work(&mut link, &mut runtime, &cancel, &steer, activity).await {
+                    if let Err(e) =
+                        work(&mut link, &mut runtime, &cancel, &steer, &proxy, activity).await
+                    {
                         break Err(e);
                     }
                     if runtime.is_none() {
@@ -436,6 +439,7 @@ async fn work(
     runtime: &mut Option<Runtime>,
     cancel: &watch::Sender<bool>,
     steer: &Arc<Notify>,
+    proxy: &Option<Arc<crate::proxy::Local>>,
     activity: Activity,
 ) -> io::Result<()> {
     let cancelled = async || {
@@ -478,6 +482,7 @@ async fn work(
         allow: activity.allow,
         capture: activity.capture,
         redactor: redactor.clone(),
+        proxy: proxy.clone(),
         out,
         steer: steer.clone(),
     };

@@ -393,12 +393,16 @@ fn daemon_environment(space: &Path) -> String {
         .expect("a daemon")
         .trim()
         .to_owned();
+    environment_of(&pid)
+}
+
+fn environment_of(pid: &str) -> String {
     match fs::read(format!("/proc/{pid}/environ")) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).replace('\0', "\n"),
         // macOS: `ps -E` appends the environment to the command line.
         Err(_) => {
             let out = Command::new("ps")
-                .args(["-E", "-ww", "-o", "command=", "-p", &pid])
+                .args(["-E", "-ww", "-o", "command=", "-p", pid])
                 .output()
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).into_owned()
@@ -4562,6 +4566,12 @@ fn mid_stream_failure_reconciles_effects_before_any_continuation() {
 
 #[path = "exec/budgets.rs"]
 mod budgets;
+
+#[path = "exec/proxy.rs"]
+mod proxy;
+
+#[path = "exec/push.rs"]
+mod push;
 
 #[path = "exec/purge.rs"]
 mod purging;

@@ -932,6 +932,71 @@ mod queue {
     }
 
     #[test]
+    fn a_kept_credential_is_for_a_running_turn_of_somebody_who_still_may() {
+        use sei_store::{DeviceStore, ProjectStore};
+        use sei_types::schema::{PairedDevice, RevocationReason};
+        let dir = tempfile::tempdir().unwrap();
+        let space = dir.path().join("space");
+        let (pool, first) = open(&space);
+        let edit = |sql: &str| {
+            let db = Connection::open(space.join("sei.db")).unwrap();
+            db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            db.execute_batch(sql).unwrap();
+        };
+        let project = {
+            let db = Connection::open(space.join("sei.db")).unwrap();
+            let id: String = db
+                .query_row(
+                    "SELECT project_id FROM agents WHERE id=?",
+                    [first.session_id.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            id.parse().unwrap()
+        };
+        let now = || block_on(pool.outbound_now(project, first.session_id));
+        let grant: sei_types::policy::OutboundGrant =
+            serde_json::from_value(json!("llm:work:m1")).unwrap();
+        assert!(now().unwrap().is_empty());
+        let set = pool.set_outbound(&StoreCaller::Host, project, vec![grant.clone(); 2]);
+        assert_eq!(block_on(set).unwrap(), std::slice::from_ref(&grant));
+        assert_eq!(now().unwrap(), std::slice::from_ref(&grant));
+        for (stop, go_on) in [
+            (
+                "space_state SET estop_at='now'",
+                "space_state SET estop_at=NULL",
+            ),
+            (
+                "projects SET deleted_at='now'",
+                "projects SET deleted_at=NULL",
+            ),
+        ] {
+            edit(&format!("UPDATE {stop}"));
+            assert!(now().is_err(), "{stop}");
+            edit(&format!("UPDATE {go_on}"));
+            assert!(now().is_ok(), "{go_on}");
+        }
+        end(&pool, &first, Outcome::Succeeded, Some("u1"));
+        assert_eq!(now().unwrap_err().code, ErrorCode::ScopeForbidden);
+
+        // The turn that a device asked for ends with the device's rights.
+        let whole = json!([{ "permission": "workspace.write",
+            "target": { "space": block_on(pool.space_id()).unwrap() } }]);
+        let device: PairedDevice = serde_json::from_value(json!({
+            "id": "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV", "host_id": block_on(pool.init_space()).unwrap().host_id,
+            "member_id": "owner", "label": "d", "device_kind": "cli", "noise_public_key": "k",
+            "role": "owner", "scopes_json": whole, "paired_via": "cli_token", "created_at": "now",
+        }))
+        .unwrap();
+        block_on(pool.pair_device(device.clone())).unwrap();
+        block_on(pool.enqueue(&input(&first, "a", "a", InputOrigin::Device(device.id)))).unwrap();
+        assert_eq!(next(&pool, &first).unwrap().1, "a");
+        assert_eq!(now().unwrap(), [grant]);
+        block_on(pool.revoke_device(device.id, RevocationReason::LostDevice)).unwrap();
+        assert!(now().is_err(), "whoever asked may not any more");
+    }
+
+    #[test]
     fn an_older_database_put_back_can_be_read_but_goes_on_with_nothing() {
         use sei_store::DeviceStore;
         use sei_types::schema::{PairedDevice, RevocationReason};
@@ -3316,6 +3381,13 @@ mod handover {
             assert!(matches!(claim("two"), EffectClaim::Withdrawn(_)));
             let settle = |fact| block_on(pool.settle_effect("one", fact)).unwrap().state;
             assert_eq!(settle(EffectFact::Unknown("no answer".into())), "unknown");
+            assert!(waits());
+            // The other side has it in its queue: neither done nor unclear, also after a restart.
+            assert_eq!(settle(EffectFact::Accepted("q7".into())), "sending");
+            let left = block_on(pool.unsettled_effects()).unwrap();
+            assert_eq!(left.len(), 1);
+            assert_eq!(left[0].state, "sending");
+            assert_eq!(left[0].external_ref.as_deref(), Some("q7"));
             assert!(waits());
             // A receipt that comes late is still a receipt, and no later doubt undoes it.
             assert_eq!(

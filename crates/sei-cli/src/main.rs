@@ -6,7 +6,8 @@ mod tasks;
 mod terminal;
 use clap::{Parser, Subcommand};
 use sei_link::local::{self, Connection, LinkError};
-use serde_json::json;
+use sei_types::error::{ErrorCode, SeiError};
+use serde_json::{Value, json};
 use std::{
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
@@ -108,6 +109,11 @@ enum Command_ {
     Tasks {
         #[command(subcommand)]
         action: tasks::Tasks,
+    },
+    /// Show pushes that nobody knows the result of, and say what became of one.
+    Outbound {
+        #[command(subcommand)]
+        action: Outbound,
     },
     /// What waits for your answer.
     Gate {
@@ -543,6 +549,23 @@ enum Provider {
 }
 
 #[derive(Subcommand)]
+enum Outbound {
+    /// Show them. What waits for one stays held.
+    List,
+    /// Look at the host once more. If that does not tell, take your word for it.
+    #[command(group(clap::ArgGroup::new("result").required(true)))]
+    Settle {
+        operation_id: String,
+        /// The host has it.
+        #[arg(long, group = "result")]
+        arrived: bool,
+        /// The host does not have it and will not get it.
+        #[arg(long, group = "result")]
+        failed: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Project {
     /// Register a folder or repository and create its Project Coordinator.
     Add { path: PathBuf },
@@ -558,6 +581,18 @@ enum Project {
         project_id: String,
         /// Allow exactly these names, replacing the list. Repeat for each.
         #[arg(long = "allow", value_name = "NAME")]
+        allow: Vec<String>,
+        /// Allow none.
+        #[arg(long, conflicts_with = "allow")]
+        clear: bool,
+    },
+    /// Show or set what this project's harnesses may do with the credentials in `config.toml`.
+    Outbound {
+        project_id: String,
+        /// Allow exactly these, replacing the list: `llm:<credential>:<model>`,
+        /// `svc:<credential>:/<path>` to read that path, `git:<credential>:fetch`, or
+        /// `git:<credential>:push:refs/heads/<branch>`. Repeat for each.
+        #[arg(long = "allow", value_name = "PERMISSION")]
         allow: Vec<String>,
         /// Allow none.
         #[arg(long, conflicts_with = "allow")]
@@ -658,6 +693,7 @@ fn main() -> ExitCode {
             Command_::Space { action } => return remote::space(&home, action).await.map_err(fail),
             Command_::Host { action } => return remote::host(&home, action).await.map_err(fail),
             Command_::Provider { action } => return provider(&home, action).await,
+            Command_::Outbound { action } => return outbound(&home, action).await.map_err(fail),
             Command_::Project { action } => return project(&home, action).await.map_err(fail),
             Command_::Workspace { action } => return workspace(&home, action).await.map_err(fail),
             Command_::Checkpoint { action } => {
@@ -854,9 +890,11 @@ const AGENTS: [&str; 9] = [
 /// commands carry its marker, also when it gives them a terminal.
 pub fn attended() -> bool {
     use std::io::IsTerminal;
-    std::io::stdin().is_terminal()
-        && std::io::stderr().is_terminal()
-        && AGENTS.iter().all(|name| std::env::var_os(name).is_none())
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal() && !by_agent()
+}
+
+fn by_agent() -> bool {
+    AGENTS.iter().any(|name| std::env::var_os(name).is_some())
 }
 
 /// A completed turn succeeds only when the check it was asked to pass did pass.
@@ -1939,6 +1977,44 @@ async fn provider(home: &Path, action: Provider) -> Result<(), (u8, String)> {
     }
 }
 
+/// What no agent may do for itself.
+fn by_a_person() -> Result<(), LinkError> {
+    if !by_agent() {
+        return Ok(());
+    }
+    Err(LinkError::Refused(SeiError {
+        code: ErrorCode::ScopeForbidden,
+        message: "an agent cannot do this; run the command yourself".into(),
+        retryable: false,
+        details: None,
+    }))
+}
+
+/// The parameters to show a project's list, or to replace it.
+fn allowing(project_id: &str, allow: &[String], clear: bool) -> Result<Value, LinkError> {
+    let mut params = json!({ "project_id": project_id });
+    if clear || !allow.is_empty() {
+        by_a_person()?;
+        params["allow"] = json!(allow);
+    }
+    Ok(params)
+}
+
+async fn outbound(home: &Path, action: Outbound) -> Result<(), LinkError> {
+    match action {
+        Outbound::List => send(home, "outbound.list", json!({}), None).await,
+        Outbound::Settle {
+            operation_id,
+            arrived,
+            ..
+        } => {
+            by_a_person()?;
+            let params = json!({ "operation_id": operation_id, "arrived": arrived });
+            send(home, "outbound.settle", params, None).await
+        }
+    }
+}
+
 async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
     let (method, params, key) = match action {
         Project::Add { path } => {
@@ -1962,11 +2038,16 @@ async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
             allow,
             clear,
         } => {
-            let mut params = json!({ "project_id": project_id });
-            if clear || !allow.is_empty() {
-                params["allow"] = json!(allow);
-            }
+            let params = allowing(&project_id, &allow, clear)?;
             ("project.harness_env", params, None)
+        }
+        Project::Outbound {
+            project_id,
+            allow,
+            clear,
+        } => {
+            let params = allowing(&project_id, &allow, clear)?;
+            ("project.outbound", params, None)
         }
     };
     send(home, method, params, key).await

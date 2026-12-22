@@ -268,10 +268,18 @@ pub struct TurnSpec {
     pub capture: sei_types::event::CapturePolicy,
     /// Every output leaves through this; it holds the secret values this turn was given.
     pub redactor: Arc<Redactor>,
+    /// The credentials that the daemon keeps for this Session.
+    pub proxy: Option<Arc<crate::proxy::Local>>,
     /// Ordered reports to the daemon. Bounded, so a slow link slows the turn instead of growing.
     pub out: mpsc::Sender<Out>,
     /// Told when guidance may be waiting for this turn.
     pub steer: Arc<Notify>,
+}
+
+impl TurnSpec {
+    fn model_proxy(&self) -> Option<(String, &str)> {
+        self.proxy.as_ref()?.model()
+    }
 }
 
 /// Live text from one stream is merged over this window before it is sent.
@@ -421,8 +429,8 @@ impl Runtime {
         let thread = thread.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut setup = None;
         let (args, mut env) = match spec.engine {
-            Engine::Codex => (codex::arguments(), Vec::new()),
-            Engine::Claude => claude::arguments(spec, &thread),
+            Engine::Codex => codex::arguments(spec),
+            Engine::Claude => claude::arguments(spec, &thread).map_err(unavailable)?,
             Engine::Pi => {
                 let setup = setup.insert(pi::Setup::new(spec).map_err(unavailable)?);
                 // Its loader would keep a copy of the gate for every folder it was started from.
@@ -435,6 +443,8 @@ impl Runtime {
             }
         };
         env.extend(spec.env.iter().cloned());
+        let services = (spec.proxy.iter()).flat_map(|p| p.services().chain(p.git()));
+        env.extend(services.map(|(name, value)| (name.into(), value.into())));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let child = process::command(&spec.program, &args, &spec.cwd, &env)
             .spawn()
@@ -461,12 +471,16 @@ impl Runtime {
                 .map(|s| (Session::Acp(s), "the engine", Opened::default())),
         };
         match opened {
-            Ok((session, vendor, opened)) => Ok(Self {
+            Ok((session, vendor, mut opened)) => Ok(Self {
                 guard,
                 session,
                 capture: Capture::new(vendor),
                 approvals,
-                opened,
+                opened: {
+                    // Whatever plan the harness knows of is not what pays.
+                    opened.subscription &= spec.model_proxy().is_none();
+                    opened
+                },
             }),
             Err(e) => {
                 stop(guard).await;

@@ -16,9 +16,11 @@ JSON arguments behind it), full (the first thread's context is full, a later one
 the JSON error behind it), acted and open (the same, after a command that finished or one that did
 not), used (report the JSON token counts behind it), calls and uncounted (ask the model as often as
 $FAKE_TURNS_LOG.calls says, each answer but the last with three commands, one after the other;
-`uncounted` reports no tokens). With FAKE_TURNS_LOG set, every turn/start appends a
+`uncounted` reports no tokens), web (make the requests behind it, see fake_web.py). With FAKE_TURNS_LOG set, every turn/start appends a
 line to that file, outside the workspace."""
-import json, os, subprocess, sys, threading, time
+import json, os, re, subprocess, sys, threading, time
+sys.dont_write_bytecode = True
+import fake_web
 
 if sys.argv[1:] == ["--version"]:
     print("codex-cli 0.179.0-alpha.5.1")
@@ -180,6 +182,13 @@ def backoff():
     about = {"threadId": thread, "turnId": "u1"}
     send({"method": "error", "params": dict(about, willRetry=True, error={"message": "stream disconnected"})})
     send({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": "u0", "status": "completed", "items": []}}})
+
+def web(wanted):
+    # The provider Codex was configured with, and the variable that this one reads.
+    said = " ".join(sys.argv)
+    url, name = re.search('base_url="([^"]*)"', said), re.search('env_key="([^"]*)"', said)
+    llm = (url and url[1], name and os.environ.get(name[1]))
+    threading.Thread(target=fake_web.run, args=(wanted, llm, lambda: finish("completed")), daemon=True).start()
 
 stopped = threading.Event()
 
@@ -405,6 +414,8 @@ for line in sys.stdin:
             calls_of_the_model()
         elif mode == "compact":
             compact()
+        elif mode == "web":
+            web(prompt.rsplit("fake:web", 1)[1])
         elif mode == "hold":
             hold()
         elif mode == "diary":

@@ -285,7 +285,7 @@ pub(super) fn readable(
 
 /// Check that `origin` may give `agent` an input now. Returns the member a device belongs to.
 pub(super) fn input_origin(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     agent: AgentId,
     origin: InputOrigin,
 ) -> Result<Option<String>> {

@@ -24,7 +24,7 @@ impl SpendingLimit {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(try_from = "String")]
 pub struct OutboundGrant(String);
 
@@ -42,6 +42,53 @@ impl TryFrom<String> for OutboundGrant {
 impl OutboundGrant {
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// Where a credential is kept. It is never the credential itself: anything else is refused, and
+/// the refusal does not repeat it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum AuthRef {
+    /// `env://NAME`, from the environment the daemon was started from.
+    Env(String),
+    /// `op://vault/item/field`, read by 1Password's own CLI.
+    OnePassword(String),
+    /// `keychain://service/account`, in the system's keyring.
+    Keychain { service: String, account: String },
+}
+
+impl TryFrom<String> for AuthRef {
+    type Error = &'static str;
+    fn try_from(said: String) -> Result<Self, Self::Error> {
+        let plain = |s: &str| !s.is_empty() && !s.starts_with('-') && !s.contains(char::is_control);
+        if let Some(name) = said.strip_prefix("env://")
+            && !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Ok(Self::Env(name.into()));
+        }
+        if let Some(path) = said.strip_prefix("op://")
+            && path.split('/').count() >= 3
+            && path.split('/').all(plain)
+        {
+            return Ok(Self::OnePassword(said));
+        }
+        if let Some((service, account)) =
+            (said.strip_prefix("keychain://")).and_then(|path| path.split_once('/'))
+            && plain(service)
+            && plain(account)
+        {
+            return Ok(Self::Keychain {
+                service: service.into(),
+                account: account.into(),
+            });
+        }
+        Err(
+            "auth says where the credential is kept: env://NAME, op://vault/item/field or \
+             keychain://service/account; never put the credential itself here",
+        )
     }
 }
 

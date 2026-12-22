@@ -8,9 +8,11 @@ running, which ends once $FAKE_TURNS_LOG.go exists; then answer that on its own)
 arguments behind it), error (fail as the JSON behind it says), used (two requests, with what
 they used), calls (ask the model as often as $FAKE_TURNS_LOG.calls says, each answer but the last
 with three commands, and stop before --max-turns is passed), repeats (the same number of requests
-that broke off, each made again). With FAKE_TURNS_LOG set, `<log>.sent` lists every session start,
+that broke off, each made again), web (make the requests behind it, see fake_web.py). With FAKE_TURNS_LOG set, `<log>.sent` lists every session start,
 instruction and prompt, and `<log>.claude` every process."""
 import json, os, sys, threading, time, uuid
+sys.dont_write_bytecode = True
+import fake_web
 
 if sys.argv[1:] == ["--version"]:
     print("2.1.355 (Claude Code)")
@@ -101,6 +103,14 @@ def calls(prompt, repeats=False):
         return
     time.sleep(0.3)  # The last answer takes a moment, in which a turn over its limit is stopped.
     end(prompt)
+
+def web(prompt, wanted):
+    # Settings come before the environment.
+    settings = next(a[11:] for a in sys.argv if a.startswith("--settings="))
+    settings = json.loads(settings if settings.startswith("{") else open(settings).read())
+    env = settings.get("env", {})
+    llm = (env.get("ANTHROPIC_BASE_URL"), env.get("ANTHROPIC_AUTH_TOKEN"))
+    threading.Thread(target=fake_web.run, args=(wanted, llm, lambda: end(prompt)), daemon=True).start()
 
 def edit(prompt):
     with open("hello.txt", "w") as f:
@@ -246,6 +256,8 @@ for line in sys.stdin:
             diary(prompt, text)
         elif mode == "error":
             error(prompt, text)
+        elif mode == "web":
+            web(prompt, text.rsplit("fake:web", 1)[1])
         elif mode in ("calls", "repeats"):
             running = prompt
             calls(prompt, mode == "repeats")

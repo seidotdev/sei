@@ -67,6 +67,9 @@ struct Record {
     harness: String,
     thread: Option<String>,
     context: Value,
+    /// Hashes of the permissions it has at the credential proxy.
+    #[serde(default)]
+    leases: std::collections::BTreeMap<String, String>,
 }
 
 /// How a turn on a Worker ended for this daemon.
@@ -283,6 +286,8 @@ pub(crate) struct Runtime {
     pub tools: Value,
     /// Set when the next daemon could not join it.
     pub pinned: bool,
+    /// What it may ask the credential proxy for.
+    pub leases: crate::daemon::proxy::Leases,
     running: Option<Running>,
 }
 
@@ -378,8 +383,14 @@ fn kill(pid: u32) {
     );
 }
 
+/// A Worker from an earlier daemon, and the permissions on its record.
+type Joined = (
+    sei_worker::session::Loaded<Runtime>,
+    std::collections::BTreeMap<String, String>,
+);
+
 /// Join the Workers that an earlier daemon left at work. What is left of others is removed.
-pub(crate) async fn rejoin(home: &Path) -> Vec<sei_worker::session::Loaded<Runtime>> {
+pub(crate) async fn rejoin(home: &Path) -> Vec<Joined> {
     let mut joining = tokio::task::JoinSet::new();
     let posts = std::fs::read_dir(home.join(Post::DIR));
     for file in posts.into_iter().flatten().flatten() {
@@ -487,6 +498,7 @@ impl Runtime {
                 context: Value::Null,
                 tools: Value::Null,
                 pinned: false,
+                leases: Default::default(),
                 running: Some(Running {
                     pid,
                     child: Some(child),
@@ -501,7 +513,7 @@ impl Runtime {
     }
 
     /// Connect to a Worker that an earlier daemon started, once it proves to be the one on record.
-    async fn join(post: &Post, tmp: PathBuf) -> io::Result<sei_worker::session::Loaded<Self>> {
+    async fn join(post: &Post, tmp: PathBuf) -> io::Result<Joined> {
         let record = tokio::fs::read(post.0.with_extension("json")).await?;
         let record: Record = serde_json::from_slice(&record)?;
         let stream = tokio::net::UnixStream::connect(post.socket()).await?;
@@ -546,6 +558,7 @@ impl Runtime {
             context: record.context,
             tools,
             pinned: false,
+            leases: Default::default(),
             running: Some(Running {
                 pid: record.pid,
                 child: None,
@@ -555,7 +568,7 @@ impl Runtime {
                 post: Post(post.0.clone()),
             }),
         };
-        Ok(sei_worker::session::Loaded { runtime, hold })
+        Ok((sei_worker::session::Loaded { runtime, hold }, record.leases))
     }
 
     /// Write down what the next daemon must know, for `session`'s turn. Best effort: without it
@@ -571,6 +584,7 @@ impl Runtime {
             harness: self.harness.clone(),
             thread: self.thread.clone(),
             context: self.context.clone(),
+            leases: self.leases.hashes.clone(),
         };
         let write = || {
             use std::os::unix::fs::OpenOptionsExt;
@@ -1332,7 +1346,7 @@ mod tests {
             };
             let joining = async {
                 let joined = Runtime::join(&post, dir.path().join("tmp")).await;
-                joined.map(|loaded| loaded.runtime.leave()).is_ok()
+                joined.map(|(loaded, _)| loaded.runtime.leave()).is_ok()
             };
             tokio::join!(joining, answering)
         };

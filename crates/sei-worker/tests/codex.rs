@@ -57,6 +57,7 @@ fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, Kept) {
         limits: TurnLimits::default(),
         allow: Vec::new(),
         capture: Default::default(),
+        proxy: None,
         redactor: Redactor::new([SECRET.to_owned()]),
         out,
         steer: Default::default(),

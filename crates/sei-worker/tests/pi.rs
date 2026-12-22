@@ -38,6 +38,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         limits: TurnLimits::default(),
         allow: Vec::new(),
         capture: Default::default(),
+        proxy: None,
         redactor: Redactor::new([]),
         out,
         steer: Default::default(),

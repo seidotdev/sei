@@ -54,7 +54,7 @@ fn devices(db: &Connection) -> Result<Vec<PairedDevice>> {
 }
 
 impl StorePool {
-    async fn reading<T: Send + 'static>(
+    pub(super) async fn reading<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> StoreResult<T> {

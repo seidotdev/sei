@@ -638,7 +638,7 @@ pub(super) async fn invite(shared: &Shared, params: &Value) -> Result<Value, Sei
     }))
 }
 
-fn random() -> Result<String, SeiError> {
+pub(super) fn random() -> Result<String, SeiError> {
     let bytes = sei_crypto::random::<32>().map_err(internal)?;
     Ok(HEXLOWER.encode(&bytes))
 }

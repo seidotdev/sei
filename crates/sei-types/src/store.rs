@@ -697,6 +697,25 @@ pub trait ProjectStore {
         id: crate::id::ProjectId,
         names: Vec<String>,
     ) -> StoreResult<Vec<String>>;
+    /// What this project's harnesses may do with the credentials that Sei keeps.
+    async fn outbound(
+        &self,
+        id: crate::id::ProjectId,
+    ) -> StoreResult<Vec<crate::policy::OutboundGrant>>;
+    /// Replace that list.
+    async fn set_outbound(
+        &self,
+        caller: &StoreCaller,
+        id: crate::id::ProjectId,
+        grants: Vec<crate::policy::OutboundGrant>,
+    ) -> StoreResult<Vec<crate::policy::OutboundGrant>>;
+    /// The same list for a request that `session` makes right now. It is refused unless one of
+    /// its turns runs and whoever asked for that turn still may.
+    async fn outbound_now(
+        &self,
+        id: crate::id::ProjectId,
+        session: crate::id::AgentId,
+    ) -> StoreResult<Vec<crate::policy::OutboundGrant>>;
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1954,15 +1973,46 @@ pub enum EffectClaim {
 pub enum EffectFact {
     /// The other side has it, under this reference of its own.
     Arrived(String),
-    /// The other side never got it.
+    /// The other side has taken it on under this reference, and has not done it yet.
+    Accepted(String),
+    /// The other side never got it, or refused it.
     NeverArrived(String),
     /// Nobody knows.
     Unknown(String),
 }
 
+/// What a Session wants to do outside right now, before anything allows it.
+#[derive(Clone, Debug)]
+pub struct Wish {
+    pub project_id: crate::id::ProjectId,
+    pub agent_id: AgentId,
+    pub operation_id: String,
+    pub action: String,
+    pub destination: String,
+    pub payload: Value,
+    /// In words, for the person who may be asked.
+    pub what: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum Permit {
+    /// The project or an approval allows it.
+    Go(Box<EffectIntent>),
+    /// This gate waits for an answer.
+    Ask(crate::id::GateId),
+    No(&'static str),
+}
+
 /// Actions towards the outside. Whether one was sent is looked up at the other side after a
 /// crash; it is never sent a second time.
 pub trait EffectStore {
+    /// Find what allows `wish`, for a turn that runs now. If nothing does, a gate is opened for
+    /// exactly this, or the one that is open already is returned.
+    async fn permit(&self, wish: &Wish) -> StoreResult<Permit>;
+    /// Where the code is that this Session works on.
+    async fn code_of(&self, session: AgentId) -> StoreResult<std::path::PathBuf>;
+    /// All that is not settled, oldest first. Nothing changes.
+    async fn open_effects(&self) -> StoreResult<Vec<EffectView>>;
     /// Store the intent. The same one again changes nothing and says where it stands.
     async fn intend(&self, intent: &EffectIntent) -> StoreResult<EffectView>;
     /// Check once more that it is allowed, and take the only right to send it.

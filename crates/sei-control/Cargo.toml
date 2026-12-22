@@ -8,11 +8,16 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+bytes = "1"
 data-encoding = "2"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 jiff = "1.0.3"
 nix = { version = "0.31", features = ["dir", "fs", "net", "signal", "user"] }
 sei-crypto = { path = "../sei-crypto" }
 sei-link = { path = "../sei-link" }
+sei-proxy = { path = "../sei-proxy" }
 sei-store = { path = "../sei-store" }
 sei-types = { path = "../sei-types" }
 sei-worker = { path = "../sei-worker" }
@@ -20,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+url = "2"
 uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 ulid = { workspace = true, features = ["std"] }

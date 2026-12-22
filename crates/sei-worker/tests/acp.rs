@@ -26,6 +26,7 @@ async fn an_engine_without_a_sandbox_is_refused_before_anything_starts() {
             limits: TurnLimits::default(),
             allow: Vec::new(),
             capture: Default::default(),
+            proxy: None,
             redactor: sei_worker::stream::Redactor::new([]),
             out,
             steer: Default::default(),

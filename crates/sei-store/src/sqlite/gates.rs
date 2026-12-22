@@ -88,9 +88,15 @@ pub(super) fn forget(tx: &Transaction<'_>, agent: &str, turn: Option<&str>) -> R
     if waits {
         steps::abandon(tx, agent, "failed", "what it waited for was purged")?;
     }
+    // One for a single action does not tell which turn asked.
+    tx.execute(
+        &format!("UPDATE gates SET status='cancelled',resolved_at={NOW}
+         WHERE status='pending' AND ?2 IS NULL AND agent_id=?1 AND payload_json->>'$.request_sha256' IS NOT NULL"),
+        (agent, turn),
+    )?;
     tx.execute(
         &format!("UPDATE gates SET resolution_json=json_remove(resolution_json,'$.note'),
-           payload_json=json_set(json_remove(payload_json,'$.requests'),'$.purged',json('true')) WHERE {QUOTES}"),
+           payload_json=json_set(json_remove(payload_json,'$.requests','$.request_sha256'),'$.purged',json('true')) WHERE {QUOTES}"),
         (agent, turn),
     )?;
     Ok(())
@@ -125,25 +131,32 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
         Option<String>,
         Option<String>,
         Option<String>,
+        bool,
     );
-    let (status, run, duty, agent, task): Row = tx
+    let (status, run, duty, agent, task, action): Row = tx
         .query_row(
-            "SELECT status,payload_json->>'$.run_id',payload_json->>'$.duty_id',agent_id,work_item_id FROM gates WHERE id=?",
+            "SELECT status,payload_json->>'$.run_id',payload_json->>'$.duty_id',agent_id,work_item_id,
+               payload_json->>'$.request_sha256' IS NOT NULL FROM gates WHERE id=?",
             [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?
         .ok_or(StoreError::CannotRun("there is no such gate"))?;
     if status != "pending" {
         return Err(StoreError::GateClosed(status));
     }
-    let (Some(agent), Some(task)) = (agent, task) else {
-        return Err(StoreError::CannotRun("nothing waits for this gate"));
+    let nothing = StoreError::CannotRun("nothing waits for this gate");
+    let Some(agent) = agent else {
+        return Err(nothing);
     };
-    if run.is_some() == duty.is_some() {
-        return Err(StoreError::CannotRun("nothing waits for this gate"));
+    let waiting = [run.is_some(), duty.is_some(), action];
+    if waiting.into_iter().filter(|w| *w).count() != 1 || (task.is_none() && !action) {
+        return Err(nothing);
     }
-    if said.approve && run.is_some() {
+    if said.approve
+        && run.is_some()
+        && let Some(task) = task
+    {
         // Much may have changed since it was asked. The gate stays open for a later answer.
         let task: WorkItemId = task.parse().map_err(|_| StoreError::Reconcile)?;
         runs::refused(tx, task, runs::Check::GoOn)?;

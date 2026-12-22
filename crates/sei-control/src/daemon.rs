@@ -8,7 +8,7 @@ use sei_link::{
     uds,
 };
 use sei_store::{
-    CheckpointStore, ProjectStore, SessionStore, WorkspaceStore,
+    CheckpointStore, EffectStore, ProjectStore, SessionStore, WorkspaceStore,
     sqlite::{StoreError, StorePool},
 };
 use sei_types::{
@@ -34,6 +34,7 @@ use tokio::{
 mod branch;
 mod native;
 mod network;
+pub(crate) mod proxy;
 mod purge;
 mod queue;
 mod tasks;
@@ -181,6 +182,7 @@ struct Shared {
     /// Serializes read-modify-write of the recent-conversation file.
     recent: Mutex<()>,
     network: network::Network,
+    proxy: proxy::Proxy,
     /// Why nothing here goes on, if so. It can be read all the same.
     held: Option<Held>,
     /// History copied from other Spaces. Only somebody on this machine reads it.
@@ -523,8 +525,12 @@ pub async fn run(
     let held = crate::transfer::held(&home, &store).map_err(DaemonError::Init)?;
     // Turns that their Workers still have go on. Every other one that the previous daemon left
     // running is settled as lost, before anyone can connect.
+    let proxying = !config.credentials.is_empty();
+    let proxy = proxy::Proxy::new(config.credentials.clone(), &ambient).map_err(DaemonError::Io)?;
     let mut joined = Vec::new();
-    for loaded in crate::worker::rejoin(&home).await {
+    for (mut loaded, leases) in crate::worker::rejoin(&home).await {
+        let of = loaded.runtime.session.session_id;
+        loaded.runtime.leases = proxy.resume(of, loaded.runtime.project, leases);
         match serde_json::from_value::<Kept>(loaded.runtime.context.clone()) {
             Ok(kept) => joined.push((loaded, kept)),
             Err(e) => {
@@ -640,6 +646,7 @@ pub async fn run(
         ambient,
         recent: Mutex::default(),
         network,
+        proxy,
         held,
         copied: crate::transfer::histories(&home),
     });
@@ -665,7 +672,14 @@ pub async fn run(
     let sweeping = tokio::spawn(sweep(shared.clone()));
     let waking = tokio::spawn(tasks::wake(shared.clone(), left));
     let mut reachable = tokio::spawn(network::run(shared.clone()));
+    let requests = match proxying {
+        true => Some(proxy::listen(&home).map_err(DaemonError::Io)?),
+        false => None,
+    };
     let mut connections = tokio::task::JoinSet::new();
+    // Dropped with everything under way in it when the daemon ends.
+    let mut proxied = tokio::task::JoinSet::new();
+    proxied.spawn(proxy::run(shared.clone(), requests));
     loop {
         tokio::select! {
             accepted = uds::accept(&listener) => {
@@ -1589,11 +1603,15 @@ async fn run_turn(
         ))
     };
     let mut claimed = false;
+    let grants = shared.store.outbound(place.project).await?;
+    let mut wanted = shared.proxy.wanted(&place.choice.provider, &grants);
+    wanted.sort_by(|a, b| a.name.cmp(&b.name));
     loop {
         if let Some(mut loaded) = slot.take() {
             // A loaded process keeps the variables it was started with and its own thread.
             let runtime = &loaded.runtime;
             let fits = runtime.env == place.requested
+                && (runtime.leases.hashes.keys()).eq(wanted.iter().map(|c| &c.name))
                 && runtime.harness == place.choice.provider
                 && session.resume_thread_id.is_some()
                 && runtime.thread == session.resume_thread_id;
@@ -1605,10 +1623,13 @@ async fn run_turn(
         }
         let reused = slot.is_some();
         if slot.is_none() {
-            let values = match shared.values(&place.requested) {
+            let mut values = match shared.values(&place.requested) {
                 Ok(values) => values,
                 Err(reason) => return not_sent(&reason),
             };
+            let (leases, given) =
+                (shared.proxy).lease(&shared.path, session.session_id, place.project, &wanted)?;
+            values.extend(given);
             let started = crate::worker::Runtime::start(
                 session,
                 place.project,
@@ -1618,7 +1639,9 @@ async fn run_turn(
                 &shared.path,
                 shared.window,
             );
-            *slot = Some(started.map_err(internal)?);
+            let mut started = started.map_err(internal)?;
+            started.runtime.leases = leases;
+            *slot = Some(started);
         }
         let loaded = slot.as_mut().expect("just loaded");
         // Read last: the turn's `message.user` is already on the stream.
@@ -2174,6 +2197,35 @@ async fn handle(
             };
             Ok(json!({ "project_id": id, "harness_env": names }))
         }
+        "project.outbound" => {
+            let id = project_id(params)?;
+            let grants = match params.get("allow") {
+                Some(allow) => {
+                    let grants: Vec<sei_types::policy::OutboundGrant> =
+                        serde_json::from_value(allow.clone())
+                            .map_err(|e| error(ErrorCode::InvalidParams, &e.to_string()))?;
+                    shared.proxy.check(&grants)?;
+                    (shared.store.set_outbound(&StoreCaller::Host, id, grants)).await?
+                }
+                None => shared.store.outbound(id).await?,
+            };
+            Ok(json!({ "project_id": id, "outbound": grants }))
+        }
+        "outbound.list" => {
+            let open = shared.store.open_effects().await?;
+            Ok(json!({ "outbound": open }))
+        }
+        "outbound.settle" => {
+            let (Some(id), Some(arrived)) =
+                (params["operation_id"].as_str(), params["arrived"].as_bool())
+            else {
+                return Err(error(
+                    ErrorCode::InvalidParams,
+                    "operation_id and arrived are required",
+                ));
+            };
+            Ok(json!(proxy::git::settle(shared, id, arrived).await?))
+        }
         "project.inspect" => {
             let project = shared.store.project(project_id(params)?).await?;
             let path = shared.path.clone();
@@ -2384,6 +2436,15 @@ async fn approved_env(
                 .ok_or_else(|| error(ErrorCode::InvalidParams, "pass_env must be names"))
         })
         .collect::<Result<_, _>>()?;
+    if let Some(kept) = requested.iter().find(|n| shared.proxy.keeps(n)) {
+        return Err(error(
+            ErrorCode::ScopeForbidden,
+            &format!(
+                "{kept} is a credential in config.toml, so no harness gets it; allow what it may \
+                 be used for with `sei project outbound`"
+            ),
+        ));
+    }
     let approved = shared.store.harness_env(project).await?;
     let refused: Vec<&str> = requested
         .iter()
@@ -2399,11 +2460,9 @@ async fn approved_env(
             ),
         ));
     }
-    // shortcut: known secrets are this project's approved values; add the proxy vault's live
-    // secrets when the credential proxy lands.
-    let secrets = approved
-        .iter()
-        .filter_map(|n| shared.ambient.get(n).cloned());
+    let secrets = (approved.iter())
+        .filter_map(|n| shared.ambient.get(n).cloned())
+        .chain(shared.proxy.known(&shared.ambient).await);
     Ok((requested, sei_worker::stream::Redactor::new(secrets)))
 }
 
@@ -2555,7 +2614,7 @@ async fn accept_exec(
         result,
         Some(Launch {
             session,
-            prompt: prompt.to_owned(),
+            prompt: shared.proxy.without(prompt, &shared.ambient).await,
             hold,
             gate,
             place: Place {
@@ -2656,7 +2715,7 @@ async fn accept_resume(
         result,
         Some(Launch {
             session,
-            prompt: prompt.to_owned(),
+            prompt: shared.proxy.without(prompt, &shared.ambient).await,
             hold,
             gate: None,
             place,

@@ -1,17 +1,27 @@
 //! Actions towards the outside. Each is stored before it is sent, and sent by whoever claimed it,
 //! once. What a crash leaves open is settled by what the other side knows, never by sending.
-use super::{Result, StoreError, StorePool, project::NOW, runs};
+use super::{
+    Result, StoreError, StorePool,
+    project::{self, NOW},
+    runs,
+};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 use sei_types::{
-    id::WorkItemId,
+    id::{AgentId, GateId, WorkItemId},
     sanitize::canonical_content_sha256,
-    store::{EffectClaim, EffectFact, EffectIntent, EffectStore, EffectView, StoreResult},
+    store::{
+        Asked, EffectClaim, EffectFact, EffectIntent, EffectStore, EffectView, Permit, StoreResult,
+        Wish,
+    },
 };
-use serde_json::json;
+use serde_json::{Value, json};
+use std::path::PathBuf;
 
 /// The Task `w` has done something nobody knows the result of yet.
 pub(super) const UNSETTLED: &str = "EXISTS(SELECT 1 FROM effect_receipts f WHERE f.state IN ('pending','sending','unknown') AND (f.work_item_id=w.id OR f.agent_id=w.bound_agent_id))";
 pub(super) const UNSETTLED_WHY: &str = "it is not known yet what an action towards the outside did";
+/// The `grant_ref` of what the project's own list allows.
+const PROJECT: &str = "project";
 const OF: &str = "operation_id,action,destination,state,external_ref,last_error";
 /// The run `s` is a step of has done something nobody knows the result of yet.
 pub(super) const OPEN: &str = "EXISTS(SELECT 1 FROM effect_receipts f WHERE f.agent_id=s.agent_id AND f.run_id=s.run_id AND f.state IN ('pending','sending','unknown'))";
@@ -55,7 +65,11 @@ fn allowed(tx: &Transaction<'_>, id: &str) -> Result<()> {
              AND r.task_id=e.work_item_id AND r.agent_id=e.agent_id),
            EXISTS(SELECT 1 FROM gates g WHERE g.id=e.grant_ref AND g.status='approved'
              AND g.payload_json->>'$.request_sha256'=e.request_sha256 AND (g.agent_id=e.agent_id OR g.work_item_id=e.work_item_id)
+             AND NOT EXISTS(SELECT 1 FROM effect_receipts o WHERE o.grant_ref=g.id AND o.operation_id<>e.operation_id)
              AND NOT EXISTS(SELECT 1 FROM paired_devices d WHERE d.id=g.resolution_json->>'$.device_id' AND d.revoked_at IS NOT NULL))
+           OR (e.grant_ref='project' AND EXISTS(SELECT 1 FROM agents a JOIN workspaces k ON k.id=a.workspace_id
+             JOIN projects p ON p.id=k.project_id AND p.deleted_at IS NULL, json_each(p.meta_json,'$.outbound') j
+             WHERE a.id=e.agent_id AND j.value=e.action))
            OR EXISTS(SELECT 1 FROM standing_grants g JOIN agents a ON a.id=e.agent_id
              WHERE g.id=e.grant_ref AND g.grant_kind='outbound_action' AND g.scope=e.action
              AND g.bot_id IN (a.id,a.parent_agent_id) AND g.revoked_at IS NULL AND g.suspended_at IS NULL
@@ -80,13 +94,90 @@ fn allowed(tx: &Transaction<'_>, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// What an approval of this action holds for.
+fn digest(action: &str, destination: &str, payload: &Value) -> Result<String> {
+    Ok(canonical_content_sha256(
+        &json!({ "action": action, "destination": destination, "payload": payload }),
+    )?)
+}
+
+fn permit(tx: &Transaction<'_>, wish: &Wish) -> Result<Permit> {
+    let agent = wish.agent_id.to_string();
+    let grants = project::outbound_now(tx, &wish.project_id.to_string(), wish.agent_id)?;
+    let digest = digest(&wish.action, &wish.destination, &wish.payload)?;
+    let open: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM effect_receipts WHERE request_sha256=? AND state IN ('pending','sending','unknown'))",
+        [&digest],
+        |r| r.get(0),
+    )?;
+    if open {
+        return Ok(Permit::No(
+            "it is not known yet what became of the same action before",
+        ));
+    }
+    let run: Option<(String, String)> = tx
+        .query_row(
+            "SELECT task_id,id FROM runs WHERE agent_id=? AND outcome IS NULL",
+            [&agent],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let go = |grant_ref: String| -> Result<Permit> {
+        let task = run.as_ref().map(|(task, _)| task.parse()).transpose();
+        Ok(Permit::Go(Box::new(EffectIntent {
+            operation_id: wish.operation_id.clone(),
+            agent_id: wish.agent_id,
+            task_id: task.map_err(|_| StoreError::Reconcile)?,
+            run_id: run.as_ref().map(|(_, run)| run.clone()),
+            action: wish.action.clone(),
+            destination: wish.destination.clone(),
+            payload: wish.payload.clone(),
+            grant_ref,
+        })))
+    };
+    if grants.iter().any(|grant| grant.as_str() == wish.action) {
+        return go(PROJECT.into());
+    }
+    let asked: Option<(String, String)> = tx
+        .query_row(
+            "SELECT id,status FROM gates g WHERE agent_id=? AND payload_json->>'$.request_sha256'=?
+             AND NOT EXISTS(SELECT 1 FROM effect_receipts e WHERE e.grant_ref=g.id) ORDER BY rowid DESC LIMIT 1",
+            [&agent, &digest],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((id, status)) = asked {
+        return match status.as_str() {
+            "approved" => go(id),
+            "pending" => Ok(Permit::Ask(id.parse().map_err(|_| StoreError::Reconcile)?)),
+            _ => Ok(Permit::No("a person refused it")),
+        };
+    }
+    let id: GateId = project::new_id("gat_");
+    let requests = [Asked {
+        what: wish.what.clone(),
+        tool: wish.action.clone(),
+        params: json!({ "destination": wish.destination, "payload": wish.payload }),
+        sha256: digest.clone(),
+    }];
+    // The history says nothing of it: the turn that asks is writing there.
+    tx.execute(
+        &format!("INSERT INTO gates(id,workspace_id,work_item_id,agent_id,kind,triggered_by_role,title,payload_json,created_at)
+         SELECT ?1,a.workspace_id,?2,a.id,'approval',
+           coalesce((SELECT origin_role FROM work_items WHERE id=?2),'unknown'),'A Session wants to change something outside',?3,{NOW}
+         FROM agents a WHERE a.id=?4"),
+        (id.to_string(), run.as_ref().map(|(task, _)| task),
+         json!({ "requests": requests, "request_sha256": digest }).to_string(), &agent),
+    )?;
+    Ok(Permit::Ask(id))
+}
+
 fn intend(tx: &Transaction<'_>, new: &EffectIntent) -> Result<EffectView> {
     if new.operation_id.trim().is_empty() || (new.run_id.is_some() && new.task_id.is_none()) {
         return Err(StoreError::InvalidEvent);
     }
     // Shown to whoever approves it, so it is all that will be sent, and where.
-    let digest = canonical_content_sha256(&json!({ "action": new.action,
-        "destination": new.destination, "payload": new.payload }))?;
+    let digest = digest(&new.action, &new.destination, &new.payload)?;
     let prior: Option<(String, String, Option<String>, Option<String>)> = tx
         .query_row(
             "SELECT request_sha256,agent_id,work_item_id,run_id FROM effect_receipts WHERE operation_id=?",
@@ -156,7 +247,13 @@ fn settle(tx: &Transaction<'_>, id: &str, fact: &EffectFact) -> Result<EffectVie
         // Never claimed, so nobody can know anything about it.
         ("pending" | "withdrawn" | "dropped", _) => return Err(StoreError::Conflict),
         // The first proof counts. A second answer or a late doubt changes nothing.
-        ("sent", _) | ("failed", EffectFact::Unknown(_) | EffectFact::NeverArrived(_)) => {}
+        ("sent", _)
+        | (
+            "failed",
+            EffectFact::Unknown(_) | EffectFact::NeverArrived(_) | EffectFact::Accepted(_),
+        ) => {}
+        // It stays open until the other side has done it.
+        (_, EffectFact::Accepted(external)) => put(tx, id, "sending", Some(external), None)?,
         (_, EffectFact::Arrived(external)) => put(tx, id, "sent", Some(external), None)?,
         (_, EffectFact::NeverArrived(why)) => put(tx, id, "failed", None, Some(why))?,
         (_, EffectFact::Unknown(why)) => put(tx, id, "unknown", None, Some(why))?,
@@ -166,11 +263,15 @@ fn settle(tx: &Transaction<'_>, id: &str, fact: &EffectFact) -> Result<EffectVie
 
 fn unsettled(tx: &Transaction<'_>) -> Result<Vec<EffectView>> {
     tx.execute(
-        &format!("UPDATE effect_receipts SET state='unknown',last_error='nobody saw what became of it',updated_at={NOW} WHERE state='sending'"),
+        &format!("UPDATE effect_receipts SET state='unknown',last_error='nobody saw what became of it',updated_at={NOW} WHERE state='sending' AND external_ref IS NULL"),
         [],
     )?;
-    let mut query = tx.prepare(&format!(
-        "SELECT {OF} FROM effect_receipts WHERE state IN ('pending','unknown') ORDER BY rowid"
+    open(tx)
+}
+
+fn open(db: &Connection) -> Result<Vec<EffectView>> {
+    let mut query = db.prepare(&format!(
+        "SELECT {OF} FROM effect_receipts WHERE state IN ('pending','sending','unknown') ORDER BY rowid"
     ))?;
     Ok(query
         .query_map([], view)?
@@ -178,6 +279,28 @@ fn unsettled(tx: &Transaction<'_>) -> Result<Vec<EffectView>> {
 }
 
 impl EffectStore for StorePool {
+    async fn permit(&self, wish: &Wish) -> StoreResult<Permit> {
+        let wish = wish.clone();
+        self.queued(move |tx| permit(tx, &wish)).await
+    }
+
+    async fn code_of(&self, session: AgentId) -> StoreResult<PathBuf> {
+        self.reading(move |db| {
+            let root: String = db.query_row(
+                "SELECT c.root_path FROM agents a JOIN workspaces k ON k.id=a.workspace_id
+                 JOIN checkouts c ON c.id=k.checkout_id WHERE a.id=?",
+                [session.to_string()],
+                |r| r.get(0),
+            )?;
+            Ok(root.into())
+        })
+        .await
+    }
+
+    async fn open_effects(&self) -> StoreResult<Vec<EffectView>> {
+        self.reading(open).await
+    }
+
     async fn intend(&self, intent: &EffectIntent) -> StoreResult<EffectView> {
         let intent = intent.clone();
         self.queued(move |tx| intend(tx, &intent)).await
