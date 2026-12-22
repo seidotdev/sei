@@ -190,6 +190,8 @@ for line in sys.stdin:
         prompt, text = message["uuid"], message["message"]["content"]
         record(".sent", "prompt:" + text)
         mode = text.rsplit("fake:", 1)[-1].split()[0]
+        if text.startswith("The user has approved"):
+            mode = "ask"
         if mode == "vanish":
             sys.exit(1)
         system("session_state_changed", state="running")
@@ -200,6 +202,13 @@ for line in sys.stdin:
             tool("t3", "Bash", {"command": "make migrate"})
         elif mode == "ask":
             running = prompt
+            def ran(response):
+                if response["behavior"] == "allow":
+                    with open("ran.txt", "a") as f:
+                        f.write("touch ran.txt\n")
+                    answer("t4", "")
+                    end(prompt)
+            waiting["ask1"] = ran
             tool("t4", "Bash", {"command": "touch ran.txt"})
             send({"type": "control_request", "request_id": "ask1", "request": {
                 "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "t4",

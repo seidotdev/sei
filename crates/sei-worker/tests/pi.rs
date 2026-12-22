@@ -35,6 +35,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         resume_thread_id: None,
         env: clean_env(host, &["FAKE_TURNS_LOG".into()], "run-1"),
         policy: Policy::default(),
+        allow: Vec::new(),
         capture: Default::default(),
         redactor: Redactor::new([]),
         out,

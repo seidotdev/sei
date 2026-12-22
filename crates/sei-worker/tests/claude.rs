@@ -32,6 +32,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, tokio::sync::mpsc::UnboundedRece
         resume_thread_id: None,
         env: clean_env(host, &["FAKE_TURNS_LOG".into()], "run-1"),
         policy: Policy::default(),
+        allow: Vec::new(),
         capture: Default::default(),
         redactor: Redactor::new([]),
         out,
@@ -177,9 +178,21 @@ async fn a_cancelled_turn_leaves_the_session_usable_and_a_refused_request_ends_i
     };
     assert!(requests[0].contains("touch ran.txt"), "{requests:?}");
     assert!(runtime.is_none());
-    let sent = sent(dir.path());
-    assert_eq!(sent.iter().filter(|s| *s == "start").count(), 1);
-    assert!(sent.contains(&"answer:deny".into()), "{sent:?}");
+    let said = sent(dir.path());
+    assert_eq!(said.iter().filter(|s| *s == "start").count(), 1);
+    assert!(said.contains(&"answer:deny".into()), "{said:?}");
+
+    // Once somebody approved exactly that, it is done.
+    let [asked] = &outcome.approvable[..] else {
+        panic!("{:?}", outcome.approvable);
+    };
+    assert_eq!(asked.tool, "Bash");
+    let (mut turn, _outs) = spec(dir.path(), "fake:ask");
+    turn.allow = vec![asked.sha256.clone()];
+    let outcome = run_turn(&mut runtime, turn, pending()).await.unwrap();
+    assert_eq!(outcome.end, TurnEnd::Completed);
+    assert!(sent(dir.path()).contains(&"answer:allow".into()));
+    assert!(dir.path().join("work/ran.txt").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -849,6 +849,8 @@ pub enum Cause {
     NotSignedIn,
     /// The model's service failed or could not be reached.
     ServiceDown,
+    /// It asked for something that nobody could approve then.
+    NeedsApproval,
 }
 
 /// How a delegated turn ended, as the host records it. `Unknown` means the host lost sight of
@@ -1461,8 +1463,63 @@ pub struct NextStep {
     pub prompt: String,
     /// See [`RunRequest::launch`].
     pub launch: Value,
-    /// The same step goes on at this time, and rests until then. `None` is a new step, now.
-    pub at: Option<String>,
+    pub when: When,
+}
+
+#[derive(Clone, Debug)]
+pub enum When {
+    /// A new step, now.
+    Now,
+    /// The same step goes on at this time, and rests until then.
+    At(String),
+    /// The same step goes on once somebody approves all of this.
+    Approved(Vec<Asked>),
+}
+
+/// One request of a harness that nobody could answer while its turn ran.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asked {
+    /// In words, for the person who decides.
+    pub what: String,
+    pub tool: String,
+    /// All that the harness said it would do, without the secrets known here.
+    pub params: Value,
+    /// Of the tool, its place and `params`. An approval holds for exactly this.
+    pub sha256: String,
+}
+
+/// Something that waits, or waited, for a person's answer.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GateView {
+    pub gate_id: crate::id::GateId,
+    pub status: String,
+    pub title: String,
+    pub work_item_id: Option<String>,
+    pub session_id: Option<AgentId>,
+    /// The run that goes on, or ends, with the answer.
+    pub run_id: Option<String>,
+    pub requests: Vec<Asked>,
+    pub created_at: String,
+    pub resolved_at: Option<String>,
+    pub resolution: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GateAnswer {
+    #[serde(skip)]
+    pub idempotency_key: String,
+    pub gate_id: crate::id::GateId,
+    pub approve: bool,
+    /// Given to the model with an approval, kept with a refusal.
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateAnswered {
+    pub gate_id: crate::id::GateId,
+    pub status: String,
+    pub session_id: AgentId,
+    pub run: RunState,
 }
 
 /// Where a run is after one of its steps ended.
@@ -1473,6 +1530,9 @@ pub struct RunState {
     pub outcome: Option<String>,
     /// It rests until then.
     pub wakes_at: Option<String>,
+    /// It waits for this to be answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_id: Option<crate::id::GateId>,
 }
 
 /// A step that is to be carried out now.
@@ -1504,6 +1564,9 @@ pub struct RunView {
     pub definition: Value,
     pub attempts: Vec<AttemptView>,
     pub steps: Vec<StepView>,
+    /// What it did, or may have done, outside of this machine.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<EffectView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1577,6 +1640,82 @@ pub trait TaskStore {
     async fn due_steps(&self, left: bool) -> StoreResult<Vec<DueStep>>;
     /// Milliseconds until the first resting step is due.
     async fn next_wake(&self) -> StoreResult<Option<i64>>;
+    /// Newest first. `open` leaves out those that were answered or withdrawn.
+    async fn gates(
+        &self,
+        only: Option<crate::id::GateId>,
+        open: bool,
+    ) -> StoreResult<Vec<GateView>>;
+    /// Answer what a run waits for. An approval lets the same step go on, unless the Task may no
+    /// longer run: then it is refused and the gate stays open. A refusal ends the run. The first
+    /// answer counts.
+    async fn resolve_gate(
+        &self,
+        caller: &StoreCaller,
+        answer: &GateAnswer,
+    ) -> StoreResult<GateAnswered>;
+}
+
+/// An action towards the outside, as it will be sent. It is stored before anything is sent.
+#[derive(Clone, Debug, Serialize)]
+pub struct EffectIntent {
+    /// Names the action at the other side too, for good.
+    pub operation_id: String,
+    pub agent_id: AgentId,
+    pub task_id: Option<crate::id::WorkItemId>,
+    pub run_id: Option<String>,
+    pub action: String,
+    pub destination: String,
+    pub payload: Value,
+    /// The answered gate or the standing grant that allows it.
+    pub grant_ref: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EffectView {
+    pub operation_id: String,
+    pub action: String,
+    pub destination: String,
+    /// `pending`, `sending`, `sent`, `failed`, `unknown`, `dropped` or `withdrawn`.
+    pub state: String,
+    pub external_ref: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// What came of asking for the right to send.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EffectClaim {
+    /// Send this now, once.
+    Send(Value),
+    /// It may no longer be sent, and never was.
+    Withdrawn(String),
+    /// It was claimed before. Whoever did that may have sent it.
+    Taken(String),
+}
+
+/// What is known of an action that was claimed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EffectFact {
+    /// The other side has it, under this reference of its own.
+    Arrived(String),
+    /// The other side never got it.
+    NeverArrived(String),
+    /// Nobody knows.
+    Unknown(String),
+}
+
+/// Actions towards the outside. Whether one was sent is looked up at the other side after a
+/// crash; it is never sent a second time.
+pub trait EffectStore {
+    /// Store the intent. The same one again changes nothing and says where it stands.
+    async fn intend(&self, intent: &EffectIntent) -> StoreResult<EffectView>;
+    /// Check once more that it is allowed, and take the only right to send it.
+    async fn claim_effect(&self, operation_id: &str) -> StoreResult<EffectClaim>;
+    /// Returns where it stands afterwards. That it arrived is final, however late it is known.
+    async fn settle_effect(&self, operation_id: &str, fact: EffectFact) -> StoreResult<EffectView>;
+    /// After a restart: what an earlier process may have sent is unknown now. Returns all that
+    /// is not settled, oldest first.
+    async fn unsettled_effects(&self) -> StoreResult<Vec<EffectView>>;
 }
 
 /// A conversation taken over from a vendor CLI's own session file.

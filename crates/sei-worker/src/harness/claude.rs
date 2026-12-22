@@ -668,7 +668,17 @@ impl Approvals {
             (None, Some((path, _))) => format!("use {tool} on {}", path.display()),
             (None, None) => format!("use {tool}"),
         };
-        match self.ask(target, context.agent_id.is_some(), None, what) {
+        let exact = || {
+            let mut input = input.clone();
+            // The model words it anew each time, and it changes nothing.
+            input.remove("description");
+            let stopped_at = context.blocked_path.as_deref();
+            Some((
+                tool.to_owned(),
+                json!({ "input": input, "stopped_at": stopped_at }),
+            ))
+        };
+        match self.ask_for(target, context.agent_id.is_some(), None, what, exact) {
             true => PermissionResult::allow(),
             false => PermissionResult::deny("not authorized"),
         }

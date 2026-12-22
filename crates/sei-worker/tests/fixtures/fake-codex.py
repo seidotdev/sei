@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A stand-in for `codex app-server` over stdio. FAKE_CODEX picks the behavior:
-edit (write hello.txt), env (dump the environment, then edit), ask (request a command
-approval), noisy (flood stderr, start a grandchild, then never finish), crash (flood stderr
+edit (write hello.txt), env (dump the environment, then edit), ask (request approval of the
+command behind it, and run it if it gets that), again (the same, twice), noisy (flood stderr, start a grandchild, then never finish), crash (flood stderr
 and exit before the handshake), stream (stream a message with SYNTH_SECRET split across
 deltas, run a command, then finish with a shorter final text), hang (start a command and a
 message, then wait to be interrupted), count (write how many turns ran to answer.txt), cheat
@@ -256,6 +256,10 @@ def started():
     except (KeyError, OSError):
         return 0
 
+def ask(ident="s1"):
+    send({"id": ident, "method": "item/commandExecution/requestApproval",
+          "params": {"threadId": thread, "turnId": "u1", "itemId": "i1", "command": wanted, "cwd": "/"}})
+
 def state(name):
     # What a test wrote to $FAKE_TURNS_LOG.<name>: account, or inject (unsupported or vanish).
     try:
@@ -333,6 +337,9 @@ for line in sys.stdin:
             mode = "count"
         if prompt.startswith("The usage limit"):
             mode = state("later") or "edit"
+        if prompt.startswith("The user has approved"):
+            mode = "ask"
+        wanted = prompt.partition("fake:ask ")[2] or state("ask") or "touch ran.txt"
         if mode == "vanish":
             os._exit(1)
         send({"id": ident, "result": {"turn": {"id": "u1", "status": "inProgress", "items": []}}})
@@ -384,9 +391,8 @@ for line in sys.stdin:
             for counts in json.loads(prompt.rsplit("fake:used", 1)[1]):
                 used(counts)
             finish("completed")
-        elif mode == "ask":
-            send({"id": "s1", "method": "item/commandExecution/requestApproval",
-                  "params": {"threadId": thread, "turnId": "u1", "itemId": "i1", "command": "touch ran.txt", "cwd": "/"}})
+        elif mode in ("ask", "again"):
+            ask()
     elif method == "turn/steer":
         given = message["params"]
         sent("steer:%s:%s" % (given["expectedTurnId"], given["input"][0]["text"]))
@@ -402,8 +408,13 @@ for line in sys.stdin:
             finish("interrupted")
     elif calls and ident == "d%d" % calls:
         told(message["result"])
-    elif ident == "s1":
+    elif ident in ("s1", "s2"):
         decision = message.get("result", {}).get("decision", "error")
         note("decision", decision)
         if decision == "accept":
-            note("ran.txt", "")
+            with open("ran.txt", "a") as f:
+                f.write(wanted + "\n")
+            if mode == "again" and ident == "s1":
+                ask("s2")
+            else:
+                finish("completed")

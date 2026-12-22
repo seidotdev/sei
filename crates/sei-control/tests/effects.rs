@@ -1,0 +1,360 @@
+//! Actions towards the outside, against a receiver on this machine that keeps all it is told to
+//! do. A process of its own does each and is killed on the way.
+use sei_control::effects::{Remote, carry_out, reconcile};
+use sei_store::{EffectStore, ProjectStore, TaskStore, WorkspaceStore, sqlite::StorePool};
+use sei_types::{
+    id::AgentId,
+    schema::{CheckoutKind, ProjectKind, WorkItemKind},
+    store::{
+        Choice, EffectFact, EffectIntent, EffectView, ProjectRegistration, RunRequest, StoreCaller,
+        WorkItemDraft, WorkspaceCreate,
+    },
+};
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    path::Path,
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const CRASH: &str = "SEI_TEST_EFFECT_CRASH";
+
+/// Does whatever it is told, as often as it is told, so that a repetition shows.
+#[derive(Clone)]
+struct Receiver {
+    at: SocketAddr,
+    done: Arc<Mutex<Vec<Value>>>,
+    mute: Arc<AtomicBool>,
+}
+
+impl Receiver {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let new = Self {
+            at: listener.local_addr().unwrap(),
+            done: Arc::default(),
+            mute: Arc::default(),
+        };
+        let own = new.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                own.serve(stream.unwrap());
+            }
+        });
+        new
+    }
+
+    fn serve(&self, mut stream: TcpStream) {
+        let mut line = String::new();
+        let _ = BufReader::new(&stream).read_line(&mut line);
+        let Ok(told) = serde_json::from_str::<Value>(&line) else {
+            return;
+        };
+        let mut done = self.done.lock().unwrap();
+        if told["do"].is_string() {
+            done.push(told.clone());
+        }
+        let id = [&told["do"], &told["ask"]]
+            .into_iter()
+            .find(|v| v.is_string());
+        let has = done.iter().position(|d| Some(&d["do"]) == id);
+        if !self.mute.load(Ordering::Relaxed) {
+            let _ = writeln!(stream, "{}", json!({ "has": has.map(|n| format!("r{n}")) }));
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.done.lock().unwrap().len()
+    }
+}
+
+struct Loopback {
+    at: SocketAddr,
+    /// Where this process dies.
+    crash: Option<String>,
+}
+
+impl Loopback {
+    fn dies(&self, at: &str) {
+        if self.crash.as_deref() == Some(at) {
+            let me = nix::unistd::Pid::this();
+            nix::sys::signal::kill(me, nix::sys::signal::Signal::SIGKILL).unwrap();
+        }
+    }
+
+    fn tell(&self, what: Value) -> EffectFact {
+        let mut stream = TcpStream::connect(self.at).unwrap();
+        writeln!(stream, "{what}").unwrap();
+        self.dies("sent");
+        let mut line = String::new();
+        let _ = BufReader::new(&stream).read_line(&mut line);
+        self.dies("received");
+        match serde_json::from_str::<Value>(&line) {
+            Err(_) => EffectFact::Unknown("no answer".into()),
+            Ok(said) => match said["has"].as_str() {
+                Some(its) => EffectFact::Arrived(its.into()),
+                None => EffectFact::NeverArrived("it is not there".into()),
+            },
+        }
+    }
+}
+
+impl Remote for Loopback {
+    async fn send(&self, effect: &EffectView, payload: &Value) -> EffectFact {
+        self.dies("claimed");
+        self.tell(json!({ "do": effect.operation_id, "what": payload }))
+    }
+
+    async fn look_up(&self, effect: &EffectView) -> EffectFact {
+        self.tell(json!({ "ask": effect.operation_id }))
+    }
+}
+
+/// A Task whose first run is at a step that has not begun, and an action that a grant allows.
+async fn fixture(space: &Path) -> (StorePool, AgentId, EffectIntent) {
+    let host = &StoreCaller::Host;
+    let store = StorePool::open(space).unwrap();
+    store.init_space().await.unwrap();
+    let project = ProjectRegistration {
+        idempotency_key: "p".into(),
+        canonical_key: "git:h/a/demo".into(),
+        kind: ProjectKind::Git,
+        title: "Demo".into(),
+        root_path: "/work/demo".into(),
+    };
+    let project_id = (store.register_project(host, &project).await.unwrap()).project_id;
+    let workspace = WorkspaceCreate {
+        idempotency_key: "w".into(),
+        project_id,
+        title: "w".into(),
+        kind: CheckoutKind::LocalCheckout,
+        root_path: "/work/demo".into(),
+        branch: None,
+        base_ref: None,
+        managed: false,
+        repos: None,
+    };
+    let workspace = store.create_workspace(host, &workspace).await.unwrap();
+    let task = WorkItemDraft {
+        idempotency_key: "t".into(),
+        kind: WorkItemKind::Task,
+        project_id,
+        parent_id: None,
+        goal_id: None,
+        title: "Release".into(),
+        objective: None,
+        done_when: None,
+        verify: None,
+    };
+    let task_id = store.create_work_item(host, &task).await.unwrap();
+    let run = RunRequest {
+        idempotency_key: "r".into(),
+        request: json!({}),
+        task_id,
+        revision: 1,
+        workspace_id: Some(workspace.workspace_id),
+        choice: Some(Choice {
+            provider: "codex".into(),
+            model: None,
+        }),
+        fresh_context: None,
+        reviewed: false,
+        retry: None,
+        launch: json!({}),
+    };
+    let run = store.run_task(host, &run).await.unwrap();
+    let agent_id = run.session.session_id;
+    db(space)
+        .execute(
+            "INSERT INTO standing_grants(id,bot_id,scope,model,grant_kind,policy_json,granted_by_member,expires_at,created_at)
+             VALUES('grt_1',?,'post','m','outbound_action','{\"destinations\":[\"here\"]}','owner','2999-01-01T00:00:00Z','now')",
+            [agent_id.to_string()],
+        )
+        .unwrap();
+    let intent = EffectIntent {
+        operation_id: "release-1".into(),
+        agent_id,
+        task_id: Some(task_id),
+        run_id: Some(run.run_id),
+        action: "post".into(),
+        destination: "here".into(),
+        payload: json!({ "text": "released" }),
+        grant_ref: "grt_1".into(),
+    };
+    (store, agent_id, intent)
+}
+
+fn db(space: &Path) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(space.join("sei.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db
+}
+
+/// Not a test: the process that [`reconcile_on_restart_after_send_or_revocation`] starts.
+#[tokio::test]
+async fn one_that_dies() {
+    let Ok(given) = std::env::var(CRASH) else {
+        return;
+    };
+    let given: Value = serde_json::from_str(&given).unwrap();
+    let text = |key: &str| given[key].as_str().unwrap().to_owned();
+    let store = StorePool::open(Path::new(&text("space"))).unwrap();
+    let intent = EffectIntent {
+        operation_id: "release-1".into(),
+        agent_id: text("agent").parse().unwrap(),
+        task_id: Some(text("task").parse().unwrap()),
+        run_id: Some(text("run")),
+        action: "post".into(),
+        destination: "here".into(),
+        payload: json!({ "text": "released" }),
+        grant_ref: "grt_1".into(),
+    };
+    let remote = Loopback {
+        at: text("at").parse().unwrap(),
+        crash: Some(text("crash")),
+    };
+    remote.dies("nothing");
+    if text("crash") == "intent" {
+        store.intend(&intent).await.unwrap();
+        remote.dies("intent");
+    }
+    carry_out(&store, &remote, &intent).await.unwrap();
+    remote.dies("settled");
+}
+
+/// Let a process of its own carry it out and die at `crash`.
+async fn die(
+    space: &Path,
+    intent: &EffectIntent,
+    receiver: &Receiver,
+    crash: &str,
+    arrived: usize,
+) {
+    let given = json!({ "space": space, "agent": intent.agent_id, "task": intent.task_id,
+        "run": intent.run_id, "at": receiver.at.to_string(), "crash": crash });
+    let died = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "one_that_dies"])
+        .env(CRASH, given.to_string())
+        .output()
+        .unwrap();
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(died.status.signal(), Some(9), "{crash}: {died:?}");
+    let start = Instant::now();
+    while receiver.count() < arrived && start.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(receiver.count(), arrived, "{crash}");
+}
+
+fn revoke(space: &Path) {
+    db(space)
+        .execute(
+            "UPDATE standing_grants SET revoked_at='now',revoked_reason='r'",
+            [],
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn one_that_died_before_the_intent_or_after_the_receipt_leaves_nothing_open() {
+    for (crash, arrived) in [("nothing", 0), ("settled", 1)] {
+        for revoked in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let space = dir.path().join("space");
+            let (store, _, intent) = fixture(&space).await;
+            drop(store);
+            let receiver = Receiver::start();
+            die(&space, &intent, &receiver, crash, arrived).await;
+            if revoked {
+                revoke(&space);
+            }
+            let store = StorePool::open(&space).unwrap();
+            let remote = Loopback {
+                at: receiver.at,
+                crash: None,
+            };
+            assert!(reconcile(&store, &remote).await.unwrap().is_empty());
+            assert_eq!(store.due_steps(true).await.unwrap().len(), 1);
+            let again = carry_out(&store, &remote, &intent).await;
+            let refused = revoked && arrived == 0;
+            assert_eq!(again.is_err(), refused, "{crash}, {revoked}: {again:?}");
+            assert_eq!(receiver.count(), usize::from(!refused));
+        }
+    }
+}
+
+#[tokio::test]
+async fn reconcile_on_restart_after_send_or_revocation() {
+    // Where it died, whether the other side has it, and what is known of it in the end.
+    for (crash, arrived, ends) in [
+        ("intent", 0, "sent"),
+        ("claimed", 0, "failed"),
+        ("sent", 1, "sent"),
+        ("received", 1, "sent"),
+    ] {
+        for since in ["nothing", "revoked", "cancelled", "no answer"] {
+            let case = format!("{crash}, then {since}");
+            let dir = tempfile::tempdir().unwrap();
+            let space = dir.path().join("space");
+            let (store, agent, intent) = fixture(&space).await;
+            drop(store);
+            let receiver = Receiver::start();
+            die(&space, &intent, &receiver, crash, arrived).await;
+
+            let store = StorePool::open(&space).unwrap();
+            // The run does not go on before it is known what it did.
+            assert!(store.due_steps(true).await.unwrap().is_empty(), "{case}");
+            match since {
+                "revoked" => revoke(&space),
+                "cancelled" => {
+                    let ended = store.drop_step(agent, true, "stopped").await.unwrap();
+                    assert_eq!(ended.unwrap().outcome.as_deref(), Some("cancelled"));
+                }
+                "no answer" => receiver.mute.store(true, Ordering::Relaxed),
+                _ => {}
+            }
+            let allowed = !matches!(since, "revoked" | "cancelled");
+            let (ends, count) = match crash {
+                // Nobody had begun to send it, so it is sent now, or never.
+                "intent" if allowed => (ends, 1),
+                "intent" => ("withdrawn", 0),
+                _ => (ends, arrived),
+            };
+            let remote = Loopback {
+                at: receiver.at,
+                crash: None,
+            };
+            let left = reconcile(&store, &remote).await.unwrap();
+            if since == "no answer" {
+                assert_eq!(left[0].state, "unknown", "{case}");
+                assert!(store.due_steps(true).await.unwrap().is_empty(), "{case}");
+                // It may be asked again as often as it takes. That does nothing there.
+                reconcile(&store, &remote).await.unwrap();
+                assert_eq!(receiver.count(), count, "{case}");
+                receiver.mute.store(false, Ordering::Relaxed);
+                reconcile(&store, &remote).await.unwrap();
+            }
+            // Whoever comes with the same action again learns how it went.
+            assert!(
+                reconcile(&store, &remote).await.unwrap().is_empty(),
+                "{case}"
+            );
+            if allowed {
+                let again = carry_out(&store, &remote, &intent).await.unwrap();
+                assert_eq!(again.state, ends, "{case}");
+            }
+            let shown = store.work_items(None).await.unwrap()[0].runs[0].effects[0].clone();
+            assert_eq!(shown.state, ends, "{case}");
+            assert_eq!(shown.external_ref.is_some(), ends == "sent", "{case}");
+            assert_eq!(receiver.count(), count, "{case}");
+            let due = store.due_steps(true).await.unwrap().len();
+            assert_eq!(due, usize::from(since != "cancelled"), "{case}");
+        }
+    }
+}

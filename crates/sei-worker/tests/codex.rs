@@ -3,7 +3,7 @@
 mod host;
 use sei_codex_app_server_client::ClientError;
 use sei_worker::{
-    harness::{Engine, NotSent, Out, TurnEnd, TurnSpec, run_turn},
+    harness::{Engine, NotSent, Out, TurnEnd, TurnOutcome, TurnSpec, run_turn},
     policy::Policy,
     process::clean_env,
     stream::Redactor,
@@ -53,6 +53,7 @@ fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, Kept) {
         resume_thread_id: None,
         env: clean_env(host, &["FAKE_CODEX".into(), "SYNTH_SECRET".into()], "run-1"),
         policy: Policy::default(),
+        allow: Vec::new(),
         capture: Default::default(),
         redactor: Redactor::new([SECRET.to_owned()]),
         out,
@@ -225,6 +226,47 @@ async fn an_unauthorized_command_fails_closed_at_once_without_running() {
         "{:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_somebody_approved_is_done_once_and_nothing_else_is() {
+    async fn ask(dir: &Path, mode: &str, allow: &[String]) -> TurnOutcome {
+        let mut spec = spec(dir, "edit");
+        spec.prompt = format!("fake:{mode}");
+        spec.allow = allow.to_vec();
+        run_turn(&mut None, spec, pending()).await.unwrap()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let ran = || std::fs::read_to_string(dir.join("ran.txt")).unwrap_or_default();
+    let blocked = ask(dir, "ask", &[]).await;
+    assert_eq!(blocked.cause, Some(sei_types::store::Cause::NeedsApproval));
+    let [asked] = &blocked.approvable[..] else {
+        panic!("{blocked:?}");
+    };
+    assert_eq!(asked.tool, "command");
+    let expected = serde_json::json!({ "command": "touch ran.txt", "cwd": "/" });
+    assert_eq!(asked.params, expected);
+
+    // An approval of something else is none.
+    let other = ask(dir, "ask touch other.txt", &[]).await;
+    let other = other.approvable[0].sha256.clone();
+    let still = ask(dir, "ask", std::slice::from_ref(&other)).await;
+    assert!(matches!(still.end, TurnEnd::Blocked { .. }));
+    assert_eq!(ran(), "");
+    let allowed = [asked.sha256.clone()];
+    assert_eq!(ask(dir, "ask", &allowed).await.end, TurnEnd::Completed);
+    assert_eq!(ran(), "touch ran.txt\n");
+    // The same command a second time in the same turn needs another one.
+    let again = ask(dir, "again", &allowed).await;
+    assert!(matches!(again.end, TurnEnd::Blocked { .. }));
+    assert_eq!(again.approvable.len(), 1);
+    assert_eq!(ran(), "touch ran.txt\ntouch ran.txt\n");
+
+    // Nobody can approve what they are not shown in full.
+    let hidden = ask(dir, &format!("ask print {SECRET}"), &[]).await;
+    assert!(matches!(hidden.end, TurnEnd::Blocked { .. }));
+    assert!(hidden.approvable.is_empty(), "{hidden:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

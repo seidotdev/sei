@@ -107,7 +107,7 @@ mod tests {
         });
         let look = |turn| approvals.look_up("sei_diary_read", json!({}), turn);
         assert!(look(None).await.is_err(), "no turn runs yet");
-        approvals.open(&out);
+        approvals.open(&out, Vec::new());
         approvals.turn("now");
         assert_eq!(look(Some("now")).await.unwrap(), "found");
         assert!(look(Some("before")).await.is_err());

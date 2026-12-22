@@ -23,6 +23,7 @@ async fn an_engine_without_a_sandbox_is_refused_before_anything_starts() {
             model: None,
             env: Vec::new(),
             policy: Default::default(),
+            allow: Vec::new(),
             capture: Default::default(),
             redactor: sei_worker::stream::Redactor::new([]),
             out,

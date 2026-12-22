@@ -1,6 +1,6 @@
 //! Owner-confirmed permanent purge. Each purge first publishes an immutable out-of-database
 //! manifest, so restoring an older database snapshot cannot resurrect the purged content.
-use super::{Result, StoreError, StorePool, authorization, segment};
+use super::{Result, StoreError, StorePool, authorization, gates, segment};
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
     id::{AgentId, EventId},
@@ -296,6 +296,14 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
                     return Err(StoreError::Reconcile);
                 }
                 forget_run(tx, &agent, event_id)?;
+                let turn: Option<String> = tx.query_row(
+                    "SELECT physical_session_id FROM timeline_events WHERE id=?",
+                    [event_id.to_string()],
+                    |r| r.get(0),
+                )?;
+                if let Some(turn) = turn {
+                    gates::forget(tx, &agent, Some(&turn))?;
+                }
                 let changed = tx.execute(
                     "UPDATE timeline_events SET codec=254,payload_json='{}' WHERE id=? AND codec<>254
                      AND NOT EXISTS(SELECT 1 FROM session_seals WHERE segment_id=? AND ? BETWEEN first_seq AND last_seq AND purged_at IS NULL)",
@@ -374,6 +382,7 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
                 (segment, first_seq, last_seq),
             )?;
             let agent = agent.to_string();
+            gates::forget(tx, &agent, None)?;
             tx.execute("UPDATE work_items SET result_report_md=NULL,result_summary=NULL WHERE bound_agent_id=?", [&agent])?;
             tx.execute(
                 "UPDATE runs SET definition_snapshot_json='{\"purged\":true}' WHERE agent_id=?",

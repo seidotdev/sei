@@ -1,18 +1,18 @@
 //! Tasks, and the runs that carry them out one at a time in the Task's own Session.
 use super::{
-    Result, StoreError, StorePool, branch, dispatch, handoff,
+    Result, StoreError, StorePool, branch, dispatch, effects, handoff,
     project::{NOW, new_id},
     session, steps,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
-    id::{AgentId, PhysicalSessionId, WorkItemId, WorkspaceId},
+    id::{AgentId, GateId, PhysicalSessionId, WorkItemId, WorkspaceId},
     sanitize::canonical_content_sha256,
     schema::{ActorKind, WorkItemKind},
     store::{
-        AttemptView, DelegatedSession, DispatchTask, DueStep, NextStep, RunRequest, RunStarted,
-        RunState, RunView, StepView, StoreCaller, StoreResult, TaskStore, TurnSettlement,
-        WorkItemDraft, WorkItemView,
+        AttemptView, DelegatedSession, DispatchTask, DueStep, GateAnswer, GateAnswered, GateView,
+        NextStep, RunRequest, RunStarted, RunState, RunView, StepView, StoreCaller, StoreResult,
+        TaskStore, TurnSettlement, WorkItemDraft, WorkItemView,
     },
 };
 use serde_json::{Value, json};
@@ -131,60 +131,88 @@ impl Runnable {
     }
 }
 
-fn runnable(tx: &Transaction<'_>, task: WorkItemId) -> Result<Runnable> {
-    let id = task.to_string();
-    // The first that holds is why it cannot run.
+/// What a Task is asked for. Each needs all that the ones before it need.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+pub(super) enum Check {
+    /// Its run does something outside of this machine.
+    Act,
+    /// Its run goes on after it waited for somebody.
+    GoOn,
+    /// A new run starts.
+    Start,
+}
+
+/// Why the Task may not do this, if so.
+pub(super) fn refused(tx: &Transaction<'_>, task: WorkItemId, check: Check) -> Result<()> {
+    use Check::*;
+    // The first that holds is why.
     let against = [
         (
+            Start,
             "w.kind<>'task'",
             "a Goal groups Tasks and does not run itself",
         ),
         (
+            Start,
             "w.execution_mode='wake_bot'",
             "this Task only wakes its Bot, so it has no runs",
         ),
         (
+            Start,
             "EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)",
             "this Task is split up; run its parts",
         ),
         (
+            Act,
             "w.lifecycle<>'open' OR (g.id IS NOT NULL AND g.lifecycle<>'open')",
             "the Task or its Goal is closed",
         ),
         (
+            Act,
             "NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=w.project_id AND p.deleted_at IS NULL)",
             "the Task's project was removed",
         ),
         (
+            Act,
             "w.held_by_member_id IS NOT NULL",
             "somebody took this Task over; it runs again once it is given back",
         ),
         (
+            Act,
             "w.estop_at IS NOT NULL OR g.estop_at IS NOT NULL OR (SELECT estop_at FROM space_state WHERE singleton=1) IS NOT NULL",
             "an emergency stop is in force",
         ),
         (
+            Act,
             "w.plan_status<>'ready' OR w.blocked_by IS NOT NULL",
             "the Task is not ready",
         ),
         (
+            Start,
             "EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND (q.work_item_id IN (w.id,w.goal_id) OR q.agent_id=w.bound_agent_id))",
-            "the Task waits for an answer",
+            "the Task waits for an answer; see `sei gate list`",
         ),
         (
+            Act,
             "EXISTS(SELECT 1 FROM work_item_edges e JOIN work_items d ON d.id=e.depends_on_id WHERE e.task_id=w.id AND d.lifecycle<>'completed')",
             "a Task it depends on is not completed",
         ),
         (
+            Start,
             "EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL)",
             "a run of this Task is under way",
         ),
         (
+            GoOn,
             "EXISTS(SELECT 1 FROM effect_receipts f WHERE f.state IN ('pending','sending','unknown') AND (f.work_item_id=w.id OR f.agent_id=w.bound_agent_id))",
             "it is not known yet what an action towards the outside did",
         ),
     ];
-    for (holds, why) in against {
+    let id = task.to_string();
+    for (from, holds, why) in against {
+        if check < from {
+            continue;
+        }
         let refused: Option<bool> = tx
             .query_row(
                 &format!("SELECT coalesce({holds},0) FROM work_items w LEFT JOIN work_items g ON g.id=w.goal_id WHERE w.id=?"),
@@ -196,6 +224,12 @@ fn runnable(tx: &Transaction<'_>, task: WorkItemId) -> Result<Runnable> {
             return Err(StoreError::CannotRun(why));
         }
     }
+    Ok(())
+}
+
+fn runnable(tx: &Transaction<'_>, task: WorkItemId) -> Result<Runnable> {
+    refused(tx, task, Check::Start)?;
+    let id = task.to_string();
     let json = |r: &rusqlite::Row<'_>, i: usize| -> rusqlite::Result<Value> {
         let text: Option<String> = r.get(i)?;
         Ok(text
@@ -474,6 +508,7 @@ pub(super) fn end(tx: &Transaction<'_>, run: &str, outcome: &str) -> Result<RunS
         run_id: run.to_owned(),
         outcome: Some(outcome.to_owned()),
         wakes_at: None,
+        gate_id: None,
     })
 }
 
@@ -493,6 +528,7 @@ fn runs(db: &rusqlite::Connection, task: &str) -> Result<Vec<RunView>> {
                 definition: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
                 attempts: Vec::new(),
                 steps: Vec::new(),
+                effects: Vec::new(),
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -527,6 +563,7 @@ fn runs(db: &rusqlite::Connection, task: &str) -> Result<Vec<RunView>> {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
+        run.effects = effects::of_run(db, &run.run_id)?;
     }
     Ok(all)
 }
@@ -634,5 +671,17 @@ impl TaskStore for StorePool {
 
     async fn next_wake(&self) -> StoreResult<Option<i64>> {
         self.step_wakes().await
+    }
+
+    async fn gates(&self, only: Option<GateId>, open: bool) -> StoreResult<Vec<GateView>> {
+        self.gate_views(only, open).await
+    }
+
+    async fn resolve_gate(
+        &self,
+        caller: &StoreCaller,
+        answer: &GateAnswer,
+    ) -> StoreResult<GateAnswered> {
+        self.gate_answered(caller, answer).await
     }
 }

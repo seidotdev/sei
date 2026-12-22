@@ -87,7 +87,7 @@ impl Authority<'_> {
             .transpose()
     }
 
-    fn gate(&self, id: GateId) -> Result<()> {
+    pub(super) fn gate(&self, id: GateId) -> Result<()> {
         let (work, workspace): (Option<String>, Option<String>) = self
             .db
             .query_row(

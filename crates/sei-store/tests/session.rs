@@ -2358,14 +2358,15 @@ mod handover {
 
     mod runs {
         use super::*;
-        use sei_store::{QueueStore, TaskStore};
+        use sei_store::{EffectStore, QueueStore, TaskStore};
         use sei_types::{
             event::Outcome,
-            id::WorkItemId,
+            id::{GateId, WorkItemId},
             schema::WorkItemKind,
             store::{
-                Cause, Choice, HandoverState, InputOrigin, NextStep, QueueInput, RunRequest,
-                RunStarted, RunState, RunView, Usage, VerificationFact, WorkItemDraft,
+                Asked, Cause, Choice, EffectClaim, EffectFact, EffectIntent, GateAnswer,
+                GateAnswered, HandoverState, InputOrigin, NextStep, QueueInput, RunRequest,
+                RunStarted, RunState, RunView, Usage, VerificationFact, When, WorkItemDraft,
             },
         };
 
@@ -2469,7 +2470,7 @@ mod handover {
             NextStep {
                 prompt: prompt.into(),
                 launch: json!({ "place": "there" }),
-                at: at.map(str::to_owned),
+                when: at.map_or(When::Now, |at| When::At(at.to_owned())),
             }
         }
 
@@ -3041,6 +3042,275 @@ mod handover {
                     Some(repair.physical_session_id.to_string())
                 );
             }
+        }
+
+        const ASKED: &str = "run `make release`";
+
+        /// The turn stopped to ask for something, and the run waits for the answer.
+        fn asks(pool: &StorePool, turn: &DelegatedSession) -> GateId {
+            take(pool, turn).unwrap();
+            let end = TurnSettlement {
+                cause: Some(Cause::NeedsApproval),
+                ..settled(Outcome::Failed, 0)
+            };
+            let asked = Asked {
+                what: ASKED.into(),
+                tool: "command".into(),
+                params: json!({ "command": "make release" }),
+                sha256: "a".repeat(64),
+            };
+            let next = NextStep {
+                when: When::Approved(vec![asked]),
+                ..now("it was approved")
+            };
+            let state = finish(pool, turn, end, Some(next)).unwrap().unwrap();
+            assert_eq!((state.outcome, state.wakes_at), (None, None));
+            state.gate_id.unwrap()
+        }
+
+        fn answer(
+            pool: &StorePool,
+            caller: &StoreCaller,
+            gate_id: GateId,
+            key: &str,
+            approve: bool,
+        ) -> Answer<GateAnswered> {
+            let answer = GateAnswer {
+                idempotency_key: key.into(),
+                gate_id,
+                approve,
+                note: Some("mind the step".into()),
+            };
+            block_on(pool.resolve_gate(caller, &answer))
+        }
+
+        #[test]
+        fn turn_boundary_gate_survives_restart_and_resumes_same_run() {
+            let dir = tempfile::tempdir().unwrap();
+            let space = dir.path().join("space");
+            let (pool, task, run_) = started(&space);
+            let gate = asks(&pool, &run_.session);
+            let session = run_.session.session_id;
+            let db = db(&dir);
+            db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+
+            // Nothing goes on by itself, however often the daemon starts, and nothing else begins.
+            drop(pool);
+            let (pool, _) = starts(&space, "b", &[]);
+            drop(pool);
+            let (pool, _) = starts(&space, "c", &[]);
+            assert_eq!(steps(&pool, &run_), [step("1/turn", "held", 0)]);
+            assert!(block_on(pool.due_steps(true)).unwrap().is_empty());
+            assert_eq!(block_on(pool.next_wake()).unwrap(), None);
+            let refused = why(run(&pool, &request(task, "two", None)));
+            assert!(refused.contains("waits for an answer"), "{refused}");
+            assert!(resume(&pool, &run_.session, "codex", "past it").is_err());
+            let shown = block_on(pool.gates(None, true)).unwrap();
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].requests[0].what, ASKED);
+            assert_eq!(shown[0].run_id.as_deref(), Some(run_.run_id.as_str()));
+
+            // What changed while it waited counts, and leaves the question open.
+            let host = &StoreCaller::Host;
+            for (set, unset, says) in [
+                (
+                    "work_items SET held_by_member_id='somebody'",
+                    "work_items SET held_by_member_id=NULL",
+                    "took this Task over",
+                ),
+                (
+                    "space_state SET estop_at='now'",
+                    "space_state SET estop_at=NULL",
+                    "emergency",
+                ),
+                (
+                    "work_items SET lifecycle='completed'",
+                    "work_items SET lifecycle='open'",
+                    "closed",
+                ),
+            ] {
+                db.execute(&format!("UPDATE {set}"), []).unwrap();
+                let refused = answer(&pool, host, gate, "k", true).unwrap_err();
+                assert!(refused.message.contains(says), "{}", refused.message);
+                db.execute(&format!("UPDATE {unset}"), []).unwrap();
+            }
+            let nobody = StoreCaller::Device {
+                id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+                member_id: "owner".into(),
+            };
+            assert!(answer(&pool, &nobody, gate, "k", true).is_err());
+            assert_eq!(block_on(pool.gates(None, true)).unwrap().len(), 1);
+
+            // The first answer counts. Given again it is the same one, and any other is too late.
+            let done = answer(&pool, host, gate, "k", true).unwrap();
+            assert_eq!(done.status, "approved");
+            assert_eq!(done.run.run_id, run_.run_id);
+            assert_eq!(answer(&pool, host, gate, "k", true).unwrap(), done);
+            for approve in [true, false] {
+                let late = answer(&pool, host, gate, "late", approve).unwrap_err();
+                assert_eq!(late.code, ErrorCode::CardClosed);
+            }
+            // It goes on also if the daemon that got the answer never did anything with it.
+            drop(pool);
+            let (pool, _) = starts(&space, "d", &[]);
+            let due = block_on(pool.due_steps(true)).unwrap();
+            assert_eq!(due.len(), 1);
+            assert_eq!(due[0].launch, json!({ "place": "there" }));
+            let (turn, prompt) = block_on(pool.open_step(session)).unwrap();
+            assert_eq!(prompt, "it was approved\n\nThe user adds:\nmind the step");
+            assert_eq!(turn.resume_thread_id.as_deref(), Some("t1"));
+            take(&pool, &turn).unwrap();
+            assert!(block_on(pool.due_steps(true)).unwrap().is_empty());
+            finish(&pool, &turn, settled(Outcome::Succeeded, 1), None).unwrap();
+            assert_eq!(closed(&pool, &run_).as_deref(), Some("completed"));
+            assert_eq!(steps(&pool, &run_), [step("1/turn", "completed", 0)]);
+            assert_eq!(of(&pool, &run_.run_id).attempts.len(), 1);
+
+            // The history says that it was asked and answered, and not for what.
+            let mut said = db
+                .prepare("SELECT kind||payload_json FROM agent_events WHERE kind LIKE 'gate.%' ORDER BY stream_seq")
+                .unwrap();
+            let said: Vec<String> = said
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(said.len(), 2, "{said:?}");
+            assert!(said[0].starts_with("gate.opened") && said[1].starts_with("gate.resolved"));
+            assert!(said.iter().all(|text| !text.contains("make release")));
+        }
+
+        #[test]
+        fn a_run_that_waits_for_an_answer_ends_with_a_refusal_a_stop_or_a_purge_of_what_it_asked() {
+            let host = &StoreCaller::Host;
+            for how in ["deny", "stop", "purge"] {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, task, run_) = started(&dir.path().join("space"));
+                let gate = asks(&pool, &run_.session);
+                let session = run_.session.session_id;
+                let (outcome, status) = match how {
+                    "deny" => {
+                        let done = answer(&pool, host, gate, "k", false).unwrap();
+                        assert_eq!(done.run.outcome.as_deref(), Some("failed"));
+                        ("failed", "denied")
+                    }
+                    "stop" => {
+                        block_on(pool.drop_step(session, true, "stopped")).unwrap();
+                        ("cancelled", "cancelled")
+                    }
+                    _ => {
+                        erase(&pool, &dir, session, run_.session.prompt_event_id.unwrap());
+                        ("failed", "cancelled")
+                    }
+                };
+                assert_eq!(closed(&pool, &run_).as_deref(), Some(outcome), "{how}");
+                let shown = block_on(pool.gates(Some(gate), false)).unwrap();
+                assert_eq!(shown[0].status, status, "{how}");
+                assert_eq!(shown[0].requests.is_empty(), how == "purge");
+                let late = answer(&pool, host, gate, "late", true).unwrap_err();
+                assert_eq!(late.code, ErrorCode::CardClosed, "{how}");
+                assert!(block_on(pool.due_steps(true)).unwrap().is_empty());
+                // Whoever wants more starts another run.
+                run(&pool, &request(task, "two", None)).unwrap();
+            }
+        }
+
+        #[test]
+        fn a_purge_leaves_no_copy_of_a_question_that_was_answered() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, _, run) = started(&dir.path().join("space"));
+            let gate = asks(&pool, &run.session);
+            answer(&pool, &StoreCaller::Host, gate, "k", false).unwrap();
+            let kept = || -> String {
+                let sql = "SELECT payload_json||resolution_json FROM gates";
+                db(&dir).query_row(sql, [], |r| r.get(0)).unwrap()
+            };
+            assert!(kept().contains("make release") && kept().contains("mind the step"));
+            let input = run.session.prompt_event_id.unwrap();
+            erase(&pool, &dir, run.session.session_id, input);
+            assert!(!kept().contains("make release") && !kept().contains("mind the step"));
+        }
+
+        #[test]
+        fn a_step_goes_on_only_once_it_is_known_what_the_last_one_did_outside() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, task, run_) = started(&dir.path().join("space"));
+            let turn = &run_.session;
+            let db = db(&dir);
+            db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            db.execute(
+                "INSERT INTO standing_grants(id,bot_id,scope,model,grant_kind,policy_json,granted_by_member,expires_at,created_at)
+                 VALUES('grt_1',?,'post','m','outbound_action','{\"destinations\":[\"here\"]}','owner','2999-01-01T00:00:00Z','now')",
+                [turn.session_id.to_string()],
+            )
+            .unwrap();
+            let effect = |id: &str| EffectIntent {
+                operation_id: id.into(),
+                agent_id: turn.session_id,
+                task_id: Some(task),
+                run_id: Some(run_.run_id.clone()),
+                action: "post".into(),
+                destination: "here".into(),
+                payload: json!({ "text": "done" }),
+                grant_ref: "grt_1".into(),
+            };
+            take(&pool, turn).unwrap();
+            // What nothing allows is not even stored.
+            let elsewhere = EffectIntent {
+                destination: "there".into(),
+                ..effect("x")
+            };
+            assert!(block_on(pool.intend(&elsewhere)).is_err());
+            assert!(of(&pool, &run_.run_id).effects.is_empty());
+            for id in ["one", "two"] {
+                assert_eq!(block_on(pool.intend(&effect(id))).unwrap().state, "pending");
+            }
+            let claim = |id: &str| block_on(pool.claim_effect(id)).unwrap();
+            let payload = json!({ "text": "done" });
+            assert_eq!(claim("one"), EffectClaim::Send(payload));
+            assert_eq!(claim("one"), EffectClaim::Taken("sending".into()));
+            // Another action under the same name is a mistake.
+            let other = EffectIntent {
+                payload: json!({ "text": "other" }),
+                ..effect("one")
+            };
+            let clash = block_on(pool.intend(&other)).unwrap_err();
+            assert_eq!(clash.code, ErrorCode::ConflictIdempotency);
+
+            let failed = settled(Outcome::Failed, 1);
+            let state = finish(&pool, turn, failed, Some(now("repair it")));
+            assert_eq!(state.unwrap().unwrap().outcome, None);
+            let waits = || {
+                block_on(pool.due_steps(true)).unwrap().is_empty()
+                    && block_on(pool.next_wake()).unwrap().is_none()
+            };
+            assert!(waits());
+
+            // Allowed when it was stored, and not any more when it is to be sent.
+            db.execute(
+                "UPDATE standing_grants SET revoked_at='now',revoked_reason='r'",
+                [],
+            )
+            .unwrap();
+            assert!(matches!(claim("two"), EffectClaim::Withdrawn(_)));
+            assert!(matches!(claim("two"), EffectClaim::Withdrawn(_)));
+            let settle = |fact| block_on(pool.settle_effect("one", fact)).unwrap().state;
+            assert_eq!(settle(EffectFact::Unknown("no answer".into())), "unknown");
+            assert!(waits());
+            // A receipt that comes late is still a receipt, and no later doubt undoes it.
+            assert_eq!(
+                settle(EffectFact::NeverArrived("not there".into())),
+                "failed"
+            );
+            assert_eq!(settle(EffectFact::Arrived("r1".into())), "sent");
+            assert_eq!(settle(EffectFact::NeverArrived("not there".into())), "sent");
+            assert_eq!(settle(EffectFact::Arrived("r2".into())), "sent");
+            let shown = of(&pool, &run_.run_id).effects;
+            assert_eq!(shown[0].external_ref.as_deref(), Some("r1"));
+            assert_eq!(shown[1].state, "withdrawn");
+            let late = block_on(pool.settle_effect("two", EffectFact::Arrived("r".into())));
+            assert!(late.is_err(), "it was never sent");
+            assert_eq!(block_on(pool.due_steps(true)).unwrap().len(), 1);
         }
 
         #[test]

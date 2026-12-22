@@ -108,6 +108,11 @@ enum Command_ {
         #[command(subcommand)]
         action: tasks::Tasks,
     },
+    /// What waits for your answer.
+    Gate {
+        #[command(subcommand)]
+        action: tasks::Gates,
+    },
     /// The runs of Tasks.
     Run {
         #[command(subcommand)]
@@ -679,6 +684,7 @@ fn main() -> ExitCode {
             }
             Command_::Tasks { action } => return tasks::run(&home, action).await,
             Command_::Run { action } => return tasks::runs(&home, action).await,
+            Command_::Gate { action } => return tasks::gates(&home, action).await,
             Command_::Agents { json, copied } => return agents(&home, json, copied).await,
             Command_::Usage {
                 agent,
@@ -872,7 +878,16 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
         }
         Some("blocked") => Err((
             3,
-            format!("{vendor} asked for something not authorized; nobody can approve it here"),
+            match result["run"]["gate_id"].as_str() {
+                Some(gate) if result["run"]["outcome"].is_null() => format!(
+                    "{vendor} asked for something not authorized. The run waits for your answer, \
+                     also after a restart: `sei gate inspect {gate}` shows what it is, and \
+                     `sei gate approve {gate}` or `sei gate deny {gate}` answers it"
+                ),
+                _ => format!(
+                    "{vendor} asked for something not authorized; nobody can approve it here"
+                ),
+            },
         )),
         Some("cancelled") => Err((130, "the turn was cancelled".into())),
         // A retried key reports the original turn, which is not run again.
@@ -1621,14 +1636,15 @@ async fn foreground(
         () = interrupted => Err((130, "the turn was cancelled".into())),
     };
     if let Ok(result) = &mut result
-        && result["run"]["wakes_at"].is_string()
+        && (result["run"]["wakes_at"].is_string() || result["run"]["gate_id"].is_string())
     {
-        // The daemon stays for it, which a CI job cannot have.
+        // Nobody comes back to a CI job, for the time or for the answer it waits for.
         if ci {
             let stop = json!({ "session_id": result["session"]["session_id"] });
             let stopped = connection.call("session.stop", stop).await.map_err(fail)?;
             result["run"] = stopped["run"].clone();
-        } else {
+        } else if result["run"]["wakes_at"].is_string() {
+            // The daemon stays for it.
             connection.launched = None;
         }
     }

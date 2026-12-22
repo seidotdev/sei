@@ -1,12 +1,12 @@
 //! The steps of a run. Each is stored before it is carried out and settled with what it did, so a
 //! daemon that starts later goes on where the last one stopped. One that rests costs nothing.
-use super::{Result, StoreError, StorePool, project::NOW, runs, session};
+use super::{Result, StoreError, StorePool, effects, gates, project::NOW, runs, session};
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
     event::Outcome,
     id::{AgentId, PhysicalSessionId},
     schema::ActorKind,
-    store::{DelegatedSession, DueStep, NextStep, RunState, StoreResult, TurnSettlement},
+    store::{DelegatedSession, DueStep, NextStep, RunState, StoreResult, TurnSettlement, When},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -121,6 +121,9 @@ pub(super) fn register(
 }
 
 fn close(tx: &Transaction<'_>, step: &Step, phase: &str, said: &Value) -> Result<()> {
+    if step.phase == "held" {
+        gates::withdraw(tx, &step.run)?;
+    }
     // What was sent to the model stays in the Session's history only.
     tx.execute(
         &format!("UPDATE run_steps SET phase=?,result_json=?,lease_owner=NULL,next_wake_at=NULL,state_json=NULL,ended_at={NOW}
@@ -154,51 +157,108 @@ pub(super) fn settle(
     let said = json!({ "outcome": outcome, "reason": end.reason });
     // A turn whose end nobody saw, or that somebody ended, is never followed by another.
     let next = next.filter(|_| phase == "failed");
-    if let Some(NextStep {
+    let goes_on = |wakes_at, gate_id| RunState {
+        run_id: step.run.clone(),
+        outcome: None,
+        wakes_at,
+        gate_id,
+    };
+    let Some(NextStep {
         prompt,
         launch,
-        at: Some(at),
-    }) = &next
-    {
-        // Getting further makes up for the tries before.
-        let worked = (end.usage.as_ref()).is_some_and(|u| u.output_tokens.is_some_and(|n| n > 0));
-        let tried = if worked { 0 } else { step.tried };
-        if tried < step.may_try {
-            step.state = State {
-                prompt: prompt.clone(),
-                launch: launch.clone(),
-                ..State::default()
-            };
-            step.restarts = 0;
-            step.store(tx)?;
-            let wakes_at = tx.query_row(
-                "UPDATE run_steps SET phase='sleeping',attempts=?,result_json=?,lease_owner=NULL,
-                   next_wake_at=strftime('%Y-%m-%dT%H:%M:%fZ',?) WHERE run_id=? AND step_name=? RETURNING next_wake_at",
-                (tried, said.to_string(), at, &step.run, &step.name),
+        when,
+    }) = next
+    else {
+        close(tx, &step, phase, &said)?;
+        return runs::end(tx, &step.run, phase).map(Some);
+    };
+    if let When::Now = when {
+        close(tx, &step, phase, &said)?;
+        register(tx, &step.run, &agent, &prompt, &launch, None)?;
+        // It may go on only once it is known what the last one did outside.
+        let wakes_at = tx
+            .query_row(
+                &format!("UPDATE run_steps AS s SET phase='sleeping',next_wake_at={NOW} WHERE run_id=? AND ended_at IS NULL AND {} RETURNING next_wake_at", effects::OPEN),
+                [&step.run],
                 |r| r.get(0),
-            )?;
-            return Ok(Some(RunState {
-                run_id: step.run,
-                outcome: None,
-                wakes_at,
-            }));
-        }
+            )
+            .optional()?;
+        return Ok(Some(goes_on(wakes_at, None)));
     }
-    close(tx, &step, phase, &said)?;
-    if let Some(NextStep {
+    // Getting further makes up for the tries before, and so does somebody who looks at it.
+    let worked = (end.usage.as_ref()).is_some_and(|u| u.output_tokens.is_some_and(|n| n > 0))
+        || matches!(when, When::Approved(_));
+    let tried = if worked { 0 } else { step.tried };
+    if tried >= step.may_try {
+        close(tx, &step, phase, &said)?;
+        return runs::end(tx, &step.run, phase).map(Some);
+    }
+    step.state = State {
         prompt,
         launch,
-        at: None,
-    }) = &next
-    {
-        register(tx, &step.run, &agent, prompt, launch, None)?;
-        return Ok(Some(RunState {
-            run_id: step.run,
-            outcome: None,
-            wakes_at: None,
-        }));
+        ..State::default()
+    };
+    step.restarts = 0;
+    step.store(tx)?;
+    let (phase, at) = match &when {
+        When::At(at) => ("sleeping", Some(at)),
+        _ => ("held", None),
+    };
+    let wakes_at = tx.query_row(
+        "UPDATE run_steps SET phase=?,attempts=?,result_json=?,lease_owner=NULL,
+           next_wake_at=strftime('%Y-%m-%dT%H:%M:%fZ',?) WHERE run_id=? AND step_name=? RETURNING next_wake_at",
+        (phase, tried, said.to_string(), at, &step.run, &step.name),
+        |r| r.get(0),
+    )?;
+    let gate = match &when {
+        When::Approved(asked) => Some(gates::open(tx, &step.run, &agent, physical, asked)?),
+        _ => None,
+    };
+    Ok(Some(RunState {
+        run_id: step.run,
+        outcome: None,
+        wakes_at,
+        gate_id: gate,
+    }))
+}
+
+/// Somebody answered what the held step of `run` waits for. It goes on, or ends with its run.
+pub(super) fn answered(
+    tx: &Transaction<'_>,
+    agent: &str,
+    run: &str,
+    approved: bool,
+    note: Option<&str>,
+) -> Result<RunState> {
+    let mut step = current(tx, agent)?
+        .filter(|step| step.phase == "held" && step.run == run)
+        .ok_or(StoreError::Reconcile)?;
+    if !approved {
+        close(
+            tx,
+            &step,
+            "failed",
+            &json!({ "reason": "what it asked for was denied" }),
+        )?;
+        return runs::end(tx, run, "failed");
     }
-    runs::end(tx, &step.run, phase).map(Some)
+    if let Some(note) = note {
+        step.state
+            .prompt
+            .push_str(&format!("\n\nThe user adds:\n{note}"));
+    }
+    step.store(tx)?;
+    let wakes_at = tx.query_row(
+        &format!("UPDATE run_steps SET phase='sleeping',next_wake_at={NOW} WHERE run_id=? AND step_name=? RETURNING next_wake_at"),
+        (&step.run, &step.name),
+        |r| r.get(0),
+    )?;
+    Ok(RunState {
+        run_id: step.run,
+        outcome: None,
+        wakes_at,
+        gate_id: None,
+    })
 }
 
 fn claim(tx: &Transaction<'_>, turn: &DelegatedSession, owner: &str) -> Result<()> {
@@ -260,7 +320,7 @@ fn drop_step(
     cancelled: bool,
     reason: &str,
 ) -> Result<Option<RunState>> {
-    let opened = current(tx, agent)?.filter(|step| step.phase == "pending");
+    let opened = current(tx, agent)?.filter(|step| step.phase != "running");
     if let Some(turn) = opened.and_then(|step| step.state.turn) {
         let how = match cancelled {
             true => Outcome::Cancelled,
@@ -349,16 +409,23 @@ fn recover(
 }
 
 fn due(tx: &Transaction<'_>, left: bool) -> Result<Vec<DueStep>> {
+    if left {
+        tx.execute(
+            &format!("UPDATE run_steps AS s SET phase='sleeping',next_wake_at={NOW} WHERE s.phase='pending' AND s.ended_at IS NULL AND {}", effects::OPEN),
+            [],
+        )?;
+    }
     let ready: Vec<(String, String, Option<&'static str>)> = {
-        let mut query = tx.prepare(
+        let mut query = tx.prepare(&format!(
             "SELECT s.agent_id,s.phase,w.held_by_member_id IS NOT NULL,
                w.lifecycle<>'open' OR EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND g.lifecycle<>'open'),
                w.estop_at IS NOT NULL OR EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND g.estop_at IS NOT NULL)
                  OR EXISTS(SELECT 1 FROM space_state WHERE estop_at IS NOT NULL)
              FROM run_steps s JOIN runs r ON r.id=s.run_id AND r.outcome IS NULL JOIN work_items w ON w.id=r.task_id
-             WHERE s.ended_at IS NULL AND ((s.phase='sleeping' AND s.next_wake_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+             WHERE s.ended_at IS NULL AND ((s.phase='sleeping' AND s.next_wake_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now') AND NOT {})
                OR (?1 AND s.phase='pending')) ORDER BY s.next_wake_at LIMIT ?2",
-        )?;
+            effects::OPEN
+        ))?;
         let limit = if left { -1 } else { BATCH as i64 };
         query
             .query_map((left, limit), |r| {
@@ -376,7 +443,7 @@ fn due(tx: &Transaction<'_>, left: bool) -> Result<Vec<DueStep>> {
     for (agent, phase, against) in ready {
         // One that rests is looked at again: much may have changed since it was admitted.
         if let Some(why) = against.filter(|_| phase == "sleeping") {
-            abandon(tx, &agent, "failed", why)?;
+            drop_step(tx, &agent, false, why)?;
             continue;
         }
         let step = current(tx, &agent)?.ok_or(StoreError::Reconcile)?;
@@ -452,8 +519,9 @@ impl StorePool {
         let pool = self.clone();
         blocking::unblock(move || {
             pool.read(|db| {
+                // One that waits to learn what it did outside is not due, whatever the time.
                 let first: Option<String> = db.query_row(
-                    "SELECT min(next_wake_at) FROM run_steps WHERE phase='sleeping'",
+                    &format!("SELECT min(s.next_wake_at) FROM run_steps s WHERE s.phase='sleeping' AND NOT {}", effects::OPEN),
                     [],
                     |r| r.get(0),
                 )?;

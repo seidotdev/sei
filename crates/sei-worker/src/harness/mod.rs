@@ -18,7 +18,9 @@ use crate::{
 pub use acp::UNCONTAINED;
 use capture::Capture;
 pub use capture::{Pending, PendingKind};
-use sei_types::store::{Cause, Handover, HandoverState, Opened, Said, SteerState, Usage};
+use sei_types::store::{
+    Asked as Wanted, Cause, Handover, HandoverState, Opened, Said, SteerState, Usage,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
@@ -150,6 +152,10 @@ pub struct TurnOutcome {
     /// The turn went on in a new thread, because this one was full or over the limit set for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_thread: Option<String>,
+    /// What blocked it, when a person can approve every part of that and the turn's prompt can
+    /// be followed by another one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvable: Vec<Wanted>,
 }
 
 /// Why a prompt was not sent, and whether trying again later can help.
@@ -187,6 +193,7 @@ impl TurnOutcome {
             retry_at: None,
             usage: None,
             left_thread: None,
+            approvable: Vec::new(),
         }
     }
 }
@@ -228,6 +235,8 @@ pub struct TurnSpec {
     /// The complete child environment, from [`process::clean_env`].
     pub env: Vec<(OsString, OsString)>,
     pub policy: Policy,
+    /// Digests of what a person approved for this turn. Each holds for one request.
+    pub allow: Vec<String>,
     pub capture: sei_types::event::CapturePolicy,
     /// Every output leaves through this; it holds the secret values this turn was given.
     pub redactor: Arc<Redactor>,
@@ -243,6 +252,9 @@ const LIVE_WINDOW: Duration = Duration::from_millis(50);
 const INJECT: Duration = Duration::from_secs(30);
 /// How long the vendor gets to confirm that it stopped the turn before its process is stopped.
 const CONFIRM: Duration = Duration::from_secs(3);
+
+/// Longest request that is kept for somebody to approve.
+const MAX_WANTED: usize = 64 * 1024;
 
 type Boxed<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -537,7 +549,7 @@ impl Runtime {
             Some(earlier) => format!("{earlier}\n\n{}", spec.prompt),
             None => spec.prompt.clone(),
         };
-        approvals.open(out);
+        approvals.open(out, spec.allow.clone());
         capture.sent();
         let turn = match session.send(&prompt).await {
             Ok(turn) => turn,
@@ -691,6 +703,19 @@ impl Runtime {
             outcome.cause = capture.cause;
             let limited = matches!(capture.cause, Some(Cause::RateLimited | Cause::QuotaUsedUp));
             outcome.retry_at = capture.retry_at.filter(|_| limited);
+        }
+        if let TurnEnd::Blocked { requests } = &outcome.end {
+            // Its thread is as good as before.
+            outcome.cause = Some(Cause::NeedsApproval);
+            let wanted = approvals.wanted();
+            let shown = |w: &Wanted| {
+                // One that is not shown in full, or names a secret, is nothing to approve.
+                spec.redactor.json(&w.params) == w.params
+                    && w.params.to_string().len() <= MAX_WANTED
+            };
+            if wanted.len() == requests.len() && wanted.iter().all(shown) {
+                outcome.approvable = wanted;
+            }
         }
         if outcome.not_sent.is_none() {
             outcome.usage = Some(capture.used());
@@ -875,6 +900,10 @@ struct Asked {
     /// Known once the vendor has named the turn; a request can come before that.
     turn: Option<String>,
     blocked: Vec<String>,
+    /// Those of them that somebody could approve.
+    wanted: Vec<Wanted>,
+    /// See [`TurnSpec::allow`].
+    allow: Vec<String>,
     /// The running turn's reports, for what the model asks the daemon.
     out: Option<mpsc::Sender<Out>>,
 }
@@ -889,10 +918,11 @@ impl Approvals {
         }
     }
 
-    fn open(&self, out: &mpsc::Sender<Out>) {
+    fn open(&self, out: &mpsc::Sender<Out>, allow: Vec<String>) {
         *self.state.lock().unwrap() = Asked {
             open: true,
             out: Some(out.clone()),
+            allow,
             ..Asked::default()
         };
     }
@@ -917,6 +947,10 @@ impl Approvals {
         self.state.lock().unwrap().blocked.clone()
     }
 
+    fn wanted(&self) -> Vec<Wanted> {
+        self.state.lock().unwrap().wanted.clone()
+    }
+
     /// Whether the request may go on. `target` is what it touches, `None` for what no grant
     /// covers; `turn` is the turn it names, if it names one.
     fn ask(
@@ -925,6 +959,19 @@ impl Approvals {
         subagent: bool,
         turn: Option<&str>,
         what: impl FnOnce() -> String,
+    ) -> bool {
+        self.ask_for(target, subagent, turn, what, || None)
+    }
+
+    /// The same for a request that says in full what it would do, which `exact` returns as the
+    /// tool and its input. Only that can be approved, once, by somebody who sees it later.
+    fn ask_for(
+        &self,
+        target: Option<(&Path, Access)>,
+        subagent: bool,
+        turn: Option<&str>,
+        what: impl FnOnce() -> String,
+        exact: impl FnOnce() -> Option<(String, serde_json::Value)>,
     ) -> bool {
         let mut state = self.state.lock().unwrap();
         let other = matches!((turn, &state.turn), (Some(asks), Some(runs)) if asks != runs);
@@ -941,7 +988,31 @@ impl Approvals {
             Decision::Deny => false,
             // shortcut: `Ask` is refused like `FailClosed` until approval cards reach a person.
             Decision::Ask | Decision::FailClosed => {
-                state.blocked.push(what());
+                // A subagent's request is nobody's to approve here.
+                let exact = target.filter(|_| !subagent).and_then(|_| exact());
+                let wanted = exact.and_then(|(tool, params)| {
+                    let of = serde_json::json!({ "tool": tool, "cwd": self.cwd, "params": params });
+                    let sha256 = sei_types::sanitize::canonical_content_sha256(&of).ok()?;
+                    Some((tool, params, sha256))
+                });
+                if let Some((_, _, sha256)) = &wanted
+                    && state.blocked.is_empty()
+                    && let Some(at) = state.allow.iter().position(|allowed| allowed == sha256)
+                {
+                    state.allow.remove(at);
+                    return true;
+                }
+                let what = what();
+                if let Some((tool, params, sha256)) = wanted {
+                    let what = what.clone();
+                    state.wanted.push(Wanted {
+                        what,
+                        tool,
+                        params,
+                        sha256,
+                    });
+                }
+                state.blocked.push(what);
                 drop(state);
                 self.changed.notify_one();
                 false

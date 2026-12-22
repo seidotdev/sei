@@ -91,6 +91,68 @@ pub enum Runs {
     },
 }
 
+#[derive(clap::Subcommand)]
+pub enum Gates {
+    /// List what waited for an answer, newest first.
+    List {
+        /// Only what still waits.
+        #[arg(long)]
+        pending: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show all that would be allowed.
+    Inspect { gate_id: String },
+    /// Allow exactly what was asked for, once. The run goes on in the background.
+    Approve {
+        gate_id: String,
+        /// Something the model should know.
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+    },
+    /// Refuse it, which ends the run.
+    Deny {
+        gate_id: String,
+        /// Kept with the answer. The model does not get it.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+    },
+}
+
+pub async fn gates(home: &Path, action: Gates) -> Result<(), (u8, String)> {
+    let (gate_id, answer, note) = match &action {
+        Gates::List { pending, json } => {
+            let found = list(home, json!({ "pending": pending })).await?;
+            if *json {
+                println!("{}", json!(found));
+                return Ok(());
+            }
+            for gate in &found {
+                let first = &gate["requests"][0];
+                println!(
+                    "{}  {:<9}  {}  {}",
+                    text(gate, "gate_id"),
+                    text(gate, "status"),
+                    text(gate, "created_at"),
+                    line(first["what"].as_str().unwrap_or(text(gate, "title")))
+                );
+            }
+            return Ok(());
+        }
+        Gates::Inspect { gate_id } => {
+            let found = list(home, json!({ "gate_id": gate_id })).await?;
+            let gate = (found.first()).ok_or_else(|| (2, format!("there is no gate {gate_id}")))?;
+            println!("{}", serde_json::to_string_pretty(gate).unwrap_or_default());
+            return Ok(());
+        }
+        Gates::Approve { gate_id, note } => (gate_id, "approve", note),
+        Gates::Deny { gate_id, reason } => (gate_id, "deny", reason),
+    };
+    let params = json!({ "gate_id": gate_id, "answer": answer, "note": note });
+    let sent = send(home, "gate.resolve", params, Some(new_key())).await;
+    sent.map_err(fail)
+}
+
 pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
     match action {
         Tasks::Create {
@@ -199,14 +261,15 @@ pub async fn runs(home: &Path, action: Runs) -> Result<(), (u8, String)> {
 }
 
 async fn board(home: &Path, only: Option<&str>) -> Result<Vec<Value>, (u8, String)> {
-    let found = call(
-        home,
-        "work_item.board",
-        json!({ "work_item_id": only }),
-        None,
-    )
-    .await;
-    match found.map_err(fail)? {
+    all(home, "work_item.board", json!({ "work_item_id": only })).await
+}
+
+async fn list(home: &Path, params: Value) -> Result<Vec<Value>, (u8, String)> {
+    all(home, "gate.list", params).await
+}
+
+async fn all(home: &Path, method: &str, params: Value) -> Result<Vec<Value>, (u8, String)> {
+    match call(home, method, params, None).await.map_err(fail)? {
         Value::Array(items) => Ok(items),
         _ => Err((1, "the daemon sent something else than a list".into())),
     }
@@ -214,9 +277,13 @@ async fn board(home: &Path, only: Option<&str>) -> Result<Vec<Value>, (u8, Strin
 
 fn outcome(run: &Value) -> &str {
     let steps = run["steps"].as_array();
-    match (run["outcome"].as_str(), steps.and_then(|all| all.last())) {
+    match (
+        run["outcome"].as_str(),
+        steps.and_then(|steps| steps.last()),
+    ) {
         (Some(outcome), _) => outcome,
         (None, Some(step)) if step["phase"] == "sleeping" => "resting",
+        (None, Some(step)) if step["phase"] == "held" => "waiting",
         _ => "running",
     }
 }

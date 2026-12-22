@@ -44,6 +44,7 @@ fn spec(dir: &Path, like: &str, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         model: None,
         env: clean_env(host, &given, "run-1"),
         policy,
+        allow: Vec::new(),
         capture: Default::default(),
         redactor: Redactor::new([]),
         out,

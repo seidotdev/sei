@@ -1,0 +1,223 @@
+//! What a run waits for a person to answer. The question, the run's rest and the answer are each
+//! one transaction, so neither a restart nor a second answer can lose or repeat anything.
+use super::{
+    Result, StoreError, StorePool, authorization, branch,
+    project::{NOW, new_id},
+    repos::governance,
+    runs, session, steps,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction};
+use sei_types::{
+    id::{AgentId, GateId, PhysicalSessionId, WorkItemId},
+    sanitize::canonical_content_sha256,
+    schema::{ActorKind, GateStatus, GrantTarget},
+    store::{Asked, GateAnswer, GateAnswered, GateView, StoreCaller, StoreResult},
+};
+use serde_json::{Value, json};
+
+const METHOD: &str = "gate.resolve";
+
+/// Ask for all of `asked` at once, for the run whose turn wanted it. What is asked stays out of
+/// the history, where a harness has reported it already.
+pub(super) fn open(
+    tx: &Transaction<'_>,
+    run: &str,
+    agent: &str,
+    turn: PhysicalSessionId,
+    asked: &[Asked],
+) -> Result<GateId> {
+    let id: GateId = new_id("gat_");
+    let payload = json!({ "run_id": run, "turn": turn, "requests": asked });
+    tx.execute(
+        &format!("INSERT INTO gates(id,workspace_id,work_item_id,agent_id,kind,triggered_by_role,title,payload_json,created_at)
+         SELECT ?1,a.workspace_id,w.id,a.id,'approval',w.origin_role,'A run wants to do what nobody could approve',?2,{NOW}
+         FROM runs r JOIN work_items w ON w.id=r.task_id JOIN agents a ON a.id=?3 WHERE r.id=?4"),
+        (id.to_string(), payload.to_string(), agent, run),
+    )?;
+    let place = tx.query_row(
+        "SELECT k.host_id,c.kind,c.id FROM agents a JOIN workspaces k ON k.id=a.workspace_id
+         JOIN checkouts c ON c.id=k.checkout_id WHERE a.id=?",
+        [agent],
+        |r| {
+            let (host, kind, checkout): (String, String, String) =
+                (r.get(0)?, r.get(1)?, r.get(2)?);
+            Ok(json!({ "host_id": host, "isolation": kind, "checkout_id": checkout }))
+        },
+    )?;
+    let card = json!({ "gate_id": id, "run_id": run, "target_env": place, "options": [
+        { "id": "approve", "label": "Approve once", "persistence_scope": "once" },
+        { "id": "deny", "label": "Deny" },
+    ] });
+    say(tx, agent, "gate.opened", card)?;
+    Ok(id)
+}
+
+fn say(tx: &Transaction<'_>, agent: &str, kind: &str, payload: Value) -> Result<()> {
+    let agent: AgentId = agent.parse().map_err(|_| StoreError::Reconcile)?;
+    let what = json!({ "kind": kind, "payload_json": payload });
+    let head = session::head(tx, agent)?;
+    session::append(
+        tx,
+        head,
+        vec![branch::fact(new_id("evt_"), ActorKind::System, what)?],
+    )?;
+    Ok(())
+}
+
+/// The run ended some other way, so there is nothing left to answer.
+pub(super) fn withdraw(tx: &Transaction<'_>, run: &str) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE gates SET status='cancelled',resolved_at={NOW}
+         WHERE status='pending' AND payload_json->>'$.run_id'=?"
+        ),
+        [run],
+    )?;
+    Ok(())
+}
+
+/// `turn` lost part of its text, or with `None` all of the Session's did. A question that quotes
+/// it goes the same way, and a run that waits for it ends.
+pub(super) fn forget(tx: &Transaction<'_>, agent: &str, turn: Option<&str>) -> Result<()> {
+    const QUOTES: &str = "agent_id=?1 AND (?2 IS NULL OR payload_json->>'$.turn'=?2)";
+    let waits: bool = tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM gates WHERE status='pending' AND payload_json->>'$.run_id' IS NOT NULL AND {QUOTES})"),
+        (agent, turn),
+        |r| r.get(0),
+    )?;
+    if waits {
+        steps::abandon(tx, agent, "failed", "what it waited for was purged")?;
+    }
+    tx.execute(
+        &format!("UPDATE gates SET resolution_json=json_remove(resolution_json,'$.note'),
+           payload_json=json_set(json_remove(payload_json,'$.requests'),'$.purged',json('true')) WHERE {QUOTES}"),
+        (agent, turn),
+    )?;
+    Ok(())
+}
+
+fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Result<GateAnswered> {
+    if said.idempotency_key.trim().is_empty() {
+        return Err(StoreError::InvalidEvent);
+    }
+    let id = said.gate_id.to_string();
+    let device = match caller {
+        StoreCaller::Host => None,
+        StoreCaller::Device { id, member_id } => {
+            let auth = authorization::device_authority(tx, *id, member_id)?;
+            auth.gate(said.gate_id)?;
+            if said.approve {
+                let agent = authorization::gate_agent(tx, said.gate_id)?;
+                auth.may_run(GrantTarget::Agent(agent.ok_or(StoreError::Forbidden)?))?;
+            }
+            Some(id.to_string())
+        }
+    };
+    let key = device.as_deref().unwrap_or("host");
+    let digest = canonical_content_sha256(&json!(said))?;
+    if let Some(prior) = session::prior_receipt(tx, key, &said.idempotency_key, METHOD, &digest)? {
+        return Ok(serde_json::from_str(&prior)?);
+    }
+    type Row = (String, Option<String>, Option<String>, Option<String>);
+    let (status, run, agent, task): Row = tx
+        .query_row(
+            "SELECT status,payload_json->>'$.run_id',agent_id,work_item_id FROM gates WHERE id=?",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?
+        .ok_or(StoreError::CannotRun("there is no such gate"))?;
+    if status != "pending" {
+        return Err(StoreError::GateClosed(status));
+    }
+    let (Some(run), Some(agent), Some(task)) = (run, agent, task) else {
+        return Err(StoreError::CannotRun("no run waits for this gate"));
+    };
+    if said.approve {
+        // Much may have changed since it was asked. The gate stays open for a later answer.
+        let task: WorkItemId = task.parse().map_err(|_| StoreError::Reconcile)?;
+        runs::refused(tx, task, runs::Check::GoOn)?;
+    }
+    let status = match said.approve {
+        true => GateStatus::Approved,
+        false => GateStatus::Denied,
+    };
+    let mut kept = json!({ "device_id": device });
+    // One that goes with an approval is in the prompt that follows.
+    if let Some(note) = said.note.as_ref().filter(|_| !said.approve) {
+        kept["note"] = json!(note);
+    }
+    governance::resolve(tx, said.gate_id, GateStatus::Pending, status, kept)?;
+    let run = steps::answered(tx, &agent, &run, said.approve, said.note.as_deref())?;
+    say(
+        tx,
+        &agent,
+        "gate.resolved",
+        json!({ "gate_id": id, "status": status, "device_id": device }),
+    )?;
+    let done = GateAnswered {
+        gate_id: said.gate_id,
+        status: if said.approve { "approved" } else { "denied" }.into(),
+        session_id: agent.parse().map_err(|_| StoreError::Reconcile)?,
+        run,
+    };
+    session::receipt(tx, key, &said.idempotency_key, METHOD, &digest, &done)?;
+    Ok(done)
+}
+
+fn views(db: &Connection, only: Option<GateId>, open: bool) -> Result<Vec<GateView>> {
+    let mut query = db.prepare(
+        "SELECT id,status,title,work_item_id,agent_id,payload_json,created_at,resolved_at,resolution_json FROM gates
+         WHERE (?1 IS NULL OR id=?1) AND (NOT ?2 OR status='pending') ORDER BY created_at DESC,id DESC",
+    )?;
+    let found = query
+        .query_map((only.map(|id| id.to_string()), open), |r| {
+            let mut payload: Value =
+                serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default();
+            let id: String = r.get(0)?;
+            Ok(id.parse().ok().map(|gate_id| GateView {
+                gate_id,
+                status: r.get(1).unwrap_or_default(),
+                title: r.get(2).unwrap_or_default(),
+                work_item_id: r.get(3).unwrap_or_default(),
+                session_id: r
+                    .get::<_, Option<String>>(4)
+                    .ok()
+                    .flatten()
+                    .and_then(|a| a.parse().ok()),
+                run_id: payload["run_id"].as_str().map(str::to_owned),
+                requests: serde_json::from_value(payload["requests"].take()).unwrap_or_default(),
+                created_at: r.get(6).unwrap_or_default(),
+                resolved_at: r.get(7).unwrap_or_default(),
+                resolution: r
+                    .get::<_, Option<String>>(8)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| serde_json::from_str(&t).ok()),
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(found.into_iter().flatten().collect())
+}
+
+impl StorePool {
+    pub(super) async fn gate_views(
+        &self,
+        only: Option<GateId>,
+        open: bool,
+    ) -> StoreResult<Vec<GateView>> {
+        let pool = self.clone();
+        blocking::unblock(move || pool.read(|db| views(db, only, open)))
+            .await
+            .map_err(Into::into)
+    }
+
+    pub(super) async fn gate_answered(
+        &self,
+        caller: &StoreCaller,
+        said: &GateAnswer,
+    ) -> StoreResult<GateAnswered> {
+        let (caller, said) = (caller.clone(), said.clone());
+        self.queued(move |tx| answer(tx, &caller, &said)).await
+    }
+}

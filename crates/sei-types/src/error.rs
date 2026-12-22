@@ -25,6 +25,7 @@ pub enum ErrorCode {
     OfflineModeBlocked,
     DirtyWorktree,
     QueuePaused,
+    CardClosed,
     ResyncRequired,
     SlowConsumer,
     DaemonDraining,
@@ -50,6 +51,7 @@ impl ErrorCode {
             | OfflineModeBlocked
             | DirtyWorktree
             | QueuePaused
+            | CardClosed
             | ResyncRequired
             | SlowConsumer
             | DaemonDraining

@@ -266,6 +266,7 @@ fn harmless(method: &str) -> bool {
             | "diary.search"
             | "checkpoint.list"
             | "work_item.board"
+            | "gate.list"
     ) || of_a_copy(method).is_some()
 }
 
@@ -1291,6 +1292,9 @@ struct Place {
     program: std::path::PathBuf,
     /// The project's `AGENTS.local.md`.
     instructions: Option<String>,
+    /// Digests of what somebody approved for the next turn only.
+    #[serde(default)]
+    allow: Vec<String>,
 }
 
 /// Start the turn in its own task. It holds a keep-alive slot until it is settled, and it
@@ -1315,7 +1319,7 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
         mut prompt,
         hold,
         mut gate,
-        place,
+        mut place,
         mut joined,
     } = launch;
     // A series starts with a snapshot before the agent's first change here.
@@ -1339,6 +1343,7 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
     let outcome = loop {
         let joined = joined.take();
         let ended = one_turn(&shared, &session, &place, &prompt, &turn, &mut gate, joined).await;
+        place.allow.clear();
         let outcome = match ended {
             Ok((outcome, of)) => {
                 run = of;
@@ -1465,6 +1470,8 @@ async fn one_turn(
     // The check has not judged a turn that only stopped at a limit.
     let until = reported.and_then(|r| r["outcome"]["retry_at"].as_i64());
     let rest = until.and_then(|at| tasks::rest(at, place, gate));
+    // Nor one that stopped to ask for something.
+    let rest = rest.or_else(|| tasks::hold(reported.map(|r| &r["outcome"]), place, gate));
     settlement.verification = gate.as_mut().map(|gate| {
         gate.record(
             reported,
@@ -1526,7 +1533,12 @@ async fn one_turn(
     if lost {
         return Err(error(ErrorCode::Internal, &settlement.reason));
     }
-    Ok((report.map_or(Value::Null, |r| r["outcome"].clone()), run))
+    let mut outcome = report.map_or(Value::Null, |r| r["outcome"].clone());
+    if let Some(outcome) = outcome.as_object_mut() {
+        // Shown by the gate, if one was opened.
+        outcome.remove("approvable");
+    }
+    Ok((outcome, run))
 }
 
 type Loaded = sei_worker::session::Loaded<crate::worker::Runtime>;
@@ -1599,7 +1611,7 @@ async fn run_turn(
             "last_turn_id": session.last_turn_id,
             "returning_to": session.returning_to, "rollover": rollover, "model": session.model,
             "engine": place.choice.provider, "instructions": place.instructions,
-            "program": place.program,
+            "program": place.program, "allow": place.allow,
             "run_marker": session.physical_session_id,
             "head": { "segment_id": head.head_segment_id, "path_version": head.path_version,
                       "expected_end_seq": head.stream_seq },
@@ -2019,6 +2031,8 @@ async fn handle(
         "provider.update" => shared.providers.update(name(params)?).await,
         "work_item.create" => tasks::create(shared, params, key).await,
         "work_item.board" => tasks::board(shared, params).await,
+        "gate.list" => tasks::gates(shared, params).await,
+        "gate.resolve" => tasks::answer(shared, params, key).await,
         "project.register" => {
             let path = params["path"]
                 .as_str()
@@ -2470,6 +2484,7 @@ async fn accept_exec(
                 choice,
                 program,
                 instructions,
+                allow: Vec::new(),
             },
             joined: None,
         }),
@@ -2644,6 +2659,7 @@ async fn continuation(
             choice,
             program,
             instructions,
+            allow: Vec::new(),
         },
         redactor,
         workspace: workspace.workspace_id,

@@ -63,6 +63,9 @@ struct Activity {
     #[serde(default)]
     pass_env: Vec<String>,
     run_marker: String,
+    /// See [`harness::TurnSpec::allow`].
+    #[serde(default)]
+    allow: Vec<String>,
     /// The vendor's CLI, which the daemon checked when it accepted the turn.
     program: PathBuf,
     head: Head,
@@ -469,6 +472,7 @@ async fn work(
         resume_thread_id: activity.resume_thread_id,
         // Nobody answers approvals over this link yet: anything not granted fails closed.
         policy: Policy::default(),
+        allow: activity.allow,
         capture: activity.capture,
         redactor: redactor.clone(),
         out,

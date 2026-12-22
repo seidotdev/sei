@@ -7,7 +7,8 @@ use sei_types::{
     id::WorkItemId,
     schema::WorkItemKind,
     store::{
-        DelegatedSession, DueStep, NextStep, RunRequest, RunState, WorkItemDraft, WorkItemView,
+        DelegatedSession, DueStep, GateAnswer, NextStep, RunRequest, RunState, When, WorkItemDraft,
+        WorkItemView,
     },
 };
 use std::time::SystemTime;
@@ -146,6 +147,7 @@ async fn accept(
                 choice: choice.clone(),
                 program,
                 instructions,
+                allow: Vec::new(),
             };
             let workspace = workspace.workspace_id;
             let ready = Ready {
@@ -212,7 +214,86 @@ struct Left {
 }
 
 fn launch(place: &Place, gate: &Option<Gate>) -> Value {
-    json!({ "place": place, "gate": gate })
+    let mut launch = json!({ "place": place, "gate": gate });
+    // An approval is for the one turn that follows it.
+    launch["place"]["allow"] = json!([]);
+    launch
+}
+
+/// Go on once somebody approves what the turn asked for. That turn may do exactly this, once.
+pub(super) fn hold(
+    outcome: Option<&Value>,
+    place: &Place,
+    gate: &Option<Gate>,
+) -> Option<NextStep> {
+    let asked = outcome?["approvable"].clone();
+    let asked: Vec<sei_types::store::Asked> = serde_json::from_value(asked).ok()?;
+    if asked.is_empty() {
+        return None;
+    }
+    let mut launch = launch(place, gate);
+    launch["place"]["allow"] = json!(asked.iter().map(|a| &a.sha256).collect::<Vec<_>>());
+    Some(NextStep {
+        prompt: "The user has approved what you asked for when you were stopped: exactly that, \
+                 once. Nothing of it was done yet. If it is still needed, do it in the same way \
+                 as you asked, and go on with the task."
+            .into(),
+        launch,
+        when: When::Approved(asked),
+    })
+}
+
+pub(super) async fn gates(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let only = (!params["gate_id"].is_null()).then(|| gate_id(params));
+    let open = params["pending"] == true;
+    Ok(json!(shared.store.gates(only.transpose()?, open).await?))
+}
+
+fn gate_id(params: &Value) -> Result<sei_types::id::GateId, SeiError> {
+    let id = params["gate_id"].as_str().and_then(|id| id.parse().ok());
+    id.ok_or_else(|| invalid("a full gate ID is required"))
+}
+
+pub(super) async fn answer(
+    shared: &Shared,
+    params: &Value,
+    key: Option<String>,
+) -> Result<Value, SeiError> {
+    let gate_id = gate_id(params)?;
+    let approve = match params["answer"].as_str() {
+        Some("approve") => true,
+        Some("deny") => false,
+        _ => return Err(invalid("answer is approve or deny")),
+    };
+    let mut answer = GateAnswer {
+        // Without a key a second answer still finds the gate closed.
+        idempotency_key: key.unwrap_or_else(|| ulid::Ulid::generate().to_string()),
+        gate_id,
+        approve,
+        note: None,
+    };
+    if let Some(note) = params["note"].as_str() {
+        // Stored, and given to the model, as a prompt is: without the secrets known here.
+        let found = shared.store.gates(Some(gate_id), false).await?;
+        let session = found.first().and_then(|gate| gate.session_id);
+        let session = session.ok_or_else(|| invalid("there is no such gate"))?;
+        let summary = resolve(&shared.store, &session.to_string()).await?;
+        let project = (summary.project_id).ok_or_else(|| invalid("the project is gone"))?;
+        let (_, redactor) = approved_env(shared, project, &json!({})).await?;
+        answer.note = Some(clean_prompt(note, &redactor)).filter(|note| !note.is_empty());
+    }
+    let done = shared
+        .store
+        .resolve_gate(&StoreCaller::Host, &answer)
+        .await?;
+    if approve {
+        // Before this request is counted out, or nothing would keep the daemon up.
+        shared.update(|life| life.resting = true);
+        shared.alarm.notify_one();
+    } else {
+        shared.queues.send_replace(());
+    }
+    Ok(json!(done))
 }
 
 /// Go on when a limit of the account is over, `at` that many seconds since 1970.
@@ -220,7 +301,7 @@ pub(super) fn rest(at: i64, place: &Place, gate: &Option<Gate>) -> Option<NextSt
     Some(NextStep {
         prompt: "The usage limit that stopped you is over. Go on where you left off.".into(),
         launch: launch(place, gate),
-        at: Some(jiff::Timestamp::from_second(at).ok()?.to_string()),
+        when: When::At(jiff::Timestamp::from_second(at).ok()?.to_string()),
     })
 }
 
@@ -230,7 +311,7 @@ pub(super) fn repair(place: &Place, gate: &Option<Gate>) -> Option<NextStep> {
     Some(NextStep {
         prompt,
         launch: launch(place, gate),
-        at: None,
+        when: When::Now,
     })
 }
 
@@ -346,7 +427,8 @@ async fn go_on(shared: &Arc<Shared>, step: DueStep) -> Result<(), SeiError> {
     let Left { place, mut gate } = serde_json::from_value(step.launch).map_err(internal)?;
     let summary = resolve(&shared.store, &step.session_id.to_string()).await?;
     let asked = json!({ "pass_env": place.requested, "background": true });
-    let ready = continuation(shared, summary, Some(place.choice), &asked).await?;
+    let mut ready = continuation(shared, summary, Some(place.choice), &asked).await?;
+    ready.place.allow = place.allow;
     if let Some(gate) = &mut gate {
         gate.redactor = ready.redactor;
     }

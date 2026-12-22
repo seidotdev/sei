@@ -186,6 +186,7 @@
             "OFFLINE_MODE_BLOCKED",
             "DIRTY_WORKTREE",
             "QUEUE_PAUSED",
+            "CARD_CLOSED",
             "RESYNC_REQUIRED",
             "SLOW_CONSUMER",
             "DAEMON_DRAINING",

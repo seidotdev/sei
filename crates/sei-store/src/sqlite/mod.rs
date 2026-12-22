@@ -5,6 +5,8 @@ mod cold;
 mod devices;
 mod diary;
 mod dispatch;
+mod effects;
+mod gates;
 pub use diary::DiaryCursor;
 mod checkpoints;
 mod group_commit;
@@ -80,6 +82,8 @@ pub enum StoreError {
         "earlier inputs of this Session wait or need a review; see them with `sei session queue list`"
     )]
     QueuePaused,
+    #[error("this was closed already: it is {0}. Nothing was done")]
+    GateClosed(String),
     #[error(
         "a Task runs this Session for somebody else; its harness changes with a context reset or a new run"
     )]
@@ -139,6 +143,7 @@ impl StoreError {
             | Self::CannotRun(_)
             | Self::Fenced => ErrorCode::Conflict,
             Self::QueuePaused => ErrorCode::QueuePaused,
+            Self::GateClosed(_) => ErrorCode::CardClosed,
             Self::KeyConflict => ErrorCode::ConflictIdempotency,
             Self::NewerSchema => ErrorCode::SchemaReadOnly,
             Self::Unknown => ErrorCode::StorageOutcomeUnknown,

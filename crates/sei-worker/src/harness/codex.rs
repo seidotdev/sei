@@ -622,13 +622,33 @@ impl ServerRequestHandler for Approvals {
                     let path = path(r.cwd.as_ref().map(|c| PathBuf::from(&c.0)));
                     let command = r.command.as_deref().unwrap_or("a command");
                     let what = || format!("run `{command}` in {}", path.display());
-                    Some(self.ask(
+                    // All but what differs each time the same command is asked for.
+                    let exact = || {
+                        r.command.as_ref()?;
+                        let mut params = serde_json::to_value(r).ok()?;
+                        let fields = params.as_object_mut()?;
+                        for own in [
+                            "threadId",
+                            "turnId",
+                            "itemId",
+                            "approvalId",
+                            "reason",
+                            "startedAtMs",
+                            "availableDecisions",
+                        ] {
+                            fields.remove(own);
+                        }
+                        Some(("command".into(), params))
+                    };
+                    Some(self.ask_for(
                         Some((&path, Access::Write)),
                         subagent,
                         Some(&r.turn_id),
                         what,
+                        exact,
                     ))
                 }
+                // It does not say what it would write, so it can only be refused.
                 ServerRequest::FileChangeApproval(r) => {
                     let path = path(r.grant_root.as_ref().map(PathBuf::from));
                     let what = || format!("write files in {}", path.display());

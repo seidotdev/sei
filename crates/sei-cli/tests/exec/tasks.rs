@@ -245,6 +245,122 @@ fn a_failed_run_is_tried_again_in_place_and_a_new_run_is_another_one() {
     assert_eq!(code, 2, "{said}");
 }
 
+/// `sei gate`, by somebody who comes back later. It starts the daemon if none is left.
+fn gate(dir: &Path, log: &Path, args: &[&str]) -> (i32, Value, String) {
+    let mut all = vec!["gate"];
+    all.extend(args);
+    let out = command(dir, "hang", &all)
+        .env("FAKE_TURNS_LOG", log)
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap(),
+        serde_json::from_slice(&out.stdout).unwrap_or_default(),
+        text(&out.stderr),
+    )
+}
+
+/// Run a Task whose turn stops to ask, and return the Task and the gate.
+fn stopped(dir: &Path, log: &Path, project: &str, more: &[&str]) -> (String, String) {
+    let task = create(dir, project, &["Release fake:ask"]);
+    wait_for("the last daemon to go", || daemon_gone(dir));
+    let mut all = vec!["tasks", "run", &task];
+    all.extend(PASS);
+    all.extend(more);
+    let out = command(dir, "hang", &all)
+        .env("FAKE_TURNS_LOG", log)
+        .output()
+        .unwrap();
+    let said = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{said}");
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["run"]["outcome"], Value::Null);
+    assert!(result["outcome"].get("approvable").is_none(), "{result}");
+    let gate = result["run"]["gate_id"].as_str().unwrap().to_owned();
+    assert!(said.contains(&format!("sei gate approve {gate}")), "{said}");
+    // Nothing runs while it waits, however long that is.
+    assert!(daemon_gone(dir));
+    (task, gate)
+}
+
+#[test]
+fn a_run_waits_for_an_approval_without_a_daemon_and_then_does_exactly_that_once() {
+    let (dir, repo, project) = space();
+    let dir = dir.path();
+    allow(dir, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.join("turns.log");
+    let ran = || fs::read_to_string(repo.join("ran.txt")).unwrap_or_default();
+    for (times, more) in [(1, &CODEX), (2, &CLAUDE)] {
+        let (task, id) = stopped(dir, &log, &project, more);
+        let (_, open, _) = gate(dir, &log, &["list", "--pending", "--json"]);
+        assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
+        let (code, shown, _) = gate(dir, &log, &["inspect", &id]);
+        assert_eq!((code, &shown["status"]), (0, &"pending".into()));
+        assert!(shown["requests"][0].to_string().contains("touch ran.txt"));
+        let (code, _, said) = run(dir, &task, &[]);
+        assert_eq!(code, 1);
+        assert!(said.contains("sei gate list"), "{said}");
+        assert_eq!(ran().lines().count(), times - 1);
+
+        let before = sent(&log).len();
+        let approve = ["approve", &id, "--note", "mind the step"];
+        let (code, done, said) = gate(dir, &log, &approve);
+        assert_eq!((code, &done["status"]), (0, &"approved".into()), "{said}");
+        wait_for("the run to be completed", || {
+            ended(dir, &task) == ["completed"]
+        });
+        assert_eq!(ran().lines().count(), times);
+        let given = sent(&log)[before..].join("\n");
+        assert_eq!(given.matches("prompt:The user has approved").count(), 1);
+        assert!(given.contains("mind the step"), "{given}");
+        assert_eq!(shown_steps(dir, &task), 1);
+        let (code, _, said) = gate(dir, &log, &["deny", &id]);
+        assert_eq!(code, 1);
+        assert!(said.contains("closed already"), "{said}");
+    }
+}
+
+fn shown_steps(dir: &Path, task: &str) -> usize {
+    shown(dir, task)["steps"].as_array().unwrap().len()
+}
+
+#[test]
+fn an_approval_is_for_nothing_else_and_a_refusal_ends_the_run_as_a_ci_job_does() {
+    let (dir, repo, project) = space();
+    let dir = dir.path();
+    allow(dir, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.join("turns.log");
+    let (task, first) = stopped(dir, &log, &project, &[]);
+    // It says it wants one thing, and then does another.
+    fs::write(log.with_extension("log.ask"), "touch other.txt").unwrap();
+    assert_eq!(gate(dir, &log, &["approve", &first]).0, 0);
+    let open = || gate(dir, &log, &["list", "--pending", "--json"]).1;
+    wait_for("it to ask again", || {
+        open()[0]["requests"].to_string().contains("other.txt")
+    });
+    assert!(!repo.join("ran.txt").exists());
+    let second = open()[0]["gate_id"].as_str().unwrap().to_owned();
+    assert_ne!(second, first);
+    let (code, done, said) = gate(dir, &log, &["deny", &second, "--reason", "no"]);
+    assert_eq!((code, &done["status"]), (0, &"denied".into()), "{said}");
+    assert_eq!(ended(dir, &task), ["failed"]);
+    assert_eq!(open(), Value::Array(Vec::new()));
+
+    let task = create(dir, &project, &["Release fake:ask"]);
+    wait_for("the last daemon to go", || daemon_gone(dir));
+    let mut all = vec!["tasks", "run", &task];
+    all.extend(PASS);
+    let out = command(dir, "hang", &all)
+        .env("FAKE_TURNS_LOG", &log)
+        .env("CI", "true")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(!text(&out.stderr).contains("sei gate"));
+    assert_eq!(ended(dir, &task), ["cancelled"]);
+    assert_eq!(open(), Value::Array(Vec::new()));
+}
+
 /// A Task whose first turn stops at a limit of the account that is over in so many seconds.
 fn limited(dir: &Path, project: &str, seconds: u32) -> String {
     let limit = serde_json::json!({ "message": "You've hit your usage limit.",
