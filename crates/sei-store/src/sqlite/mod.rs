@@ -1,4 +1,5 @@
 mod authorization;
+mod backup;
 mod blob_fs;
 mod branch;
 mod cold;

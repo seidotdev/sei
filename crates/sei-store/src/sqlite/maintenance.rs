@@ -115,6 +115,14 @@ impl Maintenance {
         }
         Ok(())
     }
+    /// Whether there is room for one more copy of the database.
+    pub fn check_copy(&self) -> Result<()> {
+        let size = fs::metadata(&self.path)?.len();
+        if fs2::available_space(&self.path)? < self.reserve + size {
+            return Err(StoreError::DiskPressure);
+        }
+        Ok(())
+    }
     pub fn checkpoint(&self) -> Result<()> {
         let db =
             Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;

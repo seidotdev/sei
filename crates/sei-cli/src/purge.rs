@@ -87,6 +87,9 @@ pub async fn run(
             }
         }
     );
+    if done["blocked"].is_string() {
+        eprintln!("What holds that up now: {}", text(&done["blocked"]));
+    }
     let failed = copies(&done["vendor_transcripts"], false);
     if failed {
         return Err((

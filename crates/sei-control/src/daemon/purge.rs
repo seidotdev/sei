@@ -142,13 +142,16 @@ async fn run(
     shared.queues.send_replace(());
     shared.alarm.notify_one();
     let done = done?;
-    let mut finished = finish_purges(&shared.store).await;
-    finished &= shared.derived.catch_up().await;
+    let cleared = finish_purges(&shared.store).await;
+    let indexed = shared.derived.catch_up().await;
+    let finished = indexed && matches!(cleared, Ok(true));
     let copies = match request.vendor_copies {
         true => delete(shared, review.copies).await?,
         false => json!(records(shared, review.copies).await?),
     };
-    Ok(json!({ "purge": done, "finished": finished, "vendor_transcripts": copies }))
+    Ok(
+        json!({ "purge": done, "finished": finished, "blocked": cleared.err().map(|e| e.message), "vendor_transcripts": copies }),
+    )
 }
 
 /// Where the harnesses themselves still have it. `None`: Sei does not know where to look.

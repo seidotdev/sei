@@ -287,6 +287,21 @@ impl StorePool {
         deadline: std::time::Instant,
         cancel: impl Fn() -> bool,
     ) -> Result<()> {
+        let dir = target
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let copy = self.snapshot(dir, deadline, cancel)?;
+        copy.persist_noclobber(target).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    pub(super) fn snapshot(
+        &self,
+        dir: &Path,
+        deadline: std::time::Instant,
+        cancel: impl Fn() -> bool,
+    ) -> Result<tempfile::NamedTempFile> {
         let check = || {
             self.writer.health.check()?;
             if cancel() || std::time::Instant::now() >= deadline {
@@ -296,10 +311,6 @@ impl StorePool {
             }
         };
         check()?;
-        let dir = target
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
         let tmp = tempfile::NamedTempFile::new_in(dir)?;
         self.read(|src| {
             copy(src, tmp.path(), || {
@@ -310,8 +321,7 @@ impl StorePool {
         super::transfer::set_frozen(&Connection::open(tmp.path())?, true)?;
         tmp.as_file().sync_all()?;
         check()?;
-        tmp.persist_noclobber(target).map_err(|e| e.error)?;
-        Ok(())
+        Ok(tmp)
     }
 }
 

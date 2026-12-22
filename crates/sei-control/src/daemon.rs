@@ -548,8 +548,9 @@ pub async fn run(
             .await
             .map_err(DaemonError::Init)?;
     }
-    // Nobody reads yet, so this usually finishes at once.
-    finish_purges(&store).await;
+    // Nobody reads yet, so this usually finishes at once. A large Space goes on with it while the
+    // daemon answers already: what was purged is out of reach since it was confirmed.
+    let _ = tokio::time::timeout(Duration::from_secs(2), finish_purges(&store)).await;
     // This daemon alone holds the Space now, so what no Worker uses was left by a dead one.
     for file in std::fs::read_dir(home.join(TMP))
         .into_iter()
@@ -1698,15 +1699,24 @@ async fn release(shared: &Shared, matches: impl Fn(&Loaded) -> bool) {
 
 /// History stays closed until every copy of purged text is gone, so keep trying: a reader or an
 /// attachment's grace period can hold it up.
-async fn finish_purges(store: &StorePool) -> bool {
+async fn finish_purges(store: &StorePool) -> Result<bool, SeiError> {
     use sei_store::PurgeStore;
-    store.collect_purges().await.unwrap_or_else(|e| {
+    let done = store.collect_purges().await;
+    if let Err(e) = &done {
         eprintln!("sei: a purge is not finished yet: {}", e.message);
-        false
-    })
+    }
+    done
 }
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+async fn back_up(store: &StorePool) {
+    let store = store.clone();
+    let made = tokio::task::spawn_blocking(move || store.back_up_if_due(DAY / 24)).await;
+    if let Ok(Err(e)) = made {
+        eprintln!("sei: no automatic backup was made: {e}");
+    }
+}
 
 /// Archive the history of Sessions that nothing has gone on in for long. Says when to look again.
 async fn archive(shared: &Shared) -> tokio::time::Instant {
@@ -1733,11 +1743,12 @@ async fn sweep(shared: Arc<Shared>) {
     loop {
         queue::pump_all(&shared).await;
         shared.derived.catch_up().await;
+        back_up(&shared.store).await;
         tokio::time::sleep(every).await;
         if shared.life.lock().unwrap().phase == Phase::Serving {
             shared.keep_endpoint();
         }
-        finish_purges(&shared.store).await;
+        let _ = finish_purges(&shared.store).await;
         if archiving <= tokio::time::Instant::now() {
             archiving = archive(&shared).await;
         }

@@ -797,7 +797,7 @@ pub(super) fn record_dir(home: &Path, name: &str, create: bool) -> Result<Option
         }
         match builder.create(&dir) {
             Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
-            _ => File::open(home)?.sync_all()?,
+            _ => File::open(dir.parent().unwrap_or(home))?.sync_all()?,
         }
     }
     match fs::symlink_metadata(&dir) {
@@ -1214,6 +1214,8 @@ impl StorePool {
         if !clear()? {
             return Ok(false);
         }
+        let last = pending.iter().map(|(_, manifest)| manifest.order).max();
+        self.replace_backups(last.unwrap_or_default())?;
         let done: Vec<i64> = pending.iter().map(|(seq, _)| *seq).collect();
         self.writer.transaction(None, move |tx| {
             for seq in done {

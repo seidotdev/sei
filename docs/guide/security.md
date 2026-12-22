@@ -45,7 +45,7 @@ Forks share history with their source. Without `--shared`, what a fork still rea
 
 Sei can also delete the harnesses' own records of these conversations, whole, if you add `--vendor-transcripts` when you permit the purge. It then tells you for each file whether that worked.
 
-A purge writes the database anew, so for a short time it needs free disk space of twice the database's size.
+A purge writes the database anew, so for a short time it needs free disk space of twice the database's size. When that is done, it makes a new [automatic backup](#automatic-backups) and deletes every older one. The purge is not finished until then.
 
 #### After a purge
 
@@ -59,7 +59,7 @@ After you confirm, Sei saves the scope of the purge outside the database so it c
 
 - **Access blocked** means you can no longer open, search or resume the affected content. Local cleanup continues in the background.
 - **Action needed** shows what is blocking cleanup. If the disk is full, free space. Sei retries automatically.
-- **Purged** means Sei has cleared the affected local copies it manages. Backups that you made are not among them. Offline devices still need to reconnect.
+- **Purged** means Sei has cleared the affected local copies it manages. That includes its automatic backups, and not the backups that you made. Offline devices still need to reconnect.
 
 When you restore a backup, Sei reapplies purge records before allowing access. If it cannot verify that those records are complete and current, the restored data stays isolated.
 
@@ -67,6 +67,14 @@ The confirmation also names two limits:
 
 - **Independent copies stay.** Results that were shared, provider transcripts, clones of the Space, and backups or exports you made yourself may still hold the text. Review `--vendor-transcripts` before you permit the purge.
 - **A whole disk that silently goes back in time.** If a disk or virtual machine is put back to an earlier state, Sei's records of the purge go back with it. Sei may be unable to notice, and the purged text may be readable there again.
+
+#### Automatic backups
+
+While the daemon runs, Sei copies the database to `backups/auto` in the Space's directory: at most once an hour, only after something changed, and it keeps the latest five. Each one is checked before it counts. They need up to five times the disk space of `sei.db`.
+
+They help when the database is damaged. They do not replace a backup elsewhere: they are on the same disk, and they do not hold attachments and archived history, which stay in the Space's `blobs` directory.
+
+To read one, stop the daemon, make an empty directory that only you can open (`chmod 700`), and copy the backup there under the name `sei.db`. Copy `blobs`, `purge` and `revoked` from the Space next to it, as far as they exist. Then use `sei --home <that directory> logs <session-id>`. It can only be read; nothing in it can be continued. Delete the directory when you are done, because a later purge does not reach it.
 
 #### Restoring or copying a Space
 

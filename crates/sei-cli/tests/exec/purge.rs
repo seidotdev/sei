@@ -1,5 +1,6 @@
 //! Purging, as the person at this machine does it. Every Space here is made for its test.
 use super::*;
+use std::os::unix::fs::PermissionsExt;
 
 /// Every file below `dir` that still holds `text`.
 fn holding(dir: &Path, text: &str) -> Vec<PathBuf> {
@@ -203,6 +204,28 @@ fn a_whole_session_goes_but_for_what_a_fork_reads_unless_that_is_permitted_too()
     assert_eq!(holding(&space, "QUINCEJAM"), [] as [PathBuf; 0]);
     let kept = |id: &str| text(&sei(dir, "hang", &["logs", id]).stdout);
     assert!(kept(&fork).contains("PLUMCAKE"), "{}", kept(&fork));
+
+    // The only automatic backup is one from after it. In a folder of its own it can be read.
+    let auto: Vec<_> = (fs::read_dir(space.join("backups/auto")).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(auto.len(), 1);
+    let looking = tempfile::tempdir().unwrap();
+    let opened = looking.path().join("space");
+    fs::create_dir(&opened).unwrap();
+    fs::set_permissions(&opened, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::copy(&auto[0], opened.join("sei.db")).unwrap();
+    let args = [Path::new("-R"), &space.join("purge"), &opened];
+    assert!(Command::new("cp").args(args).status().unwrap().success());
+    let there = |args: &[&str]| sei(looking.path(), "hang", args);
+    let shown = text(&there(&["logs", &fork]).stdout);
+    assert!(
+        shown.contains("PLUMCAKE") && !shown.contains("QUINCEJAM"),
+        "{shown}"
+    );
+    let refused = there(&["session", "send", &fork, "more"]);
+    assert_eq!(refused.status.code(), Some(5), "{}", text(&refused.stderr));
+    assert!(there(&["daemon", "stop"]).status.success());
 
     // Asked for, that part goes too, and the fork goes on without it.
     let args = ["session", "purge", &id, "--shared"];

@@ -3637,6 +3637,11 @@ mod purge {
             VALUES('agt_01ARZ3NDEKTSV4RRFFQ69G5FB0','bot',9,1,'c','{}','now','now');").unwrap();
         let asked = request("k", Some(&grant.id));
         assert_eq!(code(purge(&pool, &me, &asked)), ErrorCode::Conflict);
+        // It says nothing about the harnesses' own records, so it does not permit to delete them.
+        let more = PurgeRequest {
+            vendor_copies: true,
+            ..asked.clone()
+        };
         let gone = |gone: &str| {
             db.execute(
                 &format!(
@@ -3647,8 +3652,14 @@ mod purge {
             .unwrap()
         };
         gone("'now'");
+        refused(&more);
+        let twin = allow(&me, digest).unwrap();
         let receipt = purge(&pool, &me, &asked).unwrap();
         assert_eq!(payload(&db, id), (254, "{}".into()));
+        // Another one for the same text does not tell how this went, and this one is used up.
+        for again in [request("k", Some(&twin.id)), request("k2", Some(&grant.id))] {
+            assert_eq!(code(purge(&pool, &me, &again)), ErrorCode::ScopeForbidden);
+        }
         // The answer is found again, also later, but only by this request, and by nobody new.
         db.execute("UPDATE purge_grants SET expires_at='2026'", [])
             .unwrap();
@@ -3680,6 +3691,96 @@ mod purge {
             (kind.as_str(), said),
             ("message.system", format!("event_erased {id}"))
         );
+    }
+
+    #[test]
+    fn a_purge_replaces_the_automatic_backups_and_no_older_one_comes_after_it() {
+        use std::{os::unix::fs::PermissionsExt, time::Duration};
+        const HOUR: Duration = Duration::from_secs(3600);
+        let (dir, pool, db, id) = shared_secret();
+        grant(&db, purge_grants(&[A, B]));
+        let space = dir.path().join("space");
+        let auto = space.join("backups/auto");
+        let names = || {
+            let mut names: Vec<String> = fs::read_dir(&auto)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let file = |number: u64| format!("{number:020}.db");
+        let write = |n: usize| {
+            db.execute("UPDATE agents SET title=? WHERE id=?", (n.to_string(), A))
+                .unwrap()
+        };
+        // A new Space has nothing to lose yet. Later it is copied, but only after a change.
+        assert!(!pool.back_up_if_due(HOUR).unwrap());
+        assert!(pool.back_up_if_due(Duration::ZERO).unwrap());
+        assert!(!pool.back_up_if_due(Duration::ZERO).unwrap());
+        write(0);
+        assert!(!pool.back_up_if_due(HOUR).unwrap());
+        for n in 1..=5 {
+            write(n);
+            assert!(pool.back_up_if_due(Duration::ZERO).unwrap());
+        }
+        assert_eq!(names(), (2..=6).map(file).collect::<Vec<_>>());
+        for name in names() {
+            let mode = fs::metadata(auto.join(&name)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert!(contains(&auto.join(&name), MARKER));
+        }
+
+        // An older state that was put back copies nothing, or it would push out the later ones.
+        let old = dir.path().join("old");
+        fs::create_dir_all(&old).unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::copy(auto.join(file(6)), old.join("sei.db")).unwrap();
+        {
+            let pool = StorePool::open(&old).unwrap();
+            assert!(pool.frozen().unwrap());
+            let db = Connection::open(old.join("sei.db")).unwrap();
+            db.execute("UPDATE agents SET title='x'", []).unwrap();
+            assert!(!pool.back_up_if_due(Duration::ZERO).unwrap());
+        }
+
+        // Left by a daemon that was killed, damaged, and made by somebody else.
+        fs::write(auto.join(".tmpAbC"), MARKER).unwrap();
+        fs::write(auto.join(file(4)), MARKER).unwrap();
+        let mine = space.join("backups/mine.db");
+        fs::copy(auto.join(file(6)), &mine).unwrap();
+        let target = PurgeTarget::Event {
+            agent: A.parse().unwrap(),
+            event: id,
+        };
+        let request = PurgeRequest {
+            confirmed_scope_sha256: preview(&pool, &owner(), &target).unwrap().scope_sha256,
+            target,
+            idempotency_key: "k".into(),
+            grant: None,
+            vendor_copies: false,
+        };
+        purge(&pool, &owner(), &request).unwrap();
+        write(6);
+        assert!(!pool.back_up_if_due(Duration::ZERO).unwrap());
+
+        // As long as there is no new one, the old ones stay, and it is not finished.
+        let mode = |mode| fs::set_permissions(&auto, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o500);
+        assert!(block_on(pool.collect_purges()).is_err());
+        mode(0o700);
+        assert_eq!(names().len(), 5);
+        fs::write(auto.join(".tmpAbC"), MARKER).unwrap();
+        assert!(collect(&pool));
+        assert_eq!(names(), [file(7)]);
+        assert!(!contains(&auto.join(file(7)), MARKER));
+        assert!(contains(&mine, MARKER));
+        // It is one, and later ones come after it.
+        write(7);
+        assert!(pool.back_up_if_due(Duration::ZERO).unwrap());
+        assert_eq!(names(), [file(7), file(8)]);
+        assert!(collect(&pool));
+        assert_eq!(names().len(), 2);
     }
 
     #[test]
