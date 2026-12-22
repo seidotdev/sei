@@ -155,19 +155,35 @@ fn one_event_goes_only_when_somebody_permits_exactly_it_and_then_confirms() {
     );
     let agents = sei(dir, "hang", &["agents", "--json"]);
     assert!(!text(&agents.stdout).contains("PLUMCAKE"));
+
+    // Without being asked for, the harness's own record stays.
+    fs::write(&record, "kept").unwrap();
+    let look = ["diary", "erase-event", &other];
+    let grant = permit(dir, &look, &format!("allow {}", end(&other)));
+    let run = [&look[..], &["--grant", &grant]].concat();
+    let typed = format!("purge {}\n", end(&other));
+    let (code, shown) = typing(command(dir, "hang", &run), &typed);
+    assert!(code == 0 && shown.contains("Purged."), "{shown}");
+    assert!(record.exists());
 }
 
 #[test]
 fn a_whole_session_goes_but_for_what_a_fork_reads_unless_that_is_permitted_too() {
-    let (dir, _repo, project) = space();
+    let (dir, repo, project) = space();
     let dir = dir.path();
     allow(dir, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.join("turns.log");
     let _daemon = resident(dir, &log);
+    let snapshots = || {
+        let args = ["for-each-ref", "--format=%(refname)", "refs/sei"];
+        let out = Command::new("git").arg("-C").arg(&repo).args(args).output();
+        text(&out.unwrap().stdout).lines().count()
+    };
     let id = turn(
         dir,
         &["exec", "--project", &project, "PLUMCAKE fake:edit one"],
     );
+    let first = snapshots();
     assert_eq!(go_on(dir, &log, &id, "QUINCEJAM fake:edit two", &[]).0, 0);
     let cut = before(dir, &id, "QUINCEJAM");
     let (code, fork, said) = session(dir, &["fork", &id, "--at-seq", &cut]);
@@ -197,11 +213,14 @@ fn a_whole_session_goes_but_for_what_a_fork_reads_unless_that_is_permitted_too()
     assert!(code != 0 && !shown.contains("Purged"), "{shown}");
     let said = text(&sei(dir, "hang", &args).stderr);
     assert!(said.contains("--shared") && said.contains(&fork), "{said}");
+    assert!(said.contains("snapshots of the code"), "{said}");
+    assert!(snapshots() > first && first > 0);
     let grant = permit(dir, &args, &format!("allow {}", end(&id)));
     let run = [&args[..], &["--grant", &grant]].concat();
     let (code, shown) = typing(command(dir, "hang", &run), &format!("purge {}\n", end(&id)));
     assert!(code == 0 && shown.contains("Purged."), "{shown}");
     assert_eq!(holding(&space, "QUINCEJAM"), [] as [PathBuf; 0]);
+    assert_eq!(snapshots(), first, "those of the part that the fork reads");
     let kept = |id: &str| text(&sei(dir, "hang", &["logs", id]).stdout);
     assert!(kept(&fork).contains("PLUMCAKE"), "{}", kept(&fork));
 
@@ -234,6 +253,7 @@ fn a_whole_session_goes_but_for_what_a_fork_reads_unless_that_is_permitted_too()
     let (code, shown) = typing(command(dir, "hang", &run), &format!("purge {}\n", end(&id)));
     assert!(code == 0 && shown.contains("Purged."), "{shown}");
     assert_eq!(holding(&space, "PLUMCAKE"), [] as [PathBuf; 0]);
+    assert_eq!(snapshots(), 0);
     let (code, said, given) = go_on(dir, &log, &fork, "fake:edit four", &[]);
     assert_eq!(code, 0, "{said}");
     assert!(!given.join("\n").contains("PLUMCAKE"), "{given:?}");

@@ -38,6 +38,7 @@ mod timeline;
 mod transfer;
 pub use maintenance::WalStatus;
 pub use transfer::SpaceFacts;
+mod objects;
 mod pool;
 mod upcast;
 mod usage;

@@ -107,6 +107,16 @@ pub fn index_locked(repo: &Path) -> io::Result<bool> {
     Ok(Path::new(&lock).exists())
 }
 
+/// Let go of a snapshot. Git itself removes what is in it at its next cleanup. A directory that is
+/// no repository any more keeps none.
+pub fn forget(repo: &Path, id: &str) -> io::Result<()> {
+    if git(repo, &[], &["rev-parse", "--git-dir"]).is_err() {
+        return Ok(());
+    }
+    let name = format!("refs/sei/checkpoints/{id}");
+    git(repo, &[], &["update-ref", "-d", &name]).map(drop)
+}
+
 /// Snapshot the work tree, tracked and untracked files alike, minus ignored ones, and pin it
 /// under `refs/sei/checkpoints/<id>`.
 // shortcut: hashes every changed and untracked file on each capture; keep the scratch index

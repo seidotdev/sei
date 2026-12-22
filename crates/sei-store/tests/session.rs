@@ -5673,6 +5673,144 @@ mod handover {
                 }
 
                 #[test]
+                fn its_code_snapshots_go_with_it_but_no_file_that_something_still_needs() {
+                    use sei_store::{BlobStore, CheckpointStore};
+                    use std::time::{Duration, SystemTime};
+                    const DAY: Duration = Duration::from_secs(24 * 3600);
+                    let dir = tempfile::tempdir().unwrap();
+                    let space = dir.path().join("space");
+                    let (pool, _, first) = started(&space);
+                    let (turn, db, id) = (&first.session, db(&dir), first.session.session_id);
+                    let object = |name: &str| {
+                        space.join(format!("blobs/{}/{}/{name}", &name[..2], &name[2..4]))
+                    };
+                    let put = |text: &str| -> String {
+                        let digest = block_on(pool.put(text.as_bytes())).unwrap();
+                        digest.iter().map(|b| format!("{b:02x}")).collect()
+                    };
+                    let snap = |refs: serde_json::Value| {
+                        let new = sei_types::store::NewCheckpoint {
+                            id: format!("cpk_{}", ulid::Ulid::generate()).parse().unwrap(),
+                            workspace_id: turn.workspace_id,
+                            agent_id: id,
+                            turn_id: None,
+                            kind: sei_types::schema::CheckpointKind::TurnEnd,
+                            refs_json: refs,
+                        };
+                        block_on(pool.record_checkpoint(new)).unwrap().id
+                    };
+                    let folder = |files: &[&String]| {
+                        let list = put(&json!(files).to_string());
+                        (
+                            snap(json!({ "kind": "fs_cas", "manifest_blob": &list })),
+                            list,
+                        )
+                    };
+                    let (early, both, late) = (put("early"), put("both"), put("late"));
+                    given(&pool, turn, true);
+                    say(&pool, turn, vec![message(turn, E1, "SHARED one")]);
+                    let (kept, kept_list) = folder(&[&early, &both]);
+                    say(&pool, turn, vec![message(turn, E2, "SECRET two")]);
+                    let (gone, gone_list) = folder(&[&both, &late]);
+                    let git = snap(json!({ "kind": "git", "repos": [] }));
+                    end(&pool, turn, Outcome::Succeeded, "t1");
+                    let reader = fork(&pool, id, "early", after(&db, id, E1)).unwrap();
+
+                    // A package takes along the files that only a snapshot's list names.
+                    let lost = put("never recorded");
+                    let packed = pool.objects().unwrap();
+                    for (name, there) in [(&early, true), (&late, true), (&lost, false)] {
+                        assert_eq!(packed.iter().any(|path| path.ends_with(name)), there);
+                    }
+                    // Only what nothing names is swept, and not before its time.
+                    let named = [&early, &both, &late, &kept_list, &gone_list];
+                    assert_eq!(pool.sweep_objects(DAY).unwrap(), 0);
+                    let half = object(&lost).with_file_name(".tmpAbC");
+                    fs::write(&half, "half").unwrap();
+                    assert_eq!(pool.sweep_objects(DAY).unwrap(), 0);
+                    assert!(half.exists(), "somebody may still be writing it");
+                    let archive = space.join("blobs/seals").join(&lost[..2]).join(&lost);
+                    fs::create_dir_all(archive.parent().unwrap()).unwrap();
+                    fs::write(&archive, "archive").unwrap();
+                    let age = |path: &Path| {
+                        let file = fs::File::options().write(true).open(path).unwrap();
+                        file.set_modified(SystemTime::now() - 2 * DAY).unwrap();
+                    };
+                    for name in named {
+                        age(&object(name));
+                    }
+                    for path in [&object(&lost), &half, &archive] {
+                        age(path);
+                    }
+                    pool.freeze(true).unwrap();
+                    assert_eq!(pool.sweep_objects(DAY).unwrap(), 0);
+                    pool.freeze(false).unwrap();
+                    // Whoever stores it again claims it.
+                    put("never recorded");
+                    assert_eq!(pool.sweep_objects(DAY).unwrap(), 0);
+                    age(&object(&lost));
+                    assert_eq!(pool.sweep_objects(DAY).unwrap(), 1);
+                    assert!(!object(&lost).exists() && !half.exists() && archive.exists());
+                    assert!(named.iter().all(|name| object(name).exists()));
+                    // Whatever text names it keeps it, wherever that is.
+                    let other = put("named elsewhere");
+                    age(&object(&other));
+                    let titled = "UPDATE agents SET title=? WHERE id=?";
+                    db.execute(titled, [&other, &id.to_string()]).unwrap();
+                    assert_eq!(pool.sweep_objects(DAY).unwrap(), 0);
+
+                    let review = look(&pool, id, false).unwrap();
+                    assert_eq!(review.snapshots, 2);
+                    let target = PurgeTarget::Session {
+                        session: id,
+                        shared: false,
+                    };
+                    let digest = &review.scope_sha256;
+                    let grant = block_on(pool.allow_purge(&me(), &target, digest, false)).unwrap();
+                    let request = PurgeRequest {
+                        target,
+                        idempotency_key: grant.id.clone(),
+                        confirmed_scope_sha256: digest.clone(),
+                        grant: Some(grant.id),
+                        vendor_copies: false,
+                    };
+                    block_on(pool.purge(&me(), &request)).unwrap();
+                    let listed = || -> Vec<_> {
+                        let all = block_on(pool.checkpoints(turn.workspace_id)).unwrap();
+                        all.into_iter().map(|c| c.id).collect()
+                    };
+                    assert_eq!(listed(), [kept]);
+                    // The list of a folder's files stays until all of them are gone.
+                    put("late");
+                    assert!(!block_on(pool.collect_purges()).unwrap());
+                    assert!(object(&late).exists() && object(&gone_list).exists());
+                    age(&object(&late));
+                    // It is not finished as long as a repository may still hold one.
+                    assert!(!block_on(pool.collect_purges()).unwrap());
+                    let left = block_on(pool.discarded_checkpoints()).unwrap();
+                    assert_eq!(left.iter().map(|c| c.id).collect::<Vec<_>>(), [git]);
+                    assert!(!object(&late).exists() && !object(&gone_list).exists());
+                    for name in [&early, &both, &kept_list] {
+                        assert!(object(name).exists());
+                    }
+                    block_on(pool.checkpoint_removed(git)).unwrap();
+                    assert!(block_on(pool.collect_purges()).unwrap());
+                    let gone = block_on(pool.find_checkpoint(gone)).unwrap();
+                    assert_eq!(gone.refs_json, json!({}));
+
+                    // The rest goes once the fork that reads it is to lose it too.
+                    let review = look(&pool, id, true).unwrap();
+                    assert!(review.scope.readers().contains(&reader.session_id));
+                    assert_eq!(review.snapshots, 1);
+                    purge(&pool, id, true, &review).unwrap();
+                    assert!(
+                        [&early, &both, &kept_list]
+                            .iter()
+                            .all(|n| !object(n).exists())
+                    );
+                }
+
+                #[test]
                 fn a_session_goes_as_a_whole_but_not_what_a_fork_still_reads() {
                     let dir = tempfile::tempdir().unwrap();
                     let space = dir.path().join("space");
@@ -5701,6 +5839,11 @@ mod handover {
                         .unwrap()
                     };
                     titled(id, "SECRET title");
+                    let reported = db.execute(
+                        "UPDATE work_items SET result_report_md='SECRET five',result_summary='SECRET six' WHERE bound_agent_id=?",
+                        [id.to_string()],
+                    );
+                    assert_eq!(reported.unwrap(), 1);
                     titled(early, "SHARED title (fork)");
                     let review = look(&pool, id, false).unwrap();
                     let PurgeScope::Session {
@@ -5737,6 +5880,8 @@ mod handover {
                     let states = "SELECT group_concat(state) FROM (SELECT state FROM effect_receipts ORDER BY id)";
                     let states: String = db.query_row(states, [], |r| r.get(0)).unwrap();
                     assert_eq!(states, "withdrawn,sent");
+                    let told = "SELECT count(*) FROM runs WHERE definition_snapshot_json<>'{\"purged\":true}'";
+                    assert_eq!(count(&db, told), 0);
                     // The next turn starts from nothing, and it works.
                     let again = run(&pool, &request(task, "again", None)).unwrap();
                     assert_eq!(again.session.resume_thread_id, None);
@@ -5818,18 +5963,32 @@ mod handover {
                     say(&pool, &turn, vec![message(&turn, E2, "SECRET two")]);
                     end(&pool, &turn, Outcome::Succeeded, "t1");
                     let point = CutPoint::At(one.at_seq);
-                    let cut = block_on(pool.preview_cut(id, point)).unwrap();
-                    let back = SessionRewind {
-                        idempotency_key: "back".into(),
-                        session_id: id,
-                        point,
-                        path_version: cut.path_version,
-                        last_seq: cut.last_seq,
-                        chat: true,
-                        code: None,
-                        with_code: false,
+                    let back = |id: AgentId| {
+                        let cut = block_on(pool.preview_cut(id, point)).unwrap();
+                        let back = SessionRewind {
+                            idempotency_key: format!("back {id}").replace(' ', "-"),
+                            session_id: id,
+                            point,
+                            path_version: cut.path_version,
+                            last_seq: cut.last_seq,
+                            chat: true,
+                            code: None,
+                            with_code: false,
+                        };
+                        block_on(pool.rewind_session(&StoreCaller::Host, &back)).unwrap();
                     };
-                    block_on(pool.rewind_session(&StoreCaller::Host, &back)).unwrap();
+                    // A fork that went back can return, so it still counts as reading all of it.
+                    let db = db(&dir);
+                    let reader = fork(&pool, id, "fork", after(&db, id, E2)).unwrap();
+                    let before = look(&pool, id, false).unwrap().scope_sha256;
+                    back(reader.session_id);
+                    assert_eq!(look(&pool, id, false).unwrap().scope_sha256, before);
+                    db.execute(
+                        "UPDATE agents SET deleted_at='now' WHERE id=?",
+                        [reader.session_id.to_string()],
+                    )
+                    .unwrap();
+                    back(id);
                     assert!(!all(&pool, id).contains(&"SECRET two".to_owned()));
                     assert!(holds(&space, "SECRET"));
                     let review = look(&pool, id, false).unwrap();

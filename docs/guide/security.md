@@ -43,6 +43,8 @@ Steps 2 and 3 need somebody at a terminal of this machine who types what the com
 
 Forks share history with their source. Without `--shared`, what a fork still reads stays, and the command names those forks. A Session that is working is never purged; stop it first.
 
+The snapshots of the code that the Session made go with it, except those that belong to a part a fork still reads. Your files, commits and branches stay as they are. In a Git repository, Sei removes its own references, and Git removes the content at its next cleanup. A snapshot in a repository that is not at its place then, such as on a disk that is not attached, stays there.
+
 Sei can also delete the harnesses' own records of these conversations, whole, if you add `--vendor-transcripts` when you permit the purge. It then tells you for each file whether that worked.
 
 A purge writes the database anew, so for a short time it needs free disk space of twice the database's size. When that is done, it makes a new [automatic backup](#automatic-backups) and deletes every older one. The purge is not finished until then.

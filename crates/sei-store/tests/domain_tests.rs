@@ -3654,8 +3654,37 @@ mod purge {
         gone("'now'");
         refused(&more);
         let twin = allow(&me, digest).unwrap();
+        // It does not begin what it could not finish: the database is rewritten afterwards.
+        let space = dir.path().join("space");
+        let file = fs::File::options().write(true).open(space.join("sei.db"));
+        let file = file.unwrap();
+        let size = file.metadata().unwrap().len();
+        file.set_len(size + (1 << 42)).unwrap();
+        let full = purge(&pool, &me, &asked);
+        file.set_len(size).unwrap();
+        assert_eq!(code(full), ErrorCode::Internal);
+        // Nor does a request that could not be recorded use up its permission.
+        let records = space.join("purge");
+        let mode = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&records, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        fs::create_dir(&records).unwrap();
+        mode(0o500);
+        purge(&pool, &me, &asked).unwrap_err();
+        mode(0o700);
+        assert_eq!(payload(&db, id).0, 0);
         let receipt = purge(&pool, &me, &asked).unwrap();
         assert_eq!(payload(&db, id), (254, "{}".into()));
+        // The same key and permission, but it names something else.
+        let mistaken = PurgeRequest {
+            target: of(first),
+            ..asked.clone()
+        };
+        assert_eq!(
+            code(purge(&pool, &me, &mistaken)),
+            ErrorCode::ConflictIdempotency
+        );
         // Another one for the same text does not tell how this went, and this one is used up.
         for again in [request("k", Some(&twin.id)), request("k2", Some(&grant.id))] {
             assert_eq!(code(purge(&pool, &me, &again)), ErrorCode::ScopeForbidden);
@@ -3781,6 +3810,25 @@ mod purge {
         assert_eq!(names(), [file(7), file(8)]);
         assert!(collect(&pool));
         assert_eq!(names().len(), 2);
+        // Those that are damaged count for nothing.
+        for name in names() {
+            let path = auto.join(name);
+            let copy = Connection::open(&path).unwrap();
+            // A page that nothing else here reads, so only a full check can tell.
+            let page = "SELECT (rootpage-1)*page_size,page_size FROM sqlite_schema,pragma_page_size
+                WHERE name='idx_workspaces_triage'";
+            let (at, len): (i64, i64) =
+                (copy.query_row(page, [], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
+            drop(copy);
+            use std::os::unix::fs::FileExt;
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.write_all_at(&vec![0xA5; len as usize], at as u64)
+                .unwrap();
+        }
+        let again = "UPDATE rpc_idempotency_receipts SET state='pending' WHERE kind='purge_outbox'";
+        assert_eq!(db.execute(again, []).unwrap(), 1);
+        assert!(collect(&pool));
+        assert_eq!(names(), [file(9)]);
     }
 
     #[test]

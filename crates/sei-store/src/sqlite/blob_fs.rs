@@ -5,9 +5,12 @@ use sei_types::{
 };
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
+    time::Duration,
 };
 
 fn failed(error: impl ToString) -> SeiError {
@@ -98,8 +101,12 @@ fn read_verified(path: &Path, digest: &[u8; 32]) -> io::Result<Vec<u8>> {
     Ok(content)
 }
 
+/// So that nobody removes a file between finding it unused and somebody claiming it again.
+static CLAIM: Mutex<()> = Mutex::new(());
+
 /// Restart the collection grace period of an object that a new record may reference.
 fn touch(path: &Path) -> io::Result<()> {
+    let _claim = CLAIM.lock().unwrap();
     let mut options = File::options();
     options.write(true);
     #[cfg(unix)]
@@ -114,13 +121,14 @@ fn touch(path: &Path) -> io::Result<()> {
 
 /// Remove an unreferenced object once it has been untouched for `grace`.
 /// Return false while the grace period still runs.
-pub(super) fn release(home: &Path, name: &str, grace: std::time::Duration) -> io::Result<bool> {
+pub(super) fn release(home: &Path, name: &str, grace: Duration) -> io::Result<bool> {
     let dir = match shard(home, name, false) {
         Ok(dir) => dir,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(e),
     };
     let path = dir.join(name);
+    let _claim = CLAIM.lock().unwrap();
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
@@ -138,6 +146,45 @@ pub(super) fn release(home: &Path, name: &str, grace: std::time::Duration) -> io
     fs::remove_file(&path)?;
     File::open(&dir)?.sync_all()?;
     Ok(true)
+}
+
+/// The stored files nobody wrote or claimed for `grace`, without archives. What a killed daemon
+/// left half-written goes at once.
+pub(super) fn untouched(home: &Path, grace: Duration) -> io::Result<HashSet<String>> {
+    let hex = |name: &str, length| {
+        name.len() == length && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let inside = |dir: &Path| -> io::Result<Vec<(String, fs::DirEntry)>> {
+        let entries = match fs::read_dir(dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries?.collect::<io::Result<Vec<_>>>()?,
+        };
+        let named = |entry: fs::DirEntry| Some((entry.file_name().into_string().ok()?, entry));
+        Ok(entries.into_iter().filter_map(named).collect())
+    };
+    let mut found = HashSet::new();
+    for (first, outer) in inside(&home.join("blobs"))? {
+        if !hex(&first, 2) || !outer.file_type()?.is_dir() {
+            continue;
+        }
+        for (second, inner) in inside(&outer.path())? {
+            if !hex(&second, 2) || !inner.file_type()?.is_dir() {
+                continue;
+            }
+            for (name, file) in inside(&inner.path())? {
+                let meta = file.metadata()?;
+                if !meta.is_file() || meta.modified()?.elapsed().unwrap_or_default() < grace {
+                    continue;
+                }
+                if name.starts_with(".tmp") {
+                    fs::remove_file(file.path())?;
+                } else if hex(&name, 64) && name.starts_with(&format!("{first}{second}")) {
+                    found.insert(name);
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 fn put(home: &Path, bytes: &[u8]) -> io::Result<[u8; 32]> {

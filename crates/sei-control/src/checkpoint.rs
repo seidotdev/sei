@@ -2,7 +2,7 @@
 //! snapshot of what is there now. A rollback overwrites a directory only when it is a single
 //! repository or directory still in the state Sei last recorded; otherwise it restores into a
 //! separate directory and leaves the original for the user to compare.
-use sei_store::{BlobStore, CheckpointStore, WorkspaceStore, sqlite::StorePool};
+use sei_store::{BlobStore, CheckpointStore, ProjectStore, WorkspaceStore, sqlite::StorePool};
 use sei_types::{
     error::{ErrorCode, SeiError},
     id::{AgentId, CheckoutId, CheckpointId, HostId, WorkspaceId},
@@ -74,6 +74,10 @@ impl Refs {
 }
 
 fn refs_of(c: &Checkpoint) -> Result<Refs, SeiError> {
+    if c.status != CheckpointStatus::Ready {
+        let why = format!("checkpoint {} was purged", c.id);
+        return Err(error(ErrorCode::Conflict, why));
+    }
     serde_json::from_value(c.refs_json.clone())
         .map_err(|e| error(ErrorCode::Internal, format!("checkpoint {}: {e}", c.id)))
 }
@@ -124,6 +128,25 @@ pub async fn uncommit(dir: PathBuf, commit: String, head: Option<String>) -> Res
         Some(head) => blocking(move || disk::uncommit(&dir, &commit, &head)).await,
         None => Ok(()),
     }
+}
+
+/// Remove the Git refs of the snapshots that a purge took out of use, also from the repository a
+/// worktree that is gone belonged to. Files of plain folders are the store's own.
+pub async fn forget_purged(store: &StorePool) -> Result<(), SeiError> {
+    for snapshot in store.discarded_checkpoints().await? {
+        let Ok(Refs::Git { repos }) = serde_json::from_value(snapshot.refs_json) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = repos.into_iter().map(|r| r.repo_path.into()).collect();
+        let ws = store.workspace(snapshot.workspace_id).await?;
+        let members = ws.repos.map(serde_json::from_value::<Vec<Member>>);
+        dirs.extend((members.into_iter().flatten().flatten()).map(|m| m.repo_path.into()));
+        dirs.push(store.project(ws.project_id).await?.root_path.into());
+        let id = snapshot.id.to_string();
+        blocking(move || dirs.iter().try_for_each(|dir| disk::forget(dir, &id))).await?;
+        store.checkpoint_removed(snapshot.id).await?;
+    }
+    Ok(())
 }
 
 pub struct Checkpoints {

@@ -757,6 +757,64 @@ impl Space {
     }
 }
 
+#[tokio::test]
+async fn a_purged_snapshot_leaves_the_repository_even_when_its_worktree_is_gone() {
+    let space = space();
+    let repo = repo(&space.dir, "app", &[("a.txt", "a")]);
+    let project = space.project(&repo, "app").await;
+    let (ws, root, agent) = space.workspace(project, CheckoutKind::Worktree, "w").await;
+    let checkpoints = space.checkpoints();
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let taken = checkpoints.capture(ws, agent, CheckpointKind::Manual, None);
+        ids.push(taken.await.unwrap().id);
+    }
+    let refs = || git(&repo, &["for-each-ref", "--format=%(refname)", "refs/sei"]);
+    let name = |id: &CheckpointId| format!("refs/sei/checkpoints/{id}");
+    let db = rusqlite::Connection::open(space.home.join("sei.db")).unwrap();
+    let purged = |id: &CheckpointId| {
+        let sql = "UPDATE checkpoints SET status='stale' WHERE id=?";
+        assert_eq!(db.execute(sql, [id.to_string()]).unwrap(), 1);
+    };
+    let before = observable(&repo);
+    purged(&ids[0]);
+    let why = checkpoints.rollback(ids[0]).await.unwrap_err();
+    assert_eq!(why.code, ErrorCode::Conflict);
+    // Nor is it used while the repository still has it.
+    let why = checkpoints.diff(ids[0], None).await.unwrap_err();
+    assert!(why.message.contains("was purged"), "{}", why.message);
+    sei_control::checkpoint::forget_purged(&space.store)
+        .await
+        .unwrap();
+    assert_eq!(
+        refs().lines().collect::<Vec<_>>(),
+        [name(&ids[1]), name(&ids[2])]
+    );
+    assert!(checkpoints.diff(ids[0], None).await.is_err());
+
+    // The directory it was taken in is gone, and somebody removed the ref already.
+    git(
+        &repo,
+        &["worktree", "remove", "--force", root.to_str().unwrap()],
+    );
+    git(&repo, &["update-ref", "-d", &name(&ids[2])]);
+    purged(&ids[1]);
+    purged(&ids[2]);
+    sei_control::checkpoint::forget_purged(&space.store)
+        .await
+        .unwrap();
+    assert_eq!(refs(), "");
+    assert_eq!(observable(&repo), before);
+    assert!(
+        space
+            .store
+            .discarded_checkpoints()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// Everything a user can see of their repository's state.
 fn observable(root: &Path) -> (String, String, String, Vec<u8>, String) {
     (

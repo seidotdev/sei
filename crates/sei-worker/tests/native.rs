@@ -439,3 +439,20 @@ fn sessions_go_where_each_cli_looks() {
         format!("/h/.pi/agent/sessions/--work-my.app--/2026-12-21T08-09-10-000Z_{id}.jsonl")
     );
 }
+
+#[test]
+fn a_search_finds_only_what_is_named_after_that_session() {
+    let home = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::nil();
+    let dir = home.path().join(".codex/sessions/2026/12/22");
+    std::fs::create_dir_all(&dir).unwrap();
+    let theirs = dir.join(format!("rollout-2026-12-22T08-09-10-{id}.jsonl"));
+    // Another ID that only ends like it, and a mention.
+    for name in [format!("0{id}.jsonl"), format!("{id}.jsonl.txt")] {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+    std::fs::write(&theirs, "").unwrap();
+    let env = |name: &str| (name == "HOME").then(|| home.path().to_str().unwrap().to_owned());
+    assert_eq!(Format::Codex.records(env, &id).unwrap(), [theirs]);
+    assert!(Format::Claude.records(env, &id).unwrap().is_empty());
+}

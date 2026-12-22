@@ -415,6 +415,7 @@ fn review(tx: &Transaction<'_>, caller: &StoreCaller, target: &PurgeTarget) -> R
     }
     let scope_sha256 = digest(&scope)?;
     Ok(PurgeReview {
+        snapshots: snapshots(tx, &scope)?.len() as u64,
         scope,
         scope_sha256,
         events,
@@ -663,8 +664,51 @@ fn forget_session(tx: &Transaction<'_>, agent: AgentId) -> Result<()> {
     Ok(())
 }
 
+/// The snapshots of the code that the Session made, without those that belong to history a fork
+/// still reads.
+fn snapshots(tx: &Transaction<'_>, scope: &PurgeScope) -> Result<Vec<String>> {
+    let (agent, ranges) = match scope {
+        PurgeScope::Event { .. } => return Ok(Vec::new()),
+        PurgeScope::Seal { agent, .. } => (agent, &[][..]),
+        PurgeScope::Session { agent, ranges, .. } => (agent, &ranges[..]),
+    };
+    let mut query = tx.prepare(
+        "SELECT c.id,g.segment_uuid,json_extract(c.refs_json,'$.at.stream_seq'),json_extract(c.refs_json,'$.at.seq')
+         FROM checkpoints c LEFT JOIN segments g ON g.segment_id=json_extract(c.refs_json,'$.at.segment_id')
+         WHERE c.agent_id=? AND c.status='ready' ORDER BY c.ordinal",
+    )?;
+    let rows = query.query_map([agent.to_string()], |r| {
+        let at: (Option<String>, Option<i64>, Option<i64>) = (r.get(1)?, r.get(2)?, r.get(3)?);
+        Ok((r.get::<_, String>(0)?, at))
+    })?;
+    let mut found = Vec::new();
+    for row in rows {
+        let (id, at) = row?;
+        let goes = match at {
+            (Some(segment), Some(stream_seq), Some(seq)) => {
+                (ranges.iter()).any(|r| r.segment == segment && stream_seq >= r.from)
+                    || (scope.seals().iter())
+                        .any(|s| s.segment == segment && (s.first_seq..=s.last_seq).contains(&seq))
+            }
+            // It cannot be told where it belongs, so no fork finds it either.
+            _ => matches!(scope, PurgeScope::Session { .. }),
+        };
+        if goes {
+            found.push(id);
+        }
+    }
+    Ok(found)
+}
+
 /// Apply a durable manifest. Recovery applies it even if the requesting device is now revoked.
 fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
+    for snapshot in snapshots(tx, &manifest.scope)? {
+        // Nobody finds it any more. What it holds goes with the other files.
+        tx.execute(
+            "UPDATE checkpoints SET status='stale' WHERE id=?",
+            [snapshot],
+        )?;
+    }
     match &manifest.scope {
         PurgeScope::Event {
             event_id,
@@ -1197,9 +1241,35 @@ impl StorePool {
                 }
             }
             super::mirror::rebuild(self, manifest.scope.readers())?;
+        }
+        let live = self.live_objects()?;
+        // An object stays for its other holders. This purge no longer depends on it.
+        let release = |digest: &str| -> Result<bool> {
+            Ok(live.contains(digest) || super::blob_fs::release(home, digest, BLOB_GRACE)?)
+        };
+        for (_, manifest) in &pending {
             for blob in manifest.scope.blobs() {
-                blocked |= !self.release_blob(home, blob)?;
+                blocked |= !release(blob)?;
             }
+        }
+        for snapshot in self.read(super::checkpoints::discarded)? {
+            // Whoever may change the repositories removes those that are kept there.
+            let Some(list) = snapshot.refs_json["manifest_blob"].as_str() else {
+                blocked = true;
+                continue;
+            };
+            let mut left = false;
+            for file in super::objects::listed(home, list)? {
+                left |= !release(&file)?;
+            }
+            // Its list goes last, so that the next try still knows the files.
+            if left || !release(list)? {
+                blocked = true;
+                continue;
+            }
+            let id = snapshot.id.to_string();
+            self.writer
+                .transaction(None, move |tx| super::checkpoints::discard(tx, &id))?;
         }
         if blocked {
             return Ok(false);
@@ -1227,28 +1297,6 @@ impl StorePool {
             Ok(())
         })?;
         Ok(true)
-    }
-}
-
-impl StorePool {
-    /// Remove an object no live record references. Return false while its grace period runs.
-    fn release_blob(&self, home: &Path, digest: &str) -> Result<bool> {
-        let held: bool = self.read(|db| {
-            Ok(db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM timeline_events WHERE codec<>254 AND instr(payload_json,?1))
-                 OR EXISTS(SELECT 1 FROM session_seals WHERE purged_at IS NULL AND instr(blob_refs_json,?1))
-                 OR EXISTS(SELECT 1 FROM checkpoints WHERE instr(refs_json,?1))
-                 OR EXISTS(SELECT 1 FROM effect_receipts WHERE state IN ('pending','sending','unknown') AND instr(payload_json,?1))
-                 OR EXISTS(SELECT 1 FROM agent_queue_items WHERE status IN ('pending','paused') AND instr(content,?1))",
-                [digest],
-                |r| r.get(0),
-            )?)
-        })?;
-        // A shared object stays for its other holders. This purge no longer depends on it.
-        if held {
-            return Ok(true);
-        }
-        Ok(super::blob_fs::release(home, digest, BLOB_GRACE)?)
     }
 }
 

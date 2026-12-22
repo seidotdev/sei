@@ -555,6 +555,8 @@ pub struct PurgeReview {
     pub scope_sha256: String,
     /// How many events still have their text, without those in archives.
     pub events: u64,
+    /// How many snapshots of the code go with a Session.
+    pub snapshots: u64,
     /// The harnesses' own threads that were given it. Purging does not reach what they keep.
     pub copies: Vec<VendorCopy>,
 }
@@ -1993,11 +1995,15 @@ pub trait CheckpointStore {
         &self,
         id: crate::id::CheckpointId,
     ) -> StoreResult<crate::schema::Checkpoint>;
-    /// A workspace's snapshots, oldest first.
+    /// A workspace's snapshots, oldest first, without those that a purge took out of use.
     async fn checkpoints(
         &self,
         workspace: crate::id::WorkspaceId,
     ) -> StoreResult<Vec<crate::schema::Checkpoint>>;
+    /// Those that a purge took out of use, and whose content is still there.
+    async fn discarded_checkpoints(&self) -> StoreResult<Vec<crate::schema::Checkpoint>>;
+    /// The Git refs of a snapshot that a purge took out of use are gone.
+    async fn checkpoint_removed(&self, id: crate::id::CheckpointId) -> StoreResult<()>;
     /// Record how a rollback ended on its protection snapshot, and a `checkpoint` fact on the
     /// agent's timeline in the same transaction.
     async fn settle_rollback(

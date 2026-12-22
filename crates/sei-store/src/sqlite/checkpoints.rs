@@ -123,7 +123,39 @@ fn settle(tx: &Transaction<'_>, protection: CheckpointId, outcome: &Value) -> Re
     Ok(())
 }
 
+/// Those that a purge took out of use, and whose content is still there.
+pub(super) fn discarded(db: &Connection) -> Result<Vec<Checkpoint>> {
+    let mut q = db.prepare(&format!(
+        "SELECT {COLUMNS} FROM checkpoints WHERE status='stale' ORDER BY id"
+    ))?;
+    let rows = q.query_map([], row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Its content is gone.
+pub(super) fn discard(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE checkpoints SET status='missing',refs_json='{}' WHERE id=? AND status='stale'",
+        [id],
+    )?;
+    Ok(())
+}
+
 impl CheckpointStore for StorePool {
+    async fn discarded_checkpoints(&self) -> StoreResult<Vec<Checkpoint>> {
+        let pool = self.clone();
+        blocking::unblock(move || pool.read(discarded))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn checkpoint_removed(&self, id: CheckpointId) -> StoreResult<()> {
+        let writer = self.writer.clone();
+        blocking::unblock(move || writer.transaction(None, move |tx| discard(tx, &id.to_string())))
+            .await
+            .map_err(Into::into)
+    }
+
     async fn record_checkpoint(&self, new: NewCheckpoint) -> StoreResult<Checkpoint> {
         let writer = self.writer.clone();
         blocking::unblock(move || writer.transaction(None, move |tx| record(tx, &new)))
@@ -143,7 +175,7 @@ impl CheckpointStore for StorePool {
         blocking::unblock(move || {
             pool.read(|db| {
                 let mut q = db.prepare(&format!(
-                    "SELECT {COLUMNS} FROM checkpoints WHERE workspace_id=? ORDER BY captured_at,ordinal"
+                    "SELECT {COLUMNS} FROM checkpoints WHERE workspace_id=? AND status='ready' ORDER BY captured_at,ordinal"
                 ))?;
                 let rows = q.query_map([workspace.to_string()], row)?;
                 Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

@@ -1701,7 +1701,10 @@ async fn release(shared: &Shared, matches: impl Fn(&Loaded) -> bool) {
 /// attachment's grace period can hold it up.
 async fn finish_purges(store: &StorePool) -> Result<bool, SeiError> {
     use sei_store::PurgeStore;
-    let done = store.collect_purges().await;
+    let done = match crate::checkpoint::forget_purged(store).await {
+        Ok(()) => store.collect_purges().await,
+        Err(e) => Err(e),
+    };
     if let Err(e) = &done {
         eprintln!("sei: a purge is not finished yet: {}", e.message);
     }
@@ -1738,6 +1741,7 @@ async fn archive(shared: &Shared) -> tokio::time::Instant {
 /// Release Sessions that have been idle for long enough, for as long as the daemon runs.
 async fn sweep(shared: Arc<Shared>) {
     let mut archiving = tokio::time::Instant::now();
+    let mut sweeping = archiving;
     let every =
         sei_worker::session::SWEEP.min(shared.idle.max(std::time::Duration::from_millis(100)));
     loop {
@@ -1751,6 +1755,14 @@ async fn sweep(shared: Arc<Shared>) {
         let _ = finish_purges(&shared.store).await;
         if archiving <= tokio::time::Instant::now() {
             archiving = archive(&shared).await;
+        }
+        if sweeping <= tokio::time::Instant::now() {
+            sweeping += DAY;
+            let store = shared.store.clone();
+            let swept = tokio::task::spawn_blocking(move || store.sweep_objects(DAY)).await;
+            if let Ok(Err(e)) = swept {
+                eprintln!("sei: unused files were not removed: {e}");
+            }
         }
         // Store what ended in the background; not only once the Session is idle for long.
         for session in shared.slots.keys() {

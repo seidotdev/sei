@@ -150,14 +150,6 @@ fn facts(db: &Connection) -> Result<Option<SpaceFacts>> {
         .optional()?)
 }
 
-/// Every 64-digit digest in `text`.
-fn digests(text: &str, found: &mut HashSet<String>) {
-    let hex = |b: &u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
-    for word in text.as_bytes().split(|b| !hex(b)).filter(|w| w.len() == 64) {
-        found.insert(String::from_utf8_lossy(word).into_owned());
-    }
-}
-
 impl StorePool {
     pub fn facts(&self) -> Result<SpaceFacts> {
         self.read(facts)?.ok_or(StoreError::Reconcile)
@@ -205,23 +197,8 @@ impl StorePool {
     /// ones that were not collected yet are not among them.
     pub fn objects(&self) -> Result<Vec<PathBuf>> {
         let home = self.path.parent().unwrap();
-        let mut found = HashSet::new();
+        let live = self.live_objects()?;
         let seals = self.read(|db| {
-            for sql in [
-                "SELECT payload_json FROM timeline_events WHERE codec<>254",
-                "SELECT blob_refs_json FROM session_seals WHERE purged_at IS NULL",
-                "SELECT refs_json FROM checkpoints",
-                "SELECT payload_json FROM effect_receipts",
-                "SELECT content FROM agent_queue_items",
-            ] {
-                let mut query = db.prepare(sql)?;
-                let mut rows = query.query([])?;
-                while let Some(row) = rows.next()? {
-                    if let Some(text) = row.get::<_, Option<String>>(0)? {
-                        digests(&text, &mut found);
-                    }
-                }
-            }
             let seals = db
                 .prepare("SELECT blob_key FROM session_seals WHERE purged_at IS NULL")?
                 .query_map([], |r| r.get::<_, String>(0))?
@@ -229,7 +206,7 @@ impl StorePool {
             Ok(seals)
         })?;
         let blobs = Path::new("blobs");
-        let mut objects: Vec<_> = (found.iter())
+        let mut objects: Vec<_> = (live.iter())
             .map(|name| blobs.join(&name[..2]).join(&name[2..4]).join(name))
             .filter(|path| home.join(path).is_file())
             .collect();

@@ -138,6 +138,13 @@ fn show(review: &Value, vendor: bool) {
             "Its title, waiting inputs, requests for approval, results, and what its runs were \
              given go too. No run of it can be retried. The text of its Tasks stays."
         );
+        if review["snapshots"] != 0 {
+            eprintln!(
+                "{} snapshots of the code that it made go as well. The code itself stays as it is. \
+                 Git removes what only they held at its next cleanup.",
+                review["snapshots"]
+            );
+        }
     }
     eprintln!("\nThese can read it now. Each goes on without it, in a new harness thread:");
     for reader in all(&review["readers"]) {
