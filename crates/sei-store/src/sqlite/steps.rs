@@ -1,6 +1,6 @@
 //! The steps of a run. Each is stored before it is carried out and settled with what it did, so a
 //! daemon that starts later goes on where the last one stopped. One that rests costs nothing.
-use super::{Result, StoreError, StorePool, effects, gates, project::NOW, runs, session};
+use super::{Result, StoreError, StorePool, effects, gates, graph, project::NOW, runs, session};
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
     event::Outcome,
@@ -59,6 +59,13 @@ impl Step {
         )?;
         Ok(())
     }
+}
+
+/// The step `s` may not go on yet: nobody knows what its run did outside, or its Task was given
+/// something to wait for since.
+fn held() -> String {
+    let unmet = graph::unmet("(SELECT o.task_id FROM runs o WHERE o.id=s.run_id)");
+    format!("({} OR {unmet})", effects::OPEN)
 }
 
 /// The step a run is at. It has one at most.
@@ -175,10 +182,10 @@ pub(super) fn settle(
     if let When::Now = when {
         close(tx, &step, phase, &said)?;
         register(tx, &step.run, &agent, &prompt, &launch, None)?;
-        // It may go on only once it is known what the last one did outside.
+        // It may have to wait.
         let wakes_at = tx
             .query_row(
-                &format!("UPDATE run_steps AS s SET phase='sleeping',next_wake_at={NOW} WHERE run_id=? AND ended_at IS NULL AND {} RETURNING next_wake_at", effects::OPEN),
+                &format!("UPDATE run_steps AS s SET phase='sleeping',next_wake_at={NOW} WHERE run_id=? AND ended_at IS NULL AND {} RETURNING next_wake_at", held()),
                 [&step.run],
                 |r| r.get(0),
             )
@@ -411,7 +418,7 @@ fn recover(
 fn due(tx: &Transaction<'_>, left: bool) -> Result<Vec<DueStep>> {
     if left {
         tx.execute(
-            &format!("UPDATE run_steps AS s SET phase='sleeping',next_wake_at={NOW} WHERE s.phase='pending' AND s.ended_at IS NULL AND {}", effects::OPEN),
+            &format!("UPDATE run_steps AS s SET phase='sleeping',next_wake_at={NOW} WHERE s.phase='pending' AND s.ended_at IS NULL AND {}", held()),
             [],
         )?;
     }
@@ -424,7 +431,7 @@ fn due(tx: &Transaction<'_>, left: bool) -> Result<Vec<DueStep>> {
              FROM run_steps s JOIN runs r ON r.id=s.run_id AND r.outcome IS NULL JOIN work_items w ON w.id=r.task_id
              WHERE s.ended_at IS NULL AND ((s.phase='sleeping' AND s.next_wake_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now') AND NOT {})
                OR (?1 AND s.phase='pending')) ORDER BY s.next_wake_at LIMIT ?2",
-            effects::OPEN
+            held()
         ))?;
         let limit = if left { -1 } else { BATCH as i64 };
         query
@@ -519,9 +526,9 @@ impl StorePool {
         let pool = self.clone();
         blocking::unblock(move || {
             pool.read(|db| {
-                // One that waits to learn what it did outside is not due, whatever the time.
+                // One that is held is not due, whatever the time.
                 let first: Option<String> = db.query_row(
-                    &format!("SELECT min(s.next_wake_at) FROM run_steps s WHERE s.phase='sleeping' AND NOT {}", effects::OPEN),
+                    &format!("SELECT min(s.next_wake_at) FROM run_steps s WHERE s.phase='sleeping' AND NOT {}", held()),
                     [],
                     |r| r.get(0),
                 )?;

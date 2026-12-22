@@ -1,6 +1,6 @@
 # Feed & Tasks
 
-> Goal linking, retry controls and merge approvals are planned features.
+> Merge approvals are a planned feature.
 
 Sei's workspace is organized around two primary hubs in the left sidebar: **Feed** (what agents need from you right now) and **Tasks** (everything planned, running, scheduled, or completed).
 
@@ -89,7 +89,7 @@ Sei checks the whole tree, including access, budget, available slots and Session
 
 ### When a task is waiting for another task
 
-> Planned behavior for task dependencies and Goal limits.
+> `sei tasks` has dependencies, drafts and Goal limits. Decision cards and verified results are planned: for now you accept a result with `sei tasks complete`, and `sei tasks goals` shows Tasks that wait for each other.
 
 A task can wait for a draft in another Goal in the same Space. Each prerequisite needs a verified result. Linking tasks keeps their permissions, budgets and limits separate. Cancelling a task leaves the other Goal's work intact. If a prerequisite is cancelled or rejected without a usable result, review the blocked task and revise the plan.
 

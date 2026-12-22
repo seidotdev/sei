@@ -2031,6 +2031,10 @@ async fn handle(
         "provider.update" => shared.providers.update(name(params)?).await,
         "work_item.create" => tasks::create(shared, params, key).await,
         "work_item.board" => tasks::board(shared, params).await,
+        "work_item.goals" => tasks::goals(shared).await,
+        "work_item.approve" | "work_item.complete" | "work_item.cancel" | "work_item.update" => {
+            tasks::change(shared, method, params, key).await
+        }
         "gate.list" => tasks::gates(shared, params).await,
         "gate.resolve" => tasks::answer(shared, params, key).await,
         "project.register" => {

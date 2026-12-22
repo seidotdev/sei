@@ -2384,6 +2384,9 @@ mod handover {
                 objective: Some("Remove dead code.".into()),
                 done_when: None,
                 verify: None,
+                depends_on: Vec::new(),
+                draft: false,
+                from_task: None,
             }
         }
 
@@ -3304,6 +3307,7 @@ mod handover {
             );
             assert_eq!(settle(EffectFact::Arrived("r1".into())), "sent");
             assert_eq!(settle(EffectFact::NeverArrived("not there".into())), "sent");
+            assert_eq!(settle(EffectFact::Unknown("no answer".into())), "sent");
             assert_eq!(settle(EffectFact::Arrived("r2".into())), "sent");
             let shown = of(&pool, &run_.run_id).effects;
             assert_eq!(shown[0].external_ref.as_deref(), Some("r1"));
@@ -3673,6 +3677,475 @@ mod handover {
                         assert_eq!(block_on(pool.next_wake()).unwrap(), None);
                     }
                 }
+            }
+        }
+
+        mod graph {
+            use super::*;
+            use sei_types::store::WorkItemChange::{self, Approve, Cancel, Complete, Update};
+
+            fn alone() -> (tempfile::TempDir, StorePool) {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, turn) = open(&dir.path().join("space"));
+                end(&pool, &turn, Outcome::Succeeded, "t0");
+                (dir, pool)
+            }
+
+            fn change(
+                pool: &StorePool,
+                key: &str,
+                id: WorkItemId,
+                to: WorkItemChange,
+            ) -> Answer<Vec<(String, Vec<String>)>> {
+                let key = &format!("change-{key}");
+                let stuck = block_on(pool.change_work_item(&StoreCaller::Host, key, id, &to))?;
+                Ok(stuck.into_iter().map(|w| (w.first, w.waiting)).collect())
+            }
+
+            fn limit(open: u32) -> WorkItemChange {
+                Update {
+                    depends_on: Vec::new(),
+                    not_depends_on: Vec::new(),
+                    goal_id: None,
+                    max_open: Some(open),
+                    max_drafts: None,
+                }
+            }
+
+            fn after(needs: &[WorkItemId], not: &[WorkItemId]) -> WorkItemChange {
+                Update {
+                    depends_on: needs.to_vec(),
+                    not_depends_on: not.to_vec(),
+                    goal_id: None,
+                    max_open: None,
+                    max_drafts: None,
+                }
+            }
+
+            fn towards(goal: WorkItemId) -> WorkItemChange {
+                Update {
+                    depends_on: Vec::new(),
+                    not_depends_on: Vec::new(),
+                    goal_id: Some(goal),
+                    max_open: None,
+                    max_drafts: None,
+                }
+            }
+
+            fn goal(pool: &StorePool, key: &str, open: u32) -> WorkItemId {
+                let new = WorkItemDraft {
+                    kind: WorkItemKind::Goal,
+                    ..draft(pool, key)
+                };
+                let id = create(pool, new).unwrap();
+                change(pool, &format!("{key}-limit"), id, limit(open)).unwrap();
+                id
+            }
+
+            /// A Task of `goal`: a draft, or open at once.
+            fn of(
+                pool: &StorePool,
+                key: &str,
+                goal: WorkItemId,
+                waits: bool,
+                needs: &[WorkItemId],
+            ) -> Answer<WorkItemId> {
+                create(
+                    pool,
+                    WorkItemDraft {
+                        goal_id: Some(goal),
+                        draft: waits,
+                        depends_on: needs.to_vec(),
+                        ..draft(pool, key)
+                    },
+                )
+            }
+
+            fn part(
+                pool: &StorePool,
+                key: &str,
+                of: WorkItemId,
+                needs: &[WorkItemId],
+            ) -> Answer<WorkItemId> {
+                create(
+                    pool,
+                    WorkItemDraft {
+                        parent_id: Some(of),
+                        depends_on: needs.to_vec(),
+                        ..draft(pool, key)
+                    },
+                )
+            }
+
+            fn status(pool: &StorePool, id: WorkItemId) -> (String, String) {
+                let view = block_on(pool.work_items(Some(id))).unwrap().remove(0);
+                (view.plan_status, view.lifecycle)
+            }
+
+            fn held_back(pool: &StorePool, id: WorkItemId) -> String {
+                let view = block_on(pool.work_items(Some(id))).unwrap().remove(0);
+                view.held_back.unwrap_or_default()
+            }
+
+            fn says<T: std::fmt::Debug>(answer: Answer<T>, text: &str) {
+                let e = answer.unwrap_err();
+                assert_eq!(e.code, ErrorCode::Conflict, "{}", e.message);
+                assert!(e.message.contains(text), "{}", e.message);
+            }
+
+            #[test]
+            fn wait_cycle_is_rejected_at_registration() {
+                let (_dir, pool) = alone();
+                let own = |key: &str| create(&pool, draft(&pool, key)).unwrap();
+                let (whole, other, third) = (own("whole"), own("other"), own("third"));
+                let half = part(&pool, "half", whole, &[other]).unwrap();
+                // The whole waits for its part, and that waits for the other one.
+                says(
+                    change(&pool, "1", other, after(&[whole], &[])),
+                    "neither could ever finish",
+                );
+                says(
+                    change(&pool, "2", other, after(&[half], &[])),
+                    "neither could ever finish",
+                );
+                says(
+                    change(&pool, "3", whole, after(&[half], &[])),
+                    "neither could ever finish",
+                );
+                says(
+                    change(&pool, "4", half, after(&[whole], &[])),
+                    "neither could ever finish",
+                );
+                // What the whole waits for, its parts wait for.
+                change(&pool, "5", third, after(&[half], &[])).unwrap();
+                says(
+                    change(&pool, "6", whole, after(&[third], &[])),
+                    "neither could ever finish",
+                );
+                assert!(why(run(&pool, &request(half, "r", None))).contains("depends on"));
+                // A refusal keeps the other half of the change back as well.
+                says(
+                    change(&pool, "7", third, after(&[other, third], &[half])),
+                    "neither could ever finish",
+                );
+                let view = block_on(pool.work_items(Some(third))).unwrap();
+                assert_eq!(view[0].depends_on, [half.to_string()]);
+                // One prerequisite takes the place of another in one change.
+                change(&pool, "8", half, after(&[third], &[other])).unwrap_err();
+                change(&pool, "9", third, after(&[other], &[half])).unwrap();
+                change(&pool, "10", half, after(&[third], &[other])).unwrap();
+                let goal = goal(&pool, "goal", 5);
+                says(change(&pool, "11", half, after(&[goal], &[])), "Tasks only");
+                // What the whole needs, no part of it starts or is needed before.
+                let (all, first) = (own("all"), own("first"));
+                let piece = part(&pool, "piece", all, &[]).unwrap();
+                change(&pool, "12", all, after(&[first], &[])).unwrap();
+                says(
+                    change(&pool, "13", first, after(&[piece], &[])),
+                    "neither could ever finish",
+                );
+                assert!(why(run(&pool, &request(piece, "p", None))).contains("depends on"));
+                change(&pool, "14", piece, Cancel).unwrap();
+                let last = own("last");
+                change(&pool, "15", last, after(&[first], &[])).unwrap();
+                says(change(&pool, "16", last, Complete), "is not completed");
+            }
+
+            #[test]
+            fn reserve_room_for_prerequisites() {
+                let (dir, pool) = alone();
+                let one = goal(&pool, "goal", 1);
+                let first = of(&pool, "first", one, true, &[]).unwrap();
+                let second = of(&pool, "second", one, true, &[first]).unwrap();
+                // It would take the only place, and what it waits for could never get one.
+                let told = change(&pool, "go", second, Approve);
+                says(told, &format!("no way to finish {first};"));
+                says(of(&pool, "third", one, false, &[first]), "no way to finish");
+                assert_eq!(status(&pool, second), ("draft".into(), "open".into()));
+                assert!(why(run(&pool, &request(second, "r", None))).contains("not ready"));
+                change(&pool, "a", first, Approve).unwrap();
+                says(change(&pool, "go", second, Approve), "as many open Tasks");
+                // Being held, stopped or split up gives no place back, and a part takes none.
+                let db = db(&dir);
+                db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+                db.execute(
+                    "UPDATE work_items SET held_by_member_id='somebody',estop_at='now' WHERE id=?",
+                    [first.to_string()],
+                )
+                .unwrap();
+                let half = part(&pool, "half", first, &[]).unwrap();
+                says(change(&pool, "go", second, Approve), "as many open Tasks");
+                says(change(&pool, "c", first, Complete), "still open");
+                change(&pool, "h", half, Complete).unwrap();
+                change(&pool, "c", first, Complete).unwrap();
+                // The refusals used nothing up: the very same approval counts now, and once.
+                change(&pool, "go", second, Approve).unwrap();
+                change(&pool, "go", second, Approve).unwrap();
+                assert_eq!(status(&pool, second), ("ready".into(), "open".into()));
+                assert_eq!(held_back(&pool, second), "");
+                says(change(&pool, "again", second, Approve), "only a draft");
+
+                // Somebody else can still finish and leave: that is waiting, not a dead end.
+                let two = goal(&pool, "two", 2);
+                let free = of(&pool, "free", two, false, &[]).unwrap();
+                let need = of(&pool, "need", two, true, &[]).unwrap();
+                let wait = of(&pool, "wait", two, true, &[need]).unwrap();
+                assert!(change(&pool, "w", wait, Approve).unwrap().is_empty());
+                // Given up, it is no longer waited for in silence.
+                change(&pool, "x", need, Cancel).unwrap();
+                assert_eq!(status(&pool, need), ("rejected".into(), "open".into()));
+                assert!(held_back(&pool, wait).contains("given up"));
+                says(change(&pool, "cw", wait, Complete), "given up");
+                says(of(&pool, "late", two, true, &[need]), "given up");
+                change(&pool, "f", free, Cancel).unwrap();
+                assert_eq!(status(&pool, free), ("ready".into(), "archived".into()));
+
+                // Drafts have places of their own.
+                for i in 0..5 {
+                    of(&pool, &format!("d{i}"), one, true, &[]).unwrap();
+                }
+                says(of(&pool, "d5", one, true, &[]), "as many drafts");
+                let views = block_on(pool.goals()).unwrap();
+                let view = views.iter().find(|v| v.id == one.to_string()).unwrap();
+                assert_eq!(
+                    (view.open, view.max_open, view.drafts, view.max_drafts),
+                    (1, 1, 5, 5)
+                );
+
+                // Two approvals for the last place: one of them gets it.
+                let last = goal(&pool, "last", 1);
+                let both = ["l1", "l2"].map(|key| of(&pool, key, last, true, &[]).unwrap());
+                let won = std::thread::scope(|s| {
+                    let each = both.map(|id| {
+                        let pool = pool.clone();
+                        s.spawn(move || change(&pool, &id.to_string(), id, Approve).is_ok())
+                    });
+                    each.map(|t| t.join().unwrap())
+                });
+                assert_eq!(won.iter().filter(|&&won| won).count(), 1);
+            }
+
+            #[test]
+            fn check_release_paths_across_goals() {
+                let (_dir, pool) = alone();
+                // Each Goal has one place, taken by a Task that waits for a draft of the other.
+                let (a, b) = (goal(&pool, "a", 1), goal(&pool, "b", 1));
+                let need_a = of(&pool, "need a", a, true, &[]).unwrap();
+                let need_b = of(&pool, "need b", b, true, &[]).unwrap();
+                let in_a = of(&pool, "in a", a, false, &[need_b]).unwrap();
+                says(of(&pool, "in b", b, false, &[need_a]), "no way to finish");
+                // One that is open already keeps what it was given since, and somebody is told.
+                let in_b = of(&pool, "in b2", b, false, &[]).unwrap();
+                let id = |id: WorkItemId| id.to_string();
+                let mut stuck = change(&pool, "late", in_b, after(&[need_a], &[])).unwrap();
+                stuck.sort();
+                let mut both = vec![(id(need_a), vec![id(in_b)]), (id(need_b), vec![id(in_a)])];
+                both.sort();
+                assert_eq!(stuck, both);
+                assert!(held_back(&pool, in_b).contains("not completed"));
+                let seen = |goal: WorkItemId| {
+                    let views = block_on(pool.goals()).unwrap();
+                    views
+                        .into_iter()
+                        .find(|v| v.id == id(goal))
+                        .unwrap()
+                        .stuck
+                        .len()
+                };
+                assert_eq!((seen(a), seen(b)), (1, 1));
+                // A place more in one of them is a way out for both.
+                assert!(change(&pool, "more", a, limit(2)).unwrap().is_empty());
+                assert!(!change(&pool, "less", a, limit(1)).unwrap().is_empty());
+                assert!(
+                    change(&pool, "drop", in_b, after(&[], &[need_a]))
+                        .unwrap()
+                        .is_empty()
+                );
+
+                // A part of one Task may have to be finished before a draft that another part
+                // needs. Its place comes back in the end.
+                let (c, d) = (goal(&pool, "c", 1), goal(&pool, "d", 1));
+                let whole = of(&pool, "whole", c, true, &[]).unwrap();
+                let early = part(&pool, "early", whole, &[]).unwrap();
+                let between = of(&pool, "between", d, true, &[early]).unwrap();
+                part(&pool, "late part", whole, &[between]).unwrap();
+                assert!(change(&pool, "whole", whole, Approve).unwrap().is_empty());
+                // With one place for both, neither order works.
+                let e = goal(&pool, "e", 1);
+                let whole = of(&pool, "whole e", e, true, &[]).unwrap();
+                let early = part(&pool, "early e", whole, &[]).unwrap();
+                let between = of(&pool, "between e", e, true, &[early]).unwrap();
+                part(&pool, "late e", whole, &[between]).unwrap();
+                let told = change(&pool, "whole e", whole, Approve);
+                says(told, &format!("no way to finish {between};"));
+                change(&pool, "e2", e, limit(2)).unwrap();
+                assert!(change(&pool, "whole e", whole, Approve).unwrap().is_empty());
+            }
+
+            #[test]
+            fn a_place_is_not_given_to_what_cannot_finish_nor_is_a_way_out_overlooked() {
+                let (_dir, pool) = alone();
+                let gone = create(&pool, draft(&pool, "gone")).unwrap();
+                let one = goal(&pool, "one", 1);
+                let broken = of(&pool, "broken", one, true, &[]).unwrap();
+                part(&pool, "never", broken, &[gone]).unwrap();
+                change(&pool, "gone", gone, Cancel).unwrap();
+                let next = of(&pool, "next", one, true, &[]).unwrap();
+                // A part of it needs what was given up, so it would keep the only place.
+                let told = change(&pool, "broken", broken, Approve);
+                says(told, &format!("no way to finish {next};"));
+                // More places would not help whoever waits for it: they do not wait for each other.
+                let open = create(&pool, draft(&pool, "open")).unwrap();
+                let stuck = change(&pool, "on broken", open, after(&[broken], &[])).unwrap();
+                assert!(stuck.is_empty(), "{stuck:?}");
+
+                // Two that each need more than one turn at the only place. The one tried first is a
+                // dead end, as it needs the other one.
+                let (c, d) = (goal(&pool, "c", 1), goal(&pool, "d", 5));
+                let halves = |name: &str, needs: &[WorkItemId]| {
+                    let whole = of(&pool, name, c, true, &[]).unwrap();
+                    let early = part(&pool, &format!("early {name}"), whole, &[]).unwrap();
+                    let needs = [needs, &[early]].concat();
+                    let between = of(&pool, &format!("between {name}"), d, true, &needs).unwrap();
+                    part(&pool, &format!("late {name}"), whole, &[between]).unwrap();
+                    (whole, between)
+                };
+                let (first, between) = halves("first", &[]);
+                let (second, _) = halves("second", &[]);
+                change(&pool, "order", between, after(&[second], &[])).unwrap();
+                let waits = create(&pool, draft(&pool, "waits")).unwrap();
+                let stuck = change(&pool, "way out", waits, after(&[first], &[])).unwrap();
+                assert!(stuck.is_empty(), "{stuck:?}");
+                // Without that order there is none, and somebody is told.
+                change(&pool, "both", between, after(&[first], &[])).unwrap_err();
+                let last = of(&pool, "last", c, false, &[between]).unwrap_err();
+                assert!(
+                    last.message.contains("no way to finish"),
+                    "{}",
+                    last.message
+                );
+                let open = of(&pool, "open c", c, false, &[]).unwrap();
+                let stuck = change(&pool, "keeps it", open, after(&[between], &[])).unwrap();
+                let told = stuck.iter().any(|(_, who)| who.contains(&open.to_string()));
+                assert!(told, "{stuck:?}");
+            }
+
+            #[test]
+            fn a_prerequisite_added_during_a_run_holds_its_next_step_and_uses_nothing_up() {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, task, first) = started(&dir.path().join("space"));
+                take(&pool, &first.session).unwrap();
+                let before = create(&pool, draft(&pool, "before")).unwrap();
+                change(&pool, "late", task, after(&[before], &[])).unwrap();
+                // The turn under way goes on, and what it comes to is kept.
+                let failed = settled(Outcome::Failed, 1);
+                let state = finish(&pool, &first.session, failed, Some(now("repair"))).unwrap();
+                assert!(state.unwrap().outcome.is_none());
+                let due = || block_on(pool.due_steps(false)).unwrap().len();
+                assert_eq!((due(), block_on(pool.next_wake()).unwrap()), (0, None));
+                assert!(held_back(&pool, task).contains("depends on"));
+                // Nor does a restart let it slip through.
+                drop(pool);
+                let (pool, _) = starts(&dir.path().join("space"), "e", &[]);
+                assert!(block_on(pool.due_steps(true)).unwrap().is_empty());
+                says(change(&pool, "too soon", task, Complete), "under way");
+                says(change(&pool, "too soon", task, Cancel), "under way");
+                change(&pool, "done", before, Complete).unwrap();
+                assert!(block_on(pool.next_wake()).unwrap().is_some());
+                assert_eq!(block_on(pool.due_steps(false)).unwrap().len(), 1);
+                let seen = super::of(&pool, &first.run_id);
+                assert_eq!((seen.attempts.len(), seen.steps[1].restarts), (1, 0));
+                let (turn, prompt) = block_on(pool.open_step(first.session.session_id)).unwrap();
+                assert_eq!(prompt, "repair");
+                end(&pool, &turn, Outcome::Succeeded, "t1");
+
+                // The other way round, the run is never admitted.
+                let again = create(&pool, draft(&pool, "again")).unwrap();
+                change(&pool, "early", task, after(&[again], &[])).unwrap();
+                assert!(why(run(&pool, &request(task, "two", None))).contains("depends on"));
+                let view = block_on(pool.work_items(Some(task))).unwrap();
+                assert_eq!(view[0].runs.len(), 1);
+                change(&pool, "given up", again, Cancel).unwrap();
+                assert!(why(run(&pool, &request(task, "two", None))).contains("given up"));
+                change(&pool, "without", task, after(&[], &[again])).unwrap();
+                run(&pool, &request(task, "two", None)).unwrap();
+            }
+
+            #[test]
+            fn a_whole_tree_with_its_sessions_gets_one_goal_or_nothing_changes() {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, task, first) = started(&dir.path().join("space"));
+                let db = db(&dir);
+                db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+                let one = goal(&pool, "one", 1);
+                says(change(&pool, "busy", task, towards(one)), "under way");
+                end(&pool, &first.session, Outcome::Succeeded, "t1");
+                let mut whole = draft(&pool, "whole");
+                whole.draft = true;
+                let whole = create(&pool, whole).unwrap();
+                db.execute(
+                    "UPDATE work_items SET parent_id=? WHERE id=?",
+                    (whole.to_string(), task.to_string()),
+                )
+                .unwrap();
+                // Its parts wait for the same approval.
+                assert!(why(run(&pool, &request(task, "two", None))).contains("not ready"));
+                change(&pool, "yes", whole, Approve).unwrap();
+                let goals = || -> Vec<Option<String>> {
+                    db.prepare(
+                        "SELECT goal_id FROM work_items WHERE id IN (?1,?2) UNION ALL SELECT goal_id FROM agents WHERE id=?3",
+                    )
+                    .unwrap()
+                    .query_map(
+                        (whole.to_string(), task.to_string(), first.session.session_id.to_string()),
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap()
+                };
+                says(
+                    change(&pool, "part", task, towards(one)),
+                    "a part has the Goal",
+                );
+                let filler = of(&pool, "filler", one, false, &[]).unwrap();
+                says(
+                    change(&pool, "full", whole, towards(one)),
+                    "as many open Tasks",
+                );
+                change(&pool, "gone", filler, Cancel).unwrap();
+                // A Session that also works on something else keeps the whole tree where it is.
+                let elsewhere = create(&pool, draft(&pool, "elsewhere")).unwrap();
+                db.execute(
+                    "UPDATE work_items SET bound_agent_id=? WHERE id=?",
+                    (first.session.session_id.to_string(), elsewhere.to_string()),
+                )
+                .unwrap();
+                says(
+                    change(&pool, "shared", whole, towards(one)),
+                    "also works on something else",
+                );
+                assert_eq!(goals(), [None, None, None]);
+            }
+
+            #[test]
+            fn a_new_goal_takes_over_a_task_with_its_session() {
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, task, first) = started(&dir.path().join("space"));
+                end(&pool, &first.session, Outcome::Succeeded, "t1");
+                let new = WorkItemDraft {
+                    kind: WorkItemKind::Goal,
+                    from_task: Some(task),
+                    ..draft(&pool, "from")
+                };
+                let one = create(&pool, new).unwrap();
+                let next = run(&pool, &request(task, "two", None)).unwrap();
+                assert_eq!(next.session.session_id, first.session.session_id);
+                let view = block_on(pool.work_items(Some(task))).unwrap();
+                assert_eq!(view[0].goal_id, Some(one.to_string()));
+                end(&pool, &next.session, Outcome::Succeeded, "t1");
+                let two = goal(&pool, "two", 5);
+                says(change(&pool, "again", task, towards(two)), "for good");
             }
         }
     }

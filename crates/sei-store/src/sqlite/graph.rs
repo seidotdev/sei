@@ -1,0 +1,731 @@
+//! What waits for what: Tasks, their parts, what they depend on, and the places a Goal has.
+use super::{
+    Result, StoreError, StorePool, effects,
+    project::NOW,
+    runs::{self, against},
+    session,
+};
+use rusqlite::{Connection, Transaction};
+use sei_types::{
+    id::WorkItemId,
+    sanitize::canonical_content_sha256,
+    store::{GoalView, MutualWait, StoreCaller, StoreResult, WorkItemChange},
+};
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+
+/// Of each, unless the Goal says otherwise.
+const LIMIT: i64 = 5;
+/// How many ways to approve drafts are tried before nothing is claimed about them.
+const TRIES: u32 = 256;
+/// A Task that is neither delivered nor given up. A patrol delivers nothing.
+const UNDONE: &str = "w.kind='task' AND w.execution_mode<>'wake_bot' AND w.lifecycle NOT IN ('completed','archived') AND w.plan_status<>'rejected'";
+
+/// Whether something holds for `task` or anything it is a part of, as `p`.
+fn line(task: &str, holds: &str) -> String {
+    format!(
+        "EXISTS(WITH RECURSIVE up(id) AS (SELECT {task} UNION
+           SELECT c.parent_id FROM work_items c JOIN up ON c.id=up.id WHERE c.parent_id IS NOT NULL)
+         SELECT 1 FROM up JOIN work_items p ON p.id=up.id WHERE {holds})"
+    )
+}
+
+/// Whether something `task` needs is not delivered. What a Task needs, all of its parts need.
+pub(super) fn unmet(task: &str) -> String {
+    line(
+        task,
+        "EXISTS(SELECT 1 FROM work_item_edges e JOIN work_items d ON d.id=e.depends_on_id
+           WHERE e.task_id=p.id AND d.lifecycle<>'completed')",
+    )
+}
+
+/// Whether something `task` needs will never be delivered.
+pub(super) fn given_up(task: &str) -> String {
+    line(
+        task,
+        "EXISTS(SELECT 1 FROM work_item_edges e JOIN work_items d ON d.id=e.depends_on_id
+           WHERE e.task_id=p.id AND (d.lifecycle='archived' OR (d.plan_status='rejected' AND d.lifecycle<>'completed')))",
+    )
+}
+pub(super) const GIVEN_UP: &str = "a Task it depends on was given up; plan again, or drop it with `sei tasks update --not-depends-on`";
+
+pub(super) fn not_ready(task: &str) -> String {
+    line(task, "p.plan_status<>'ready' OR p.blocked_by IS NOT NULL")
+}
+
+/// Every undone Task, and what has to be finished before each.
+struct Plan {
+    ids: Vec<String>,
+    waits: Vec<Vec<usize>>,
+    /// Something it needs was given up.
+    never: Vec<bool>,
+    root: Vec<usize>,
+    /// Of the root: its Goal, and whether it still waits to be approved.
+    goal: Vec<Option<String>>,
+    draft: Vec<bool>,
+    limits: HashMap<String, i64>,
+}
+
+/// One way things may go on from here.
+#[derive(Clone)]
+struct Course {
+    done: Vec<bool>,
+    admitted: Vec<bool>,
+    places: HashMap<String, i64>,
+}
+
+impl Plan {
+    // shortcut: reads every undone Task of the Space, until one has many thousands of them.
+    fn load(db: &Connection) -> Result<Self> {
+        type Row = (String, Option<String>, Option<String>, bool, bool);
+        let rows: Vec<Row> = db
+            .prepare(&format!(
+                "SELECT w.id,w.parent_id,w.goal_id,w.plan_status='draft',{} FROM work_items w WHERE {UNDONE} ORDER BY w.id",
+                given_up("w.id")
+            ))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let at: HashMap<&str, usize> = (rows.iter().enumerate())
+            .map(|(i, row)| (row.0.as_str(), i))
+            .collect();
+        let find = |id: &str| at.get(id).copied();
+        let mut needs = vec![Vec::new(); rows.len()];
+        let mut edges = db.prepare("SELECT task_id,depends_on_id FROM work_item_edges")?;
+        let mut edges = edges.query([])?;
+        while let Some(edge) = edges.next()? {
+            let (task, on): (String, String) = (edge.get(0)?, edge.get(1)?);
+            if let (Some(task), Some(on)) = (find(&task), find(&on)) {
+                needs[task].push(on);
+            }
+        }
+        let parent: Vec<Option<usize>> = (rows.iter())
+            .map(|row| row.1.as_deref().and_then(find))
+            .collect();
+        let mut waits = needs.clone();
+        let mut root: Vec<usize> = (0..rows.len()).collect();
+        for i in 0..rows.len() {
+            if let Some(parent) = parent[i] {
+                waits[parent].push(i);
+            }
+            while let Some(up) = parent[root[i]] {
+                waits[i].extend(&needs[up]);
+                root[i] = up;
+            }
+        }
+        let limits = db
+            .prepare(&format!(
+                "SELECT id,coalesce(max_open,{LIMIT}) FROM work_items WHERE kind='goal'"
+            ))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Self {
+            goal: root.iter().map(|&r| rows[r].2.clone()).collect(),
+            draft: root.iter().map(|&r| rows[r].3).collect(),
+            never: rows.iter().map(|row| row.4).collect(),
+            ids: rows.into_iter().map(|row| row.0).collect(),
+            waits,
+            root,
+            limits,
+        })
+    }
+
+    fn roots(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.ids.len()).filter(|&i| self.root[i] == i)
+    }
+
+    fn now(&self) -> Course {
+        let mut places = self.limits.clone();
+        for root in self.roots().filter(|&r| !self.draft[r]) {
+            if let Some(places) = self.goal[root].as_ref().and_then(|g| places.get_mut(g)) {
+                *places -= 1;
+            }
+        }
+        Course {
+            done: vec![false; self.ids.len()],
+            // Without a Goal there is no place to wait for.
+            admitted: (0..self.ids.len())
+                .map(|i| !self.draft[i] || self.goal[i].is_none())
+                .collect(),
+            places,
+        }
+    }
+
+    fn can_finish(&self, course: &Course, i: usize) -> bool {
+        !course.done[i]
+            && !self.never[i]
+            && course.admitted[self.root[i]]
+            && self.waits[i].iter().all(|&w| course.done[w])
+    }
+
+    /// `root` approved, if its Goal has a place left.
+    fn admit(&self, course: &Course, root: usize) -> Option<Course> {
+        let goal = self.goal[root].as_ref()?;
+        if course.admitted[root] || course.places.get(goal).is_none_or(|&left| left <= 0) {
+            return None;
+        }
+        let mut next = course.clone();
+        next.admitted[root] = true;
+        *next.places.get_mut(goal)? -= 1;
+        Some(next)
+    }
+
+    /// Finish one Task, which leaves its place if it had one.
+    fn finish(&self, course: &mut Course, i: usize) {
+        course.done[i] = true;
+        if let Some(goal) = self.goal[i].as_ref().filter(|_| self.root[i] == i) {
+            *course.places.entry(goal.clone()).or_default() += 1;
+        }
+    }
+
+    /// Finish all that can be, without a decision that could turn out wrong.
+    fn go_on(&self, course: &mut Course) {
+        loop {
+            let mut moved = false;
+            for i in 0..self.ids.len() {
+                if self.can_finish(course, i) {
+                    self.finish(course, i);
+                    moved = true;
+                }
+            }
+            for root in self.roots() {
+                // One that can be finished at once gives its place back.
+                if let Some(mut next) = self.admit(course, root) {
+                    while let Some(i) = (0..self.ids.len())
+                        .find(|&i| self.root[i] == root && self.can_finish(&next, i))
+                    {
+                        self.finish(&mut next, i);
+                    }
+                    if next.done[root] {
+                        *course = next;
+                        moved = true;
+                    }
+                }
+            }
+            if !moved {
+                return;
+            }
+        }
+    }
+
+    /// The most that can still be finished, looking no further once `wanted` is.
+    fn best(&self, mut course: Course, wanted: &[bool], tries: &mut u32) -> Vec<bool> {
+        self.go_on(&mut course);
+        let covers = |done: &[bool]| wanted.iter().zip(done).all(|(&w, &d)| d || !w);
+        let count = |done: &[bool]| done.iter().filter(|&&d| d).count();
+        let mut best = course.done.clone();
+        for root in self.roots() {
+            if covers(&best) || *tries == 0 {
+                break;
+            }
+            // It helps now only if a part of it can be finished now.
+            let next = self.admit(&course, root).filter(|next| {
+                (0..self.ids.len()).any(|i| self.root[i] == root && self.can_finish(next, i))
+            });
+            if let Some(next) = next {
+                *tries -= 1;
+                let found = self.best(next, wanted, tries);
+                if covers(&found) || count(&found) > count(&best) {
+                    best = found;
+                }
+            }
+        }
+        best
+    }
+
+    fn all(&self) -> Vec<bool> {
+        vec![true; self.ids.len()]
+    }
+
+    /// The roots of all that `from` waits for.
+    fn behind(&self, from: usize) -> HashSet<usize> {
+        let (mut seen, mut todo) = (HashSet::new(), vec![from]);
+        while let Some(i) = todo.pop() {
+            if seen.insert(i) {
+                todo.extend(&self.waits[i]);
+            }
+        }
+        seen.into_iter().map(|i| self.root[i]).collect()
+    }
+
+    /// Drafts that open Tasks wait for while those take every place the drafts would need.
+    fn stuck(&self) -> Vec<MutualWait> {
+        let mut tries = TRIES;
+        let done = self.best(self.now(), &self.all(), &mut tries);
+        // Not every way was tried, so nothing is proven.
+        if tries == 0 {
+            return Vec::new();
+        }
+        let mut wide = self.now();
+        wide.admitted.fill(true);
+        // What more places would not help waits for something else.
+        self.go_on(&mut wide);
+        let caught = |i: usize| !done[i] && wide.done[i];
+        let drafts: Vec<usize> = self
+            .roots()
+            .filter(|&r| self.draft[r] && caught(r))
+            .collect();
+        let first = |r: &usize| {
+            let behind = self.behind(*r);
+            !drafts.iter().any(|d| d != r && behind.contains(d))
+        };
+        let mut firsts: Vec<usize> = drafts.iter().copied().filter(first).collect();
+        if firsts.is_empty() {
+            firsts = drafts;
+        }
+        let name = |i: usize| self.ids[i].clone();
+        firsts
+            .into_iter()
+            .map(|r| MutualWait {
+                goal_id: self.goal[r].clone(),
+                first: name(r),
+                waiting: self
+                    .roots()
+                    .filter(|&o| !self.draft[o] && caught(o) && self.behind(o).contains(&r))
+                    .map(name)
+                    .collect(),
+            })
+            .filter(|wait| !wait.waiting.is_empty())
+            .collect()
+    }
+}
+
+/// How many Tasks of the Goal are open or wait for approval, and how many may.
+fn places(db: &Connection, goal: &str, draft: bool) -> Result<(i64, i64)> {
+    let (column, is) = if draft {
+        ("max_drafts", "=")
+    } else {
+        ("max_open", "<>")
+    };
+    Ok(db.query_row(
+        &format!(
+            "SELECT (SELECT count(*) FROM work_items w WHERE w.goal_id=g.id AND w.parent_id IS NULL AND {UNDONE} AND w.plan_status{is}'draft'),
+               coalesce(g.{column},{LIMIT}) FROM work_items g WHERE g.id=? AND g.kind='goal'"
+        ),
+        [goal],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
+/// Whether one more fits. Ask before it is added.
+pub(super) fn has_place(db: &Connection, goal: &str, draft: bool) -> Result<()> {
+    let (used, most) = places(db, goal, draft)?;
+    match (used < most, draft) {
+        (true, _) => Ok(()),
+        (false, true) => Err(StoreError::CannotRun(
+            "the Goal has as many drafts as it may; approve or cancel one, or raise `--max-drafts`",
+        )),
+        (false, false) => Err(StoreError::CannotRun(
+            "the Goal has as many open Tasks as it may; add a draft instead, finish or cancel one, or raise `--max-open`",
+        )),
+    }
+}
+
+/// Let a draft take a place among its Goal's open Tasks, unless that would leave no way to
+/// finish something it could have finished. A refusal changes nothing.
+pub(super) fn approve(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    let given_up = given_up("w.id");
+    refuse(against(
+        tx,
+        id,
+        &[
+            (
+                "w.plan_status<>'draft' OR w.lifecycle<>'open' OR w.parent_id IS NOT NULL",
+                "only a draft can be approved",
+            ),
+            (
+                "g.id IS NOT NULL AND g.lifecycle<>'open'",
+                "the Task's Goal is closed",
+            ),
+            (
+                "g.estop_at IS NOT NULL OR (SELECT estop_at FROM space_state WHERE singleton=1) IS NOT NULL",
+                "an emergency stop is in force",
+            ),
+            (&given_up, GIVEN_UP),
+        ],
+    )?)?;
+    let mut plan = Plan::load(tx)?;
+    let root = plan.ids.iter().position(|known| known == id);
+    let root = root.ok_or(StoreError::Reconcile)?;
+    if let Some(goal) = plan.goal[root].clone() {
+        has_place(tx, &goal, false)?;
+        let before = plan.best(plan.now(), &plan.all(), &mut TRIES.clone());
+        for i in 0..plan.ids.len() {
+            plan.draft[i] &= plan.root[i] != root;
+        }
+        let mut tries = TRIES;
+        let after = plan.best(plan.now(), &before, &mut tries);
+        let lost = (0..after.len()).filter(|&i| before[i] && !after[i] && plan.root[i] == i);
+        let lost: Vec<&str> = lost.map(|i| plan.ids[i].as_str()).collect();
+        let stuck = plan.stuck();
+        // Either others lose their way out, or it would wait for a draft it keeps out itself.
+        let caught = stuck
+            .iter()
+            .any(|wait| wait.waiting.iter().any(|w| w == id));
+        if caught || (!lost.is_empty() && tries > 0) {
+            let first: Vec<&str> = stuck.iter().map(|wait| wait.first.as_str()).collect();
+            let first = if first.is_empty() { lost } else { first };
+            return Err(StoreError::Seals(first.join(", ")));
+        }
+    }
+    tx.execute(
+        &format!("UPDATE work_items SET plan_status='ready',updated_at={NOW} WHERE id=?"),
+        [id],
+    )?;
+    Ok(())
+}
+
+fn refuse(why: Option<&'static str>) -> Result<()> {
+    why.map_or(Ok(()), |why| Err(StoreError::CannotRun(why)))
+}
+
+/// `task` waits for `on` from now on, with all of its parts.
+pub(super) fn depend(tx: &Transaction<'_>, task: &str, on: &str) -> Result<()> {
+    refuse(against(
+        tx,
+        task,
+        &[(
+            &format!("NOT ({UNDONE})"),
+            "only an open Task can depend on another",
+        )],
+    )?)?;
+    refuse(against(
+        tx,
+        on,
+        &[
+            ("w.kind<>'task'", "a Task can depend on Tasks only"),
+            (
+                "w.execution_mode='wake_bot'",
+                "nothing can depend on a Task that only wakes its Bot",
+            ),
+            (
+                "w.lifecycle='archived' OR (w.plan_status='rejected' AND w.lifecycle<>'completed')",
+                "the Task it would depend on was given up",
+            ),
+        ],
+    )?)?;
+    if waits(tx, on, task)? {
+        return Err(StoreError::CannotRun(
+            "that Task waits for this one, so neither could ever finish",
+        ));
+    }
+    tx.execute(
+        &format!("INSERT OR IGNORE INTO work_item_edges(task_id,depends_on_id,created_at) VALUES(?,?,{NOW})"),
+        (task, on),
+    )?;
+    Ok(())
+}
+
+/// Whether `from` can only finish after `task` or a part of it.
+fn waits(tx: &Transaction<'_>, from: &str, task: &str) -> Result<bool> {
+    let ids = |sql: &str, id: &str| -> Result<Vec<String>> {
+        let mut query = tx.prepare_cached(sql)?;
+        let found = query.query_map([id], |r| r.get(0))?;
+        Ok(found.collect::<rusqlite::Result<_>>()?)
+    };
+    let parts: HashSet<String> = ids(
+        "WITH RECURSIVE down(id) AS (SELECT ?1 UNION SELECT c.id FROM work_items c JOIN down ON c.parent_id=down.id)
+         SELECT id FROM down",
+        task,
+    )?
+    .into_iter()
+    .collect();
+    // Of what a Task is a part of, only what that needs counts.
+    let (mut seen, mut todo) = (HashSet::new(), vec![(from.to_owned(), false)]);
+    while let Some((id, above)) = todo.pop() {
+        if !seen.insert((id.clone(), above)) {
+            continue;
+        }
+        if !above {
+            if parts.contains(&id) {
+                return Ok(true);
+            }
+            let children = ids("SELECT id FROM work_items WHERE parent_id=?", &id)?;
+            todo.extend(children.into_iter().map(|id| (id, false)));
+        }
+        let needs = ids(
+            "SELECT depends_on_id FROM work_item_edges WHERE task_id=?",
+            &id,
+        )?;
+        todo.extend(needs.into_iter().map(|id| (id, false)));
+        let up = ids(
+            "SELECT parent_id FROM work_items WHERE id=? AND parent_id IS NOT NULL",
+            &id,
+        )?;
+        todo.extend(up.into_iter().map(|id| (id, true)));
+    }
+    Ok(false)
+}
+
+/// Put `goal` on the tree of `root`, keeping what is a part of what.
+pub(super) fn attach(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()> {
+    let edges = tx
+        .prepare(
+            "WITH RECURSIVE tree(id,parent_id) AS (
+               SELECT id,parent_id FROM work_items WHERE id=? AND kind='task' AND parent_id IS NULL AND goal_id IS NULL
+               UNION ALL SELECT w.id,w.parent_id FROM work_items w JOIN tree t ON w.parent_id=t.id)
+             SELECT id,parent_id FROM tree",
+        )?
+        .query_map([root], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(String, Option<String>)>>>()?;
+    if edges.is_empty() {
+        return Err(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+    }
+    let children = || edges.iter().filter(|(_, parent)| parent.is_some());
+    for (id, _) in children() {
+        tx.execute("UPDATE work_items SET parent_id=NULL WHERE id=?", [id])?;
+    }
+    for (id, _) in &edges {
+        tx.execute("UPDATE work_items SET goal_id=? WHERE id=?", [goal, id])?;
+    }
+    for (id, parent) in children() {
+        tx.execute("UPDATE work_items SET parent_id=? WHERE id=?", (parent, id))?;
+    }
+    Ok(())
+}
+
+/// Let a Task that stands alone, with all of its parts and their Sessions, work towards `goal`.
+pub(super) fn link(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()> {
+    const TREE: &str = "WITH RECURSIVE tree(id) AS (SELECT w.id UNION SELECT c.id FROM work_items c JOIN tree ON c.parent_id=tree.id)";
+    refuse(against(
+        tx,
+        root,
+        &[
+            (&format!("NOT ({UNDONE})"), "only an open Task can be given a Goal"),
+            (
+                "w.parent_id IS NOT NULL",
+                "a part has the Goal of what it is a part of; give that the Goal",
+            ),
+            (
+                "w.goal_id IS NOT NULL",
+                "the Task has a Goal already, for good",
+            ),
+            (
+                &format!("EXISTS({TREE} SELECT 1 FROM tree JOIN runs r ON r.task_id=tree.id AND r.outcome IS NULL)"),
+                "a run of the Task or of a part of it is under way",
+            ),
+            (
+                &format!("EXISTS({TREE} SELECT 1 FROM tree JOIN work_items t ON t.id=tree.id JOIN agents a ON a.id=t.bound_agent_id
+                   WHERE a.goal_id IS NOT NULL OR EXISTS(SELECT 1 FROM work_items o WHERE o.bound_agent_id=a.id AND o.id NOT IN (SELECT id FROM tree)))"),
+                "a Session of the Task also works on something else; add a new Task to the Goal and give it the results you choose",
+            ),
+        ],
+    )?)?;
+    open_goal(tx, goal)?;
+    let draft: bool = tx.query_row(
+        "SELECT plan_status='draft' FROM work_items WHERE id=?",
+        [root],
+        |r| r.get(0),
+    )?;
+    has_place(tx, goal, draft)?;
+    attach(tx, root, goal)?;
+    tx.execute(
+        "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT c.id FROM work_items c JOIN tree ON c.parent_id=tree.id)
+         UPDATE agents SET goal_id=?2 WHERE id IN (SELECT t.bound_agent_id FROM tree JOIN work_items t ON t.id=tree.id)",
+        (root, goal),
+    )?;
+    Ok(())
+}
+
+pub(super) fn open_goal(db: &Connection, goal: &str) -> Result<()> {
+    let open = db
+        .prepare_cached("SELECT 1 FROM work_items WHERE id=? AND kind='goal' AND lifecycle='open'")?
+        .exists([goal])?;
+    match open {
+        true => Ok(()),
+        false => Err(StoreError::CannotRun("there is no such open Goal")),
+    }
+}
+
+/// Somebody has seen what the Task delivered, and accepts it.
+fn complete(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    let (not_ready, given_up, unmet) = (not_ready("w.id"), given_up("w.id"), unmet("w.id"));
+    let child = |is: &str| format!("SELECT 1 FROM work_items c WHERE c.parent_id=w.id AND {is}");
+    refuse(against(
+        tx,
+        id,
+        &[
+            ("w.kind<>'task'", "a Goal is not closed by one delivery"),
+            (
+                "w.execution_mode='wake_bot'",
+                "this Task only wakes its Bot, so it delivers nothing",
+            ),
+            ("w.lifecycle<>'open'", "the Task is closed"),
+            (&not_ready, "the Task is not ready"),
+            (RUNNING.0, RUNNING.1),
+            (
+                &format!(
+                    "EXISTS({})",
+                    child("c.lifecycle NOT IN ('completed','archived')")
+                ),
+                "a part of this Task is still open",
+            ),
+            (
+                &format!(
+                    "EXISTS({}) AND NOT EXISTS({})",
+                    child("1"),
+                    child("c.lifecycle='completed'")
+                ),
+                "none of its parts was completed; cancel it instead",
+            ),
+            (&given_up, GIVEN_UP),
+            (&unmet, "a Task it depends on is not completed"),
+            (effects::UNSETTLED, effects::UNSETTLED_WHY),
+        ],
+    )?)?;
+    close(tx, id, "lifecycle='completed'")
+}
+
+const RUNNING: (&str, &str) = (
+    "EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL)",
+    "a run of this Task is under way; wait for it, or stop its Session",
+);
+
+/// Nobody wants it any more. What it did stays.
+fn cancel(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    refuse(against(
+        tx,
+        id,
+        &[
+            ("w.kind<>'task'", "a Goal is not closed this way"),
+            (&format!("NOT ({UNDONE})"), "the Task is closed"),
+            (RUNNING.0, RUNNING.1),
+            (
+                "EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id AND c.lifecycle NOT IN ('completed','archived'))",
+                "a part of this Task is still open",
+            ),
+        ],
+    )?)?;
+    close(
+        tx,
+        id,
+        "plan_status=CASE plan_status WHEN 'draft' THEN 'rejected' ELSE plan_status END,
+         lifecycle=CASE plan_status WHEN 'draft' THEN lifecycle ELSE 'archived' END",
+    )
+}
+
+fn close(tx: &Transaction<'_>, id: &str, how: &str) -> Result<()> {
+    tx.execute(
+        &format!("UPDATE work_items SET {how},last_progress_at={NOW},updated_at={NOW} WHERE id=?"),
+        [id],
+    )?;
+    Ok(())
+}
+
+fn change(
+    tx: &Transaction<'_>,
+    caller: &StoreCaller,
+    key: &str,
+    id: WorkItemId,
+    change: &WorkItemChange,
+) -> Result<Vec<MutualWait>> {
+    let method = match change {
+        WorkItemChange::Approve => "work_item.approve",
+        WorkItemChange::Complete => "work_item.complete",
+        WorkItemChange::Cancel => "work_item.cancel",
+        WorkItemChange::Update { .. } => "work_item.update",
+    };
+    if key.trim().is_empty() {
+        return Err(StoreError::InvalidEvent);
+    }
+    let caller = session::caller_key(tx, caller)?;
+    let digest = canonical_content_sha256(&json!({ "id": id, "change": change }))?;
+    if session::prior_receipt(tx, &caller, key, method, &digest)?.is_none() {
+        let id = id.to_string();
+        match change {
+            WorkItemChange::Approve => approve(tx, &id)?,
+            WorkItemChange::Complete => complete(tx, &id)?,
+            WorkItemChange::Cancel => cancel(tx, &id)?,
+            WorkItemChange::Update {
+                depends_on,
+                not_depends_on,
+                goal_id,
+                max_open,
+                max_drafts,
+            } => {
+                refuse(against(tx, &id, &[])?)?;
+                // One may take the place of another.
+                for on in not_depends_on {
+                    tx.execute(
+                        "DELETE FROM work_item_edges WHERE task_id=? AND depends_on_id=?",
+                        (&id, on.to_string()),
+                    )?;
+                }
+                for on in depends_on {
+                    depend(tx, &id, &on.to_string())?;
+                }
+                if let Some(goal) = goal_id {
+                    link(tx, &id, &goal.to_string())?;
+                }
+                if max_open.or(*max_drafts).is_some() {
+                    open_goal(tx, &id)?;
+                    tx.execute(
+                        &format!("UPDATE work_items SET max_open=coalesce(?,max_open),max_drafts=coalesce(?,max_drafts),updated_at={NOW} WHERE id=?"),
+                        (max_open, max_drafts, &id),
+                    )?;
+                }
+            }
+        }
+        session::receipt(tx, &caller, key, method, &digest, &id)?;
+    }
+    Ok(Plan::load(tx)?.stuck())
+}
+
+fn goals(db: &Connection) -> Result<Vec<GoalView>> {
+    let mut stuck = Plan::load(db)?.stuck();
+    let rows: Vec<(String, String, String)> = db
+        .prepare("SELECT id,title,lifecycle FROM work_items WHERE kind='goal' ORDER BY id DESC")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    rows.into_iter()
+        .map(|(id, title, lifecycle)| {
+            let (open, max_open) = places(db, &id, false)?;
+            let (drafts, max_drafts) = places(db, &id, true)?;
+            let (here, rest) = (stuck.drain(..))
+                .partition(|wait: &MutualWait| wait.goal_id.as_deref() == Some(id.as_str()));
+            stuck = rest;
+            Ok(GoalView {
+                id,
+                title,
+                lifecycle,
+                open,
+                max_open,
+                drafts,
+                max_drafts,
+                stuck: here,
+            })
+        })
+        .collect()
+}
+
+/// Why nothing goes on with an open Task now, if so.
+pub(super) fn held_back(db: &Connection, id: &str) -> Result<Option<&'static str>> {
+    let running = db
+        .prepare_cached("SELECT 1 FROM runs WHERE task_id=? AND outcome IS NULL")?
+        .exists([id])?;
+    let check = if running {
+        runs::Check::GoOn
+    } else {
+        runs::Check::Start
+    };
+    runs::hinders(db, id, check)
+}
+
+impl StorePool {
+    pub(super) async fn work_item_changed(
+        &self,
+        caller: &StoreCaller,
+        key: &str,
+        id: WorkItemId,
+        to: &WorkItemChange,
+    ) -> StoreResult<Vec<MutualWait>> {
+        let (caller, key, to) = (caller.clone(), key.to_owned(), to.clone());
+        self.queued(move |tx| change(tx, &caller, &key, id, &to))
+            .await
+    }
+
+    pub(super) async fn goal_views(&self) -> StoreResult<Vec<GoalView>> {
+        let pool = self.clone();
+        let read = move || pool.read(goals);
+        blocking::unblock(read).await.map_err(Into::into)
+    }
+}

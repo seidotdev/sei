@@ -7,14 +7,27 @@ use sei_types::{
     id::WorkItemId,
     schema::WorkItemKind,
     store::{
-        DelegatedSession, DueStep, GateAnswer, NextStep, RunRequest, RunState, When, WorkItemDraft,
-        WorkItemView,
+        DelegatedSession, DueStep, GateAnswer, NextStep, RunRequest, RunState, When,
+        WorkItemChange, WorkItemDraft, WorkItemView,
     },
 };
 use std::time::SystemTime;
 
 fn invalid(message: &str) -> SeiError {
     error(ErrorCode::InvalidParams, message)
+}
+
+fn items(params: &Value, name: &str) -> Result<Vec<WorkItemId>, SeiError> {
+    let given = match &params[name] {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(given) => given,
+        _ => return Err(invalid(&format!("{name} is a list of full Task IDs"))),
+    };
+    let ids = given
+        .iter()
+        .map(|id| id.as_str().unwrap_or_default().parse());
+    ids.collect::<Result<_, _>>()
+        .map_err(|_| invalid(&format!("{name} is a list of full Task IDs")))
 }
 
 fn item(params: &Value, name: &str) -> Result<Option<WorkItemId>, SeiError> {
@@ -54,14 +67,55 @@ pub(super) async fn create(
         objective: text("objective"),
         done_when: text("done_when"),
         verify: gate.as_ref().map(Gate::request),
+        depends_on: items(params, "depends_on")?,
+        draft: params["draft"].as_bool().unwrap_or(false),
+        from_task: item(params, "from_task_id")?,
     };
     let id = (shared.store.create_work_item(&StoreCaller::Host, &draft)).await?;
     Ok(json!({ "work_item_id": id }))
 }
 
+/// Decide about a Task or a Goal. Whoever waited for that is looked at again at once.
+pub(super) async fn change(
+    shared: &Shared,
+    method: &str,
+    params: &Value,
+    key: Option<String>,
+) -> Result<Value, SeiError> {
+    let key = key.ok_or_else(|| invalid("a change needs an idempotency key"))?;
+    let id = item(params, "work_item_id")?.ok_or_else(|| invalid("a full ID is required"))?;
+    let limit = |name: &str| match &params[name] {
+        Value::Null => Ok(None),
+        given => (given.as_u64().and_then(|n| u32::try_from(n).ok()))
+            .map(Some)
+            .ok_or_else(|| invalid(&format!("{name} is a number of Tasks"))),
+    };
+    let change = match method {
+        "work_item.approve" => WorkItemChange::Approve,
+        "work_item.complete" => WorkItemChange::Complete,
+        "work_item.cancel" => WorkItemChange::Cancel,
+        _ => WorkItemChange::Update {
+            depends_on: items(params, "depends_on")?,
+            not_depends_on: items(params, "not_depends_on")?,
+            goal_id: item(params, "goal_id")?,
+            max_open: limit("max_open")?,
+            max_drafts: limit("max_drafts")?,
+        },
+    };
+    let store = &shared.store;
+    let stuck = (store.change_work_item(&StoreCaller::Host, &key, id, &change)).await?;
+    shared.update(|life| life.resting = true);
+    shared.alarm.notify_one();
+    Ok(json!({ "work_item_id": id, "stuck": stuck }))
+}
+
 pub(super) async fn board(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
     let only = item(params, "work_item_id")?;
     Ok(json!(shared.store.work_items(only).await?))
+}
+
+pub(super) async fn goals(shared: &Shared) -> Result<Value, SeiError> {
+    Ok(json!(shared.store.goals().await?))
 }
 
 /// Accept another attempt of a run that failed, with all that it was admitted with.

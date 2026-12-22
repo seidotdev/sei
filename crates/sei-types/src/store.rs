@@ -1410,6 +1410,57 @@ pub struct WorkItemDraft {
     pub done_when: Option<String>,
     /// The check every run has to pass, as `session.exec` takes it.
     pub verify: Option<Value>,
+    /// Tasks that have to be completed first, of any Goal and project.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<crate::id::WorkItemId>,
+    /// It waits to be approved, and takes no place among the Goal's open Tasks until then.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
+    /// For a new Goal: a Task that stands alone, which works towards it from now on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_task: Option<crate::id::WorkItemId>,
+}
+
+/// What somebody decides about a Task or a Goal that exists.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkItemChange {
+    /// A draft becomes an open Task, if its Goal has a place left and nothing is sealed off.
+    Approve,
+    /// What it delivered is accepted.
+    Complete,
+    Cancel,
+    Update {
+        depends_on: Vec<crate::id::WorkItemId>,
+        not_depends_on: Vec<crate::id::WorkItemId>,
+        /// The Task and all of its parts work towards this Goal, for good.
+        goal_id: Option<crate::id::WorkItemId>,
+        /// Of a Goal: how many of its Tasks may be open, and how many may wait to be approved.
+        max_open: Option<u32>,
+        max_drafts: Option<u32>,
+    },
+}
+
+/// Open Tasks wait for a draft that cannot be approved, because they take the places of its Goal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MutualWait {
+    /// The Goal without a place left.
+    pub goal_id: Option<String>,
+    /// The draft that has to go first.
+    pub first: String,
+    pub waiting: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GoalView {
+    pub id: String,
+    pub title: String,
+    pub lifecycle: String,
+    pub open: i64,
+    pub max_open: i64,
+    pub drafts: i64,
+    pub max_drafts: i64,
+    pub stuck: Vec<MutualWait>,
 }
 
 /// Run a Task once, from its definition as it is now.
@@ -1578,6 +1629,10 @@ pub struct WorkItemView {
     pub goal_id: Option<String>,
     pub revision: i64,
     pub lifecycle: String,
+    pub plan_status: String,
+    pub depends_on: Vec<String>,
+    /// Why nothing goes on with it now, if it is open.
+    pub held_back: Option<String>,
     pub title: String,
     pub objective: Option<String>,
     pub done_when: Option<String>,
@@ -1601,6 +1656,15 @@ pub trait TaskStore {
         &self,
         only: Option<crate::id::WorkItemId>,
     ) -> StoreResult<Vec<WorkItemView>>;
+    /// Returns the mutual waits there are afterwards. The same key never changes anything twice.
+    async fn change_work_item(
+        &self,
+        caller: &StoreCaller,
+        key: &str,
+        id: crate::id::WorkItemId,
+        change: &WorkItemChange,
+    ) -> StoreResult<Vec<MutualWait>>;
+    async fn goals(&self) -> StoreResult<Vec<GoalView>>;
     /// Admit one run and open its turn, in one transaction. The same key never starts a second.
     async fn run_task(&self, caller: &StoreCaller, request: &RunRequest)
     -> StoreResult<RunStarted>;

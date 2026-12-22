@@ -256,9 +256,13 @@ def started():
     except (KeyError, OSError):
         return 0
 
-def ask(ident="s1"):
-    send({"id": ident, "method": "item/commandExecution/requestApproval",
-          "params": {"threadId": thread, "turnId": "u1", "itemId": "i1", "command": wanted, "cwd": "/"}})
+asked = []
+
+def ask():
+    asked.append("s%d" % len(asked))
+    send({"id": asked[-1], "method": "item/commandExecution/requestApproval",
+          "params": {"threadId": thread, "turnId": "u1", "itemId": "i1", "command": wanted, "cwd": "/",
+                     "reason": "worded anew by %d" % os.getpid()}})
 
 def state(name):
     # What a test wrote to $FAKE_TURNS_LOG.<name>: account, or inject (unsupported or vanish).
@@ -334,7 +338,7 @@ for line in sys.stdin:
         if "fake:" in prompt:
             mode = prompt.rsplit("fake:", 1)[1].split()[0]
         if prompt.startswith("The acceptance check failed"):
-            mode = "count"
+            mode = state("repair") or "count"
         if prompt.startswith("The usage limit"):
             mode = state("later") or "edit"
         if prompt.startswith("The user has approved"):
@@ -408,13 +412,13 @@ for line in sys.stdin:
             finish("interrupted")
     elif calls and ident == "d%d" % calls:
         told(message["result"])
-    elif ident in ("s1", "s2"):
+    elif ident in asked and "method" not in message:
         decision = message.get("result", {}).get("decision", "error")
         note("decision", decision)
         if decision == "accept":
             with open("ran.txt", "a") as f:
                 f.write(wanted + "\n")
-            if mode == "again" and ident == "s1":
-                ask("s2")
+            if mode == "again" and len(asked) == 1:
+                ask()
             else:
                 finish("completed")

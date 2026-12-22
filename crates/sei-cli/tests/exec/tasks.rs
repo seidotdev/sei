@@ -263,8 +263,13 @@ fn gate(dir: &Path, log: &Path, args: &[&str]) -> (i32, Value, String) {
 /// Run a Task whose turn stops to ask, and return the Task and the gate.
 fn stopped(dir: &Path, log: &Path, project: &str, more: &[&str]) -> (String, String) {
     let task = create(dir, project, &["Release fake:ask"]);
+    let gate = stops(dir, log, &task, more);
+    (task, gate)
+}
+
+fn stops(dir: &Path, log: &Path, task: &str, more: &[&str]) -> String {
     wait_for("the last daemon to go", || daemon_gone(dir));
-    let mut all = vec!["tasks", "run", &task];
+    let mut all = vec!["tasks", "run", task];
     all.extend(PASS);
     all.extend(more);
     let out = command(dir, "hang", &all)
@@ -280,7 +285,7 @@ fn stopped(dir: &Path, log: &Path, project: &str, more: &[&str]) -> (String, Str
     assert!(said.contains(&format!("sei gate approve {gate}")), "{said}");
     // Nothing runs while it waits, however long that is.
     assert!(daemon_gone(dir));
-    (task, gate)
+    gate
 }
 
 #[test]
@@ -345,6 +350,26 @@ fn an_approval_is_for_nothing_else_and_a_refusal_ends_the_run_as_a_ci_job_does()
     assert_eq!((code, &done["status"]), (0, &"denied".into()), "{said}");
     assert_eq!(ended(dir, &task), ["failed"]);
     assert_eq!(open(), Value::Array(Vec::new()));
+
+    // Nor for the repair of what it allowed.
+    fs::write(log.with_extension("log.ask"), "touch ran.txt").unwrap();
+    fs::write(log.with_extension("log.repair"), "ask").unwrap();
+    let check = [
+        "--verify",
+        "false",
+        "--repair-attempts",
+        "1",
+        "Release fake:ask",
+    ];
+    let task = create(dir, &project, &check);
+    let first = stops(dir, &log, &task, &[]);
+    assert_eq!(gate(dir, &log, &["approve", &first]).0, 0);
+    wait_for("the repair to ask", || open()[0]["gate_id"].is_string());
+    let ran = fs::read_to_string(repo.join("ran.txt")).unwrap();
+    assert_eq!(ran.lines().count(), 1);
+    let second = open()[0]["gate_id"].as_str().unwrap().to_owned();
+    assert_eq!(gate(dir, &log, &["deny", &second]).0, 0);
+    assert_eq!(ended(dir, &task), ["failed"]);
 
     let task = create(dir, &project, &["Release fake:ask"]);
     wait_for("the last daemon to go", || daemon_gone(dir));
@@ -474,4 +499,66 @@ fn a_resting_run_keeps_its_daemon_until_it_is_over_but_not_in_a_ci_job() {
     assert!(!text(&out.stderr).contains("rests until"));
     assert!(daemon_gone(dir));
     assert_eq!(ended(dir, &task), ["cancelled"]);
+}
+
+#[test]
+fn a_run_waits_for_a_task_it_was_given_since_and_goes_on_once_that_is_accepted() {
+    let (dir, _, project) = space();
+    let dir = dir.path();
+    allow(dir, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.join("turns.log");
+    let say = |args: &[&str]| {
+        let mut all = vec!["tasks"];
+        all.extend(args);
+        let mut run = command(dir, "hang", &all);
+        run.env("FAKE_TURNS_LOG", &log).output().unwrap()
+    };
+    let before = create(dir, &project, &["Before"]);
+    let task = limited(dir, &project, 4);
+    wait_for("the first daemon to go", || daemon_gone(dir));
+    let mut start = vec!["run", &task];
+    start.extend(PASS);
+    let out = say(&start);
+    assert!(text(&out.stderr).contains("rests until"));
+    let out = say(&["update", &task, "--depends-on", &before]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    // Its time comes, and nothing happens. No daemon stays up for that.
+    wait_for("the daemon to go", || daemon_gone(dir));
+    assert_eq!(ended(dir, &task), ["running"]);
+    let out = say(&["board"]);
+    assert!(text(&out.stdout).contains("a Task it depends on is not completed"));
+    let given = sent(&log).len();
+    assert!(say(&["complete", &before]).status.success());
+    wait_for("the run to be completed", || {
+        ended(dir, &task) == ["completed"]
+    });
+    assert_eq!(sent(&log).len(), given + 2);
+
+    // A Goal with one place, and what the user is told about it.
+    let goal = create(dir, &project, &["--kind", "goal", "Ship"]);
+    assert!(say(&["update", &goal, "--max-open", "1"]).status.success());
+    let first = create(dir, &project, &["--goal", &goal, "--draft", "First"]);
+    let more = ["--goal", &goal, "--draft", "--depends-on", &first, "Second"];
+    let second = create(dir, &project, &more);
+    let out = say(&["approve", &second]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("approve and finish that first"));
+    let held = create(dir, &project, &["--goal", &goal, "Open"]);
+    let out = say(&["update", &held, "--depends-on", &first]);
+    assert!(out.status.success());
+    let told = format!("{held} waits for the draft {first}, and Goal {goal} has no place left");
+    assert!(text(&out.stderr).contains(&told), "{}", text(&out.stderr));
+    let out = say(&["goals"]);
+    assert!(text(&out.stdout).contains("1/1 open  2/5 drafts  Ship"));
+    assert!(text(&out.stdout).contains(&told));
+    let out = say(&["update", &goal, "--max-open", "2"]);
+    assert!(text(&out.stderr).is_empty(), "{}", text(&out.stderr));
+    for id in [&first, &held] {
+        let approved = say(&["approve", id]).status.success();
+        assert_eq!(approved, id == &first);
+        assert!(say(&["complete", id]).status.success());
+    }
+    assert!(say(&["cancel", &second]).status.success());
+    let out = say(&["board"]);
+    assert!(text(&out.stdout).contains("task  rejected"));
 }

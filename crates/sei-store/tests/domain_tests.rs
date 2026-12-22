@@ -982,7 +982,7 @@ fn upgrading_the_previous_layout_preserves_history_and_rolls_back_failed_ddl() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            8
+            9
         );
         assert_eq!(
             db.query_row(
@@ -1129,7 +1129,7 @@ fn interim_inline_layout_keeps_the_original_proof_and_requires_its_guard() {
     assert_eq!(proof(), original);
     db.execute_batch(&guard).unwrap();
     let pool = StorePool::open(&space).unwrap();
-    assert_eq!(version(), 8);
+    assert_eq!(version(), 9);
     assert_eq!(submit(&pool, batch()).unwrap(), receipt);
     assert_eq!(proof(), original);
 }
@@ -3720,6 +3720,9 @@ mod purge {
         db.execute("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
             VALUES(?,'hst_01ARZ3NDEKTSV4RRFFQ69G5FAV','owner','phone','ios','key','owner',?,'local_approval','now')",
             (DEVICE, purge_grants(&[source]).to_string())).unwrap();
+        db.execute("INSERT INTO gates(id,agent_id,kind,triggered_by_role,title,payload_json,status,resolution_json,created_at)
+            VALUES('gat_1',?,'permission','owner','t','{\"requests\":[\"PURGE-MARKER\"]}','denied','{\"note\":\"PURGE-MARKER\"}','now')",
+            [source]).unwrap();
         let one = PurgeTarget::Event {
             agent: source.parse().unwrap(),
             event: event(410).id,
@@ -3765,6 +3768,12 @@ mod purge {
             .unwrap(),
             (String::new(), true)
         );
+        let asked: String = db
+            .query_row("SELECT payload_json||resolution_json FROM gates", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!asked.contains("PURGE-MARKER"), "{asked}");
         assert!(hits("test").is_empty());
         // The row itself is gone, not only filtered out at read time.
         let rows: i64 = Connection::open(dir.path().join("space/search.db"))

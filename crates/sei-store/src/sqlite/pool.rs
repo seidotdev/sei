@@ -199,25 +199,9 @@ impl StorePool {
         root: sei_types::id::WorkItemId,
         goal: sei_types::id::WorkItemId,
     ) -> Result<()> {
-        let root = root.to_string();
-        let goal = goal.to_string();
-        self.writer.transaction(None, move |tx| {
-            let mut query=tx.prepare("WITH RECURSIVE tree(id,parent_id) AS (
-                SELECT id,parent_id FROM work_items WHERE id=? AND kind='task' AND parent_id IS NULL AND goal_id IS NULL
-                UNION ALL SELECT w.id,w.parent_id FROM work_items w JOIN tree t ON w.parent_id=t.id)
-                SELECT id,parent_id FROM tree")?;
-            let edges=query.query_map([root], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            drop(query);
-            if edges.is_empty() {return Err(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows));}
-            for (id,parent) in &edges {
-                if parent.is_some() {tx.execute("UPDATE work_items SET parent_id=NULL WHERE id=?",[id])?;}
-            }
-            for (id,_) in &edges {tx.execute("UPDATE work_items SET goal_id=? WHERE id=?", [&goal,id])?;}
-            for (id,parent) in edges {
-                if let Some(parent)=parent {tx.execute("UPDATE work_items SET parent_id=? WHERE id=?",[parent,id])?;}
-            }
-            Ok(())
-        })
+        let (root, goal) = (root.to_string(), goal.to_string());
+        self.writer
+            .transaction(None, move |tx| super::graph::attach(tx, &root, &goal))
     }
 
     /// Report a stream's schema fence. Writers repeat this check inside their transaction.

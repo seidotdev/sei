@@ -244,7 +244,7 @@ fn before(tx: &Transaction<'_>, agent: &str, turn: &str) -> Result<Vec<Row>> {
     let mut query = tx.prepare(&format!(
         "{positions} SELECT e.id,e.segment_id,e.stream_seq,e.batch_end_stream_seq,e.kind,e.payload_json,
            e.subagent_key IS NULL AND e.codec=0 AND NOT ({})
-             AND e.kind NOT IN ('handoff','context.reset','native.confirmed','input.withdrawn','gate.opened','gate.resolved')
+             AND e.kind NOT IN ('handoff','context.reset','native.confirmed','input.withdrawn')
              AND e.id NOT IN (SELECT input_event_id FROM agent_queue_items WHERE agent_id=?1
                AND status IN ('recalled','cancelled') AND input_event_id IS NOT NULL)
              AND {},

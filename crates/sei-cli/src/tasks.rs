@@ -17,6 +17,15 @@ pub enum Tasks {
         /// The Goal it works towards. A part always has the Goal of its parent.
         #[arg(long, value_name = "GOAL")]
         goal: Option<String>,
+        /// A Task that has to be completed first, of any project. Repeat for each.
+        #[arg(long, value_name = "TASK")]
+        depends_on: Vec<String>,
+        /// Only propose it. It takes no place among the open Tasks of its Goal until you approve it.
+        #[arg(long)]
+        draft: bool,
+        /// For a new Goal: let this Task, with its parts and Sessions, work towards it.
+        #[arg(long, value_name = "TASK")]
+        from_task: Option<String>,
         /// What to do, for the model.
         #[arg(long, value_name = "TEXT")]
         objective: Option<String>,
@@ -34,6 +43,36 @@ pub enum Tasks {
         #[arg(long)]
         json: bool,
     },
+    /// List the Goals, with how many Tasks of each are open and which wait for each other.
+    Goals {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change what a Task waits for, or give it a Goal; or how many Tasks a Goal may have.
+    Update {
+        id: String,
+        /// A Task that has to be completed first. Repeat for each.
+        #[arg(long, value_name = "TASK")]
+        depends_on: Vec<String>,
+        /// It no longer waits for this Task. Repeat for each.
+        #[arg(long, value_name = "TASK")]
+        not_depends_on: Vec<String>,
+        /// Let the Task, with its parts and Sessions, work towards this Goal, for good.
+        #[arg(long)]
+        goal: Option<String>,
+        /// For a Goal: how many of its Tasks may be open at once. It is 5 at first.
+        #[arg(long, value_name = "N")]
+        max_open: Option<u32>,
+        /// For a Goal: how many drafts may wait for you at once. It is 5 at first.
+        #[arg(long, value_name = "N")]
+        max_drafts: Option<u32>,
+    },
+    /// Let a draft become an open Task.
+    Approve { task: String },
+    /// Accept what a Task delivered. What waited for it may go on.
+    Complete { task: String },
+    /// Give a Task up. Its history stays.
+    Cancel { task: String },
     /// Run a Task once and wait for it. Every run of a Task uses the same Session.
     ///
     /// Exits 0 only when the run is completed, with its check passed if the Task has one.
@@ -160,6 +199,9 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             kind,
             parent,
             goal,
+            depends_on,
+            draft,
+            from_task,
             objective,
             done_when,
             verify,
@@ -167,6 +209,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
         } => {
             let params = json!({ "project_id": project, "kind": kind, "parent_id": parent,
                 "goal_id": goal, "title": title, "objective": objective, "done_when": done_when,
+                "depends_on": depends_on, "draft": draft, "from_task_id": from_task,
                 "verify": verify.command, "repair_attempts": verify.repair_attempts });
             let sent = send(home, "work_item.create", params, Some(new_key())).await;
             sent.map_err(fail)
@@ -181,6 +224,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             for item in &items {
                 let state = match (&item["lifecycle"], item["runs"].get(0)) {
                     (lifecycle, _) if lifecycle != "open" => lifecycle.as_str().unwrap_or("?"),
+                    _ if item["plan_status"] != "ready" => text(item, "plan_status"),
                     (_, None) => "open",
                     (_, Some(last)) => outcome(last),
                 };
@@ -190,8 +234,53 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                     text(item, "kind"),
                     line(text(item, "title"))
                 );
+                if let Some(why) = item["held_back"].as_str() {
+                    println!("    {why}");
+                }
             }
             Ok(())
+        }
+        Tasks::Goals { json } => {
+            let goals = all(home, "work_item.goals", json!({})).await?;
+            if json {
+                println!("{}", json!(goals));
+                return Ok(());
+            }
+            for goal in &goals {
+                println!(
+                    "{}  {}/{} open  {}/{} drafts  {}",
+                    text(goal, "id"),
+                    goal["open"],
+                    goal["max_open"],
+                    goal["drafts"],
+                    goal["max_drafts"],
+                    line(text(goal, "title"))
+                );
+                blocked(&goal["stuck"], |told| println!("    {told}"));
+            }
+            Ok(())
+        }
+        Tasks::Update {
+            id,
+            depends_on,
+            not_depends_on,
+            goal,
+            max_open,
+            max_drafts,
+        } => {
+            let params = json!({ "work_item_id": id, "depends_on": depends_on,
+                "not_depends_on": not_depends_on, "goal_id": goal, "max_open": max_open,
+                "max_drafts": max_drafts });
+            change(home, "work_item.update", params).await
+        }
+        Tasks::Approve { task } => {
+            change(home, "work_item.approve", json!({ "work_item_id": task })).await
+        }
+        Tasks::Complete { task } => {
+            change(home, "work_item.complete", json!({ "work_item_id": task })).await
+        }
+        Tasks::Cancel { task } => {
+            change(home, "work_item.cancel", json!({ "work_item_id": task })).await
         }
         Tasks::Run {
             task,
@@ -209,6 +298,32 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 "background": no_wait, "interactive": attended() });
             exec(home, "work_item.run_again", params).await
         }
+    }
+}
+
+async fn change(home: &Path, method: &str, params: Value) -> Result<(), (u8, String)> {
+    let done = call(home, method, params, Some(new_key())).await;
+    let done = done.map_err(fail)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&done).unwrap_or_default()
+    );
+    blocked(&done["stuck"], |told| eprintln!("sei: {told}"));
+    Ok(())
+}
+
+/// Tasks that wait for each other, and what somebody can do about it.
+fn blocked(stuck: &Value, mut tell: impl FnMut(String)) {
+    for wait in stuck.as_array().into_iter().flatten() {
+        let waiting: Vec<&str> = (wait["waiting"].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .collect();
+        tell(format!(
+            "nothing can go on by itself: {} waits for the draft {}, and Goal {} has no place left for it; raise its `--max-open`, cancel a Task, or change what waits",
+            waiting.join(", "),
+            text(wait, "first"),
+            text(wait, "goal_id")
+        ));
     }
 }
 

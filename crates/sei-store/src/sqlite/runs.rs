@@ -1,18 +1,19 @@
 //! Tasks, and the runs that carry them out one at a time in the Task's own Session.
 use super::{
-    Result, StoreError, StorePool, branch, dispatch, effects, handoff,
+    Result, StoreError, StorePool, branch, dispatch, effects, graph, handoff,
     project::{NOW, new_id},
     session, steps,
 };
-use rusqlite::{OptionalExtension, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{AgentId, GateId, PhysicalSessionId, WorkItemId, WorkspaceId},
     sanitize::canonical_content_sha256,
     schema::{ActorKind, WorkItemKind},
     store::{
         AttemptView, DelegatedSession, DispatchTask, DueStep, GateAnswer, GateAnswered, GateView,
-        NextStep, RunRequest, RunStarted, RunState, RunView, StepView, StoreCaller, StoreResult,
-        TaskStore, TurnSettlement, WorkItemDraft, WorkItemView,
+        GoalView, MutualWait, NextStep, RunRequest, RunStarted, RunState, RunView, StepView,
+        StoreCaller, StoreResult, TaskStore, TurnSettlement, WorkItemChange, WorkItemDraft,
+        WorkItemView,
     },
 };
 use serde_json::{Value, json};
@@ -27,7 +28,15 @@ fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &WorkItemDraft) -> Re
     let goal = matches!(new.kind, WorkItemKind::Goal);
     if new.idempotency_key.trim().is_empty()
         || new.title.trim().is_empty()
-        || (goal && (new.parent_id.is_some() || new.goal_id.is_some() || new.verify.is_some()))
+        || (goal
+            && (new.parent_id.is_some()
+                || new.goal_id.is_some()
+                || new.verify.is_some()
+                || new.draft
+                || !new.depends_on.is_empty()))
+        || (!goal && new.from_task.is_some())
+        // A part is approved with what it is a part of.
+        || (new.draft && new.parent_id.is_some())
     {
         return Err(StoreError::InvalidEvent);
     }
@@ -71,19 +80,17 @@ fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &WorkItemDraft) -> Re
         goal_id = of;
     }
     if let Some(id) = &goal_id {
-        let open: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM work_items WHERE id=? AND kind='goal' AND lifecycle='open' AND project_id=?)",
-            (id, &project),
-            |r| r.get(0),
-        )?;
-        if !open {
-            return Err(StoreError::CannotRun("this project has no such open Goal"));
+        graph::open_goal(tx, id)?;
+        if new.draft {
+            graph::has_place(tx, id, true)?;
         }
     }
     let id: WorkItemId = new_id("wrk_");
+    // Only a Task that is no part of another takes a place.
+    let stands = !goal && new.parent_id.is_none();
     tx.execute(
-        &format!("INSERT INTO work_items(id,kind,parent_id,goal_id,origin_role,owner_agent_id,project_id,title,objective_md,done_when_md,verifier_json,created_at,updated_at)
-         VALUES(?,?,?,?,'owner',?,?,?,?,?,?,{NOW},{NOW})"),
+        &format!("INSERT INTO work_items(id,kind,parent_id,goal_id,origin_role,owner_agent_id,project_id,title,objective_md,done_when_md,verifier_json,plan_status,created_at,updated_at)
+         VALUES(?,?,?,?,'owner',?,?,?,?,?,?,?,{NOW},{NOW})"),
         rusqlite::params![
             id.to_string(),
             if goal { "goal" } else { "task" },
@@ -95,8 +102,19 @@ fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &WorkItemDraft) -> Re
             new.objective,
             new.done_when,
             new.verify.as_ref().map(Value::to_string),
+            if stands { "draft" } else { "ready" },
         ],
     )?;
+    let own = id.to_string();
+    for on in &new.depends_on {
+        graph::depend(tx, &own, &on.to_string())?;
+    }
+    if stands && !new.draft {
+        graph::approve(tx, &own)?;
+    }
+    if let Some(task) = new.from_task {
+        graph::link(tx, &task.to_string(), &own)?;
+    }
     session::receipt(tx, &caller, &new.idempotency_key, CREATE, &digest, &id)?;
     Ok(id)
 }
@@ -142,11 +160,44 @@ pub(super) enum Check {
     Start,
 }
 
+/// The first of the reasons that holds for the item `w` with its Goal `g`.
+pub(super) fn against(
+    db: &Connection,
+    id: &str,
+    reasons: &[(&str, &'static str)],
+) -> Result<Option<&'static str>> {
+    let mut first = String::new();
+    for (i, (holds, _)) in reasons.iter().enumerate() {
+        first.push_str(&format!(" WHEN {holds} THEN {i}"));
+    }
+    let found: Option<Option<u16>> = db
+        .query_row(
+            &format!("SELECT CASE WHEN 0 THEN 0{first} END FROM work_items w LEFT JOIN work_items g ON g.id=w.goal_id WHERE w.id=?"),
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let found = found.ok_or(StoreError::CannotRun("there is no such Task"))?;
+    Ok(found.map(|i| reasons[usize::from(i)].1))
+}
+
 /// Why the Task may not do this, if so.
 pub(super) fn refused(tx: &Transaction<'_>, task: WorkItemId, check: Check) -> Result<()> {
+    match hinders(tx, &task.to_string(), check)? {
+        Some(why) => Err(StoreError::CannotRun(why)),
+        None => Ok(()),
+    }
+}
+
+pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<&'static str>> {
     use Check::*;
     // The first that holds is why.
-    let against = [
+    let (not_ready, given_up, unmet) = (
+        graph::not_ready("w.id"),
+        graph::given_up("w.id"),
+        graph::unmet("w.id"),
+    );
+    let all: [(Check, &str, &'static str); 13] = [
         (
             Start,
             "w.kind<>'task'",
@@ -182,49 +233,26 @@ pub(super) fn refused(tx: &Transaction<'_>, task: WorkItemId, check: Check) -> R
             "w.estop_at IS NOT NULL OR g.estop_at IS NOT NULL OR (SELECT estop_at FROM space_state WHERE singleton=1) IS NOT NULL",
             "an emergency stop is in force",
         ),
-        (
-            Act,
-            "w.plan_status<>'ready' OR w.blocked_by IS NOT NULL",
-            "the Task is not ready",
-        ),
+        (Act, &not_ready, "the Task is not ready"),
         (
             Start,
             "EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND (q.work_item_id IN (w.id,w.goal_id) OR q.agent_id=w.bound_agent_id))",
             "the Task waits for an answer; see `sei gate list`",
         ),
-        (
-            Act,
-            "EXISTS(SELECT 1 FROM work_item_edges e JOIN work_items d ON d.id=e.depends_on_id WHERE e.task_id=w.id AND d.lifecycle<>'completed')",
-            "a Task it depends on is not completed",
-        ),
+        (Act, &given_up, graph::GIVEN_UP),
+        (Act, &unmet, "a Task it depends on is not completed"),
         (
             Start,
             "EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL)",
             "a run of this Task is under way",
         ),
-        (
-            GoOn,
-            "EXISTS(SELECT 1 FROM effect_receipts f WHERE f.state IN ('pending','sending','unknown') AND (f.work_item_id=w.id OR f.agent_id=w.bound_agent_id))",
-            "it is not known yet what an action towards the outside did",
-        ),
+        (GoOn, effects::UNSETTLED, effects::UNSETTLED_WHY),
     ];
-    let id = task.to_string();
-    for (from, holds, why) in against {
-        if check < from {
-            continue;
-        }
-        let refused: Option<bool> = tx
-            .query_row(
-                &format!("SELECT coalesce({holds},0) FROM work_items w LEFT JOIN work_items g ON g.id=w.goal_id WHERE w.id=?"),
-                [&id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if refused.ok_or(StoreError::CannotRun("there is no such Task"))? {
-            return Err(StoreError::CannotRun(why));
-        }
-    }
-    Ok(())
+    let asked: Vec<_> = (all.iter())
+        .filter(|(from, _, _)| check >= *from)
+        .map(|(_, holds, why)| (*holds, *why))
+        .collect();
+    against(db, id, &asked)
 }
 
 fn runnable(tx: &Transaction<'_>, task: WorkItemId) -> Result<Runnable> {
@@ -571,7 +599,7 @@ fn runs(db: &rusqlite::Connection, task: &str) -> Result<Vec<RunView>> {
 fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<WorkItemView>> {
     let mut query = db.prepare(
         "SELECT id,kind,project_id,parent_id,goal_id,revision,lifecycle,title,objective_md,done_when_md,verifier_json,
-           workspace_id,bound_agent_id FROM work_items WHERE ?1 IS NULL OR id=?1 ORDER BY created_at DESC,id DESC",
+           workspace_id,bound_agent_id,plan_status FROM work_items WHERE ?1 IS NULL OR id=?1 ORDER BY created_at DESC,id DESC",
     )?;
     let rows = query.query_map([only.map(|id| id.to_string())], |r| {
         let text = |i: usize| r.get::<_, Option<String>>(i);
@@ -584,6 +612,9 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             goal_id: r.get(4)?,
             revision: r.get(5)?,
             lifecycle: r.get(6)?,
+            plan_status: r.get(13)?,
+            depends_on: Vec::new(),
+            held_back: None,
             title: r.get(7)?,
             objective: r.get(8)?,
             done_when: r.get(9)?,
@@ -593,9 +624,18 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             runs: Vec::new(),
         })
     })?;
+    let mut needs = db.prepare(
+        "SELECT depends_on_id FROM work_item_edges WHERE task_id=? ORDER BY depends_on_id",
+    )?;
     rows.map(|row| {
         let mut view = row?;
         view.runs = runs(db, &view.id)?;
+        view.depends_on = needs
+            .query_map([&view.id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if view.kind == "task" && view.lifecycle == "open" {
+            view.held_back = graph::held_back(db, &view.id)?.map(str::to_owned);
+        }
         Ok(view)
     })
     .collect()
@@ -616,6 +656,20 @@ impl TaskStore for StorePool {
         blocking::unblock(move || pool.read(|db| views(db, only)))
             .await
             .map_err(Into::into)
+    }
+
+    async fn change_work_item(
+        &self,
+        caller: &StoreCaller,
+        key: &str,
+        id: WorkItemId,
+        change: &WorkItemChange,
+    ) -> StoreResult<Vec<MutualWait>> {
+        self.work_item_changed(caller, key, id, change).await
+    }
+
+    async fn goals(&self) -> StoreResult<Vec<GoalView>> {
+        self.goal_views().await
     }
 
     async fn run_task(

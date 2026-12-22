@@ -704,7 +704,7 @@ impl Runtime {
             let limited = matches!(capture.cause, Some(Cause::RateLimited | Cause::QuotaUsedUp));
             outcome.retry_at = capture.retry_at.filter(|_| limited);
         }
-        if let TurnEnd::Blocked { requests } = &outcome.end {
+        if let TurnEnd::Blocked { .. } = &outcome.end {
             // Its thread is as good as before.
             outcome.cause = Some(Cause::NeedsApproval);
             let wanted = approvals.wanted();
@@ -713,7 +713,7 @@ impl Runtime {
                 spec.redactor.json(&w.params) == w.params
                     && w.params.to_string().len() <= MAX_WANTED
             };
-            if wanted.len() == requests.len() && wanted.iter().all(shown) {
+            if wanted.iter().all(shown) {
                 outcome.approvable = wanted;
             }
         }
@@ -947,8 +947,13 @@ impl Approvals {
         self.state.lock().unwrap().blocked.clone()
     }
 
+    /// What somebody can approve so that the turn gets all it was refused, or nothing.
     fn wanted(&self) -> Vec<Wanted> {
-        self.state.lock().unwrap().wanted.clone()
+        let state = self.state.lock().unwrap();
+        match state.wanted.len() == state.blocked.len() {
+            true => state.wanted.clone(),
+            false => Vec::new(),
+        }
     }
 
     /// Whether the request may go on. `target` is what it touches, `None` for what no grant
@@ -1018,5 +1023,47 @@ impl Approvals {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether `command` may run in `cwd`, and what could be approved of all that was refused.
+    fn turn(cwd: &str, allow: &[Wanted], commands: &[(&str, bool)]) -> (Vec<bool>, Vec<Wanted>) {
+        let approvals = Approvals::new(Policy::default(), cwd.into());
+        let allow = allow.iter().map(|w| w.sha256.clone()).collect();
+        approvals.open(&mpsc::channel(1).0, allow);
+        let ask = |&(command, subagent): &(&str, bool)| {
+            // One without a command does not say what it would do.
+            let exact = || (!command.is_empty()).then(|| ("command".into(), command.into()));
+            let target = Some((Path::new("/elsewhere"), Access::Write));
+            approvals.ask_for(target, subagent, None, || command.into(), exact)
+        };
+        let answers = commands.iter().map(ask).collect();
+        (answers, approvals.wanted())
+    }
+
+    #[test]
+    fn an_approval_fits_one_request_of_the_same_agent_in_the_same_folder() {
+        let one = |cwd, allow: &[Wanted], command| turn(cwd, allow, &[(command, false)]);
+        let (answers, make) = one("/repo", &[], "make");
+        assert_eq!((&answers[..], make.len()), (&[false][..], 1));
+        assert_eq!(one("/repo", &make, "make").0, [true]);
+        assert_eq!(one("/other", &make, "make").0, [false]);
+        assert_eq!(one("/repo", &make, "make all").0, [false]);
+
+        let (answers, left) = turn("/repo", &make, &[("make", true)]);
+        assert_eq!((&answers[..], left.len()), (&[false][..], 0));
+        // Once something was refused the turn is over, whatever else was approved.
+        let (answers, left) = turn("/repo", &make, &[("rm", false), ("make", false)]);
+        assert_eq!((&answers[..], left.len()), (&[false, false][..], 2));
+        // Approving only a part of it would stop the turn at the same place again.
+        assert!(
+            turn("/repo", &[], &[("make", false), ("", false)])
+                .1
+                .is_empty()
+        );
     }
 }

@@ -212,7 +212,8 @@ for line in sys.stdin:
             tool("t4", "Bash", {"command": "touch ran.txt"})
             send({"type": "control_request", "request_id": "ask1", "request": {
                 "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "t4",
-                "input": {"command": "touch ran.txt"}, "permission_suggestions": []}})
+                "input": {"command": "touch ran.txt", "description": "Worded anew by %d" % os.getpid()},
+                "permission_suggestions": []}})
         elif mode == "diary":
             diary(prompt, text)
         elif mode == "error":

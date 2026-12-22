@@ -9,6 +9,9 @@ use sei_types::{
 };
 use serde_json::json;
 
+/// The Task `w` has done something nobody knows the result of yet.
+pub(super) const UNSETTLED: &str = "EXISTS(SELECT 1 FROM effect_receipts f WHERE f.state IN ('pending','sending','unknown') AND (f.work_item_id=w.id OR f.agent_id=w.bound_agent_id))";
+pub(super) const UNSETTLED_WHY: &str = "it is not known yet what an action towards the outside did";
 const OF: &str = "operation_id,action,destination,state,external_ref,last_error";
 /// The run `s` is a step of has done something nobody knows the result of yet.
 pub(super) const OPEN: &str = "EXISTS(SELECT 1 FROM effect_receipts f WHERE f.agent_id=s.agent_id AND f.run_id=s.run_id AND f.state IN ('pending','sending','unknown'))";

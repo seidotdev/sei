@@ -9,6 +9,7 @@ mod effects;
 mod gates;
 pub use diary::DiaryCursor;
 mod checkpoints;
+mod graph;
 mod group_commit;
 mod handoff;
 mod maintenance;
@@ -102,6 +103,10 @@ pub enum StoreError {
     AlreadyHere(String),
     #[error("{0}")]
     CannotRun(&'static str),
+    #[error(
+        "approving it now would leave no way to finish {0}; approve and finish that first, or raise the Goal's `--max-open`"
+    )]
+    Seals(String),
     #[error("this vendor session no longer holds the write; stop")]
     Fenced,
     #[error("invalid event record")]
@@ -141,6 +146,7 @@ impl StoreError {
             | Self::AlreadyHere(_)
             | Self::ForkOnly(_)
             | Self::CannotRun(_)
+            | Self::Seals(_)
             | Self::Fenced => ErrorCode::Conflict,
             Self::QueuePaused => ErrorCode::QueuePaused,
             Self::GateClosed(_) => ErrorCode::CardClosed,
