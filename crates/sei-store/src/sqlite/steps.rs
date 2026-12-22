@@ -305,11 +305,11 @@ fn recover(
         };
         let turn = step.state.turn.clone();
         let goes_on = (turn.as_ref()).is_some_and(|t| adopted.contains(&t.physical_session_id));
-        // One that rests was not cut short, and one whose Worker is gone is settled as lost.
-        if step.phase == "sleeping" || step.phase == "running" && !goes_on {
+        // One whose Worker is gone is settled as lost.
+        if step.phase == "running" && !goes_on {
             continue;
         }
-        // A daemon that left on purpose gave its lease back.
+        // A daemon that left on purpose gave its lease back, and one that rests has none.
         if step.leased || step.phase == "pending" {
             let stored: i64 = match &turn {
                 Some(turn) => tx.query_row(

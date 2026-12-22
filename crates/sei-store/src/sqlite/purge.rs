@@ -3,7 +3,7 @@
 use super::{Result, StoreError, StorePool, authorization, segment};
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
-    id::AgentId,
+    id::{AgentId, EventId},
     sanitize::canonical_content_sha256,
     schema::{GrantTarget, Permission},
     store::{
@@ -250,6 +250,27 @@ pub(super) fn invalidate_bindings(tx: &Transaction<'_>, agents: &[AgentId]) -> R
     Ok(())
 }
 
+/// A run that was given this very text no longer shows it, and cannot be retried.
+fn forget_run(tx: &Transaction<'_>, writer: &str, event: &EventId) -> Result<()> {
+    let text: Option<Option<String>> = tx
+        .query_row(
+            "SELECT CASE codec WHEN 0 THEN payload_json->>'$.text' END FROM timeline_events
+             WHERE id=? AND kind='message.user' AND codec<>254",
+            [event.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(text) = text else { return Ok(()) };
+    // Text that is not at hand could be of any of them.
+    let input =
+        (text.map(|text| canonical_content_sha256(&serde_json::json!(text)))).transpose()?;
+    tx.execute(
+        "UPDATE runs SET definition_snapshot_json='{\"purged\":true}' WHERE agent_id=?1 AND input_sha256=coalesce(?2,input_sha256)",
+        (writer, input),
+    )?;
+    Ok(())
+}
+
 /// Apply a durable manifest. Recovery applies it even if the requesting device is now revoked.
 fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
     match &manifest.scope {
@@ -274,6 +295,7 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
                 if agent != writer.to_string() || uuid != *segment || position != *stream_seq {
                     return Err(StoreError::Reconcile);
                 }
+                forget_run(tx, &agent, event_id)?;
                 let changed = tx.execute(
                     "UPDATE timeline_events SET codec=254,payload_json='{}' WHERE id=? AND codec<>254
                      AND NOT EXISTS(SELECT 1 FROM session_seals WHERE segment_id=? AND ? BETWEEN first_seq AND last_seq AND purged_at IS NULL)",

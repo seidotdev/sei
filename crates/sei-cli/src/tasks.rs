@@ -76,6 +76,19 @@ pub enum Runs {
     },
     /// Show one run: the Task as it was then, its attempts and how it ended.
     Show { run_id: String },
+    /// Try the last run of a Task again if it failed, and wait for it: with the Task, the check
+    /// and the harness as they were then, in the same Session, as the next attempt of that run.
+    ///
+    /// To use the Task as it is now, run it again with `sei tasks run`.
+    Retry {
+        run_id: String,
+        /// Let the harness see this environment variable. Repeat for each.
+        #[arg(long = "pass-env", value_name = "NAME")]
+        pass_env: Vec<String>,
+        /// Return once the attempt is durably accepted. It goes on.
+        #[arg(long)]
+        no_wait: bool,
+    },
 }
 
 pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
@@ -141,6 +154,15 @@ pub async fn runs(home: &Path, action: Runs) -> Result<(), (u8, String)> {
     let (only, wanted) = match &action {
         Runs::List { task, .. } => (task.as_deref(), None),
         Runs::Show { run_id } => (None, Some(run_id)),
+        Runs::Retry {
+            run_id,
+            pass_env,
+            no_wait,
+        } => {
+            let params = json!({ "run_id": run_id, "pass_env": pass_env, "background": no_wait,
+                "interactive": attended() });
+            return exec(home, "run.retry", params).await;
+        }
     };
     let mut found = Vec::new();
     for item in board(home, only).await? {

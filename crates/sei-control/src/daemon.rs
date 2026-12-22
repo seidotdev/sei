@@ -918,7 +918,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
         };
         let streamed = match method.as_str() {
             "daemon.drain" => Some(drain(&mut stream, &shared, id.clone(), &params).await),
-            "session.exec" | "session.resume" | "work_item.run_again" => Some(
+            "session.exec" | "session.resume" | "work_item.run_again" | "run.retry" => Some(
                 exec_turn(
                     &mut stream,
                     &shared,
@@ -993,7 +993,7 @@ fn admit(shared: &Arc<Shared>, method: &str) -> Result<Request, SeiError> {
         Phase::Draining
             if matches!(
                 method,
-                "session.exec" | "session.resume" | "work_item.run_again"
+                "session.exec" | "session.resume" | "work_item.run_again" | "run.retry"
             ) =>
         {
             return Err(error(
@@ -1161,6 +1161,7 @@ async fn exec_turn(
     let accepted = match method {
         "session.resume" => accept_resume(shared, &params, key).await,
         "work_item.run_again" => tasks::accept_run(shared, &params, key).await,
+        "run.retry" => tasks::accept_retry(shared, &params, key).await,
         _ => accept_exec(shared, &params, key).await,
     };
     let (mut result, launch) = match accepted {

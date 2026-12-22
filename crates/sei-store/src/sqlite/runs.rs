@@ -20,6 +20,7 @@ use std::num::NonZeroU64;
 
 const CREATE: &str = "work_item.create";
 const RUN: &str = "work_item.run_again";
+const RETRY: &str = "run.retry";
 
 fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &WorkItemDraft) -> Result<WorkItemId> {
     let caller = session::caller_key(tx, caller)?;
@@ -251,7 +252,53 @@ fn at_rest(tx: &Transaction<'_>, agent: &str, reviewed: bool) -> Result<()> {
     Ok(())
 }
 
+/// Give the Task back the definition that `run` was admitted with, if that run can be retried.
+fn retried(tx: &Transaction<'_>, id: &str, run: &str, task: &mut Runnable) -> Result<()> {
+    type Row = (String, Option<String>, i64, String, String);
+    let (last, outcome, revision, definition, input): Row = tx
+        .query_row(
+            "SELECT id,outcome,task_revision,definition_snapshot_json,input_sha256 FROM runs
+             WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?
+        .ok_or(StoreError::CannotRun("this Task had no run yet"))?;
+    if last != run {
+        return Err(StoreError::CannotRun(
+            "a later run of the Task was started; only the last one can be retried",
+        ));
+    }
+    match outcome.as_deref() {
+        Some("failed") => {}
+        Some("faulted") => {
+            return Err(StoreError::CannotRun(
+                "nobody saw how this run ended; check what it left behind, then run the Task \
+                 again with `--reviewed`",
+            ));
+        }
+        _ => {
+            return Err(StoreError::CannotRun(
+                "only a run that failed can be retried; run the Task again instead",
+            ));
+        }
+    }
+    let frozen: Value = serde_json::from_str(&definition)?;
+    let text = |key: &str| frozen[key].as_str().map(str::to_owned);
+    task.revision = revision;
+    task.title = text("title").unwrap_or_default();
+    task.objective = text("objective");
+    task.done_when = text("done_when");
+    if canonical_content_sha256(&json!(task.prompt()))? != input {
+        return Err(StoreError::CannotRun(
+            "what this run was given was purged; run the Task again instead",
+        ));
+    }
+    Ok(())
+}
+
 fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<RunStarted> {
+    let method = if req.retry.is_some() { RETRY } else { RUN };
     let caller_key = session::caller_key(tx, caller)?;
     if req.idempotency_key.trim().is_empty() {
         return Err(StoreError::InvalidEvent);
@@ -266,8 +313,8 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    if let Some((method, hash, json)) = prior {
-        if method != RUN || hash != digest {
+    if let Some((of, hash, json)) = prior {
+        if of != method || hash != digest {
             return Err(StoreError::KeyConflict);
         }
         let mut original: RunStarted = serde_json::from_str(&json)?;
@@ -279,20 +326,30 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
         )?;
         return Ok(original);
     }
-    let task = runnable(tx, req.task_id)?;
-    if task.revision != req.revision {
+    let mut task = runnable(tx, req.task_id)?;
+    let id = req.task_id.to_string();
+    if let Some(run) = &req.retry {
+        retried(tx, &id, run, &mut task)?;
+    } else if task.revision != req.revision {
         return Err(StoreError::CannotRun(
             "the Task was changed just now; run it again",
         ));
     }
-    let id = req.task_id.to_string();
-    let run_id = format!("run_{}", ulid::Ulid::generate());
+    let run_id = (req.retry.clone()).unwrap_or_else(|| format!("run_{}", ulid::Ulid::generate()));
     let prompt = task.prompt();
     let member = match caller {
         StoreCaller::Host => handoff::LOCAL_OWNER,
         StoreCaller::Device { member_id, .. } => member_id,
     };
     let admit = |agent: &str| {
+        if req.retry.is_some() {
+            // It keeps its trigger, its input and what it spent.
+            tx.execute(
+                "UPDATE runs SET outcome=NULL,ended_at=NULL,attempt_no=attempt_no+1,generation=generation+1 WHERE id=?",
+                [&run_id],
+            )?;
+            return Ok(());
+        }
         let mut definition = task.definition.clone();
         definition["choice"] = json!(req.choice);
         tx.execute(
@@ -346,7 +403,8 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
     let (agent, physical) = (session.session_id, session.physical_session_id);
     tx.execute(
         &format!("INSERT INTO run_attempts(run_id,attempt_no,physical_session_id,execution_host_id,generation,reason,started_at)
-         SELECT ?1,1,id,host_id,1,'first',{NOW} FROM physical_sessions WHERE id=?2"),
+         SELECT r.id,r.attempt_no,p.id,p.host_id,r.generation,CASE r.attempt_no WHEN 1 THEN 'first' ELSE 'retry' END,{NOW}
+         FROM runs r,physical_sessions p WHERE r.id=?1 AND p.id=?2"),
         (&run_id, physical.to_string()),
     )?;
     tx.execute(
@@ -367,7 +425,7 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
     tx.execute(
         "INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json)
          VALUES('run_lifetime',?,?,?,?,'completed',?)",
-        (&caller_key, &req.idempotency_key, RUN, digest, serde_json::to_string(&started)?),
+        (&caller_key, &req.idempotency_key, method, digest, serde_json::to_string(&started)?),
     )?;
     Ok(started)
 }

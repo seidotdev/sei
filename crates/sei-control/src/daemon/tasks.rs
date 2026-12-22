@@ -63,16 +63,50 @@ pub(super) async fn board(shared: &Shared, params: &Value) -> Result<Value, SeiE
     Ok(json!(shared.store.work_items(only).await?))
 }
 
+/// Accept another attempt of a run that failed, with all that it was admitted with.
+pub(super) async fn accept_retry(
+    shared: &Shared,
+    params: &Value,
+    key: Option<String>,
+) -> Result<(Value, Option<Launch>), SeiError> {
+    let id = params["run_id"].as_str().unwrap_or_default();
+    // shortcut: reads every Task, as `sei run show` does, until there is a lookup by run.
+    for mut task in shared.store.work_items(None).await? {
+        let Some(run) = task.runs.iter().position(|run| run.run_id == id) else {
+            continue;
+        };
+        let run = task.runs.swap_remove(run);
+        let (verify, choice) = (&run.definition["verify"], &run.definition["choice"]);
+        task.verify = Some(verify.clone()).filter(|verify| !verify.is_null());
+        let asked = json!({ "harness": choice["provider"], "model": choice["model"],
+            "pass_env": params["pass_env"], "background": params["background"],
+            "interactive": params["interactive"] });
+        return accept(shared, &asked, key, task, Some(run.run_id)).await;
+    }
+    Err(invalid("there is no such run"))
+}
+
 /// Accept one run of a Task, in the Session that every run of it uses.
 pub(super) async fn accept_run(
     shared: &Shared,
     params: &Value,
     key: Option<String>,
 ) -> Result<(Value, Option<Launch>), SeiError> {
-    let key = key.ok_or_else(|| invalid("work_item.run_again needs an idempotency key"))?;
     let task_id = item(params, "work_item_id")?.ok_or_else(|| invalid("a Task ID is required"))?;
     let found = shared.store.work_items(Some(task_id)).await?;
     let task: WorkItemView = (found.into_iter().next()).ok_or_else(|| invalid("no such Task"))?;
+    accept(shared, params, key, task, None).await
+}
+
+async fn accept(
+    shared: &Shared,
+    params: &Value,
+    key: Option<String>,
+    task: WorkItemView,
+    retry: Option<String>,
+) -> Result<(Value, Option<Launch>), SeiError> {
+    let key = key.ok_or_else(|| invalid("a run needs an idempotency key"))?;
+    let task_id: WorkItemId = task.id.parse().map_err(internal)?;
     let project = task.project_id.ok_or_else(|| invalid("no such Task"))?;
     let wanted = (params["workspace_id"].as_str())
         .map(|_| workspace_id(params))
@@ -143,7 +177,7 @@ pub(super) async fn accept_run(
     let request = RunRequest {
         idempotency_key: key,
         request: json!({ "harness": params["harness"], "model": params["model"],
-            "workspace_id": params["workspace_id"], "pass_env": place.requested,
+            "workspace_id": params["workspace_id"], "pass_env": place.requested, "run_id": retry,
             "fresh_context": fresh_context, "reviewed": reviewed }),
         task_id,
         revision: task.revision,
@@ -151,6 +185,7 @@ pub(super) async fn accept_run(
         choice,
         fresh_context,
         reviewed,
+        retry,
         launch: launch(&place, &gate),
     };
     let started = shared.store.run_task(&StoreCaller::Host, &request).await?;

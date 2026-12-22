@@ -1427,6 +1427,9 @@ pub struct RunRequest {
     pub fresh_context: Option<String>,
     /// Somebody checked what a turn left behind whose end nobody saw.
     pub reviewed: bool,
+    /// Try this run again, as it was admitted, instead of starting another one. It is the Task's
+    /// last one and failed; `revision`, `workspace_id` and `fresh_context` do not matter then.
+    pub retry: Option<String>,
     /// What the daemon needs to go on with it after a restart. The store only keeps it.
     pub launch: Value,
 }
@@ -1436,7 +1439,9 @@ pub struct RunStarted {
     pub run_id: String,
     pub task_id: crate::id::WorkItemId,
     pub task_revision: i64,
-    /// What the harness is given, made from the frozen definition.
+    /// What the harness is given, made from the frozen definition. Not in the request's receipt,
+    /// which is kept for good and out of a purge's reach.
+    #[serde(skip)]
     pub prompt: String,
     pub session: DelegatedSession,
 }

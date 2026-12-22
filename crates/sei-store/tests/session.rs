@@ -15,6 +15,47 @@ use sei_types::{
 use serde_json::json;
 use std::path::Path;
 
+fn db(dir: &tempfile::TempDir) -> Connection {
+    Connection::open(dir.path().join("space/sei.db")).unwrap()
+}
+
+/// Purge one event for good, as a device that needs the grant for it.
+fn erase(pool: &StorePool, dir: &tempfile::TempDir, agent: sei_types::id::AgentId, event: EventId) {
+    use sei_store::PurgeStore;
+    use sei_types::store::{PurgeRequest, PurgeTarget};
+    const DEVICE: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    db(dir)
+        .execute(
+            "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+             SELECT ?,id,'owner','d','cli','key','owner','[]','local_approval','now' FROM hosts WHERE true
+             ON CONFLICT(id) DO UPDATE SET scopes_json='[]'",
+            [DEVICE],
+        )
+        .unwrap();
+    let caller = StoreCaller::Device {
+        id: DEVICE.parse().unwrap(),
+        member_id: "owner".into(),
+    };
+    let target = PurgeTarget::Event { agent, event };
+    let denied = block_on(pool.purge_preview(&caller, &target)).unwrap_err();
+    assert_eq!(denied.code, ErrorCode::ScopeForbidden);
+    let grant = json!([{ "permission": "history.purge", "target": { "agent": agent } }]);
+    db(dir)
+        .execute(
+            "UPDATE paired_devices SET scopes_json=?",
+            [grant.to_string()],
+        )
+        .unwrap();
+    let review = block_on(pool.purge_preview(&caller, &target)).unwrap();
+    let request = PurgeRequest {
+        target,
+        idempotency_key: event.to_string(),
+        confirmed_scope_sha256: review.scope_sha256,
+    };
+    block_on(pool.purge(&caller, &request)).unwrap();
+    while !block_on(pool.collect_purges()).unwrap() {}
+}
+
 /// The one project there is, registered on first use.
 fn project(pool: &StorePool) -> sei_types::id::ProjectId {
     block_on(pool.register_project(
@@ -1135,10 +1176,6 @@ mod handover {
         block_on(pool.append_turn(turn.physical_session_id, head, events)).unwrap();
     }
 
-    fn db(dir: &tempfile::TempDir) -> Connection {
-        Connection::open(dir.path().join("space/sei.db")).unwrap()
-    }
-
     fn phases(db: &Connection) -> Vec<String> {
         let sql = "SELECT json_extract(payload_json,'$.handoff.phase') FROM timeline_events WHERE kind='handoff' ORDER BY seq";
         let mut query = db.prepare(sql).unwrap();
@@ -1366,12 +1403,11 @@ mod handover {
 
     mod branch {
         use super::*;
-        use sei_store::{BranchStore, NativeStore, PurgeStore, QueueStore, TimelineStore};
+        use sei_store::{BranchStore, NativeStore, QueueStore, TimelineStore};
         use sei_types::schema::{CheckpointKind, QueueItemStatus};
         use sei_types::store::{
-            ContextReset, Cut, CutPoint, DiaryQuery, DispatchTask, Forked, InputOrigin,
-            PurgeRequest, PurgeTarget, QueueInput, ResetDone, Rewound, SessionFork, SessionImport,
-            SessionRewind, SliceReader,
+            ContextReset, Cut, CutPoint, DiaryQuery, DispatchTask, Forked, InputOrigin, QueueInput,
+            ResetDone, Rewound, SessionFork, SessionImport, SessionRewind, SliceReader,
         };
         type Answer<T> = Result<T, sei_types::error::SeiError>;
 
@@ -1651,40 +1687,7 @@ mod handover {
             rewind(&pool, "k", &cut, CutPoint::At(kept)).unwrap();
             assert!(!shown(&db(&dir), first.session_id).contains(&E1.to_owned()));
 
-            const DEVICE: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
-            db(&dir)
-                .execute(
-                    "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
-                     SELECT ?,id,'owner','d','cli','key','owner','[]','local_approval','now' FROM hosts",
-                    [DEVICE],
-                )
-                .unwrap();
-            let caller = StoreCaller::Device {
-                id: DEVICE.parse().unwrap(),
-                member_id: "owner".into(),
-            };
-            let target = PurgeTarget::Event {
-                agent: first.session_id,
-                event: E1.parse().unwrap(),
-            };
-            let denied = block_on(pool.purge_preview(&caller, &target)).unwrap_err();
-            assert_eq!(denied.code, ErrorCode::ScopeForbidden);
-            let grant =
-                json!([{ "permission": "history.purge", "target": { "agent": first.session_id } }]);
-            db(&dir)
-                .execute(
-                    "UPDATE paired_devices SET scopes_json=?",
-                    [grant.to_string()],
-                )
-                .unwrap();
-            let review = block_on(pool.purge_preview(&caller, &target)).unwrap();
-            let request = PurgeRequest {
-                target,
-                idempotency_key: "p".into(),
-                confirmed_scope_sha256: review.scope_sha256,
-            };
-            block_on(pool.purge(&caller, &request)).unwrap();
-            while !block_on(pool.collect_purges()).unwrap() {}
+            erase(&pool, &dir, first.session_id, E1.parse().unwrap());
 
             let cut = look(&pool, &first, CutPoint::Undo).unwrap();
             rewind(&pool, "u", &cut, CutPoint::Undo).unwrap();
@@ -2400,6 +2403,7 @@ mod handover {
                 }),
                 fresh_context: None,
                 reviewed: false,
+                retry: None,
                 launch: json!({ "place": "here" }),
             }
         }
@@ -2799,6 +2803,188 @@ mod handover {
         }
 
         #[test]
+        fn a_run_that_failed_is_tried_again_as_it_was_until_a_later_one_starts() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, task, first) = started(&dir.path().join("space"));
+            let db = db(&dir);
+            db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let retry = |key: &str, run: &str| RunRequest {
+                request: json!({ "run_id": run }),
+                retry: Some(run.into()),
+                ..request(task, key, None)
+            };
+            let one = retry("r1", &first.run_id);
+            assert!(why(run(&pool, &one)).contains("under way"));
+            finish(&pool, &first.session, settled(Outcome::Failed, 1), None).unwrap();
+
+            // The Task goes on changing; the run does not.
+            db.execute("UPDATE work_items SET title='Tidy more',revision=2", [])
+                .unwrap();
+            let again = run(&pool, &one).unwrap();
+            assert_eq!(
+                (&again.run_id, &again.prompt, again.task_revision),
+                (&first.run_id, &first.prompt, 1)
+            );
+            assert_eq!(again.session.session_id, first.session.session_id);
+            assert_eq!(again.session.resume_thread_id.as_deref(), Some("t1"));
+            // Asked twice, or long after, it is the same attempt.
+            db.execute(
+                "UPDATE rpc_idempotency_receipts SET expires_at='2020-01-01' WHERE expires_at IS NOT NULL AND method<>'project.register'",
+                [],
+            )
+            .unwrap();
+            assert!(!run(&pool, &one).unwrap().session.fresh);
+            let as_new = RunRequest {
+                retry: None,
+                ..one.clone()
+            };
+            let clash = run(&pool, &as_new).unwrap_err();
+            assert_eq!(clash.code, ErrorCode::ConflictIdempotency);
+            assert!(why(run(&pool, &retry("r2", &first.run_id))).contains("under way"));
+            take(&pool, &again.session).unwrap();
+            end(&pool, &again.session, Outcome::Failed, "t1");
+            let view = of(&pool, &first.run_id);
+            let tries: Vec<_> = (view.attempts.iter())
+                .map(|a| (a.attempt_no, a.reason.as_str(), a.ended_at.is_some()))
+                .collect();
+            assert_eq!(tries, [(1, "first", true), (2, "retry", true)]);
+            assert_eq!(
+                (view.task_revision, &view.definition["title"]),
+                (1, &json!("Tidy up"))
+            );
+            assert_eq!(
+                steps(&pool, &first),
+                [step("1/turn", "failed", 0), step("2/turn", "failed", 0)]
+            );
+
+            // All that holds a new run up holds this up too, and leaves nothing behind.
+            db.execute(
+                "INSERT INTO effect_receipts(id,operation_id,work_item_id,action,destination,request_sha256,payload_json,state,created_at,updated_at)
+                 VALUES('eff_1','o',?,'send','x',?,'{}','sent','now','now')",
+                (task.to_string(), "0".repeat(64)),
+            )
+            .unwrap();
+            let before = create(&pool, draft(&pool, "before")).unwrap();
+            db.execute(
+                "INSERT INTO work_item_edges(task_id,depends_on_id,created_at) VALUES(?,?,'now')",
+                (task.to_string(), before.to_string()),
+            )
+            .unwrap();
+            let third = retry("r3", &first.run_id);
+            assert!(why(run(&pool, &third)).contains("depends on"));
+            db.execute("DELETE FROM work_item_edges", []).unwrap();
+            for (set, unset, says) in [
+                (
+                    "work_items SET held_by_member_id='somebody'",
+                    "work_items SET held_by_member_id=NULL",
+                    "took this Task over",
+                ),
+                (
+                    "effect_receipts SET state='unknown'",
+                    "effect_receipts SET state='sent'",
+                    "outside",
+                ),
+            ] {
+                db.execute(&format!("UPDATE {set}"), []).unwrap();
+                assert!(why(run(&pool, &third)).contains(says), "{says}");
+                db.execute(&format!("UPDATE {unset}"), []).unwrap();
+            }
+            assert_eq!(closed(&pool, &first).as_deref(), Some("failed"));
+            assert_eq!(of(&pool, &first.run_id).attempts.len(), 2);
+
+            // A later run closes it for good, whatever became of that one.
+            let revised = |key: &str| RunRequest {
+                revision: 2,
+                ..request(task, key, None)
+            };
+            let later = run(&pool, &revised("two")).unwrap();
+            assert!(later.prompt.starts_with("Tidy more"));
+            end(&pool, &later.session, Outcome::Failed, "t1");
+            assert!(why(run(&pool, &third)).contains("a later run"));
+            let last = run(&pool, &retry("r4", &later.run_id)).unwrap();
+            assert_eq!(last.prompt, later.prompt);
+            end(&pool, &last.session, Outcome::Succeeded, "t1");
+            assert_eq!(closed(&pool, &later).as_deref(), Some("completed"));
+            let done = retry("r5", &later.run_id);
+            assert!(why(run(&pool, &done)).contains("only a run that failed"));
+            let lost = run(&pool, &revised("three")).unwrap();
+            take(&pool, &lost.session).unwrap();
+            block_on(pool.reconcile_sessions(&[])).unwrap();
+            assert!(why(run(&pool, &retry("r6", &lost.run_id))).contains("nobody saw"));
+        }
+
+        #[test]
+        fn a_run_that_rests_does_not_go_on_where_the_space_moved_to() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, task, first) = started(&dir.path().join("space"));
+            take(&pool, &first.session).unwrap();
+            let rest = Some(next("go on", Some("2000-01-01T00:00:00Z")));
+            finish(&pool, &first.session, settled(Outcome::Failed, 1), rest).unwrap();
+            assert_eq!(closed(&pool, &first), None);
+            pool.take_over().unwrap();
+            assert_eq!(closed(&pool, &first).as_deref(), Some("failed"));
+            assert!(block_on(pool.due_steps(false)).unwrap().is_empty());
+            // Its Owner can go on with it there, in a thread of that host.
+            let retry = |key: &str| RunRequest {
+                retry: Some(first.run_id.clone()),
+                ..request(task, key, None)
+            };
+            let again = run(&pool, &retry("r")).unwrap();
+            assert_eq!(again.run_id, first.run_id);
+            assert_eq!(again.session.resume_thread_id, None);
+            // Split up since, it only groups its parts.
+            end(&pool, &again.session, Outcome::Failed, "t2");
+            let part = WorkItemDraft {
+                parent_id: Some(task),
+                ..draft(&pool, "part")
+            };
+            create(&pool, part).unwrap();
+            assert!(why(run(&pool, &retry("s"))).contains("split up"));
+        }
+
+        #[test]
+        fn a_run_whose_input_was_purged_is_not_tried_again_and_no_copy_of_it_is_left() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, task, first) = started(&dir.path().join("space"));
+            let db = db(&dir);
+            db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            end(&pool, &first.session, Outcome::Failed, "t1");
+            // The Task itself is somebody's to change, and is not history.
+            db.execute(
+                "UPDATE work_items SET title='New',objective_md='Other',revision=2",
+                [],
+            )
+            .unwrap();
+            let second = RunRequest {
+                revision: 2,
+                ..request(task, "two", None)
+            };
+            let second = run(&pool, &second).unwrap();
+            end(&pool, &second.session, Outcome::Failed, "t1");
+            let copies = |text: &str| -> i64 {
+                db.query_row(
+                    "SELECT (SELECT count(*) FROM runs WHERE instr(definition_snapshot_json,?1))
+                       +(SELECT count(*) FROM rpc_idempotency_receipts WHERE instr(coalesce(response_json,''),?1))
+                       +(SELECT count(*) FROM run_steps WHERE instr(coalesce(state_json,'')||coalesce(result_json,''),?1))",
+                    [text],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            assert_eq!((copies("dead code"), copies("Other")), (1, 1));
+            let agent = first.session.session_id;
+            erase(&pool, &dir, agent, first.session.prompt_event_id.unwrap());
+            assert_eq!((copies("dead code"), copies("Other")), (0, 1));
+            erase(&pool, &dir, agent, second.session.prompt_event_id.unwrap());
+            assert_eq!(copies("Other"), 0);
+            let retry = RunRequest {
+                retry: Some(second.run_id.clone()),
+                ..request(task, "r", None)
+            };
+            assert!(why(run(&pool, &retry)).contains("purged"));
+        }
+
+        #[test]
         fn a_run_is_only_completed_when_its_check_passed() {
             let verified = |outcome| VerificationFact {
                 candidate_revision: "c".into(),
@@ -2879,6 +3065,10 @@ mod handover {
             // It is taken once, and its prompt is not kept for a second time.
             let again = take(&pool, &turn).unwrap_err();
             assert_eq!(again.code, ErrorCode::Conflict);
+            let kept: String = db(&dir)
+                .query_row("SELECT state_json FROM run_steps", [], |r| r.get(0))
+                .unwrap();
+            assert!(!kept.contains("Remove dead code"), "{kept}");
             assert!(block_on(pool.open_step(session)).is_err());
             assert!(left(&pool).is_empty());
 
@@ -3097,7 +3287,7 @@ mod handover {
             // One that kills each daemon before it is even sent, and one that only rests.
             let dir = tempfile::tempdir().unwrap();
             let space = dir.path().join("space");
-            let (mut pool, _, run) = started(&space);
+            let (mut pool, task, run) = started(&space);
             take(&pool, &run.session).unwrap();
             let rest = Some(next("go on", Some("2999-01-01T00:00:00Z")));
             finish(&pool, &run.session, settled(Outcome::Failed, 1), rest).unwrap();
@@ -3123,6 +3313,13 @@ mod handover {
             assert_eq!(broken, 0);
             assert_eq!(closed(&pool, &run).as_deref(), Some("faulted"));
             assert_eq!(why(&pool, &run).as_deref(), Some("restart_limit"));
+            // It was given up, which is not a failure to simply try again.
+            let again = RunRequest {
+                retry: Some(run.run_id.clone()),
+                ..request(task, "again", None)
+            };
+            let refused = super::runs::run(&pool, &again).unwrap_err();
+            assert!(refused.message.contains("nobody saw how this run ended"));
         }
 
         #[test]

@@ -186,6 +186,65 @@ fn a_task_has_one_run_at_a_time_and_one_nobody_saw_end_is_looked_at_first() {
     assert_eq!(sent(&log).len(), given);
 }
 
+#[test]
+fn a_failed_run_is_tried_again_in_place_and_a_new_run_is_another_one() {
+    let (dir, project, log, _up) = ready();
+    let dir = dir.path();
+    let check = ["--verify", "test $(cat answer.txt) = 3", "Count fake:count"];
+    let task = create(dir, &project, &check);
+    let retry = |run_id: &str| {
+        let mut all = vec!["run", "retry", run_id];
+        all.extend(PASS);
+        let out = sei(dir, "hang", &all);
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        (out.status.code().unwrap(), result, text(&out.stderr))
+    };
+    let (code, first, said) = run(dir, &task, &[]);
+    assert_eq!(code, 1, "{said}");
+    let id = first["run"]["run_id"].as_str().unwrap();
+    let (code, again, said) = retry(id);
+    assert_eq!(code, 1, "{said}");
+    assert_eq!(again["run"]["run_id"], id, "{again}");
+    assert_eq!(
+        again["session"]["session_id"],
+        first["session"]["session_id"]
+    );
+    let (code, again, said) = retry(id);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(again["run"]["outcome"], "completed", "{again}");
+    let tried = shown(dir, &task);
+    assert_eq!(tried["run_id"], id);
+    let tries: Vec<_> = (tried["attempts"].as_array().unwrap().iter())
+        .map(|a| {
+            (
+                a["attempt_no"].as_i64().unwrap(),
+                a["reason"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(tries, [(1, "first"), (2, "retry"), (3, "retry")]);
+    assert_eq!(
+        sent(&log)
+            .iter()
+            .filter(|s| s.starts_with("prompt:"))
+            .count(),
+        3
+    );
+
+    let (code, _, said) = retry(id);
+    assert_eq!(code, 1);
+    assert!(said.contains("run the Task again"), "{said}");
+    let (code, later, _) = run(dir, &task, &[]);
+    assert_eq!(code, 1);
+    assert_ne!(later["run"]["run_id"], id);
+    assert_eq!(ended(dir, &task), ["failed", "completed"]);
+    let (code, _, said) = retry(id);
+    assert_eq!(code, 1);
+    assert!(said.contains("a later run"), "{said}");
+    let (code, _, said) = retry("run_nothing");
+    assert_eq!(code, 2, "{said}");
+}
+
 /// A Task whose first turn stops at a limit of the account that is over in so many seconds.
 fn limited(dir: &Path, project: &str, seconds: u32) -> String {
     let limit = serde_json::json!({ "message": "You've hit your usage limit.",
