@@ -136,12 +136,18 @@ pub(super) async fn alone(
         Ok(_) => Value::Null,
         Err(e) => return Some(Err(internal(e))),
     };
-    if let Some(opened) = opened.filter(|_| report["not_sent"].is_null()) {
+    if let Some(mut opened) = opened.filter(|_| report["not_sent"].is_null()) {
         let usage: Usage = serde_json::from_value(report["usage"].clone()).unwrap_or_default();
         let model = report["model"].as_str().map(str::to_owned);
-        let model = model.or(asked.choice.model);
-        let kept =
-            (view.store).record_aside(about, asked.counts_for, provider, model, opened, usage);
+        opened.model = model.or(asked.choice.model).or(opened.model);
+        let kept = (view.store).record_aside(
+            about,
+            asked.counts_for,
+            asked.purpose,
+            provider,
+            opened,
+            usage,
+        );
         if let Err(e) = kept.await {
             eprintln!("sei: what a question used was not recorded: {}", e.message);
         }
@@ -165,6 +171,8 @@ pub(super) async fn alone(
 pub(super) struct Asked {
     /// The Bot or Session that it is about.
     pub about: AgentId,
+    /// What the ledger calls it.
+    pub purpose: &'static str,
     /// The Task whose budget it counts against.
     pub counts_for: Option<sei_types::id::WorkItemId>,
     pub choice: Choice,
@@ -263,6 +271,7 @@ async fn prepared(view: &View, params: &Value) -> Result<Asked, SeiError> {
     let (cwd, limits) = room(view)?;
     Ok(Asked {
         about,
+        purpose: "question",
         counts_for: None,
         choice,
         program,

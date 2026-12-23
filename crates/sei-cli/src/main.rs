@@ -17,6 +17,7 @@ mod request;
 mod results;
 mod tasks;
 mod terminal;
+mod trace;
 mod worker;
 use clap::{Parser, Subcommand};
 use sei_link::local::{self, Connection, LinkError};
@@ -257,9 +258,33 @@ enum Command_ {
         #[command(subcommand)]
         action: Session,
     },
+    /// Show where the time and the tokens of the newest runs and turns went, step by step.
+    Trace {
+        /// A run or Task by ID, or a Session or Bot by ID or name.
+        #[arg(value_name = "TASK|RUN|SESSION")]
+        of: String,
+        /// How many runs, or turns that belong to none.
+        #[arg(long, default_value_t = 1)]
+        limit: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Turn finished work into examples for evaluating or training a model.
+    Corpus {
+        #[command(subcommand)]
+        action: trace::Corpus,
+    },
+    /// Look into what Sei itself did.
+    Debug {
+        #[command(subcommand)]
+        action: trace::Debug,
+    },
     /// Show what turns used, by harness and model: tokens, cost and speed. What a harness did not
     /// report is shown as unknown, never as zero.
     Usage {
+        /// Sum it up by day, by Goal, or by what it was for instead.
+        #[arg(long, value_parser = ["model", "day", "goal", "purpose"], default_value = "model")]
+        by: String,
         /// Only this Session, by full ID or exact name.
         #[arg(long, value_name = "SESSION")]
         agent: Option<String>,
@@ -990,12 +1015,24 @@ fn main() -> ExitCode {
             Command_::Run { action } => return tasks::runs(&home, action).await,
             Command_::Gate { action } => return tasks::gates(&home, action).await,
             Command_::Agents { json, copied } => return agents(&home, json, copied).await,
+            Command_::Trace { of, limit, json } => {
+                let params = json!({ "of": of, "limit": limit });
+                let found = (call(&home, "trace.inspect", params, None).await).map_err(fail)?;
+                match json {
+                    true => println!("{found}"),
+                    false => trace::show(&found),
+                }
+                return Ok(());
+            }
+            Command_::Corpus { action } => return trace::corpus(&home, action).await,
+            Command_::Debug { action } => return trace::debug(&home, action).await,
             Command_::Usage {
+                by,
                 agent,
                 provider,
                 json,
             } => {
-                let params = json!({ "target": agent, "provider": provider });
+                let params = json!({ "target": agent, "provider": provider, "by": by });
                 let found = (call(&home, "usage.get", params, None).await).map_err(fail)?;
                 if json {
                     println!("{found}");
@@ -1872,11 +1909,14 @@ async fn rewind(
 fn usage_line(used: &serde_json::Value) -> String {
     let n = |key: &str| used[key].as_i64().unwrap_or_default();
     let turns = n("turns");
-    let mut line = format!(
-        "{}  {}  turns {turns}",
-        line(used["provider"].as_str().unwrap_or_default()),
-        line(used["model"].as_str().unwrap_or_default()),
-    );
+    let text = |key: &str| line(used[key].as_str().unwrap_or_default());
+    let of = match used["group"].as_str() {
+        None => format!("{}  {}", text("provider"), text("model")),
+        Some("") => "no Goal".to_owned(),
+        Some(of) if used["title"].is_null() => line(of),
+        Some(of) => format!("{}  {}", line(of), text("title")),
+    };
+    let mut line = format!("{of}  turns {turns}");
     if n("without_tokens") == turns {
         line.push_str("  tokens unknown");
     } else {

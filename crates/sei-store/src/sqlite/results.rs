@@ -25,7 +25,7 @@ const PAGE: usize = 10;
 /// Whether a project's agents may read what is shared in it, in the project's `meta_json`.
 const READ: &str = "coalesce(p.meta_json->>'$.read_results',0)=1";
 /// `w` or something above it was made of what somebody outside wrote.
-const OUTSIDE: &str = "EXISTS(WITH RECURSIVE up(id) AS (SELECT w.id
+pub(super) const OUTSIDE: &str = "EXISTS(WITH RECURSIVE up(id) AS (SELECT w.id
       UNION SELECT x.parent_id FROM up JOIN work_items x ON x.id=up.id WHERE x.parent_id IS NOT NULL)
     SELECT 1 FROM up JOIN work_items x ON x.id=up.id WHERE x.origin_role<>'owner')";
 /// `w` and all that it is a part of or for are shared, and so is its project `p`.

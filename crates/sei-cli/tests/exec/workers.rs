@@ -611,7 +611,7 @@ fn a_machine_is_set_up_over_ssh_and_needs_no_ssh_afterwards() {
     };
     let told = || fs::read_to_string(there.join("told")).unwrap_or_default();
     // An option of ssh is no machine.
-    assert!(!set_up(&["-oProxyCommand=true"]).0);
+    assert!(!set_up(&["--", "-oProxyCommand=true"]).0);
     assert_eq!(told(), "");
     // Nor is any file a release.
     let other = home.join("other");

@@ -1377,6 +1377,28 @@ mod handover {
     }
 
     #[test]
+    fn a_thread_that_is_on_another_machine_is_not_returned_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, first) = open(&dir.path().join("space"));
+        given(&pool, &first, true);
+        end(&pool, &first, Outcome::Succeeded, "t1");
+        let away = resume(&pool, &first, "claude", "two").unwrap();
+        given(&pool, &away, false);
+        end(&pool, &away, Outcome::Succeeded, "c1");
+        // The Session was moved here meanwhile.
+        db(&dir)
+            .execute_batch(&format!(
+                "INSERT INTO hosts(id,name,kind,created_at) VALUES('hst_01KD0000000000000000000001','far','remote_daemon','now');
+                 UPDATE physical_sessions SET host_id='hst_01KD0000000000000000000001' WHERE id='{}';",
+                first.physical_session_id
+            ))
+            .unwrap();
+        let back = resume(&pool, &first, "codex", "three").unwrap();
+        assert_eq!(back.resume_thread_id, None);
+        assert_eq!(texts(&given(&pool, &back, true)).last(), Some(&"two"));
+    }
+
+    #[test]
     fn a_thread_that_knows_more_than_the_session_shows_is_not_returned_to() {
         // A turn cut short left no evidence of what the thread knows, but it does know its input.
         for first_ended in [Outcome::Succeeded, Outcome::Cancelled] {
@@ -2610,6 +2632,159 @@ mod handover {
             let broken = block_on(pool.recover_steps(name, &adopted)).unwrap();
             block_on(pool.reconcile_sessions(&adopted)).unwrap();
             (pool, broken.len())
+        }
+
+        #[test]
+        fn a_trace_says_where_time_and_tokens_went_and_counts_nothing_twice() {
+            use sei_store::TraceStore;
+            use sei_types::store::{Calls, Opened, UsageBy, UsageQuery};
+            let dir = tempfile::tempdir().unwrap();
+            let space = dir.path().join("space");
+            let (pool, task, first) = started(&space);
+            take(&pool, &first.session).unwrap();
+            let used = |calls| Usage {
+                input_tokens: Some(100),
+                cached_tokens: Some(40),
+                output_tokens: Some(10),
+                cost_microusd: Some(700),
+                model_ms: Some(900),
+                calls,
+                ..Usage::default()
+            };
+            let calls = Calls {
+                count: 3,
+                failed: 1,
+                waited_ms: 250,
+            };
+            let mut end = settled(Outcome::Failed, 10);
+            end.usage = Some(used(Some(calls)));
+            finish(&pool, &first.session, end, Some(now("repair"))).unwrap();
+            let (second, _) = block_on(pool.open_step(first.session.session_id)).unwrap();
+            take(&pool, &second).unwrap();
+            let mut end = settled(Outcome::Succeeded, 10);
+            end.usage = Some(used(None));
+            finish(&pool, &second, end, None).unwrap();
+            let opened = Opened {
+                resumed: false,
+                account_ref: None,
+                model: Some("small".into()),
+                injects: true,
+                subscription: false,
+                rollover: false,
+            };
+            block_on(pool.record_aside(
+                first.session.session_id,
+                Some(task),
+                "review",
+                "codex".into(),
+                opened,
+                used(None),
+            ))
+            .unwrap();
+            let all = |pool: &StorePool, of: &str| block_on(pool.traces(of, 5)).unwrap();
+            let traces = all(&pool, &task.to_string());
+            let [trace] = &traces[..] else {
+                panic!("one run: {traces:#?}");
+            };
+            let of = |kind: &str| -> Vec<_> {
+                trace
+                    .spans
+                    .iter()
+                    .filter(|span| span.kind == kind)
+                    .collect()
+            };
+            let [run] = of("run")[..] else {
+                panic!("one run")
+            };
+            assert_eq!(run.outcome.as_deref(), Some("completed"));
+            let turns = of("turn");
+            let outcomes: Vec<_> = turns.iter().map(|t| t.outcome.as_deref()).collect();
+            assert_eq!(outcomes, [Some("failed"), Some("succeeded")]);
+            assert!(
+                turns
+                    .iter()
+                    .all(|t| t.parent_id.as_ref() == Some(&run.span_id))
+            );
+            let model = of("model")[0];
+            assert_eq!(model.parent_id.as_ref(), Some(&turns[0].span_id));
+            assert_eq!(model.end_ms.unwrap() - model.start_ms, 900);
+            // Only what went through Sei was counted there.
+            let [proxy] = of("proxy")[..] else {
+                panic!("one of two")
+            };
+            assert_eq!(proxy.calls, Some([3, 1]));
+            assert_eq!(proxy.end_ms.unwrap() - proxy.start_ms, 250);
+            assert_eq!(of("review").len(), 1);
+            let spent = trace
+                .spans
+                .iter()
+                .filter_map(|s| s.used.as_ref()?.input_tokens);
+            assert_eq!(spent.sum::<i64>(), 300);
+            // The run by itself, the Session, and all of it after a restart.
+            assert_eq!(all(&pool, &first.run_id), traces);
+            assert_eq!(all(&pool, &first.session.session_id.to_string()), traces);
+            let sent = block_on(pool.spent_after(0, 50)).unwrap();
+            let mine: Vec<_> = (sent.iter())
+                .filter(|(_, t)| t.session_id == trace.session_id)
+                .collect();
+            assert_eq!(mine.len(), 3);
+            let known = |id: &str| trace.spans.iter().any(|span| span.span_id == id);
+            assert!(mine.iter().all(|(_, t)| t.spans[0].kind == "review"
+                || known(&t.spans[0].span_id) && t.trace_id == trace.trace_id));
+            let after = block_on(pool.spent_after(mine[0].0, 50)).unwrap();
+            assert_eq!(
+                after.len(),
+                sent.iter().filter(|(n, _)| *n > mine[0].0).count()
+            );
+            assert!(block_on(pool.traces("run_nothing", 1)).is_err());
+            drop(pool);
+            let pool = StorePool::open(&space).unwrap();
+            assert_eq!(all(&pool, &task.to_string()), traces);
+            // The same figures, summed up in each way.
+            let by = |by, zone: &str| {
+                block_on(pool.usage(UsageQuery {
+                    agent: Some(first.session.session_id),
+                    by,
+                    zone: zone.into(),
+                    ..UsageQuery::default()
+                }))
+                .unwrap()
+            };
+            for how in [
+                UsageBy::Model,
+                UsageBy::Day,
+                UsageBy::Goal,
+                UsageBy::Purpose,
+            ] {
+                let all = by(how, "UTC");
+                let sum = |of: fn(&sei_types::store::UsageTotal) -> i64| all.iter().map(of).sum();
+                let (turns, input, cost): (i64, i64, i64) = (
+                    sum(|t| t.turns),
+                    sum(|t| t.input_tokens),
+                    sum(|t| t.cost_microusd.unwrap()),
+                );
+                assert_eq!((turns, input, cost), (3, 300, 2100), "{how:?}");
+            }
+            let purposes: Vec<_> = by(UsageBy::Purpose, "UTC")
+                .into_iter()
+                .map(|t| (t.group.unwrap(), t.turns))
+                .collect();
+            assert_eq!(purposes, [("review".to_owned(), 1), ("turn".to_owned(), 2)]);
+            assert_eq!(by(UsageBy::Goal, "UTC")[0].group.as_deref(), Some(""));
+            // A day is one of the zone that is asked for.
+            let db = Connection::open(space.join("sei.db")).unwrap();
+            let at = "UPDATE usage_attempts SET occurred_at=? WHERE purpose=?";
+            db.execute(at, ["2026-03-01T04:50:00.000Z", "turn"])
+                .unwrap();
+            db.execute(at, ["2026-03-01T05:05:00.000Z", "review"])
+                .unwrap();
+            let days = |zone: &str| -> Vec<_> {
+                let all = by(UsageBy::Day, zone).into_iter();
+                all.map(|t| (t.group.unwrap(), t.turns)).collect()
+            };
+            assert_eq!(days("UTC"), [("2026-03-01".to_owned(), 3)]);
+            let two = [("2026-03-01".to_owned(), 1), ("2026-02-28".to_owned(), 2)];
+            assert_eq!(days("America/New_York"), two);
         }
 
         fn why(answer: Answer<RunStarted>) -> String {
@@ -5454,6 +5629,71 @@ mod handover {
                 assert!(gone.to_string().contains("sealed"), "{gone}");
             }
 
+            #[test]
+            fn a_replay_is_the_same_once_archived_and_notices_what_was_changed_or_purged() {
+                use sei_store::ReplayStore;
+                use sei_types::trace::Verdict::*;
+                let dir = tempfile::tempdir().unwrap();
+                let (pool, _, first) = finished(&dir.path().join("space"));
+                let id = first.session.session_id;
+                let replay = || block_on(pool.replay(id)).unwrap();
+                let hot = replay();
+                assert_eq!((hot.verdict, &hot.faults), (Same, &vec![]));
+                let [turn] = &hot.turns[..] else {
+                    panic!("one turn: {:?}", hot.turns);
+                };
+                assert_eq!(turn.outcome, Some(Outcome::Succeeded));
+                let ran = Some(["completed".to_owned(), "completed".to_owned()]);
+                assert_eq!(turn.run, ran);
+                // The record of the run says something else than its history.
+                let db = db(&dir);
+                let record = |outcome: &str| {
+                    db.execute("UPDATE runs SET outcome=?", [outcome]).unwrap();
+                };
+                record("failed");
+                assert_eq!(replay().verdict, Different);
+                record("completed");
+                // Somebody wrote into the history, or took an event out.
+                let guard = "SELECT group_concat(sql,';') FROM sqlite_schema WHERE type='trigger' AND tbl_name='timeline_events'";
+                let guard: String = db.query_row(guard, [], |r| r.get(0)).unwrap();
+                db.execute_batch("DROP TRIGGER trg_timeline_events_no_update")
+                    .unwrap();
+                let edit = |from: &str, to: &str| {
+                    let sql = "UPDATE timeline_events SET payload_json=replace(payload_json,?,?) WHERE id=?";
+                    assert_eq!(db.execute(sql, [from, to, E1]).unwrap(), 1);
+                };
+                edit("one", "uno");
+                let seen = replay();
+                assert_eq!((seen.verdict, seen.faults.len()), (Different, 1));
+                edit("uno", "one");
+                let moved = |by: &str| {
+                    let sql = format!(
+                        "UPDATE timeline_events SET stream_seq=stream_seq{by},batch_end_stream_seq=batch_end_stream_seq{by} WHERE id=?"
+                    );
+                    assert_eq!(db.execute(&sql, [E2]).unwrap(), 1);
+                };
+                moved("+100");
+                let seen = replay();
+                assert!(seen.gaps.iter().any(|gap| gap.why == "missing"), "{seen:?}");
+                moved("-100");
+                let guard = guard.split_inclusive("END;").next().unwrap();
+                assert!(guard.contains("trg_timeline_events_no_update"), "{guard}");
+                db.execute_batch(guard).unwrap();
+                assert_eq!(replay(), hot);
+                // What was purged is named, and everything around it still holds.
+                let event = E1.parse().unwrap();
+                erase_target(&pool, &dir, &[id], PurgeTarget::Event { agent: id, event });
+                let left = replay();
+                // The purge is an event of its own.
+                assert_eq!((left.verdict, left.events), (Incomplete, hot.events + 1));
+                let [gap] = &left.gaps[..] else {
+                    panic!("one gap: {left:?}");
+                };
+                assert_eq!((gap.why.as_str(), gap.from), ("purged", gap.to));
+                assert_eq!(archive(&pool), 1);
+                assert_eq!(replay(), left);
+            }
+
             fn input(turn: &DelegatedSession) -> QueueInput {
                 QueueInput {
                     idempotency_key: "q".into(),
@@ -6575,7 +6815,7 @@ mod handover {
 /// What turns used, and what a model's failure means for the thread.
 mod recovery {
     use super::*;
-    use sei_types::store::{Cause, HandoverState::*, Opened, SessionResumption, Usage};
+    use sei_types::store::{Cause, HandoverState::*, Opened, SessionResumption, Usage, UsageQuery};
 
     fn settle(
         pool: &StorePool,
@@ -6646,7 +6886,12 @@ mod recovery {
         let (pool, first) = open(&dir.path().join("space"));
         let session = first.session_id;
         let totals = |provider: Option<&str>| {
-            block_on(pool.usage(Some(session), provider.map(str::to_owned))).unwrap()
+            block_on(pool.usage(UsageQuery {
+                agent: Some(session),
+                provider: provider.map(str::to_owned),
+                ..UsageQuery::default()
+            }))
+            .unwrap()
         };
         assert!(totals(None).is_empty());
         assert_eq!(block_on(pool.context_use(session)).unwrap(), None);
@@ -6659,6 +6904,7 @@ mod recovery {
             context_tokens: Some(620),
             context_window: Some(200_000),
             model_ms: Some(2000),
+            calls: None,
         };
         settle(&pool, &first, "t1", Some(used.clone()), None);
         let context = block_on(pool.context_use(session)).unwrap().unwrap();

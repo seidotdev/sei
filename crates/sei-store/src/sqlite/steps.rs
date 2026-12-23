@@ -153,6 +153,16 @@ fn close(tx: &Transaction<'_>, step: &Step, phase: &str, said: &Value) -> Result
     Ok(())
 }
 
+/// What a turn's end makes of its step. `checked`: a check has to pass as well.
+pub(super) fn phase(outcome: Outcome, passed: bool, checked: bool) -> &'static str {
+    match outcome {
+        Outcome::Succeeded if passed || !checked => "completed",
+        Outcome::Cancelled => "cancelled",
+        Outcome::Unknown => "faulted",
+        _ => "failed",
+    }
+}
+
 /// The step ends with its turn, or rests until it can go on. The run ends with its last step.
 /// `outcome` is what the turn's end means for the step.
 pub(super) fn settle(
@@ -168,12 +178,7 @@ pub(super) fn settle(
         return Ok(None);
     };
     let passed = (end.verification.as_ref()).is_some_and(|v| v.outcome == Outcome::Succeeded);
-    let phase = match outcome {
-        Outcome::Succeeded if passed || !step.checked => "completed",
-        Outcome::Cancelled => "cancelled",
-        Outcome::Unknown => "faulted",
-        _ => "failed",
-    };
+    let phase = phase(outcome, passed, step.checked);
     // By its ID the snapshot of what it left is found.
     let said = json!({ "outcome": outcome, "reason": end.reason, "turn_id": end.turn_id });
     // A turn whose end nobody saw, or that somebody ended, is never followed by another.

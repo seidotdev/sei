@@ -36,6 +36,7 @@ pub async fn check(home: &Path, version: &str, service: Option<&Value>) -> Check
             "relay": config.relay.is_some(), "webhooks": config.webhooks.is_some(),
             "funnel": config.funnel.is_some(), "credentials": config.credentials.len(),
             "sandbox_folders": config.sandbox.read.len(),
+            "observe": config.observe.otlp.is_some() || config.observe.metrics.is_some(),
         }),
         Err(e) => {
             say(Bad, format!("settings: {e}"));

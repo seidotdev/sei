@@ -57,6 +57,18 @@ pub struct Config {
     pub review: Reviewers,
     pub feed: Feed,
     pub accounts: Accounts,
+    pub observe: Observe,
+}
+
+/// Your own monitoring. Nothing is sent or shown unless one of these is set, and never what
+/// somebody wrote.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Observe {
+    /// An OpenTelemetry collector that takes traces over HTTP, such as `127.0.0.1:4318`.
+    pub otlp: Option<std::net::SocketAddr>,
+    /// Show counters here for Prometheus, at `/metrics`.
+    pub metrics: Option<std::net::SocketAddr>,
 }
 
 /// Who pays for models.
@@ -165,6 +177,15 @@ impl Config {
         if public(config.webhooks) || config.webhooks.is_some_and(|at| at.ip().is_unspecified()) {
             return Err(invalid(
                 "webhooks: use a private address, and something in front of it that speaks HTTPS",
+            ));
+        }
+        // Neither is encrypted, and there is no sign-in.
+        let unfit = |at: Option<std::net::SocketAddr>| {
+            public(at) || at.is_some_and(|at| at.ip().is_unspecified())
+        };
+        if unfit(config.observe.otlp) || unfit(config.observe.metrics) {
+            return Err(invalid(
+                "observe: use an address of this machine or of your private network",
             ));
         }
         if let Some(port) = config.funnel {
@@ -452,6 +473,35 @@ impl Providers {
         match harness.refuses(&version) {
             Some(why) => Err(unready(why)),
             None => Ok((path, version)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_without_encryption_or_a_sign_in_gets_a_public_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |text: &str| {
+            fs::write(dir.path().join("config.toml"), text).unwrap();
+            Config::read(dir.path()).map(drop)
+        };
+        for key in ["listen", "webhooks", "observe.otlp", "observe.metrics"] {
+            for (at, fits) in [
+                ("127.0.0.1:4318", true),
+                ("192.168.1.2:4318", true),
+                ("100.64.0.9:4318", true),
+                ("[::1]:4318", true),
+                ("8.8.8.8:4318", false),
+                ("[2001:4860:4860::8888]:4318", false),
+                // Devices sign in, so only they may come in by any address.
+                ("0.0.0.0:4318", key == "listen"),
+            ] {
+                let read = read(&format!("{key} = \"{at}\"\n"));
+                assert_eq!(read.is_ok(), fits, "{key} {at}: {read:?}");
+            }
         }
     }
 }

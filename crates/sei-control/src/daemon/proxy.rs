@@ -13,7 +13,7 @@ use sei_types::{
     id::{AgentId, ProjectId},
     limit::Reached,
     policy::{AuthRef, ModelApi, OutboundGrant},
-    store::{Account, Lane, LimitStore},
+    store::{Account, Calls, Lane, LimitStore},
 };
 use sei_worker::proxy::{Class, Given, Lease};
 use sha2::{Digest, Sha256};
@@ -62,6 +62,8 @@ struct Held {
     credential: String,
     /// What pays in its place, for a model.
     using: Option<String>,
+    /// Of the turn under way.
+    calls: Arc<Mutex<Calls>>,
 }
 
 type Registry = Arc<Mutex<HashMap<String, Held>>>;
@@ -230,14 +232,21 @@ impl Proxy {
                 .all(|name| wanted.iter().any(|w| w.name == *name) || stands_in(name))
     }
 
-    /// Have the model requests of this Worker paid for by `account` from now on.
-    pub fn pay_with(&self, held: &Leases, account: &Account) {
+    /// Have the model requests of this Worker paid for by `account` from now on, and count them.
+    /// `None` if it asks the model by itself.
+    pub fn pay_with(&self, held: &Leases, account: &Account) -> Option<Arc<Mutex<Calls>>> {
+        let calls = Arc::<Mutex<Calls>>::default();
+        let mut asks = false;
         let mut registry = self.registry.lock().unwrap();
         for hash in held.hashes.values() {
             if let Some(held) = registry.get_mut(hash) {
                 held.using = account.clone();
+                held.calls = calls.clone();
+                let its = (self.credentials.iter()).find(|c| c.name == held.credential);
+                asks |= its.is_some_and(|c| c.kind == Kind::Llm);
             }
         }
+        asks.then_some(calls)
     }
 
     /// Make a Worker's permissions, and the variable that carries them to it.
@@ -294,6 +303,7 @@ impl Proxy {
                 project,
                 credential: credential.clone(),
                 using: None,
+                calls: Default::default(),
             };
             registry.insert(hash.clone(), held);
         }
@@ -809,7 +819,15 @@ async fn ask_model(
     for credential in all.into_iter().take(ACCOUNTS) {
         let what = format!("llm:{}:{model}", credential.name);
         let mine = credential.name == used;
-        let answer = match request.send(shared, current, credential, &what).await {
+        let began = std::time::Instant::now();
+        let answer = request.send(shared, current, credential, &what).await;
+        {
+            let mut calls = held.calls.lock().unwrap();
+            calls.count += 1;
+            calls.failed += u32::from(!(answer.as_ref()).is_ok_and(|a| a.status().is_success()));
+            calls.waited_ms += began.elapsed().as_millis() as u64;
+        }
+        let answer = match answer {
             Ok(answer) => answer,
             // The first refusal says more than that there is nobody else.
             Err(refused) => match left {

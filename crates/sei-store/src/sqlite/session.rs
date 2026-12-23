@@ -1109,15 +1109,10 @@ impl SessionStore for StorePool {
 
     async fn usage(
         &self,
-        agent: Option<AgentId>,
-        provider: Option<String>,
+        query: sei_types::store::UsageQuery,
     ) -> StoreResult<Vec<sei_types::store::UsageTotal>> {
-        let pool = self.clone();
-        let read =
-            move |db: &rusqlite::Connection| super::usage::totals(db, agent, provider.as_deref());
-        blocking::unblock(move || pool.read(read))
+        self.reading(move |db| super::usage::totals(db, &query))
             .await
-            .map_err(Into::into)
     }
 
     async fn context_use(

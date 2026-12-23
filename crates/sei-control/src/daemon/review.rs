@@ -284,6 +284,7 @@ async fn one(
     let (cwd, limits) = aside::room(shared).map_err(said)?;
     let asked = aside::Asked {
         about: of.about,
+        purpose: "review",
         counts_for: Some(id),
         choice: choice.clone(),
         program,

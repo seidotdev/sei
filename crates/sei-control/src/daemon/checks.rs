@@ -269,6 +269,7 @@ async fn asked<T: for<'a> Deserialize<'a>>(
     let (cwd, limits) = aside::room(shared).map_err(said)?;
     let asked = aside::Asked {
         about: round.lead,
+        purpose: "check",
         counts_for: Some(round.check_id),
         choice,
         program,

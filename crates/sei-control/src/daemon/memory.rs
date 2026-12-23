@@ -223,6 +223,7 @@ async fn tidied(shared: &Arc<Shared>, bot: &BotView) -> Result<Tidied, SeiError>
     let (cwd, limits) = aside::room(shared)?;
     let asked = aside::Asked {
         about: bot.id,
+        purpose: "tidy",
         counts_for: None,
         choice,
         program,

@@ -4757,3 +4757,69 @@ fn tidying_up_moves_notes_word_for_word_and_every_version_stays() {
         .unwrap();
     assert_eq!(s.knows(bot).len(), 5);
 }
+
+#[test]
+fn only_finished_work_of_the_owner_becomes_an_example() {
+    use sei_store::CorpusStore;
+    let s = space();
+    let ran = |key: &str, outcome: Outcome| {
+        let task = s.add(&task(&s, key));
+        let run = s.run(task, key).unwrap();
+        s.ran(run.clone(), outcome);
+        run.session.session_id
+    };
+    let good = ran("good", Outcome::Succeeded);
+    ran("failed", Outcome::Failed);
+    let fork = ran("fork", Outcome::Succeeded);
+    s.db()
+        .execute(
+            "UPDATE agents SET fork_at_seq=1 WHERE id=?",
+            [fork.to_string()],
+        )
+        .unwrap();
+    let running = s.run(s.add(&task(&s, "running")), "running").unwrap();
+    let new = ChannelDraft {
+        kind: "telegram".into(),
+        credential: "chat".into(),
+        project_id: s.a,
+        bot_id: None,
+        allow: Vec::new(),
+    };
+    let channel = block_on(s.pool.connect_channel(&new)).unwrap().channel_id;
+    let theirs = message("1", "42", "somebody else's words");
+    let theirs = block_on(s.pool.intake(channel.parse().unwrap(), &theirs));
+    let theirs = theirs.unwrap().unwrap();
+    s.approve(theirs).unwrap();
+    let theirs = s.run_in(theirs, "theirs", s.sandbox()).unwrap();
+    // One that only heard from it has those words as well.
+    let heard = s.run_in(s.add(&task(&s, "heard")), "heard", s.sandbox());
+    let heard = heard.unwrap();
+    let to = heard.session.session_id;
+    block_on(s.pool.link_sessions(theirs.session.session_id, to, true)).unwrap();
+    let of = theirs.session.physical_session_id;
+    block_on(s.pool.message_session(of, "k", to, "MARK")).unwrap();
+    s.ran(heard, Outcome::Succeeded);
+    s.ran(theirs, Outcome::Succeeded);
+    let bot = s.create(&draft("desk", &[s.a])).unwrap().id;
+    s.end(&s.turn(bot, "t", true), Outcome::Succeeded);
+    let all = |project| block_on(s.pool.corpus(project)).unwrap();
+    let left = |what: &str| all(None).left_out.get(what).copied();
+    assert_eq!(all(None).sessions, [good]);
+    let why = [
+        "not_completed",
+        "fork",
+        "still_running",
+        "written_outside",
+        "no_task",
+    ]
+    .map(left);
+    assert_eq!(
+        why,
+        [Some(1), Some(1), Some(1), Some(2), None],
+        "a Bot is no example"
+    );
+    assert_eq!(all(Some(s.a)).sessions, [good]);
+    assert!(all(Some(s.b)).sessions.is_empty() && all(Some(s.b)).left_out.is_empty());
+    s.ran(running, Outcome::Succeeded);
+    assert_eq!(all(None).sessions.len(), 2);
+}

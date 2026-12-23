@@ -229,8 +229,10 @@ fn being_away_and_a_guess_decide_nothing() {
     drop(up);
     wait_for("the daemon to go", || daemon_gone(home));
     let _up = resident(home, &home.join("turns.log"));
-    let other = create(home, &project, &["Tidy up fake:edit"]);
-    assert_eq!(tasks::run(home, &other, &[]).0, 0);
+    let other = create(home, &project, &["Tidy up fake:ask"]);
+    assert_eq!(tasks::run(home, &other, &[]).0, 3);
+    let lines = || fs::read_to_string(&asked).unwrap().lines().count();
+    wait_for("the guess at the other one", || lines() > 1);
     let seen = &card["version"].as_str().unwrap()[..8];
     good(
         home,
@@ -248,7 +250,7 @@ fn being_away_and_a_guess_decide_nothing() {
         (&found["would_have_approved"], &found["same"]),
         (&json!(1), &json!(0))
     );
-    assert_eq!(fs::read_to_string(&asked).unwrap().lines().count(), 1);
+    assert_eq!(lines(), 2);
 
     let (code, shown, said) = run(home, &["mode", "active"]);
     assert!(

@@ -35,10 +35,7 @@ struct Remote {
 
 impl Remote {
     fn fits(&self, harness: &str) -> bool {
-        self.online
-            && !self.drained
-            && self.facts.refused.is_none()
-            && self.facts.harnesses.contains_key(harness)
+        self.online && !self.drained && self.facts.harnesses.contains_key(harness)
     }
 }
 

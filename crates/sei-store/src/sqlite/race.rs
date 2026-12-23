@@ -609,6 +609,26 @@ pub(super) fn view(db: &Connection, task: &str) -> Result<RaceView> {
     })
 }
 
+/// The Task that was picked in each race, with the others of that round that were tried.
+pub(super) fn decided(db: &Connection) -> Result<Vec<(String, Vec<String>)>> {
+    let races: Vec<String> = db
+        .prepare(&format!(
+            "SELECT w.id FROM work_items w WHERE w.plan_artifact_json IS NOT NULL AND {} ORDER BY w.id",
+            IS.0
+        ))?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut all = Vec::new();
+    for race in races {
+        let round = round(db, &race)?;
+        if let Some(picked) = round.picked() {
+            let others = round.tasks.iter().filter(|task| *task != picked);
+            all.push((picked.to_owned(), others.cloned().collect()));
+        }
+    }
+    Ok(all)
+}
+
 fn open_races(db: &Connection) -> Result<Vec<String>> {
     Ok(db
         .prepare_cached(&format!(

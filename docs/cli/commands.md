@@ -277,7 +277,7 @@ A rollback is refused while any session's turn is running in the same checkout, 
 | `sei provider install <name>...` | Run the vendor's official installer for a CLI that is not here yet; `--top3` does all three. Anything already here is reported and left alone, even if it is broken. The installer decides where the CLI goes and may add that directory to your shell profile |
 | `sei provider update <name>` | Update a CLI with its own update command. One from Homebrew is left to `brew upgrade` |
 | `sei agents [--json]` | List your delegated Sessions with their status and whether a turn is running now. `pending` means the reply came but a command or subagent it started is still running. Read-only; it never wakes anything |
-| `sei usage [--agent <session-id\|name>] [--provider <name>] [--json]` | Show what turns used, by harness and model: tokens with the share read from the cache, estimated cost, and output tokens per second. The figures are the harness's own. What it did not report is shown as unknown, with the number of turns, and never as zero |
+| `sei usage [--agent <session-id\|name>] [--provider <name>] [--by model\|day\|goal\|purpose] [--json]` | Show what turns used, by harness and model: tokens with the share read from the cache, estimated cost, and output tokens per second. The figures are the harness's own. What it did not report is shown as unknown, with the number of turns, and never as zero. `--by` sums up the same figures by day in your [time zone](#triggers--diagnostics), by Goal, or by what they were for: turns, private questions, reviews, checks, guesses, or tidying up notes |
 | `sei mcp pins` | Inspect pinned MCP tool hashes and quarantined drift |
 | `sei mcp trust <server>` | Review and approve pinned MCP tool definitions after a change |
 
@@ -564,8 +564,53 @@ When you release a stop, nothing starts again by itself. A turn that was suspend
 | `sei diary search "<words>" [--agent <id>] [--from <day>] [--to <day>] [--limit <N>] [--json]` | Find text in what you and your agents said, across all Sessions and Bots or in one, newest first: 20 results, at most 100. Every word must match; punctuation is literal, and Chinese works from one character. Days are `YYYY-MM-DD` in this machine's time zone, or the one in `time_zone = "Europe/Paris"` in the Space's `config.toml`. Tool output is not searched. The index is `search.db`; it can be deleted while the daemon is stopped, and Sei makes it again. Of an archived stretch only the title and the last report are found |
 | `sei diary read --agent <id> [--date <day>] [--before-seq <seq>] [--limit <N>] [--json]` | Show what one Session or Bot said and did, newest first: messages, and one line for each tool call and result. A page holds up to 100 entries and 16 KB; when there is more, the command says which `--before-seq` goes on. Agents have the same view as a tool, limited to their own Session since its last reset: they can look up earlier messages, and open large command output in parts of up to 16 KB |
 | `sei diary erase-event <event-id> [--allow [--vendor-transcripts] \| --grant <permission-id>]` | Empty one event for good; `sei logs --positions` lists the IDs. Without an option it only shows what would go and what it does not reach. `--allow` permits exactly that, once, within 15 minutes, and prints the permission's ID. `--grant` then purges it; the same again tells how that ended. Both need somebody at a terminal of this machine who types what is asked, and exit `3` otherwise. An archived event is refused. [What a purge does](../guide/security.md#purging) |
-| `sei debug replay <session-id>` | Deterministically replay active or sealed session history offline without spending model credits |
-| `sei corpus export --format eval\|sft\|dpo` | Export anonymized, redacted evaluation or training datasets locally from active and sealed history *(owner-only, planned)* |
+| `sei trace <task\|run\|session> [--limit <N>] [--json]` | [Show where time and tokens went](#where-time-and-tokens-went), step by step |
+| `sei debug replay <session-id\|name> [--json]` | [Go through a Session's stored history again](#going-through-a-history-again), also when it is archived. No model is asked and nothing runs |
+| `sei corpus export --format eval\|sft\|dpo --out <folder> [--project <id>] [--json]` | [Write finished work to a file as examples](#examples-from-finished-work) for evaluating or training a model |
+
+### Where time and tokens went
+
+`sei trace` shows the newest run of a Task, or the newest turn of a Session, as a tree: the wait before it started, each turn, its tools, and how long the model took. Tokens and cost stand with the turn they belong to. Model calls that Sei makes beside the turn, such as a review or a private question, are listed with their purpose. `--limit` shows more than the newest one.
+
+Sei keeps no second record for this. It reads what it already stored, so the same run has the same trace ID today and after a restart. No text of yours is in a trace, only names, times and figures. Sei does not pass the trace ID on to model providers.
+
+You can have the same figures in your own monitoring. It is off until you name an address in the Space's `config.toml`:
+
+```toml
+[observe]
+otlp = "127.0.0.1:4318"      # an OpenTelemetry collector; Sei posts to /v1/traces
+metrics = "127.0.0.1:9464"   # Prometheus reads /metrics here
+```
+
+- Both must be addresses of this machine or of your private network, because neither is encrypted and `/metrics` has no sign-in. Both also work [offline](../guide/security.md#6-offline-privacy-first--user-owned-observability).
+- Traces start with the first turn after you turn this on. While the collector is away, Sei keeps its place and sends the rest later. After a crash it may send some spans twice, with the same IDs.
+- Counters are told apart by harness and model only. Titles, texts, paths and your project's name are in neither.
+
+### Going through a history again
+
+`sei debug replay` reads the whole stored history of a Session and checks it: whether each event is unchanged and in its place, whether each tool result has its call, and whether each run ended as Sei's rules say it should. It writes nothing. The answer is one of three:
+
+| Verdict | Meaning | Exit code |
+|---|---|---|
+| `same` | Everything is there and unchanged | `0` |
+| `incomplete` | Some of it was purged or is missing. It says which stretch and why, and the rest still holds | `0` |
+| `different` | Something was changed, or a run did not end as its history says | `1` |
+
+It does not ask the model again, so it cannot tell you what a model would say today.
+
+### Examples from finished work
+
+`sei corpus export` writes two files to the folder: `<format>.jsonl` with one example per line, and `<format>.meta.json` with how many there are, what was left out and why. Only you can read them. It never writes over a file that is there.
+
+| Format | One line is |
+|---|---|
+| `eval` | What was asked, and the answer that counted |
+| `sft` | A whole conversation with its tool calls |
+| `dpo` | From a [race](#races): the answer that was picked, and the first answer of one that was not |
+
+Only Sessions that completed their Task are used. Work that somebody outside asked for, forks, and Sessions you purged something from are left out. Bots are never used. What the model thought is not in the files.
+
+Sei replaces the secrets it knows and the path of your home folder. **Everything else is as it was said, including names, code and what files contained, so read the files before you give them to anybody.** They are copies: what you purge from Sei later stays in them.
 
 ## Scripting, MCP & ACP
 

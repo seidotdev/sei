@@ -941,13 +941,43 @@ pub struct Usage {
     pub context_window: Option<u64>,
     /// How long the turn ran without waiting for a tool.
     pub model_ms: Option<u64>,
+    /// Counted by the host. No harness says it.
+    #[serde(skip)]
+    pub calls: Option<Calls>,
 }
 
-/// What turns used on one model of one harness.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// What usage is summed up by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageBy {
+    #[default]
+    Model,
+    /// Newest first, in the zone that is given.
+    Day,
+    Goal,
+    Purpose,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UsageQuery {
+    pub agent: Option<AgentId>,
+    pub provider: Option<String>,
+    pub by: UsageBy,
+    pub zone: String,
+}
+
+/// What turns used on one model of one harness, or in all of `group`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct UsageTotal {
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub provider: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub model: String,
+    /// A day, a purpose, or a Goal's ID. Empty for what belongs to no Goal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub turns: i64,
     /// Turns nobody reported tokens for; the sums below leave them out.
     pub without_tokens: i64,
@@ -1118,12 +1148,8 @@ pub trait SessionStore {
         state: HandoverState,
         native_thread_id: &str,
     ) -> StoreResult<Handover>;
-    /// What turns used, by harness and model.
-    async fn usage(
-        &self,
-        agent: Option<AgentId>,
-        provider: Option<String>,
-    ) -> StoreResult<Vec<UsageTotal>>;
+    /// What turns used.
+    async fn usage(&self, query: UsageQuery) -> StoreResult<Vec<UsageTotal>>;
     /// `None` when its harness did not report it, and for a Session that has no thread to go on.
     async fn context_use(&self, session: AgentId) -> StoreResult<Option<ContextUse>>;
     /// Whether the thread `turn` continues took up `limit` tokens or more. `None` when the
@@ -3663,6 +3689,53 @@ pub struct Tidied {
 }
 
 /// What a Bot is for and what it noted, in all versions.
+/// What went through Sei to the model during one turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Calls {
+    pub count: u32,
+    pub failed: u32,
+    /// Until the first byte of each answer, in all.
+    pub waited_ms: u64,
+}
+
+pub trait TraceStore {
+    /// The newest runs and turns of a Task or Session, or the one run that is named.
+    async fn traces(&self, of: &str, limit: u32) -> StoreResult<Vec<crate::trace::Trace>>;
+    /// The number of the newest row of what was used.
+    async fn spent_last(&self) -> StoreResult<i64>;
+    /// What was used since the row after `after`, each with that row's number. Settled turns only.
+    /// The one that ended its run comes with the run.
+    async fn spent_after(
+        &self,
+        after: i64,
+        limit: u32,
+    ) -> StoreResult<Vec<(i64, crate::trace::Trace)>>;
+}
+
+/// What may be handed to a model as examples.
+#[derive(Clone, Debug, Default)]
+pub struct Corpus {
+    /// Whose Task was completed.
+    pub sessions: Vec<AgentId>,
+    /// The better and the worse of two that had the same Task, start and check, as somebody chose.
+    pub pairs: Vec<(AgentId, AgentId)>,
+    /// How many Sessions are not in it, by reason.
+    pub left_out: std::collections::BTreeMap<String, u64>,
+    /// How many purges there were before it was made.
+    pub purges: i64,
+}
+
+pub trait CorpusStore {
+    async fn corpus(&self, project: Option<crate::id::ProjectId>) -> StoreResult<Corpus>;
+    /// Refused while a purge is under way.
+    async fn purges(&self) -> StoreResult<i64>;
+}
+
+pub trait ReplayStore {
+    /// Go through a Session's history again. Reads only, and asks nobody.
+    async fn replay(&self, session: AgentId) -> StoreResult<crate::trace::Replay>;
+}
+
 pub trait MemoryStore {
     /// All of it as it is now, or as it was at a version.
     async fn memory(

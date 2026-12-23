@@ -41,6 +41,7 @@ mod bots;
 mod branch;
 mod channels;
 mod checks;
+mod corpus;
 mod deliveries;
 mod estop;
 mod feed;
@@ -50,6 +51,7 @@ mod memory;
 mod native;
 mod network;
 mod notices;
+mod observe;
 pub(crate) mod proxy;
 mod purge;
 mod queue;
@@ -220,6 +222,7 @@ struct Shared {
     /// Where services tell what happened.
     webhooks: Option<std::net::SocketAddr>,
     funnel: Option<u16>,
+    observe: crate::provider::Observe,
     /// Why nothing here goes on, if so. It can be read all the same.
     held: Option<Held>,
     /// History copied from other Spaces. Only somebody on this machine reads it.
@@ -289,11 +292,11 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         "feed.list" | "feed.watch" => (WorkspaceRead, About::Each),
         "attention.get" => (WorkspaceRead, About::Space),
         "attention.set_mode" => (AccessManage, About::Space),
-        "account.list" => (WorkspaceRead, About::Space),
+        "account.list" | "trace.inspect" => (WorkspaceRead, About::Space),
         "account.rotate" | "account.reopen" => (AccessManage, About::Space),
         "feed.respond" | "gate.resolve" => (GateApprove, About::Each),
         "estop.release" => (AccessManage, About::Space),
-        "session.attach" | "agent.get" | "agent.queue_list" | "usage.get" => {
+        "session.attach" | "agent.get" | "agent.queue_list" | "usage.get" | "debug.replay" => {
             (WorkspaceRead, About::Session("target"))
         }
         "diary.read" | "diary.event_payload" | "diary.event_body" | "diary.search" => {
@@ -339,6 +342,8 @@ fn harmless(method: &str) -> bool {
             | "agent.queue_list"
             | "agent.holder"
             | "usage.get"
+            | "trace.inspect"
+            | "debug.replay"
             | "diary.search"
             | "checkpoint.list"
             | "work_item.board"
@@ -757,6 +762,7 @@ pub async fn run(
         loans: Default::default(),
         webhooks: config.webhooks,
         funnel: config.funnel,
+        observe: config.observe,
         held,
         copied: crate::transfer::histories(&home),
     });
@@ -789,6 +795,7 @@ pub async fn run(
     let grace = tokio::time::sleep(FIRST_CLIENT);
     tokio::pin!(grace);
     let sweeping = tokio::spawn(sweep(shared.clone()));
+    let observing = tokio::spawn(observe::run(shared.clone()));
     let waking = tokio::spawn(tasks::wake(shared.clone(), left));
     let mut reachable = tokio::spawn(network::run(shared.clone()));
     let requests = match proxying {
@@ -834,6 +841,7 @@ pub async fn run(
     // never do. A cancelled turn keeps what it streamed, stops its harness and settles before the
     // store closes. A turn left to the successor is only let go of, between two of its requests.
     sweeping.abort();
+    observing.abort();
     waking.abort();
     let settled = tokio::time::timeout(crate::worker::STOP_GRACE * 2, async {
         loop {
@@ -887,6 +895,7 @@ pub async fn run(
     release(&shared, |_| true).await;
     shared.workspaces.running.stop_all().await;
     if !leaving {
+        observe::last(&shared).await;
         shared.workspaces.terminals.stop(|_| true).await;
     }
     shared.workspaces.terminals.leave();
@@ -1676,6 +1685,9 @@ async fn one_turn(
     let reported = report.as_ref().ok().and_then(Option::as_ref);
     // The host settles every turn exactly once, whether the Worker reported, failed or died.
     let mut settlement = crate::worker::settlement(reported, session);
+    if let (Some(usage), Some(calls)) = (&mut settlement.usage, host.turn.calls.get()) {
+        usage.calls = Some(*calls.lock().unwrap());
+    }
     let limit = {
         use sei_store::LimitStore;
         let said = reported.map(|r| &r["outcome"]);
@@ -1953,7 +1965,9 @@ async fn run_turn(
             *slot = Some(started);
         }
         let loaded = slot.as_mut().expect("just loaded");
-        shared.proxy.pay_with(&loaded.runtime.leases, &account);
+        if let Some(calls) = shared.proxy.pay_with(&loaded.runtime.leases, &account) {
+            let _ = host.turn.calls.set(calls);
+        }
         // Read last: the turn's `message.user` is already on the stream.
         let head = shared.store.stream_head(session.session_id).await?;
         let rollover = match session.resume_thread_id {
@@ -2313,13 +2327,44 @@ async fn handle(
             };
             Ok(json!(shared.derived.search(&search).await?))
         }
+        "trace.inspect" => {
+            let of = params["of"].as_str().unwrap_or_default();
+            // A run and a Task are named by ID alone.
+            let of = match of.starts_with("run_") || of.starts_with("wrk_") {
+                true => of.to_owned(),
+                false => listener(&shared.store, of).await?.session_id.to_string(),
+            };
+            let limit = params["limit"].as_u64().unwrap_or(1).clamp(1, 100) as u32;
+            use sei_store::TraceStore;
+            Ok(json!({ "traces": shared.store.traces(&of, limit).await? }))
+        }
+        "debug.replay" => {
+            use sei_store::ReplayStore;
+            let of = params["target"].as_str().unwrap_or_default();
+            let of = listener(&shared.store, of).await?.session_id;
+            Ok(json!(shared.store.replay(of).await?))
+        }
         "usage.get" => {
             let agent = match params["target"].as_str() {
                 Some(target) => Some(listener(&shared.store, target).await?.session_id),
                 None => None,
             };
-            let provider = params["provider"].as_str().map(str::to_owned);
-            Ok(json!({ "models": shared.store.usage(agent, provider).await? }))
+            let by = match &params["by"] {
+                Value::Null => Default::default(),
+                by => serde_json::from_value(by.clone()).map_err(|_| {
+                    error(
+                        ErrorCode::InvalidParams,
+                        "`by` is model, day, goal or purpose",
+                    )
+                })?,
+            };
+            let query = sei_types::store::UsageQuery {
+                agent,
+                provider: params["provider"].as_str().map(str::to_owned),
+                by,
+                zone: shared.derived.zone.clone(),
+            };
+            Ok(json!({ "models": shared.store.usage(query).await? }))
         }
         "agent.get" => {
             let summary =
@@ -2376,6 +2421,7 @@ async fn handle(
         "agent.switch_provider" => switch(shared, params, key).await,
         "agent.fork" => branch::fork(shared, params, key).await,
         "agent.rewind" => branch::rewind(shared, params, key).await,
+        "corpus.export" => corpus::export(shared, params).await,
         "agent.export_native" => native::export(shared, params).await,
         "agent.import_native" => native::import(shared, params, key).await,
         "session.link" => {

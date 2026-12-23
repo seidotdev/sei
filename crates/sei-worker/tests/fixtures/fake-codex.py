@@ -197,7 +197,20 @@ def web(wanted):
     said = " ".join(sys.argv)
     url, name = re.search('base_url="([^"]*)"', said), re.search('env_key="([^"]*)"', said)
     llm = (url and url[1], name and os.environ.get(name[1]))
-    threading.Thread(target=fake_web.run, args=(wanted, llm, lambda: finish("completed")), daemon=True).start()
+    # With `say` it tells what it did, and shows its commands, like the real one.
+    wanted = json.JSONDecoder().raw_decode(wanted.strip())[0]
+    say = [one["say"] for one in wanted if "say" in one]
+    def done():
+        item = lambda kind, i: send({"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}})
+        for n, one in enumerate(one for one in wanted if say and "sh" in one):
+            command = {"type": "commandExecution", "id": "c%d" % n, "command": one["sh"]}
+            item("started", dict(command, status="inProgress"))
+            item("completed", dict(command, aggregatedOutput="ok\n", exitCode=0, status="completed"))
+        for text in say:
+            item("completed", {"type": "agentMessage", "id": "said", "text": os.path.expandvars(text)})
+        finish("completed")
+    wanted_only = json.dumps([one for one in wanted if "say" not in one])
+    threading.Thread(target=fake_web.run, args=(wanted_only, llm, done), daemon=True).start()
 
 stopped = threading.Event()
 

@@ -74,6 +74,8 @@ pub(crate) struct Turn {
     pub frozen: std::sync::atomic::AtomicBool,
     /// What the user's editor lends for this turn.
     pub lent: std::sync::OnceLock<Lent>,
+    /// What went to the model through Sei. Unset where nothing does, or not all of it was seen.
+    pub calls: std::sync::OnceLock<Arc<Mutex<sei_types::store::Calls>>>,
     /// Told when guidance was queued for this turn.
     pub steer: Notify,
     /// The turn's result once it is settled.
@@ -96,6 +98,7 @@ impl Turn {
             hold: watch::channel(false).0,
             frozen: Default::default(),
             lent: Default::default(),
+            calls: Default::default(),
             steer: Notify::new(),
             done: watch::channel(None).0,
         })
