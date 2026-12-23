@@ -487,14 +487,17 @@ fn a_change_of_relay_needs_no_new_pairing() {
     let _stop = Resident(dir.path().to_owned());
     let (here, _) = paired(dir.path(), "here", &["--relay"]);
     let (away, _) = paired(dir.path(), "away", &[]);
-    for device in [&here, &away] {
-        done(there(device.path(), &["agents"]));
-        // Only the relay leads to the Space from where they are.
+    // Only the relay leads to the Space from where they are.
+    let far_away = |device: &tempfile::TempDir| {
         let known = device.path().join("space/spaces.json");
         let mut file: serde_json::Value =
             serde_json::from_slice(&fs::read(&known).unwrap()).unwrap();
         file["spaces"][0]["direct"] = serde_json::json!(["ws://127.0.0.1:1"]);
         fs::write(&known, file.to_string()).unwrap();
+    };
+    for device in [&here, &away] {
+        done(there(device.path(), &["agents"]));
+        far_away(device);
     }
     let kept = fs::read(away.path().join("space/spaces.json")).unwrap();
     let set = |url: &str| run(dir.path(), &["space", "set-relay", url]);
@@ -533,4 +536,14 @@ fn a_change_of_relay_needs_no_new_pairing() {
     assert!(sessions(here.path(), &["--host", "local"]).is_empty());
     done(run(here.path(), &["space", "remove", "work"]));
     assert!(sessions(here.path(), &[]).is_empty());
+
+    // A Space that goes offline leaves the relay it is at.
+    far_away(&away);
+    done(there(away.path(), &["agents"]));
+    // It learned the address here from that.
+    far_away(&away);
+    done(run(dir.path(), &["daemon", "start", "--offline"]));
+    wait_for("the relay to lead nowhere", || {
+        there(away.path(), &["agents"]).0 != 0
+    });
 }

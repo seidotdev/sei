@@ -71,7 +71,7 @@ async fn text(answer: hyper::Response<through::Body>) -> String {
 
 #[tokio::test]
 async fn proxy_blocks_metadata_loopback_private_ip_and_redirect_ssrf() {
-    let real = Egress::new(false).unwrap();
+    let real = Egress::new(false, Default::default()).unwrap();
     for closed in [
         "0.0.0.0",
         "10.1.2.3",
@@ -136,7 +136,7 @@ async fn proxy_blocks_metadata_loopback_private_ip_and_redirect_ssrf() {
     for to in ["http://169.254.169.254/", "https://example.test/"] {
         let answer = format!("HTTP/1.1 302 Found\r\nlocation: {to}\r\ncontent-length: 0\r\n\r\n");
         let (at, asked) = receiver(vec![answer]).await;
-        let test = Egress::new(true).unwrap();
+        let test = Egress::new(true, Default::default()).unwrap();
         let got = through::send(&test, &at, &secret, request(&[])).await;
         assert!(matches!(got, Err(Refused::Address(_))));
         assert_eq!(asked.lock().unwrap().len(), 1, "it was not followed");
@@ -144,8 +144,29 @@ async fn proxy_blocks_metadata_loopback_private_ip_and_redirect_ssrf() {
 }
 
 #[tokio::test]
+async fn nothing_goes_out_and_no_name_is_looked_up_while_offline() {
+    let (at, asked) = receiver(vec!["HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".into()]).await;
+    let secret = secret("").await;
+    let offline = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let egress = Egress::new(true, offline.clone()).unwrap();
+    // A lookup would say that there is no such name.
+    for url in [at.clone(), "https://nobody.invalid/".parse().unwrap()] {
+        let got = through::send(&egress, &url, &secret, request(&[])).await;
+        let Err(Refused::Unreached(why)) = got else {
+            panic!("{url}")
+        };
+        assert!(why.contains("offline"), "{why}");
+    }
+    assert!(egress.socket(&at).await.is_err());
+    assert!(asked.lock().unwrap().is_empty());
+    offline.store(false, std::sync::atomic::Ordering::Relaxed);
+    let got = through::send(&egress, &at, &secret, request(&[])).await;
+    assert!(got.is_ok());
+}
+
+#[tokio::test]
 async fn the_credential_goes_out_in_its_header_and_never_comes_back() {
-    let test = Egress::new(true).unwrap();
+    let test = Egress::new(true, Default::default()).unwrap();
     let body = format!("data: {KEY} and {KEY}!");
     let head = format!(
         "HTTP/1.1 401 No\r\nx-echo: {KEY}\r\nset-cookie: a=b\r\nx-id: 7\r\ncontent-length: {}\r\n\r\n",

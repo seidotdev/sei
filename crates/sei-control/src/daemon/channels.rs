@@ -150,6 +150,7 @@ pub(super) async fn stop_all(shared: &Shared) {
     if let Some(listener) = shared.channels.listener.lock().unwrap().take() {
         listener.abort();
     }
+    shared.channels.bound.send_replace(None);
     shared.channels.tunnel.end().await;
     let all = std::mem::take(&mut *shared.channels.running.lock().unwrap());
     for running in all.values() {

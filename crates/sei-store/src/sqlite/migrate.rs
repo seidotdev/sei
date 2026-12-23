@@ -8,7 +8,7 @@ use std::{
 
 pub(super) const INITIAL: &str = include_str!("../../migrations/0001_initial.sql");
 const APPLICATION: i64 = 0x53454931;
-const DATABASE_VERSION: i64 = 16;
+pub(super) const DATABASE_VERSION: i64 = 16;
 /// Free space that a write leaves alone.
 pub(super) const RESERVE: u64 = 128 * 1024 * 1024;
 const RUN_ENGINE: &str = include_str!("../../migrations/0002_run_engine.sql");

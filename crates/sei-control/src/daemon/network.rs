@@ -62,7 +62,7 @@ pub(super) struct Network {
     host: tokio::sync::OnceCell<Host>,
     offers: Mutex<HashMap<String, Open>>,
     /// Told whenever devices, invitations or the relay switch changed.
-    changed: watch::Sender<()>,
+    pub(super) changed: watch::Sender<()>,
     /// Where it listens now, or why it does not.
     bound: watch::Sender<Option<Result<SocketAddr, String>>>,
     /// Connections for the daemon to serve.
@@ -466,7 +466,9 @@ async fn let_in<S: tokio::io::AsyncRead + AsyncWrite + Unpin>(
     if shared.network.admitted.send((ours, id)).is_err() {
         return Ok(());
     }
-    let ended = wire.carry(theirs, revoked(shared, key, changed)).await;
+    let ended = wire
+        .carry(theirs, unwelcome(shared, key, path, changed))
+        .await;
     // It was told of the present relay, so an earlier one may have served its purpose.
     if (shared.network.relay_on(shared)).is_some_and(|relay| !relay.previous.is_empty()) {
         shared.network.changed.send_replace(());
@@ -479,17 +481,31 @@ async fn device(shared: &Shared, key: &PublicKey) -> Result<Option<PairedDevice>
     found.map_err(LinkError::Refused)
 }
 
-/// Waits until the device has no access any more, and gives what it is told then.
-async fn revoked(shared: &Shared, key: PublicKey, mut changed: watch::Receiver<()>) -> Vec<u8> {
+/// Waits until the device has no access any more, at all or this way, and gives what it is told
+/// then.
+async fn unwelcome(
+    shared: &Shared,
+    key: PublicKey,
+    path: DeviceTransport,
+    mut changed: watch::Receiver<()>,
+) -> Vec<u8> {
     loop {
-        let _ = changed.changed().await;
-        if matches!(device(shared, &key).await, Ok(Some(device)) if device.revoked_at.is_none()) {
+        let paired =
+            matches!(device(shared, &key).await, Ok(Some(device)) if device.revoked_at.is_none());
+        let error = if !paired {
+            error(
+                ErrorCode::DeviceRevoked,
+                "this device was revoked; pair it again to use it",
+            )
+        } else if path == DeviceTransport::E2eeRelay && shared.providers.offline() {
+            error(
+                ErrorCode::OfflineModeBlocked,
+                "this Space went offline, so it uses no relay",
+            )
+        } else {
+            let _ = changed.changed().await;
             continue;
-        }
-        let error = error(
-            ErrorCode::DeviceRevoked,
-            "this device was revoked; pair it again to use it",
-        );
+        };
         let reply = Reply::Failure { ok: Flag, error };
         // It names no request: whatever the device still waits for is not answered.
         let last = Envelope::Response {

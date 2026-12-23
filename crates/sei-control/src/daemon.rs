@@ -24,7 +24,7 @@ use std::{
     io,
     os::unix::fs::MetadataExt,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
 use tokio::{
@@ -171,7 +171,7 @@ struct Shared {
     workspaces: crate::workspace::Workspaces,
     checkpoints: crate::checkpoint::Checkpoints,
     /// Set when a Worker left a process group that was not seen gone.
-    unclean: std::sync::atomic::AtomicBool,
+    unclean: AtomicBool,
     /// Sessions whose vendor process is loaded.
     slots: sei_worker::session::Slots<AgentId, crate::worker::Runtime>,
     /// How long such a process may sit idle.
@@ -540,9 +540,11 @@ async fn open(home: &Path, succeeds: bool) -> Result<StorePool, DaemonError> {
 /// `replaces` is the launch of the daemon this one takes over from, which has agreed to it.
 /// `ambient` is the launching environment less the base variables. It stays in memory: only
 /// the names an Owner approved for a project reach that project's Worker.
+/// `offline` keeps it off the public network, whatever the configuration says.
 pub async fn run(
     home: &Path,
     explicit: bool,
+    offline: bool,
     replaces: Option<String>,
     ambient: std::collections::HashMap<String, String>,
 ) -> Result<(), DaemonError> {
@@ -565,7 +567,9 @@ pub async fn run(
     // Turns that their Workers still have go on. Every other one that the previous daemon left
     // running is settled as lost, before anyone can connect.
     let proxying = !config.credentials.is_empty();
-    let proxy = proxy::Proxy::new(config.credentials.clone(), &ambient).map_err(DaemonError::Io)?;
+    let offline = Arc::new(AtomicBool::new(offline || config.offline));
+    let proxy = proxy::Proxy::new(config.credentials.clone(), &ambient, offline.clone())
+        .map_err(DaemonError::Io)?;
     let mut joined = Vec::new();
     for (mut loaded, leases) in crate::worker::rejoin(&home).await {
         let of = loaded.runtime.session.session_id;
@@ -665,7 +669,7 @@ pub async fn run(
         store: store.clone(),
         host: space.host_id,
         trust: tokio::sync::Mutex::new(()),
-        providers: crate::provider::Providers::new(home.clone(), config.offline),
+        providers: crate::provider::Providers::new(home.clone(), offline),
         context_limit: config.context_limit_tokens.map(i64::from),
         derived: crate::derived::Derived::new(
             store.clone(),
@@ -2284,8 +2288,11 @@ async fn handle(
             )
         }
         "daemon.start" if current() => {
-            if params["offline"] == true {
+            if params["offline"] == true && !shared.providers.offline() {
                 shared.providers.go_offline();
+                shared.network.changed.send_replace(());
+                channels::stop_all(shared).await;
+                channels::start_all(shared).await;
             }
             shared.update(|life| life.resident = true);
             Ok(json!({ "launch_generation": shared.generation, "resident": true }))

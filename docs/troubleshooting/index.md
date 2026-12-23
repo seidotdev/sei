@@ -6,11 +6,15 @@
 sei doctor
 ```
 
-`sei doctor` checks your daemon status, installed coding agents, Worker connectivity, and end-to-end encryption health in one command. To share a sanitized log bundle with support, run:
+It checks your settings, the service, the database, the free disk space and the installed coding agents. It starts nothing and changes nothing, so you can also run it when the service does not start. A line with `!` needs your attention and says why.
+
+To add the result to a bug report, run:
 
 ```bash
 sei doctor --bundle
 ```
+
+This writes one JSON file. It has versions, numbers and states, such as how many runs failed. It has no prompts, code, names, paths or keys, and Sei sends it nowhere. Read it, then attach it.
 
 ---
 

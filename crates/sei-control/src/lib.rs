@@ -6,6 +6,7 @@ pub mod checkpoint;
 pub mod daemon;
 mod derived;
 mod diary;
+pub mod doctor;
 pub mod effects;
 mod hooks;
 mod links;

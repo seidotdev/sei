@@ -63,6 +63,20 @@ pub struct StorePool {
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<sei_types::id::AgentId, i64>>>,
 }
 
+/// Nobody else on this machine may look into a Space.
+fn check_directory(home: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = fs::symlink_metadata(home)?;
+    let wrong = if !meta.is_dir() {
+        "expected a directory"
+    } else if meta.permissions().mode() & 0o077 != 0 {
+        "set the space directory permissions to 0700"
+    } else {
+        return Ok(());
+    };
+    Err(StoreError::UnsupportedDirectory(wrong.into()))
+}
+
 impl StorePool {
     pub fn open(home: &Path) -> Result<Self> {
         Self::open_with_limits(home, migrate::RESERVE, std::time::Duration::from_secs(60))
@@ -82,21 +96,7 @@ impl StorePool {
             builder.mode(0o700);
         }
         builder.create(home)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let meta = fs::symlink_metadata(home)?;
-            if !meta.is_dir() {
-                return Err(StoreError::UnsupportedDirectory(
-                    "expected a directory".into(),
-                ));
-            }
-            if meta.permissions().mode() & 0o077 != 0 {
-                return Err(StoreError::UnsupportedDirectory(
-                    "set the space directory permissions to 0700".into(),
-                ));
-            }
-        }
+        check_directory(home)?;
         let owner = private_file(&home.join("sei.lock"))?;
         owner.try_lock().map_err(|e| match e {
             std::fs::TryLockError::WouldBlock => StoreError::WriterActive,
@@ -162,10 +162,19 @@ impl StorePool {
     /// Whether this program can serve the Space at `home`. Reads only, also while it is served.
     pub fn inspect(home: &Path) -> Result<()> {
         match home.canonicalize() {
-            Ok(home) => migrate::inspect(&home.join("sei.db")).map(drop),
+            Ok(real) => {
+                check_directory(home)?;
+                migrate::inspect(&real.join("sei.db")).map(drop)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Numbers about the Space at `home`, and why this program cannot serve it, if it cannot.
+    /// Reads only, also while it is served.
+    pub fn census(home: &Path) -> Result<(super::Census, Option<super::StoreError>)> {
+        super::census::take(home)
     }
 
     /// Whether it can also be upgraded to this version, tried on a copy inside `scratch`.

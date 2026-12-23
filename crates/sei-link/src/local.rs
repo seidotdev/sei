@@ -472,11 +472,11 @@ pub async fn connect(
 /// Have the daemon `successor` starts take over from the one that runs now, or `None` when no
 /// daemon runs. Work gets `wait` to end first; what still runs then goes on under the new one.
 /// Until that has the Space, the old one can go on as before, and does if anything fails.
-/// Returns its last status too.
+/// `successor` gets the launch and the last status of the old one, which is returned too.
 pub async fn replace(
     home: &Path,
     start: &'static Launcher,
-    successor: impl FnOnce(&Path, &str) -> Result<Child, LinkError>,
+    successor: impl FnOnce(&Path, &str, &Value) -> Result<Child, LinkError>,
     wait: Duration,
 ) -> Result<Option<(Value, Connection)>, LinkError> {
     let Some(mut old) = connect(home, true, None).await? else {
@@ -495,7 +495,7 @@ pub async fn replace(
     let lock = start_lock(&home.canonicalize()?, Instant::now() + START_TIMEOUT).await?;
     let request = json!({ "generation": old.generation(), "wait_secs": wait.as_secs() });
     old.call("daemon.drain", request).await?;
-    let child = successor(home, old.generation())?;
+    let child = successor(home, old.generation(), &status)?;
     // Its connection stays open until then: the old daemon goes on when it closes.
     let new = connect_holding(home, true, Some(start), Some((lock, child))).await?;
     Ok(Some((status, new.expect("started"))))

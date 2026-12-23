@@ -13,7 +13,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -152,7 +152,7 @@ type Stamp = (u64, u64, i64, i64);
 
 pub struct Providers {
     home: PathBuf,
-    offline: AtomicBool,
+    offline: Arc<AtomicBool>,
     versions: Mutex<HashMap<PathBuf, (Stamp, String)>>,
     /// One install or update at a time.
     changing: tokio::sync::Mutex<()>,
@@ -173,10 +173,10 @@ fn refuse(code: ErrorCode, message: impl Into<String>) -> SeiError {
 }
 
 impl Providers {
-    pub fn new(home: PathBuf, offline: bool) -> Self {
+    pub fn new(home: PathBuf, offline: Arc<AtomicBool>) -> Self {
         Self {
             home,
-            offline: offline.into(),
+            offline,
             versions: Mutex::default(),
             changing: tokio::sync::Mutex::default(),
         }

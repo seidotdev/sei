@@ -6,7 +6,10 @@ use ipnet::IpNet;
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::net::TcpStream;
@@ -56,14 +59,16 @@ pub struct Egress {
     tls: TlsConnector,
     closed: Vec<IpNet>,
     loopback: bool,
+    offline: Arc<AtomicBool>,
 }
 
 impl Egress {
-    /// `loopback` opens this machine's own addresses. It is for tests.
+    /// `loopback` opens this machine's own addresses. It is for tests. Nothing goes anywhere once
+    /// `offline` is set.
     // shortcut: `ring` has no post-quantum key exchange, which is all the deprecation says. Move
     // to `aws-lc-rs` when a C toolchain on every build target is acceptable.
     #[expect(deprecated)]
-    pub fn new(loopback: bool) -> io::Result<Self> {
+    pub fn new(loopback: bool, offline: Arc<AtomicBool>) -> io::Result<Self> {
         let mut roots = RootCertStore::empty();
         roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
         let tls = ClientConfig::builder()
@@ -73,7 +78,12 @@ impl Egress {
             tls: TlsConnector::from(Arc::new(tls)),
             closed: CLOSED.map(|net| net.parse().expect("a network")).into(),
             loopback,
+            offline,
         })
+    }
+
+    pub fn offline(&self) -> bool {
+        self.offline.load(Ordering::Relaxed)
     }
 
     pub fn open(&self, ip: IpAddr) -> bool {
@@ -118,6 +128,10 @@ impl Egress {
     /// mean another one afterwards.
     async fn reach(&self, url: &Url) -> Result<Box<dyn Stream>, Refused> {
         let unreached = |e: &dyn std::fmt::Display| Refused::Unreached(e.to_string());
+        // Before the name is looked up, which would already tell somebody.
+        if self.offline() {
+            return Err(unreached(&"this Space is offline"));
+        }
         let https = matches!(url.scheme(), "https" | "wss");
         if !https && !self.loopback {
             return Err(Refused::Address("only https is allowed"));
@@ -203,7 +217,7 @@ fn inside(ip: IpAddr) -> Option<Ipv4Addr> {
 #[test]
 fn a_name_that_also_leads_to_a_closed_address_is_closed() {
     let at = |all: &[&str]| all.iter().map(|at| at.parse().unwrap()).collect::<Vec<_>>();
-    let egress = Egress::new(false).unwrap();
+    let egress = Egress::new(false, Arc::default()).unwrap();
     assert!(egress.all_open(&at(&["8.8.8.8:443", "[2606:4700::1111]:443"])));
     assert!(!egress.all_open(&at(&["8.8.8.8:443", "10.0.0.1:443"])));
 }

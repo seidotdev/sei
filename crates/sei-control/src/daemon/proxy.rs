@@ -20,7 +20,7 @@ use std::{
     convert::Infallible,
     io,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
 use tokio::{
@@ -97,6 +97,7 @@ impl Proxy {
     pub fn new(
         mut credentials: Vec<Credential>,
         ambient: &HashMap<String, String>,
+        offline: Arc<AtomicBool>,
     ) -> io::Result<Self> {
         // Tests have their services on this machine. A release has no such door.
         let loopback = cfg!(debug_assertions) && ambient.contains_key("SEI_TEST_LOOPBACK");
@@ -104,7 +105,7 @@ impl Proxy {
         credentials.extend(second);
         Ok(Self {
             credentials,
-            egress: Egress::new(loopback)?,
+            egress: Egress::new(loopback, offline)?,
             registry: Registry::default(),
             secrets: Default::default(),
         })
@@ -437,6 +438,10 @@ impl Proxy {
         if let Some(secret) = secrets.get(&credential.name) {
             return Ok(secret.clone());
         }
+        // 1Password may ask its own service for it.
+        if self.egress.offline() && matches!(credential.auth, AuthRef::OnePassword(_)) {
+            return Err("this Space is offline, so 1Password is not asked".into());
+        }
         let secret = credential.secret(ambient).await?;
         secrets.insert(credential.name.clone(), secret.clone());
         Ok(secret)
@@ -691,4 +696,21 @@ async fn pass(
             Request::from_parts(head, whole(body)),
         )
         .await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn one_password_is_not_asked_while_offline() {
+    let kept =
+        r#"{"name":"x","kind":"service","url":"https://api.example.test","auth":"op://v/i/f"}"#;
+    // Whether it could be started does not matter then.
+    let ambient = HashMap::from([("PATH".to_owned(), "/nowhere".to_owned())]);
+    let offline = Arc::new(AtomicBool::new(true));
+    let all = vec![serde_json::from_str(kept).unwrap()];
+    let proxy = Proxy::new(all, &ambient, offline.clone()).unwrap();
+    let why = proxy.unlock("x", &ambient).await.unwrap_err();
+    assert!(why.contains("offline"), "{why}");
+    offline.store(false, std::sync::atomic::Ordering::Relaxed);
+    let why = proxy.unlock("x", &ambient).await.unwrap_err();
+    assert!(why.contains("could not be started"), "{why}");
 }

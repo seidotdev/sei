@@ -3,6 +3,7 @@ mod acp;
 mod aside;
 mod bot;
 mod channel;
+mod doctor;
 mod estop;
 mod feed;
 mod mcp;
@@ -44,6 +45,18 @@ enum Command_ {
     Daemon {
         #[command(subcommand)]
         action: Daemon,
+    },
+    /// Check this machine and its Space. Starts and changes nothing, and works offline.
+    ///
+    /// Exits 1 if something needs your attention.
+    Doctor {
+        /// Also write a report to share, to this file or one in the current directory. It has
+        /// versions, numbers and states, and no text, name, path or key of yours. Sei sends it
+        /// nowhere.
+        #[arg(long, value_name = "FILE", num_args = 0..=1)]
+        bundle: Option<Option<PathBuf>>,
+        #[arg(long)]
+        json: bool,
     },
     /// Pair, list and revoke devices that may use this Space from elsewhere.
     Device {
@@ -776,6 +789,8 @@ enum Daemon {
     Run {
         #[arg(long)]
         explicit: bool,
+        #[arg(long)]
+        offline: bool,
         /// Read the launching environment from stdin instead of inheriting it.
         #[arg(long)]
         env_stdin: bool,
@@ -980,6 +995,7 @@ fn main() -> ExitCode {
                 };
                 return request::run(&home, request).await;
             }
+            Command_::Doctor { bundle, json } => return doctor::run(&home, bundle, json).await,
             Command_::Bot { action } => return bot::run(&home, action).await,
             Command_::Acp { agent } => return acp::serve(&home, &agent).await,
             Command_::Mcp { action } => return mcp::run(home, action).await,
@@ -1036,13 +1052,14 @@ fn main() -> ExitCode {
         match action {
             Daemon::Run {
                 explicit,
+                offline,
                 env_stdin,
                 replaces,
             } => {
                 // Detach from the launching terminal's session.
                 let _ = nix::unistd::setsid();
                 let ambient = launch_env(env_stdin).map_err(|e| (1, e.to_string()))?;
-                sei_control::daemon::run(&home, explicit, replaces, ambient)
+                sei_control::daemon::run(&home, explicit, offline, replaces, ambient)
                     .await
                     .map_err(|e| (e.exit_code(), e.to_string()))
             }
@@ -2109,6 +2126,11 @@ fn launch(home: &Path) -> Result<Child, LinkError> {
     launch_with(home, &[])
 }
 
+/// It is offline from its first moment, not from when it is told so.
+fn launch_offline(home: &Path) -> Result<Child, LinkError> {
+    launch_with(home, &["--offline"])
+}
+
 fn launch_with(home: &Path, args: &[&str]) -> Result<Child, LinkError> {
     use std::io::Write;
     // The daemon has no terminal to explain a bad configuration or a newer Space on.
@@ -2136,7 +2158,8 @@ fn launch_with(home: &Path, args: &[&str]) -> Result<Child, LinkError> {
 }
 
 async fn start(home: &Path, offline: bool) -> Result<(), LinkError> {
-    let mut connection = local::connect(home, false, Some(&launch))
+    let start: &local::Launcher = if offline { &launch_offline } else { &launch };
+    let mut connection = local::connect(home, false, Some(start))
         .await?
         .expect("started");
     let generation = connection.generation().to_owned();
@@ -2173,7 +2196,11 @@ async fn upgrade(home: &Path, wait: u64) -> Result<(), (u8, String)> {
         })?;
     }
     let wait = std::time::Duration::from_secs(wait);
-    let successor = |home: &Path, generation: &str| launch_with(home, &["--replaces", generation]);
+    let successor = |home: &Path, generation: &str, old: &Value| {
+        let mut args = vec!["--replaces", generation];
+        args.extend((old["offline"] == true).then_some("--offline"));
+        launch_with(home, &args)
+    };
     let replaced = (local::replace(home, &launch, successor, wait).await).map_err(|e| match e {
         LinkError::Refused(_) => fail(e),
         e => {
@@ -2190,7 +2217,7 @@ async fn upgrade(home: &Path, wait: u64) -> Result<(), (u8, String)> {
     };
     let generation = new.generation().to_owned();
     if old["resident"] == true {
-        let same = json!({ "generation": generation, "offline": old["offline"] });
+        let same = json!({ "generation": generation });
         new.call("daemon.start", same).await.map_err(fail)?;
     }
     println!("Sei daemon now runs version {version} (launch {generation}).");

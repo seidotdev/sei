@@ -5,7 +5,10 @@ use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use tokio_tungstenite::tungstenite::{Message, accept};
 
@@ -27,8 +30,10 @@ struct Chat {
     answers: Vec<&'static str>,
 }
 
-struct Service {
-    port: u16,
+pub struct Service {
+    pub port: u16,
+    /// How often anybody connected.
+    pub reached: Arc<AtomicUsize>,
     chat: Arc<Mutex<Chat>>,
 }
 
@@ -38,13 +43,20 @@ impl Service {
         let port = listener.local_addr().unwrap().port();
         let chat = Arc::new(Mutex::new(Chat::default()));
         let shared = chat.clone();
+        let reached = Arc::new(AtomicUsize::new(0));
+        let count = reached.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                count.fetch_add(1, Ordering::SeqCst);
                 let chat = shared.clone();
                 std::thread::spawn(move || serve(stream, port, &chat));
             }
         });
-        Self { port, chat }
+        Self {
+            port,
+            reached,
+            chat,
+        }
     }
 
     fn says(&self, id: i64, sender: i64, text: &str) {
@@ -190,7 +202,7 @@ app = "env://SLACK_APP"
 }
 
 /// The command and any daemon that it starts, with the keys.
-fn with_keys(home: &Path, args: &[&str]) -> Command {
+pub fn with_keys(home: &Path, args: &[&str]) -> Command {
     let mut command = command(home, "hang", args);
     command
         .env("FAKE_TURNS_LOG", home.join("turns.log"))
@@ -203,19 +215,19 @@ fn with_keys(home: &Path, args: &[&str]) -> Command {
     command
 }
 
-fn done(home: &Path, args: &[&str]) -> String {
+pub fn done(home: &Path, args: &[&str]) -> String {
     let out = with_keys(home, args).output().unwrap();
     assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
     text(&out.stdout)
 }
 
-fn refused(home: &Path, args: &[&str]) -> String {
+pub fn refused(home: &Path, args: &[&str]) -> String {
     let out = with_keys(home, args).output().unwrap();
     assert!(!out.status.success(), "{args:?}");
     text(&out.stderr) + &text(&out.stdout)
 }
 
-fn parsed(home: &Path, args: &[&str]) -> Value {
+pub fn parsed(home: &Path, args: &[&str]) -> Value {
     serde_json::from_str(&done(home, args)).unwrap()
 }
 
@@ -233,7 +245,7 @@ fn respond(home: &Path, card: &Value, choice: &str) {
     );
 }
 
-fn ready() -> (tempfile::TempDir, String, Service) {
+pub fn ready() -> (tempfile::TempDir, String, Service) {
     let (dir, _, project) = space();
     let home = dir.path();
     allow(home, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);

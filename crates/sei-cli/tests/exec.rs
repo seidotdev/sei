@@ -3818,7 +3818,7 @@ fn a_successor_that_dies_at_any_point_of_the_takeover_leaves_the_turn_to_whoever
     let (mut kept, mut moved) = (0, 0);
     for delay in [0, 5, 10, 15, 20, 25, 30, 40, 60, 100, 200] {
         let before = generation();
-        let successor = |_: &Path, launch: &str| {
+        let successor = |_: &Path, launch: &str, _: &serde_json::Value| {
             if delay == 0 {
                 // It has agreed to leave now, but not to somebody who means another daemon.
                 let args = ["daemon", "run", "--replaces", "someone"];
@@ -4592,6 +4592,9 @@ mod feed;
 
 #[path = "exec/mcp.rs"]
 mod mcp;
+
+#[path = "exec/offline.rs"]
+mod offline;
 
 #[path = "exec/proxy.rs"]
 mod proxy;

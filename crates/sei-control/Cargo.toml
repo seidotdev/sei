@@ -14,7 +14,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 jiff = "1.0.3"
-nix = { version = "0.31", features = ["dir", "fs", "net", "signal", "user"] }
+nix = { version = "0.31", features = ["dir", "feature", "fs", "net", "signal", "user"] }
 ring = "0.17"
 sei-crypto = { path = "../sei-crypto" }
 sei-link = { path = "../sei-link" }
