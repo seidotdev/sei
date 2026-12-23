@@ -16,7 +16,7 @@ fn a_finding_reaches_another_task_until_the_user_rejects_it() {
     let asks = |title: &str, tool: &str, given: Value| -> Value {
         let objective = format!("fake:diary {tool} {given}");
         let task = create(dir, &project, &["--objective", &objective, title]);
-        let (code, _, said) = run(dir, &task, &[]);
+        let (code, _, said) = run(dir, &task, &["--pass-env", "SYNTH_SECRET"]);
         assert_eq!(code, 0, "{said}");
         let got = fs::read(log.with_extension("log.diary")).unwrap();
         let got: Value = serde_json::from_slice(&got).unwrap();
@@ -30,8 +30,9 @@ fn a_finding_reaches_another_task_until_the_user_rejects_it() {
     let is = answer(&set);
     assert!(is["share"] == true && is["read"] == true, "{is}");
 
+    // The model knows the secret from its environment; Sei never saw it in the objective.
     let found =
-        json!({ "title": "The write lock", "summary": format!("SQLite held it; key {SECRET}") });
+        json!({ "title": "The write lock", "summary": "SQLite held it; key $SYNTH_SECRET" });
     let kept = asks("first", "sei_share_finding", found);
     assert_eq!(kept["shared"], true, "{kept}");
     let look = || {

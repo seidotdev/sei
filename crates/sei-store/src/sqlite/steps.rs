@@ -171,7 +171,8 @@ pub(super) fn settle(
         Outcome::Unknown => "faulted",
         _ => "failed",
     };
-    let said = json!({ "outcome": outcome, "reason": end.reason });
+    // By its ID the snapshot of what it left is found.
+    let said = json!({ "outcome": outcome, "reason": end.reason, "turn_id": end.turn_id });
     // A turn whose end nobody saw, or that somebody ended, is never followed by another.
     let next = next.filter(|_| phase == "failed");
     let goes_on = |wakes_at, gate_id| RunState {

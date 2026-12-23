@@ -120,6 +120,19 @@ pub enum Tasks {
     End { goal: String },
     /// Accept what a Task delivered. What waited for it may go on.
     Complete { task: String },
+    /// Bring what a completed Task left to a branch: it is put together with what is there, checked
+    /// again if that makes a difference, and kept on a line of its own. Your branch only moves
+    /// with `sei project apply`.
+    ///
+    /// Exits 0 only when it was delivered.
+    Deliver {
+        task: String,
+        /// The branch, instead of the one that the project's folder is on.
+        #[arg(long, value_name = "BRANCH")]
+        to: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Give a Task up. Its history stays.
     Cancel { task: String },
     /// Have a Task run by itself: at the times of a crontab, again and again after some time,
@@ -179,6 +192,10 @@ pub enum Tasks {
         /// Where the first run works, instead of the project's own checkout. The Task stays there.
         #[arg(long)]
         workspace: Option<String>,
+        /// Let the first run start from what this completed Task left, although it was not delivered
+        /// yet, in a checkout of its own. That one has to be delivered first later.
+        #[arg(long, value_name = "TASK", conflicts_with = "workspace")]
+        on: Option<String>,
         /// Codex on the first run, and what ran last on a later one, unless you name it: codex,
         /// claude or pi.
         #[arg(long, value_name = "NAME")]
@@ -349,6 +366,16 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                     println!("    checks came upon it {times} times");
                 }
                 used(&item["budget"], |told| println!("    {told}"));
+                for one in item["deliveries"].as_array().into_iter().flatten() {
+                    let to = text(one, "line");
+                    let told = match text(one, "state") {
+                        "sent" => format!("delivered to {to}"),
+                        "sending" => format!("being delivered to {to}"),
+                        "unknown" => format!("perhaps delivered to {to}"),
+                        _ => format!("not delivered to {to}: {}", line(text(one, "reason"))),
+                    };
+                    println!("    {told}");
+                }
             }
             Ok(())
         }
@@ -412,6 +439,43 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
         Tasks::Complete { task } => {
             change(home, "work_item.complete", json!({ "work_item_id": task })).await
         }
+        Tasks::Deliver { task, to, json } => {
+            by_a_person().map_err(fail)?;
+            let params = json!({ "work_item_id": task, "to": to });
+            let done = call(home, "work_item.deliver", params, Some(new_key())).await;
+            let done = done.map_err(fail)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&done).unwrap_or_default()
+                );
+            }
+            let (to, reason) = (text(&done, "line"), text(&done, "reason"));
+            match text(&done, "state") {
+                _ if json => {}
+                "there" => println!("{to} has this already"),
+                "sent" => {
+                    changes(&done["files"]);
+                    println!("delivered to {to}; `sei project apply` brings your branch there");
+                }
+                _ => {}
+            }
+            match text(&done, "state") {
+                "there" | "sent" => Ok(()),
+                "unknown" => Err((
+                    1,
+                    format!("nobody knows whether it was delivered: {reason}"),
+                )),
+                _ => {
+                    let output = done["output"].as_str().unwrap_or_default();
+                    let output = match output.is_empty() || json {
+                        true => String::new(),
+                        false => format!("\n{output}"),
+                    };
+                    Err((1, format!("not delivered to {to}: {reason}{output}")))
+                }
+            }
+        }
         Tasks::Cancel { task } => {
             change(home, "work_item.cancel", json!({ "work_item_id": task })).await
         }
@@ -441,6 +505,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
         Tasks::Run {
             task,
             workspace,
+            on,
             harness,
             model,
             pass_env,
@@ -452,12 +517,26 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             if found.first().is_some_and(|task| task["check"].is_object()) {
                 return change(home, "work_item.look", json!({ "work_item_id": task })).await;
             }
-            let params = json!({ "work_item_id": task, "workspace_id": workspace,
+            let params = json!({ "work_item_id": task, "workspace_id": workspace, "on": on,
                 "harness": harness, "model": model, "pass_env": pass_env,
                 "fresh_context": fresh_context, "reviewed": reviewed,
                 "background": no_wait, "interactive": attended() });
             exec(home, "work_item.run_again", params).await
         }
+    }
+}
+
+/// One line for each file that a delivery changes.
+pub(super) fn changes(files: &Value) {
+    for file in files.as_array().into_iter().flatten() {
+        let count = |name: &str| file[name].as_u64().map_or("-".into(), |n| n.to_string());
+        println!(
+            "{:<8}  +{} -{}  {}",
+            text(file, "status"),
+            count("insertions"),
+            count("deletions"),
+            line(text(file, "path"))
+        );
     }
 }
 

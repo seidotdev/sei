@@ -253,7 +253,7 @@ calls, asks = 0, []
 woken = False
 def diary(prompt):
     # Codex keeps the tools a thread was started with.
-    name, arguments = prompt.rsplit("fake:diary ", 1)[1].split(" ", 1)
+    name, arguments = os.path.expandvars(prompt.rsplit("fake:diary ", 1)[1]).split(" ", 1)
     if name not in state("tools").split():
         return finish("failed")
     given = json.JSONDecoder().raw_decode(arguments)[0]

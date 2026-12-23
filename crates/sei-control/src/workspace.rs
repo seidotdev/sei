@@ -103,6 +103,16 @@ pub struct Archived {
     pub losses: Vec<Loss>,
 }
 
+/// How the directories of trials begin, beside those of workspaces.
+const TRIAL: &str = "check-";
+
+/// See [`Workspaces::trial`].
+pub struct Trial {
+    project: RegisteredProject,
+    branch: String,
+    pub root: PathBuf,
+}
+
 pub struct Workspaces {
     home: PathBuf,
     store: StorePool,
@@ -353,14 +363,37 @@ impl Workspaces {
                 return Err(e);
             }
         };
+        let (paths, hooks) = (self)
+            .furnish(
+                &project,
+                &workspace.root_path,
+                &workspace.workspace_id.to_string(),
+                (kind == CheckoutKind::Worktree, !sandbox),
+            )
+            .await?;
+        Ok(Opened {
+            workspace,
+            checkouts,
+            paths,
+            hooks,
+        })
+    }
+
+    /// Prepare a checkout that was just made as the approved `sei.json` says.
+    async fn furnish(
+        &self,
+        project: &RegisteredProject,
+        root: &str,
+        id: &str,
+        (worktree, services): (bool, bool),
+    ) -> Result<(Vec<checkout::Linked>, HookState), SeiError> {
         let mut paths = Vec::new();
-        let hooks = match self.hooks_for(&project, &workspace.root_path).await? {
+        let hooks = match self.hooks_for(project, root).await? {
             Err(state) => state,
             Ok(config) => {
-                let cwd = PathBuf::from(&workspace.root_path);
-                let id = workspace.workspace_id.to_string();
+                let cwd = PathBuf::from(root);
                 // Before setup, which may need the shared or copied files.
-                if kind == CheckoutKind::Worktree {
+                if worktree {
                     let (source, wt) = (PathBuf::from(&project.root_path), cwd.clone());
                     let (shared, include) =
                         (config.worktree.shared_paths.clone(), config.include.clone());
@@ -369,22 +402,22 @@ impl Workspaces {
                 }
                 let hooks = self
                     .running
-                    .run_hooks(&id, &config.hooks.setup, &cwd, HOOK_TIMEOUT)
+                    .run_hooks(id, &config.hooks.setup, &cwd, HOOK_TIMEOUT)
                     .await
                     .map_err(io_error)?;
-                let mut services = Vec::new();
+                let mut started = Vec::new();
                 let mut previews = Vec::new();
                 // Nothing outside a sandbox could reach a service in it.
-                if !sandbox
+                if services
                     && hooks
                         .iter()
                         .all(|h| h.code.is_none_or(|c| c == 0) && !h.timed_out)
                 {
                     self.running
-                        .start_services(&id, &config.services, &cwd)
+                        .start_services(id, &config.services, &cwd)
                         .await
                         .map_err(io_error)?;
-                    services = config.services.iter().map(|s| s.name.clone()).collect();
+                    started = config.services.iter().map(|s| s.name.clone()).collect();
                     previews = config
                         .services
                         .iter()
@@ -397,17 +430,115 @@ impl Workspaces {
                 }
                 HookState::Ran {
                     hooks,
-                    services,
+                    services: started,
                     previews,
                 }
             }
         };
-        Ok(Opened {
-            workspace,
-            checkouts,
-            paths,
-            hooks,
-        })
+        Ok((paths, hooks))
+    }
+
+    /// A checkout with nothing but `commit` in it, to try something out. No Session ever works
+    /// there, and it is gone after [`Self::end_trial`].
+    pub async fn trial(
+        &self,
+        project_id: ProjectId,
+        sandbox: bool,
+        commit: String,
+    ) -> Result<Trial, SeiError> {
+        let project = self.store.project(project_id).await?;
+        let key = format!("{TRIAL}{}", ulid::Ulid::generate());
+        let name = repo_name(&project.root_path);
+        let all = match sandbox {
+            true => self.sandboxes(),
+            false => self.managed_root(),
+        };
+        let dir = all.join(project_id.to_string()).join(&key);
+        let root = match sandbox {
+            true => dir.join("work").join(name),
+            false => dir.join(name),
+        };
+        let trial = Trial {
+            branch: format!("sei/{key}"),
+            root,
+            project,
+        };
+        let template = self.home.join("templates").join(project_id.to_string());
+        let (repo, at, branch) = (
+            PathBuf::from(&trial.project.root_path),
+            trial.root.clone(),
+            trial.branch.clone(),
+        );
+        let made = blocking(move || match sandbox {
+            true => sandbox::create(&repo, &at, &branch, &commit),
+            false => checkout::create_worktree(&repo, &template, &at, &branch, &commit),
+        });
+        let ready = match made.await {
+            Ok(_) => {
+                let root = trial.root.to_string_lossy();
+                let ready = self.furnish(&trial.project, &root, &key, (true, false));
+                ready.await.and_then(|(_, hooks)| match hooks {
+                    HookState::Ran { hooks, .. }
+                        if hooks
+                            .iter()
+                            .any(|h| h.timed_out || h.code.is_some_and(|code| code != 0)) =>
+                    {
+                        Err(error(
+                            ErrorCode::Conflict,
+                            "the setup in `sei.json` failed there",
+                        ))
+                    }
+                    _ => Ok(()),
+                })
+            }
+            Err(e) => Err(e),
+        };
+        match ready {
+            Ok(()) => Ok(trial),
+            Err(e) => {
+                self.end_trial(&trial).await;
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn end_trial(&self, trial: &Trial) {
+        let root = trial.root.to_string_lossy();
+        self.remove_disk(&trial.project, &root, &trial.branch, None)
+            .await;
+    }
+
+    /// Remove the trials of a daemon that did not get to it.
+    pub async fn end_trials(&self) -> Result<(), SeiError> {
+        for (all, below) in [(self.managed_root(), ""), (self.sandboxes(), "work")] {
+            let left = blocking(move || {
+                let list = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten();
+                let mut left = Vec::new();
+                for project in list(&all) {
+                    let trials = list(&project.path())
+                        .filter(|dir| dir.file_name().to_string_lossy().starts_with(TRIAL));
+                    for dir in trials {
+                        let name = project.file_name().to_string_lossy().into_owned();
+                        let key = dir.file_name().to_string_lossy().into_owned();
+                        left.extend(
+                            list(&dir.path().join(below))
+                                .map(|at| (name.clone(), key.clone(), at.path())),
+                        );
+                    }
+                }
+                Ok(left)
+            });
+            for (project, key, root) in left.await? {
+                let Ok(id) = project.parse() else { continue };
+                let trial = Trial {
+                    project: self.store.project(id).await?,
+                    branch: format!("sei/{key}"),
+                    root,
+                };
+                self.end_trial(&trial).await;
+            }
+        }
+        Ok(())
     }
 
     async fn remove_disk(

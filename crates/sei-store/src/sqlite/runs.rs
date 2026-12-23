@@ -1,7 +1,7 @@
 //! Tasks, and the runs that carry them out one at a time in the Task's own Session.
 use super::{
-    Result, StoreError, StorePool, bots, branch, budget, dispatch, duties, effects, feed, graph,
-    handoff, patrols,
+    Result, StoreError, StorePool, bots, branch, budget, deliveries, dispatch, duties, effects,
+    feed, graph, handoff, patrols,
     project::{NOW, new_id},
     schedule, seal, session, steps,
 };
@@ -730,6 +730,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             outside: r.get(18)?,
             check: None,
             noticed: None,
+            deliveries: Vec::new(),
         };
         Ok((view, r.get::<_, bool>(19)?))
     })?;
@@ -749,6 +750,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
         if view.kind == "task" && view.lifecycle == "open" {
             view.held_back = graph::held_back(db, &view.id)?.map(str::to_owned);
         }
+        view.deliveries = deliveries::last(db, Some(&view.id))?;
         if view.goal_id.is_some() {
             view.noticed = patrols::noticed(db, &view.id)?;
         }

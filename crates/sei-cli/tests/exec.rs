@@ -4578,6 +4578,9 @@ mod channels;
 #[path = "exec/checks.rs"]
 mod checks;
 
+#[path = "exec/deliveries.rs"]
+mod deliveries;
+
 #[path = "exec/estop.rs"]
 mod estop;
 

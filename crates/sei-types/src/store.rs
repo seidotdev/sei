@@ -2152,6 +2152,68 @@ pub struct WorkItemView {
     /// Of a check.
     pub check: Option<CheckView>,
     pub noticed: Option<Noticed>,
+    /// The last one to each branch.
+    pub deliveries: Vec<DeliveryView>,
+}
+
+/// The code that the last run of a completed Task left, and what shows that it is good.
+#[derive(Clone, Debug)]
+pub struct Deliverable {
+    pub title: String,
+    /// The folder of the project.
+    pub project: (crate::id::ProjectId, String),
+    /// Where the work was done.
+    pub checkout: String,
+    pub snapshot: crate::id::CheckpointId,
+    /// The check that this exact code passed. Without one, the user looked at it and accepted it.
+    pub check: Option<String>,
+}
+
+/// To move the line of a branch from exactly `old` to `new`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryIntent {
+    pub operation_id: String,
+    pub task_id: crate::id::WorkItemId,
+    pub line: String,
+    pub old: Option<String>,
+    /// `None` if it came to no such commit.
+    pub new: Option<String>,
+    pub snapshot: crate::id::CheckpointId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DeliveryView {
+    pub operation_id: String,
+    pub task_id: String,
+    pub line: String,
+    /// `sending`, `sent`, `failed`, `unknown`, or `dropped` once the user has seen that.
+    pub state: String,
+    pub old: Option<String>,
+    pub commit: Option<String>,
+    pub reason: Option<String>,
+    pub at: String,
+}
+
+/// What was delivered to the lines of a project. One that is under way holds up the others to the
+/// same line, until it is known what became of it.
+pub trait DeliveryStore {
+    /// Refused if the Task has nothing that may be delivered now.
+    async fn deliverable(&self, task: crate::id::WorkItemId) -> StoreResult<Deliverable>;
+    async fn delivery(&self, operation_id: &str) -> StoreResult<Option<DeliveryView>>;
+    /// Asked for right before the line is moved. All of [`Self::deliverable`] has to hold still.
+    async fn begin_delivery(&self, intent: &DeliveryIntent) -> StoreResult<()>;
+    /// Nothing was moved, and `why`.
+    async fn delivery_failed(&self, intent: &DeliveryIntent, why: &str) -> StoreResult<()>;
+    async fn delivery_is(&self, operation_id: &str, fact: EffectFact) -> StoreResult<DeliveryView>;
+    /// Those that nobody knows the end of, with the project of each.
+    async fn deliveries_left(&self) -> StoreResult<Vec<(crate::id::ProjectId, DeliveryView)>>;
+    /// The user has looked at a card about one. What nobody knew counts as over with that.
+    async fn delivery_seen(&self, card: &str, version: &str) -> StoreResult<()>;
+    /// The project's own folder, if Sessions worked there.
+    async fn checkout_at(
+        &self,
+        project: crate::id::ProjectId,
+    ) -> StoreResult<Option<crate::id::CheckoutId>>;
 }
 
 /// Tasks, and the runs that carry them out one at a time in the Task's own Session.

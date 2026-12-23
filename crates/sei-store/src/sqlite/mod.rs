@@ -6,6 +6,7 @@ mod branch;
 mod budget;
 mod channels;
 mod cold;
+mod deliveries;
 mod devices;
 mod diary;
 mod dispatch;

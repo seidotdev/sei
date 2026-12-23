@@ -270,7 +270,7 @@ fn settle(tx: &Transaction<'_>, id: &str, fact: &EffectFact) -> Result<EffectVie
 
 fn unsettled(tx: &Transaction<'_>) -> Result<Vec<EffectView>> {
     tx.execute(
-        &format!("UPDATE effect_receipts SET state='unknown',last_error='nobody saw what became of it',updated_at={NOW} WHERE state='sending' AND external_ref IS NULL"),
+        &format!("UPDATE effect_receipts SET state='unknown',last_error='nobody saw what became of it',updated_at={NOW} WHERE state='sending' AND external_ref IS NULL AND action<>'line'"),
         [],
     )?;
     open(tx)
@@ -278,7 +278,7 @@ fn unsettled(tx: &Transaction<'_>) -> Result<Vec<EffectView>> {
 
 fn open(db: &Connection) -> Result<Vec<EffectView>> {
     let mut query = db.prepare(&format!(
-        "SELECT {OF} FROM effect_receipts WHERE state IN ('pending','sending','unknown') AND connector_id IS NULL ORDER BY rowid"
+        "SELECT {OF} FROM effect_receipts WHERE state IN ('pending','sending','unknown') AND connector_id IS NULL AND action<>'line' ORDER BY rowid"
     ))?;
     Ok(query
         .query_map([], view)?

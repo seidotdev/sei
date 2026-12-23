@@ -37,6 +37,7 @@ mod bots;
 mod branch;
 mod channels;
 mod checks;
+mod deliveries;
 mod estop;
 mod feed;
 mod native;
@@ -593,7 +594,7 @@ pub async fn run(
     }
     // Nobody reads yet, so this usually finishes at once. A large Space goes on with it while the
     // daemon answers already: what was purged is out of reach since it was confirmed.
-    let _ = tokio::time::timeout(Duration::from_secs(2), finish_purges(&store)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), finish_purges(&home, &store)).await;
     // This daemon alone holds the Space now, so what no Worker uses was left by a dead one.
     for file in std::fs::read_dir(home.join(TMP))
         .into_iter()
@@ -695,6 +696,11 @@ pub async fn run(
     let channels = channels::wanted(&shared).await.map_err(DaemonError::Init)?;
     shared.update(|life| (life.remote, life.channels) = (remote, channels));
     // Nobody can create a workspace yet, so every directory without a record was left behind.
+    if shared.held.is_none()
+        && let Err(e) = deliveries::recover(&shared).await
+    {
+        eprintln!("sei: earlier deliveries were not looked up: {}", e.message);
+    }
     if let Err(e) = shared.workspaces.quarantine_orphans().await {
         eprintln!("sei: leftover worktrees were not listed: {}", e.message);
     }
@@ -1843,9 +1849,9 @@ async fn release(shared: &Shared, matches: impl Fn(&Loaded) -> bool) {
 
 /// History stays closed until every copy of purged text is gone, so keep trying: a reader or an
 /// attachment's grace period can hold it up.
-async fn finish_purges(store: &StorePool) -> Result<bool, SeiError> {
+async fn finish_purges(home: &Path, store: &StorePool) -> Result<bool, SeiError> {
     use sei_store::PurgeStore;
-    let done = match crate::checkpoint::forget_purged(store).await {
+    let done = match crate::checkpoint::forget_purged(home, store).await {
         Ok(()) => store.collect_purges().await,
         Err(e) => Err(e),
     };
@@ -1896,7 +1902,7 @@ async fn sweep(shared: Arc<Shared>) {
         if shared.life.lock().unwrap().phase == Phase::Serving {
             shared.keep_endpoint();
         }
-        let _ = finish_purges(&shared.store).await;
+        let _ = finish_purges(&shared.path, &shared.store).await;
         if archiving <= tokio::time::Instant::now() {
             archiving = archive(&shared).await;
         }
@@ -2275,6 +2281,8 @@ async fn handle(
         "work_item.create" => tasks::create(shared, params, key).await,
         "work_item.board" => tasks::board(shared, params).await,
         "work_item.goals" => tasks::goals(shared).await,
+        "work_item.deliver" => deliveries::deliver(shared, params, key).await,
+        "project.apply" => deliveries::apply(shared, params).await,
         "work_item.schedule" => tasks::schedule(shared, params, key).await,
         "work_item.approve" | "work_item.complete" | "work_item.cancel" | "work_item.update"
         | "work_item.look" | "work_item.allow" | "work_item.end" => {
@@ -2800,7 +2808,7 @@ async fn accept_exec(
         prepare(shared, project, &choice.provider, sandboxed, params).await?;
     let workspace = match existing {
         Some(workspace) => workspace,
-        None => own_checkout(shared, project, false, &title, &key).await?,
+        None => own_checkout(shared, project, false, None, &title, &key).await?,
     };
     // Refused while a rollback is changing the checkout, before the input is accepted.
     let hold = shared.checkpoints.hold(workspace.checkout_id)?;
@@ -2854,6 +2862,7 @@ async fn own_checkout(
     shared: &Shared,
     project: ProjectId,
     sandbox: bool,
+    base: Option<String>,
     title: &str,
     key: &str,
 ) -> Result<sei_types::store::WorkspaceView, SeiError> {
@@ -2861,12 +2870,12 @@ async fn own_checkout(
         &StoreCaller::Host,
         project,
         Some(title.to_owned()),
-        match sandbox {
+        match sandbox || base.is_some() {
             true => CheckoutKind::Worktree,
             false => CheckoutKind::LocalCheckout,
         },
         sandbox,
-        None,
+        base,
         Vec::new(),
         format!("{key}/workspace"),
     );

@@ -2,6 +2,7 @@
 //! in them, and the vendor harnesses that do the work. It never touches the store.
 pub mod checkout;
 pub mod checkpoint;
+pub mod delivery;
 pub mod files;
 pub mod harness;
 pub mod hooks;

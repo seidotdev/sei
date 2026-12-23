@@ -101,7 +101,7 @@ Sei checks the whole tree, including access, budget, available slots and Session
 
 ### When a task is waiting for another task
 
-> `sei tasks` has dependencies, drafts and Goal limits. Decision cards and verified results are planned: for now you accept a result with `sei tasks complete`, and `sei tasks goals` shows Tasks that wait for each other.
+> `sei tasks` has dependencies, drafts and Goal limits. Decision cards for full Goals and verified results are planned: for now you accept a result with `sei tasks complete`, and `sei tasks goals` shows Tasks that wait for each other.
 
 A task can wait for a draft in another Goal in the same Space. Each prerequisite needs a verified result. Linking tasks keeps their permissions, budgets and limits separate. Cancelling a task leaves the other Goal's work intact. If a prerequisite is cancelled or rejected without a usable result, review the blocked task and revise the plan.
 
@@ -115,19 +115,39 @@ If you add the review after the build starts, you can keep the build. Sei checks
 
 A task can have only one open run. **Retry** is available only if the most recent run has a confirmed failure and its original inputs are still available. It reuses that run and its original inputs. **Run Again** starts a new run using the current task definition. Both actions keep the task’s original Session. Neither can start while a person holds the task, a stop is in effect, or the task has subtasks. If you purged required inputs, [check what you can still recover](./security.md#after-a-purge).
 
-### Safe Local Landing & Forge Merge Queues
+### From a Task's result to your branch
 
-**Planned workflow.** A background task saves a separate, fixed version of its work. Open the task to inspect the changes and the target. Check these three results separately.
+A Task that you accepted is not on your branch yet. Three things are true one after the other, and Sei keeps them apart:
 
-- **Verified** means the candidate passed its required checks.
-- **Delivered** identifies the destination that accepted the change. A private integration line gives later tasks a shared starting point.
-- **Applied** means the change reached your working copy. Background delivery leaves your branch, files and staged changes alone.
+- **Verified:** the Task's check passed in the checkout that the Task worked in.
+- **Delivered:** its work is on a private line that Sei keeps for the branch, together with all that was delivered before.
+- **Applied:** your own branch is there too. Only you do that.
 
-To bring a change into your working copy, review the full difference against your current branch and explicitly choose to apply it. Sei checks the branch, starting version, local changes, prerequisites, evidence and permission again. If it cannot confirm a safe update, it keeps the candidate for you to review later.
+```bash
+sei tasks deliver <task-id>                      # check it together with the rest, and keep it
+sei project apply <project-id>                   # see what is there and not on your branch
+sei project apply <project-id> --commit <commit> # bring your branch there
+```
 
-Local automatic integration requires permission and a private target that only Sei can update. If another task lands first, Sei checks the combined version before advancing the target. If that check fails, the task shows the failure alongside the original candidate's results. After an interruption, Sei checks what landed before trying again. If the result is uncertain, look for one decision in Feed for that target. Other targets can continue.
+**Checked as it will be there.** Two changes can each be good and break something together. Sei puts the work on top of the line and runs the Task's check on exactly that result, in a checkout of its own. If exactly these files passed already, it does not run again. When the line moves meanwhile, Sei starts over with what is there now. A Task without a check can only be delivered while nothing else changed on the branch since, because nothing could show that both go together.
 
-**Working on dependent changes.** Suppose one task adds a sign-in method and another builds the form that calls it. By default, the second task waits for integration and checks that the method is available. To start earlier, explicitly select a verified candidate as the starting version. The task needs its own permission to read and use that version. If the candidate changes or is withdrawn, Sei keeps the work and pauses delivery for review. The method must land separately before the form can land. Sei checks the combined result again, including whether the form would restore a withdrawn change.
+**When it does not fit.** The branch, the line and the work all stay as they are, and a `delivery` card says why: the check failed, or both changed the same places. Let a new Task start from the branch as it is now, or merge by hand. The line is in your repository as `refs/sei/integration/<branch>`. When you committed to the branch yourself, the next delivery goes on top of that. When you and the line went different ways, Sei asks you to merge one into the other first.
+
+**After an interruption.** Sei writes down what it is about to do before it moves the line. If it is stopped in between, it looks at the line and never repeats the step. If it cannot tell what happened, nothing else is delivered to that branch until you have looked at the card. Other branches go on.
+
+**Building on work that is not delivered.** Suppose one Task adds a sign-in method and another builds the form that calls it. The second one can start early, from what the first one left:
+
+```bash
+sei tasks run <form-task> --on <sign-in-task>
+```
+
+The first one has to be completed, and it has to be delivered before the second one can be. Sei refuses otherwise, so that nothing gets to your branch as a part of something else.
+
+If a Task turns out to need another one first, nothing more goes out: Sei checks what it depends on again right before it delivers, pushes or publishes. The work stays.
+
+### Pull requests and merge queues
+
+> Planned, apart from what a project's [outbound permissions](../cli/commands.md#credentials-that-sei-keeps) allow now.
 
 - **Pull requests** — Permission to open a pull request does not authorize a merge. Even a passing review leaves this decision with you.
 - **Automatic merges** — Joining a queue that can merge, enabling auto-merge, or updating a pull request that could merge automatically requires your approval or a matching standing merge policy. Sei checks the repository, target branch and reviewed revision again before submitting. If your host cannot enforce that revision, Sei leaves automatic merging off.

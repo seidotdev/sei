@@ -142,7 +142,7 @@ async fn run(
     shared.queues.send_replace(());
     shared.alarm.notify_one();
     let done = done?;
-    let cleared = finish_purges(&shared.store).await;
+    let cleared = finish_purges(&shared.path, &shared.store).await;
     let indexed = shared.derived.catch_up().await;
     let finished = indexed && matches!(cleared, Ok(true));
     let copies = match request.vendor_copies {

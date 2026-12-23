@@ -1,7 +1,8 @@
 //! What waits for a person. A card is read from what is there and never stored, so it can neither
 //! outlive what it stands for nor miss it.
 use super::{
-    Result, StoreError, StorePool, authorization, bots, channels, dispatch, estop, gates, graph,
+    Result, StoreError, StorePool, authorization, bots, channels, deliveries, dispatch, estop,
+    gates, graph,
     project::{NOW, new_id},
     session::{self, OBSERVED},
 };
@@ -118,6 +119,10 @@ fn questions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
     Ok(())
 }
 
+/// Whether approved work waits for this Task, however many Tasks that are.
+const HOLDS_UP: &str = "EXISTS(SELECT 1 FROM work_item_edges e JOIN work_items d ON d.id=e.task_id
+    WHERE e.depends_on_id=w.id AND d.lifecycle='open' AND d.plan_status='ready')";
+
 /// How many open Tasks wait for this one.
 fn waiting_for(db: &Connection, task: Option<&str>) -> Result<i64> {
     Ok(db
@@ -146,6 +151,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         split: bool,
         missed: Option<String>,
         goes_on: bool,
+        holds_up: bool,
     }
     // A Task that somebody took over, or that waits for an answer, asks for nothing else.
     let rows: Vec<Row> = db
@@ -154,13 +160,14 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                w.objective_md,w.done_when_md,r.id,r.outcome,
                (SELECT s.result_json->>'$.reason' FROM run_steps s WHERE s.run_id=r.id ORDER BY s.rowid DESC LIMIT 1),
                EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id) AS split,
-               CASE WHEN {missed} THEN w.trigger_config_json->>'$.missed.why' END,{goes_on}
+               CASE WHEN {missed} THEN w.trigger_config_json->>'$.missed.why' END,{goes_on},{holds_up}
              FROM work_items w LEFT JOIN runs r ON r.id=
                (SELECT id FROM runs l WHERE l.task_id=w.id ORDER BY l.admitted_at DESC,l.id DESC LIMIT 1)
              WHERE w.kind='task' AND w.execution_mode<>'wake_bot' AND (
                (w.lifecycle='completed' AND w.notify_on_done=1)
                OR (w.lifecycle='open' AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND (
-                 (w.plan_status='draft' AND (w.proposed_in IS NOT NULL OR w.origin_role='unknown' OR {from})
+                 (w.plan_status='draft' AND (w.proposed_in IS NOT NULL OR w.origin_role='unknown' OR {from}
+                   OR {holds_up})
                    AND NOT EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND g.lifecycle<>'open'))
                  OR (w.plan_status='ready'
                    AND NOT EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.work_item_id=w.id)
@@ -169,6 +176,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                      THEN NOT EXISTS(SELECT 1 FROM work_items w2 WHERE w2.parent_id=w.id AND {undone})
                      ELSE coalesce(r.outcome,'') IN ('failed','faulted') OR (r.outcome='completed' AND NOT {goes_on}) OR {missed} END))))",
             held = HELD.0,
+            holds_up = HOLDS_UP,
             missed = MISSED,
             goes_on = super::schedule::GOES_ON,
             from = channels::FROM,
@@ -192,6 +200,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 split: r.get(13)?,
                 missed: r.get(14)?,
                 goes_on: r.get(15)?,
+                holds_up: r.get(16)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -207,7 +216,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             let start = option("approve", "Approve and start", None);
             (
                 "proposal",
-                false,
+                row.holds_up,
                 vec![start, option("reject", "Reject", None)],
             )
         } else if row.missed.is_some() {
@@ -359,7 +368,7 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     tasks(db, &mut all)?;
     sessions(db, &mut all)?;
     held(db, &mut all)?;
-    for card in channels::undelivered(db)? {
+    for card in (channels::undelivered(db)?.into_iter()).chain(deliveries::cards(db)?) {
         all.push(versioned(card)?);
     }
     all.sort_by(|a, b| {

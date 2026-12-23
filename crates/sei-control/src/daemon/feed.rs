@@ -108,6 +108,11 @@ pub(super) async fn respond(
         store.message_seen(id, seen).await?;
         return Ok(json!({ "message_id": id, "seen": true }));
     }
+    if card.kind == "delivery" {
+        let view = acting(view, &card, false).await?;
+        deliveries::over(&view, id, seen).await?;
+        return Ok(json!({ "operation_id": id, "seen": true }));
+    }
     let session = card.session_id.clone();
     let (method, params) = match choice {
         "resume" => (

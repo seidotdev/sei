@@ -787,6 +787,13 @@ async fn a_purged_snapshot_leaves_the_repository_even_when_its_worktree_is_gone(
         let sql = "UPDATE checkpoints SET status='stale' WHERE id=?";
         assert_eq!(db.execute(sql, [id.to_string()]).unwrap(), 1);
     };
+    // Kept for a delivery as well, in Sei's own repository and, to start from, in this one.
+    let lines = sei_control::checkpoint::kept(&space.home, project);
+    git(&repo, &["init", "-q", "--bare", lines.to_str().unwrap()]);
+    let work = |id: &CheckpointId| format!("refs/sei/candidates/t/{id}");
+    let to = format!("HEAD:{}", work(&ids[0]));
+    git(&repo, &["push", "-q", lines.to_str().unwrap(), &to]);
+    git(&repo, &["update-ref", &work(&ids[0]), "HEAD"]);
     let before = observable(&repo);
     purged(&ids[0]);
     let why = checkpoints.rollback(ids[0]).await.unwrap_err();
@@ -794,13 +801,14 @@ async fn a_purged_snapshot_leaves_the_repository_even_when_its_worktree_is_gone(
     // Nor is it used while the repository still has it.
     let why = checkpoints.diff(ids[0], None).await.unwrap_err();
     assert!(why.message.contains("was purged"), "{}", why.message);
-    sei_control::checkpoint::forget_purged(&space.store)
+    sei_control::checkpoint::forget_purged(&space.home, &space.store)
         .await
         .unwrap();
     assert_eq!(
         refs().lines().collect::<Vec<_>>(),
         [name(&ids[1]), name(&ids[2])]
     );
+    assert_eq!(git(&lines, &["for-each-ref"]), "");
     assert!(checkpoints.diff(ids[0], None).await.is_err());
 
     // The directory it was taken in is gone, and somebody removed the ref already.
@@ -811,7 +819,7 @@ async fn a_purged_snapshot_leaves_the_repository_even_when_its_worktree_is_gone(
     git(&repo, &["update-ref", "-d", &name(&ids[2])]);
     purged(&ids[1]);
     purged(&ids[2]);
-    sei_control::checkpoint::forget_purged(&space.store)
+    sei_control::checkpoint::forget_purged(&space.home, &space.store)
         .await
         .unwrap();
     assert_eq!(refs(), "");

@@ -705,6 +705,22 @@ enum Project {
         #[arg(long, value_name = "on|off", value_parser = on_off)]
         read: Option<bool>,
     },
+    /// Show what was delivered to a branch and is not on yours yet. With `--commit`, bring your
+    /// branch there, which has to be the one that the project's folder is on.
+    ///
+    /// Nothing happens unless that is a plain step forward and leaves your uncommitted changes
+    /// alone.
+    Apply {
+        project_id: String,
+        /// The branch, instead of the one that the project's folder is on.
+        #[arg(long)]
+        line: Option<String>,
+        /// The commit that you were shown.
+        #[arg(long, value_name = "COMMIT")]
+        commit: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn on_off(text: &str) -> Result<bool, String> {
@@ -2276,6 +2292,40 @@ async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
             }
             let params = json!({ "project_id": project_id, "share": share, "read": read });
             ("project.results", params, None)
+        }
+        Project::Apply {
+            project_id,
+            line: to,
+            commit,
+            json,
+        } => {
+            if commit.is_some() {
+                by_a_person()?;
+            }
+            let params = json!({ "project_id": project_id, "line": to, "commit": commit });
+            let there = call(home, "project.apply", params, None).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&there).unwrap_or_default()
+                );
+                return Ok(());
+            }
+            let to = there["line"].as_str().unwrap_or_default();
+            let Some(commit) = there["commit"].as_str() else {
+                println!("nothing was delivered to {to} yet");
+                return Ok(());
+            };
+            if there["applied"] == true {
+                println!("your {to} has all that was delivered to it");
+                return Ok(());
+            }
+            for one in there["commits"].as_array().into_iter().flatten() {
+                println!("{}", line(one.as_str().unwrap_or_default()));
+            }
+            tasks::changes(&there["files"]);
+            println!("to bring your {to} there: sei project apply {project_id} --commit {commit}");
+            return Ok(());
         }
     };
     send(home, method, params, key).await

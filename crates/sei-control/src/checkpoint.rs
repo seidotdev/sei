@@ -5,13 +5,14 @@
 use sei_store::{BlobStore, CheckpointStore, ProjectStore, WorkspaceStore, sqlite::StorePool};
 use sei_types::{
     error::{ErrorCode, SeiError},
-    id::{AgentId, CheckoutId, CheckpointId, HostId, WorkspaceId},
+    id::{AgentId, CheckoutId, CheckpointId, HostId, ProjectId, WorkspaceId},
     schema::{CheckoutKind, Checkpoint, CheckpointKind, CheckpointStatus},
     store::{NewCheckpoint, WorkspaceView},
 };
 use sei_worker::{
     checkout::Member,
     checkpoint::{self as disk, GitSnapshot, Manifest},
+    delivery,
 };
 use serde_json::{Value, json};
 use std::{
@@ -130,9 +131,14 @@ pub async fn uncommit(dir: PathBuf, commit: String, head: Option<String>) -> Res
     }
 }
 
+/// Where the lines of a project are, see [`delivery::Lines`].
+pub fn kept(home: &Path, project: ProjectId) -> PathBuf {
+    home.join("deliveries").join(format!("{project}.git"))
+}
+
 /// Remove the Git refs of the snapshots that a purge took out of use, also from the repository a
 /// worktree that is gone belonged to. Files of plain folders are the store's own.
-pub async fn forget_purged(store: &StorePool) -> Result<(), SeiError> {
+pub async fn forget_purged(home: &Path, store: &StorePool) -> Result<(), SeiError> {
     for snapshot in store.discarded_checkpoints().await? {
         let Ok(Refs::Git { repos }) = serde_json::from_value(snapshot.refs_json) else {
             continue;
@@ -142,8 +148,16 @@ pub async fn forget_purged(store: &StorePool) -> Result<(), SeiError> {
         let members = ws.repos.map(serde_json::from_value::<Vec<Member>>);
         dirs.extend((members.into_iter().flatten().flatten()).map(|m| m.repo_path.into()));
         dirs.push(store.project(ws.project_id).await?.root_path.into());
+        let kept = kept(home, ws.project_id);
         let id = snapshot.id.to_string();
-        blocking(move || dirs.iter().try_for_each(|dir| disk::forget(dir, &id))).await?;
+        blocking(move || {
+            dirs.iter().try_for_each(|dir| {
+                disk::forget(dir, &id)?;
+                delivery::forget(dir, &id)
+            })?;
+            delivery::forget(&kept, &id)
+        })
+        .await?;
         store.checkpoint_removed(snapshot.id).await?;
     }
     Ok(())
@@ -544,6 +558,16 @@ impl Checkpoints {
             )
         })?;
         Ok(Alone { ws, _write })
+    }
+
+    /// Take a checkout that something other than a rollback is about to change.
+    pub fn only(&self, checkout: CheckoutId) -> Result<OwnedRwLockWriteGuard<()>, SeiError> {
+        self.lock(checkout).try_write_owned().map_err(|_| {
+            error(
+                ErrorCode::Conflict,
+                "a Session is working in this checkout; try again when its turn ends",
+            )
+        })
     }
 
     /// Put the code of `target` back. A protection snapshot of the current state is taken first

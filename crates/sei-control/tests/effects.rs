@@ -13,7 +13,7 @@ use sei_types::{
     schema::{CheckoutKind, ProjectKind, WorkItemKind},
     store::{
         Choice, EffectFact, EffectIntent, EffectView, ProjectRegistration, RunRequest, StoreCaller,
-        WorkItemDraft, WorkspaceCreate,
+        WorkItemChange, WorkItemDraft, WorkspaceCreate,
     },
 };
 use serde_json::{Value, json};
@@ -126,6 +126,27 @@ impl Remote for Loopback {
     }
 }
 
+fn release(key: &str) -> WorkItemDraft {
+    WorkItemDraft {
+        no_review: false,
+        notify: false,
+        check: None,
+        idempotency_key: key.into(),
+        kind: WorkItemKind::Task,
+        project_id: "prj_01JX0000000000000000000000".parse().unwrap(),
+        parent_id: None,
+        goal_id: None,
+        title: "Release".into(),
+        objective: None,
+        done_when: None,
+        verify: None,
+        depends_on: Vec::new(),
+        draft: false,
+        from_task: None,
+        budget: None,
+    }
+}
+
 /// A Task whose first run is at a step that has not begun, and an action that a grant allows.
 async fn fixture(space: &Path) -> (StorePool, AgentId, EffectIntent) {
     let host = &StoreCaller::Host;
@@ -152,22 +173,8 @@ async fn fixture(space: &Path) -> (StorePool, AgentId, EffectIntent) {
     };
     let workspace = store.create_workspace(host, &workspace).await.unwrap();
     let task = WorkItemDraft {
-        no_review: false,
-        notify: false,
-        check: None,
-        idempotency_key: "t".into(),
-        kind: WorkItemKind::Task,
         project_id,
-        parent_id: None,
-        goal_id: None,
-        title: "Release".into(),
-        objective: None,
-        done_when: None,
-        verify: None,
-        depends_on: Vec::new(),
-        draft: false,
-        from_task: None,
-        budget: None,
+        ..release("t")
     };
     let task_id = store.create_work_item(host, &task).await.unwrap();
     let run = RunRequest {
@@ -387,6 +394,69 @@ async fn reconcile_on_restart_after_send_or_revocation() {
     }
 }
 
+/// A Task turns out to need another one first while something it does is on its way out.
+#[tokio::test]
+async fn late_prerequisite_blocks_delivery() {
+    // Where it was when that was said, and what has arrived in the end.
+    for (crash, ends, count) in [
+        ("", "", 0),
+        ("intent", "withdrawn", 0),
+        ("claimed", "failed", 0),
+        ("sent", "sent", 1),
+        ("received", "sent", 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let space = dir.path().join("space");
+        let (store, agent, intent) = fixture(&space).await;
+        let task = intent.task_id.unwrap();
+        let host = &StoreCaller::Host;
+        let project = store.work_items(Some(task)).await.unwrap()[0].project_id;
+        let first = WorkItemDraft {
+            project_id: project.unwrap(),
+            ..release("first")
+        };
+        let first = store.create_work_item(host, &first).await.unwrap();
+        let receiver = Receiver::start();
+        drop(store);
+        if !crash.is_empty() {
+            die(&space, &intent, &receiver, crash, count).await;
+        }
+        let store = StorePool::open(&space).unwrap();
+        let late = WorkItemChange::Update {
+            share_results: None,
+            depends_on: vec![first],
+            not_depends_on: vec![],
+            goal_id: None,
+            max_open: None,
+            max_drafts: None,
+            budget: None,
+        };
+        (store.change_work_item(host, "late", task, &late).await).unwrap();
+        let remote = Loopback {
+            at: receiver.at,
+            crash: None,
+        };
+        // What may have happened is looked up, and nothing is sent.
+        reconcile(&store, &remote).await.unwrap();
+        let of_run = store.work_items(Some(task)).await.unwrap()[0].runs[0]
+            .effects
+            .clone();
+        let state = of_run.first().map_or("", |effect| effect.state.as_str());
+        assert_eq!((state, receiver.count()), (ends, count), "{crash}");
+        let more = EffectIntent {
+            operation_id: "release-2".into(),
+            ..intent
+        };
+        let refused = carry_out(&store, &remote, &more).await.unwrap_err();
+        assert!(refused.message.contains("depends on"), "{refused:?}");
+        assert_eq!(receiver.count(), count, "{crash}");
+        // Nor is it accepted as done, and what it did until now is kept.
+        store.drop_step(agent, true, "stopped").await.unwrap();
+        let done = store.change_work_item(host, "done", task, &WorkItemChange::Complete);
+        assert!(done.await.is_err(), "{crash}");
+    }
+}
+
 /// A turn that does not end is told to a person as such, and never taken for one that did.
 #[tokio::test]
 async fn what_does_not_stop_in_time_is_reported_and_stays_open() {
@@ -395,7 +465,7 @@ async fn what_does_not_stop_in_time_is_reported_and_stays_open() {
     let task = intent.task_id.unwrap();
     let turn = store.open_step(agent).await.unwrap().0;
     store.claim_step(&turn, "d").await.unwrap();
-    let cancel = sei_types::store::WorkItemChange::Cancel;
+    let cancel = WorkItemChange::Cancel;
     (store
         .change_work_item(&StoreCaller::Host, "c", task, &cancel)
         .await)

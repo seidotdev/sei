@@ -367,6 +367,49 @@ fn only_completions_owing_a_human_action_enter_needs_you() {
 }
 
 #[test]
+fn group_capacity_decisions_by_prerequisite() {
+    let s = space();
+    let after = |on: WorkItemId| WorkItemChange::Update {
+        share_results: None,
+        depends_on: vec![on],
+        not_depends_on: vec![],
+        goal_id: None,
+        max_open: None,
+        max_drafts: None,
+        budget: None,
+    };
+    let bot = s.create(&draft("tester", &[s.a])).unwrap().id;
+    let idea = s.suggests(bot, "k", false, None, &[(s.a, "Idea")]).waiting[0];
+    let own = s.add(&WorkItemDraft {
+        draft: true,
+        ..task(&s, "own")
+    });
+    // Another draft that waits for it is nothing that was approved.
+    s.set("d", own, after(idea)).unwrap();
+    assert!(!s.cards()[0].needs_you);
+    let elsewhere = WorkItemDraft {
+        project_id: s.b,
+        ..task(&s, "two")
+    };
+    let waiting = [s.add(&task(&s, "one")), s.add(&elsewhere)];
+    for (key, one) in ["w1", "w2"].into_iter().zip(waiting) {
+        s.set(key, one, after(idea)).unwrap();
+    }
+    // One question, however much waits for the answer.
+    let cards = s.cards();
+    let shown = (cards.len(), cards[0].card_id.clone(), cards[0].needs_you);
+    assert_eq!(shown, (1, idea.to_string(), true));
+    assert_eq!(cards[0].blocks, 3);
+    // The answer is about that Task alone: what waits still waits, and the draft is a draft.
+    s.approve(idea).unwrap();
+    assert!(why(s.run(waiting[0], "r1")).contains("depends on is not completed"));
+    assert!(why(s.run(own, "r2")).contains("not ready"));
+    assert_eq!(s.cards(), []);
+    s.set("no", idea, WorkItemChange::Cancel).unwrap();
+    assert!(why(s.run(waiting[0], "r3")).contains("plan again"));
+}
+
+#[test]
 fn a_card_says_what_can_be_done_now() {
     let s = space();
     let card = |id: WorkItemId| (s.cards().into_iter()).find(|c| c.card_id == id.to_string());

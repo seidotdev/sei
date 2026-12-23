@@ -245,6 +245,11 @@ async fn accept(
             if wanted.is_some() && wanted != summary.workspace_id {
                 return Err(invalid("a Task stays in the workspace of its first run"));
             }
+            if !params["on"].is_null() {
+                return Err(invalid(
+                    "a Task goes on from what its first run started with",
+                ));
+            }
             let choice = asked(params, &summary)?;
             let ready = continuation(shared, summary, choice.clone(), params).await?;
             (ready, choice)
@@ -259,7 +264,17 @@ async fn accept(
                 Some(id) => Some(shared.store.workspace(id).await?),
                 None => None,
             };
-            let sandbox = params["sandbox"] == true;
+            let early = match item(params, "on")? {
+                Some(_) if existing.is_some() => {
+                    return Err(invalid(
+                        "a workspace has its own code; leave out one of the two",
+                    ));
+                }
+                Some(on) => Some(deliveries::early(shared, on, project).await?),
+                None => None,
+            };
+            let sandbox =
+                params["sandbox"] == true || early.as_ref().is_some_and(|(_, sandbox)| *sandbox);
             let sandboxed = existing.as_ref().map_or(sandbox, sandboxed);
             if task.outside && !sandboxed {
                 return Err(invalid(
@@ -271,7 +286,10 @@ async fn accept(
                 prepare(shared, project, &choice.provider, sandboxed, params).await?;
             let workspace = match existing {
                 Some(workspace) => workspace,
-                None => own_checkout(shared, project, sandbox, &task.title, &key).await?,
+                None => {
+                    let base = early.map(|(commit, _)| commit);
+                    own_checkout(shared, project, sandbox, base, &task.title, &key).await?
+                }
             };
             if workspace.project_id != project {
                 return Err(invalid(
@@ -318,7 +336,7 @@ async fn accept(
     let request = RunRequest {
         idempotency_key: key,
         request: json!({ "harness": params["harness"], "model": params["model"],
-            "workspace_id": params["workspace_id"], "pass_env": place.requested, "run_id": retry,
+            "workspace_id": params["workspace_id"], "on": params["on"], "pass_env": place.requested, "run_id": retry,
             "fresh_context": fresh_context, "reviewed": reviewed }),
         task_id,
         revision: task.revision,
