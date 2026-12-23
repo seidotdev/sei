@@ -1,9 +1,9 @@
 //! Tasks, and the runs that carry them out one at a time in the Task's own Session.
 use super::{
     Result, StoreError, StorePool, bots, branch, budget, deliveries, dispatch, duties, effects,
-    estop, feed, graph, handoff, patrols,
+    estop, failures, feed, graph, handoff, patrols,
     project::{NOW, new_id},
-    race, schedule, seal, session, steps,
+    race, review, schedule, seal, session, steps,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -213,6 +213,9 @@ pub(super) fn create(
     )?;
     let own = id.to_string();
     super::results::begin(tx, &own)?;
+    if new.independent_review {
+        review::require(tx, &own)?;
+    }
     if let Some(read) = &new.check {
         patrols::create(tx, &own, read)?;
     }
@@ -559,7 +562,16 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
     {
         task.definition["events"] = events;
     }
-    let prompt = task.prompt();
+    let input = canonical_content_sha256(&json!(task.prompt()))?;
+    let mut prompt = task.prompt();
+    // One that begins anew is not told what was before.
+    if task.bound.is_some()
+        && req.fresh_context.is_none()
+        && let Some(earlier) = failures::tell(tx, &id)?
+    {
+        prompt.push_str("\n\n");
+        prompt.push_str(&earlier);
+    }
     let member = match caller {
         StoreCaller::Host | StoreCaller::Local { .. } => handoff::LOCAL_OWNER,
         StoreCaller::Device { member_id, .. } => member_id,
@@ -590,7 +602,7 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
             &format!("INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,dispatch_batch_id,budget_json,admitted_at,scheduled_at)
              VALUES(?,?,?,?,?,?,?,?,?,(SELECT budget_json FROM work_items WHERE id=?2),{NOW},?)"),
             (&run_id, &id, task.revision, definition.to_string(), trigger, agent, member,
-             canonical_content_sha256(&json!(prompt))?, &req.batch, &req.scheduled_at),
+             &input, &req.batch, &req.scheduled_at),
         )?;
         Ok::<_, StoreError>(())
     };
@@ -652,8 +664,8 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
         &format!("UPDATE work_items SET active_agent_id=?,updated_at={NOW} WHERE id=?"),
         (agent.to_string(), &id),
     )?;
-    let input = session::prompt(tx, agent, physical, &prompt, ActorKind::User)?;
-    session.prompt_event_id = Some(input);
+    let event = session::prompt(tx, agent, physical, &prompt, ActorKind::User)?;
+    session.prompt_event_id = Some(event);
     let agent = agent.to_string();
     steps::register(tx, &run_id, &agent, &prompt, &req.launch, Some(&session))?;
     let started = RunStarted {

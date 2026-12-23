@@ -1,5 +1,8 @@
 //! The vendor CLIs on this machine: what is installed, and changing that only when asked.
-use sei_types::error::{ErrorCode, SeiError};
+use sei_types::{
+    error::{ErrorCode, SeiError},
+    store::Choice,
+};
 use sei_worker::harness::{
     UNCONTAINED,
     installer::{self, Harness, NATIVE},
@@ -51,6 +54,26 @@ pub struct Config {
     /// Credentials that only the daemon ever has. Harnesses ask it to make their requests.
     pub credentials: Vec<sei_proxy::Credential>,
     pub sandbox: Sandboxes,
+    pub review: Reviewers,
+}
+
+/// Who looks at work that others did, where a review is asked for.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Reviewers {
+    /// These and nobody else, in this order: `codex` or `claude:opus`. What they are shown goes to
+    /// their vendor.
+    #[serde(deserialize_with = "reviewers")]
+    pub by: Vec<Choice>,
+    /// Rather have no review than one by a model of the same vendor.
+    pub other_vendor_only: bool,
+}
+
+fn reviewers<'a, D: serde::Deserializer<'a>>(from: D) -> Result<Vec<Choice>, D::Error> {
+    let named = Vec::<String>::deserialize(from)?;
+    let named = named.iter().map(|named| crate::daemon::reviewer(named));
+    let all: Result<_, _> = named.collect();
+    all.map_err(|e| serde::de::Error::custom(format!("review: {}", e.message)))
 }
 
 #[derive(Debug, Default, Deserialize)]

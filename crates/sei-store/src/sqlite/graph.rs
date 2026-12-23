@@ -2,7 +2,7 @@
 use super::{
     Result, StoreError, StorePool, duties, effects, feed, patrols,
     project::NOW,
-    queue, race, results,
+    queue, race, results, review,
     runs::{self, against},
     session, steps,
 };
@@ -564,12 +564,11 @@ pub(super) fn open_goal(db: &Connection, goal: &str) -> Result<()> {
     }
 }
 
-/// Somebody has seen what the Task delivered, and accepts it.
 /// Why what the Task delivered cannot be accepted now, if so.
 pub(super) fn undeliverable(db: &Connection, id: &str) -> Result<Option<&'static str>> {
     let (not_ready, given_up, unmet) = (not_ready("w.id"), given_up("w.id"), unmet("w.id"));
     let child = |is: &str| format!("SELECT 1 FROM work_items c WHERE c.parent_id=w.id AND {is}");
-    against(
+    let why = against(
         db,
         id,
         &[
@@ -605,10 +604,21 @@ pub(super) fn undeliverable(db: &Connection, id: &str) -> Result<Option<&'static
             (&unmet, "a Task it depends on is not completed"),
             (effects::UNSETTLED, effects::UNSETTLED_WHY),
         ],
-    )
+    )?;
+    match why {
+        None => review::missing(db, id),
+        why => Ok(why),
+    }
 }
 
+/// Somebody has seen what the Task delivered, and accepts it.
 fn complete(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    let goal: bool = tx.query_row("SELECT kind='goal' FROM work_items WHERE id=?", [id], |r| {
+        r.get(0)
+    })?;
+    if goal {
+        return review::complete_goal(tx, id);
+    }
     refuse(undeliverable(tx, id)?)?;
     results::deliver(tx, id)?;
     close(tx, id, "lifecycle='completed'")

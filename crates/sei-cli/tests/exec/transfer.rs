@@ -543,7 +543,9 @@ fn a_change_of_relay_needs_no_new_pairing() {
     // It learned the address here from that.
     far_away(&away);
     done(run(dir.path(), &["daemon", "start", "--offline"]));
+    // It does not only turn devices away there: it is gone.
     wait_for("the relay to lead nowhere", || {
-        there(away.path(), &["agents"]).0 != 0
+        let (code, _, said) = there(away.path(), &["agents"]);
+        code != 0 && !said.contains("went offline")
     });
 }

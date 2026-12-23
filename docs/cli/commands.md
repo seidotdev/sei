@@ -280,6 +280,29 @@ Only you can create a Bot, change it, resume it, ask it in private or answer its
 | `sei tasks complete <task-id>` | Accept what a Task delivered. A successful run alone does not do this, unless the Task was created with `--no-review`. Its parts and what it depends on have to be completed first. Runs that waited for it go on by themselves |
 | `sei tasks deliver <task-id> [--to <branch>] [--json]` | Bring what a completed Task left to a branch, the one that the project's folder is on unless `--to` names another. Sei puts it together with what was delivered before, runs the Task's check again unless exactly this was checked already, and keeps the result on [a line of its own](../guide/feed-and-tasks.md#from-a-tasks-result-to-your-branch). Your branch, files and staged changes stay as they are. Exits `0` only when it was delivered |
 | `sei tasks cancel <task-id>` | Give a Task up with all of its open parts. Nothing new starts in them, and Sei stops the turns that run. Their history stays, and what waits in their Sessions is paused. A turn that has not ended after 30 seconds is listed as unconfirmed: its Task and what that is a part of stay open, and the command exits `1`. Run it again to go on. A Task that depends on one of them does not go on until you change the plan |
+| `sei tasks failures <task-id> [--json]` | Show what checks and reviews found wrong with a Task since its context began anew, and [what of it the next try is told](../guide/feed-and-tasks.md#retry-or-run-again) |
+| `sei tasks failures <task-id> --ignore <id>`, `--correct <id> --says "<text>"`, `--restore <id>` | Keep one of them from the next try, have the next try told what you say about it, or take that back |
+
+## Reviews
+
+A review is what [a model that had no part in the work](../guide/feed-and-tasks.md#let-another-model-look-at-it) says about it. It gets no tools, files or network. It sees what was asked for, what changed, how the check ended when Sei ran it, and what the agent says about its own work.
+
+| Command | Description |
+|---|---|
+| `sei tasks create --review ...` | The Task cannot be accepted before such a model says that all is done. Sei asks one when a run passed, and in a race once it is clear which candidate it will be |
+| `sei tasks review <task-id\|goal-id> [--with <harness>[:<model>]] [--json]` | Ask one now, such as `claude:opus`. For a Goal all of its Tasks have to be completed or cancelled first, and one at least completed. Exits `0` only if it says that all is done. What it costs counts against the budget of the Task or the Goal |
+| `sei tasks review <id> --last [--json]` | Show what was said about what is there now |
+| `sei tasks complete <goal-id>` | Complete a Goal. That always needs a review which says that it is done |
+
+Name who reviews in `config.toml`, then restart the daemon:
+
+```toml
+[review]
+by = ["claude:opus", "codex"]
+other_vendor_only = false
+```
+
+What a reviewer sees goes to its vendor. Without `by`, Sei only asks harnesses that worked in this project already, and as the last resort the same model that did the work, in a new conversation. With `by` it asks nobody else, those of another vendor first. If one does not answer, it asks the next. Each review says how far away the reviewer was, and why nobody further away did it. `other_vendor_only = true` accepts nobody of the same vendor.
 
 ## Races
 
@@ -318,7 +341,7 @@ When no candidate is good, nothing starts again by itself. Go on with one of the
 | Card | It is there while | Choices |
 |---|---|---|
 | `gate` | Something waits for an approval, or two Goals ask for things that contradict each other | `approve`, `deny`; for two Goals the one to keep, or `both` |
-| `review` | A Task's last run was completed, or all of its parts are, and nobody accepted the result yet | `accept`, `cancel` |
+| `review` | A Task's last run was completed, or all of its parts are, and nobody accepted the result yet. If it needs a [review](#reviews), the card shows what that says, and asks for you once there is one | `accept`, `cancel` |
 | `failed` | A Task's last run failed, or nobody saw how it ended | `retry`, `cancel` |
 | `missed` | A Task did not run at a time of its [schedule](#scripting-mcp--acp). It only needs you if no other time follows | `run`, `cancel` |
 | `queue` | Inputs wait in a Session that was paused | `resume` |

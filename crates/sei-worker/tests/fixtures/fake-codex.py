@@ -425,7 +425,7 @@ for line in sys.stdin:
         sys.stderr.flush()
         if aside and not prompt.endswith("fake:hang"):
             used({"total": [40, 0, 5], "last": [40, 0, 5]})
-            kept = {"<pages>": "facts", "<facts>": "tasks"}.get(prompt.splitlines()[0])
+            kept = {"<pages>": "facts", "<facts>": "tasks", "<asked>": "review.codex"}.get(prompt.splitlines()[0])
             answer = "Between us: " + prompt.splitlines()[-1]
             if kept:
                 # It gets no variables, so what a test wrote down is in its folder.

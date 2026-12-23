@@ -1,8 +1,8 @@
 //! Owner-confirmed permanent purge. Each purge first publishes an immutable out-of-database
 //! manifest, so restoring an older database snapshot cannot resurrect the purged content.
 use super::{
-    Result, StoreError, StorePool, authorization, branch, gates, project, race, segment, session,
-    steps,
+    Result, StoreError, StorePool, authorization, branch, failures, gates, project, race, review,
+    segment, session, steps,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
@@ -645,6 +645,8 @@ fn forget_session(tx: &Transaction<'_>, agent: AgentId) -> Result<()> {
     gates::forget(tx, &agent, None)?;
     steps::abandon(tx, &agent, "failed", FORGOTTEN)?;
     race::forget(tx, &agent)?;
+    review::forget(tx, &agent)?;
+    failures::forget(tx, &agent)?;
     tx.execute(
         "UPDATE work_items SET result_report_md=NULL,result_summary=NULL,artifacts_json=NULL WHERE bound_agent_id=?",
         [&agent],

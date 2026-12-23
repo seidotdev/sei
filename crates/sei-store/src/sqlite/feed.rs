@@ -4,7 +4,7 @@ use super::{
     Result, StoreError, StorePool, authorization, bots, channels, deliveries, dispatch, estop,
     gates, graph,
     project::{NOW, new_id},
-    race,
+    race, review,
     session::{self, OBSERVED},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
@@ -221,6 +221,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             let why = graph::undeliverable(db, &row.id)?;
             Ok::<_, StoreError>(option("accept", "Accept what it delivered", why))
         };
+        let review = review::current(db, &row.id)?;
         let (kind, needs_you, options) = if row.lifecycle == "completed" {
             ("done", false, vec![option("seen", "Seen", None)])
         } else if row.plan == "draft" {
@@ -234,7 +235,11 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             let run = option("run", "Run it now", None);
             ("missed", !row.goes_on, vec![run, cancel])
         } else if row.split || row.outcome.as_deref() == Some("completed") {
-            ("review", true, vec![accept(db)?, cancel])
+            (
+                "review",
+                review.is_some() || !review::coming(db, &row.id)?,
+                vec![accept(db)?, cancel],
+            )
         } else {
             let retry = option("retry", "Try the same again", None);
             ("failed", true, vec![retry, cancel])
@@ -252,7 +257,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             lead: row.lead,
             options,
             details: json!({ "objective": row.objective, "done_when": row.done_when,
-                "program": row.program, "race": row.race, "run_id": row.run, "outcome": row.outcome, "reason": row.missed.or(row.reason) }),
+                "program": row.program, "race": row.race, "review": review, "run_id": row.run, "outcome": row.outcome, "reason": row.missed.or(row.reason) }),
             blocks,
             created_at: row.updated_at,
         })?);

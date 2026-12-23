@@ -247,7 +247,12 @@ for line in sys.stdin:
         for state in ("queued", "started"):
             send({"type": "command_lifecycle", "command_uuid": prompt, "state": state})
         if aside:
-            say("m1", "Between us: " + text.splitlines()[-1])
+            said = "Between us: " + text.splitlines()[-1]
+            if text.startswith("<asked>"):
+                said = open("review.claude").read()
+                with open("asked", "a") as f:
+                    f.write(json.dumps(text) + "\n")
+            say("m1", said)
             end(prompt)
         elif mode == "hang":
             running = prompt

@@ -1,9 +1,10 @@
 //! Bots: where they may work, what they may start without asking, and what a pause stops.
 use futures_lite::future::block_on;
 use sei_store::{
-    BotStore, BranchStore, ChannelStore, CheckStore, DutyStore, EffectStore, FeedStore, LinkStore,
-    ProjectStore, PurgeStore, QueueStore, RaceStore, ResultStore, SearchIndex, SessionStore,
-    StopStore, TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
+    BotStore, BranchStore, ChannelStore, CheckStore, DutyStore, EffectStore, FailureStore,
+    FeedStore, LinkStore, ProjectStore, PurgeStore, QueueStore, RaceStore, ResultStore,
+    ReviewStore, SearchIndex, SessionStore, StopStore, TakeoverStore, TaskStore, TimelineStore,
+    WorkspaceStore,
     sqlite::{SearchDb, StorePool},
 };
 use sei_types::{
@@ -18,13 +19,13 @@ use sei_types::{
     },
     store::{
         BotChange, BotDraft, BotView, ChannelDraft, ChannelEvent, Choice, ConflictSide, CutPoint,
-        DelegatedSession, DiaryQuery, EffectClaim, EffectIntent, EventFact, FeedCard, Finding,
-        GateAnswer, GateAnswered, Incoming, InputOrigin, Judged, NewEvent, NewFinding, NextPart,
-        PartFact, ProjectRegistration, Proposal, Proposed, PurgeRequest, PurgeTarget, QueueInput,
-        RaceStart, ResultPage, RoundEnd, RunRequest, RunStarted, Schedule, SessionDelegation,
-        SessionResumption, SessionRewind, Shared, SharedResult, SliceReader, StopScope,
-        StoppedTurn, StoreCaller, Subject, Takeover, Timing, Trial, TurnSettlement, WorkItemChange,
-        WorkItemDraft, WorkspaceCreate,
+        DelegatedSession, DiaryQuery, EffectClaim, EffectIntent, EventFact, FailureNote, FeedCard,
+        Finding, GateAnswer, GateAnswered, Incoming, InputOrigin, Judged, NewEvent, NewFinding,
+        NextPart, PartFact, ProjectRegistration, Proposal, Proposed, PurgeRequest, PurgeTarget,
+        QueueInput, RaceStart, ResultPage, Review, RoundEnd, RunRequest, RunStarted, Schedule,
+        SessionDelegation, SessionResumption, SessionRewind, Shared, SharedResult, SliceReader,
+        StopScope, StoppedTurn, StoreCaller, Subject, Takeover, Timing, Trial, TurnSettlement,
+        Verdict, WorkItemChange, WorkItemDraft, WorkspaceCreate,
     },
 };
 use serde_json::{Value, json};
@@ -269,6 +270,7 @@ fn task(s: &Space, key: &str) -> WorkItemDraft {
         from_task: None,
         budget: None,
         no_review: false,
+        independent_review: false,
         notify: false,
         check: None,
     }
@@ -314,6 +316,7 @@ fn only_completions_owing_a_human_action_enter_needs_you() {
     for i in 0..10 {
         let quiet = WorkItemDraft {
             no_review: true,
+            independent_review: false,
             ..task(&s, &format!("quiet{i}"))
         };
         let id = s.add(&quiet);
@@ -341,6 +344,7 @@ fn only_completions_owing_a_human_action_enter_needs_you() {
     // What nobody has to accept still is not done when its run was not.
     let failed = s.add(&WorkItemDraft {
         no_review: true,
+        independent_review: false,
         ..task(&s, "broken")
     });
     s.runs(failed, "b1", Outcome::Failed);
@@ -353,6 +357,7 @@ fn only_completions_owing_a_human_action_enter_needs_you() {
     // Asked for: said once, below everything that waits for a person.
     let told = s.add(&WorkItemDraft {
         no_review: true,
+        independent_review: false,
         notify: true,
         ..task(&s, "told")
     });
@@ -486,6 +491,7 @@ fn a_card_says_what_can_be_done_now() {
     // Nor does a Task close under the hands of whoever took it over.
     let quiet = s.add(&WorkItemDraft {
         no_review: true,
+        independent_review: false,
         ..task(&s, "quiet")
     });
     let run = s.run(quiet, "q1").unwrap();
@@ -507,6 +513,7 @@ fn a_task_in_parts_closes_with_its_last_part_or_asks() {
         let part = |key: &str| {
             s.add(&WorkItemDraft {
                 no_review: true,
+                independent_review: false,
                 parent_id: Some(whole),
                 ..task(&s, key)
             })
@@ -936,14 +943,30 @@ fn a_bot_may_only_ask_for_a_race_and_all_of_it_counts_against_one_budget() {
     };
     let snapshot = format!("cpk_{}", ulid::Ulid::generate()).parse().unwrap();
     block_on(s.pool.race_judged(tasks[0], snapshot, &judged)).unwrap();
-    let kept = || -> bool {
-        let find =
-            "SELECT instr(plan_artifact_json,'marker of the work')>0 FROM work_items WHERE id=?";
-        let db = s.db();
-        db.query_row(find, [race.to_string()], |r| r.get(0))
-            .unwrap()
+    // So does what a reviewer found in it, and what the user said about that.
+    let review = Review {
+        version: "1".into(),
+        verdict: Verdict::Continue,
+        reviewer: None,
+        independence: None,
+        fallback: None,
+        findings: vec!["marker of the work".into()],
+        at: String::new(),
     };
-    assert!(kept());
+    block_on(s.pool.reviewed(tasks[0], &review)).unwrap();
+    let failure = block_on(s.pool.failures(tasks[0])).unwrap().remove(0);
+    let note = FailureNote {
+        ignored: false,
+        says: Some("marker of the work".into()),
+    };
+    let left = block_on(s.pool.note_failure(tasks[0], &failure.id, note)).unwrap();
+    assert!(left[0].correction.is_some());
+    let kept = |by: &str| -> i64 {
+        let find = "SELECT count(*) FROM work_items WHERE instr(plan_artifact_json->?,'marker of the work')>0";
+        s.db().query_row(find, [by], |r| r.get(0)).unwrap()
+    };
+    let all = || ["$.race", "$.reviews", "$.notes"].map(kept);
+    assert_eq!(all(), [1, 1, 1]);
     let session = first.session.session_id;
     s.erases(
         session,
@@ -952,7 +975,7 @@ fn a_bot_may_only_ask_for_a_race_and_all_of_it_counts_against_one_budget() {
             shared: false,
         },
     );
-    assert!(!kept());
+    assert_eq!(all(), [0, 0, 0]);
 }
 
 #[test]
@@ -1179,6 +1202,7 @@ fn a_stopped_goal_holds_its_own_work_only() {
                 from_task: None,
                 budget: None,
                 no_review: false,
+                independent_review: false,
                 notify: false,
                 check: None,
             },
@@ -2072,6 +2096,7 @@ fn scheduler_coalesces_missed_runs_after_sleep_and_prevents_same_task_overlap() 
 
     let nightly = s.add(&WorkItemDraft {
         no_review: true,
+        independent_review: false,
         ..task(&s, "nightly")
     });
     s.set("hourly", nightly, hourly()).unwrap();
@@ -2591,6 +2616,7 @@ fn webhook_10_burst_events_dedupe_and_debounce_into_single_wake() {
     let watching = |key: &str, title: &str, kinds: &[&str], matches: &[(&str, &str)]| {
         let task = s.add(&WorkItemDraft {
             no_review: true,
+            independent_review: false,
             ..task(&s, title)
         });
         let when = Timing::Event {
@@ -3076,6 +3102,7 @@ fn an_ended_goal_finishes_what_was_approved_and_begins_nothing() {
     });
     let nightly = s.add(&WorkItemDraft {
         no_review: true,
+        independent_review: false,
         ..of_goal("Nightly")
     });
     let every = |seconds| {
@@ -3556,6 +3583,7 @@ fn failed_task_finding_remains_versioned_evidence() {
     // What a Task delivers names the exact version it read, though there is a newer one by then.
     let (uses, run) = s.at_work(&WorkItemDraft {
         no_review: true,
+        independent_review: false,
         ..task(&s, "uses")
     });
     let session = run.session.session_id;

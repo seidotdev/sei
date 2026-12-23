@@ -205,6 +205,9 @@ fn show(race: &Value, as_json: bool) {
                 plain(how)
             );
         }
+        if c["review"].is_object() {
+            crate::tasks::reviewed(&c["review"], |told| println!("    {told}"));
+        }
         match c["stopping"].as_str() {
             Some("asked") => println!("    asked to stop; nobody saw it stop yet"),
             Some("held") => println!("    somebody took it over, so it was not stopped"),

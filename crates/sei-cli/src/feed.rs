@@ -157,6 +157,9 @@ fn show(found: &Value) {
                 quote(done);
             }
         }
+        if details["review"].is_object() {
+            crate::tasks::reviewed(&details["review"], |told| println!("    {told}"));
+        }
         if let Some(why) = details["reason"].as_str() {
             println!("    {}", line(why));
         }

@@ -211,6 +211,8 @@ pub(super) async fn pick(
             own.update(|life| life.turns -= 1);
         });
     }
+    shared.update(|life| life.resting = true);
+    shared.alarm.notify_one();
     let task = shared.store.work_items(Some(candidate)).await?.pop();
     let race = task.and_then(|task| task.parent_id?.parse().ok());
     let race = race.ok_or_else(|| invalid("no such Task"))?;
@@ -456,7 +458,9 @@ pub(super) async fn look(shared: &Arc<Shared>) -> Result<(), SeiError> {
                 eprintln!("sei: the race {race} was not looked at: {}", e.message);
             }
             shared.looks.lock().unwrap().remove(&own);
-            shared.update(|life| life.turns -= 1);
+            shared.update(|life| (life.turns, life.resting) = (life.turns - 1, true));
+            // One of them may wait for a review now.
+            shared.alarm.notify_one();
         });
     }
     Ok(())

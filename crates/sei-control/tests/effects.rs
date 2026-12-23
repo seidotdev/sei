@@ -129,6 +129,7 @@ impl Remote for Loopback {
 fn release(key: &str) -> WorkItemDraft {
     WorkItemDraft {
         no_review: false,
+        independent_review: false,
         notify: false,
         check: None,
         idempotency_key: key.into(),

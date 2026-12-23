@@ -115,6 +115,16 @@ If you add the review after the build starts, you can keep the build. Sei checks
 
 A task can have only one open run. **Retry** is available only if the most recent run has a confirmed failure and its original inputs are still available. It reuses that run and its original inputs. **Run Again** starts a new run using the current task definition. Both actions keep the task’s original Session. Neither can start while a person holds the task, a stop is in effect, or the task has subtasks. If you purged required inputs, [check what you can still recover](./security.md#after-a-purge).
 
+**What went wrong before.** When a Task runs again, Sei tells the agent the three newest things that a check or [a review](#let-another-model-look-at-it) found wrong with its work. An outage, a check that did not run or took too long, and whatever the check passed since then are left out: they say nothing about the work as it is now. The agent is also told that none of this shows that an approach cannot work.
+
+```bash
+sei tasks failures <task-id>                                   # what went wrong, and what the next try is told
+sei tasks failures <task-id> --correct <id> --says "The disk was full."
+sei tasks failures <task-id> --ignore <id>
+```
+
+Nothing of it goes to another Task. A run that starts with `--fresh-context` is told nothing of what was before, and neither are those after it.
+
 ### Give one Task to several at once
 
 When you do not know which agent does a job best, let two or three of them try. All get the same words, start from the same files, and work apart from each other:
@@ -132,6 +142,23 @@ sei tasks pick <candidate-id> --seen <version>
 **You decide.** Picking a candidate only means that you go on with it. It is neither accepted nor delivered, the others stay as they are, and you can change your mind. If one is good enough before the others are done, pick it and stop them. A result that comes in late changes nothing. The race shows what each one cost, and the budget of the Task holds for all of them together.
 
 A Bot can suggest a race too. It has to name a budget, always waits for your approval, and every candidate then runs in a [sandbox](../cli/commands.md#sandboxes).
+
+### Let another model look at it
+
+A check only finds what it looks for. For work that matters more, let a model that had no part in it look too:
+
+```bash
+sei tasks create --project <project-id> --review --verify "cargo test" "Fix the login timeout"
+sei tasks review <task-id>          # or ask for one at any time
+```
+
+It starts with nothing but what was asked for, the changes, and how Sei's own run of the check ended. It cannot change anything, and says one of three things: all is done, something is missing, or nobody can tell from this. Then it names the places.
+
+- **It counts for exactly what it saw.** When the Task runs again, you need a new one. In a race, a review of one candidate says nothing about another, even if both left the same files.
+- **It does not decide.** You still accept the result yourself. Only a race that you started with `--auto-pick` and a Task with `--no-review` go on without you, and then only if the reviewer said that all is done.
+- **You see who said it.** A model of another vendor finds more of what the first one overlooks, so Sei prefers one that you allowed. Otherwise it asks the same vendor, and tells you so.
+
+A Goal is only complete when its Tasks are, and when such a review says that together they are what you wanted.
 
 ### From a Task's result to your branch
 

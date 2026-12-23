@@ -4587,6 +4587,9 @@ mod deliveries;
 #[path = "exec/estop.rs"]
 mod estop;
 
+#[path = "exec/failures.rs"]
+mod failures;
+
 #[path = "exec/feed.rs"]
 mod feed;
 
@@ -4613,6 +4616,9 @@ mod remote;
 
 #[path = "exec/results.rs"]
 mod results;
+
+#[path = "exec/review.rs"]
+mod review;
 
 #[path = "exec/sandbox.rs"]
 mod sandbox;

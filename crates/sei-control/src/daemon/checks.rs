@@ -252,7 +252,7 @@ async fn find(
         .collect()
 }
 
-const UNUSABLE: &str = "the model gave no usable answer";
+pub(super) const UNUSABLE: &str = "the model gave no usable answer";
 
 /// Ask a model without tools, and take nothing but the JSON that was asked for.
 async fn asked<T: for<'a> Deserialize<'a>>(
@@ -283,7 +283,7 @@ async fn asked<T: for<'a> Deserialize<'a>>(
 }
 
 /// The JSON that an answer is, also inside of a code block.
-fn parsed<T: for<'a> Deserialize<'a>>(answer: &str) -> Option<T> {
+pub(super) fn parsed<T: for<'a> Deserialize<'a>>(answer: &str) -> Option<T> {
     let answer = answer.trim();
     let inside = answer
         .strip_prefix("```json")
@@ -293,7 +293,7 @@ fn parsed<T: for<'a> Deserialize<'a>>(answer: &str) -> Option<T> {
 }
 
 /// One line of at most `most` bytes, without anything that a reader could follow.
-fn plain(text: &str, most: usize) -> String {
+pub(super) fn plain(text: &str, most: usize) -> String {
     let word = |word: &str| match word.contains("://") || word.starts_with("www.") {
         true => "(address)".to_owned(),
         false => word.chars().filter(|c| !c.is_control()).collect(),

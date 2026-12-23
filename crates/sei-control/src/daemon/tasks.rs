@@ -2,7 +2,7 @@
 //! goes from one step to the next, across restarts and while it rests.
 use super::*;
 use crate::{cancel, verify::Gate};
-use sei_store::TaskStore;
+use sei_store::{FailureStore, TaskStore};
 use sei_types::{
     id::WorkItemId,
     schema::WorkItemKind,
@@ -89,6 +89,7 @@ async fn make(
         from_task: item(params, "from_task_id")?,
         budget: budget(params)?,
         no_review: params["no_review"] == true,
+        independent_review: params["review"] == true,
         notify: params["notify"] == true,
         check,
     };
@@ -97,6 +98,34 @@ async fn make(
         None => (shared.store.create_work_item(&StoreCaller::Host, &draft)).await?,
     };
     Ok(json!({ "work_item_id": id }))
+}
+
+/// What went wrong with a Task so far, and what of it the next try is told.
+pub(super) async fn failures(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let id = item(params, "work_item_id")?.ok_or_else(|| invalid("a full Task ID is required"))?;
+    Ok(json!({ "failures": shared.store.failures(id).await? }))
+}
+
+/// Correct one of them, or keep it from the next try. Without either, take that back.
+pub(super) async fn note_failure(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let id = item(params, "work_item_id")?.ok_or_else(|| invalid("a full Task ID is required"))?;
+    let failure = params["failure_id"].as_str().unwrap_or_default();
+    let project = shared.store.work_items(Some(id)).await?.pop();
+    let project = project.and_then(|task| task.project_id);
+    let (_, redactor) = approved_env(shared, project, &Value::Null).await?;
+    let says = params["says"]
+        .as_str()
+        .map(|says| clean_prompt(says, &redactor));
+    let says = says.filter(|says| !says.is_empty());
+    if says.as_ref().is_some_and(|says| says.len() > 2000) {
+        return Err(invalid("a correction has 2000 bytes at most"));
+    }
+    let note = sei_types::store::FailureNote {
+        ignored: params["ignored"] == true,
+        says,
+    };
+    let left = shared.store.note_failure(id, failure, note).await?;
+    Ok(json!({ "failures": left }))
 }
 
 fn program(params: &Value) -> Result<&str, SeiError> {
@@ -667,6 +696,7 @@ async fn due(shared: &Arc<Shared>, left: Vec<DueStep>) -> Result<Option<Duration
     leads(shared).await?;
     checks::look(shared).await?;
     race::look(shared).await?;
+    review::look(shared).await?;
     let next = shared.store.next_wake().await?;
     Ok(next.map(|ms| Duration::from_millis(ms.max(0) as u64)))
 }

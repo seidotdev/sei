@@ -33,6 +33,7 @@ use tokio::{
 };
 
 pub(crate) use race::candidates;
+pub(crate) use review::named as reviewer;
 mod aside;
 mod bots;
 mod branch;
@@ -48,6 +49,7 @@ pub(crate) mod proxy;
 mod purge;
 mod queue;
 mod race;
+mod review;
 mod tasks;
 mod terminal;
 mod tunnel;
@@ -191,6 +193,7 @@ struct Shared {
     live: crate::live::Registry,
     /// The looks of checks that this daemon takes right now, by their duty.
     looks: Mutex<std::collections::HashSet<String>>,
+    reviewers: crate::provider::Reviewers,
     /// Checks of one race run one after the other.
     races: Mutex<std::collections::HashMap<sei_types::id::WorkItemId, Arc<tokio::sync::Mutex<()>>>>,
     /// Told whenever another run may rest, or fewer do.
@@ -324,6 +327,8 @@ fn harmless(method: &str) -> bool {
             | "checkpoint.list"
             | "work_item.board"
             | "race.get"
+            | "review.get"
+            | "work_item.failures"
             | "result.list"
             | "gate.list"
             | "feed.list"
@@ -665,7 +670,9 @@ pub async fn run(
     let looks = match held {
         None => {
             let races = sei_store::RaceStore::races_due(&store).await;
+            let reviews = sei_store::ReviewStore::reviews_due(&store).await;
             !races.map_err(DaemonError::Init)?.is_empty()
+                || !reviews.map_err(DaemonError::Init)?.is_empty()
                 || checks::left(&store).await.map_err(DaemonError::Init)?
         }
         Some(_) => false,
@@ -709,6 +716,7 @@ pub async fn run(
         turns: Mutex::default(),
         live: crate::live::Registry::default(),
         looks: Mutex::default(),
+        reviewers: config.review,
         races: Mutex::default(),
         alarm: Notify::new(),
         queues: Default::default(),
@@ -2378,8 +2386,12 @@ async fn handle(
         "work_item.board" => tasks::board(shared, params).await,
         "work_item.goals" => tasks::goals(shared).await,
         "work_item.deliver" => deliveries::deliver(shared, params, key).await,
+        "work_item.failures" => tasks::failures(shared, params).await,
+        "work_item.note_failure" => tasks::note_failure(shared, params).await,
         "race.start" => race::start(shared, params, key).await,
         "race.get" => race::get(shared, params).await,
+        "review.start" => review::start(shared, params).await,
+        "review.get" => review::get(shared, params).await,
         "race.pick" => race::picked(shared, params, key).await,
         "race.unpick" => race::unpick(shared, params, key).await,
         "race.auto_pick" => race::auto_pick(shared, params).await,

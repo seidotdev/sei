@@ -2495,6 +2495,7 @@ mod handover {
                 from_task: None,
                 budget: None,
                 no_review: false,
+                independent_review: false,
                 notify: false,
                 check: None,
             }

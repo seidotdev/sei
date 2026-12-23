@@ -529,6 +529,16 @@ impl Checkpoints {
         }
     }
 
+    /// Where the one repository of a snapshot is, and the commit that it is kept as.
+    pub async fn snapshot_of(&self, of: CheckpointId) -> Result<(String, String), SeiError> {
+        let found = self.store.find_checkpoint(of).await?;
+        let (commit, _) = self.commit_of(of).await?;
+        match refs_of(&found)? {
+            Refs::Git { mut repos } => Ok((repos.remove(0).repo_path, commit)),
+            Refs::FsCas { root, .. } => Ok((root, commit)),
+        }
+    }
+
     /// Roll a workspace back to `target`.
     pub async fn rollback(&self, target: CheckpointId) -> Result<Value, SeiError> {
         let alone = self.alone(target).await?;

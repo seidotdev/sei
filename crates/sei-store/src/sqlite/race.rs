@@ -4,6 +4,7 @@
 use super::{
     Result, StoreError, StorePool, feed, graph,
     project::NOW,
+    review,
     runs::{self, Check},
     session, steps,
 };
@@ -13,8 +14,8 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     schema::WorkItemKind,
     store::{
-        CandidateView, Choice, FeedCard, Judged, RaceNeeds, RaceStart, RaceStore, RaceView, Seat,
-        StoreCaller, StoreResult, Trial, WorkItemDraft,
+        CandidateView, Choice, FailureNote, FeedCard, Judged, RaceNeeds, RaceStart, RaceStore,
+        RaceView, Review, Seat, StoreCaller, StoreResult, Trial, Verdict, WorkItemDraft,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -44,7 +45,7 @@ pub(super) const LOST: (&str, &str) = (
 );
 
 #[derive(Default, Serialize, Deserialize)]
-struct Kept {
+pub(super) struct Kept {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     asked: Vec<Choice>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -52,6 +53,14 @@ struct Kept {
     /// Rounds that came to nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     earlier: Vec<Value>,
+    /// It cannot be accepted before a model without a part in it says that it is done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<Review>,
+    /// What the user said about failures, by their IDs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub notes: BTreeMap<String, FailureNote>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -102,7 +111,7 @@ impl Round {
     }
 }
 
-fn load(db: &Connection, task: &str) -> Result<Kept> {
+pub(super) fn load(db: &Connection, task: &str) -> Result<Kept> {
     let kept: Option<Option<String>> = db
         .prepare_cached("SELECT plan_artifact_json FROM work_items WHERE id=?")?
         .query_row([task], |r| r.get(0))
@@ -117,7 +126,7 @@ fn round(db: &Connection, task: &str) -> Result<Round> {
     (load(db, task)?.race).ok_or(StoreError::CannotRun("this Task is no race"))
 }
 
-fn store(tx: &Transaction<'_>, task: &str, kept: &Kept) -> Result<()> {
+pub(super) fn store(tx: &Transaction<'_>, task: &str, kept: &Kept) -> Result<()> {
     tx.execute(
         &format!("UPDATE work_items SET plan_artifact_json=?,updated_at={NOW} WHERE id=?"),
         (serde_json::to_string(kept)?, task),
@@ -136,6 +145,10 @@ fn change<T>(
     let done = with(race)?;
     store(tx, task, &kept)?;
     Ok(done)
+}
+
+pub(super) fn is(db: &Connection, task: &str) -> Result<bool> {
+    Ok(load(db, task)?.race.is_some())
 }
 
 /// The race that this Task is a candidate of.
@@ -252,6 +265,7 @@ fn begin(
             from_task: None,
             budget: None,
             no_review: false,
+            independent_review: kept.review,
             notify: false,
             check: None,
         };
@@ -316,30 +330,30 @@ pub(super) fn ended(tx: &Transaction<'_>, task: &str) -> Result<()> {
 }
 
 /// What the database says of a candidate now.
-struct Row {
+pub(super) struct Row {
     lifecycle: String,
     cancelled: bool,
     held: bool,
     session: Option<String>,
-    busy: bool,
-    workspace: Option<String>,
-    checkout: Option<String>,
-    run: Option<String>,
-    outcome: Option<String>,
+    pub busy: bool,
+    pub workspace: Option<String>,
+    pub checkout: Option<String>,
+    pub run: Option<String>,
+    pub outcome: Option<String>,
     resting: bool,
     attempts: i64,
     /// How the last turn itself ended, apart from any check, and which that was.
     turn: Option<String>,
     reason: Option<String>,
     turn_id: Option<String>,
-    snapshot: Option<(String, Option<String>)>,
+    pub snapshot: Option<(String, Option<String>)>,
     duration_ms: i64,
     cost: i64,
     without_cost: bool,
     tokens: i64,
 }
 
-fn row(db: &Connection, task: &str) -> Result<Row> {
+pub(super) fn row(db: &Connection, task: &str) -> Result<Row> {
     let mut row = db.prepare_cached(
         "SELECT w.lifecycle,w.cancel_at IS NOT NULL,w.held_by_member_id IS NOT NULL,w.bound_agent_id,
            coalesce(a.status NOT IN ('idle','error','archived'),0),w.workspace_id,o.root_path,r.id,r.outcome,coalesce(r.attempt_no,0),
@@ -556,6 +570,7 @@ pub(super) fn view(db: &Connection, task: &str) -> Result<RaceView> {
             without_cost: row.without_cost,
             tokens: row.tokens,
             stopping: stopping.map(str::to_owned),
+            review: review::current(db, task)?,
         });
     }
     let decides = json!([
@@ -564,7 +579,12 @@ pub(super) fn view(db: &Connection, task: &str) -> Result<RaceView> {
         race.picks,
         candidates
             .iter()
-            .map(|c| json!([c.task_id, c.verdict, c.snapshot]))
+            .map(|c| json!([
+                c.task_id,
+                c.verdict,
+                c.snapshot,
+                c.review.as_ref().map(|r| r.verdict)
+            ]))
             .collect::<Vec<_>>()
     ]);
     Ok(RaceView {
@@ -580,6 +600,7 @@ pub(super) fn view(db: &Connection, task: &str) -> Result<RaceView> {
         included: race.of.included.clone(),
         fails_now: race.of.fails_now,
         auto_pick: race.of.auto_pick,
+        review: kept.review,
         baseline: race.baseline.clone(),
         over: !(candidates.iter()).any(|c| MOVING.contains(&c.verdict.as_str())),
         candidates,
@@ -632,6 +653,9 @@ fn unfit(candidate: &CandidateView, race: &RaceView, stop_others: bool) -> Optio
         "not_started" => Some("it never started"),
         "cancelled" => Some("it was stopped"),
         "failed" => Some("the check fails; `sei tasks run` goes on with it"),
+        "passed" if stop_others && race.review && !vouched(candidate) => {
+            Some("a model that had no part in it has to say first that it is done")
+        }
         "passed" => None,
         _ if stop_others => Some("only one that passed without a doubt lets you stop the others"),
         _ if !race.over => Some("wait for the others, since nothing shows that it is good"),
@@ -639,15 +663,30 @@ fn unfit(candidate: &CandidateView, race: &RaceView, stop_others: bool) -> Optio
     }
 }
 
-/// The candidate that wins without anybody looking, if there is no doubt at all.
-fn clear(race: &RaceView) -> Option<&CandidateView> {
+fn vouched(candidate: &CandidateView) -> bool {
+    (candidate.review.as_ref()).is_some_and(|review| review.verdict == Verdict::Done)
+}
+
+/// The one that a review is about: it was picked, or all others clearly failed.
+pub(super) fn ahead(db: &Connection, race: &str) -> Result<Option<String>> {
+    let race = view(db, race)?;
+    let only = only(&race).map(|only| only.task_id.clone());
+    Ok(race.picked.or(only))
+}
+
+fn only(race: &RaceView) -> Option<&CandidateView> {
     let mut passed = race.candidates.iter().filter(|c| c.verdict == "passed");
     let only = passed.next().filter(|_| passed.next().is_none())?;
     let rest = race.candidates.iter().filter(|c| c.task_id != only.task_id);
     let mut rest = rest.map(|c| c.verdict.as_str());
+    (race.over && rest.all(|v| v == "failed")).then_some(only)
+}
+
+/// The candidate that wins without anybody looking, if there is no doubt at all.
+fn clear(race: &RaceView) -> Option<&CandidateView> {
     // Whoever took a choice back wants to make it.
-    (race.over && race.auto_pick && race.picks.is_empty() && rest.all(|v| v == "failed"))
-        .then_some(only)
+    let may = race.auto_pick && race.picks.is_empty();
+    only(race).filter(|only| may && (!race.review || vouched(only)))
 }
 
 fn choose(
@@ -730,6 +769,18 @@ fn pick(
     Ok(stop)
 }
 
+/// Go on with the candidate that wins without a doubt, if the user wanted that.
+pub(super) fn decide(tx: &Transaction<'_>, race: &str) -> Result<()> {
+    if undecided(tx, race).is_err() {
+        return Ok(());
+    }
+    let race = view(tx, race)?;
+    match clear(&race) {
+        Some(only) => choose(tx, "sei", &race, &only.task_id, false).map(drop),
+        None => Ok(()),
+    }
+}
+
 /// A race that was completed or given up takes no other decision.
 fn undecided(tx: &Transaction<'_>, race: &str) -> Result<()> {
     let over = [
@@ -758,6 +809,33 @@ fn seat(db: &Connection, task: &str) -> Result<Option<Seat>> {
         choice: race.of.candidates[nth].clone(),
         check: race.of.check,
     }))
+}
+
+/// Why a failed check of this candidate says nothing about its work, if so.
+pub(super) fn doubt(db: &Connection, task: &str) -> Result<Option<&'static str>> {
+    let Some(race) = of(db, task)? else {
+        return Ok(None);
+    };
+    let race = view(db, &race)?;
+    let of = race.candidates.iter().find(|c| c.task_id == task);
+    Ok(match of.map(|c| c.verdict.as_str()) {
+        Some("conflict") => Some("the same check on the same files passed once and failed once"),
+        _ if race.fails_now => None,
+        _ => (race.baseline)
+            .filter(|start| start.status != "passed")
+            .map(|_| "nobody knows that the check passed before anybody began"),
+    })
+}
+
+/// If it is a candidate: what was found out about it.
+pub(super) fn found(db: &Connection, task: &str) -> Result<Option<Value>> {
+    let Some(race) = of(db, task)? else {
+        return Ok(None);
+    };
+    let race = view(db, &race)?;
+    let of = race.candidates.iter().find(|c| c.task_id == task);
+    let found = of.map(|c| json!({ "verdict": c.verdict, "reason": c.reason, "judged": c.judged, "start": race.baseline }));
+    Ok(found)
 }
 
 /// Forget what the checks printed about this Task's work.
@@ -831,7 +909,7 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
                 let tree = c.judged.as_ref().map(|j| j.tree.as_str());
                 let tree = tree.filter(|tree| !tree.is_empty());
                 let same = tree.map(|tree| *first.entry(tree).or_insert(nth));
-                json!({ "task_id": c.task_id, "name": name(c), "verdict": c.verdict, "reason": c.reason,
+                json!({ "task_id": c.task_id, "name": name(c), "verdict": c.verdict, "reason": c.reason, "review": c.review,
                     "stopping": c.stopping, "same_as": same.filter(|same| *same != nth).map(|n| n + 1) })
             })
             .collect();
@@ -1002,17 +1080,7 @@ impl RaceStore for StorePool {
     }
 
     async fn race_settle(&self, task: WorkItemId) -> StoreResult<()> {
-        self.queued(move |tx| {
-            let race = view(tx, &task.to_string())?;
-            if undecided(tx, &race.task_id).is_err() {
-                return Ok(());
-            }
-            match clear(&race) {
-                Some(only) => choose(tx, "sei", &race, &only.task_id, false).map(drop),
-                None => Ok(()),
-            }
-        })
-        .await
+        self.queued(move |tx| decide(tx, &task.to_string())).await
     }
 
     async fn race_auto_pick(&self, task: WorkItemId, on: bool) -> StoreResult<()> {

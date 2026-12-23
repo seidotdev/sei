@@ -297,6 +297,20 @@ pub fn changes(repo: &Path, from: &str, to: &str) -> io::Result<Vec<Change>> {
         .collect())
 }
 
+/// The same as text, by nothing but Git itself: the repository may name programs of its own for that.
+pub fn patch(repo: &Path, from: &str, to: &str) -> io::Result<String> {
+    let args = [
+        "diff",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        from,
+        to,
+    ];
+    Ok(text(git(repo, &[], &args)?))
+}
+
 /// Entries that differ between two plain-directory manifests.
 pub fn manifest_changes(from: &Manifest, to: &Manifest) -> Vec<Change> {
     let mut out = Vec::new();

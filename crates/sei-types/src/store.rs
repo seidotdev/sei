@@ -1596,6 +1596,9 @@ pub struct WorkItemDraft {
     /// Nobody has to accept what it delivers: a run that passed closes it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_review: bool,
+    /// A model that had no part in the work has to say that it is done, before it can be accepted.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub independent_review: bool,
     /// Remind the person once when it is completed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub notify: bool,
@@ -2308,10 +2311,14 @@ pub struct CandidateView {
     pub tokens: i64,
     /// `asked`, `stopped` or `held` by a person, once the others were to stop.
     pub stopping: Option<String>,
+    /// What a model said about exactly this that had no part in it.
+    pub review: Option<Review>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RaceView {
+    /// A candidate also needs a review.
+    pub review: bool,
     pub task_id: String,
     pub title: String,
     pub project_id: Option<crate::id::ProjectId>,
@@ -2386,6 +2393,135 @@ pub trait RaceStore {
         key: &str,
         task: crate::id::WorkItemId,
     ) -> StoreResult<()>;
+}
+
+/// How far a reviewer is from whoever did the work, the furthest first.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Independence {
+    CrossVendor,
+    SameVendor,
+    SameModel,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    Done,
+    /// Something is missing or wrong.
+    Continue,
+    /// Nobody can tell from what there is.
+    Blocked,
+}
+
+/// What a model said that had no part in the work, or why none could say anything.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Review {
+    /// What exactly it is about. It says nothing about anything else.
+    pub version: String,
+    pub verdict: Verdict,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<Choice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub independence: Option<Independence>,
+    /// Why nobody further away did it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+    pub findings: Vec<String>,
+    /// The store sets it.
+    #[serde(default)]
+    pub at: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ReviewView {
+    pub task_id: String,
+    /// It cannot be accepted without one.
+    pub required: bool,
+    /// The last one, if it is about what is there now.
+    pub current: Option<Review>,
+    pub earlier: usize,
+}
+
+/// A part of what is reviewed that has a result of its own.
+#[derive(Clone, Debug, Serialize)]
+pub struct Part {
+    pub task_id: String,
+    pub title: String,
+    pub done_when: Option<String>,
+    pub state: String,
+    pub check: Option<String>,
+    pub last_check: Option<Value>,
+    pub report: Option<String>,
+}
+
+/// All that a reviewer is told, apart from the files.
+#[derive(Clone, Debug)]
+pub struct ReviewSubject {
+    pub version: String,
+    pub project: (crate::id::ProjectId, String),
+    /// Whom the cost is noted for.
+    pub about: AgentId,
+    pub this: Part,
+    pub objective: Option<String>,
+    /// What it consists of, if it did not run itself.
+    pub parts: Vec<Part>,
+    /// Whoever worked on it, with the model that really ran if that is known.
+    pub authors: Vec<Choice>,
+    /// What else runs in this project already.
+    pub known: Vec<String>,
+    /// The workspace, the Session and the last snapshot of it there.
+    pub left: Option<(crate::id::WorkspaceId, AgentId, crate::id::CheckpointId)>,
+    /// If it is a candidate of a race: what was found out about it there.
+    pub race: Option<Value>,
+}
+
+pub trait ReviewStore {
+    /// Refused while there is nothing to look at.
+    async fn review_subject(&self, id: crate::id::WorkItemId) -> StoreResult<ReviewSubject>;
+    async fn review(&self, id: crate::id::WorkItemId) -> StoreResult<ReviewView>;
+    /// Keep it, and close the Task if that was all it waited for.
+    async fn reviewed(&self, id: crate::id::WorkItemId, review: &Review)
+    -> StoreResult<ReviewView>;
+    /// Tasks that wait for nothing but a review.
+    async fn reviews_due(&self) -> StoreResult<Vec<crate::id::WorkItemId>>;
+}
+
+/// What a check or a reviewer found wrong with a Task's work.
+#[derive(Clone, Debug, Serialize)]
+pub struct Failure {
+    /// The event that recorded it, or `review:` with the time of the review.
+    pub id: String,
+    pub at: String,
+    /// `check` or `review`.
+    pub from: String,
+    pub says: String,
+    /// What the user says about it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correction: Option<String>,
+    /// Why the next try is not told, if so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_told: Option<String>,
+}
+
+/// What the user makes of a failure. The empty one takes back what they said before.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FailureNote {
+    #[serde(default)]
+    pub ignored: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub says: Option<String>,
+}
+
+pub trait FailureStore {
+    /// All since the Task's context began anew, newest first.
+    async fn failures(&self, task: crate::id::WorkItemId) -> StoreResult<Vec<Failure>>;
+    async fn note_failure(
+        &self,
+        task: crate::id::WorkItemId,
+        failure: &str,
+        note: FailureNote,
+    ) -> StoreResult<Vec<Failure>>;
 }
 
 /// Tasks, and the runs that carry them out one at a time in the Task's own Session.

@@ -49,6 +49,10 @@ pub enum Tasks {
         /// Close it when a run passed, instead of asking you to accept what it delivered.
         #[arg(long)]
         no_review: bool,
+        /// Have a model that had no part in it look at what it delivers. It cannot be accepted
+        /// before that model says that it is done. A Goal always needs this.
+        #[arg(long)]
+        review: bool,
         /// Remind you once in `sei feed list` when it is completed.
         #[arg(long)]
         notify: bool,
@@ -172,7 +176,46 @@ pub enum Tasks {
     },
     /// Take the choice back, so that another candidate can be picked.
     Unpick { race: String },
-    /// Accept what a Task delivered. What waited for it may go on.
+    /// Have a model that had no part in it look at what a Task delivered, or at a Goal whose Tasks
+    /// are done. It gets no tools, and what it says accepts nothing.
+    ///
+    /// Exits 0 only when it says that all is done.
+    Review {
+        task: String,
+        /// Ask this one instead of those that you set up, such as `codex` or `claude:opus`.
+        #[arg(long, value_name = "HARNESS[:MODEL]")]
+        with: Option<String>,
+        /// Only show what was said last.
+        #[arg(long, conflicts_with = "with")]
+        last: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what a check or a reviewer found wrong with a Task since its context began anew. When it
+    /// runs again, the agent is told the three newest that still count.
+    Failures {
+        task: String,
+        /// Do not tell the next try about this one.
+        #[arg(long, value_name = "FAILURE", conflicts_with_all = ["correct", "restore"])]
+        ignore: Option<String>,
+        /// Tell the next try what you say about this one as well.
+        #[arg(
+            long,
+            value_name = "FAILURE",
+            requires = "says",
+            conflicts_with = "restore"
+        )]
+        correct: Option<String>,
+        #[arg(long, value_name = "TEXT", requires = "correct")]
+        says: Option<String>,
+        /// Take back what you said about this one, or that it is to be ignored.
+        #[arg(long, value_name = "FAILURE")]
+        restore: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Accept what a Task delivered. What waited for it may go on. A Goal is completed once a model
+    /// that had no part in it says that it is done.
     Complete { task: String },
     /// Bring what a completed Task left to a branch: it is put together with what is there, checked
     /// again if that makes a difference, and kept on a line of its own. Your branch only moves
@@ -378,6 +421,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             budget_usd,
             budget_tokens,
             no_review,
+            review,
             notify,
             verify,
             title,
@@ -385,7 +429,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             let params = json!({ "project_id": project, "kind": kind, "parent_id": parent,
                 "goal_id": goal, "title": title, "objective": objective, "read": read, "done_when": done_when,
                 "depends_on": depends_on, "draft": draft, "from_task_id": from_task,
-                "budget": budget(budget_usd, budget_tokens), "no_review": no_review, "notify": notify,
+                "budget": budget(budget_usd, budget_tokens), "no_review": no_review, "review": review, "notify": notify,
                 "verify": verify.command, "repair_attempts": verify.repair_attempts });
             let sent = send(home, "work_item.create", params, Some(new_key())).await;
             sent.map_err(fail)
@@ -515,6 +559,83 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             stop_others,
         } => race::pick(home, &candidate, &seen, stop_others).await,
         Tasks::Unpick { race } => race::unpick(home, &race).await,
+        Tasks::Review {
+            task,
+            with,
+            last,
+            json,
+        } => {
+            let (asked, params) = match last {
+                true => ("review.get", json!({ "work_item_id": task })),
+                false => (
+                    "review.start",
+                    json!({ "work_item_id": task, "with": with }),
+                ),
+            };
+            let found = call(home, asked, params, None).await.map_err(fail)?;
+            let review = &found["current"];
+            if json {
+                println!("{found}");
+            } else if review.is_null() {
+                println!("nobody reviewed what is there now");
+            } else {
+                reviewed(review, |told| println!("{told}"));
+            }
+            match review["verdict"].as_str() {
+                Some("done") => Ok(()),
+                _ => Err((1, "no review says that it is done".into())),
+            }
+        }
+        Tasks::Failures {
+            task,
+            ignore,
+            correct,
+            says,
+            restore,
+            json,
+        } => {
+            let ignored = ignore.is_some();
+            let found = match ignore.or(correct).or(restore) {
+                Some(failure) => {
+                    by_a_person().map_err(fail)?;
+                    let params = json!({ "work_item_id": task, "failure_id": failure,
+                        "ignored": ignored, "says": says });
+                    call(home, "work_item.note_failure", params, None).await
+                }
+                None => {
+                    call(
+                        home,
+                        "work_item.failures",
+                        json!({ "work_item_id": task }),
+                        None,
+                    )
+                    .await
+                }
+            };
+            let found = found.map_err(fail)?;
+            if json {
+                println!("{}", found["failures"]);
+                return Ok(());
+            }
+            for one in found["failures"].as_array().into_iter().flatten() {
+                println!(
+                    "{}  {}  {}",
+                    text(one, "id"),
+                    text(one, "at"),
+                    text(one, "from")
+                );
+                for told in text(one, "says").lines() {
+                    println!("    {}", line(told));
+                }
+                if let Some(says) = one["correction"].as_str() {
+                    println!("    you: {}", line(says));
+                }
+                if let Some(why) = one["not_told"].as_str() {
+                    println!("    not told to the next try: {why}");
+                }
+            }
+            Ok(())
+        }
         Tasks::Complete { task } => {
             change(home, "work_item.complete", json!({ "work_item_id": task })).await
         }
@@ -622,6 +743,38 @@ pub(super) fn changes(files: &Value) {
 fn says(given: &str) -> Result<(String, String), String> {
     let (path, value) = given.split_once('=').ok_or("say it as path=value")?;
     Ok((path.into(), value.into()))
+}
+
+/// What a reviewer said, and how far it is from whoever did the work.
+pub fn reviewed(review: &Value, tell: impl Fn(String)) {
+    let verdict = match text(review, "verdict") {
+        "done" => "all is done",
+        "continue" => "something is missing",
+        _ => "nobody can tell",
+    };
+    let by = match review["reviewer"]["provider"].as_str() {
+        Some(provider) => {
+            let model = review["reviewer"]["model"].as_str();
+            let model = model.map_or(String::new(), |model| format!(" on {}", line(model)));
+            let far = match text(review, "independence") {
+                "cross_vendor" => "another vendor's model",
+                "same_vendor" => "another model of the same vendor",
+                _ => "the same model, started anew",
+            };
+            format!(", says {provider}{model}: {far}")
+        }
+        None => String::new(),
+    };
+    tell(format!("review: {verdict}{by}"));
+    if let Some(why) = review["fallback"].as_str() {
+        tell(format!("    not reviewed from further away: {}", line(why)));
+    }
+    for finding in review["findings"].as_array().into_iter().flatten() {
+        tell(format!(
+            "    - {}",
+            line(finding.as_str().unwrap_or_default())
+        ));
+    }
 }
 
 fn usd(given: &str) -> Result<SpendingLimit, String> {
