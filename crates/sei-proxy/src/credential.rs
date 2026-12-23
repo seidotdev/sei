@@ -19,7 +19,7 @@ pub enum Kind {
     Llm,
     /// A Git host, over HTTPS.
     Git,
-    /// Any other HTTP service, for reading.
+    /// Any other HTTP service: to read it, and for the requests of a plugin that the user allowed.
     Service,
     /// A bot of a chat service. The daemon alone uses it.
     Telegram,

@@ -3,8 +3,8 @@ use futures_lite::future::block_on;
 use sei_store::{
     AttentionStore, BotStore, BranchStore, ChannelStore, CheckStore, DutyStore, EffectStore,
     FailureStore, FeedStore, FlowStore, HostStore, LimitStore, LinkStore, MemoryStore, PluginStore,
-    ProjectStore, PurgeStore, QueueStore, RaceStore, ResultStore, ReviewStore, SearchIndex,
-    SessionStore, StopStore, TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
+    ProjectStore, PurgeStore, QueueStore, RaceStore, RequestStore, ResultStore, ReviewStore,
+    SearchIndex, SessionStore, StopStore, TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
     sqlite::{SearchDb, StorePool},
 };
 use sei_types::{
@@ -5182,4 +5182,230 @@ fn a_piece_of_work_of_a_plugin_goes_one_step_on_for_each_reason_and_never_twice(
         reason.as_str().unwrap().contains("ran 10 times"),
         "{reason}"
     );
+}
+
+fn packed(version: &str, manifest: Value) -> PluginContent {
+    PluginContent {
+        package: "example/ci".into(),
+        source: "https://example.com/ci".into(),
+        publisher: Some("key".into()),
+        version: version.into(),
+        digest: version.repeat(64),
+        manifest,
+        asks: Default::default(),
+    }
+}
+
+#[test]
+fn a_hook_that_is_another_one_now_cannot_agree_until_the_user_looked_at_it() {
+    let s = space();
+    let hook = |version: u32, does: &str, on: Value| json!({ "hooks": { "gate": { "version": version, "about": "a", "does": does, "on": on } } });
+    let install = |n: &str, manifest| {
+        let content = packed(n, manifest);
+        block_on(s.pool.install_plugin(s.a, &content)).unwrap()
+    };
+    let broken = || {
+        let all = block_on(s.pool.plugin_hooks(s.a)).unwrap();
+        assert_eq!(
+            (all.len(), all[0].vetoes),
+            (1, true),
+            "it still has to agree"
+        );
+        assert_eq!(all[0].acts.len(), 2);
+        all[0].broken.is_some()
+    };
+    let plugin = install("1", hook(1, "veto", json!(["deliver", "push"])));
+    block_on(s.pool.add_plugin_hook(plugin.id, "gate")).unwrap();
+    assert!(!broken());
+    install("2", hook(1, "veto", json!(["deliver", "push", "reply"])));
+    assert!(!broken(), "it can do what it did");
+    install("3", hook(1, "observe", json!(["deliver", "push"])));
+    assert!(broken(), "it only looks");
+    install("4", hook(1, "veto", json!(["deliver"])));
+    assert!(broken(), "it covers less");
+    install("5", hook(2, "veto", json!(["deliver", "push"])));
+    assert!(broken(), "another version");
+    install("6", hook(1, "veto", json!(["deliver", "push"])));
+    assert!(!broken());
+}
+
+#[test]
+fn a_request_of_a_plugin_is_kept_before_it_is_sent_and_never_repeated_while_nobody_knows() {
+    use sei_plugin::{
+        request::{Send, State},
+        workflow::Next,
+    };
+    use sei_types::store::{EffectClaim, EffectFact, RequestBy, RequestDraft};
+    let s = space();
+    let made = |path: &str| {
+        json!({ "workflows": { "ci": { "version": 1, "about": "a" } },
+        "requests": { "build": { "version": 1, "about": "a", "method": "POST",
+            "url": format!("https://ci.example.com/{path}"),
+            "input": { "type": "object", "additionalProperties": false, "properties": { "branch": { "type": "string" } } },
+            "body": { "branch": "{branch}", "key": "{operation}" }, "answer": { "id": "id" } } } })
+    };
+    let install = |n: &str, path: &str| {
+        let content = packed(n, made(path));
+        block_on(s.pool.install_plugin(s.a, &content)).unwrap()
+    };
+    let plugin = install("1", "builds");
+    let only = |of: &str| [(of.to_owned(), "main".to_owned())].into();
+    let allow = |plugin, only| block_on(s.pool.allow_request(plugin, "build", "ci", &only));
+    let ask = |plugin, operation: &str, branch: &str| {
+        let new = RequestDraft {
+            project: s.a,
+            plugin,
+            operation: operation.into(),
+            by: RequestBy::Call(None),
+            send: Send {
+                name: "build".into(),
+                input: json!({ "branch": branch }),
+            },
+        };
+        block_on(s.pool.intend_request(&new)).map_err(|e| e.message)
+    };
+    let claim = |operation: &str| block_on(s.pool.claim_effect(operation)).unwrap();
+    let rows = || {
+        let count = "SELECT count(*) FROM effect_receipts";
+        s.db().query_row(count, [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+
+    // Only what the user allowed, with what they said it has to have.
+    assert!(
+        ask(plugin.id, "o0", "main")
+            .unwrap_err()
+            .contains("did not allow")
+    );
+    assert!(allow(plugin.id, only("other")).is_err());
+    let grant = allow(plugin.id, only("branch")).unwrap();
+    let why = ask(plugin.id, "o0", "release").unwrap_err();
+    assert!(why.contains("only for"), "{why}");
+    assert_eq!(rows(), 0, "nothing is left of what was refused");
+    ask(plugin.id, "o1", "main").unwrap();
+    ask(plugin.id, "o1", "main").unwrap();
+    assert_eq!(rows(), 1);
+    allow(plugin.id, Default::default()).unwrap();
+    assert!(
+        ask(plugin.id, "o1", "release").is_err(),
+        "the same name for another one"
+    );
+
+    // The first permission is over, and that counts until it is sent.
+    assert!(matches!(claim("o1"), EffectClaim::Withdrawn(_)));
+    assert!(block_on(s.pool.end_request(grant.id)).is_err());
+    ask(plugin.id, "o2", "main").unwrap();
+    install("2", "deletions");
+    assert!(matches!(claim("o2"), EffectClaim::Withdrawn(_)));
+    assert!(
+        ask(plugin.id, "o3", "main")
+            .unwrap_err()
+            .contains("look at it")
+    );
+    install("3", "builds");
+    ask(plugin.id, "o3", "main").unwrap();
+    ask(plugin.id, "o3b", "next").unwrap();
+    let EffectClaim::Send(sent) = claim("o3") else {
+        panic!("it can go");
+    };
+    assert_eq!(
+        sent["filled"]["body"],
+        json!({ "branch": "main", "key": "o3" })
+    );
+    assert!(matches!(claim("o3"), EffectClaim::Taken(_)), "once");
+
+    // Nobody saw how it ended. Nothing of the kind goes out, also not for one that is put back.
+    assert_eq!(block_on(s.pool.unsettled_effects()).unwrap().len(), 2);
+    let EffectClaim::Withdrawn(why) = claim("o3b") else {
+        panic!("it was ready before that, and does not go either");
+    };
+    assert!(why.contains("o3"), "{why}");
+    let why = ask(plugin.id, "o4", "other").unwrap_err();
+    assert!(why.contains("o3"), "{why}");
+    let left = || block_on(s.pool.request_left("o3")).unwrap();
+    assert!(left().may_look);
+    block_on(s.pool.remove_plugin(plugin.id)).unwrap();
+    assert!(!left().may_look && left().payload.is_some());
+    let back = install("4", "builds");
+    assert_ne!(back.id, plugin.id);
+    allow(back.id, Default::default()).unwrap();
+    assert!(ask(back.id, "o5", "main").unwrap_err().contains("o3"));
+    let card = |s: &Space| s.cards().into_iter().find(|card| card.kind == "request");
+    assert_eq!(card(&s).unwrap().card_id, "o3");
+    // It holds up nobody else.
+    let run = s.run(s.add(&task(&s, "mine")), "mine").unwrap();
+    s.end(&run.session, Outcome::Unknown);
+    let settle = |operation: &str, fact, answer| {
+        block_on(s.pool.settle_request(operation, fact, answer)).unwrap()
+    };
+    let id = json!({ "id": 7 }).as_object().cloned();
+    let became = settle("o3", EffectFact::Arrived("7".into()), id);
+    assert_eq!(
+        (became.state, &became.answer["id"]),
+        (State::Done, &json!(7))
+    );
+    let later = settle("o3", EffectFact::NeverArrived("late".into()), None);
+    assert_eq!(later.state, State::Done, "the first proof counts");
+    assert!(card(&s).is_none());
+
+    // A step of a workflow and what it sends are kept together.
+    let new = ChannelDraft {
+        kind: "github".into(),
+        credential: "own".into(),
+        project_id: s.a,
+        bot_id: None,
+        allow: vec!["ann".into()],
+    };
+    let channel = block_on(s.pool.connect_channel(&new)).unwrap().channel_id;
+    let channel: ConnectorId = channel.parse().unwrap();
+    let rule = Rule {
+        plugin: back.id,
+        workflow: "ci".into(),
+        version: 1,
+        channel,
+        kinds: vec!["push".into()],
+        says: Default::default(),
+        starts: false,
+    };
+    let rule = block_on(s.pool.add_rule(&rule)).unwrap();
+    let tell = |key: &str| block_on(s.pool.event(channel, &happens(key, key, "push"))).unwrap();
+    let due = || block_on(s.pool.due_flows(10)).unwrap();
+    let step = |due: &DueFlow, said: Value| {
+        let came = Stepped::Next(back.generation, Box::new(Next::read(&said).unwrap()));
+        block_on(s.pool.step_flow(due.id, due.revision, &came)).unwrap()
+    };
+    let send = |branch: Value| json!({ "request": { "name": "build", "input": { "branch": branch } }, "state": "sent" });
+    tell("1");
+    let one = due().remove(0);
+    assert!(step(&one, send(json!(1))));
+    let one = due().remove(0);
+    let why = one.asked["why"]["refused"].as_str().unwrap();
+    assert!(why.contains("branch"), "{why}");
+    assert_eq!(block_on(s.pool.unsent_requests()).unwrap().len(), 0);
+    assert!(step(&one, send(json!("main"))));
+    assert!(!step(&one, send(json!("main"))), "that step was done");
+    let unsent = block_on(s.pool.unsent_requests()).unwrap();
+    assert_eq!(unsent, [format!("{}-{}", one.id, one.revision)]);
+    assert!(due().is_empty(), "it rests");
+    tell("2");
+    assert_eq!(
+        due().len(),
+        1,
+        "another one goes on, and this one still rests"
+    );
+    assert!(matches!(claim(&unsent[0]), EffectClaim::Send(_)));
+    settle(&unsent[0], EffectFact::Unknown("no answer".into()), None);
+    assert_eq!(due().len(), 1, "nobody knows yet");
+    settle(
+        &unsent[0],
+        EffectFact::NeverArrived("a person said so".into()),
+        None,
+    );
+    let told = due().into_iter().find(|due| due.id == one.id).unwrap();
+    assert_eq!(told.asked["state"], "sent");
+    assert_eq!(told.asked["why"]["request"]["state"], "failed");
+    // Whoever ends the rule before it is sent keeps it from that.
+    assert!(step(&told, send(json!("main"))));
+    let last = block_on(s.pool.unsent_requests()).unwrap().remove(0);
+    block_on(s.pool.end_rule(rule.id)).unwrap();
+    assert!(matches!(claim(&last), EffectClaim::Withdrawn(_)));
 }

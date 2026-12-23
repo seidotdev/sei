@@ -62,9 +62,7 @@ pub async fn send(
     let lost = |e: hyper::Error| Refused::Lost(e.to_string());
     let answer = sender.send_request(request).await.map_err(lost)?;
     if answer.status().is_redirection() {
-        return Err(Refused::Address(
-            "the service sent the request on elsewhere",
-        ));
+        return Err(Refused::Elsewhere);
     }
     let packed = answer.headers().get(header::CONTENT_ENCODING);
     if packed.is_some_and(|how| how != "identity") {

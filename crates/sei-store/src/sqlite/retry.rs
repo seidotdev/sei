@@ -324,7 +324,7 @@ pub(super) fn effects_settled(
 ) -> Result<()> {
     let unresolved: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM effect_receipts
-        WHERE state IN ('pending','sending','unknown') AND (agent_id=?1 OR agent_id IS NULL)
+        WHERE state IN ('pending','sending','unknown') AND (agent_id=?1 OR agent_id IS NULL AND action<>'request')
           AND (work_item_id IS ?2 OR work_item_id IS NULL) AND (run_id IS ?3 OR run_id IS NULL))",
         params![
             agent,

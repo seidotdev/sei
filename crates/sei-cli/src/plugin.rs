@@ -145,6 +145,32 @@ pub enum Plugin {
         #[arg(long)]
         json: bool,
     },
+    /// Let a plugin have one of its requests sent to a service outside, with a credential that Sei
+    /// keeps. `sei plugin inspect` shows all that it sends. Sei sends it once, and the plugin
+    /// never sees the credential.
+    Allow {
+        /// The full ID of the plugin.
+        plugin: String,
+        request: String,
+        /// The name of a `service` in config.toml whose address the request goes to.
+        #[arg(long)]
+        credential: String,
+        /// Only if its input says this, such as `branch=main`. Repeat for each.
+        #[arg(long = "match", value_name = "PATH=VALUE", value_parser = crate::tasks::says)]
+        matches: Vec<(String, String)>,
+    },
+    /// Take such a permission back.
+    Disallow {
+        /// The ID of the permission, as `sei plugin requests` shows it.
+        permission: String,
+    },
+    /// Show which requests of plugins you allowed in a project, and what was sent.
+    Requests {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show who asked which plugin for what in a project, and how it ended, the last one first.
     Calls {
         #[arg(long)]
@@ -455,6 +481,40 @@ pub async fn run(home: PathBuf, action: Plugin) -> Result<(), (u8, String)> {
             }
             (found["hooks"].as_array().into_iter().flatten()).for_each(print_hook);
         }
+        Plugin::Allow {
+            plugin,
+            request,
+            credential,
+            matches,
+        } => {
+            by_a_person().map_err(fail)?;
+            let matches: std::collections::BTreeMap<_, _> = matches.into_iter().collect();
+            let params = json!({ "plugin_id": plugin, "request": request,
+                "credential": credential, "matches": matches });
+            print_request(&ask("plugin.allow", params).await?);
+        }
+        Plugin::Disallow { permission } => {
+            by_a_person().map_err(fail)?;
+            ask("plugin.disallow", json!({ "permission_id": permission })).await?;
+            println!("ended {permission}");
+        }
+        Plugin::Requests { project, json } => {
+            let found = ask("plugin.requests", json!({ "project_id": project })).await?;
+            if json {
+                println!("{found}");
+                return Ok(());
+            }
+            (found["allowed"].as_array().into_iter().flatten()).for_each(print_request);
+            for one in found["sent"].as_array().into_iter().flatten() {
+                println!(
+                    "{}  {}  {}  {}",
+                    text(one, "operation_id"),
+                    text(one, "state"),
+                    line(text(one, "destination")),
+                    line(one["external_ref"].as_str().unwrap_or(text(one, "reason")))
+                );
+            }
+        }
         Plugin::Calls { project, json } => {
             let found = ask("plugin.calls", json!({ "project_id": project })).await?;
             if json {
@@ -498,6 +558,24 @@ fn print_hook(hook: &Value) {
     );
     if let Some(why) = hook["broken"].as_str() {
         println!("  cannot be asked: {}", line(why));
+    }
+}
+
+fn print_request(one: &Value) {
+    let only = one["only"].as_object().filter(|only| !only.is_empty());
+    println!(
+        "{}  {} of {} with {}{}",
+        text(one, "id"),
+        text(one, "request"),
+        text(one, "package"),
+        text(one, "credential"),
+        only.map_or(String::new(), |only| format!(
+            ", only for {}",
+            line(&json!(only).to_string())
+        ))
+    );
+    if let Some(why) = one["broken"].as_str() {
+        println!("  not sent any more: {}", line(why));
     }
 }
 

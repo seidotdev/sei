@@ -3285,6 +3285,103 @@ pub struct PluginHook {
     pub broken: Option<String>,
 }
 
+/// The user lets a plugin have one of its requests sent, with one credential.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PluginRequest {
+    pub id: crate::id::RequestId,
+    pub plugin: crate::id::PluginId,
+    pub package: String,
+    pub request: String,
+    pub credential: String,
+    /// The request as the user allowed it.
+    pub said: Value,
+    /// What its input has to say at some places.
+    pub only: std::collections::BTreeMap<String, String>,
+    pub created_at: String,
+    /// Why it is not sent any more.
+    pub broken: Option<String>,
+}
+
+/// Who wants one sent.
+#[derive(Clone, Copy, Debug)]
+pub enum RequestBy {
+    /// A plugin at work for an agent, or for the user if there is none.
+    Call(Option<AgentId>),
+    Flow(crate::id::FlowId),
+}
+
+/// One to be sent.
+#[derive(Clone, Debug)]
+pub struct RequestDraft {
+    pub project: crate::id::ProjectId,
+    pub plugin: crate::id::PluginId,
+    /// The same for the same step, whatever happened in between.
+    pub operation: String,
+    pub by: RequestBy,
+    pub send: sei_plugin::request::Send,
+}
+
+/// All that is sent, but the credential, and what for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RequestPayload {
+    pub project: crate::id::ProjectId,
+    pub package: String,
+    pub request: String,
+    pub credential: String,
+    pub filled: sei_plugin::request::Filled,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<crate::id::FlowId>,
+}
+
+/// One that may not be settled yet.
+#[derive(Clone, Debug)]
+pub struct RequestLeft {
+    pub operation: String,
+    pub state: String,
+    /// None if it was erased.
+    pub payload: Option<RequestPayload>,
+    pub destination: String,
+    /// Whether Sei may find out by itself what became of it.
+    pub may_look: bool,
+}
+
+#[allow(async_fn_in_trait)]
+pub trait RequestStore {
+    /// The user allows the request as the plugin has it now, in place of what they allowed before.
+    async fn allow_request(
+        &self,
+        plugin: crate::id::PluginId,
+        request: &str,
+        credential: &str,
+        only: &std::collections::BTreeMap<String, String>,
+    ) -> StoreResult<PluginRequest>;
+    async fn end_request(&self, id: crate::id::RequestId) -> StoreResult<()>;
+    async fn plugin_requests(
+        &self,
+        project: crate::id::ProjectId,
+    ) -> StoreResult<Vec<PluginRequest>>;
+    /// Write down that this is about to be sent, if it may be.
+    async fn intend_request(&self, new: &RequestDraft) -> StoreResult<()>;
+    async fn request_left(&self, operation: &str) -> StoreResult<RequestLeft>;
+    /// Those that were never sent, unless everything is stopped.
+    async fn unsent_requests(&self) -> StoreResult<Vec<String>>;
+    /// `answer` is what may be kept of what the service said.
+    async fn settle_request(
+        &self,
+        operation: &str,
+        fact: EffectFact,
+        answer: Option<serde_json::Map<String, Value>>,
+    ) -> StoreResult<sei_plugin::request::Became>;
+    /// None while it is under way.
+    async fn became(&self, operation: &str) -> StoreResult<Option<sei_plugin::request::Became>>;
+    /// The last ones, the newest first.
+    async fn sent_requests(
+        &self,
+        project: crate::id::ProjectId,
+        most: u32,
+    ) -> StoreResult<Vec<EffectView>>;
+}
+
 /// One time that somebody asked for something of a plugin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginCall {

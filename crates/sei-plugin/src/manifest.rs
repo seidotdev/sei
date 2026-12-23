@@ -2,7 +2,9 @@
 use crate::{
     CONTRACT, Invalid,
     harness::{Harness, Speaks},
-    hook, no, schema,
+    hook, no,
+    request::Request,
+    schema,
     workflow::Workflow,
 };
 use serde::{Deserialize, Serialize};
@@ -50,6 +52,9 @@ pub struct Manifest {
     /// Coding agents that it makes known to Sei, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub harnesses: BTreeMap<String, Harness>,
+    /// Requests to services outside that it wants sent, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub requests: BTreeMap<String, Request>,
     /// Everything in the package, by its path.
     pub files: BTreeMap<String, File>,
     /// What only a later version of the contract explains.
@@ -206,6 +211,21 @@ impl Manifest {
             text(&harness.about, name)?;
             harness.check(name)?;
         }
+        for (nth, (name, request)) in self.requests.iter().enumerate() {
+            if !named(name) || request.version == 0 {
+                return no(format!(
+                    "{name:?} cannot be the name of a request, or has no version"
+                ));
+            }
+            text(&request.about, name)?;
+            request.check(name)?;
+            let mut before = self.requests.iter().take(nth);
+            if let Some((other, _)) = before.find(|(_, before)| !request.apart(before)) {
+                return no(format!(
+                    "{name} could be the same request as {other}, so allowing one would allow both"
+                ));
+            }
+        }
         let nothing =
             self.provides.is_empty() && self.workflows.is_empty() && self.hooks.is_empty();
         let mut harnesses = self.harnesses.values();
@@ -307,7 +327,9 @@ impl Manifest {
                 harness.command, harness.version
             )
         });
+        let requests = self.requests.iter().map(|(name, one)| one.asks(name));
         access
+            .chain(requests)
             .chain(harnesses)
             .chain(provides)
             .chain(needs)
@@ -317,7 +339,7 @@ impl Manifest {
     }
 }
 
-const KNOWN: [&str; 7] = [
+const KNOWN: [&str; 8] = [
     "run",
     "access",
     "provides",
@@ -325,6 +347,7 @@ const KNOWN: [&str; 7] = [
     "workflows",
     "hooks",
     "harnesses",
+    "requests",
 ];
 
 /// Whether this version of the contract covers one that a plugin was made for.

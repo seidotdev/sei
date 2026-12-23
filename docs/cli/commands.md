@@ -186,7 +186,7 @@ Git in the harness's environment then goes through Sei for that host, for `https
 
 | Command | What it does |
 |---------|--------------|
-| `sei outbound list` | Show the pushes that are not settled |
+| `sei outbound list` | Show the pushes, and the requests of plugins, that are not settled |
 | `sei outbound settle <operation-id> --arrived\|--failed` | Look at the host once more, and if that does not tell, take your word for it. An agent cannot do this |
 
 A link inside one of those files may point elsewhere in the project. Sei refuses to review a link that leads outside the project, a special file such as a pipe, or files too large to review. Hooks and services run from the exact content you approved; approving never runs anything by itself.
@@ -360,7 +360,7 @@ sei plugin off <rule-id>
 
 #### Plugins that look at what leaves
 
-You can have a plugin asked before work is delivered, before an agent pushes, or before an answer goes to a channel. If it says no, that is not done. Other plugins only look, and are told afterwards.
+You can have a plugin asked before work is delivered, before an agent pushes, before an answer goes to a channel, or before a request of a plugin goes to a service. If it says no, that is not done. Other plugins only look, and are told afterwards.
 
 ```sh
 sei plugin hook <plugin-id> release.freeze       # from now on this has to agree first
@@ -368,10 +368,26 @@ sei plugin hooks --project <project-id>          # who is asked or told, and wha
 sei plugin unhook <hook-id>
 ```
 
-- **It says no:** you see the reason, and no approval of yours takes its place. Repair what it found, or end the hook with `unhook`. Nothing is then sent by itself: deliver, push or answer again.
+- **It says no:** you see the reason, and no approval of yours takes its place. Repair what it found, or end the hook with `unhook`. Nothing is then sent by itself: deliver, push, answer or ask again.
 - **It cannot be asked:** that counts as a no. This is so when the plugin was removed, when a new version no longer has the hook, or when it gives no clear answer in 60 seconds.
 - **What it cannot do:** change what is sent, or approve something for you.
 - **One that only looks** never holds anything up. If it fails, you see that in `sei plugin calls`.
+
+#### Requests of plugins to a service
+
+A plugin has no network. It can only ask Sei to send one of the requests that its package names, with a [credential](#credentials-that-sei-keeps) of yours that it never sees. You allow each of them:
+
+```sh
+sei plugin allow <plugin-id> build --credential ci --match branch=main   # only for this branch
+sei plugin requests --project <project-id>                               # what you allowed, and what was sent
+sei plugin disallow <permission-id>
+```
+
+- **Where it can go:** only to the address in the package, and only if that is at or below the `url` of a credential with `kind = "service"`. An answer that leads elsewhere is not followed.
+- **What the plugin learns:** only the parts of the answer that its package names.
+- **Once:** Sei writes a request down before it sends it, and sends it once. If you take the permission back, remove the plugin, or a hook says no before that, nothing is sent.
+- **No answer came:** Sei never sends it again. If the service can show whether it arrived, Sei looks there, also after a restart. If not, you get a card and say what became of it. Until then, nothing more of this kind is sent for the plugin, and the rest goes on.
+- **A new version** that sends something else under the same name needs a new `allow`.
 
 #### Coding agents from a plugin
 

@@ -1,5 +1,8 @@
 //! The plugin's side, for one written in Rust.
-use crate::wire::{Call, FromPlugin, ToPlugin};
+use crate::{
+    request::{Became, Send},
+    wire::{Call, FromPlugin, ToPlugin},
+};
 use serde_json::Value;
 use std::io::{self, BufRead, Write};
 
@@ -68,7 +71,24 @@ impl Host<'_> {
             version,
             input,
         };
-        say(self.to, &ask).map_err(|e| e.to_string())?;
+        self.answer(&ask)
+    }
+
+    /// Have one of the requests in the manifest sent. The user has to have allowed it, and Sei adds
+    /// the credential. An error means that nothing was sent.
+    pub fn send(&mut self, name: &str, input: Value) -> Result<Became, String> {
+        self.asked += 1;
+        let send = Send {
+            name: name.to_owned(),
+            input,
+        };
+        let id = self.asked;
+        let became = self.answer(&FromPlugin::Send { id, send })?;
+        serde_json::from_value(became).map_err(|e| e.to_string())
+    }
+
+    fn answer(&mut self, asked: &FromPlugin) -> Result<Value, String> {
+        say(self.to, asked).map_err(|e| e.to_string())?;
         match hear(self.from).map_err(|e| e.to_string())? {
             ToPlugin::Answer { id, output } if id == self.asked => Ok(output),
             ToPlugin::Refused { id, why } if id == self.asked => Err(why),

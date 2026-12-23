@@ -3,7 +3,7 @@
 use super::{
     Result, StoreError, StorePool, estop,
     project::{self, NOW},
-    runs,
+    requests, runs,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 use sei_types::{
@@ -58,9 +58,9 @@ fn at(tx: &Transaction<'_>, id: &str) -> Result<EffectView> {
 /// Whether the stored intent `id` may be sent now. Asked when it is stored and again when it is
 /// about to be sent.
 fn allowed(tx: &Transaction<'_>, id: &str) -> Result<()> {
-    type Of = (Option<String>, bool, bool);
-    let (task, run_open, granted): Of = tx.query_row(
-        "SELECT e.work_item_id,
+    type Of = (Option<String>, bool, bool, Option<String>);
+    let (task, run_open, granted, kind): Of = tx.query_row(
+        &format!("SELECT e.work_item_id,
            e.run_id IS NULL OR EXISTS(SELECT 1 FROM runs r WHERE r.id=e.run_id AND r.outcome IS NULL
              AND r.task_id=e.work_item_id AND r.agent_id=e.agent_id),
            EXISTS(SELECT 1 FROM gates g WHERE g.id=e.grant_ref AND g.status='approved'
@@ -70,16 +70,18 @@ fn allowed(tx: &Transaction<'_>, id: &str) -> Result<()> {
            OR (e.grant_ref='project' AND EXISTS(SELECT 1 FROM agents a JOIN workspaces k ON k.id=a.workspace_id
              JOIN projects p ON p.id=k.project_id AND p.deleted_at IS NULL, json_each(p.meta_json,'$.outbound') j
              WHERE a.id=e.agent_id AND j.value=e.action))
+           OR {}
            OR EXISTS(SELECT 1 FROM standing_grants g JOIN agents a ON a.id=e.agent_id
              WHERE g.id=e.grant_ref AND g.grant_kind='outbound_action' AND g.scope=e.action
              AND g.bot_id IN (a.id,a.parent_agent_id) AND g.revoked_at IS NULL AND g.suspended_at IS NULL
              AND julianday(g.expires_at)>julianday('now')
              AND EXISTS(SELECT 1 FROM json_each(g.policy_json,'$.destinations') j WHERE j.value=e.destination)
              AND (g.project_id IS NULL OR g.project_id=(SELECT project_id FROM work_items WHERE id=e.work_item_id))
-             AND NOT EXISTS(SELECT 1 FROM paired_devices d WHERE d.id=g.granted_by_device AND d.revoked_at IS NOT NULL))
-         FROM effect_receipts e WHERE e.operation_id=?",
+             AND NOT EXISTS(SELECT 1 FROM paired_devices d WHERE d.id=g.granted_by_device AND d.revoked_at IS NOT NULL)),
+           CASE WHEN e.action='{}' THEN e.channel_key END
+         FROM effect_receipts e WHERE e.operation_id=?", requests::allowed(), requests::ACTION),
         [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     if estop::holds(tx, id)? {
         return Err(StoreError::CannotRun(estop::WHY));
@@ -94,7 +96,7 @@ fn allowed(tx: &Transaction<'_>, id: &str) -> Result<()> {
     if !granted {
         return Err(StoreError::CannotRun("nothing allows it any more"));
     }
-    Ok(())
+    kind.map_or(Ok(()), |kind| requests::all_known(tx, &kind))
 }
 
 /// What an approval of this action holds for.
@@ -232,13 +234,15 @@ fn claim(tx: &Transaction<'_>, id: &str) -> Result<EffectClaim> {
     if estop::holds(tx, id)? {
         return Ok(EffectClaim::Taken(now.state));
     }
-    match allowed(tx, id) {
-        Ok(()) => {}
-        Err(StoreError::CannotRun(why)) => {
-            put(tx, id, "withdrawn", None, Some(why))?;
-            return Ok(EffectClaim::Withdrawn(why.into()));
-        }
+    let why = match allowed(tx, id) {
+        Ok(()) => None,
+        Err(StoreError::CannotRun(why)) => Some(why.to_owned()),
+        Err(StoreError::Refused(why)) => Some(why),
         Err(e) => return Err(e),
+    };
+    if let Some(why) = why {
+        put(tx, id, "withdrawn", None, Some(&why))?;
+        return Ok(EffectClaim::Withdrawn(why));
     }
     let payload: String = tx.query_row(
         &format!("UPDATE effect_receipts SET state='sending',attempts=attempts+1,updated_at={NOW} WHERE operation_id=? RETURNING payload_json"),
@@ -248,7 +252,7 @@ fn claim(tx: &Transaction<'_>, id: &str) -> Result<EffectClaim> {
     Ok(EffectClaim::Send(serde_json::from_str(&payload)?))
 }
 
-fn settle(tx: &Transaction<'_>, id: &str, fact: &EffectFact) -> Result<EffectView> {
+pub(super) fn settle(tx: &Transaction<'_>, id: &str, fact: &EffectFact) -> Result<EffectView> {
     let now = at(tx, id)?;
     match (now.state.as_str(), fact) {
         // Never claimed, so nobody can know anything about it.

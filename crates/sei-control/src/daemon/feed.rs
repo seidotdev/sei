@@ -184,6 +184,11 @@ pub(super) async fn respond(
         view.alarm.notify_one();
         return Ok(json!({ "flow_id": id, "goes_on": choice == "retry" }));
     }
+    if card.kind == "request" {
+        let view = acting(view, &card, false).await?;
+        let became = requests::settle(&view, id, choice == "arrived").await?;
+        return Ok(json!(became));
+    }
     if card.kind == "delivery" {
         let view = acting(view, &card, false).await?;
         deliveries::over(&view, id, seen).await?;

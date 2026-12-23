@@ -42,6 +42,7 @@ const MAX_REQUEST: usize = 32 * 1024 * 1024;
 const MAX_ANSWER: usize = 8 * 1024 * 1024;
 /// How long the daemon itself waits for what it reads.
 const READ: Duration = Duration::from_secs(30);
+pub(super) const ELSEWHERE: &str = "the service sent the request on elsewhere";
 /// How soon a request under way ends once it is no longer allowed.
 const RECHECK: Duration = Duration::from_millis(500);
 /// A harness waits this long by itself. Another account would have to read the whole conversation
@@ -347,6 +348,26 @@ impl Proxy {
         }
     }
 
+    /// A service that is not of any other kind.
+    pub fn service(&self, name: &str) -> Option<&Credential> {
+        (self.credentials.iter()).find(|c| c.kind == Kind::Service && c.name == name)
+    }
+
+    pub fn offline(&self) -> bool {
+        self.egress.offline()
+    }
+
+    /// The secret of a service.
+    pub async fn unlocked(
+        &self,
+        name: &str,
+        ambient: &HashMap<String, String>,
+    ) -> Result<Secret, String> {
+        let kept = self.service(name);
+        let kept = kept.ok_or_else(|| format!("config.toml has no service {name:?} now"))?;
+        self.secret(kept, ambient).await
+    }
+
     /// The credential of a server of tools.
     pub fn of_tools(&self, name: &str) -> Option<&Credential> {
         (self.credentials.iter()).find(|c| c.kind == Kind::Mcp && c.name == name)
@@ -457,6 +478,7 @@ impl Proxy {
         let answer = self.whole_answer(&url, &secret, request, READ).await;
         let (status, _, body) = answer.map_err(|refused| match refused {
             Refused::Address(why) => why.to_owned(),
+            Refused::Elsewhere => ELSEWHERE.to_owned(),
             Refused::Unreached(why) | Refused::Lost(why) => why,
         })?;
         match status {
@@ -473,7 +495,7 @@ impl Proxy {
 
     /// Send it once. Returns the status, how many seconds the service wants to be left alone, and
     /// all of the answer.
-    async fn whole_answer(
+    pub(super) async fn whole_answer(
         &self,
         url: &url::Url,
         secret: &Secret,
@@ -509,6 +531,7 @@ impl Proxy {
         let sent = through::send(&self.egress, url, secret, request).await;
         let answer = sent.map_err(|refused| match refused {
             Refused::Address(why) => Denied(StatusCode::FORBIDDEN, "SSRF_BLOCKED", why.into()),
+            Refused::Elsewhere => Denied(StatusCode::FORBIDDEN, "SSRF_BLOCKED", ELSEWHERE.into()),
             Refused::Unreached(why) => unavailable(format!("{name} was not reached: {why}")),
             Refused::Lost(why) => unavailable(format!("{name} gave no usable answer: {why}")),
         })?;

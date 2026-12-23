@@ -35,6 +35,8 @@ pub enum Act {
     Push,
     /// An answer goes to somebody in a channel.
     Reply,
+    /// A request of a plugin goes to a service.
+    Request,
 }
 
 impl Act {
@@ -43,6 +45,7 @@ impl Act {
             Self::Deliver => "deliver",
             Self::Push => "push",
             Self::Reply => "reply",
+            Self::Request => "request",
         }
     }
 }

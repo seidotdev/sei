@@ -138,7 +138,7 @@ async fn proxy_blocks_metadata_loopback_private_ip_and_redirect_ssrf() {
         let (at, asked) = receiver(vec![answer]).await;
         let test = Egress::new(true, Default::default()).unwrap();
         let got = through::send(&test, &at, &secret, request(&[])).await;
-        assert!(matches!(got, Err(Refused::Address(_))));
+        assert!(matches!(got, Err(Refused::Elsewhere)));
         assert_eq!(asked.lock().unwrap().len(), 1, "it was not followed");
     }
 }

@@ -64,6 +64,7 @@ fn invalid(message: &str) -> SeiError {
 fn why(refused: Refused) -> String {
     match refused {
         Refused::Address(why) => why.into(),
+        Refused::Elsewhere => proxy::ELSEWHERE.into(),
         Refused::Unreached(why) => format!("it was not reached: {why}"),
         Refused::Lost(why) => format!("it gave no usable answer: {why}"),
     }

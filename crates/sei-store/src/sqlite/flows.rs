@@ -3,16 +3,17 @@
 use super::{
     Result, StoreError, StorePool, channels, feed, graph,
     project::{NOW, new_id},
-    runs, schedule, session,
+    requests, runs, schedule, session,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
+use sei_plugin::request::{Send, State};
 use sei_plugin::workflow::{Again, Asked, Ended, Event, Next, Task, Wait, Why};
 use sei_types::{
     id::{FlowId, ProjectId, RuleId, WorkItemId},
     schema::WorkItemKind,
     store::{
-        ChannelEvent, Choice, DueFlow, FeedCard, FlowStore, FlowView, Rule, RuleView, Schedule,
-        Stepped, StoreCaller, StoreResult, Timing, WorkItemDraft,
+        ChannelEvent, Choice, DueFlow, FeedCard, FlowStore, FlowView, RequestBy, RequestDraft,
+        Rule, RuleView, Schedule, Stepped, StoreCaller, StoreResult, Timing, WorkItemDraft,
     },
 };
 use serde_json::{Value, json};
@@ -178,7 +179,11 @@ pub(super) fn happened(tx: &Transaction<'_>, channel: &str, new: &ChannelEvent) 
             })?
             .collect::<rusqlite::Result<_>>()?;
         for (flow, phase, wait, heard) in &live {
-            let wait: Option<Wait> = wait.as_deref().map(serde_json::from_str).transpose()?;
+            // One that waits for its request gets this afterwards.
+            let wait = wait
+                .as_deref()
+                .filter(|wait| !wait.starts_with("{\"request\""));
+            let wait: Option<Wait> = wait.map(serde_json::from_str).transpose()?;
             match (phase.as_str(), wait) {
                 ("waiting", Some(wait)) => {
                     if schedule::wanted(&wait.on, &wait.says, what) {
@@ -312,6 +317,17 @@ fn due(tx: &Transaction<'_>, most: u32) -> Result<Vec<DueFlow>> {
             wake(tx, &flow, &Why::Task(ended))?;
         }
     }
+    let sent: Vec<(String, String)> = tx
+        .prepare_cached("SELECT id,wait_json->>'$.request' FROM plugin_flows WHERE phase='waiting' AND wait_json->>'$.request' IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (flow, operation) in sent {
+        let became = requests::became(tx, &operation)?;
+        // Until somebody knows, it rests.
+        if let Some(became) = became.filter(|became| became.state != State::Unknown) {
+            wake(tx, &flow, &Why::Request(became))?;
+        }
+    }
     let mut query = tx.prepare_cached(&format!(
         "SELECT f.id,f.revision,p.project_id,p.id,r.workflow,r.version,f.why_json,f.state_json,
            (SELECT bound_agent_id FROM work_items WHERE id=f.work_item_id)
@@ -404,9 +420,9 @@ fn step(tx: &Transaction<'_>, id: FlowId, revision: i64, came: &Stepped) -> Resu
             tx.execute_batch("SAVEPOINT step")?;
             match go(tx, project, &flow, next) {
                 Ok(()) => tx.execute_batch("RELEASE step")?,
-                Err(StoreError::CannotRun(why)) => {
+                Err(e @ (StoreError::CannotRun(_) | StoreError::Refused(_))) => {
                     tx.execute_batch("ROLLBACK TO step; RELEASE step")?;
-                    refused(tx, &flow, why)?;
+                    refused(tx, &flow, &e.to_string())?;
                 }
                 Err(e) => return Err(e),
             }
@@ -467,6 +483,13 @@ fn go(tx: &Transaction<'_>, project: ProjectId, flow: &Flow, next: &Next) -> Res
         return close(tx, &flow.id, "done", done);
     }
     let (phase, wait, hours) = match (&next.wait, &next.task, &next.again) {
+        _ if let Some(send) = &next.request => {
+            // The same after a restart, so it is never sent twice.
+            let operation = format!("{}-{}", flow.id, flow.revision);
+            request(tx, project, flow, send, &operation)?;
+            let wait = json!({ "request": operation }).to_string();
+            ("waiting", Some(wait), None)
+        }
         (Some(wait), _, _) => {
             // It may have come while the plugin was thinking.
             let heard: Vec<Event> = serde_json::from_str(&flow.heard)?;
@@ -496,13 +519,36 @@ fn go(tx: &Transaction<'_>, project: ProjectId, flow: &Flow, next: &Next) -> Res
     tx.execute(
         &format!(
             "UPDATE plugin_flows SET phase=?1,state_json=?2,wait_json=?3,failures=0,note=NULL,revision=revision+1,updated_at={NOW},
-               heard_json=iif(?1='task',heard_json,'[]'),why_json=iif(?1='ready',why_json,NULL),
+               heard_json=iif(?1='task' OR ?3->>'$.request' IS NOT NULL,heard_json,'[]'),why_json=iif(?1='ready',why_json,NULL),
                due_at=CASE ?1 WHEN 'ready' THEN {NOW} WHEN 'waiting' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||?4||' hours') END
              WHERE id=?5"
         ),
         (phase, next.state.to_string(), wait, hours, &flow.id),
     )?;
     Ok(())
+}
+
+/// Have it sent as soon as this is kept.
+fn request(
+    tx: &Transaction<'_>,
+    project: ProjectId,
+    flow: &Flow,
+    send: &Send,
+    operation: &str,
+) -> Result<()> {
+    let plugin: String = tx.query_row(
+        "SELECT r.plugin_id FROM plugin_flows f JOIN plugin_rules r ON r.id=f.rule_id WHERE f.id=?",
+        [&flow.id],
+        |r| r.get(0),
+    )?;
+    let new = RequestDraft {
+        project,
+        plugin: parse(plugin)?,
+        operation: operation.to_owned(),
+        by: RequestBy::Flow(parse(flow.id.clone())?),
+        send: send.clone(),
+    };
+    requests::intend(tx, &new)
 }
 
 /// Make the Task. It waits for the user, or starts by itself in a sandbox.

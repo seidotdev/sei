@@ -61,6 +61,7 @@ pub(crate) mod proxy;
 mod purge;
 mod queue;
 mod race;
+mod requests;
 mod review;
 mod tasks;
 mod terminal;
@@ -230,6 +231,7 @@ struct Shared {
     plugins: plugins::Plugins,
     flows: flows::Flows,
     guards: guards::Guards,
+    requests: requests::Requests,
     /// One harness is tried at a time.
     trying: tokio::sync::Mutex<()>,
     /// Where services tell what happened.
@@ -375,6 +377,7 @@ fn harmless(method: &str) -> bool {
             | "plugin.calls"
             | "plugin.flows"
             | "plugin.hooks"
+            | "plugin.requests"
             | "channel.messages"
     ) || of_a_copy(method).is_some()
 }
@@ -785,6 +788,7 @@ pub async fn run(
         plugins: Default::default(),
         flows: Default::default(),
         guards: Default::default(),
+        requests: Default::default(),
         trying: Default::default(),
         webhooks: config.webhooks,
         funnel: config.funnel,
@@ -2695,6 +2699,9 @@ async fn handle(
         "plugin.hook" => guards::add(shared, params).await,
         "plugin.unhook" => guards::end(shared, params).await,
         "plugin.hooks" => guards::list(shared, params).await,
+        "plugin.allow" => requests::allow(shared, params).await,
+        "plugin.disallow" => requests::end(shared, params).await,
+        "plugin.requests" => requests::list(shared, params).await,
         "channel.connect" => channels::connect(shared, params).await,
         "channel.remove" => channels::remove(shared, params).await,
         "channel.list" => channels::list(shared).await,

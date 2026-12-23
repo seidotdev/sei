@@ -3,6 +3,7 @@
 pub mod harness;
 pub mod hook;
 pub mod manifest;
+pub mod request;
 pub mod schema;
 mod serve;
 pub mod wire;

@@ -647,6 +647,31 @@ async fn talk(
                     }
                 };
             }
+            Ok(FromPlugin::Send { id: send_id, send }) => {
+                let may = does.effect.min(asked.may);
+                let version = manifest
+                    .requests
+                    .get(&send.name)
+                    .map_or(0, |one| one.version);
+                let noted = PluginCall {
+                    parent: Some(id),
+                    capability: send.name.clone(),
+                    version,
+                    ..asked.noted(Some(plugin))
+                };
+                let (shared, project) = (shared.clone(), asked.project);
+                // Apart, because this plugin may be ended while the service is at work.
+                let work =
+                    tokio::spawn(async move { sent(&shared, project, noted, may, send).await });
+                let answer = work.await.unwrap_or_else(|e| Err(e.to_string()));
+                say = Some(match answer {
+                    Ok(output) => ToPlugin::Answer {
+                        id: send_id,
+                        output,
+                    },
+                    Err(why) => ToPlugin::Refused { id: send_id, why },
+                });
+            }
             Ok(FromPlugin::Ask {
                 id: ask_id,
                 capability,
@@ -684,6 +709,46 @@ async fn talk(
             }
         }
     }
+}
+
+/// Have a request of the plugin sent, and write down among the calls that it asked.
+async fn sent(
+    shared: &Arc<Shared>,
+    project: ProjectId,
+    noted: PluginCall,
+    may: Effect,
+    send: sei_plugin::request::Send,
+) -> Result<Value, String> {
+    use sei_plugin::request::State;
+    let said = |e: SeiError| e.message;
+    if may < Effect::Write {
+        let why = "it was only asked to read something, so it cannot have anything sent";
+        (shared.store.refuse_plugin_call(&noted, why).await).map_err(said)?;
+        return Err(why.into());
+    }
+    let Some((plugin, _)) = noted.plugin else {
+        return Err("there is no such plugin".into());
+    };
+    let id = (shared.store.begin_plugin_call(&noted).await).map_err(said)?;
+    let new = sei_types::store::RequestDraft {
+        project,
+        plugin,
+        operation: format!("req_{}", ulid::Ulid::generate()),
+        by: sei_types::store::RequestBy::Call(noted.session),
+        send,
+    };
+    let operation = new.operation.clone();
+    let became = requests::send(shared, new).await;
+    let (outcome, why) = match &became {
+        Ok(became) => match became.state {
+            State::Unknown => (PluginOutcome::Unknown, operation),
+            State::Done => (PluginOutcome::Done, operation),
+            _ => (PluginOutcome::Failed, operation),
+        },
+        Err(why) => (PluginOutcome::Refused, why.clone()),
+    };
+    (shared.store.end_plugin_call(id, outcome, Some(&why)).await).map_err(said)?;
+    became.map(|became| json!(became))
 }
 
 /// Have it say what comes next in a piece of work. It gets nothing done by itself.

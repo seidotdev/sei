@@ -40,6 +40,7 @@ mod purge;
 mod queue;
 mod race;
 mod replay;
+mod requests;
 mod rerun;
 mod results;
 mod retry;
@@ -142,6 +143,8 @@ pub enum StoreError {
     AlreadyHere(String),
     #[error("{0}")]
     CannotRun(&'static str),
+    #[error("{0}")]
+    Refused(String),
     #[error(
         "approving it now would leave no way to finish {0}; approve and finish that first, or raise the Goal's `--max-open`"
     )]
@@ -199,6 +202,7 @@ impl StoreError {
             | Self::ForkOnly(_)
             | Self::Archived
             | Self::CannotRun(_)
+            | Self::Refused(_)
             | Self::Seals(_)
             | Self::Fenced => ErrorCode::Conflict,
             Self::QueuePaused => ErrorCode::QueuePaused,

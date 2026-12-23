@@ -60,6 +60,7 @@ sei plugin call text.count --project <project-id> --input '{"text": "one two"}'
 | `needs` | What it asks other plugins for, with the version: `{"text.count": 1}` |
 | `workflows` | [Work that it carries on](#work-that-goes-on) |
 | `hooks` | [What leaves the project, before or after it does](#look-at-what-leaves) |
+| `requests` | [What Sei sends for it to a service outside](#send-something-to-a-service) |
 | `harnesses` | [Coding agents that it makes known to Sei](#a-coding-agent) |
 | `requires` | Members of this file without which it must not run. A Sei that does not know one refuses the plugin |
 
@@ -73,6 +74,7 @@ One JSON object in each line, on standard input and output. Standard error is fo
 |---|---|
 | `{"call": {"capability", "version", "input", "plugin", "project"}}` | `{"done": {"output": …}}` or `{"failed": {"why": "…"}}`, and then it ends |
 | `{"answer": {"id", "output"}}` or `{"refused": {"id", "why"}}` | `{"ask": {"id", "capability", "version", "input"}}`, with a new `id` each time |
+| The same two | `{"send": {"id", "name", "input"}}`, to have [one of your requests](#send-something-to-a-service) sent |
 
 - `plugin` is the folder with your files, and `project` the one with the files of the project, if you may read it. Both are read-only. `/tmp` is yours for this one call.
 - There is no network and no other program to start. The user chooses who answers what you `ask`.
@@ -100,6 +102,7 @@ The program gets a `call` with the name of the workflow, and this as its `input`
   - `{"began": <event>}` or `{"event": <event>}`, where an event has `kind`, `thread`, `sender`, `at` and `body`
   - `"late"`, when nothing came in time
   - `{"task": {"state": "delivered" | "accepted" | "cancelled" | "failed", "said": "…"}}`
+  - `{"request": {"operation", "state", "why", "answer"}}`, [what became of your request](#send-something-to-a-service)
   - `{"refused": "…"}`, when Sei did not do what the last step said. The state is the one from before that step
 
 Its `output` has the new `state`, at most 64 KB, and exactly one of these:
@@ -109,6 +112,7 @@ Its `output` has the new `state`, at most 64 KB, and exactly one of these:
 | `"wait": {"on": ["check_run.completed"], "match": {"check_run.head_sha": "…"}, "hours": 24}` | Wait for such an event from the same channel, at most 90 days |
 | `"task": {"title", "objective", "done_when", "harness"}` | Have an agent do this. There is one Task for each piece of work |
 | `"again": {"say", "harness"}` | Have the same Task go on, with this added |
+| `"request": {"name", "input"}` | [Send this](#send-something-to-a-service), and go on when it is known what became of it |
 | `"done": "…"` | End it, with a last word for the user |
 
 A step can be asked for twice, and only one answer counts. So only decide in it, and do nothing.
@@ -132,11 +136,45 @@ The program gets a `call` with the name of the hook, and this as its `input`:
   - `deliver`: `task_id`, `title`, `to` (the branch), `from`, `commit`, `files`
   - `push`: `session_id`, `to` (the repository), `branch`, `from`, `commit`
   - `reply`: `channel`, `kind`, `to` (the thread), and `parts` with the whole text
+  - `request`: `plugin`, `request`, `to` (the method and the address), `headers`, `body`
 - `became`, only with `observe`: `done`, `failed`, or `unknown` if nobody can say.
 
 A `veto` hook has 60 seconds to give one of two `output`s: `{"ok": true}` or `{"refuse": "why"}`. Anything else stops what was about to happen, just as a refusal does. A hook cannot change what is done, and it cannot allow what the user still has to approve.
 
 The output of an `observe` hook is not used, and nobody waits for it. If too many are waiting, it is not told.
+
+## Send something to a service
+
+Your program has no network. Instead, `plugin.json` says what Sei can send for it, and the user allows each with a credential of theirs:
+
+```json
+"requests": {
+  "build": {
+    "version": 1, "about": "Starts a build", "method": "POST",
+    "url": "https://ci.example.com/v1/{project}/builds",
+    "headers": { "idempotency-key": "{operation}" },
+    "input": { "type": "object", "additionalProperties": false, "required": ["project", "branch"],
+      "properties": { "project": { "type": "string" }, "branch": { "type": "string" } } },
+    "body": { "ref": "refs/heads/{branch}" },
+    "answer": { "id": "build.id" },
+    "look": { "url": "https://ci.example.com/v1/{project}/builds?key={operation}", "list": "builds", "key": "idempotency_key" }
+  }
+}
+```
+
+- `{branch}` becomes what the `input` says there. In `body`, a text that is nothing but such a place becomes the value itself, or is left out if there is none. `{operation}` is an ID that Sei makes for this one request.
+- `method` is `POST`, `PUT`, `PATCH` or `DELETE`. The host is fixed, and `url` starts with `https://`.
+- The user sees all of this before they approve the plugin. So the input has to name all that it takes, and two requests that could turn out the same are refused.
+- `answer` names what you learn from the answer, and where it is. Only texts of up to 1000 characters, numbers and booleans are passed on. The rest is thrown away.
+- `look` says how to find out later whether it arrived: a page that lists what there is, where `list` is on that page, and where in each entry your `{operation}` is repeated, as `key`. Always add it if the service can do this.
+
+Ask for one as a [step of a workflow](#work-that-goes-on), or with `send` during a call whose `effect` is `write`. You then get:
+
+- `operation`: the ID.
+- `state`: `done`, `failed` if the service refused it, or `unknown` if nobody can say. For `send` that includes an answer that did not come. A workflow goes on only when it is known.
+- `answer`, and `why` if it is not `done`.
+
+What Sei does not send at all, it refuses with the reason. It sends each request once and never again, so do not ask for another one because of `unknown`. Until that is settled, Sei refuses more of the same kind anyway.
 
 ## A coding agent
 

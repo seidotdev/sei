@@ -2,7 +2,10 @@
 //! plugin runs. Sei keeps where it stands. The plugin only says what comes next: Sei gives it what
 //! it said last and what happened since, and it answers with one step. It is asked anew for each,
 //! maybe twice for the same one, so it keeps nothing and changes nothing itself.
-use crate::{Invalid, no};
+use crate::{
+    Invalid, no,
+    request::{Became, Send},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -40,6 +43,9 @@ pub enum Why {
     Late,
     /// Its Task came this far.
     Task(Ended),
+    /// This became of the request that it had sent. It is never `unknown`: until somebody knows, the
+    /// work rests.
+    Request(Became),
     /// Sei did not do what it said last, and everything is as it was before that.
     Refused(String),
 }
@@ -68,7 +74,7 @@ pub struct Ended {
     pub said: Option<String>,
 }
 
-/// What comes next, as the `output` of the call: one of the four, and what to keep for the step
+/// What comes next, as the `output` of the call: one of the five, and what to keep for the step
 /// after it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,6 +87,8 @@ pub struct Next {
     pub task: Option<Task>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again: Option<Again>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Send>,
     /// It is over. This is for the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done: Option<String>,
@@ -135,10 +143,11 @@ impl Next {
             next.wait.is_some(),
             next.task.is_some(),
             next.again.is_some(),
+            next.request.is_some(),
             next.done.is_some(),
         ];
         if given.iter().filter(|given| **given).count() != 1 {
-            return no("a step says exactly one of wait, task, again and done");
+            return no("a step says exactly one of wait, task, again, request and done");
         }
         if next.state.to_string().len() > STATE {
             return no("it wants to keep more than 64 KB");
@@ -187,6 +196,7 @@ mod tests {
             json!({ "wait": wait(1), "state": [1] }),
             json!({ "task": { "title": "Fix it", "objective": "Look", "harness": "codex" } }),
             json!({ "again": { "say": "It failed again" } }),
+            json!({ "request": { "name": "build.start", "input": {} } }),
             json!({ "done": "All is well" }),
         ] {
             assert_eq!(

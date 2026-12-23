@@ -423,7 +423,8 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     let others = (channels::undelivered(db)?.into_iter())
         .chain(deliveries::cards(db)?)
         .chain(tools::cards(db)?)
-        .chain(super::flows::cards(db)?);
+        .chain(super::flows::cards(db)?)
+        .chain(super::requests::cards(db)?);
     for card in others {
         all.push(versioned(card)?);
     }

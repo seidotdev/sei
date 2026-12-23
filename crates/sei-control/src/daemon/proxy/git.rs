@@ -284,6 +284,8 @@ impl Host {
     }
 }
 
+/// What the ledger calls a request of a plugin.
+const REQUEST: &str = "request";
 /// Some hosts answer only what calls itself Git.
 const AGENT: &str = "git/2 (sei)";
 const GONE: &str = "Sei ended before it was sent; push again";
@@ -322,6 +324,7 @@ impl Remote for Host {
             Ok(Err(Refused::Lost(why))) => EffectFact::Unknown(why),
             Ok(Err(Refused::Unreached(why))) => EffectFact::NeverArrived(why),
             Ok(Err(Refused::Address(why))) => EffectFact::NeverArrived(why.into()),
+            Ok(Err(Refused::Elsewhere)) => EffectFact::NeverArrived(super::ELSEWHERE.into()),
             Ok(Ok((status, _))) if status.is_client_error() => {
                 EffectFact::NeverArrived(format!("the host answered {status}"))
             }
@@ -359,6 +362,7 @@ impl Remote for Host {
             },
             Ok(Ok((status, _))) => format!("the host answered {status}"),
             Ok(Err(Refused::Address(why))) => why.into(),
+            Ok(Err(Refused::Elsewhere)) => super::ELSEWHERE.into(),
             Ok(Err(Refused::Unreached(why) | Refused::Lost(why))) => why,
             Err(_) => "the host did not answer in time".into(),
         };
@@ -402,6 +406,10 @@ pub(super) async fn look_up_left(shared: &Arc<Shared>) {
         Ok(left) => left,
         Err(e) => return eprintln!("sei: earlier pushes were not looked up: {}", e.message),
     };
+    let (requests, left): (Vec<_>, Vec<_>) =
+        (left.into_iter()).partition(|effect| effect.action == REQUEST);
+    let requests = requests.into_iter().map(|effect| effect.operation_id);
+    super::super::requests::look_up_left(shared, requests.collect());
     let host = looking(shared);
     tokio::spawn(async move {
         if let Err(e) = effects::settle(&host.shared.store, &host, left).await {
@@ -422,6 +430,18 @@ pub(crate) async fn settle(
         .ok_or_else(|| refused("no such action is unsettled"))?;
     if effect.state != "unknown" {
         return Err(refused("it is still under way"));
+    }
+    if effect.action == REQUEST {
+        let became = super::super::requests::settle(shared, id, arrived).await?;
+        let state = match became.state {
+            sei_plugin::request::State::Done => "sent",
+            _ => "failed",
+        };
+        return Ok(EffectView {
+            state: state.into(),
+            reason: became.why,
+            ..effect
+        });
     }
     let done = effects::settle(&shared.store, &looking(shared), vec![effect]).await?;
     match done.into_iter().next() {

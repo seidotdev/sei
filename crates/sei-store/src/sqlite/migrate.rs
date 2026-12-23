@@ -235,7 +235,7 @@ pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
 }
 
 /// Each leads from one version to the next. One that was published is never changed.
-const LATER: [&str; 21] = [
+const LATER: [&str; 22] = [
     RUN_ENGINE,
     include_str!("../../migrations/0003_session_seals.sql"),
     include_str!("../../migrations/0004_governance_ledgers.sql"),
@@ -257,6 +257,7 @@ const LATER: [&str; 21] = [
     include_str!("../../migrations/0020_plugins.sql"),
     include_str!("../../migrations/0021_plugin_hooks.sql"),
     include_str!("../../migrations/0022_harness_checks.sql"),
+    include_str!("../../migrations/0023_plugin_requests.sql"),
 ];
 
 fn install_schema(db: &mut Connection, version: i64) -> Result<()> {

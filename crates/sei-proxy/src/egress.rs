@@ -51,6 +51,8 @@ pub enum Refused {
     Address(&'static str),
     /// Nothing was sent: the other side could not be reached.
     Unreached(String),
+    /// It was sent, and the answer only names another place. Nobody went there.
+    Elsewhere,
     /// Something was sent, and no usable answer came.
     Lost(String),
 }
