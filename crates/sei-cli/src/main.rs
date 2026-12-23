@@ -7,6 +7,7 @@ mod feed;
 mod purge;
 mod remote;
 mod request;
+mod results;
 mod tasks;
 mod terminal;
 use clap::{Parser, Subcommand};
@@ -66,6 +67,11 @@ enum Command_ {
     Project {
         #[command(subcommand)]
         action: Project,
+    },
+    /// See and judge what Tasks found and delivered.
+    Results {
+        #[command(subcommand)]
+        action: results::Results,
     },
     /// Create and use specialists that answer you and suggest work.
     Bot {
@@ -688,6 +694,25 @@ enum Project {
         #[arg(long, conflicts_with = "allow")]
         clear: bool,
     },
+    /// Show or set whether agents in this project learn what other Tasks found and delivered.
+    Results {
+        project_id: String,
+        /// Whether Tasks and Goals made from now on share theirs. It is off at first. Off also
+        /// hides at once what was shared before.
+        #[arg(long, value_name = "on|off", value_parser = on_off)]
+        share: Option<bool>,
+        /// Whether agents that work in this project may look for them. It is off at first.
+        #[arg(long, value_name = "on|off", value_parser = on_off)]
+        read: Option<bool>,
+    },
+}
+
+fn on_off(text: &str) -> Result<bool, String> {
+    match text {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("say on or off".into()),
+    }
 }
 
 #[derive(Subcommand)]
@@ -785,6 +810,9 @@ fn main() -> ExitCode {
             Command_::Provider { action } => return provider(&home, action).await,
             Command_::Outbound { action } => return outbound(&home, action).await.map_err(fail),
             Command_::Project { action } => return project(&home, action).await.map_err(fail),
+            Command_::Results { action } => {
+                return results::results(&home, action).await.map_err(fail);
+            }
             Command_::Workspace { action } => return workspace(&home, action).await.map_err(fail),
             Command_::Checkpoint { action } => {
                 let (method, params) = match action {
@@ -2237,6 +2265,17 @@ async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
         } => {
             let params = allowing(&project_id, &allow, clear)?;
             ("project.outbound", params, None)
+        }
+        Project::Results {
+            project_id,
+            share,
+            read,
+        } => {
+            if share.or(read).is_some() {
+                by_a_person()?;
+            }
+            let params = json!({ "project_id": project_id, "share": share, "read": read });
+            ("project.results", params, None)
         }
     };
     send(home, method, params, key).await

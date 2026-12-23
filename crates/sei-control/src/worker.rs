@@ -744,6 +744,8 @@ pub(crate) struct TurnHost<'a> {
     pub clean: Option<Arc<sei_worker::stream::Redactor>>,
     /// Set for a question that leaves no trace. It is about this one, which is charged for it.
     pub aside: Option<sei_types::id::AgentId>,
+    /// What finds the results that others share.
+    pub derived: Option<&'a crate::derived::Derived>,
     /// Who pays for an aside, once its thread was open.
     pub opened: Option<sei_types::store::Opened>,
 }
@@ -783,6 +785,7 @@ impl<'a> TurnHost<'a> {
             bot: None,
             clean: None,
             aside: None,
+            derived: None,
             opened: None,
         }
     }
@@ -909,6 +912,17 @@ impl<'a> TurnHost<'a> {
                             _ => e,
                         })
                     }
+                    Some("sei_find_results") => {
+                        let derived = self.derived.ok_or_else(|| invalid("no such tool"))?;
+                        let project = match &self.bot {
+                            Some(_) => {
+                                let bot = self.session.session_id;
+                                Some(crate::bots::project_of(self.store, bot, asked).await?)
+                            }
+                            None => None,
+                        };
+                        crate::results::find(self.store, derived, turn, project, asked).await
+                    }
                     tool => match &self.bot {
                         Some(redactor) => {
                             crate::bots::answer(self.store, self.session, redactor, tool, asked)
@@ -917,6 +931,11 @@ impl<'a> TurnHost<'a> {
                         None if tool == Some("sei_session_message") => {
                             let who = (self.session.session_id, turn);
                             crate::links::message(self.store, who, &self.clean, asked).await
+                        }
+                        None if tool == Some("sei_share_finding") => {
+                            let clean =
+                                self.clean.as_ref().ok_or_else(|| invalid("no such tool"))?;
+                            crate::results::share(self.store, turn, clean, asked).await
                         }
                         None if tool == Some("sei_reply") => {
                             use sei_store::ChannelStore;

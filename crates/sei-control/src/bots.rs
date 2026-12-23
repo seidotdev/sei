@@ -138,16 +138,7 @@ async fn propose(
         let text = asked[name].as_str().map(clean);
         text.filter(|text| !text.is_empty())
     };
-    let wanted = asked["project"].as_str().unwrap_or_default().trim();
-    let project = match exactly(wanted, projects).as_slice() {
-        [one] => *one,
-        [] => {
-            return Err(invalid(
-                "no project of yours has that ID, name or URL; `sei_board` lists them",
-            ));
-        }
-        _ => return Err(invalid("several projects have that name; give its ID")),
-    };
+    let project = one_of(projects, asked)?;
     let proposal = Proposal {
         project_id: project,
         title: text("title").ok_or_else(|| invalid("a title is required"))?,
@@ -176,6 +167,28 @@ async fn propose(
     let id = store.propose(turn, &key, &proposal).await?;
     Ok(json!({ "work_item_id": id, "state": "suggested",
         "note": "Nothing has started. Sei decides after this turn, or the user does." }))
+}
+
+/// The one project of its own that a Bot names.
+pub async fn project_of(
+    store: &StorePool,
+    bot: AgentId,
+    asked: &Value,
+) -> Result<ProjectId, SeiError> {
+    let bot = store.bots(Some(&bot.to_string())).await?.pop();
+    let bot = bot.ok_or_else(|| invalid("no such tool"))?;
+    one_of(&its_projects(store, &bot).await?, asked)
+}
+
+fn one_of(projects: &[Project], asked: &Value) -> Result<ProjectId, SeiError> {
+    let wanted = asked["project"].as_str().unwrap_or_default().trim();
+    match exactly(wanted, projects).as_slice() {
+        [one] => Ok(*one),
+        [] => Err(invalid(
+            "no project of yours has that ID, name or URL; `sei_board` lists them",
+        )),
+        _ => Err(invalid("several projects have that name; give its ID")),
+    }
 }
 
 /// Two Goals want what does not go together. The user decides which one counts.

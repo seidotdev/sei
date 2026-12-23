@@ -739,6 +739,7 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
                 )?;
                 if let Some(turn) = turn {
                     gates::forget(tx, &agent, Some(&turn))?;
+                    super::results::forget(tx, &agent, &turn)?;
                 }
                 let changed = tx.execute(
                     "UPDATE timeline_events SET codec=254,payload_json='{}' WHERE id=? AND codec<>254

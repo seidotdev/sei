@@ -8,7 +8,8 @@ use sei_link::{
     uds,
 };
 use sei_store::{
-    CheckpointStore, EffectStore, ProjectStore, SessionStore, TakeoverStore, WorkspaceStore,
+    CheckpointStore, EffectStore, ProjectStore, ResultStore, SessionStore, TakeoverStore,
+    WorkspaceStore,
     sqlite::{StoreError, StorePool},
 };
 use sei_types::{
@@ -302,6 +303,7 @@ fn harmless(method: &str) -> bool {
             | "diary.search"
             | "checkpoint.list"
             | "work_item.board"
+            | "result.list"
             | "gate.list"
             | "feed.list"
             | "channel.list"
@@ -1545,6 +1547,7 @@ async fn one_turn(
         &shared.derived.zone,
     );
     host.daily = shared.daily;
+    host.derived = Some(&shared.derived);
     if place.project.is_none() {
         host.bot = Some(approved_env(shared, None, &Value::Null).await?.1);
     } else {
@@ -2363,6 +2366,28 @@ async fn handle(
                 None => shared.store.outbound(id).await?,
             };
             Ok(json!({ "project_id": id, "outbound": grants }))
+        }
+        "project.results" => {
+            let id = project_id(params)?;
+            let to = (params["share"].as_bool(), params["read"].as_bool());
+            let is = match to {
+                (None, None) => shared.store.sharing(id).await?,
+                to => shared.store.set_sharing(&StoreCaller::Host, id, to).await?,
+            };
+            Ok(json!({ "project_id": id, "share": is.share, "read": is.read }))
+        }
+        "result.list" => Ok(json!(shared.store.results(project_id(params)?).await?)),
+        "result.judge" => {
+            let (Some(result), Some(holds)) =
+                (params["result"].as_str(), params["holds"].as_bool())
+            else {
+                return Err(error(
+                    ErrorCode::InvalidParams,
+                    "result and holds are required",
+                ));
+            };
+            (shared.store.judge_result(&StoreCaller::Host, result, holds)).await?;
+            Ok(json!({ "result": result, "holds": holds }))
         }
         "outbound.list" => {
             let open = shared.store.open_effects().await?;

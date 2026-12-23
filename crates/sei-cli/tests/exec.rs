@@ -4596,6 +4596,9 @@ mod purging;
 #[path = "exec/remote.rs"]
 mod remote;
 
+#[path = "exec/results.rs"]
+mod results;
+
 #[path = "exec/sandbox.rs"]
 mod sandbox;
 

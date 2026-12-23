@@ -30,6 +30,7 @@ mod project;
 mod purge;
 mod queue;
 mod replay;
+mod results;
 mod retry;
 mod runs;
 mod schedule;

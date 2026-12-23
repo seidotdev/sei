@@ -96,6 +96,10 @@ pub enum Tasks {
         /// Take its budget away.
         #[arg(long, conflicts_with_all = ["budget_usd", "budget_tokens"])]
         no_budget: bool,
+        /// Whether agents in the project may find what this Task found and delivered, or for a
+        /// Goal, what its Tasks do.
+        #[arg(long, value_name = "on|off", value_parser = super::on_off)]
+        share_results: Option<bool>,
     },
     /// Let a draft become an open Task.
     Approve { task: String },
@@ -378,14 +382,18 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             budget_usd,
             budget_tokens,
             no_budget,
+            share_results,
         } => {
+            if share_results == Some(true) {
+                by_a_person().map_err(fail)?;
+            }
             let budget = match no_budget {
                 true => json!({}),
                 false => budget(budget_usd, budget_tokens),
             };
             let params = json!({ "work_item_id": id, "depends_on": depends_on,
                 "not_depends_on": not_depends_on, "goal_id": goal, "max_open": max_open,
-                "max_drafts": max_drafts, "budget": budget });
+                "max_drafts": max_drafts, "budget": budget, "share_results": share_results });
             change(home, "work_item.update", params).await
         }
         Tasks::Approve { task } => {

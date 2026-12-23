@@ -3967,6 +3967,7 @@ mod handover {
 
             fn limit(open: u32) -> WorkItemChange {
                 Update {
+                    share_results: None,
                     depends_on: Vec::new(),
                     not_depends_on: Vec::new(),
                     goal_id: None,
@@ -3978,6 +3979,7 @@ mod handover {
 
             fn after(needs: &[WorkItemId], not: &[WorkItemId]) -> WorkItemChange {
                 Update {
+                    share_results: None,
                     depends_on: needs.to_vec(),
                     not_depends_on: not.to_vec(),
                     goal_id: None,
@@ -3989,6 +3991,7 @@ mod handover {
 
             fn towards(goal: WorkItemId) -> WorkItemChange {
                 Update {
+                    share_results: None,
                     depends_on: Vec::new(),
                     not_depends_on: Vec::new(),
                     goal_id: Some(goal),
@@ -4986,6 +4989,7 @@ mod handover {
 
             fn limits(usd: Option<f64>, tokens: Option<u64>) -> WorkItemChange {
                 Update {
+                    share_results: None,
                     depends_on: Vec::new(),
                     not_depends_on: Vec::new(),
                     goal_id: None,
@@ -5111,6 +5115,7 @@ mod handover {
                 let spent = |pool: &StorePool| seen(pool, goal).unwrap().spent_microusd;
                 assert_eq!(spent(&pool), Some(0));
                 let join = Update {
+                    share_results: None,
                     depends_on: Vec::new(),
                     not_depends_on: Vec::new(),
                     goal_id: Some(goal),
@@ -5144,7 +5149,9 @@ mod handover {
                 );
                 let mut day = limits(None, None);
                 if let Update {
-                    budget: Some(b), ..
+                    share_results: None,
+                    budget: Some(b),
+                    ..
                 } = &mut day
                 {
                     b.max_usd_per_day = Some(1.0.try_into().unwrap());

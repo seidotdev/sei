@@ -1,0 +1,688 @@
+//! What Tasks found and delivered, for other work in the same project. It is kept with the Task it
+//! came of. Another one sees it only while the user shares it and lets this project's agents read;
+//! the search index only suggests what may match, and every answer is made from the rows here.
+use super::{Result, StoreError, StorePool, bots::IN_SCOPE, project::NOW};
+use rusqlite::{Connection, OptionalExtension, Transaction};
+use sei_types::{
+    id::{PhysicalSessionId, ProjectId},
+    sanitize::canonical_content_sha256,
+    store::{
+        Cited, NewFinding, OwnedResult, ResultPage, ResultStore, Shared, SharedResult, Sharing,
+        StoreCaller, StoreResult,
+    },
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Longest title and summary, in bytes.
+const TITLE: usize = 200;
+const SUMMARY: usize = 2000;
+/// Most versions of results that one Task keeps, and most results that one names.
+const VERSIONS: usize = 50;
+const CITED: usize = 20;
+const PAGE: usize = 10;
+/// Whether a project's agents may read what is shared in it, in the project's `meta_json`.
+const READ: &str = "coalesce(p.meta_json->>'$.read_results',0)=1";
+/// `w` or something above it was made of what somebody outside wrote.
+const OUTSIDE: &str = "EXISTS(WITH RECURSIVE up(id) AS (SELECT w.id
+      UNION SELECT x.parent_id FROM up JOIN work_items x ON x.id=up.id WHERE x.parent_id IS NOT NULL)
+    SELECT 1 FROM up JOIN work_items x ON x.id=up.id WHERE x.origin_role<>'owner')";
+/// `w` and all that it is a part of or for are shared, and so is its project `p`.
+const OPEN: &str = "p.deleted_at IS NULL AND p.default_visibility='project_shared'
+    AND NOT EXISTS(WITH RECURSIVE up(id) AS (SELECT w.id
+      UNION SELECT x.parent_id FROM up JOIN work_items x ON x.id=up.id WHERE x.parent_id IS NOT NULL
+      UNION SELECT x.goal_id FROM up JOIN work_items x ON x.id=up.id WHERE x.goal_id IS NOT NULL)
+    SELECT 1 FROM up JOIN work_items x ON x.id=up.id WHERE x.visibility<>'project_shared' OR x.origin_role<>'owner')";
+const NONE: StoreError = StoreError::CannotRun("there is no such result that you may read");
+
+/// One version of a result. Nothing but its state and who may see it ever changes.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Entry {
+    artifact_id: String,
+    version: u32,
+    kind: String,
+    pub title: String,
+    pub summary: String,
+    digest: String,
+    state: String,
+    /// As it was where it was handed in, so that moving its Task opens nothing.
+    visibility: String,
+    /// The turn it came of. It goes when anything of that turn is erased.
+    turn: String,
+    #[serde(default)]
+    based_on: Vec<Cited>,
+    #[serde(default)]
+    disputes: Vec<Cited>,
+}
+
+impl Entry {
+    pub fn reference(&self) -> String {
+        format!("{}@{}", self.artifact_id, self.version)
+    }
+
+    fn cited(&self) -> Cited {
+        Cited {
+            result: self.reference(),
+            digest: self.digest.clone(),
+        }
+    }
+
+    fn open(&self) -> bool {
+        self.visibility == "project_shared" && self.state != "rejected"
+    }
+}
+
+fn parse(kept: Option<String>) -> Result<Vec<Entry>> {
+    Ok(kept.map_or(Ok(Vec::new()), |kept| serde_json::from_str(&kept))?)
+}
+
+/// The place in the list of what others may see now: the newest version of each result.
+pub(super) fn current(entries: &[Entry]) -> impl Iterator<Item = (usize, &Entry)> {
+    (entries.iter().enumerate()).filter(|(_, e)| {
+        e.open()
+            && !(entries.iter()).any(|o| o.artifact_id == e.artifact_id && o.version > e.version)
+    })
+}
+
+pub(super) struct Holder {
+    pub rowid: i64,
+    task: String,
+    pub project: String,
+    pub entries: Vec<Entry>,
+}
+
+/// The Tasks whose results may be seen now, in one project or in all.
+pub(super) fn holders(db: &Connection, project: Option<&str>) -> Result<Vec<Holder>> {
+    // shortcut: reads all results of a project each time; keep a table of them when a project
+    // has thousands.
+    let mut query = db.prepare_cached(&format!(
+        "SELECT w.rowid,w.id,w.project_id,w.artifacts_json FROM work_items w JOIN projects p ON p.id=w.project_id
+         WHERE w.artifacts_json IS NOT NULL AND (?1 IS NULL OR w.project_id=?1) AND {OPEN} ORDER BY w.rowid"
+    ))?;
+    let rows = query.query_map([project], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    })?;
+    rows.map(|row| {
+        let (rowid, task, project, kept) = row?;
+        let entries = parse(kept)?;
+        Ok(Holder {
+            rowid,
+            task,
+            project,
+            entries,
+        })
+    })
+    .collect()
+}
+
+/// All that may be seen in one project now.
+struct Board {
+    /// By result, the newest version with its Task.
+    current: BTreeMap<String, (String, Entry)>,
+    /// Versions that a newer one took the place of.
+    before: BTreeMap<String, (String, Entry)>,
+    /// By result, what speaks against it.
+    against: BTreeMap<String, Vec<Cited>>,
+}
+
+impl Board {
+    fn load(db: &Connection, project: &str) -> Result<Self> {
+        let mut board = Self {
+            current: BTreeMap::new(),
+            before: BTreeMap::new(),
+            against: BTreeMap::new(),
+        };
+        for holder in holders(db, Some(project))? {
+            let seen: BTreeSet<String> = (current(&holder.entries))
+                .map(|(_, e)| e.reference())
+                .collect();
+            for entry in holder.entries {
+                let of = (holder.task.clone(), entry);
+                if seen.contains(&of.1.reference()) {
+                    board.current.insert(of.1.artifact_id.clone(), of);
+                } else if of.1.open() {
+                    board.before.insert(of.1.reference(), of);
+                }
+            }
+        }
+        // One whose newest version is not to be seen has no older ones either.
+        let Self {
+            current,
+            before,
+            against,
+        } = &mut board;
+        before.retain(|_, (_, e)| current.contains_key(&e.artifact_id));
+        for (_, entry) in current.values() {
+            for other in &entry.disputes {
+                let id = other.result.split('@').next().unwrap_or_default();
+                let list = against.entry(id.to_owned()).or_default();
+                list.push(entry.cited());
+            }
+        }
+        Ok(board)
+    }
+
+    fn find(&self, reference: &str) -> Option<&(String, Entry)> {
+        let id = reference.split('@').next().unwrap_or_default();
+        (self.current.get(id))
+            .filter(|(_, e)| e.reference() == reference)
+            .or_else(|| self.before.get(reference))
+    }
+
+    fn show(&self, (task, entry): &(String, Entry)) -> SharedResult {
+        // What cannot be seen is not named either.
+        let seen = |list: &[Cited]| {
+            let list = list.iter().filter(|c| self.find(&c.result).is_some());
+            list.cloned().collect()
+        };
+        let newest = self.current.get(&entry.artifact_id).map(|(_, e)| e);
+        SharedResult {
+            result: entry.reference(),
+            task: task.clone(),
+            kind: entry.kind.clone(),
+            title: entry.title.clone(),
+            summary: entry.summary.clone(),
+            checked: entry.state == "verified",
+            digest: entry.digest.clone(),
+            based_on: seen(&entry.based_on),
+            disputes: seen(&entry.disputes),
+            disputed_by: self
+                .against
+                .get(&entry.artifact_id)
+                .cloned()
+                .unwrap_or_default(),
+            newer: newest
+                .filter(|e| e.version > entry.version)
+                .map(Entry::reference),
+        }
+    }
+
+    /// These, as they are now.
+    fn cite(&self, results: &[String]) -> Result<Vec<Cited>> {
+        if results.len() > CITED {
+            return Err(StoreError::CannotRun("name 20 other results at most"));
+        }
+        (results.iter())
+            .map(|result| self.find(result).map(|(_, e)| e.cited()).ok_or(NONE))
+            .collect()
+    }
+}
+
+/// The Task whose Session takes this turn, and its project. None for one that holds what somebody
+/// outside wrote, or that heard from such a one.
+fn worker(db: &Connection, turn: &str) -> Result<Option<(String, String)>> {
+    Ok(db
+        .prepare_cached(&format!(
+            "SELECT w.id,w.project_id FROM agents a JOIN physical_sessions s ON s.id=a.active_physical_session_id
+             JOIN work_items w ON w.bound_agent_id=a.id AND w.project_id IS NOT NULL
+             WHERE s.id=? AND s.status='delivering' AND a.kind='session' AND a.status='running' AND a.deleted_at IS NULL
+               AND NOT {OUTSIDE} AND NOT EXISTS(SELECT 1 FROM agent_queue_items q
+                 JOIN work_items o ON o.bound_agent_id=replace(q.sender_ref,'/answer','')
+                 WHERE q.agent_id=a.id AND q.origin_host=1 AND o.origin_role<>'owner')
+             ORDER BY w.rowid DESC LIMIT 1"
+        ))?
+        .query_row([turn], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?)
+}
+
+/// The project whose shared results this turn may read. `asked` is only a wish.
+fn readable(
+    db: &Connection,
+    turn: PhysicalSessionId,
+    asked: Option<ProjectId>,
+) -> Result<ProjectId> {
+    let (turn, asked) = (turn.to_string(), asked.map(|id| id.to_string()));
+    let bot: Option<String> = db
+        .query_row(
+            "SELECT b.id FROM agents b JOIN physical_sessions s ON s.id=b.active_physical_session_id
+             WHERE s.id=? AND s.status='delivering' AND b.kind='bot' AND b.status='running'",
+            [&turn],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let project = match &bot {
+        Some(_) if asked.is_none() => {
+            return Err(StoreError::CannotRun(
+                "name one project; each is searched by itself",
+            ));
+        }
+        Some(_) => asked,
+        None => {
+            let own = worker(db, &turn)?.map(|(_, project)| project);
+            own.filter(|own| asked.as_ref().is_none_or(|asked| asked == own))
+        }
+    };
+    let allowed = db
+        .prepare_cached(&format!(
+            "SELECT 1 FROM projects p WHERE p.id=?1 AND p.deleted_at IS NULL AND {READ}
+             AND (?2 IS NULL OR EXISTS(SELECT 1 FROM agents b WHERE b.id=?2 AND {IN_SCOPE}))"
+        ))?
+        .exists((&project, &bot))?;
+    match project.filter(|_| allowed) {
+        Some(project) => Ok(project.parse().map_err(|_| StoreError::Reconcile)?),
+        None => Err(StoreError::CannotRun(
+            "the user has not let you read shared results there; `sei project results --read on` does that",
+        )),
+    }
+}
+
+fn save(tx: &Transaction<'_>, task: &str, entries: &[Entry]) -> Result<()> {
+    let kept = (!entries.is_empty()).then(|| json!(entries).to_string());
+    tx.execute(
+        &format!("UPDATE work_items SET artifacts_json=?,updated_at={NOW} WHERE id=?"),
+        (kept, task),
+    )?;
+    Ok(())
+}
+
+fn load(db: &Connection, task: &str) -> Result<Vec<Entry>> {
+    parse(db.query_row(
+        "SELECT artifacts_json FROM work_items WHERE id=?",
+        [task],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether what this Task hands in now can be seen by others.
+fn is_open(db: &Connection, task: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached(&format!(
+            "SELECT 1 FROM work_items w JOIN projects p ON p.id=w.project_id WHERE w.id=? AND {OPEN}"
+        ))?
+        .exists([task])?)
+}
+
+fn add(
+    tx: &Transaction<'_>,
+    task: &str,
+    (kind, turn): (&str, &str),
+    (title, summary): (&str, &str),
+    replaces: Option<&str>,
+    [based_on, disputes]: [Vec<Cited>; 2],
+) -> Result<Shared> {
+    let mut entries = load(tx, task)?;
+    let digest = canonical_content_sha256(&json!([title, summary]))?;
+    let newest = |id: &str| entries.iter().rev().find(|e| e.artifact_id == id);
+    let before = match replaces {
+        None => None,
+        Some(old) => Some(newest(old.split('@').next().unwrap_or_default()).ok_or(
+            StoreError::CannotRun("only this Task's own finding can be replaced by a new version"),
+        )?),
+    };
+    // Asked again after a lost answer, or with nothing new to say.
+    let same = |e: &&Entry| {
+        e.digest == digest
+            && e.state != "rejected"
+            && e.based_on == based_on
+            && e.disputes == disputes
+    };
+    let again = match before {
+        Some(before) => Some(before).filter(same),
+        None => current_any(&entries).filter(|e| e.kind == kind).find(same),
+    };
+    if let Some(again) = again {
+        return Ok(Shared {
+            result: again.reference(),
+            shared: again.open() && is_open(tx, task)?,
+        });
+    }
+    if entries.len() >= VERSIONS {
+        return Err(StoreError::CannotRun(
+            "this Task has handed in 50 results already; put the rest in its report",
+        ));
+    }
+    let shared = is_open(tx, task)?;
+    let entry = Entry {
+        artifact_id: before.map_or_else(
+            || format!("art_{}", ulid::Ulid::generate()),
+            |e| e.artifact_id.clone(),
+        ),
+        version: before.map_or(1, |e| e.version + 1),
+        kind: kind.into(),
+        title: title.into(),
+        summary: summary.into(),
+        digest,
+        state: "submitted".into(),
+        visibility: if shared {
+            "project_shared"
+        } else {
+            "restricted"
+        }
+        .into(),
+        turn: turn.into(),
+        based_on,
+        disputes,
+    };
+    let result = entry.reference();
+    entries.push(entry);
+    save(tx, task, &entries)?;
+    Ok(Shared { result, shared })
+}
+
+/// The newest version of each, whoever may see it.
+fn current_any(entries: &[Entry]) -> impl Iterator<Item = &Entry> {
+    (entries.iter()).filter(|e| {
+        !(entries.iter()).any(|o| o.artifact_id == e.artifact_id && o.version > e.version)
+    })
+}
+
+fn share(tx: &Transaction<'_>, turn: PhysicalSessionId, new: &NewFinding) -> Result<Shared> {
+    super::estop::refuse_new(tx, None)?;
+    let turn = turn.to_string();
+    let (task, project) = worker(tx, &turn)?.ok_or(StoreError::CannotRun(
+        "only work on a Task of the user's own can hand in a finding",
+    ))?;
+    let open = tx
+        .prepare_cached("SELECT 1 FROM work_items WHERE id=? AND lifecycle='open'")?
+        .exists([&task])?;
+    if !open {
+        return Err(StoreError::CannotRun("the Task is closed"));
+    }
+    let (title, summary) = (new.title.trim(), new.summary.trim());
+    if title.is_empty() || summary.is_empty() || title.len() > TITLE || summary.len() > SUMMARY {
+        return Err(StoreError::CannotRun(
+            "a finding has a title of up to 200 bytes and a summary of up to 2000",
+        ));
+    }
+    let cites = !(new.based_on.is_empty() && new.disputes.is_empty());
+    let cited = match cites {
+        false => [Vec::new(), Vec::new()],
+        true => {
+            readable(tx, turn.parse().map_err(|_| StoreError::Reconcile)?, None)?;
+            let board = Board::load(tx, &project)?;
+            [board.cite(&new.based_on)?, board.cite(&new.disputes)?]
+        }
+    };
+    let replaces = new.replaces.as_deref();
+    add(
+        tx,
+        &task,
+        ("finding", &turn),
+        (title, summary),
+        replaces,
+        cited,
+    )
+}
+
+/// A Task or Goal is as open as its project when it is made.
+pub(super) fn begin(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE work_items SET visibility=coalesce((SELECT default_visibility FROM projects p WHERE p.id=work_items.project_id),'restricted') WHERE id=?",
+        [id],
+    )?;
+    Ok(())
+}
+
+/// The Task is completed: the start of what it said last is its report.
+pub(super) fn deliver(tx: &Transaction<'_>, task: &str) -> Result<()> {
+    type Last = (String, String, String, String);
+    let last: Option<Last> = tx
+        .query_row(
+            &format!(
+                "SELECT w.title,w.project_id,e.physical_session_id,e.payload_json->>'$.text' FROM work_items w
+                 JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=w.id AND outcome='completed' ORDER BY admitted_at DESC,id DESC LIMIT 1)
+                 JOIN run_attempts t ON t.run_id=r.id AND t.attempt_no=r.attempt_no
+                 JOIN timeline_events e ON e.physical_session_id=t.physical_session_id AND e.seq>w.context_reset_seq
+                   AND e.kind='message.assistant' AND e.codec=0 AND e.subagent_key IS NULL
+                 WHERE w.id=? AND w.project_id IS NOT NULL AND NOT {OUTSIDE} ORDER BY e.seq DESC LIMIT 1"
+            ),
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((title, project, turn, text)) = last.filter(|(.., text)| !text.trim().is_empty())
+    else {
+        return Ok(());
+    };
+    let named: BTreeSet<String> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || "_@".contains(c)))
+        .filter(|word| word.starts_with("art_") && word.contains('@'))
+        .map(str::to_owned)
+        .collect();
+    let mut based_on = Vec::new();
+    if !named.is_empty() {
+        let board = Board::load(tx, &project)?;
+        let found = named.iter().filter_map(|result| board.find(result));
+        based_on.extend(found.take(CITED).map(|(_, e)| e.cited()));
+    }
+    let cut = |text: &str, most: usize| text[..text.floor_char_boundary(most)].trim().to_owned();
+    let entries = load(tx, task)?;
+    let before = (entries.iter().rev()).find(|e| e.kind == "report");
+    let before = before.map(Entry::reference);
+    if entries.len() >= VERSIONS {
+        return Ok(());
+    }
+    let (title, summary) = (cut(&title, TITLE), cut(text.trim(), SUMMARY));
+    add(
+        tx,
+        task,
+        ("report", &turn),
+        (&title, &summary),
+        before.as_deref(),
+        [based_on, Vec::new()],
+    )?;
+    Ok(())
+}
+
+/// Something of the turn was erased, and what it handed in may quote that.
+pub(super) fn forget(tx: &Transaction<'_>, agent: &str, turn: &str) -> Result<()> {
+    let tasks: Vec<String> = tx
+        .prepare("SELECT id FROM work_items WHERE bound_agent_id=? AND instr(artifacts_json,?)>0")?
+        .query_map([agent, turn], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for task in tasks {
+        let mut entries = load(tx, &task)?;
+        entries.retain(|e| e.turn != turn);
+        save(tx, &task, &entries)?;
+    }
+    Ok(())
+}
+
+/// The user says whether others may see what this Task, or the Tasks of this Goal, hand in. What it
+/// handed in before follows.
+pub(super) fn set_open(tx: &Transaction<'_>, id: &str, on: bool) -> Result<()> {
+    let scope = if on { "project_shared" } else { "restricted" };
+    tx.execute("UPDATE work_items SET visibility=? WHERE id=?", (scope, id))?;
+    let mut entries = load(tx, id)?;
+    for entry in &mut entries {
+        entry.visibility = scope.into();
+    }
+    save(tx, id, &entries)
+}
+
+/// The user looked at a version and says that it holds, or that the result is wrong altogether.
+fn judge(tx: &Transaction<'_>, caller: &StoreCaller, result: &str, holds: bool) -> Result<()> {
+    if !matches!(caller, StoreCaller::Host) {
+        return Err(StoreError::Forbidden);
+    }
+    let id = result.split('@').next().unwrap_or_default();
+    let task: Option<String> = tx
+        .query_row(
+            "SELECT w.id FROM work_items w,json_each(w.artifacts_json) e WHERE e.value->>'$.artifact_id'=? LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let gone = || StoreError::CannotRun("there is no such result");
+    let task = task.ok_or_else(gone)?;
+    let mut entries = load(tx, &task)?;
+    if !entries.iter().any(|e| e.reference() == result) {
+        return Err(gone());
+    }
+    if holds && !current_any(&entries).any(|e| e.reference() == result) {
+        return Err(StoreError::CannotRun("there is a newer version of it"));
+    }
+    for entry in entries.iter_mut().filter(|e| e.artifact_id == id) {
+        if !holds {
+            entry.state = "rejected".into();
+        } else if entry.reference() == result {
+            entry.state = "verified".into();
+        }
+    }
+    save(tx, &task, &entries)
+}
+
+/// All results of a project, for the user, newest first.
+fn all(db: &Connection, project: &str) -> Result<Vec<OwnedResult>> {
+    let rows: Vec<(String, Option<String>, bool)> = db
+        .prepare(&format!(
+            "SELECT w.id,w.artifacts_json,{OPEN} FROM work_items w JOIN projects p ON p.id=w.project_id
+             WHERE w.project_id=? AND w.artifacts_json IS NOT NULL"
+        ))?
+        .query_map([project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut all = Vec::new();
+    for (task, kept, open) in rows {
+        let entries = parse(kept)?;
+        let newest: BTreeSet<_> = current_any(&entries).map(Entry::reference).collect();
+        for entry in entries {
+            all.push(OwnedResult {
+                shared: open && entry.open() && newest.contains(&entry.reference()),
+                result: entry.reference(),
+                task: task.clone(),
+                kind: entry.kind,
+                title: entry.title,
+                summary: entry.summary,
+                state: entry.state,
+            });
+        }
+    }
+    all.sort_by(|a, b| b.result.cmp(&a.result));
+    Ok(all)
+}
+
+fn sharing(db: &Connection, project: &str) -> Result<Sharing> {
+    db.query_row(
+        &format!(
+            "SELECT default_visibility='project_shared',{READ} FROM projects p WHERE id=? AND deleted_at IS NULL"
+        ),
+        [project],
+        |r| {
+            Ok(Sharing {
+                share: r.get(0)?,
+                read: r.get(1)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or(StoreError::Conflict)
+}
+
+fn page(
+    db: &Connection,
+    project: &str,
+    candidates: &BTreeSet<String>,
+    after: Option<&str>,
+) -> Result<ResultPage> {
+    let board = Board::load(db, project)?;
+    let after = after.map(|after| after.split('@').next().unwrap_or_default());
+    // The newest first. An ID says when it was made, so a page ends at a place, not at a row that
+    // may be gone or hidden by now.
+    let mut found = (board.current.iter().rev())
+        .filter(|(id, of)| {
+            after.is_none_or(|after| id.as_str() < after) && candidates.contains(&of.1.reference())
+        })
+        .map(|(_, of)| board.show(of));
+    let items = found.by_ref().take(PAGE).collect();
+    Ok(ResultPage {
+        items,
+        has_more: found.next().is_some(),
+    })
+}
+
+impl ResultStore for StorePool {
+    async fn share_finding(
+        &self,
+        turn: PhysicalSessionId,
+        new: &NewFinding,
+    ) -> StoreResult<Shared> {
+        let new = new.clone();
+        self.queued(move |tx| share(tx, turn, &new)).await
+    }
+
+    async fn readable_results(
+        &self,
+        turn: PhysicalSessionId,
+        project: Option<ProjectId>,
+    ) -> StoreResult<ProjectId> {
+        self.reading(move |db| readable(db, turn, project)).await
+    }
+
+    async fn shared_results(
+        &self,
+        turn: PhysicalSessionId,
+        project: Option<ProjectId>,
+        candidates: Vec<String>,
+        after: Option<String>,
+    ) -> StoreResult<ResultPage> {
+        self.reading(move |db| {
+            // One snapshot, so nothing is shown that was taken back in between.
+            let db = &*db.unchecked_transaction()?;
+            let project = readable(db, turn, project)?.to_string();
+            page(
+                db,
+                &project,
+                &candidates.into_iter().collect(),
+                after.as_deref(),
+            )
+        })
+        .await
+    }
+
+    async fn shared_result(
+        &self,
+        turn: PhysicalSessionId,
+        project: Option<ProjectId>,
+        result: String,
+    ) -> StoreResult<SharedResult> {
+        self.reading(move |db| {
+            let db = &*db.unchecked_transaction()?;
+            let project = readable(db, turn, project)?.to_string();
+            let board = Board::load(db, &project)?;
+            let found = board.find(&result).ok_or(NONE)?;
+            Ok(board.show(found))
+        })
+        .await
+    }
+
+    async fn results(&self, project: ProjectId) -> StoreResult<Vec<OwnedResult>> {
+        self.reading(move |db| all(db, &project.to_string())).await
+    }
+
+    async fn judge_result(
+        &self,
+        caller: &StoreCaller,
+        result: &str,
+        holds: bool,
+    ) -> StoreResult<()> {
+        let (caller, result) = (caller.clone(), result.to_owned());
+        self.queued(move |tx| judge(tx, &caller, &result, holds))
+            .await
+    }
+
+    async fn sharing(&self, project: ProjectId) -> StoreResult<Sharing> {
+        self.reading(move |db| sharing(db, &project.to_string()))
+            .await
+    }
+
+    async fn set_sharing(
+        &self,
+        caller: &StoreCaller,
+        project: ProjectId,
+        (share, read): (Option<bool>, Option<bool>),
+    ) -> StoreResult<Sharing> {
+        let caller = caller.clone();
+        self.queued(move |tx| {
+            super::project::authorize(tx, &caller)?;
+            let project = project.to_string();
+            tx.execute(
+                &format!("UPDATE projects SET default_visibility=CASE ?1 WHEN 1 THEN 'project_shared' WHEN 0 THEN 'restricted' ELSE default_visibility END,
+                   meta_json=iif(?2 IS NULL,meta_json,json_set(coalesce(meta_json,'{{}}'),'$.read_results',?2)),updated_at={NOW} WHERE id=?3 AND deleted_at IS NULL"),
+                (share, read, &project),
+            )?;
+            sharing(tx, &project)
+        })
+        .await
+    }
+}

@@ -3,8 +3,10 @@
 use sei_store::{MirrorStore, SearchIndex, sqlite::SearchDb, sqlite::StorePool};
 use sei_types::{
     error::SeiError,
+    id::ProjectId,
     store::{DiaryMatch, DiarySearch},
 };
+use std::num::NonZeroU32;
 
 pub struct Derived {
     store: StorePool,
@@ -71,6 +73,18 @@ impl Derived {
                 false
             }
         }
+    }
+
+    /// What may match among the results shared in a project. The store decides on each.
+    pub async fn results(&self, project: ProjectId, query: &str) -> Result<Vec<String>, SeiError> {
+        // shortcut: looks at the newest 500 matches only; page through the index when a project
+        // has that many for one search.
+        let most = NonZeroU32::new(500).expect("not zero");
+        self.with(async |db| {
+            db.flush().await?;
+            db.search_results(project, query, most).await
+        })
+        .await
     }
 
     /// Search everything stored so far.

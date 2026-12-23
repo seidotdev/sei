@@ -33,7 +33,8 @@ const TITLE: usize = 300;
 const TEXT: usize = 32 * 1024;
 
 /// Whether the Bot `b` may work in the project `p`.
-const IN_SCOPE: &str = "(p.deleted_at IS NULL AND CASE b.bot_role WHEN 'space_coordinator' THEN 1
+pub(super) const IN_SCOPE: &str =
+    "(p.deleted_at IS NULL AND CASE b.bot_role WHEN 'space_coordinator' THEN 1
     WHEN 'project_coordinator' THEN b.project_id=p.id
     ELSE EXISTS(SELECT 1 FROM bot_projects bp WHERE bp.bot_id=b.id AND bp.project_id=p.id) END)";
 
@@ -557,6 +558,7 @@ fn propose(
         (id.to_string(), &bot, &project, title, &asked.objective, &asked.done_when, &turn,
          canonical_content_sha256(&json!([project, title.to_lowercase()]))?),
     )?;
+    super::results::begin(tx, &id.to_string())?;
     session::receipt(tx, &bot, &key, PROPOSE, &digest, &id)?;
     Ok(id)
 }

@@ -256,6 +256,7 @@ pub(super) fn suggest(
                 (id.to_string(), origin, &check.lead, &check.goal, &check.project, &found.title,
                  &found.objective, &found.done_when, turn, same),
             )?;
+            super::results::begin(tx, &id.to_string())?;
             Suggested::New(id.to_string())
         }
     };

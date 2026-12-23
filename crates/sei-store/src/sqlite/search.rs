@@ -1,7 +1,7 @@
 //! Rebuildable full-text index in `$SEI_HOME/search.db`. It reads primary storage through
 //! the pool's read connections and writes only its own file, so it never takes the
 //! `sei.db` write lock.
-use super::{Result, StoreError, StorePool, pool::private_file, purge::applied_since};
+use super::{Result, StoreError, StorePool, pool::private_file, purge::applied_since, results};
 use jiff::{Timestamp, tz::TimeZone};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use sei_types::{
@@ -11,7 +11,6 @@ use sei_types::{
         StoreResult,
     },
 };
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     num::NonZeroU32,
@@ -361,7 +360,6 @@ impl SearchDb {
                 current.insert(rowid, reference);
             }
             for row in results {
-                // The reference carries a digest of the indexed text, so equal means unchanged.
                 if current.remove(&row.rowid).as_ref() != row.result_ref.as_ref() {
                     tx.execute("DELETE FROM diary_fts WHERE rowid=?", [row.rowid])?;
                     insert.execute((
@@ -582,7 +580,7 @@ impl SearchDb {
         limit: NonZeroU32,
     ) -> Result<Vec<String>> {
         self.query(
-            "SELECT f.result_ref FROM diary_fts f
+            "SELECT f.result_ref->>'$.ref' FROM diary_fts f
              WHERE {match} AND f.result_ref IS NOT NULL AND f.rowid>?3 AND f.rowid<0
                AND json_extract(f.result_ref,'$.project')=?1
              ORDER BY f.rowid DESC LIMIT ?2",
@@ -630,87 +628,29 @@ fn local_date(at: &str, zone: &TimeZone) -> Option<String> {
     )
 }
 
-/// Shared results at their current scope. A task, each ancestor and each artifact must all
-/// be `project_shared`; a missing scope counts as restricted. Only the formal summary and
-/// title are indexed.
+/// What Tasks share now, so that it can be found by its title and summary.
 fn shared_results(db: &Connection) -> Result<Vec<Row>> {
     // shortcut: rereads every shared result on each drained flush; move to a change feed when
     // result counts make this scan visible in flush timings.
-    let mut query = db.prepare_cached(
-        "WITH RECURSIVE up(start, id) AS (
-             SELECT id, id FROM work_items WHERE project_id IS NOT NULL
-               AND (result_summary IS NOT NULL OR artifacts_json IS NOT NULL)
-             UNION SELECT up.start, w.parent_id FROM up JOIN work_items w ON w.id=up.id WHERE w.parent_id IS NOT NULL
-             UNION SELECT up.start, w.goal_id FROM up JOIN work_items w ON w.id=up.id WHERE w.goal_id IS NOT NULL)
-         SELECT w.rowid,w.id,w.project_id,w.title,w.result_summary,w.revision,w.artifacts_json FROM work_items w
-         WHERE w.id IN (SELECT start FROM up)
-           AND NOT EXISTS (SELECT 1 FROM up JOIN work_items x ON x.id=up.id
-                           WHERE up.start=w.id AND x.visibility<>'project_shared')
-         ORDER BY w.rowid",
-    )?;
     let mut rows = Vec::new();
-    let mut scan = query.query([])?;
-    while let Some(r) = scan.next()? {
-        let (rowid, id, project, title, revision): (i64, String, String, String, i64) =
-            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(5)?);
-        let reference = |kind: &str, artifact: Option<&str>, title: &str, body: &str| {
-            let digest = hex(&Sha256::digest(format!("{title}\n{body}")));
-            let mut value = serde_json::json!({"project": project, "work_item": id, "kind": kind,
-                "version": revision, "digest": digest});
-            if let Some(artifact) = artifact {
-                value["artifact_id"] = artifact.into();
-            }
-            value.to_string()
-        };
-        let mut push = |k: i64, artifact: Option<&str>, title: &str, body: &str| {
+    for holder in results::holders(db, None)? {
+        for (k, entry) in results::current(&holder.entries) {
+            // A version never changes, so its reference tells whether a row is still right.
+            let reference =
+                serde_json::json!({ "project": holder.project, "ref": entry.reference() });
             rows.push(Row {
-                rowid: -(rowid * RESULT_SPAN + k) - 1,
-                result_ref: Some(reference(
-                    if artifact.is_some() {
-                        "artifact"
-                    } else {
-                        "report"
-                    },
-                    artifact,
-                    title,
-                    body,
-                )),
+                rowid: -(holder.rowid * RESULT_SPAN + k as i64) - 1,
+                result_ref: Some(reference.to_string()),
                 agent: None,
                 segment: None,
                 date: None,
                 role: None,
-                body: body.to_owned(),
-                label: title.to_owned(),
+                body: entry.summary.clone(),
+                label: entry.title.clone(),
             });
-        };
-        if let Some(summary) = r.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty()) {
-            push(0, None, &title, &summary);
-        }
-        let artifacts: Vec<serde_json::Value> = r
-            .get::<_, Option<String>>(6)?
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_default();
-        for (k, artifact) in artifacts
-            .iter()
-            .enumerate()
-            .take((RESULT_SPAN - 1) as usize)
-        {
-            let (Some(artifact_id), Some(summary), Some("project_shared")) = (
-                artifact["artifact_id"].as_str(),
-                artifact["summary"].as_str().filter(|s| !s.is_empty()),
-                artifact["visibility"].as_str(),
-            ) else {
-                continue;
-            };
-            let title = artifact["title"].as_str().unwrap_or_default();
-            push(k as i64 + 1, Some(artifact_id), title, summary);
         }
     }
     Ok(rows)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl SearchIndex for SearchDb {
@@ -961,104 +901,56 @@ mod tests {
         assert!(find(MARKER, None, None, None).is_empty());
     }
 
-    fn work_item(
-        pool: &StorePool,
-        id: &str,
-        parent: Option<&str>,
-        visibility: &str,
-        summary: Option<&str>,
-        artifacts: Option<&str>,
-    ) {
-        let row = (
-            id.to_owned(),
-            parent.map(str::to_owned),
-            visibility.to_owned(),
-            summary.map(str::to_owned),
-            artifacts.map(str::to_owned),
-        );
-        pool.writer
-            .transaction(None, move |tx| {
-                tx.execute("INSERT INTO work_items(id,kind,parent_id,origin_role,project_id,title,visibility,result_summary,artifacts_json,created_at,updated_at)
-                    VALUES(?1,'task',?2,'owner',?3,'title of '||?1,?4,?5,?6,'now','now')",
-                    (&row.0, &row.1, PROJECT, &row.2, &row.3, &row.4))?;
-                Ok(())
-            })
-            .unwrap();
-    }
-
-    fn results(db: &SearchDb, query: &str) -> Vec<String> {
-        block_on(db.search_results(
-            PROJECT.parse().unwrap(),
-            query,
-            NonZeroU32::new(50).unwrap(),
-        ))
-        .unwrap()
-        .into_iter()
-        .map(|r| {
-            let v: serde_json::Value = serde_json::from_str(&r).unwrap();
-            format!(
-                "{}/{}",
-                v["work_item"].as_str().unwrap(),
-                v["artifact_id"].as_str().unwrap_or("report")
-            )
-        })
-        .collect()
-    }
-
     #[test]
     fn diary_and_shared_results_never_cross_and_follow_the_strictest_scope() {
         let (_dir, pool) = setup();
         let diary = append(&pool, &["diary says ZQ-partition"]);
-        work_item(
-            &pool,
-            "wrk_shared",
-            None,
-            "project_shared",
-            Some("result says ZQ-partition"),
-            Some(
-                r#"[{"artifact_id":"art_1","visibility":"project_shared","summary":"artifact ZQ-partition"},
-                     {"artifact_id":"art_2","summary":"no scope means restricted ZQ-partition"}]"#,
+        // By Task: what it is part of, its own scope, and that of what it found.
+        let tasks = [
+            ("wrk_shared", None, "project_shared", "project_shared"),
+            ("wrk_kept", None, "project_shared", "restricted"),
+            ("wrk_private", None, "restricted", "project_shared"),
+            (
+                "wrk_child",
+                Some("wrk_private"),
+                "project_shared",
+                "project_shared",
             ),
-        );
-        work_item(
-            &pool,
-            "wrk_private",
-            None,
-            "restricted",
-            Some("private ZQ-partition"),
-            None,
-        );
-        work_item(
-            &pool,
-            "wrk_child",
-            Some("wrk_private"),
-            "project_shared",
-            Some("child of private ZQ-partition"),
-            None,
-        );
+        ];
+        pool.writer
+            .transaction(None, move |tx| {
+                tx.execute("UPDATE projects SET default_visibility='project_shared'", [])?;
+                for (id, parent, scope, of_finding) in tasks {
+                    let found = serde_json::json!([{ "artifact_id": format!("art_{id}"), "version": 1,
+                        "kind": "finding", "title": "t", "summary": "found ZQ-partition", "digest": "d",
+                        "state": "submitted", "visibility": of_finding, "turn": "x" }]);
+                    tx.execute("INSERT INTO work_items(id,kind,parent_id,origin_role,project_id,title,visibility,artifacts_json,created_at,updated_at)
+                        VALUES(?1,'task',?2,'owner',?3,'title',?4,?5,'now','now')",
+                        (id, parent, PROJECT, scope, found.to_string()))?;
+                }
+                Ok(())
+            })
+            .unwrap();
         let db = SearchDb::open(&pool, "UTC").unwrap();
         block_on(db.flush()).unwrap();
+        let results = |query: &str| {
+            let most = NonZeroU32::new(50).unwrap();
+            block_on(db.search_results(PROJECT.parse().unwrap(), query, most)).unwrap()
+        };
         // Full-text and the short-term scan apply the same partition.
         for query in ["ZQ-partition", "ZQ"] {
             assert_eq!(find(&db, query), diary, "query {query}");
-            assert_eq!(
-                results(&db, query),
-                vec!["wrk_shared/report", "wrk_shared/art_1"],
-                "query {query}"
-            );
+            assert_eq!(results(query), ["art_wrk_shared@1"], "query {query}");
         }
         // Narrowing the scope removes the result on the next flush.
         pool.writer
             .transaction(None, |tx| {
-                tx.execute(
-                    "UPDATE work_items SET visibility='restricted' WHERE id='wrk_shared'",
-                    [],
-                )?;
+                tx.execute("UPDATE projects SET default_visibility='restricted'", [])?;
                 Ok(())
             })
             .unwrap();
         block_on(db.flush()).unwrap();
-        assert!(results(&db, "ZQ-partition").is_empty());
+        assert!(results("ZQ-partition").is_empty());
     }
 
     #[test]

@@ -132,6 +132,7 @@ fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &WorkItemDraft) -> Re
         ],
     )?;
     let own = id.to_string();
+    super::results::begin(tx, &own)?;
     if let Some(read) = &new.check {
         patrols::create(tx, &own, read)?;
     }

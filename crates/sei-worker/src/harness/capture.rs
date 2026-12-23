@@ -267,10 +267,7 @@ impl Capture {
             self.sent();
         }
         // A copy would outlive the entry it was made of when that is erased.
-        let output = match super::diary::quotes_history(&name) {
-            true => "an earlier part of this Session's own history",
-            false => done.output,
-        };
+        let output = super::diary::instead_of_copy(&name).unwrap_or(done.output);
         let (result, blob) = stream::tool_output(output, &self.redactor, &self.policy);
         let mut payload = json!({
             "tool_call_id": id,

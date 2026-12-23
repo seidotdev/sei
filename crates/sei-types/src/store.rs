@@ -450,8 +450,8 @@ pub trait SearchIndex {
         query: &str,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<SearchHit>>;
-    /// Shared project results as `result_ref` JSON, newest first. Diary entries never match here.
-    /// Primary storage authorizes each reference before it is shown.
+    /// What may match among the results shared in a project, newest first, by reference. Diary
+    /// entries never match here. Primary storage decides on each before it is shown.
     async fn search_results(
         &self,
         project: crate::id::ProjectId,
@@ -1782,6 +1782,9 @@ pub enum WorkItemChange {
         /// New limits for it. One that names none takes all of them away.
         #[serde(skip_serializing_if = "Option::is_none")]
         budget: Option<crate::policy::Budget>,
+        /// Whether other work in the project may see what it finds and delivers.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        share_results: Option<bool>,
     },
 }
 
@@ -2460,6 +2463,126 @@ pub struct Linked {
     pub status: String,
     /// It runs in a sandbox. Only a person gives work to one that does not.
     pub listens: bool,
+}
+
+/// What Tasks found and delivered, for other work in the same project.
+pub trait ResultStore {
+    /// Keep a finding with the Task whose turn runs. The same one again is kept once.
+    async fn share_finding(
+        &self,
+        turn: crate::id::PhysicalSessionId,
+        new: &NewFinding,
+    ) -> StoreResult<Shared>;
+    /// The one project whose shared results this turn may read now.
+    async fn readable_results(
+        &self,
+        turn: crate::id::PhysicalSessionId,
+        project: Option<crate::id::ProjectId>,
+    ) -> StoreResult<crate::id::ProjectId>;
+    /// Those of `candidates` that this turn may see now, the newest first. What is left out is not
+    /// mentioned.
+    async fn shared_results(
+        &self,
+        turn: crate::id::PhysicalSessionId,
+        project: Option<crate::id::ProjectId>,
+        candidates: Vec<String>,
+        after: Option<String>,
+    ) -> StoreResult<ResultPage>;
+    /// Exactly this version, also when there is a newer one.
+    async fn shared_result(
+        &self,
+        turn: crate::id::PhysicalSessionId,
+        project: Option<crate::id::ProjectId>,
+        result: String,
+    ) -> StoreResult<SharedResult>;
+    /// Every version of every result of a project, for the user.
+    async fn results(&self, project: crate::id::ProjectId) -> StoreResult<Vec<OwnedResult>>;
+    /// The user says that this version holds, or that the result is wrong in all versions.
+    async fn judge_result(
+        &self,
+        caller: &StoreCaller,
+        result: &str,
+        holds: bool,
+    ) -> StoreResult<()>;
+    async fn sharing(&self, project: crate::id::ProjectId) -> StoreResult<Sharing>;
+    /// Set whether new Tasks share what they find, and whether agents may read that.
+    async fn set_sharing(
+        &self,
+        caller: &StoreCaller,
+        project: crate::id::ProjectId,
+        to: (Option<bool>, Option<bool>),
+    ) -> StoreResult<Sharing>;
+}
+
+/// What an agent wants others to know before its Task is done, or although it failed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewFinding {
+    pub title: String,
+    pub summary: String,
+    /// The finding of the same Task that this is a new version of.
+    pub replaces: Option<String>,
+    /// The shared results that it builds on, and those it speaks against, by reference.
+    pub based_on: Vec<String>,
+    pub disputes: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Shared {
+    pub result: String,
+    /// Others can see it now.
+    pub shared: bool,
+}
+
+/// One version of a result, by its reference, and a digest of what it said.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cited {
+    pub result: String,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SharedResult {
+    pub result: String,
+    pub task: String,
+    pub kind: String,
+    pub title: String,
+    pub summary: String,
+    /// The user said that it holds.
+    pub checked: bool,
+    pub digest: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub based_on: Vec<Cited>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disputes: Vec<Cited>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disputed_by: Vec<Cited>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newer: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ResultPage {
+    pub items: Vec<SharedResult>,
+    /// There is at least one more that may be seen.
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OwnedResult {
+    pub result: String,
+    pub task: String,
+    pub kind: String,
+    pub title: String,
+    pub summary: String,
+    pub state: String,
+    /// Others can see it now.
+    pub shared: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Sharing {
+    pub share: bool,
+    pub read: bool,
 }
 
 /// Who follows up on what was sent out. Nothing here starts a run of a Goal.

@@ -2,7 +2,7 @@
 use super::{
     Result, StoreError, StorePool, duties, effects, feed, patrols,
     project::NOW,
-    queue,
+    queue, results,
     runs::{self, against},
     session, steps,
 };
@@ -605,6 +605,7 @@ pub(super) fn undeliverable(db: &Connection, id: &str) -> Result<Option<&'static
 
 fn complete(tx: &Transaction<'_>, id: &str) -> Result<()> {
     refuse(undeliverable(tx, id)?)?;
+    results::deliver(tx, id)?;
     close(tx, id, "lifecycle='completed'")
 }
 
@@ -624,6 +625,7 @@ pub(super) fn settle(tx: &Transaction<'_>, id: &str) -> Result<()> {
         |r| r.get(0),
     )?;
     if done && undeliverable(tx, id)?.is_none() {
+        results::deliver(tx, id)?;
         close(tx, id, "lifecycle='completed'")?;
     }
     Ok(())
@@ -794,6 +796,7 @@ pub(super) fn change(
                 max_open,
                 max_drafts,
                 budget,
+                share_results,
             } => {
                 refuse(against(tx, &id, &[])?)?;
                 // One may take the place of another.
@@ -818,6 +821,9 @@ pub(super) fn change(
                 }
                 if let Some(asked) = budget {
                     super::budget::set(tx, &id, asked)?;
+                }
+                if let Some(on) = share_results {
+                    results::set_open(tx, &id, *on)?;
                 }
                 let waits = !(depends_on.is_empty() && not_depends_on.is_empty());
                 let limits = max_open.is_some() || max_drafts.is_some() || budget.is_some();

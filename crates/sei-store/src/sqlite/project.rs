@@ -147,7 +147,7 @@ fn load(tx: &rusqlite::Connection, id: &str) -> Result<RegisteredProject> {
 }
 
 /// Project changes need `workspace.manage` on the Space; returns the caller's receipt key.
-fn authorize(tx: &Transaction<'_>, caller: &StoreCaller) -> Result<String> {
+pub(super) fn authorize(tx: &Transaction<'_>, caller: &StoreCaller) -> Result<String> {
     Ok(match caller {
         StoreCaller::Host => "host".to_owned(),
         StoreCaller::Local { .. } => return Err(StoreError::Forbidden),

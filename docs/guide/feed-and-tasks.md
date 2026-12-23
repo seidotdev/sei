@@ -73,13 +73,25 @@ Independent read-only review works for both code changes and non-code deliverabl
 
 ### Share results across tasks
 
-**Planned workflow.** New projects start with restricted results. To let agents reuse work across tasks, the Owner sets the project default to shared and grants selected Bots and their delegated Sessions permission to search summaries. Each Goal, task, and deliverable inherits its parent's limits and can narrow them. Changing the default leaves older restricted results private.
+A Task can learn what another one found, without knowing that the other one exists. Suppose one Task looks into timeouts, sees that SQLite holds its write lock too long, and then fails. A Task that tunes the database can still find that out.
 
-An authorized agent can search for a result without knowing which task produced it. Search covers short summaries of delivered reports, submitted findings, and verified deliverables. For example, a task might submit a finding about a database lock and then fail. Another task can still discover the risk. Check the verification label before relying on the finding.
+Nothing is shared at first. Two switches belong to a project, and both have to be on:
 
-Open the source to check the evidence. Each file, attachment, or private record requires its own permission. Searches exclude pure in-memory incognito exchanges and unverified drafts. Revoking access removes affected results from subsequent searches.
+```bash
+sei project results <project-id> --share on   # Tasks made from now on share what they find
+sei project results <project-id> --read on    # agents that work in this project may look
+```
 
-When a task relies on a result, its report cites the exact version it used. Reading a summary alone creates no citation. If another task disputes a finding, you can compare both claims and their sources where you have access. A search result cannot authorize an action or replace an approval.
+What is shared is short: a finding that an agent hands in while it works, and the start of the report when a Task is completed. Conversations, tool output, files and private questions are not. Known secrets are taken out before anything is kept.
+
+- **Limits go down.** A Goal, a Task and what they hand in are never more open than what they belong to. To keep one back, use `sei tasks update <id> --share-results off`. Tasks from before the switch stay private, until you turn a single one on.
+- **Work made of a stranger's message** is never shared and cannot read what others share. Nor can a Session that got a message from such work share anything.
+- **One project at a time.** A Bot that works in several names the one it looks in, and needs each one's permission.
+- **Taking it back works at once.** Turn a switch off, reject a result, or [erase](./security.md#purging) what it came of, and the next look no longer shows it, nor that something is missing. An agent that read it before still knows it.
+
+Results are claims, not facts. Each says whether you confirmed it, and nobody else can: `sei results list <project-id>` shows them, `sei results verify` and `sei results reject` decide. An agent that disagrees hands in its own finding, and both then name each other. A finding can be corrected, which makes a new version. A Task that relies on a result names the exact version in its report, and that version can still be opened after a newer one came.
+
+Seeing a result opens nothing else. It gives no right to the history or files of the Task it came of, wakes nobody, and approves nothing.
 
 ### Start a Goal from an existing task
 

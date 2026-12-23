@@ -118,6 +118,7 @@ pub(super) async fn change(
             max_open: limit("max_open")?,
             max_drafts: limit("max_drafts")?,
             budget: budget(params)?,
+            share_results: params["share_results"].as_bool(),
         },
     };
     let store = &shared.store;

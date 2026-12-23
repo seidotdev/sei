@@ -2,8 +2,9 @@
 use futures_lite::future::block_on;
 use sei_store::{
     BotStore, BranchStore, ChannelStore, CheckStore, DutyStore, EffectStore, FeedStore, LinkStore,
-    ProjectStore, QueueStore, SessionStore, StopStore, TakeoverStore, TaskStore, TimelineStore,
-    WorkspaceStore, sqlite::StorePool,
+    ProjectStore, PurgeStore, QueueStore, ResultStore, SearchIndex, SessionStore, StopStore,
+    TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
+    sqlite::{SearchDb, StorePool},
 };
 use sei_types::{
     error::{ErrorCode, SeiError},
@@ -18,11 +19,11 @@ use sei_types::{
     store::{
         BotChange, BotDraft, BotView, ChannelDraft, ChannelEvent, Choice, ConflictSide, CutPoint,
         DelegatedSession, DiaryQuery, EffectClaim, EffectIntent, EventFact, FeedCard, Finding,
-        GateAnswer, GateAnswered, Incoming, InputOrigin, NewEvent, NextPart, PartFact,
-        ProjectRegistration, Proposal, Proposed, QueueInput, RoundEnd, RunRequest, RunStarted,
-        Schedule, SessionDelegation, SessionResumption, SessionRewind, SliceReader, StopScope,
-        StoppedTurn, StoreCaller, Subject, Takeover, Timing, TurnSettlement, WorkItemChange,
-        WorkItemDraft, WorkspaceCreate,
+        GateAnswer, GateAnswered, Incoming, InputOrigin, NewEvent, NewFinding, NextPart, PartFact,
+        ProjectRegistration, Proposal, Proposed, PurgeRequest, PurgeTarget, QueueInput, ResultPage,
+        RoundEnd, RunRequest, RunStarted, Schedule, SessionDelegation, SessionResumption,
+        SessionRewind, Shared, SharedResult, SliceReader, StopScope, StoppedTurn, StoreCaller,
+        Subject, Takeover, Timing, TurnSettlement, WorkItemChange, WorkItemDraft, WorkspaceCreate,
     },
 };
 use serde_json::{Value, json};
@@ -370,6 +371,7 @@ fn a_card_says_what_can_be_done_now() {
     let s = space();
     let card = |id: WorkItemId| (s.cards().into_iter()).find(|c| c.card_id == id.to_string());
     let depends = |on: &[WorkItemId]| WorkItemChange::Update {
+        share_results: None,
         depends_on: on.to_vec(),
         not_depends_on: vec![],
         goal_id: None,
@@ -1673,6 +1675,7 @@ fn a_change_by_a_person_reaches_the_bots_it_concerns_and_no_others() {
     let beyond = ready(far, "k3", s.b, "Beyond it");
     ready(idle, "k4", s.a, "Unrelated");
     let update = |depends_on: Vec<WorkItemId>, budget| WorkItemChange::Update {
+        share_results: None,
         depends_on,
         not_depends_on: Vec::new(),
         goal_id: None,
@@ -2084,6 +2087,7 @@ fn a_schedule_is_a_real_one_and_a_repeating_task_leaves_its_place_between_runs()
 
     // While it only waits for its time, another Task can have its place.
     let limit = |most: u32| WorkItemChange::Update {
+        share_results: None,
         depends_on: vec![],
         not_depends_on: vec![],
         goal_id: None,
@@ -2711,6 +2715,38 @@ fn a_check_wakes_its_bot_once_however_often_it_comes_up_and_not_again_after_an_u
 }
 
 #[test]
+fn a_bot_woken_for_two_checks_says_which_one_its_suggestion_is_for() {
+    let s = space();
+    let bot = s.coordinator();
+    let goal = s.goal("Docs");
+    let checks = ["Guides", "Links"].map(|key| s.check(goal, key, &[]));
+    for (key, check) in ["l1", "l2"].into_iter().zip(checks) {
+        s.set(key, check, WorkItemChange::Look).unwrap();
+    }
+    // Both wake it, in the one turn.
+    assert_eq!(block_on(s.pool.wake_leads()).unwrap().len(), 2);
+    let waits = block_on(s.pool.queue(bot)).unwrap();
+    assert_eq!(waits.len(), 1);
+    let turn = block_on(s.pool.dispatch(waits[0].queue_item_id));
+    let turn = turn.unwrap().unwrap().0;
+    let told = block_on(s.pool.woken_for(turn.physical_session_id)).unwrap();
+    assert_eq!(told.len(), 2);
+    let refused = why(s.propose(&turn, "0", s.a, "Fix a link"));
+    assert!(refused.contains("which one this is for"), "{refused}");
+    let named = Proposal {
+        project_id: s.a,
+        title: "Fix a link".into(),
+        objective: None,
+        done_when: None,
+        check: Some(checks[1]),
+        subject: None,
+    };
+    let fix = block_on(s.pool.propose(turn.physical_session_id, "1", &named)).unwrap();
+    assert_eq!(s.looked(checks[1]).tasks, [fix.to_string()]);
+    assert!(s.looked(checks[0]).tasks.is_empty());
+}
+
+#[test]
 fn a_check_suggests_the_same_work_once_and_no_permission_reaches_back() {
     let s = space();
     s.coordinator();
@@ -2753,11 +2789,15 @@ fn a_check_suggests_the_same_work_once_and_no_permission_reaches_back() {
     s.found(&[
         finding("Fix it", v1),
         finding("Fix it", Some(["Quick start", "v1.5", "fix the flag"])),
+        finding(
+            "Rename it",
+            Some(["Quick start", "v1.5", "rename the flag"]),
+        ),
     ]);
     assert_eq!(view_of(&s, fix).plan_status, "rejected");
     assert_eq!(
         states().iter().filter(|(_, plan)| plan == "draft").count(),
-        3
+        4
     );
 
     // From now on it may start what it finds, but not what waits already.
@@ -2765,7 +2805,7 @@ fn a_check_suggests_the_same_work_once_and_no_permission_reaches_back() {
         .unwrap();
     assert_eq!(
         states().iter().filter(|(_, plan)| plan == "draft").count(),
-        3
+        4
     );
     look("l4");
     let again = [
@@ -2807,17 +2847,18 @@ fn a_check_suggests_the_same_work_once_and_no_permission_reaches_back() {
 
     // The Goal is full, so the rest is left where it was, and is looked at again later.
     let limit = WorkItemChange::Update {
+        share_results: None,
         depends_on: vec![],
         not_depends_on: vec![],
         goal_id: None,
         max_open: None,
-        max_drafts: Some(4),
+        max_drafts: Some(5),
         budget: None,
     };
     s.set("limit", goal, limit).unwrap();
     look("l5");
     let round = block_on(s.pool.rounds()).unwrap().remove(0);
-    assert!(!round.full && round.known.len() == 5 && !round.seen.is_empty());
+    assert!(!round.full && round.known.len() == 6 && !round.seen.is_empty());
     let two = [["a", "1", "x"], ["b", "1", "x"]].map(|about| finding(about[0], Some(about)));
     let end = RoundEnd::Found(two.to_vec());
     let seen = [("source".to_owned(), "later".to_owned())].into();
@@ -2857,7 +2898,14 @@ fn an_ended_goal_finishes_what_was_approved_and_begins_nothing() {
     };
     s.set("n", nightly, every(3600)).unwrap();
     let run = s.run(nightly, "n1").unwrap();
+    let weekly = s.add(&of_goal("Weekly"));
+    s.set("w", weekly, every(7200)).unwrap();
+    s.runs(weekly, "w1", Outcome::Failed);
     let check = s.check(goal, "Releases", &["svc:repo:/releases"]);
+    s.set("l0", check, WorkItemChange::Look).unwrap();
+    s.found(&[finding("Early", None)]);
+    let suggested = || s.cards().iter().any(|card| card.kind == "proposal");
+    assert!(suggested());
     s.set("e", check, every(3600)).unwrap();
     s.set("yes", check, WorkItemChange::Allow { days: Some(1) })
         .unwrap();
@@ -2869,7 +2917,10 @@ fn an_ended_goal_finishes_what_was_approved_and_begins_nothing() {
     let end = RoundEnd::Found(vec![finding("Late", Some(["a", "1", "x"]))]);
     let started = block_on(s.pool.round_over(&round.duty_id, Default::default(), end));
     assert_eq!(started.unwrap(), []);
+    assert_eq!(s.looked(check).state, "given up");
     assert!(block_on(s.pool.rounds()).unwrap().is_empty());
+    let refused = why(s.run(weekly, "w2"));
+    assert!(refused.contains("its Goal has ended"), "{refused}");
     for (key, item, to) in [
         ("a", draft, WorkItemChange::Approve),
         ("b", check, WorkItemChange::Look),
@@ -2885,7 +2936,7 @@ fn an_ended_goal_finishes_what_was_approved_and_begins_nothing() {
     ));
     assert!(new.contains("ended"), "{new}");
     assert!(block_on(s.pool.due_schedules()).unwrap().is_empty());
-    assert!(!s.cards().iter().any(|card| card.kind == "proposal"));
+    assert!(!suggested());
 
     // What was approved goes on, also in parts. The run under way ends, and it was the last one.
     let part = s.add(&WorkItemDraft {
@@ -2901,4 +2952,440 @@ fn an_ended_goal_finishes_what_was_approved_and_begins_nothing() {
     );
     s.runs(open, "o1", Outcome::Failed);
     s.runs(open, "o2", Outcome::Succeeded);
+}
+
+impl Space {
+    fn shares(&self, share: Option<bool>, read: Option<bool>) {
+        block_on((self.pool).set_sharing(&StoreCaller::Host, self.a, (share, read))).unwrap();
+    }
+
+    /// A Task under way, and its turn.
+    fn at_work(&self, draft: &WorkItemDraft) -> (WorkItemId, RunStarted) {
+        let task = self.add(draft);
+        let run = self.run_in(task, &draft.idempotency_key, self.sandbox());
+        (task, run.unwrap())
+    }
+
+    fn finds(&self, turn: &DelegatedSession, new: &NewFinding) -> Answer<Shared> {
+        block_on(self.pool.share_finding(turn.physical_session_id, new))
+    }
+
+    /// What this turn gets for these words, with an index that is `behind` or not.
+    fn looks(
+        &self,
+        turn: &DelegatedSession,
+        index: &SearchDb,
+        after: Option<&str>,
+    ) -> Answer<ResultPage> {
+        let of = turn.physical_session_id;
+        let project = block_on(self.pool.readable_results(of, None))?;
+        let most = std::num::NonZeroU32::new(100).unwrap();
+        let found = block_on(index.search_results(project, "写锁", most))?;
+        block_on((self.pool).shared_results(of, None, found, after.map(Into::into)))
+    }
+
+    fn last_event(&self, turn: &DelegatedSession) -> EventId {
+        let id: String = (self.db())
+            .query_row(
+                "SELECT id FROM timeline_events WHERE physical_session_id=? ORDER BY seq DESC LIMIT 1",
+                [turn.physical_session_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        id.parse().unwrap()
+    }
+
+    /// The person erases the last thing that was said in this turn.
+    fn erase(&self, turn: &DelegatedSession) {
+        let device = format!("dev_{}", ulid::Ulid::generate());
+        let grant =
+            json!([{ "permission": "history.purge", "target": { "agent": turn.session_id } }]);
+        self.db()
+            .execute(
+                "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+                 SELECT ?,id,'owner','d','cli','key','owner',?,'local_approval','now' FROM hosts",
+                (&device, grant.to_string()),
+            )
+            .unwrap();
+        let caller = StoreCaller::Device {
+            id: device.parse().unwrap(),
+            member_id: "owner".into(),
+        };
+        let target = PurgeTarget::Event {
+            agent: turn.session_id,
+            event: self.last_event(turn),
+        };
+        let review = block_on(self.pool.purge_preview(&caller, &target)).unwrap();
+        let request = PurgeRequest {
+            target,
+            idempotency_key: "erase".into(),
+            confirmed_scope_sha256: review.scope_sha256,
+            grant: None,
+            vendor_copies: false,
+        };
+        block_on(self.pool.purge(&caller, &request)).unwrap();
+    }
+
+    fn open(&self, turn: &DelegatedSession, result: &str) -> Answer<SharedResult> {
+        block_on((self.pool).shared_result(turn.physical_session_id, None, result.into()))
+    }
+}
+
+fn sharing(on: bool) -> WorkItemChange {
+    WorkItemChange::Update {
+        share_results: Some(on),
+        depends_on: vec![],
+        not_depends_on: vec![],
+        goal_id: None,
+        max_open: None,
+        max_drafts: None,
+        budget: None,
+    }
+}
+
+fn noted(title: &str) -> NewFinding {
+    NewFinding {
+        title: title.into(),
+        summary: format!("{title}: 写锁 held for 2 s"),
+        ..NewFinding::default()
+    }
+}
+
+fn names(page: &ResultPage) -> Vec<&str> {
+    page.items.iter().map(|r| r.title.as_str()).collect()
+}
+
+#[test]
+fn project_result_search_requires_grant_and_inherited_scope() {
+    let s = space();
+    let index = SearchDb::open(&s.pool, "UTC").unwrap();
+    let seen = |turn: &DelegatedSession| {
+        block_on(index.flush()).unwrap();
+        let page = s.looks(turn, &index, None);
+        page.map(|page| {
+            names(&page)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+    };
+    // A project shares nothing until somebody says so, and that opens nothing older.
+    let (old, before) = s.at_work(&task(&s, "old"));
+    assert!(!s.finds(&before.session, &noted("early")).unwrap().shared);
+    s.shares(Some(true), None);
+    let (_, reads) = s.at_work(&task(&s, "reads"));
+    let secret = WorkItemDraft {
+        kind: WorkItemKind::Goal,
+        ..task(&s, "secret")
+    };
+    let secret = s.add(&secret);
+    let off = sharing(false);
+    s.set("off", secret, off).unwrap();
+    let hidden = WorkItemDraft {
+        goal_id: Some(secret),
+        ..task(&s, "hidden")
+    };
+    let (_, hidden) = s.at_work(&hidden);
+    let (gives, given) = s.at_work(&task(&s, "gives"));
+    assert!(!s.finds(&hidden.session, &noted("inner")).unwrap().shared);
+    let shared = s.finds(&given.session, &noted("lock")).unwrap();
+    assert!(shared.shared);
+    assert_eq!(
+        s.finds(&given.session, &noted("lock")).unwrap(),
+        shared,
+        "said twice"
+    );
+
+    // Shared is not enough: this project's agents may not read yet.
+    assert!(why(seen(&reads.session)).contains("not let you"));
+    s.shares(None, Some(true));
+    assert_eq!(seen(&reads.session).unwrap(), ["lock"]);
+    // Nor is the right to read, where nothing is shared.
+    s.shares(Some(false), None);
+    assert!(seen(&reads.session).unwrap().is_empty());
+    s.shares(Some(true), None);
+
+    // The person opens one older Task by name, and what it found goes with it.
+    let on = |goal_id: Option<WorkItemId>| WorkItemChange::Update {
+        share_results: goal_id.is_none().then_some(true),
+        depends_on: vec![],
+        not_depends_on: vec![],
+        goal_id,
+        max_open: None,
+        max_drafts: None,
+        budget: None,
+    };
+    s.set("on", old, on(None)).unwrap();
+    assert_eq!(seen(&reads.session).unwrap(), ["lock", "early"]);
+    // A Task that joins a Goal that is kept back takes its results along.
+    s.ran(before, Outcome::Cancelled);
+    s.set("join", old, on(Some(secret))).unwrap();
+    assert_eq!(seen(&reads.session).unwrap(), ["lock"]);
+
+    // Another project has its own rights, and a Bot names the one it means.
+    let other = WorkItemDraft {
+        project_id: s.b,
+        ..task(&s, "other")
+    };
+    let elsewhere = s.add(&other);
+    let place = WorkspaceCreate {
+        idempotency_key: "b".into(),
+        project_id: s.b,
+        title: "w".into(),
+        managed: false,
+        kind: CheckoutKind::LocalCheckout,
+        root_path: "/work/beta".into(),
+        branch: None,
+        base_ref: None,
+        repos: None,
+    };
+    let place = block_on(s.pool.create_workspace(&StoreCaller::Host, &place)).unwrap();
+    let elsewhere = s.run_in(elsewhere, "other", place.workspace_id).unwrap();
+    let to = |turn: &DelegatedSession, project| {
+        block_on((s.pool).readable_results(turn.physical_session_id, project))
+    };
+    assert!(why(to(&elsewhere.session, Some(s.a))).contains("not let you"));
+    assert!(why(to(&reads.session, Some(s.b))).contains("not let you"));
+    let bot = s.create(&draft("one", &[s.a])).unwrap().id;
+    let turn = s.turn(bot, "look", true);
+    assert!(why(to(&turn, None)).contains("name one project"));
+    assert!(why(to(&turn, Some(s.b))).contains("not let you"));
+    assert_eq!(to(&turn, Some(s.a)).unwrap(), s.a);
+    assert!(s.finds(&turn, &noted("a Bot has no Task")).is_err());
+    s.end(&turn, Outcome::Succeeded);
+    assert!(to(&turn, Some(s.a)).is_err(), "the turn is over");
+
+    // Seeing a result opens nothing else of the Task it came of.
+    let found = s.open(&reads.session, &shared.result).unwrap();
+    assert_eq!(found.task, gives.to_string());
+    let reader = SliceReader::Turn(reads.session.physical_session_id);
+    let said = s.last_event(&given.session);
+    let history = block_on(s.pool.diary_event(reader, given.session.session_id, said));
+    assert!(history.is_err());
+}
+
+#[test]
+fn what_strangers_wrote_is_never_shared_whoever_says_it() {
+    let s = space();
+    s.shares(Some(true), Some(true));
+    let new = ChannelDraft {
+        kind: "telegram".into(),
+        credential: "chat".into(),
+        project_id: s.a,
+        bot_id: None,
+        allow: Vec::new(),
+    };
+    let channel = block_on(s.pool.connect_channel(&new)).unwrap().channel_id;
+    let taken = block_on(
+        s.pool
+            .intake(channel.parse().unwrap(), &message("1", "42", "MARK")),
+    );
+    let outside = taken.unwrap().unwrap();
+    s.approve(outside).unwrap();
+    let strange = s.run_in(outside, "r1", s.sandbox()).unwrap();
+    assert!(why(s.finds(&strange.session, &noted("MARK"))).contains("user's own"));
+    assert!(
+        s.looks(
+            &strange.session,
+            &SearchDb::open(&s.pool, "UTC").unwrap(),
+            None
+        )
+        .is_err()
+    );
+    // Even if the user asks for that, and when it is done.
+    let on = sharing(true);
+    s.set("on", outside, on).unwrap();
+
+    // One that heard from it cannot pass it on either.
+    let told = s
+        .run_in(s.add(&task(&s, "told")), "told", s.sandbox())
+        .unwrap();
+    s.finds(&told.session, &noted("own")).unwrap();
+    let session = told.session.session_id;
+    block_on(
+        s.pool
+            .link_sessions(strange.session.session_id, session, true),
+    )
+    .unwrap();
+    s.ran(told, Outcome::Cancelled);
+    let of = strange.session.physical_session_id;
+    block_on(s.pool.message_session(of, "k", session, "MARK")).unwrap();
+    let waits = block_on(s.pool.queue(session)).unwrap();
+    let turn = block_on(s.pool.dispatch(waits[0].queue_item_id));
+    let turn = turn.unwrap().unwrap().0;
+    assert!(why(s.finds(&turn, &noted("MARK"))).contains("user's own"));
+    s.end(&turn, Outcome::Succeeded);
+
+    s.says(&strange.session, "MARK is what they want");
+    s.ran(strange, Outcome::Succeeded);
+    let change = WorkItemChange::Complete;
+    s.set("done", outside, change).unwrap();
+    let all = block_on(s.pool.results(s.a)).unwrap();
+    assert_eq!(all.iter().map(|r| &r.title).collect::<Vec<_>>(), ["own"]);
+}
+
+#[test]
+fn revoked_results_disclose_no_metadata_even_with_stale_index() {
+    let s = space();
+    s.shares(Some(true), Some(true));
+    let (_, reads) = s.at_work(&task(&s, "reads"));
+    let given: Vec<_> = (0..14)
+        .map(|n| {
+            let (task, run) = s.at_work(&task(&s, &format!("t{n:02}")));
+            let kept = s.finds(&run.session, &noted(&format!("f{n:02}"))).unwrap();
+            (task, run, kept.result)
+        })
+        .collect();
+    let index = SearchDb::open(&s.pool, "UTC").unwrap();
+    block_on(index.flush()).unwrap();
+    let first = s.looks(&reads.session, &index, None).unwrap();
+    assert!(first.items.len() == 10 && first.has_more && first.items[0].title == "f13");
+    let last = first.items[9].result.clone();
+    let rest = s.looks(&reads.session, &index, Some(&last)).unwrap();
+    assert!(names(&rest) == ["f03", "f02", "f01", "f00"] && !rest.has_more);
+
+    // The index hears of nothing that follows. One is rejected, one is taken back, one is erased,
+    // and one is replaced; the last one is the row that the cursor names.
+    let judge =
+        |result: &str, holds| block_on(s.pool.judge_result(&StoreCaller::Host, result, holds));
+    judge(&given[0].2, false).unwrap();
+    let off = sharing(false);
+    s.set("off", given[1].0, off).unwrap();
+    let run = &given[2].1;
+    s.says(&run.session, "it said so here");
+    s.ran(run.clone(), Outcome::Cancelled);
+    s.erase(&run.session);
+    judge(&given[4].2, false).unwrap();
+    let newer = NewFinding {
+        replaces: Some(given[3].2.clone()),
+        ..noted("f03 again")
+    };
+    let newer = s.finds(&given[3].1.session, &newer).unwrap();
+    assert!(newer.result.ends_with("@2") && newer.shared);
+    let rest = s.looks(&reads.session, &index, Some(&last)).unwrap();
+    assert_eq!(
+        rest,
+        ResultPage {
+            items: vec![],
+            has_more: false
+        }
+    );
+    // Nine are left of the first ten, and no word that there was more.
+    let first = s.looks(&reads.session, &index, None).unwrap();
+    assert!(first.items.len() == 9 && !first.has_more);
+    let none = why(s.open(&reads.session, &format!("art_{}@1", ulid::Ulid::generate())));
+    for gone in [&given[0], &given[1], &given[2], &given[4]] {
+        assert_eq!(why(s.open(&reads.session, &gone.2)), none);
+    }
+    for (step, title) in [
+        ("behind", None),
+        ("caught up", Some("f03 again")),
+        ("made anew", Some("f03 again")),
+    ] {
+        match step {
+            "caught up" => block_on(index.flush()).unwrap(),
+            "made anew" => block_on(index.rebuild()).unwrap(),
+            _ => (),
+        }
+        let rest = s.looks(&reads.session, &index, Some(&last)).unwrap();
+        assert_eq!(names(&rest), Vec::from_iter(title), "{step}");
+    }
+    // The right to read ends at once, for a page and for a reference that was given out before.
+    s.shares(None, Some(false));
+    assert!(why(s.looks(&reads.session, &index, Some(&last))).contains("not let you"));
+    assert!(why(s.open(&reads.session, &given[9].2)).contains("not let you"));
+}
+
+#[test]
+fn failed_task_finding_remains_versioned_evidence() {
+    let s = space();
+    s.shares(Some(true), Some(true));
+    let index = SearchDb::open(&s.pool, "UTC").unwrap();
+    let (_, fails) = s.at_work(&task(&s, "fails"));
+    s.says(&fails.session, "写锁 only said in the conversation");
+    let first = s.finds(&fails.session, &noted("risk")).unwrap();
+    s.ran(fails, Outcome::Failed);
+
+    let (_, reads) = s.at_work(&task(&s, "reads"));
+    block_on(index.flush()).unwrap();
+    let page = s.looks(&reads.session, &index, None).unwrap();
+    let [found] = page.items.as_slice() else {
+        panic!("{page:?}")
+    };
+    assert!(found.title == "risk" && !found.checked && found.kind == "finding");
+    // Finding it woke nobody and noted nothing.
+    assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+
+    // It speaks against that one. Both stay, and each names the other.
+    let against = NewFinding {
+        disputes: vec![first.result.clone()],
+        ..noted("no risk")
+    };
+    let against = s.finds(&reads.session, &against).unwrap();
+    let shown = s.open(&reads.session, &first.result).unwrap();
+    assert_eq!(shown.disputed_by[0].result, against.result);
+    let unknown = NewFinding {
+        based_on: vec!["art_x@1".into()],
+        ..noted("made up")
+    };
+    assert!(why(s.finds(&reads.session, &unknown)).contains("no such result"));
+
+    // What a Task delivers names the exact version it read, though there is a newer one by then.
+    let (uses, run) = s.at_work(&WorkItemDraft {
+        no_review: true,
+        ..task(&s, "uses")
+    });
+    let session = run.session.session_id;
+    let (_, own) = s.at_work(&task(&s, "mine"));
+    let v1 = s.finds(&own.session, &noted("v")).unwrap();
+    let read = s.open(&run.session, &v1.result).unwrap();
+    let v2 = NewFinding {
+        replaces: Some(v1.result.clone()),
+        ..noted("v, corrected")
+    };
+    let v2 = s.finds(&own.session, &v2).unwrap();
+    let stolen = NewFinding {
+        replaces: Some(v2.result.clone()),
+        ..noted("not mine")
+    };
+    assert!(why(s.finds(&run.session, &stolen)).contains("own finding"));
+    let text = format!(
+        "Done: 写锁 is short. Based on {}, and art_none@1.",
+        v1.result
+    );
+    s.says(&run.session, &text);
+    s.ran(run, Outcome::Succeeded);
+    let all = block_on(s.pool.results(s.a)).unwrap();
+    let report = all.iter().find(|r| r.task == uses.to_string()).unwrap();
+    assert!(report.kind == "report" && report.summary == text && report.state == "submitted");
+    let report = s.open(&reads.session, &report.result).unwrap();
+    assert_eq!(report.based_on.len(), 1);
+    assert_eq!(
+        (&report.based_on[0].result, &report.based_on[0].digest),
+        (&v1.result, &read.digest)
+    );
+    let old = s.open(&reads.session, &v1.result).unwrap();
+    assert_eq!(
+        (old.newer.as_ref(), old.digest),
+        (Some(&v2.result), read.digest)
+    );
+
+    let judge =
+        |result: &str, holds| block_on(s.pool.judge_result(&StoreCaller::Host, result, holds));
+    assert!(why(judge(&v1.result, true)).contains("newer"));
+    judge(&v2.result, true).unwrap();
+    assert!(s.open(&reads.session, &v2.result).unwrap().checked);
+    judge(&v2.result, false).unwrap();
+    let shown = s.open(&reads.session, &report.result).unwrap();
+    assert!(shown.based_on.is_empty(), "what is gone is not named");
+    // It is wrong in all versions, and a correction does not bring the old ones back.
+    let v3 = NewFinding {
+        replaces: Some(v2.result),
+        ..noted("v, right at last")
+    };
+    let v3 = s.finds(&own.session, &v3).unwrap();
+    assert!(s.open(&reads.session, &v3.result).is_ok());
+    assert!(why(s.open(&reads.session, &v1.result)).contains("no such result"));
+    let turn = s.turn(session, "after", true);
+    assert!(why(s.finds(&turn, &noted("late"))).contains("closed"));
 }
