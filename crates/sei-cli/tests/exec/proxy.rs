@@ -346,6 +346,32 @@ fn proxy_injects_auth_ref_and_redacts_secrets_from_sandbox_env_and_logs() {
 #[test]
 fn proxy_enforces_named_outbound_grants_and_sends_nothing_on_a_miss() {
     let (dir, project, log, service, _up) = ready();
+    // What a project may use, no Bot may, also if it is the only project.
+    let new = [
+        "bot",
+        "create",
+        "reader",
+        "--specialty",
+        "Reads.",
+        "--harness",
+        "codex",
+        "--projects",
+    ];
+    for args in [
+        &[&new[..], &[&project]].concat()[..],
+        &["bot", "send", "reader", "hello fake:env"],
+    ] {
+        let out = sei(dir.path(), "hang", args);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    }
+    let bots = fs::read_dir(dir.path().join("space/bots")).unwrap();
+    let given: Vec<_> = (bots.flatten())
+        .filter_map(|bot| fs::read_to_string(bot.path().join("env.json")).ok())
+        .collect();
+    assert!(
+        given.len() == 1 && !given[0].contains("SEI_LLM_TOKEN"),
+        "{given:?}"
+    );
     let home = dir.path();
     let model = |more: Value| {
         let mut one = json!({ "at": "llm", "path": "/responses", "model": "m1" });

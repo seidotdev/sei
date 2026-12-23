@@ -110,6 +110,11 @@ pub(super) async fn change(
         Some("propose_first") => BotChange::ProposeFirst {
             project_id: project_id(params)?,
         },
+        Some("restore") => BotChange::Restore {
+            grant_id: (params["grant_id"].as_str())
+                .ok_or_else(|| invalid("name the permission"))?
+                .into(),
+        },
         Some("pause") => BotChange::Pause,
         Some("resume") => BotChange::Resume,
         _ => return Err(invalid("no such change of a Bot")),

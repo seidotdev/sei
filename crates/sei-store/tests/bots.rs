@@ -1,17 +1,19 @@
 //! Bots: where they may work, what they may start without asking, and what a pause stops.
 use futures_lite::future::block_on;
 use sei_store::{
-    BotStore, ProjectStore, QueueStore, SessionStore, TaskStore, WorkspaceStore, sqlite::StorePool,
+    BotStore, EffectStore, ProjectStore, QueueStore, SessionStore, StopStore, TaskStore,
+    WorkspaceStore, sqlite::StorePool,
 };
 use sei_types::{
     error::SeiError,
     event::Outcome,
-    id::{AgentId, ProjectId, QueueItemId, WorkItemId},
-    schema::{BotRole, CheckoutKind, ProjectKind},
+    id::{AgentId, ProjectId, QueueItemId, WorkItemId, WorkspaceId},
+    schema::{BotRole, CheckoutKind, ProjectKind, WorkItemKind},
     store::{
-        BotChange, BotDraft, BotView, Choice, DelegatedSession, InputOrigin, ProjectRegistration,
-        Proposal, Proposed, QueueInput, RunRequest, RunStarted, StoreCaller, TurnSettlement,
-        WorkItemChange, WorkspaceCreate,
+        BotChange, BotDraft, BotView, Choice, DelegatedSession, EffectClaim, EffectIntent,
+        InputOrigin, ProjectRegistration, Proposal, Proposed, QueueInput, RunRequest, RunStarted,
+        SessionDelegation, StopScope, StoppedTurn, StoreCaller, TurnSettlement, WorkItemChange,
+        WorkItemDraft, WorkspaceCreate,
     },
 };
 use serde_json::json;
@@ -170,22 +172,24 @@ impl Space {
         block_on((self.pool).change_work_item(&StoreCaller::Host, &key, task, &change)).map(|_| ())
     }
 
+    /// The one workspace of the first project.
+    fn place(&self) -> WorkspaceId {
+        let new = WorkspaceCreate {
+            idempotency_key: "place".into(),
+            project_id: self.a,
+            title: "w".into(),
+            kind: CheckoutKind::LocalCheckout,
+            root_path: "/work/alpha".into(),
+            branch: None,
+            base_ref: None,
+            managed: false,
+            repos: None,
+        };
+        let made = block_on(self.pool.create_workspace(&StoreCaller::Host, &new));
+        made.unwrap().workspace_id
+    }
+
     fn run(&self, task: WorkItemId, key: &str) -> Answer<RunStarted> {
-        let workspace = block_on(self.pool.create_workspace(
-            &StoreCaller::Host,
-            &WorkspaceCreate {
-                idempotency_key: format!("w-{task}"),
-                project_id: self.a,
-                title: "w".into(),
-                kind: CheckoutKind::LocalCheckout,
-                root_path: "/work/alpha".into(),
-                branch: None,
-                base_ref: None,
-                managed: false,
-                repos: None,
-            },
-        ))
-        .unwrap();
         block_on(self.pool.run_task(
             &StoreCaller::Host,
             &RunRequest {
@@ -193,7 +197,7 @@ impl Space {
                 request: json!({}),
                 task_id: task,
                 revision: 1,
-                workspace_id: Some(workspace.workspace_id),
+                workspace_id: Some(self.place()),
                 choice: Some(codex()),
                 fresh_context: None,
                 reviewed: false,
@@ -378,4 +382,277 @@ fn a_standing_permission_holds_for_one_project_and_one_model_until_either_change
     assert_eq!(ended(bot).as_deref(), Some("project_unbound"));
     let turn = s.turn(bot, "left", true);
     assert!(s.propose(&turn, "1", s.a, "Seven").is_err());
+}
+
+#[test]
+fn nothing_starts_by_itself_past_what_somebody_allowed() {
+    let s = space();
+    let bot = s.create(&draft("tester", &[s.a, s.b])).unwrap().id;
+    let allow = |key: &str, bot, project_id, max_open, days| {
+        let to = BotChange::AllowDispatch {
+            project_id,
+            max_open,
+            days,
+        };
+        s.change(key, bot, to)
+    };
+    let elsewhere = project(&s.pool, "gamma");
+    assert!(why(allow("where", bot, elsewhere, 1, 1)).contains("does not work in this project"));
+    for (open, days) in [(0, 1), (1, 0), (1, 91)] {
+        let key = format!("{open} {days}");
+        assert!(why(allow(&key, bot, s.a, open, days)).contains("at least 1"));
+    }
+    let vague = BotDraft {
+        choice: None,
+        ..draft("vague", &[s.a])
+    };
+    let vague = s.create(&vague).unwrap().id;
+    assert!(why(allow("what", vague, s.a, 1, 1)).contains("choose what"));
+
+    let alone = |title: &str| s.suggests(bot, title, false, None, &[(s.a, title)]).ready;
+    allow("first", bot, s.a, 9, 1).unwrap();
+    assert!(alone("One").is_some());
+    let ask = BotChange::ProposeFirst { project_id: s.a };
+    s.change("withdraw", bot, ask).unwrap();
+    assert_eq!(alone("Two"), None);
+    allow("second", bot, s.a, 9, 1).unwrap();
+    assert!(alone("Three").is_some());
+    let db = rusqlite::Connection::open(s._dir.path().join("space/sei.db")).unwrap();
+    db.execute_batch(
+        "DROP TRIGGER trg_standing_grants_row_immutable;
+         UPDATE standing_grants SET expires_at='2020-01-01T00:00:00.000Z' WHERE revoked_at IS NULL;",
+    )
+    .unwrap();
+    assert_eq!(alone("Four"), None);
+
+    // What a person did not say themselves is part of what the turn was told.
+    let guided = |key: &str, attended| {
+        let turn = s.turn(bot, key, true);
+        let guidance = QueueInput {
+            idempotency_key: format!("guide {key}"),
+            session_id: bot,
+            content: "and this".into(),
+            pass_env: Vec::new(),
+            origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+            steer: true,
+            turn: Some(turn.physical_session_id),
+            attended,
+        };
+        block_on(s.pool.enqueue(&guidance)).unwrap();
+        assert!(block_on(s.pool.take_steer(&turn)).unwrap().is_some());
+        s.propose(&turn, "1", s.a, key).unwrap();
+        s.end(&turn, Outcome::Succeeded);
+        block_on((s.pool).settle_proposals(turn.physical_session_id, vec![s.a])).unwrap()
+    };
+    assert!(guided("Five", true).ready.is_some());
+    let waits = guided("Six", false);
+    assert_eq!(waits.ready, None);
+
+    // Approved, it still needs a Bot that works there.
+    s.approve(waits.waiting[0]).unwrap();
+    let unbind = BotChange::Projects {
+        bind: vec![],
+        unbind: vec![s.a],
+    };
+    s.change("unbind", bot, unbind).unwrap();
+    assert!(why(s.run(waits.waiting[0], "late")).contains("no longer works"));
+
+    // And nobody has to read more suggestions than a page holds.
+    s.change("chosen", vague, BotChange::Choose(codex()))
+        .unwrap();
+    let turn = s.turn(vague, "many", true);
+    for n in 0..20 {
+        let n = n.to_string();
+        s.propose(&turn, &n, s.a, &n).unwrap();
+    }
+    assert!(why(s.propose(&turn, "20", s.a, "20")).contains("too many"));
+}
+
+#[test]
+fn a_stop_keeps_everything_from_starting_until_it_is_released() {
+    let s = space();
+    let bot = s.create(&draft("tester", &[s.a])).unwrap().id;
+    let allow = |key: &str| {
+        s.change(
+            key,
+            bot,
+            BotChange::AllowDispatch {
+                project_id: s.a,
+                max_open: 3,
+                days: 1,
+            },
+        )
+    };
+    let grant = allow("allow").unwrap().dispatch[0].id.clone();
+    let sei = block_on(s.pool.bots(Some("sei"))).unwrap()[0].id;
+    s.change("runs on", sei, BotChange::Choose(codex()))
+        .unwrap();
+    let stop = |key: &str| block_on(s.pool.stop(&StoreCaller::Host, key, StopScope::Space));
+    let release = |key: &str, at: &str, ids: &[String]| {
+        block_on((s.pool).release(&StoreCaller::Host, key, StopScope::Space, at, ids))
+    };
+    let state = || block_on(s.pool.stops()).unwrap()[0].turns.clone();
+    let of = |turns: &[StoppedTurn]| -> Vec<_> {
+        (turns.iter())
+            .map(|t| (t.session_id, t.state.clone()))
+            .collect()
+    };
+
+    let done = s.turn(bot, "done", true);
+    s.end(&done, Outcome::Succeeded);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let turn = s.turn(bot, "one", true);
+    let stopped = stop("stop").unwrap();
+    // Only what was at work, and nobody claims yet that it ended.
+    assert_eq!(of(&stopped.turns), [(bot, "stopping".to_string())]);
+    assert_eq!(stopped.turns[0].turn, turn.physical_session_id);
+    assert_eq!(stopped.suspended[0].id, grant);
+    // A second stop is the same one.
+    assert_eq!(stop("again").unwrap().at, stopped.at);
+    assert!(why(s.propose(&turn, "1", s.a, "More")).contains("emergency stop"));
+    s.end(&turn, Outcome::Cancelled);
+    assert_eq!(of(&state()), [(bot, "stopped".to_string())]);
+
+    // Whatever would start is refused or waits, and nobody may start anything by itself.
+    s.change("on", bot, BotChange::Resume).unwrap();
+    let waits = s.say(bot, "waits", true).unwrap();
+    block_on(s.pool.resume_queue(bot)).unwrap();
+    assert!(block_on(s.pool.dispatch(waits)).unwrap().is_none());
+    assert!(why(allow("more")).contains("emergency stop"));
+    let restore = |key: &str| {
+        let grant_id = grant.clone();
+        s.change(key, bot, BotChange::Restore { grant_id })
+    };
+    assert!(why(restore("early")).contains("nothing is stopped"));
+    let place = s.place();
+    let exec = |key: &str| {
+        block_on(s.pool.delegate_session(
+            &StoreCaller::Host,
+            &SessionDelegation {
+                idempotency_key: key.into(),
+                workspace_id: place,
+                title: "t".into(),
+                provider: "codex".into(),
+                model: None,
+                prompt: "go".into(),
+                verify: None,
+            },
+        ))
+    };
+    assert!(why(exec("exec")).contains("emergency stop"));
+    // Somebody still has to say how things stand.
+    let answer = s.turn(sei, "what happened", true);
+    assert!(why(s.propose(&answer, "1", s.a, "Repair")).contains("emergency stop"));
+    s.end(&answer, Outcome::Unknown);
+    assert_eq!(state().len(), 1);
+
+    // A page that shows another stop releases nothing.
+    assert!(why(release("r0", "2020-01-01T00:00:00.000Z", &[])).contains("not the stop"));
+    release("r1", &stopped.at, &[]).unwrap();
+    release("r1", &stopped.at, &[]).unwrap();
+    assert_eq!(block_on(s.pool.stops()).unwrap(), []);
+    assert!(why(stop("stop")).contains("released since"));
+    // What waited goes, and a permission only once somebody says so.
+    assert!(block_on(s.pool.dispatch(waits)).unwrap().is_some());
+    let held = |s: &Space| s.view(bot).dispatch[0].revoked_reason.clone();
+    assert_eq!(held(&s).as_deref(), Some("suspended"));
+    restore("late").unwrap();
+    assert_eq!(held(&s), None);
+
+    // Named in the release it holds at once. One that was withdrawn meanwhile never does.
+    let second = stop("second").unwrap();
+    assert_ne!(second.at, stopped.at);
+    release("r2", &second.at, std::slice::from_ref(&grant)).unwrap();
+    assert_eq!(held(&s), None);
+    let third = stop("third").unwrap();
+    s.change("ask", bot, BotChange::ProposeFirst { project_id: s.a })
+        .unwrap();
+    assert!(why(release("r3", &third.at, std::slice::from_ref(&grant))).contains("withdrawn"));
+    // Refused, it released nothing.
+    assert_eq!(block_on(s.pool.stops()).unwrap()[0].at, third.at);
+}
+
+#[test]
+fn a_stopped_goal_holds_its_own_work_only() {
+    let s = space();
+    let item = |key: &str, kind, goal_id| {
+        block_on(s.pool.create_work_item(
+            &StoreCaller::Host,
+            &WorkItemDraft {
+                idempotency_key: key.into(),
+                kind,
+                project_id: s.a,
+                parent_id: None,
+                goal_id,
+                title: key.into(),
+                objective: None,
+                done_when: None,
+                verify: None,
+                depends_on: vec![],
+                draft: false,
+                from_task: None,
+                budget: None,
+            },
+        ))
+        .unwrap()
+    };
+    let goal = item("goal", WorkItemKind::Goal, None);
+    let (mine, next, other) = (
+        item("mine", WorkItemKind::Task, Some(goal)),
+        item("next", WorkItemKind::Task, Some(goal)),
+        item("other", WorkItemKind::Task, None),
+    );
+    let action = "git:origin:push:refs/heads/x";
+    let list = vec![action.to_string().try_into().unwrap()];
+    block_on(s.pool.set_outbound(&StoreCaller::Host, s.a, list)).unwrap();
+    let run = s.run(mine, "r1").unwrap();
+    let effect = |id: &str, run: &RunStarted, task| EffectIntent {
+        operation_id: id.into(),
+        agent_id: run.session.session_id,
+        task_id: Some(task),
+        run_id: Some(run.run_id.clone()),
+        action: action.into(),
+        destination: "https://host/x".into(),
+        payload: json!({}),
+        grant_ref: "project".into(),
+    };
+    for id in ["held", "gone", "sent"] {
+        block_on(s.pool.intend(&effect(id, &run, mine))).unwrap();
+    }
+    let claim = |id: &str| block_on(s.pool.claim_effect(id)).unwrap();
+    assert!(matches!(claim("sent"), EffectClaim::Send(_)));
+
+    let scope = StopScope::Goal(goal);
+    let stopped = block_on(s.pool.stop(&StoreCaller::Host, "stop", scope)).unwrap();
+    assert_eq!(stopped.turns[0].session_id, run.session.session_id);
+    assert_eq!(stopped.suspended, []);
+    assert!(matches!(claim("held"), EffectClaim::Taken(state) if state == "pending"));
+    assert!(why(block_on(s.pool.intend(&effect("new", &run, mine)))).contains("emergency stop"));
+    let gone = block_on(s.pool.withdraw_effect("gone", "lost")).unwrap();
+    assert_eq!(gone.state, "withdrawn");
+    // It was on its way already. Only the other side can say what became of it.
+    let sent = block_on(s.pool.withdraw_effect("sent", "lost")).unwrap();
+    assert_eq!(sent.state, "sending");
+    assert!(why(s.run(next, "r2")).contains("emergency stop"));
+
+    let free = s.run(other, "r3").unwrap();
+    block_on(s.pool.intend(&effect("free", &free, other))).unwrap();
+    assert!(matches!(claim("free"), EffectClaim::Send(_)));
+    let now = block_on(s.pool.stops()).unwrap().remove(0);
+    let states: Vec<_> = (now.outside.iter())
+        .map(|e| (e.operation_id.as_str(), e.state.as_str()))
+        .collect();
+    let known = [
+        ("held", "pending"),
+        ("gone", "withdrawn"),
+        ("sent", "sending"),
+    ];
+    assert_eq!(states, known);
+
+    let end = |key, ids: &[String]| {
+        block_on((s.pool).release(&StoreCaller::Host, key, scope, &stopped.at, ids))
+    };
+    assert!(why(end("r0", &["grt_x".into()])).contains("suspends no permission"));
+    end("r1", &[]).unwrap();
+    assert!(matches!(claim("held"), EffectClaim::Send(_)));
 }

@@ -357,15 +357,14 @@ pub(super) fn outbound_now(
     let turn: Option<String> = db
         .query_row(
             "SELECT p.id FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
-             JOIN space_state s ON s.singleton=1 AND s.estop_at IS NULL AND s.transfer_state='normal'
-             WHERE a.id=? AND a.status='running' AND p.status='delivering' AND a.deleted_at IS NULL
-               AND NOT EXISTS (SELECT 1 FROM work_items w LEFT JOIN work_items g ON g.id=w.goal_id
-                 WHERE w.active_agent_id=a.id AND (w.estop_at IS NOT NULL OR g.estop_at IS NOT NULL))",
+             JOIN space_state s ON s.singleton=1 AND s.transfer_state='normal'
+             WHERE a.id=? AND a.status='running' AND p.status='delivering' AND a.deleted_at IS NULL",
             [session.to_string()],
             |r| r.get(0),
         )
         .optional()?;
     let turn = turn.ok_or(StoreError::Forbidden)?;
+    super::estop::refuse(db, &session.to_string())?;
     let from: Vec<(Option<String>, Option<u32>)> = db
         .prepare(
             "SELECT q.origin_device_id,q.origin_local_uid FROM agent_queue_items q

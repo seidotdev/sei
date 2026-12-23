@@ -1,7 +1,7 @@
 //! Processes the Worker starts: a clean environment, their own process group, and a staged stop.
 use crate::sandbox::Sandbox;
 use nix::{
-    sys::signal::{Signal, killpg},
+    sys::signal::{Signal, kill, killpg},
     unistd::Pid,
 };
 use std::{
@@ -328,9 +328,137 @@ pub async fn gone_within(group: u32, limit: Duration) -> bool {
     true
 }
 
+/// One line of the process table.
+#[derive(Clone, Copy)]
+struct Entry {
+    pid: i32,
+    parent: i32,
+    group: i32,
+    /// Suspended, or over and only not waited for.
+    still: bool,
+}
+
+/// What a Worker started: the members of each group that has a guard of its own, and all that
+/// descends from them or from it. Never the Worker, its own group's leader, or a guard, which
+/// must be able to end its group if the Worker dies.
+fn started_by(table: &[Entry], worker: i32) -> Vec<Entry> {
+    let Some(own) = table.iter().find(|e| e.pid == worker).map(|e| e.group) else {
+        return Vec::new();
+    };
+    let guard = |e: &Entry| e.parent == worker && e.group != e.pid && e.group != own;
+    let guarded: Vec<i32> = (table.iter().filter(|e| guard(e)))
+        .map(|e| e.group)
+        .collect();
+    let mut found: Vec<Entry> = Vec::new();
+    loop {
+        let before = found.len();
+        for e in table {
+            let known = |pid: i32| found.iter().any(|f| f.pid == pid);
+            if e.pid > 1
+                && e.pid != worker
+                && e.pid != own
+                && !guard(e)
+                && !known(e.pid)
+                && (e.parent == worker || guarded.contains(&e.group) || known(e.parent))
+            {
+                found.push(*e);
+            }
+        }
+        if found.len() == before {
+            return found;
+        }
+    }
+}
+
+/// Suspend everything that the Worker `pid` started, or let it go on. Says whether all of it was
+/// seen to stand still. The caller proves that the PID is that Worker's.
+///
+/// It names each process, because a sandbox's processes are in groups of their own.
+/// shortcut: a PID that is given away between the look and the signal would reach another
+/// process of this user; use pidfd on Linux if that is ever seen.
+pub async fn suspend(pid: u32, on: bool) -> io::Result<bool> {
+    let worker = i32::try_from(pid).map_err(io::Error::other)?;
+    if worker <= 1 {
+        return Err(io::Error::other("not a Worker"));
+    }
+    // What runs may start more until it stands still.
+    for _ in 0..40 {
+        let found = started_by(&table().await?, worker);
+        if on && found.iter().all(|e| e.still) {
+            return Ok(true);
+        }
+        let signal = if on { Signal::SIGSTOP } else { Signal::SIGCONT };
+        for e in found.iter().filter(|e| !on || !e.still) {
+            let _ = kill(Pid::from_raw(e.pid), signal);
+        }
+        if !on {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(false)
+}
+
+async fn table() -> io::Result<Vec<Entry>> {
+    let out = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid=,stat="])
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    if !out.status.success() {
+        return Err(io::Error::other("ps failed"));
+    }
+    let entry = |line: &str| {
+        let mut fields = line.split_whitespace();
+        let mut number = || fields.next()?.parse().ok();
+        Some(Entry {
+            pid: number()?,
+            parent: number()?,
+            group: number()?,
+            still: fields.next()?.starts_with(['T', 't', 'Z']),
+        })
+    };
+    Ok((String::from_utf8_lossy(&out.stdout).lines())
+        .filter_map(entry)
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_a_worker_started_is_suspended() {
+        let entry = |(pid, parent, group)| Entry {
+            pid,
+            parent,
+            group,
+            still: false,
+        };
+        let table = [
+            (1, 0, 1),
+            (50, 1, 50),  // the daemon
+            (60, 50, 50), // the Worker, in the daemon's group
+            (61, 60, 50), // git, which the Worker runs in its own group
+            (70, 60, 70), // the harness
+            (71, 60, 70), // its guard
+            (72, 71, 70), // the guard's own sleep
+            (73, 1, 70),  // a member whose parent is gone
+            (74, 70, 74), // a session of its own, as in a sandbox
+            (75, 74, 74),
+            (81, 60, 80), // the guard of a group whose leader is gone
+            (82, 1, 80),
+            (90, 50, 90), // another Worker
+            (91, 90, 91),
+            (99, 1, 99),
+        ]
+        .map(entry);
+        let mut found: Vec<i32> = started_by(&table, 60).iter().map(|e| e.pid).collect();
+        found.sort();
+        assert_eq!(found, [61, 70, 72, 73, 74, 75, 82]);
+        // Nothing is known of a Worker that is not there.
+        assert!(started_by(&table, 65).is_empty());
+    }
 
     /// A group whose leader has exited and been reaped, leaving a `sleep` that ignores nothing.
     async fn leaderless(dir: &Path) -> (Guard, u32) {

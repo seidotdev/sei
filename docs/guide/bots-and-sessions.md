@@ -56,7 +56,8 @@ Bot-initiated work, ambiguous or multi-task requests, and eyes-free voice comman
 
 - **Bound to Bot, project, scope, and model** — Every standing approval applies only to the specific Bot, single authorized project, action scope, and model you approved, so approving a shared specialist Bot on one project never grants automatic actions on another project.
 - **No silent trust transfer across models** — Switching a Bot to a different model automatically returns that scope to propose-first approval until you explicitly re-approve it.
-- **Instant fallback (planned)** — A severe rejection, post-merge revert, or policy violation immediately returns that scope to manual approval. An emergency stop for the whole Space pauses every standing approval instead. When you release the stop, you choose which approvals to restore.
+- **Instant fallback (planned)** — A severe rejection, post-merge revert, or policy violation immediately returns that scope to manual approval.
+- **Suspended by an emergency stop** — An [emergency stop](../cli/commands.md#emergency-stop) for the whole Space suspends every standing approval. When you release the stop, you choose which approvals to restore.
 
 ### When a Bot Wakes Up
 

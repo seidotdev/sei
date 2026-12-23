@@ -732,6 +732,11 @@ fn dispatch(tx: &Transaction<'_>, item: QueueItemId) -> Result<Option<(Delegated
         }
         Err(e) => return Err(e),
     };
+    // It goes on waiting until the stop is released.
+    match super::estop::refuse(tx, &agent.to_string()) {
+        Err(StoreError::CannotRun(_)) => return Ok(None),
+        stopped => stopped?,
+    }
     // Between two turns of a run the Session is only idle for a moment.
     if dispatch::unresolved(tx, &agent.to_string())? || super::runs::open(tx, agent)? {
         return Ok(None);

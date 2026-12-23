@@ -79,8 +79,8 @@ pub struct Given {
 
 /// The address in front of the daemon, open for as long as this process runs.
 pub struct Local {
-    port: u16,
-    leases: BTreeMap<String, Lease>,
+    pub(crate) port: u16,
+    pub(crate) leases: BTreeMap<String, Lease>,
 }
 
 impl Local {

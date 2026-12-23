@@ -605,6 +605,13 @@ impl Runtime {
         }
     }
 
+    /// Let what an earlier daemon suspended go on, now that the link proved whose it is.
+    pub(crate) async fn thaw(&self) {
+        if let Some(running) = &self.running {
+            let _ = sei_worker::process::suspend(running.pid, false).await;
+        }
+    }
+
     pub(crate) fn tmp(&self) -> Option<&Path> {
         self.running.as_ref().map(|r| r.tmp.as_path())
     }
@@ -629,10 +636,23 @@ impl Runtime {
             ..running.groups
         };
         let pid = running.pid;
-        let mut cancel = host.turn.cancel.subscribe();
+        let turn = host.turn.clone();
+        let mut cancel = turn.cancel.subscribe();
+        let mut hold = turn.hold.subscribe();
         let stuck = async {
             let _ = cancel.wait_for(|c| *c).await;
             tokio::time::sleep(STOP_GRACE).await;
+            if *hold.borrow() {
+                let still = sei_worker::process::suspend(pid, true).await;
+                turn.frozen.store(
+                    matches!(still, Ok(true)),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                let _ = hold.wait_for(|held| !*held).await;
+                turn.frozen
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                let _ = sei_worker::process::suspend(pid, false).await;
+            }
             // Without it the link ends, and so does the turn.
             kill(pid);
             std::future::pending::<()>().await;

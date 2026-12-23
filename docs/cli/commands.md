@@ -276,6 +276,24 @@ Only you can create a Bot, change it, resume it or answer its suggestions: an ag
 | `sei tasks complete <task-id>` | Accept what a Task delivered. A successful run alone does not do this. Its parts and what it depends on have to be completed first. Runs that waited for it go on by themselves |
 | `sei tasks cancel <task-id>` | Give a Task up with all of its open parts. Nothing new starts in them, and Sei stops the turns that run. Their history stays, and what waits in their Sessions is paused. A turn that has not ended after 30 seconds is listed as unconfirmed: its Task and what that is a part of stay open, and the command exits `1`. Run it again to go on. A Task that depends on one of them does not go on until you change the plan |
 
+## Emergency stop
+
+`sei estop` stops everything that agents do in this Space. The mark is saved first, so nothing new starts even if Sei is restarted or killed right after. Then each running turn is told to end. One that does not answer within a few seconds is suspended, not killed, so that you can look at it.
+
+| Command | What it does |
+|---|---|
+| `sei estop [space\|goal <goal-id>] [--json]` | Stop the whole Space, or one Goal and its Tasks. Each turn that was running is listed as stopped, suspended, not seen to stop, or with an unknown end. The command exits `1` unless all of them are known to have stopped. Asking again changes nothing |
+| `sei estop --status [--json]` | Show the stops in force, the turns and outside actions they found, and the permissions they suspended |
+| `sei estop [space\|goal <goal-id>] --release --at <time> [--restore <id>,<id>]` | End a stop, from a terminal. Give the time that `--status` shows, so that you release the stop you looked at and not a newer one |
+
+While a stop is in force:
+
+- **Nothing new starts:** no turn, no Task and no harness screen. Messages wait. `@sei` and the project coordinators may still answer you, but they start nothing.
+- **Nothing goes out:** pushes and other outside actions that were not sent yet are held. One that was already on its way is listed as `may have gone out`; Sei does not send it again.
+- **Standing permissions of Bots are suspended** by a stop of the whole Space. They stay suspended after it unless you name them in `--restore`.
+
+When you release a stop, nothing starts again by itself. A turn that was suspended is ended then, and its result is recorded as unknown. A stop does not reach plain terminals, services of a workspace, or what a command already did on another machine. Other Spaces are not affected.
+
 ## Triggers & Diagnostics
 
 | Command | Description |

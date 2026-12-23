@@ -1682,6 +1682,29 @@ mod handover {
         }
 
         #[test]
+        fn a_tool_cut_off_with_its_queued_turn_is_not_still_running() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, first) = open(&dir.path().join("space"));
+            end(&pool, &first, Outcome::Succeeded, "t1");
+            let input = QueueInput {
+                idempotency_key: "q".into(),
+                session_id: first.session_id,
+                content: "go on".into(),
+                pass_env: Vec::new(),
+                origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                attended: false,
+                steer: false,
+                turn: None,
+            };
+            let item = block_on(pool.enqueue(&input)).unwrap().queue_item_id;
+            let (turn, _) = block_on(pool.dispatch(item)).unwrap().unwrap();
+            say(&pool, &turn, vec![tool(&turn, &id(1), "a", false)]);
+            end(&pool, &turn, Outcome::Cancelled, "t1");
+            let made = fork(&pool, &turn, "k", end_of(&pool, &turn)).unwrap();
+            assert_eq!(made.open_tools, Vec::<String>::new());
+        }
+
+        #[test]
         fn a_rewind_across_a_run_a_task_or_a_reset_is_only_offered_as_a_fork() {
             let dir = tempfile::tempdir().unwrap();
             let (pool, first) = open(&dir.path().join("space"));

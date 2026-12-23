@@ -4572,6 +4572,9 @@ mod bots;
 #[path = "exec/budgets.rs"]
 mod budgets;
 
+#[path = "exec/estop.rs"]
+mod estop;
+
 #[path = "exec/proxy.rs"]
 mod proxy;
 

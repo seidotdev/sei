@@ -82,6 +82,8 @@ fn a_bot_has_no_files_answers_and_only_suggests_where_it_is_bound() {
         shown.contains(&project) && shown.contains("codex"),
         "{shown}"
     );
+    let why = bad(&["session", "send", &id, "hi", "--pass-env", "FAKE_CODEX"]);
+    assert!(why.contains("a Bot gets no environment"), "{why}");
     let waits = view()["proposals"].clone();
     let task = waits[0].as_str().unwrap().to_owned();
     assert_eq!(waits.as_array().unwrap().len(), 1);
@@ -125,6 +127,15 @@ fn a_bot_has_no_files_answers_and_only_suggests_where_it_is_bound() {
     }
     good(&["bot", "proposals", "withdraw", "reader", &task]);
     assert_eq!(view()["proposals"], json!([]));
+
+    // A value that a project may use is not written down, however the model came by it.
+    let hidden = log.display().to_string().replace('/', "\\u002f");
+    let task = json!({ "project": "demo", "title": "TITLE", "objective": "Say why." });
+    let task = task.to_string().replace("TITLE", &format!("Read {hidden}"));
+    let shown = say(&format!("In demo. fake:diary sei_propose_task {task}"));
+    assert!(shown.contains("suggested  Read [REDACTED]"), "{shown}");
+    let last = view()["proposals"][0].as_str().unwrap().to_owned();
+    good(&["bot", "proposals", "withdraw", "reader", &last]);
     bad(&["bot", "proposals", "approve", "reader", &task]);
 
     // What it may start by itself ends with the model it was given for.

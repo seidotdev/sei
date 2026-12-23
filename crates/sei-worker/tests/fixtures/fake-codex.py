@@ -358,6 +358,11 @@ for line in sys.stdin:
             continue
         send({"id": ident, "result": {}})
     elif method == "thread/start":
+        given = message["params"]
+        its_tools = {"sei_board", "sei_propose_task"} & {t["name"] for t in given.get("dynamicTools", [])}
+        others = (given.get("config") or {}).get("web_search") != "disabled" or given.get("environments") != []
+        if len(its_tools) != (2 if a_bot else 0) or a_bot and others:
+            sys.exit("a thread was offered the wrong tools")
         thread = "t%d" % (started() + 1)
         sent("start")
         if os.environ.get("FAKE_TURNS_LOG") and capable:

@@ -67,7 +67,7 @@ pub(super) fn record(
             OR (p.status='delivering' AND a.status='running' AND NOT ?5
                 AND NOT EXISTS (SELECT 1 FROM work_items w WHERE w.active_agent_id=a.id)
                 AND NOT EXISTS (SELECT 1 FROM timeline_events old WHERE old.physical_session_id=p.id)))
-          AND a.paused_at IS NULL AND s.space_generation=?4 AND s.estop_at IS NULL AND s.transfer_state='normal' AND q.status='pending' AND q.input_event_id IS NULL AND q.content IS NOT NULL
+          AND a.paused_at IS NULL AND s.space_generation=?4 AND (s.estop_at IS NULL OR a.bot_role IN ('space_coordinator','project_coordinator')) AND s.transfer_state='normal' AND q.status='pending' AND q.input_event_id IS NULL AND q.content IS NOT NULL
           AND length(CAST(q.content AS BLOB))<=?7 AND q.channel=?6 AND q.provider_switch_json IS NULL
           AND (q.model_config_json IS NULL OR ((a.kind='session' OR p.status='delivering') AND json_extract(q.model_config_json,'$.provider')=p.provider
             AND (json_extract(q.model_config_json,'$.model') IS NULL OR json_extract(q.model_config_json,'$.model')=p.model)))

@@ -1,0 +1,322 @@
+//! The emergency stop: one mark, on the Space or on a Goal, that every start asks for in its own
+//! transaction. What it found at work is read from the history, so a restart knows as much.
+use super::{
+    Result, StoreError, StorePool, effects,
+    project::NOW,
+    session::{OBSERVED, caller_key, prior_receipt, receipt},
+};
+use rusqlite::{Connection, OptionalExtension, Transaction};
+use sei_types::{
+    id::{AgentId, WorkItemId},
+    sanitize::canonical_content_sha256,
+    store::{
+        StopScope, StopStore, StopView, StoppedTurn, StoreCaller, StoreResult, SuspendedGrant,
+    },
+};
+use serde_json::json;
+
+const STOP: &str = "estop.trigger";
+const RELEASE: &str = "estop.release";
+pub(super) const WHY: &str = "an emergency stop is in force; see `sei estop --status`";
+/// The whole Space is stopped.
+pub(super) const SPACE: &str = "EXISTS(SELECT 1 FROM space_state WHERE estop_at IS NOT NULL)";
+/// The agent `a` works on a Task whose Goal is stopped.
+const OF_GOAL: &str = "EXISTS(SELECT 1 FROM work_items w LEFT JOIN work_items g ON g.id=w.goal_id
+    WHERE a.id IN (w.active_agent_id,w.bound_agent_id) AND (w.estop_at IS NOT NULL OR g.estop_at IS NOT NULL))";
+
+/// Refused if a stop keeps this agent from taking a turn. The coordinators may still answer when
+/// the Space is stopped: they only look things up, and a person needs somebody to ask.
+pub(super) fn refuse(db: &Connection, agent: &str) -> Result<()> {
+    let stopped = db
+        .prepare_cached(&format!(
+            "SELECT {SPACE} AND coalesce(a.bot_role,'specialist')='specialist' OR {OF_GOAL} FROM agents a WHERE a.id=?"
+        ))?
+        .query_row([agent], |r| r.get(0))
+        .optional()?;
+    allow(stopped.unwrap_or(false))
+}
+
+/// The same for a Session that is only about to be made.
+pub(super) fn refuse_new(db: &Connection, goal: Option<&str>) -> Result<()> {
+    allow(db.query_row(
+        &format!(
+            "SELECT {SPACE} OR EXISTS(SELECT 1 FROM work_items WHERE id=? AND estop_at IS NOT NULL)"
+        ),
+        [goal],
+        |r| r.get(0),
+    )?)
+}
+
+fn allow(stopped: bool) -> Result<()> {
+    match stopped {
+        true => Err(StoreError::CannotRun(WHY)),
+        false => Ok(()),
+    }
+}
+
+/// A stop holds back the action towards the outside `id`.
+pub(super) fn holds(db: &Connection, id: &str) -> Result<bool> {
+    Ok(db.query_row(
+        &format!(
+            "SELECT {SPACE} OR EXISTS(SELECT 1 FROM work_items w LEFT JOIN work_items g ON g.id=w.goal_id
+               WHERE w.id=e.work_item_id AND (w.estop_at IS NOT NULL OR g.estop_at IS NOT NULL))
+               OR EXISTS(SELECT 1 FROM agents a WHERE a.id=e.agent_id AND {OF_GOAL})
+             FROM effect_receipts e WHERE e.operation_id=?"
+        ),
+        [id],
+        |r| r.get(0),
+    )?)
+}
+
+fn marked(db: &Connection, scope: StopScope) -> Result<Option<String>> {
+    Ok(match scope {
+        StopScope::Space => db.query_row("SELECT estop_at FROM space_state", [], |r| r.get(0))?,
+        StopScope::Goal(id) => db
+            .query_row(
+                "SELECT estop_at FROM work_items WHERE id=? AND kind='goal'",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::CannotRun("there is no such Goal"))?,
+    })
+}
+
+fn mark(tx: &Transaction<'_>, scope: StopScope, to: &str) -> Result<()> {
+    match scope {
+        StopScope::Space => tx.execute(&format!("UPDATE space_state SET estop_at={to}"), [])?,
+        StopScope::Goal(id) => tx.execute(
+            &format!("UPDATE work_items SET estop_at={to},updated_at={NOW} WHERE id=?"),
+            [id.to_string()],
+        )?,
+    };
+    Ok(())
+}
+
+fn stop(tx: &Transaction<'_>, by: &StoreCaller, key: &str, scope: StopScope) -> Result<StopView> {
+    let caller = asked_by(tx, by, key)?;
+    let digest = canonical_content_sha256(&json!(scope))?;
+    let before = marked(tx, scope)?;
+    if let Some(at) = prior_receipt(tx, &caller, key, STOP, &digest)? {
+        let at: String = serde_json::from_str(&at)?;
+        if before.as_ref() != Some(&at) {
+            return Err(StoreError::CannotRun(
+                "that stop was released since; ask for a new one",
+            ));
+        }
+        return view(tx, scope, at);
+    }
+    // One that is in force already keeps its time.
+    mark(tx, scope, &format!("coalesce(estop_at,{NOW})"))?;
+    let at = marked(tx, scope)?.ok_or(StoreError::Reconcile)?;
+    if scope == StopScope::Space {
+        tx.execute(
+            "UPDATE standing_grants SET suspended_at=?1
+             WHERE revoked_at IS NULL AND suspended_at IS NULL AND julianday(expires_at)>julianday('now')",
+            [&at],
+        )?;
+    }
+    receipt(tx, &caller, key, STOP, &digest, &at)?;
+    view(tx, scope, at)
+}
+
+fn release(
+    tx: &Transaction<'_>,
+    by: &StoreCaller,
+    key: &str,
+    scope: StopScope,
+    seen: &str,
+    ids: &[String],
+) -> Result<()> {
+    let caller = asked_by(tx, by, key)?;
+    let digest = canonical_content_sha256(&json!({ "stop": scope, "at": seen, "restore": ids }))?;
+    if prior_receipt(tx, &caller, key, RELEASE, &digest)?.is_some() {
+        return Ok(());
+    }
+    // Somebody may have released it and stopped again, for a reason this caller has not seen.
+    if marked(tx, scope)?.as_deref() != Some(seen) {
+        return Err(StoreError::CannotRun(
+            "this is not the stop that is in force now; look at `sei estop --status` again",
+        ));
+    }
+    if scope != StopScope::Space && !ids.is_empty() {
+        return Err(StoreError::CannotRun(
+            "stopping a Goal suspends no permission",
+        ));
+    }
+    mark(tx, scope, "NULL")?;
+    for id in ids {
+        restore(tx, id, None)?;
+    }
+    receipt(tx, &caller, key, RELEASE, &digest, &())
+}
+
+/// Let one suspended permission hold again.
+pub(super) fn restore(tx: &Transaction<'_>, id: &str, bot: Option<&str>) -> Result<()> {
+    let restored = tx.execute(
+        &format!(
+            "UPDATE standing_grants AS g SET suspended_at=NULL WHERE id=?1 AND (?2 IS NULL OR bot_id=?2)
+               AND suspended_at IS NOT NULL AND revoked_at IS NULL AND julianday(expires_at)>julianday('now')
+               AND NOT EXISTS(SELECT 1 FROM paired_devices d WHERE d.id=g.granted_by_device AND d.revoked_at IS NOT NULL)
+               AND NOT {SPACE}"
+        ),
+        (id, bot),
+    )?;
+    match restored {
+        1 => Ok(()),
+        _ => Err(StoreError::CannotRun(
+            "only a suspended permission that was not withdrawn and has not run out can hold again, and only when nothing is stopped",
+        )),
+    }
+}
+
+fn asked_by(tx: &Transaction<'_>, by: &StoreCaller, key: &str) -> Result<String> {
+    if key.trim().is_empty() {
+        return Err(StoreError::InvalidEvent);
+    }
+    caller_key(tx, by)
+}
+
+fn view(db: &Connection, scope: StopScope, at: String) -> Result<StopView> {
+    let goal = match scope {
+        StopScope::Space => None,
+        StopScope::Goal(id) => Some(id.to_string()),
+    };
+    let of = (&at, &goal);
+    let turns = db
+        .prepare(
+            &format!("SELECT a.id,p.id,a.title,p.status,(SELECT {OBSERVED}->>'$.outcome' FROM timeline_events e
+                 WHERE e.physical_session_id=p.id AND e.kind='execution.observed' AND e.codec=0 AND {OBSERVED}->>'$.scope'='turn'
+                   AND {OBSERVED}->>'$.capture.source'='host' ORDER BY e.seq DESC LIMIT 1)
+             FROM physical_sessions p JOIN agents a ON a.id=p.agent_id
+             WHERE julianday(p.created_at)<=julianday(?1)
+               AND (p.status='delivering' OR EXISTS(SELECT 1 FROM timeline_events e WHERE e.physical_session_id=p.id
+                 AND e.kind='execution.observed' AND e.codec=0 AND {OBSERVED}->>'$.scope'='turn'
+                 AND {OBSERVED}->>'$.capture.source'='host' AND {OBSERVED}->>'$.outcome' IS NOT NULL
+                 AND julianday(e.occurred_at)>=julianday(?1)))
+               AND (?2 IS NULL OR EXISTS(SELECT 1 FROM work_items w WHERE w.goal_id=?2 AND a.id IN (w.active_agent_id,w.bound_agent_id)))
+             ORDER BY p.created_at,p.id"),
+        )?
+        .query_map(of, |r| {
+            let (status, outcome): (String, Option<String>) = (r.get(3)?, r.get(4)?);
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?, status, outcome))
+        })?
+        .map(|row| {
+            let (session, turn, title, status, outcome) = row?;
+            let state = match (status.as_str(), outcome.as_deref()) {
+                ("delivering", _) => "stopping",
+                // A lost process may well have gone on.
+                (_, None | Some("unknown")) => "unknown",
+                _ => "stopped",
+            };
+            Ok(StoppedTurn {
+                session_id: session.parse().map_err(|_| StoreError::Reconcile)?,
+                turn: turn.parse().map_err(|_| StoreError::Reconcile)?,
+                title,
+                state: state.into(),
+            })
+        })
+        .collect::<Result<_>>()?;
+    let outside = db
+        .prepare(&format!(
+            "SELECT {} FROM effect_receipts e WHERE (state IN ('pending','sending','unknown') OR julianday(updated_at)>=julianday(?1))
+               AND (?2 IS NULL OR EXISTS(SELECT 1 FROM work_items w WHERE w.goal_id=?2 AND (w.id=e.work_item_id OR w.bound_agent_id=e.agent_id)))
+             ORDER BY rowid",
+            effects::OF
+        ))?
+        .query_map(of, effects::view)?
+        .collect::<rusqlite::Result<_>>()?;
+    type Grant = (String, String, Option<String>, String, String, String);
+    let grants: Vec<Grant> = match scope {
+        StopScope::Goal(_) => Vec::new(),
+        StopScope::Space => db
+            .prepare(
+                "SELECT id,bot_id,project_id,grant_kind,scope,expires_at FROM standing_grants
+                 WHERE suspended_at IS NOT NULL AND revoked_at IS NULL AND julianday(expires_at)>julianday('now') ORDER BY rowid",
+            )?
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?,
+    };
+    let suspended = (grants.into_iter())
+        .map(|(id, bot, project, kind, allows, expires_at)| {
+            Ok(SuspendedGrant {
+                id,
+                bot_id: bot.parse::<AgentId>().map_err(|_| StoreError::Reconcile)?,
+                project_id: (project.map(|id| id.parse()).transpose())
+                    .map_err(|_| StoreError::Reconcile)?,
+                kind,
+                allows,
+                expires_at,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(StopView {
+        scope,
+        at,
+        turns,
+        outside,
+        suspended,
+    })
+}
+
+fn stops(db: &Connection) -> Result<Vec<StopView>> {
+    let mut all = Vec::new();
+    if let Some(at) = marked(db, StopScope::Space)? {
+        all.push(view(db, StopScope::Space, at)?);
+    }
+    let goals: Vec<(String, String)> = db
+        .prepare("SELECT id,estop_at FROM work_items WHERE kind='goal' AND estop_at IS NOT NULL ORDER BY estop_at,id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, at) in goals {
+        let id: WorkItemId = id.parse().map_err(|_| StoreError::Reconcile)?;
+        all.push(view(db, StopScope::Goal(id), at)?);
+    }
+    Ok(all)
+}
+
+impl StopStore for StorePool {
+    async fn stop(
+        &self,
+        caller: &StoreCaller,
+        key: &str,
+        scope: StopScope,
+    ) -> StoreResult<StopView> {
+        let (caller, key) = (caller.clone(), key.to_owned());
+        self.queued(move |tx| stop(tx, &caller, &key, scope)).await
+    }
+
+    async fn release(
+        &self,
+        caller: &StoreCaller,
+        key: &str,
+        scope: StopScope,
+        at: &str,
+        restore: &[String],
+    ) -> StoreResult<()> {
+        let (caller, key, at) = (caller.clone(), key.to_owned(), at.to_owned());
+        let restore = restore.to_vec();
+        self.queued(move |tx| release(tx, &caller, &key, scope, &at, &restore))
+            .await
+    }
+
+    async fn stopped(&self, agent: AgentId) -> StoreResult<bool> {
+        let pool = self.clone();
+        let refused = move |db: &Connection| match refuse(db, &agent.to_string()) {
+            Err(StoreError::CannotRun(_)) => Ok(true),
+            other => other.map(|()| false),
+        };
+        blocking::unblock(move || pool.read(refused))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn stops(&self) -> StoreResult<Vec<StopView>> {
+        let pool = self.clone();
+        blocking::unblock(move || pool.read(stops))
+            .await
+            .map_err(Into::into)
+    }
+}

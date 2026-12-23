@@ -1,7 +1,7 @@
 //! Bots: who they are, where they may work, and the Tasks they suggest. A Bot starts nothing by
 //! itself unless rules that the model has no say in allow exactly that.
 use super::{
-    Result, StoreError, StorePool, graph, handoff,
+    Result, StoreError, StorePool, estop, graph, handoff,
     project::{NOW, new_id, root_segment},
     session,
 };
@@ -316,6 +316,7 @@ fn change(
             max_open,
             days,
         } => {
+            estop::refuse_new(tx, None)?;
             let project = project_id.to_string();
             if !allows(tx, &id, &project)? {
                 return Err(StoreError::CannotRun(
@@ -345,6 +346,7 @@ fn change(
         BotChange::ProposeFirst { project_id } => {
             revoke(tx, &id, &project_id.to_string(), "withdrawn")?;
         }
+        BotChange::Restore { grant_id } => estop::restore(tx, grant_id, Some(&id))?,
         BotChange::Pause => {
             tx.execute(
                 &format!("UPDATE agents SET paused_at=coalesce(paused_at,{NOW}),updated_at={NOW} WHERE id=?"),
@@ -412,6 +414,8 @@ fn propose(
         )
         .optional()?
         .ok_or(StoreError::Fenced)?;
+    // Somebody who stopped everything did not ask for more.
+    estop::refuse_new(tx, None)?;
     let long = |text: &Option<String>| text.as_ref().is_some_and(|text| text.len() > TEXT);
     let title = asked.title.trim();
     if key.trim().is_empty()
@@ -472,6 +476,7 @@ fn direct(tx: &Transaction<'_>, turn: &str, named: &[ProjectId]) -> Result<Optio
            JOIN physical_sessions p ON p.id=w.proposed_in AND p.agent_id=a.id AND p.status='closed'
            WHERE w.id=? AND w.plan_status='draft' AND w.lifecycle='open' AND w.cancel_at IS NULL
              AND w.parent_id IS NULL AND w.goal_id IS NULL AND a.paused_at IS NULL
+             AND NOT EXISTS(SELECT 1 FROM space_state WHERE estop_at IS NOT NULL)
              AND NOT EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)
              AND NOT EXISTS(SELECT 1 FROM work_item_edges e WHERE e.task_id=w.id)
              -- Somebody said no to the same before.

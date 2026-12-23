@@ -163,6 +163,12 @@ async fn push(
     // What becomes of it is stored even if whoever pushes is gone.
     let sending = tokio::spawn(async move {
         let mut done = effects::carry_out(&host.shared.store, &host, &intent).await?;
+        if done.state == "pending" {
+            // An emergency stop came in between, and what was to be pushed is kept nowhere.
+            let why = "an emergency stop came before it was sent; push again after the release";
+            let store = &host.shared.store;
+            done = store.withdraw_effect(&done.operation_id, why).await?;
+        }
         for wait in AGAIN {
             if done.state != "unknown" {
                 break;

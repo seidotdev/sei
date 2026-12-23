@@ -1,7 +1,7 @@
 //! Actions towards the outside. Each is stored before it is sent, and sent by whoever claimed it,
 //! once. What a crash leaves open is settled by what the other side knows, never by sending.
 use super::{
-    Result, StoreError, StorePool,
+    Result, StoreError, StorePool, estop,
     project::{self, NOW},
     runs,
 };
@@ -22,11 +22,11 @@ pub(super) const UNSETTLED: &str = "EXISTS(SELECT 1 FROM effect_receipts f WHERE
 pub(super) const UNSETTLED_WHY: &str = "it is not known yet what an action towards the outside did";
 /// The `grant_ref` of what the project's own list allows.
 const PROJECT: &str = "project";
-const OF: &str = "operation_id,action,destination,state,external_ref,last_error";
+pub(super) const OF: &str = "operation_id,action,destination,state,external_ref,last_error";
 /// The run `s` is a step of has done something nobody knows the result of yet.
 pub(super) const OPEN: &str = "EXISTS(SELECT 1 FROM effect_receipts f WHERE f.agent_id=s.agent_id AND f.run_id=s.run_id AND f.state IN ('pending','sending','unknown'))";
 
-fn view(r: &Row<'_>) -> rusqlite::Result<EffectView> {
+pub(super) fn view(r: &Row<'_>) -> rusqlite::Result<EffectView> {
     Ok(EffectView {
         operation_id: r.get(0)?,
         action: r.get(1)?,
@@ -81,6 +81,9 @@ fn allowed(tx: &Transaction<'_>, id: &str) -> Result<()> {
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    if estop::holds(tx, id)? {
+        return Err(StoreError::CannotRun(estop::WHY));
+    }
     if !run_open {
         return Err(StoreError::CannotRun("the run it belongs to has ended"));
     }
@@ -225,6 +228,10 @@ fn claim(tx: &Transaction<'_>, id: &str) -> Result<EffectClaim> {
             _ => EffectClaim::Taken(now.state),
         });
     }
+    // Held, not withdrawn: once the stop is released it is judged again.
+    if estop::holds(tx, id)? {
+        return Ok(EffectClaim::Taken(now.state));
+    }
     match allowed(tx, id) {
         Ok(()) => {}
         Err(StoreError::CannotRun(why)) => {
@@ -309,6 +316,17 @@ impl EffectStore for StorePool {
     async fn claim_effect(&self, operation_id: &str) -> StoreResult<EffectClaim> {
         let id = operation_id.to_owned();
         self.queued(move |tx| claim(tx, &id)).await
+    }
+
+    async fn withdraw_effect(&self, operation_id: &str, why: &str) -> StoreResult<EffectView> {
+        let (id, why) = (operation_id.to_owned(), why.to_owned());
+        self.queued(move |tx| {
+            if at(tx, &id)?.state == "pending" {
+                put(tx, &id, "withdrawn", None, Some(&why))?;
+            }
+            at(tx, &id)
+        })
+        .await
     }
 
     async fn settle_effect(&self, operation_id: &str, fact: EffectFact) -> StoreResult<EffectView> {

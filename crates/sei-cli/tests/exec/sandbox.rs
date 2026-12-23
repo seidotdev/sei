@@ -378,6 +378,8 @@ fn sandbox_lets_pi_and_opencode_use_their_own_tools_unattended() {
     let (dir, project, _log, service, _up) = ready();
     let home = dir.path();
     let at = sandbox(home, &project);
+    let plain = done(home, &["workspace", "new", &project])["workspace"]["workspace_id"].clone();
+    let plain = plain.as_str().unwrap();
     let ask = json!({ "at": "llm", "path": "/responses", "model": "m1" });
     // With what the user shares, which it cannot change.
     let shared = home.join("shared").display().to_string();
@@ -388,8 +390,10 @@ fn sandbox_lets_pi_and_opencode_use_their_own_tools_unattended() {
             refused(home, &args)
         };
         let before = sei(home, "hang", &["agents"]).stdout;
-        let said = refuse(&["--project", &project, "--model", "m1"]);
-        assert!(said.contains("sandbox"), "{said}");
+        for place in [["--project", &project], ["--workspace", plain]] {
+            let said = refuse(&[&place[..], &["--model", "m1"]].concat());
+            assert!(said.contains("sandbox"), "{said}");
+        }
         assert_eq!(
             sei(home, "hang", &["agents"]).stdout,
             before,
@@ -450,6 +454,9 @@ fn sandbox_lets_pi_and_opencode_use_their_own_tools_unattended() {
     ];
     let said = refused(home, &[&pi[..], &["fake:web []"]].concat());
     assert!(said.contains("other tools"), "{said}");
+    // Sei does not write files for a Pi that has tools of its own.
+    refused(home, &[&pi[..6], &["m1", "fake:forged"]].concat());
+    assert!(!at.1.join("once.txt").exists());
 
     // Every request for the model counts, whatever it says about them itself.
     for (requests, status) in [(40, "completed"), (41, "failed")] {

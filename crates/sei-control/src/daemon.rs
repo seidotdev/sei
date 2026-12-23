@@ -33,6 +33,7 @@ use tokio::{
 
 mod bots;
 mod branch;
+mod estop;
 mod native;
 mod network;
 pub(crate) mod proxy;
@@ -239,7 +240,9 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         }
         "device.list" | "device.revoke" => (AccessManage, About::Space),
         "session.list" => (WorkspaceRead, About::Each),
-        "bot.list" => (WorkspaceRead, About::Space),
+        "bot.list" | "estop.status" => (WorkspaceRead, About::Space),
+        "estop.trigger" => (WorkspaceWrite, About::Space),
+        "estop.release" => (AccessManage, About::Space),
         "session.attach" | "agent.get" | "agent.queue_list" | "usage.get" => {
             (WorkspaceRead, About::Session("target"))
         }
@@ -275,6 +278,7 @@ fn harmless(method: &str) -> bool {
             | "device.revoke"
             | "session.list"
             | "bot.list"
+            | "estop.status"
             | "agent.queue_list"
             | "usage.get"
             | "diary.search"
@@ -662,13 +666,16 @@ pub async fn run(
     if let Err(e) = shared.workspaces.quarantine_orphans().await {
         eprintln!("sei: leftover worktrees were not listed: {}", e.message);
     }
+    let held = estop::at_work(&shared).await.map_err(DaemonError::Init)?;
     for (loaded, kept) in joined {
-        adopt(&shared, loaded, kept)
+        let held = held.contains(&loaded.runtime.session.session_id);
+        adopt(&shared, loaded, kept, held)
             .await
             .map_err(DaemonError::Init)?;
     }
     if shared.held.is_none() {
         (shared.workspaces.terminals.adopt().await).map_err(DaemonError::Init)?;
+        estop::enforce(&shared).await.map_err(DaemonError::Init)?;
     }
     let mut terminals = shared.workspaces.terminals.count.subscribe();
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -727,6 +734,9 @@ pub async fn run(
             // A queued input may just have started another one.
             for turn in shared.live.lock().unwrap().values() {
                 let _ = turn.cancel.send(!leaving || *turn.cancel.borrow());
+                if !leaving {
+                    turn.hold.send_replace(false);
+                }
             }
             let mut turns = std::mem::take(&mut *shared.turns.lock().unwrap());
             if turns.is_empty() {
@@ -796,7 +806,13 @@ struct Kept {
 const RETURN: Duration = Duration::from_secs(10);
 
 /// Go on with what a Worker from an earlier daemon does.
-async fn adopt(shared: &Arc<Shared>, loaded: Loaded, kept: Kept) -> Result<(), SeiError> {
+/// One that an emergency stop still holds stays suspended.
+async fn adopt(
+    shared: &Arc<Shared>,
+    loaded: Loaded,
+    kept: Kept,
+    held: bool,
+) -> Result<(), SeiError> {
     use sei_store::QueueStore;
     let session = loaded.runtime.session.clone();
     let id = session.session_id;
@@ -813,6 +829,10 @@ async fn adopt(shared: &Arc<Shared>, loaded: Loaded, kept: Kept) -> Result<(), S
         return Ok(());
     }
     let turn = crate::live::Turn::new(id, kept.request, kept.foreground);
+    match held {
+        true => estop::hold(&turn),
+        false => loaded.runtime.thaw().await,
+    }
     if let Ok(tools) = serde_json::from_value(loaded.runtime.tools.clone()) {
         *turn.tools.lock().unwrap() = tools;
     }
@@ -2153,6 +2173,9 @@ async fn handle(
         "bot.create" => bots::create(shared, params, key).await,
         "bot.list" => bots::list(shared, params).await,
         "bot.change" => bots::change(shared, params, key).await,
+        "estop.trigger" => estop::trigger(shared, params, key).await,
+        "estop.release" => estop::release(shared, params, key).await,
+        "estop.status" => estop::status(shared).await,
         "work_item.create" => tasks::create(shared, params, key).await,
         "work_item.board" => tasks::board(shared, params).await,
         "work_item.goals" => tasks::goals(shared).await,

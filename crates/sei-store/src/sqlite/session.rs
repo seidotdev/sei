@@ -1,6 +1,6 @@
 //! Sessions a project's coordinator delegates a turn to.
 use super::{
-    Result, StoreError, StorePool, authorization, duties, group_commit, handoff,
+    Result, StoreError, StorePool, authorization, duties, estop, group_commit, handoff,
     project::{NOW, new_id},
     seal, steps,
 };
@@ -199,6 +199,7 @@ pub(super) fn create(
     goal: Option<&str>,
     lead: Option<&str>,
 ) -> Result<DelegatedSession> {
+    estop::refuse_new(tx, goal)?;
     // The workspace must be live and its project active. The Bot in charge of the Task delegates,
     // and else the project's coordinator.
     let (project, coordinator, host): (String, String, Option<String>) = tx
@@ -355,6 +356,7 @@ pub(super) fn reopen(
     choice: Option<&Choice>,
     rebuild: Option<bool>,
 ) -> Result<DelegatedSession> {
+    estop::refuse(tx, &session.to_string())?;
     let choice = match choice {
         Some(choice) => choice.clone(),
         None => handoff::choice(tx, &session.to_string())?,
@@ -509,6 +511,9 @@ pub(super) fn progress(
         last_at,
     }))
 }
+
+/// What was observed, in the event `e`. The queue wraps the end of the turns that it started.
+pub(super) const OBSERVED: &str = "coalesce(e.payload_json->'$.observation',e.payload_json)";
 
 fn list(db: &rusqlite::Connection, kind: &str) -> Result<Vec<SessionSummary>> {
     let mut query = db.prepare(

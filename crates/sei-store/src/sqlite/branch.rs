@@ -149,14 +149,15 @@ fn locate(tx: &Transaction<'_>, agent: AgentId, point: CutPoint) -> Result<Place
 
 /// Tool calls that had started at the cut without a result there, in the turn it cuts through.
 fn open_tools(tx: &Transaction<'_>, place: &Place) -> Result<Vec<String>> {
+    const OBSERVED: &str = session::OBSERVED;
     type Row = (String, Option<String>, Option<String>, Option<String>);
     let mut query = tx.prepare(&format!(
         "SELECT e.kind,e.physical_session_id,json_extract(e.payload_json,'$.tool_call_id'),
            CASE WHEN e.kind='tool.call' THEN e.payload_json END
          {KEPT} AND e.codec=0 AND (e.kind IN ('tool.call','tool.result')
            OR (e.kind='execution.observed' AND e.actor_kind='system' AND e.subagent_key IS NULL
-             AND json_extract(e.payload_json,'$.scope')='turn'
-             AND json_extract(e.payload_json,'$.phase') IN ('settled','observation_lost','reconciled')))
+             AND {OBSERVED}->>'$.scope'='turn'
+             AND {OBSERVED}->>'$.phase' IN ('settled','observation_lost','reconciled')))
          ORDER BY e.seq"
     ))?;
     let rows = query.query_map((place.segment, place.stream_seq), |r| {

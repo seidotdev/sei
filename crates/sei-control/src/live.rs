@@ -59,6 +59,11 @@ pub(crate) struct Turn {
     /// Tool calls that run now, as the Worker last reported them.
     pub tools: Mutex<Vec<sei_types::store::ToolProgress>>,
     pub cancel: watch::Sender<bool>,
+    /// Set by an emergency stop: if the Worker does not answer the cancel, what it started is
+    /// suspended and kept for a person to look at, instead of killed.
+    pub hold: watch::Sender<bool>,
+    /// All that the Worker started was seen to stand still.
+    pub frozen: std::sync::atomic::AtomicBool,
     /// Told when guidance was queued for this turn.
     pub steer: Notify,
     /// The turn's result once it is settled.
@@ -78,6 +83,8 @@ impl Turn {
             blocks: Mutex::default(),
             tools: Mutex::default(),
             cancel: watch::channel(false).0,
+            hold: watch::channel(false).0,
+            frozen: Default::default(),
             steer: Notify::new(),
             done: watch::channel(None).0,
         })

@@ -1,5 +1,6 @@
 //! The `sei` command.
 mod bot;
+mod estop;
 mod purge;
 mod remote;
 mod request;
@@ -68,6 +69,8 @@ enum Command_ {
         #[command(subcommand)]
         action: bot::Bot,
     },
+    /// Stop everything at once. Nothing new starts until a person releases it.
+    Estop(estop::Estop),
     /// Create, settle and archive workspaces.
     Workspace {
         #[command(subcommand)]
@@ -825,6 +828,7 @@ fn main() -> ExitCode {
                 return request::run(&home, request).await;
             }
             Command_::Bot { action } => return bot::run(&home, action).await,
+            Command_::Estop(asked) => return estop::run(&home, asked).await,
             Command_::Terminal { action } => return terminal::run(&home, action).await,
             Command_::PtyHost {
                 surface,

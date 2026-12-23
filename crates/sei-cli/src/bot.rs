@@ -92,6 +92,11 @@ pub enum Policy {
     Get {
         bot: String,
     },
+    /// Let a permission that an emergency stop suspended hold again.
+    Restore {
+        bot: String,
+        permission: String,
+    },
     /// Let it start single Tasks of one project, or have it ask again.
     Set {
         bot: String,
@@ -237,6 +242,11 @@ pub async fn run(home: &Path, action: Bot) -> Done {
         Bot::Proposals { action } => return answer(home, action).await,
         Bot::Policy { action } => match action {
             Policy::Get { bot } => dispatch(&find(home, &bot).await?),
+            Policy::Restore { bot, permission } => {
+                by_a_person().map_err(fail)?;
+                let params = json!({ "change": "restore", "grant_id": permission });
+                dispatch(&change(home, &bot, params).await?);
+            }
             Policy::Set {
                 bot,
                 project,
@@ -403,6 +413,10 @@ fn dispatch(bot: &Value) {
     if all(&bot["projects"]).next().is_none() {
         println!("  no projects: it only answers");
     }
+    let suspended = |project: &Value| {
+        let of = |g: &&Value| g["project_id"] == *project && g["revoked_reason"] == "suspended";
+        (all(&bot["dispatch"]).find(of)).map(|g| text(g, "id").to_owned())
+    };
     for project in all(&bot["projects"]) {
         let grant = all(&bot["dispatch"])
             .find(|g| g["project_id"] == *project && g["revoked_reason"].is_null());
@@ -413,7 +427,10 @@ fn dispatch(bot: &Value) {
                 grant["max_open"],
                 text(grant, "expires_at")
             ),
-            None => "asks first".into(),
+            None => match suspended(project) {
+                Some(id) => format!("asks first; an emergency stop suspended {id}"),
+                None => "asks first".into(),
+            },
         };
         println!("  {}  {may}", project.as_str().unwrap_or_default());
     }

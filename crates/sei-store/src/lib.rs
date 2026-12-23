@@ -3,5 +3,5 @@ pub mod sqlite;
 pub use sei_types::store::{
     BlobStore, BotStore, BranchStore, CheckpointStore, ControlStore, DeviceStore, DutyStore,
     EffectStore, MirrorStore, NativeStore, ProjectStore, PurgeStore, QueueStore, SearchIndex,
-    SessionStore, TaskStore, TimelineStore, WorkspaceStore,
+    SessionStore, StopStore, TaskStore, TimelineStore, WorkspaceStore,
 };

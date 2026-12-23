@@ -339,3 +339,22 @@ async fn an_engine_that_says_nothing_for_too_long_is_stopped() {
         runtime.stop().await;
     }
 }
+
+#[tokio::test]
+async fn a_model_to_ask_does_not_replace_the_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut spec, _outs) = spec(dir.path(), "", "hi");
+    spec.program = "/bin/echo".into();
+    spec.model = Some("m1".into());
+    let lease = crate::proxy::Lease {
+        class: crate::proxy::Class::Llm,
+        token: "t".into(),
+        host: None,
+        api: Some(sei_types::policy::ModelApi::Responses),
+    };
+    let leases = [("work".into(), lease)].into();
+    spec.proxy = Some(std::sync::Arc::new(crate::proxy::Local { port: 1, leases }));
+    assert!(model_name(&spec).is_some());
+    let refused = arguments(&spec).err().unwrap().to_string();
+    assert!(refused.contains("only in a sandbox"), "{refused}");
+}

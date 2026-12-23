@@ -2032,6 +2032,8 @@ pub trait EffectStore {
     async fn intend(&self, intent: &EffectIntent) -> StoreResult<EffectView>;
     /// Check once more that it is allowed, and take the only right to send it.
     async fn claim_effect(&self, operation_id: &str) -> StoreResult<EffectClaim>;
+    /// It will not be sent any more. Only one that nobody has claimed can be withdrawn.
+    async fn withdraw_effect(&self, operation_id: &str, why: &str) -> StoreResult<EffectView>;
     /// Returns where it stands afterwards. That it arrived is final, however late it is known.
     async fn settle_effect(&self, operation_id: &str, fact: EffectFact) -> StoreResult<EffectView>;
     /// After a restart: what an earlier process may have sent is unknown now. Returns all that
@@ -2129,6 +2131,10 @@ pub enum BotChange {
     ProposeFirst {
         project_id: crate::id::ProjectId,
     },
+    /// A permission that an emergency stop suspended holds again.
+    Restore {
+        grant_id: String,
+    },
     Pause,
     Resume,
 }
@@ -2168,6 +2174,73 @@ pub struct Proposal {
     pub title: String,
     pub objective: Option<String>,
     pub done_when: Option<String>,
+}
+
+/// How far an emergency stop reaches.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "scope", content = "goal_id")]
+pub enum StopScope {
+    Space,
+    Goal(crate::id::WorkItemId),
+}
+
+/// A turn that was at work when an emergency stop was set.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StoppedTurn {
+    pub session_id: AgentId,
+    pub turn: PhysicalSessionId,
+    pub title: String,
+    /// `stopped` once its own process said how it ended, `unknown` if nobody saw that, and
+    /// `stopping` until then.
+    pub state: String,
+}
+
+/// A permission that an emergency stop suspended.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SuspendedGrant {
+    pub id: String,
+    pub bot_id: AgentId,
+    pub project_id: Option<crate::id::ProjectId>,
+    pub kind: String,
+    /// What it allows: a kind of Task, or an action.
+    pub allows: String,
+    pub expires_at: String,
+}
+
+/// An emergency stop that is in force, and what is known of the work it found.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StopView {
+    #[serde(flatten)]
+    pub scope: StopScope,
+    pub at: String,
+    pub turns: Vec<StoppedTurn>,
+    /// Actions towards the outside that were open then or since. `pending` ones are held.
+    pub outside: Vec<EffectView>,
+    /// Only a stop of the whole Space suspends any. None comes back unless it is named.
+    pub suspended: Vec<SuspendedGrant>,
+}
+
+/// The emergency stop. It is stored before anybody is told that it holds.
+pub trait StopStore {
+    async fn stop(
+        &self,
+        caller: &StoreCaller,
+        key: &str,
+        scope: StopScope,
+    ) -> StoreResult<StopView>;
+    /// End the stop that was set `at` this time, and let the named permissions hold again.
+    async fn release(
+        &self,
+        caller: &StoreCaller,
+        key: &str,
+        scope: StopScope,
+        at: &str,
+        restore: &[String],
+    ) -> StoreResult<()>;
+    /// Whether a stop keeps this Session or Bot from taking a turn.
+    async fn stopped(&self, agent: AgentId) -> StoreResult<bool>;
+    /// Every stop in force, that of the Space first.
+    async fn stops(&self) -> StoreResult<Vec<StopView>>;
 }
 
 /// What the host decided about the proposals of a turn that ended.
