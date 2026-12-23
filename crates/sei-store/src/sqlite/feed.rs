@@ -4,6 +4,7 @@ use super::{
     Result, StoreError, StorePool, authorization, bots, channels, deliveries, dispatch, estop,
     gates, graph,
     project::{NOW, new_id},
+    race,
     session::{self, OBSERVED},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
@@ -154,6 +155,8 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         holds_up: bool,
         /// The name that the program gave which asked for it.
         program: Option<String>,
+        /// Whom a Bot wants to give it to at the same time.
+        race: Option<Value>,
     }
     // A Task that somebody took over, or that waits for an answer, asks for nothing else.
     let rows: Vec<Row> = db
@@ -163,7 +166,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                (SELECT s.result_json->>'$.reason' FROM run_steps s WHERE s.run_id=r.id ORDER BY s.rowid DESC LIMIT 1),
                EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id) AS split,
                CASE WHEN {missed} THEN w.trigger_config_json->>'$.missed.why' END,{goes_on},{holds_up},
-               iif({submitted},substr(w.event_match_key,5),NULL)
+               iif({submitted},substr(w.event_match_key,5),NULL),w.plan_artifact_json->'$.asked'
              FROM work_items w LEFT JOIN runs r ON r.id=
                (SELECT id FROM runs l WHERE l.task_id=w.id ORDER BY l.admitted_at DESC,l.id DESC LIMIT 1)
              WHERE w.kind='task' AND w.execution_mode<>'wake_bot' AND (
@@ -172,7 +175,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                  (w.plan_status='draft' AND (w.proposed_in IS NOT NULL OR w.origin_role='unknown' OR {from} OR {submitted}
                    OR {holds_up})
                    AND NOT EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND g.lifecycle<>'open'))
-                 OR (w.plan_status='ready'
+                 OR (w.plan_status='ready' AND NOT {race} AND NOT {unpicked}
                    AND NOT EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.work_item_id=w.id)
                    AND NOT {held}
                    AND CASE WHEN EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)
@@ -185,6 +188,8 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             from = channels::FROM,
             submitted = super::runs::SUBMITTED,
             undone = graph::UNDONE.replace("w.", "w2."),
+            race = race::IS.0,
+            unpicked = race::UNPICKED.0,
         ))?
         .query_map([], |r| {
             Ok(Row {
@@ -206,6 +211,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 goes_on: r.get(15)?,
                 holds_up: r.get(16)?,
                 program: r.get(17)?,
+                race: r.get::<_, Option<String>>(18)?.and_then(|race| serde_json::from_str(&race).ok()),
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -246,7 +252,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             lead: row.lead,
             options,
             details: json!({ "objective": row.objective, "done_when": row.done_when,
-                "program": row.program, "run_id": row.run, "outcome": row.outcome, "reason": row.missed.or(row.reason) }),
+                "program": row.program, "race": row.race, "run_id": row.run, "outcome": row.outcome, "reason": row.missed.or(row.reason) }),
             blocks,
             created_at: row.updated_at,
         })?);
@@ -398,6 +404,7 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     for card in (channels::undelivered(db)?.into_iter()).chain(deliveries::cards(db)?) {
         all.push(versioned(card)?);
     }
+    all.extend(race::cards(db)?);
     all.sort_by(|a, b| {
         let first = |c: &FeedCard| (!c.needs_you, -c.blocks);
         (first(a), &a.created_at, &a.card_id).cmp(&(first(b), &b.created_at, &b.card_id))

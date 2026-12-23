@@ -65,23 +65,38 @@ impl Gate {
                 .ok_or_else(|| invalid("verify must be a command".into()))?
                 .to_owned(),
         };
-        let shown = redactor.all(&command).text;
         let root = PathBuf::from(root);
         let check = tokio::task::spawn_blocking(move || freeze(&command, TIME_LIMIT, &root))
             .await
             .map_err(|e| invalid(e.to_string()))?
             .map_err(|e| invalid(format!("the check cannot be frozen: {e}")))?;
+        Ok(Some(Self::frozen(check, limit, redactor)))
+    }
+
+    /// The check of a race, which was frozen where all of its candidates started. However often
+    /// one goes on, its own changes never become a part of that.
+    pub(crate) fn of_race(check: Value, limit: u64, redactor: &Arc<Redactor>) -> Option<Self> {
+        let check: Check = serde_json::from_value(check).ok()?;
+        Some(Self::frozen(check, limit, redactor))
+    }
+
+    fn frozen(check: Check, limit: u64, redactor: &Arc<Redactor>) -> Self {
         let digest = Sha256::digest(serde_json::to_vec(&check).unwrap_or_default());
-        Ok(Some(Self {
+        Self {
+            shown: redactor.all(&check.command).text,
             check,
             id: digest.iter().map(|b| format!("{b:02x}")).collect(),
-            shown,
             limit,
             redactor: redactor.clone(),
             start: None,
             runs: Vec::new(),
             last: None,
-        }))
+        }
+    }
+
+    /// Whatever the check says, there is no other repair.
+    pub(crate) fn no_repair(&mut self) {
+        self.limit = self.runs.len().saturating_sub(1) as u64;
     }
 
     /// What the idempotency key stands for besides the prompt.

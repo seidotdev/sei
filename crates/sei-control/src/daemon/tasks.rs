@@ -184,7 +184,7 @@ pub(super) async fn change(
 }
 
 /// Stop what still runs of a Task that is being cancelled. Returns the turns not seen to end.
-async fn stop(shared: &Shared, id: WorkItemId) -> Result<Vec<Value>, SeiError> {
+pub(super) async fn stop(shared: &Shared, id: WorkItemId) -> Result<Vec<Value>, SeiError> {
     cancel::tree(&shared.store, id, cancel::LIMIT, |session| {
         // Accepted a moment ago, it is not live yet and is told the next time.
         if let Some(turn) = shared.live.lock().unwrap().get(&session) {
@@ -293,6 +293,13 @@ async fn accept(
     let wanted = (params["workspace_id"].as_str())
         .map(|_| workspace_id(params))
         .transpose()?;
+    // All candidates of a race begin at the same commit, whatever became of the branch since.
+    let seat = sei_store::RaceStore::seat(&shared.store, task_id).await?;
+    if seat.is_some() && !(params["on"].is_null() && params["workspace_id"].is_null()) {
+        return Err(invalid(
+            "a candidate of a race works in a checkout of its own, from where the race began",
+        ));
+    }
     let (ready, choice) = match task.session_id {
         Some(session) => {
             let summary = resolve(&shared.store, &session.to_string()).await?;
@@ -313,6 +320,7 @@ async fn accept(
                 provider: params["harness"].as_str().unwrap_or("codex").to_owned(),
                 model: model(params)?,
             };
+            let choice = seat.as_ref().map_or(choice, |seat| seat.choice.clone());
             let (requested, redactor) = approved_env(shared, project, params).await?;
             let existing = match wanted.or(task.workspace_id) {
                 Some(id) => Some(shared.store.workspace(id).await?),
@@ -327,6 +335,7 @@ async fn accept(
                 Some(on) => Some(deliveries::early(shared, on, project).await?),
                 None => None,
             };
+            let early = early.or(seat.as_ref().map(|s| (s.start.clone(), s.sandbox)));
             let sandbox =
                 params["sandbox"] == true || early.as_ref().is_some_and(|(_, sandbox)| *sandbox);
             let sandboxed = existing.as_ref().map_or(sandbox, sandboxed);
@@ -377,7 +386,10 @@ async fn accept(
     let hold = shared.hold(&place)?;
     let check = task.verify.unwrap_or_default();
     let check = json!({ "verify": check["command"], "repair_attempts": check["repair_attempts"] });
-    let gate = Gate::requested(&check, &place.cwd, &redactor).await?;
+    let gate = match seat {
+        Some(seat) => (seat.check).and_then(|check| Gate::of_race(check, seat.repairs, &redactor)),
+        None => Gate::requested(&check, &place.cwd, &redactor).await?,
+    };
     let fresh_context = match &params["fresh_context"] {
         Value::Null => None,
         why => Some(
@@ -654,6 +666,7 @@ async fn due(shared: &Arc<Shared>, left: Vec<DueStep>) -> Result<Option<Duration
     scheduled(shared).await?;
     leads(shared).await?;
     checks::look(shared).await?;
+    race::look(shared).await?;
     let next = shared.store.next_wake().await?;
     Ok(next.map(|ms| Duration::from_millis(ms.max(0) as u64)))
 }

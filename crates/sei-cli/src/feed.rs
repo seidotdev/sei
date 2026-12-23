@@ -127,6 +127,25 @@ fn show(found: &Value) {
         for side in details["sides"].as_array().into_iter().flatten() {
             println!("    {}: {}", text(side, "title"), text(side, "demand"));
         }
+        for (nth, one) in (details["candidates"].as_array().into_iter().flatten()).enumerate() {
+            let same = one["same_as"].as_u64();
+            let same = same.map_or(String::new(), |n| format!(", the same files as {n}"));
+            let picked = match details["picked"] == one["task_id"] {
+                true => ", picked",
+                false => "",
+            };
+            let verdict = crate::race::plain(one["verdict"].as_str().unwrap_or_default());
+            println!(
+                "    {}. {}: {verdict}{same}{picked}",
+                nth + 1,
+                text(one, "name")
+            );
+        }
+        let race = details["race"].as_array().into_iter().flatten();
+        let race: Vec<String> = race.map(|one| text(one, "provider")).collect();
+        if !race.is_empty() {
+            println!("    for {} at once, to pick one result", race.join(", "));
+        }
         if card["kind"] == "proposal" {
             // The name is what the program says of itself.
             if let Some(program) = details["program"].as_str() {

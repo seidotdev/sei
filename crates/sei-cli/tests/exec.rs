@@ -4605,6 +4605,9 @@ mod push;
 #[path = "exec/purge.rs"]
 mod purging;
 
+#[path = "exec/race.rs"]
+mod race;
+
 #[path = "exec/remote.rs"]
 mod remote;
 

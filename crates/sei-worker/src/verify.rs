@@ -167,6 +167,14 @@ fn lexical(root: &Path, word: &str) -> Option<String> {
     (!relative.as_os_str().is_empty()).then(|| relative.to_string_lossy().into_owned())
 }
 
+/// Test files in `root` that were not there when the check was frozen.
+pub fn added_tests(check: &Check, root: &Path) -> io::Result<Vec<String>> {
+    let known: BTreeSet<&str> = check.pinned.iter().map(|pin| pin.path.as_str()).collect();
+    let mut all = test_files(root)?;
+    all.retain(|path| !known.contains(path.as_str()));
+    Ok(all)
+}
+
 fn test_files(root: &Path) -> io::Result<Vec<String>> {
     let listed = crate::checkout::git(
         root,

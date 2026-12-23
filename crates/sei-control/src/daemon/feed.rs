@@ -98,6 +98,22 @@ pub(super) async fn respond(
         let said = json!({ "gate_id": id, "answer": choice, "note": params["note"] });
         return tasks::answer(view, &said, Some(key)).await;
     }
+    if let Some(card) = card.as_ref().filter(|card| card.kind == "race")
+        && let Some(nth) = choice
+            .split('-')
+            .next()
+            .and_then(|n| n.parse::<usize>().ok())
+    {
+        let of = &card.details["candidates"][nth - 1]["task_id"];
+        let candidate = of
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .ok_or_else(closed)?;
+        let store = acting(view, card, false).await?.store;
+        let by = device(view).map_or("host".to_owned(), |device| device.to_string());
+        let stop = choice.ends_with("-stop");
+        return race::pick(view, &store, (&by, &key), candidate, seen, stop).await;
+    }
     if let Ok(task) = id.parse::<WorkItemId>() {
         return about_task(view, task, card, choice, seen, key).await;
     }

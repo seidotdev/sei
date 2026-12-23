@@ -45,8 +45,10 @@ def ask(one, llm, log):
 
 def run(wanted, llm, done):
     log = os.environ["FAKE_TURNS_LOG"]
+    # Several may answer at the same time.
+    new = "%s.web.%d" % (log, os.getpid())
     answers = [ask(one, llm, log) for one in json.loads(wanted)]
-    with open(log + ".web.new", "w") as f:
+    with open(new, "w") as f:
         json.dump({"answers": answers, "environment": dict(os.environ), "worker": os.getppid()}, f)
-    os.rename(log + ".web.new", log + ".web")
+    os.rename(new, log + ".web")
     done()

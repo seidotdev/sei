@@ -304,6 +304,12 @@ async fn try_start(shared: &Arc<Shared>, id: WorkItemId) -> Result<Value, SeiErr
     let choice = bot
         .choice
         .ok_or_else(|| invalid("the Bot has no harness to run it on"))?;
+    let race = sei_store::RaceStore::race_asked(&shared.store, id).await?;
+    if !race.is_empty() {
+        let asked = json!({ "sandbox": true });
+        let race = race::begin(shared, id, race, &asked, &format!("bot/{id}")).await?;
+        return Ok(json!(race));
+    }
     let asked = json!({ "work_item_id": id, "harness": choice.provider, "model": choice.model,
         "sandbox": true, "background": true });
     // Approved twice, or after a crash in between, it is still the same run.

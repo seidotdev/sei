@@ -49,9 +49,20 @@ fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
     asked(dir, args, &[]).map(|(_, said)| said)
 }
 
-fn commit_at(dir: &Path, name: &str) -> io::Result<Option<String>> {
+/// The commit that `name` stands for.
+pub fn commit_at(dir: &Path, name: &str) -> io::Result<Option<String>> {
     let name = format!("{name}^{{commit}}");
-    let (code, at) = asked(dir, &["rev-parse", "--verify", "--quiet", &name], &[1, 128])?;
+    let (code, at) = asked(
+        dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &name,
+        ],
+        &[1, 128],
+    )?;
     Ok(Some(at).filter(|at| code == 0 && !at.is_empty()))
 }
 

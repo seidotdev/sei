@@ -32,6 +32,7 @@ use tokio::{
     sync::{Notify, broadcast::error::RecvError},
 };
 
+pub(crate) use race::candidates;
 mod aside;
 mod bots;
 mod branch;
@@ -46,6 +47,7 @@ mod network;
 pub(crate) mod proxy;
 mod purge;
 mod queue;
+mod race;
 mod tasks;
 mod terminal;
 mod tunnel;
@@ -189,6 +191,8 @@ struct Shared {
     live: crate::live::Registry,
     /// The looks of checks that this daemon takes right now, by their duty.
     looks: Mutex<std::collections::HashSet<String>>,
+    /// Checks of one race run one after the other.
+    races: Mutex<std::collections::HashMap<sei_types::id::WorkItemId, Arc<tokio::sync::Mutex<()>>>>,
     /// Told whenever another run may rest, or fewer do.
     alarm: Notify,
     /// Told whenever a queued input may have changed.
@@ -207,6 +211,15 @@ struct Shared {
     held: Option<Held>,
     /// History copied from other Spaces. Only somebody on this machine reads it.
     copied: Vec<StorePool>,
+}
+
+impl Shared {
+    fn one_race(&self, race: sei_types::id::WorkItemId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut races = self.races.lock().unwrap();
+        // Those that nobody holds are of no more use.
+        races.retain(|_, one| Arc::strong_count(one) > 1);
+        races.entry(race).or_default().clone()
+    }
 }
 
 /// Who sends a connection's requests.
@@ -310,6 +323,7 @@ fn harmless(method: &str) -> bool {
             | "diary.search"
             | "checkpoint.list"
             | "work_item.board"
+            | "race.get"
             | "result.list"
             | "gate.list"
             | "feed.list"
@@ -649,7 +663,11 @@ pub async fn run(
         Some(_) => Default::default(),
     };
     let looks = match held {
-        None => checks::left(&store).await.map_err(DaemonError::Init)?,
+        None => {
+            let races = sei_store::RaceStore::races_due(&store).await;
+            !races.map_err(DaemonError::Init)?.is_empty()
+                || checks::left(&store).await.map_err(DaemonError::Init)?
+        }
         Some(_) => false,
     };
     let shared = Arc::new(Shared {
@@ -691,6 +709,7 @@ pub async fn run(
         turns: Mutex::default(),
         live: crate::live::Registry::default(),
         looks: Mutex::default(),
+        races: Mutex::default(),
         alarm: Notify::new(),
         queues: Default::default(),
         ambient,
@@ -1507,6 +1526,10 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
             queue::pump(&shared, other.session_id);
         }
     }
+    let of_race = {
+        use sei_store::RaceStore;
+        !parked && matches!(shared.store.seat_of(session.session_id).await, Ok(Some(_)))
+    };
     let result = outcome.map(|outcome| {
         let mut result = json!({ "outcome": outcome });
         if let Some(gate) = &gate {
@@ -1517,8 +1540,8 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
         }
         result
     });
-    if !parked && (run.is_some() || place.project.is_none()) {
-        // It may rest, or something came back to a lead. Before this turn is counted out, or
+    if !parked && (run.is_some() || of_race || place.project.is_none()) {
+        // It may rest, or something came back to a lead, or a race has to be looked at. Before this turn is counted out, or
         // nothing would keep the daemon up.
         shared.update(|life| life.resting = true);
         shared.alarm.notify_one();
@@ -1625,13 +1648,21 @@ async fn one_turn(
         settlement.reason = "the daemon was stopped during the turn".into();
     }
     let lost = settlement.outcome == sei_types::event::Outcome::Unknown;
-    let next = rest.or_else(|| tasks::repair(place, gate));
+    let next = match rest {
+        None if tasks::repair(place, gate).is_some() && !*turn.cancel.borrow() => {
+            // For a candidate of a race this may take as long as the check does.
+            let may = race::may_repair(shared, session).await;
+            if !may.unwrap_or(false)
+                && let Some(gate) = gate
+            {
+                gate.no_repair();
+            }
+            tasks::repair(place, gate)
+        }
+        rest => rest,
+    };
     let next = next.filter(|_| !*turn.cancel.borrow());
-    let finished = shared
-        .store
-        .finish_step(session, settlement.clone(), next)
-        .await;
-    store_late(shared, session, left).await;
+    // Whoever sees that it ended also finds what it left.
     if candidate.is_none()
         && let Some(workspace) = session.workspace_id
         && let Err(e) = shared
@@ -1649,6 +1680,11 @@ async fn one_turn(
             e.message
         );
     }
+    let finished = shared
+        .store
+        .finish_step(session, settlement.clone(), next)
+        .await;
+    store_late(shared, session, left).await;
     let stays = finished.is_ok() && reported.is_some_and(|r| r["stays"] == true);
     if let Some(mut loaded) = lease.loaded().take() {
         // An approval withdrawn during the turn also ends the process that was given it.
@@ -2342,6 +2378,11 @@ async fn handle(
         "work_item.board" => tasks::board(shared, params).await,
         "work_item.goals" => tasks::goals(shared).await,
         "work_item.deliver" => deliveries::deliver(shared, params, key).await,
+        "race.start" => race::start(shared, params, key).await,
+        "race.get" => race::get(shared, params).await,
+        "race.pick" => race::picked(shared, params, key).await,
+        "race.unpick" => race::unpick(shared, params, key).await,
+        "race.auto_pick" => race::auto_pick(shared, params).await,
         "project.apply" => deliveries::apply(shared, params).await,
         "work_item.schedule" => tasks::schedule(shared, params, key).await,
         "work_item.approve" | "work_item.complete" | "work_item.cancel" | "work_item.update"

@@ -181,6 +181,12 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                             sees that it was suggested before"),
                         "version": text("The release, commit, date or number that it is about"),
                         "action": text("What is to be done with it, in two or three plain words"),
+                        "race": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 3,
+                            "description": "Only if the user wants several agents to do the same Task so that one \
+                                result can be picked: the harness of each, such as `codex` or \
+                                `claude:opus`. It always waits for the user, and needs a limit" },
+                        "max_usd": { "type": "number", "description": "Most that all its turns may cost together" },
+                        "max_tokens": { "type": "integer", "description": "Most tokens that all its turns may use together" },
                     }),
                     &["project", "title", "objective"],
                 ),

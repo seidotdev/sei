@@ -32,6 +32,7 @@ mod patrols;
 mod project;
 mod purge;
 mod queue;
+mod race;
 mod replay;
 mod results;
 mod retry;

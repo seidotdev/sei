@@ -3,7 +3,7 @@ use super::{
     Result, StoreError, StorePool, bots, branch, budget, deliveries, dispatch, duties, effects,
     estop, feed, graph, handoff, patrols,
     project::{NOW, new_id},
-    schedule, seal, session, steps,
+    race, schedule, seal, session, steps,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -91,7 +91,11 @@ fn submit(tx: &Transaction<'_>, from: &str, new: &WorkItemDraft) -> Result<WorkI
     Ok(id)
 }
 
-fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &WorkItemDraft) -> Result<WorkItemId> {
+pub(super) fn create(
+    tx: &Transaction<'_>,
+    caller: &StoreCaller,
+    new: &WorkItemDraft,
+) -> Result<WorkItemId> {
     let caller = session::caller_key(tx, caller)?;
     let goal = matches!(new.kind, WorkItemKind::Goal);
     if new.idempotency_key.trim().is_empty()
@@ -147,7 +151,16 @@ fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &WorkItemDraft) -> Re
         }
         let whole = parent.to_string();
         let cancelling = graph::cancelling("w.id");
-        if let Some(why) = against(tx, &whole, &[(&cancelling, graph::CANCELLING)])? {
+        let alone = "a race has only the candidates it began with, and these cannot be split up";
+        if let Some(why) = against(
+            tx,
+            &whole,
+            &[
+                (&cancelling, graph::CANCELLING),
+                (race::IS.0, alone),
+                (race::UNPICKED.0, alone),
+            ],
+        )? {
             return Err(StoreError::CannotRun(why));
         }
         goal_id = of;
@@ -302,7 +315,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
     );
     let cancelling = graph::cancelling("w.id");
     let no_place = graph::no_place();
-    let all: [(Check, &str, &'static str); 18] = [
+    let all: [(Check, &str, &'static str); 20] = [
         (
             Start,
             "w.kind<>'task'",
@@ -313,6 +326,8 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
             "w.execution_mode='wake_bot'",
             "a check has no runs; `sei tasks run` lets somebody look now",
         ),
+        (Start, race::IS.0, race::IS.1),
+        (GoOn, race::LOST.0, race::LOST.1),
         (
             Start,
             "EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)",
@@ -698,6 +713,7 @@ pub(super) fn end(tx: &Transaction<'_>, run: &str, outcome: &str) -> Result<RunS
         (&agent, &task),
     )?;
     duties::ended(tx, run, outcome)?;
+    race::ended(tx, &task)?;
     graph::settle(tx, &task)?;
     Ok(RunState {
         run_id: run.to_owned(),

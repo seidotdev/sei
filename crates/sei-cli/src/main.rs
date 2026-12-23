@@ -8,6 +8,7 @@ mod estop;
 mod feed;
 mod mcp;
 mod purge;
+mod race;
 mod remote;
 mod request;
 mod results;
@@ -174,6 +175,12 @@ enum Command_ {
         /// Return once the turn is durably accepted, with its Session ID; it runs on.
         #[arg(long)]
         no_wait: bool,
+        /// Make it a Task and give it to these two or three at once, as `sei tasks race` does.
+        #[arg(long, value_name = "HARNESS[:MODEL]", value_delimiter = ',', requires = "project",
+            conflicts_with_all = ["workspace", "harness", "model", "ephemeral"])]
+        race: Vec<String>,
+        #[command(flatten)]
+        how: race::RaceRules,
         #[command(flatten)]
         verify: Verify,
         prompt: String,
@@ -913,11 +920,27 @@ fn main() -> ExitCode {
                 agent,
                 pass_env,
                 no_wait,
+                race,
+                how,
                 verify,
                 prompt,
             } => {
                 if ephemeral {
                     return bot::ask(&home, agent, project, prompt).await;
+                }
+                if !race.is_empty() {
+                    let title: String = prompt.trim().lines().next().unwrap_or_default().into();
+                    let title: String = title.chars().take(80).collect();
+                    let made = json!({ "project_id": project, "kind": "task", "title": title,
+                        "objective": prompt, "verify": verify.command });
+                    let made = call(&home, "work_item.create", made, Some(new_key())).await;
+                    let made = made.map_err(fail)?;
+                    let task = made["work_item_id"].as_str().unwrap_or_default();
+                    let mut asked = how.asked(task, &race);
+                    asked["repair_attempts"] = json!(verify.repair_attempts);
+                    asked["pass_env"] = json!(pass_env);
+                    let done = race::start(&home, asked, (no_wait, false)).await;
+                    return done.map_err(|(code, why)| (code, format!("{why} (Task {task})")));
                 }
                 let params = json!({ "project_id": project, "workspace_id": workspace,
                     "harness": harness, "model": model, "prompt": prompt, "pass_env": pass_env,

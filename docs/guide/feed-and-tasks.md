@@ -115,6 +115,24 @@ If you add the review after the build starts, you can keep the build. Sei checks
 
 A task can have only one open run. **Retry** is available only if the most recent run has a confirmed failure and its original inputs are still available. It reuses that run and its original inputs. **Run Again** starts a new run using the current task definition. Both actions keep the task’s original Session. Neither can start while a person holds the task, a stop is in effect, or the task has subtasks. If you purged required inputs, [check what you can still recover](./security.md#after-a-purge).
 
+### Give one Task to several at once
+
+When you do not know which agent does a job best, let two or three of them try. All get the same words, start from the same files, and work apart from each other:
+
+```bash
+sei tasks race <task-id> --with codex,claude:opus
+sei tasks compare <task-id>
+sei tasks pick <candidate-id> --seen <version>
+```
+
+**One check for all.** Sei keeps the Task's check as it was at the start. When a candidate is done, Sei runs that check on its result in a new checkout, so what an agent says about its own work does not count. If it changed a test that was there before, the old one is used and you are told. Tests that it added run too, and are listed apart.
+
+**Nobody is blamed for an old failure.** When a check fails, Sei runs it once on the start. If it fails there too, that is what you are told, and nobody spends a repair on it. Is that failure the job? Then say so with `--fails-now`.
+
+**You decide.** Picking a candidate only means that you go on with it. It is neither accepted nor delivered, the others stay as they are, and you can change your mind. If one is good enough before the others are done, pick it and stop them. A result that comes in late changes nothing. The race shows what each one cost, and the budget of the Task holds for all of them together.
+
+A Bot can suggest a race too. It has to name a budget, always waits for your approval, and every candidate then runs in a [sandbox](../cli/commands.md#sandboxes).
+
 ### From a Task's result to your branch
 
 A Task that you accepted is not on your branch yet. Three things are true one after the other, and Sei keeps them apart:

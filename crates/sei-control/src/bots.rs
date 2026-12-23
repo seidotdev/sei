@@ -159,6 +159,17 @@ async fn propose(
             }),
             _ => None,
         },
+        race: match &asked["race"] {
+            Value::Null => Vec::new(),
+            race => crate::daemon::candidates(race)?,
+        },
+        budget: match (&asked["max_usd"], &asked["max_tokens"]) {
+            (Value::Null, Value::Null) => None,
+            (usd, tokens) => serde_json::from_value(
+                json!({ "maxUsdPerTaskEstimated": usd, "maxTokensPerTask": tokens }),
+            )
+            .map_err(|_| invalid("max_usd and max_tokens are numbers above zero"))?,
+        },
     };
     // The same suggestion twice in one turn is one: a harness may ask again after a lost answer.
     let same = serde_json::to_vec(&proposal).map_err(|e| invalid(&e.to_string()))?;

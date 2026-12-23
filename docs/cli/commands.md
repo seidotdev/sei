@@ -281,6 +281,31 @@ Only you can create a Bot, change it, resume it, ask it in private or answer its
 | `sei tasks deliver <task-id> [--to <branch>] [--json]` | Bring what a completed Task left to a branch, the one that the project's folder is on unless `--to` names another. Sei puts it together with what was delivered before, runs the Task's check again unless exactly this was checked already, and keeps the result on [a line of its own](../guide/feed-and-tasks.md#from-a-tasks-result-to-your-branch). Your branch, files and staged changes stay as they are. Exits `0` only when it was delivered |
 | `sei tasks cancel <task-id>` | Give a Task up with all of its open parts. Nothing new starts in them, and Sei stops the turns that run. Their history stays, and what waits in their Sessions is paused. A turn that has not ended after 30 seconds is listed as unconfirmed: its Task and what that is a part of stay open, and the command exits `1`. Run it again to go on. A Task that depends on one of them does not go on until you change the plan |
 
+## Races
+
+A race gives [one Task to two or three agents at once](../guide/feed-and-tasks.md#give-one-task-to-several-at-once), so that you can go on with the best result.
+
+| Command | Description |
+|---|---|
+| `sei tasks race <task-id> --with <harness>[:<model>],... [--no-wait] [--json]` | Start two or three candidates, such as `codex,claude:opus`. Each gets the same prompt, a Session and a checkout of its own, and all start from the commit that the project's folder is on, or from `--from <commit>`. Files that you changed and did not commit are listed and left out; `--include <path>` takes one along. It waits for all of them and exits `0` if one did what was asked |
+| `... [--repair-attempts 0\|1] [--fails-now]` | Each candidate may repair once after its check failed. What fails at the start already is held against nobody and is not repaired. `--fails-now` says that making it pass is what the Task is about |
+| `sei exec --project <project-id> --race <harness>[:<model>],... --verify "<command>" "<prompt>"` | Create the Task and start the race in one step |
+| `sei tasks compare <task-id> [--json]` | Show each candidate with its verdict, time, tokens, estimated cost, repairs and how much it changed, and the version of what you see |
+| `sei tasks pick <candidate-id> --seen <version> [--stop-others]` | Go on with this one. Nothing is delivered by that. If anything changed since the version you looked at, nothing is done. `--stop-others` stops the rest, and needs a candidate that passed without a doubt |
+| `sei tasks unpick <task-id>` | Take the choice back. Every candidate still has what it did |
+| `sei tasks update <task-id> --auto-pick on\|off` | Let Sei pick by itself, but only if one candidate passed, all others clearly failed, and nothing is in doubt. `--auto-pick` does the same when you start the race |
+
+| Verdict | What it says |
+|---|---|
+| `passed`, `failed` | The check ran on what the candidate left, in a new checkout, with the check's own files as they were at the start |
+| `changed the check` | The candidate changed or removed a script or test that was there before. Look at it yourself |
+| `fails like the start` | The check fails, and it failed before anybody began |
+| `passes and fails` | The same check on the same files ended one way and then the other. Sei runs it once more, and the doubt stays |
+| `timed out`, `not verified` | The check did not end in time, or something else kept Sei from finding out. That is not a failure of the code |
+| `done, no check` | The Task has no `--verify` command, so only you can tell |
+
+When no candidate is good, nothing starts again by itself. Go on with one of them with `sei tasks run <candidate-id>`, start another round with `sei tasks race`, or end it with `sei tasks cancel`. When you complete the one that you picked, the race is completed too.
+
 ## What waits for you
 
 `sei feed list` shows as cards what Sei cannot go on with by itself, on this machine and on each paired device as far as that may look. A card is worked out from what is there at that moment: when the reason is gone, so is the card. Cards that need you are marked `!` and come first, and of those the ones that hold up the most other Tasks.
@@ -300,6 +325,7 @@ Only you can create a Bot, change it, resume it, ask it in private or answer its
 | `held` | You took a Task over, and nothing happened in it for 30 minutes | `hand_back` |
 | `background` | A command that a turn left behind still runs an hour later | `stop` |
 | `proposal` | A Bot suggests a Task, somebody wrote in a [channel](#channels), or a draft holds up a Task that you approved. Only that last one needs you, once for all the Tasks that wait for it | `approve`, `reject` |
+| `race` | A [race](#races) has a candidate to go on with, or none of them is good. It only needs you once all of them ended. After you picked one, it stays until the others have stopped | the number of a candidate, such as `1`; `1-stop` stops the others too; `cancel` |
 | `delivery` | What a Task left was not delivered to its branch, or nobody knows whether it was. As long as that is not known, nothing else is delivered there | `seen` |
 | `undelivered` | An answer in a channel did not arrive completely, or nobody knows whether it did | `seen` |
 | `storage` | The disk is full, storing takes long, no automatic backup can be made, or Sei stopped storing because it cannot tell whether its last write was kept. The card says what to do | none: it goes when that is over |

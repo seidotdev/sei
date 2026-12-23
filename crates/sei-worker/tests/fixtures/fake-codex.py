@@ -379,6 +379,7 @@ for line in sys.stdin:
             with open(os.environ["FAKE_TURNS_LOG"] + ".tools", "w") as f:
                 f.write(" ".join(t["name"] for t in message["params"].get("dynamicTools", [])))
         if message["params"].get("model"):
+            os.environ["FAKE_MODEL"] = message["params"]["model"]
             sent("model:" + message["params"]["model"])
         if message["params"].get("developerInstructions"):
             sent("instructions:" + message["params"]["developerInstructions"])

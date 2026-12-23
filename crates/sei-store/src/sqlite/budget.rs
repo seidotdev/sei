@@ -1,6 +1,6 @@
 //! What Tasks, Goals and paid accounts may use, and what holds a Session whose model keeps taking
 //! too long. Nothing is reserved: a turn that started goes on, and the next one is not sent.
-use super::{Result, StoreError, StorePool, project::NOW, runs, session};
+use super::{Result, StoreError, StorePool, project::NOW, race, runs, session};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     policy::{Budget, SpendingLimit},
@@ -34,9 +34,8 @@ fn open(
     Ok(())
 }
 
-/// The turns of a Task, or of every Task of a Goal.
-const ITS_OWN: &str =
-    "work_item_id=?2 OR work_item_id IN (SELECT id FROM work_items WHERE goal_id=?2)";
+/// The turns of a Task, of the candidates of a race, or of every Task of a Goal.
+const ITS_OWN: &str = "work_item_id=?2 OR work_item_id IN (SELECT id FROM work_items WHERE goal_id=?2 OR parent_id=?2)";
 
 /// Change the limits given in `asked`, or take all of them away if it names none.
 pub(super) fn set(tx: &Transaction<'_>, id: &str, asked: &Budget) -> Result<()> {
@@ -48,9 +47,12 @@ pub(super) fn set(tx: &Transaction<'_>, id: &str, asked: &Budget) -> Result<()> 
     {
         return Err(StoreError::CannotRun("a Task has no such limit"));
     }
-    let split = "w.kind='task' AND EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)";
+    let split = &format!(
+        "w.kind='task' AND NOT {} AND EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)",
+        race::IS.0
+    );
     let why = "this Task is split up and uses nothing itself; limit its parts or its Goal";
-    if let Some(why) = runs::against(tx, id, &[(split, why)])? {
+    if let Some(why) = runs::against(tx, id, &[(split.as_str(), why)])? {
         return Err(StoreError::CannotRun(why));
     }
     let kept: Option<String> =
@@ -105,9 +107,9 @@ pub(super) fn of(db: &Connection, id: &str) -> Result<Option<BudgetView>> {
         .query_row(
             "SELECT b.limit_microusd,b.spent_microusd,b.has_unknown,w.budget_json->>'$.maxTokensPerTask',
                (SELECT coalesce(sum(coalesce(u.input_tokens,0)+coalesce(u.output_tokens,0)),0) FROM usage_attempts u
-                WHERE u.work_item_id=w.id OR u.work_item_id IN (SELECT id FROM work_items p WHERE p.goal_id=w.id)),
+                WHERE u.work_item_id=w.id OR u.work_item_id IN (SELECT id FROM work_items p WHERE p.goal_id=w.id OR p.parent_id=w.id)),
                (SELECT count(*) FROM usage_attempts u WHERE u.usage_status='missing'
-                AND (u.work_item_id=w.id OR u.work_item_id IN (SELECT id FROM work_items p WHERE p.goal_id=w.id)))
+                AND (u.work_item_id=w.id OR u.work_item_id IN (SELECT id FROM work_items p WHERE p.goal_id=w.id OR p.parent_id=w.id)))
              FROM work_items w LEFT JOIN budget_ledgers b ON b.scope_kind='work_item' AND b.scope_id=w.id AND b.window_key='lifetime'
              WHERE w.id=? AND w.budget_json IS NOT NULL",
             [id],
@@ -131,7 +133,12 @@ pub(super) fn used_up(db: &Connection, task: &str) -> Result<Option<String>> {
         db.query_row("SELECT goal_id FROM work_items WHERE id=?", [task], |r| {
             r.get(0)
         })?;
-    for (whose, id) in [("Task", Some(task)), ("Goal", goal.as_deref())] {
+    let race = race::of(db, task)?;
+    for (whose, id) in [
+        ("Task", Some(task)),
+        ("race", race.as_deref()),
+        ("Goal", goal.as_deref()),
+    ] {
         let Some(id) = id else { continue };
         let Some(budget) = of(db, id)? else { continue };
         let used = if let (Some(limit), Some(spent)) =

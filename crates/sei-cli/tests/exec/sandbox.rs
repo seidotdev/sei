@@ -741,3 +741,47 @@ fn a_bot_starts_only_the_one_task_you_named_and_the_rest_when_you_approve() {
     assert!(why.contains("paused"), "{why}");
     assert_eq!(of("four")["runs"], json!([]));
 }
+
+#[test]
+fn a_race_that_a_bot_asked_for_waits_for_you_and_runs_in_sandboxes() {
+    let (dir, project, _log, _service, _up) = ready();
+    let home = dir.path();
+    let new = ["bot", "create", "builder", "--specialty", "Builds things."];
+    done(
+        home,
+        &[&new[..], &["--projects", &project, "--harness", "codex"]].concat(),
+    );
+    let script = json!([{ "sh": "echo $FAKE_MODEL >who.txt" }]);
+    let race = json!({ "project": "demo", "title": "Two ways", "objective": format!("fake:web {script}"),
+        "race": ["codex:one", "codex:two"], "max_tokens": 100_000 });
+    let race = race.to_string().replace("fake:", "\\u0066ake:");
+    let ask = format!("Do this in demo: fake:diary sei_propose_task {race}");
+    let send = command(home, "hang", &["bot", "send", "builder", &ask]);
+    let (code, shown) = typing(send, "");
+    assert!(
+        code == 0 && shown.contains("suggested  Two ways"),
+        "{shown}"
+    );
+    let all = done(home, &["tasks", "board", "--json"]);
+    let task = all[0]["id"].as_str().unwrap();
+    done(home, &["bot", "proposals", "approve", "builder", task]);
+    let look = || done(home, &["tasks", "compare", task, "--json"]);
+    wait_for("both to end", || look()["over"] == true);
+    let race = look();
+    assert_eq!(race["sandbox"], true);
+    let start = race["start"].as_str().unwrap();
+    for candidate in race["candidates"].as_array().unwrap() {
+        assert_eq!(candidate["verdict"], "unchecked", "{race}");
+        assert_eq!(candidate["judged"], Value::Null);
+    }
+    assert!(!start.is_empty() && !home.join("demo/who.txt").exists());
+    let made = walk(&home.join("space"));
+    let made = made.iter().filter(|file| file.ends_with("who.txt"));
+    let made: std::collections::BTreeSet<_> = made
+        .map(|file| {
+            assert!(file.to_string_lossy().contains("/sandboxes/"), "{file:?}");
+            fs::read_to_string(file).unwrap()
+        })
+        .collect();
+    assert_eq!(made.len(), 2, "each had a sandbox of its own");
+}

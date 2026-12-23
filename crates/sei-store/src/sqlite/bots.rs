@@ -1,9 +1,9 @@
 //! Bots: who they are, where they may work, and the Tasks they suggest. A Bot starts nothing by
 //! itself unless rules that the model has no say in allow exactly that.
 use super::{
-    Result, StoreError, StorePool, diary, duties, estop, graph, handoff, patrols,
+    Result, StoreError, StorePool, budget, diary, duties, estop, graph, handoff, patrols,
     project::{NOW, new_id, root_segment},
-    session,
+    race, session,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -507,7 +507,17 @@ fn propose(
         return Ok(serde_json::from_str(&json)?);
     }
     let project = asked.project_id.to_string();
+    if !asked.race.is_empty() && asked.budget.is_none() {
+        return Err(StoreError::CannotRun(
+            "say what all candidates together may use, in `budget`",
+        ));
+    }
     if let Some((duty, check)) = patrols::of_turn(tx, &bot, &turn, asked.check)? {
+        if !asked.race.is_empty() || asked.budget.is_some() {
+            return Err(StoreError::CannotRun(
+                "what a check suggests has the budget of its Goal, and is no race",
+            ));
+        }
         let found = Finding {
             title: title.into(),
             objective: asked.objective.clone(),
@@ -559,6 +569,12 @@ fn propose(
          canonical_content_sha256(&json!([project, title.to_lowercase()]))?),
     )?;
     super::results::begin(tx, &id.to_string())?;
+    if !asked.race.is_empty() {
+        race::ask(tx, &id.to_string(), &asked.race)?;
+    }
+    if let Some(budget) = &asked.budget {
+        budget::set(tx, &id.to_string(), budget)?;
+    }
     session::receipt(tx, &bot, &key, PROPOSE, &digest, &id)?;
     Ok(id)
 }
@@ -579,6 +595,8 @@ fn direct(tx: &Transaction<'_>, turn: &str, named: &[ProjectId]) -> Result<Optio
            JOIN physical_sessions p ON p.id=w.proposed_in AND p.agent_id=a.id AND p.status='closed'
            WHERE w.id=? AND w.plan_status='draft' AND w.lifecycle='open' AND w.cancel_at IS NULL
              AND w.parent_id IS NULL AND w.goal_id IS NULL AND a.paused_at IS NULL
+             -- Several at once cost more than what somebody allowed for one.
+             AND w.plan_artifact_json IS NULL
              AND NOT EXISTS(SELECT 1 FROM space_state WHERE estop_at IS NOT NULL)
              AND NOT EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)
              AND NOT EXISTS(SELECT 1 FROM work_item_edges e WHERE e.task_id=w.id)

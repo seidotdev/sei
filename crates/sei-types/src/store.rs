@@ -2005,7 +2005,7 @@ pub struct CardOption {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FeedCard {
     pub card_id: String,
-    /// `gate`, `review`, `failed`, `queue`, `background`, `proposal` or `done`.
+    /// `gate`, `review`, `failed`, `race`, `queue`, `background`, `proposal` or `done`.
     pub kind: String,
     /// An answer names the one it was given to.
     pub version: String,
@@ -2214,6 +2214,178 @@ pub trait DeliveryStore {
         &self,
         project: crate::id::ProjectId,
     ) -> StoreResult<Option<crate::id::CheckoutId>>;
+}
+
+/// The same Task given to several, from the same start and by the same check.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RaceStart {
+    /// The commit that each of them starts from.
+    pub start: String,
+    /// Changed files of the project's folder that are not in it, and those that were put in.
+    pub left_out: Vec<String>,
+    pub included: Vec<String>,
+    /// The check fails now, and that it passes is what the Task is about.
+    pub fails_now: bool,
+    /// Pick by itself if one passed and all others clearly did not.
+    pub auto_pick: bool,
+    pub sandbox: bool,
+    /// How many repairs each of them may need.
+    pub repairs: u64,
+    /// The check as it was frozen at the start.
+    pub check: Option<Value>,
+    pub candidates: Vec<Choice>,
+}
+
+/// What a candidate starts from, and what it may still do.
+#[derive(Clone, Debug)]
+pub struct Seat {
+    pub race: crate::id::WorkItemId,
+    pub start: String,
+    pub sandbox: bool,
+    pub choice: Choice,
+    pub check: Option<Value>,
+    pub repairs: u64,
+}
+
+/// One time that the check of a race ran apart from the work it is about.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Trial {
+    /// `passed`, `failed`, `timed_out` or `unverified`.
+    pub status: String,
+    pub reason: String,
+    pub output: String,
+    pub duration_ms: u64,
+}
+
+/// What a candidate left, and how the check at the start judges exactly that.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Judged {
+    /// The same for two that left the same files.
+    pub tree: String,
+    pub files: usize,
+    pub insertions: u64,
+    pub deletions: u64,
+    /// Files of the check that it changed. They were put back before the check ran.
+    pub changed: Vec<String>,
+    /// Tests that it added, and how the check ends together with them.
+    pub added: Vec<String>,
+    pub with_added: Option<String>,
+    pub trials: Vec<Trial>,
+}
+
+/// What a race still has to know.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RaceNeeds {
+    /// Whether the check passes at the start.
+    Start,
+    Candidate {
+        task: crate::id::WorkItemId,
+        snapshot: crate::id::CheckpointId,
+        /// Where the work was done.
+        checkout: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CandidateView {
+    pub task_id: String,
+    pub harness: String,
+    pub model: Option<String>,
+    pub session_id: Option<AgentId>,
+    pub workspace_id: Option<crate::id::WorkspaceId>,
+    /// `waiting`, `running`, `checking`, `not_started`, `cancelled`, `passed`, `failed`,
+    /// `failed_at_start`, `changed_check`, `conflict`, `timed_out`, `unverified` or `unchecked`.
+    pub verdict: String,
+    pub reason: Option<String>,
+    pub snapshot: Option<String>,
+    pub judged: Option<Judged>,
+    pub repairs: u64,
+    pub attempts: i64,
+    pub duration_ms: i64,
+    pub cost_microusd: i64,
+    /// Some of it did not say what it cost.
+    pub without_cost: bool,
+    pub tokens: i64,
+    /// `asked`, `stopped` or `held` by a person, once the others were to stop.
+    pub stopping: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RaceView {
+    pub task_id: String,
+    pub title: String,
+    pub project_id: Option<crate::id::ProjectId>,
+    pub root_path: String,
+    pub round: usize,
+    /// An answer names the one it was given to.
+    pub version: String,
+    pub start: String,
+    pub sandbox: bool,
+    pub left_out: Vec<String>,
+    pub included: Vec<String>,
+    pub fails_now: bool,
+    pub auto_pick: bool,
+    /// How the check ended at the start, once somebody had to know.
+    pub baseline: Option<Trial>,
+    pub candidates: Vec<CandidateView>,
+    /// Nothing of it runs, rests or is being checked any more.
+    pub over: bool,
+    pub picked: Option<String>,
+    /// Every choice, the last one at the end.
+    pub picks: Vec<Value>,
+}
+
+pub trait RaceStore {
+    /// Turn an open Task into a race, or into another round of one that came to nothing. Returns
+    /// a Task for each candidate, in the order given.
+    async fn begin_race(
+        &self,
+        key: &str,
+        task: crate::id::WorkItemId,
+        start: &RaceStart,
+    ) -> StoreResult<Vec<crate::id::WorkItemId>>;
+    /// The place of a Task in a race, if it has one.
+    async fn seat(&self, task: crate::id::WorkItemId) -> StoreResult<Option<Seat>>;
+    async fn seat_of(&self, session: AgentId)
+    -> StoreResult<Option<(crate::id::WorkItemId, Seat)>>;
+    async fn not_started(&self, task: crate::id::WorkItemId, why: &str) -> StoreResult<()>;
+    async fn race(&self, task: crate::id::WorkItemId) -> StoreResult<Option<RaceView>>;
+    /// The frozen check of a race.
+    async fn race_check(&self, task: crate::id::WorkItemId) -> StoreResult<Option<Value>>;
+    /// Whom a Bot suggested for a Task that no race has begun for yet.
+    async fn race_asked(&self, task: crate::id::WorkItemId) -> StoreResult<Vec<Choice>>;
+    /// Races that something still has to be known of.
+    async fn races_due(&self) -> StoreResult<Vec<crate::id::WorkItemId>>;
+    async fn race_needs(&self, task: crate::id::WorkItemId) -> StoreResult<Option<RaceNeeds>>;
+    async fn race_start_is(&self, task: crate::id::WorkItemId, found: &Trial) -> StoreResult<()>;
+    /// `judged` has the one trial that ran now.
+    async fn race_judged(
+        &self,
+        task: crate::id::WorkItemId,
+        snapshot: crate::id::CheckpointId,
+        judged: &Judged,
+    ) -> StoreResult<()>;
+    /// Count one more repair of a candidate, if it may have one.
+    async fn race_repair(&self, task: crate::id::WorkItemId) -> StoreResult<bool>;
+    /// Pick by itself if that was allowed and there is no doubt.
+    async fn race_settle(&self, task: crate::id::WorkItemId) -> StoreResult<()>;
+    async fn race_auto_pick(&self, task: crate::id::WorkItemId, on: bool) -> StoreResult<()>;
+    /// Go on with `candidate`, if nothing changed since `seen`. Returns the others that are to be
+    /// stopped.
+    async fn race_pick(
+        &self,
+        by: &str,
+        key: &str,
+        candidate: crate::id::WorkItemId,
+        seen: &str,
+        stop_others: bool,
+    ) -> StoreResult<Vec<crate::id::WorkItemId>>;
+    async fn race_unpick(
+        &self,
+        by: &str,
+        key: &str,
+        task: crate::id::WorkItemId,
+    ) -> StoreResult<()>;
 }
 
 /// Tasks, and the runs that carry them out one at a time in the Task's own Session.
@@ -2925,6 +3097,11 @@ pub struct Proposal {
     pub check: Option<crate::id::WorkItemId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<Subject>,
+    /// Whom to give it to at the same time, which needs a budget.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub race: Vec<Choice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<crate::policy::Budget>,
 }
 
 /// How far an emergency stop reaches.

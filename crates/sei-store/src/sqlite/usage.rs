@@ -1,7 +1,7 @@
 //! What turns used. One row per turn, under the ID of its vendor session, so settling a turn
 //! again counts nothing twice.
 use super::{
-    Result, StoreError, StorePool, handoff,
+    Result, StoreError, StorePool, budget, handoff,
     project::{NOW, new_id},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
@@ -38,7 +38,15 @@ pub(super) fn record(
             n(usage.model_ms),
         ),
     )?;
-    Ok(())
+    // The ledger of a race is not told of its candidates.
+    let race: Option<String> = tx
+        .query_row(
+            "SELECT parent_id FROM work_items WHERE active_agent_id=? AND parent_id IS NOT NULL",
+            [session.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    race.map_or(Ok(()), |race| budget::recount(tx, &race))
 }
 
 /// A figure no turn can reach is a mistake of whoever sent it, and must not stop the settlement.

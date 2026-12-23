@@ -45,6 +45,7 @@ fn offline_mode_blocks_all_public_egress_from_the_first_moment() {
     std::thread::sleep(Duration::from_millis(500));
     let before = reached();
     let (device, _) = remote::paired(home, "laptop", &["--relay"]);
+    let since = Instant::now();
     wait_for("the relay", || reached() > before);
     let add = ["channel", "add", "team", "--project", &project];
     done(home, &[&add[..], &["--allow", "42"]].concat());
@@ -57,7 +58,10 @@ fn offline_mode_blocks_all_public_egress_from_the_first_moment() {
         let mut pids = said.split(' ').filter_map(|pid| pid.parse().ok());
         !pids.any(alive)
     });
-    silent();
+    // It tries a relay that does not answer again after at most twice the time so far.
+    let before = reached();
+    std::thread::sleep(since.elapsed() * 2 + Duration::from_secs(1));
+    assert_eq!(reached(), before);
     let listed = channels();
     assert!(
         listed[0]["error"].to_string().contains("offline"),

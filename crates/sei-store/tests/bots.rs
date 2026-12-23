@@ -2,8 +2,8 @@
 use futures_lite::future::block_on;
 use sei_store::{
     BotStore, BranchStore, ChannelStore, CheckStore, DutyStore, EffectStore, FeedStore, LinkStore,
-    ProjectStore, PurgeStore, QueueStore, ResultStore, SearchIndex, SessionStore, StopStore,
-    TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
+    ProjectStore, PurgeStore, QueueStore, RaceStore, ResultStore, SearchIndex, SessionStore,
+    StopStore, TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
     sqlite::{SearchDb, StorePool},
 };
 use sei_types::{
@@ -19,11 +19,12 @@ use sei_types::{
     store::{
         BotChange, BotDraft, BotView, ChannelDraft, ChannelEvent, Choice, ConflictSide, CutPoint,
         DelegatedSession, DiaryQuery, EffectClaim, EffectIntent, EventFact, FeedCard, Finding,
-        GateAnswer, GateAnswered, Incoming, InputOrigin, NewEvent, NewFinding, NextPart, PartFact,
-        ProjectRegistration, Proposal, Proposed, PurgeRequest, PurgeTarget, QueueInput, ResultPage,
-        RoundEnd, RunRequest, RunStarted, Schedule, SessionDelegation, SessionResumption,
-        SessionRewind, Shared, SharedResult, SliceReader, StopScope, StoppedTurn, StoreCaller,
-        Subject, Takeover, Timing, TurnSettlement, WorkItemChange, WorkItemDraft, WorkspaceCreate,
+        GateAnswer, GateAnswered, Incoming, InputOrigin, Judged, NewEvent, NewFinding, NextPart,
+        PartFact, ProjectRegistration, Proposal, Proposed, PurgeRequest, PurgeTarget, QueueInput,
+        RaceStart, ResultPage, RoundEnd, RunRequest, RunStarted, Schedule, SessionDelegation,
+        SessionResumption, SessionRewind, Shared, SharedResult, SliceReader, StopScope,
+        StoppedTurn, StoreCaller, Subject, Takeover, Timing, Trial, TurnSettlement, WorkItemChange,
+        WorkItemDraft, WorkspaceCreate,
     },
 };
 use serde_json::{Value, json};
@@ -156,6 +157,8 @@ impl Space {
                 done_when: None,
                 check: None,
                 subject: None,
+                race: Vec::new(),
+                budget: None,
             },
         ))
     }
@@ -824,6 +827,132 @@ fn a_standing_permission_holds_for_one_project_and_one_model_until_either_change
     assert_eq!(ended(bot).as_deref(), Some("project_unbound"));
     let turn = s.turn(bot, "left", true);
     assert!(s.propose(&turn, "1", s.a, "Seven").is_err());
+}
+
+#[test]
+fn a_bot_may_only_ask_for_a_race_and_all_of_it_counts_against_one_budget() {
+    let s = space();
+    let bot = s.create(&draft("tester", &[s.a])).unwrap().id;
+    let turn = s.turn(bot, "asks", true);
+    let budget = |tokens| sei_types::policy::Budget {
+        max_tokens_per_task: Some(tokens),
+        ..Default::default()
+    };
+    let asked = |budget| Proposal {
+        project_id: s.a,
+        title: "Make it fast".into(),
+        objective: None,
+        done_when: None,
+        check: None,
+        subject: None,
+        race: vec![codex(); 2],
+        budget,
+    };
+    let ask =
+        |key: &str, with: &Proposal| block_on(s.pool.propose(turn.physical_session_id, key, with));
+    let said = why(ask("1", &asked(None)));
+    assert!(said.contains("budget"), "{said}");
+    let race = ask("2", &asked(Some(budget(100)))).unwrap();
+    s.end(&turn, Outcome::Succeeded);
+    // One such Task would start by itself here.
+    let settled = block_on((s.pool).settle_proposals(turn.physical_session_id, vec![s.a]));
+    let settled = settled.unwrap();
+    assert_eq!((settled.ready, settled.waiting), (None, vec![race]));
+    s.approve(race).unwrap();
+    assert_eq!(block_on(s.pool.race_asked(race)).unwrap().len(), 2);
+
+    let start = |repairs| RaceStart {
+        start: "c0".into(),
+        left_out: vec![],
+        included: vec![],
+        fails_now: false,
+        auto_pick: false,
+        sandbox: true,
+        repairs,
+        check: None,
+        candidates: vec![codex(); 2],
+    };
+    let begin = |key: &str, with: &RaceStart| block_on(s.pool.begin_race(key, race, with));
+    let said = why(begin("b", &start(2)));
+    assert!(said.contains("three repairs"), "{said}");
+    let tasks = begin("b", &start(1)).unwrap();
+    assert_eq!(
+        begin("b", &start(1)).unwrap(),
+        tasks,
+        "asked again, it is the same race"
+    );
+    assert!(why(begin("c", &start(1))).contains("not over"));
+
+    // Nobody joins later, and the race itself has nothing to run.
+    let late = WorkItemDraft {
+        parent_id: Some(race),
+        ..task(&s, "late")
+    };
+    assert!(block_on(s.pool.create_work_item(&StoreCaller::Host, &late)).is_err());
+    assert!(why(s.run_in(race, "itself", s.sandbox())).contains("is a race"));
+
+    let place = |key: &str| {
+        let path = format!("/s/sandboxes/{}/{key}/work/alpha", s.a);
+        s.workspace(key, CheckoutKind::Worktree, path)
+    };
+    let first = s.run_in(tasks[0], "r0", place("0123456789abcde0")).unwrap();
+    block_on(s.pool.claim_step(&first.session, "d")).unwrap();
+    let end = TurnSettlement {
+        outcome: Outcome::Succeeded,
+        reason: "test".into(),
+        native_thread_id: Some("t1".into()),
+        turn_id: Some("v1".into()),
+        model: None,
+        verification: None,
+        usage: Some(sei_types::store::Usage {
+            output_tokens: Some(100),
+            ..Default::default()
+        }),
+        cause: None,
+    };
+    block_on(s.pool.finish_step(&first.session, end, None)).unwrap();
+    assert!(!block_on(s.pool.race_repair(tasks[1])).unwrap());
+    let more = WorkItemChange::Update {
+        depends_on: vec![],
+        not_depends_on: vec![],
+        goal_id: None,
+        max_open: None,
+        max_drafts: None,
+        budget: Some(budget(200)),
+        share_results: None,
+    };
+    s.set("more", race, more).unwrap();
+    let repair = || block_on(s.pool.race_repair(tasks[1])).unwrap();
+    assert_eq!((repair(), repair()), (true, false));
+
+    // What a check printed about the work of a Session goes with that Session.
+    let judged = Judged {
+        trials: vec![Trial {
+            status: "failed".into(),
+            output: "marker of the work".into(),
+            ..Trial::default()
+        }],
+        ..Judged::default()
+    };
+    let snapshot = format!("cpk_{}", ulid::Ulid::generate()).parse().unwrap();
+    block_on(s.pool.race_judged(tasks[0], snapshot, &judged)).unwrap();
+    let kept = || -> bool {
+        let find =
+            "SELECT instr(plan_artifact_json,'marker of the work')>0 FROM work_items WHERE id=?";
+        let db = s.db();
+        db.query_row(find, [race.to_string()], |r| r.get(0))
+            .unwrap()
+    };
+    assert!(kept());
+    let session = first.session.session_id;
+    s.erases(
+        session,
+        PurgeTarget::Session {
+            session,
+            shared: false,
+        },
+    );
+    assert!(!kept());
 }
 
 #[test]
@@ -2797,6 +2926,8 @@ fn a_bot_woken_for_two_checks_says_which_one_its_suggestion_is_for() {
         done_when: None,
         check: Some(checks[1]),
         subject: None,
+        race: Vec::new(),
+        budget: None,
     };
     let fix = block_on(s.pool.propose(turn.physical_session_id, "1", &named)).unwrap();
     assert_eq!(s.looked(checks[1]).tasks, [fix.to_string()]);
@@ -3054,9 +3185,16 @@ impl Space {
 
     /// The person erases the last thing that was said in this turn.
     fn erase(&self, turn: &DelegatedSession) {
+        let target = PurgeTarget::Event {
+            agent: turn.session_id,
+            event: self.last_event(turn),
+        };
+        self.erases(turn.session_id, target);
+    }
+
+    fn erases(&self, agent: AgentId, target: PurgeTarget) {
         let device = format!("dev_{}", ulid::Ulid::generate());
-        let grant =
-            json!([{ "permission": "history.purge", "target": { "agent": turn.session_id } }]);
+        let grant = json!([{ "permission": "history.purge", "target": { "agent": agent } }]);
         self.db()
             .execute(
                 "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
@@ -3067,10 +3205,6 @@ impl Space {
         let caller = StoreCaller::Device {
             id: device.parse().unwrap(),
             member_id: "owner".into(),
-        };
-        let target = PurgeTarget::Event {
-            agent: turn.session_id,
-            event: self.last_event(turn),
         };
         let review = block_on(self.pool.purge_preview(&caller, &target)).unwrap();
         let request = PurgeRequest {

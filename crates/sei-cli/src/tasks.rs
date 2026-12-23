@@ -1,5 +1,5 @@
 //! `sei tasks` and `sei run`: what is to be done, and each time it was tried.
-use crate::{Verify, attended, by_a_person, call, exec, fail, line, new_key, send};
+use crate::{Verify, attended, by_a_person, call, exec, fail, line, new_key, race, send};
 use sei_types::policy::SpendingLimit;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -100,6 +100,9 @@ pub enum Tasks {
         /// Goal, what its Tasks do.
         #[arg(long, value_name = "on|off", value_parser = super::on_off)]
         share_results: Option<bool>,
+        /// For a race: whether Sei picks by itself when there is no doubt.
+        #[arg(long, value_name = "on|off", value_parser = super::on_off)]
+        auto_pick: Option<bool>,
     },
     /// Let a draft become an open Task.
     Approve { task: String },
@@ -118,6 +121,57 @@ pub enum Tasks {
     /// Begin nothing new for a Goal: no check, no suggestion, no next time of a schedule. What was
     /// approved is still carried out.
     End { goal: String },
+    /// Give a Task to two or three agents at once. Each works in a checkout of its own, all of them
+    /// from the same commit. The Task's check then judges each result in a new checkout, where
+    /// changes to the check itself do not count.
+    ///
+    /// Waits for all of them. Exits 0 only when one did what was asked. When none did, the same
+    /// command starts another round.
+    Race {
+        task: String,
+        /// Two or three harnesses, each with a model if you want to name one, such as
+        /// `codex,claude:opus`.
+        #[arg(
+            id = "race",
+            long = "with",
+            value_name = "HARNESS[:MODEL]",
+            value_delimiter = ',',
+            required = true
+        )]
+        with: Vec<String>,
+        #[command(flatten)]
+        how: race::RaceRules,
+        /// How often each may repair after its check failed: once, or not at all.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=1))]
+        repair_attempts: Option<u8>,
+        /// Let the harnesses see this environment variable. Repeat for each.
+        #[arg(long = "pass-env", value_name = "NAME")]
+        pass_env: Vec<String>,
+        /// Return once they have started. They go on.
+        #[arg(long)]
+        no_wait: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the candidates of a race side by side.
+    Compare {
+        race: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Go on with one candidate of a race. The others keep what they did. Nothing is delivered.
+    Pick {
+        candidate: String,
+        /// The version you looked at, as `sei tasks compare` shows it. If anything changed since,
+        /// nothing is done.
+        #[arg(long, value_name = "VERSION")]
+        seen: String,
+        /// Stop the others, which only a candidate that passed the check allows.
+        #[arg(long)]
+        stop_others: bool,
+    },
+    /// Take the choice back, so that another candidate can be picked.
+    Unpick { race: String },
     /// Accept what a Task delivered. What waited for it may go on.
     Complete { task: String },
     /// Bring what a completed Task left to a branch: it is put together with what is there, checked
@@ -410,7 +464,11 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             budget_tokens,
             no_budget,
             share_results,
+            auto_pick,
         } => {
+            if let Some(on) = auto_pick {
+                race::auto_pick(home, &id, on).await?;
+            }
             if share_results == Some(true) {
                 by_a_person().map_err(fail)?;
             }
@@ -436,6 +494,27 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             change(home, "work_item.allow", params).await
         }
         Tasks::End { goal } => change(home, "work_item.end", json!({ "work_item_id": goal })).await,
+        Tasks::Race {
+            task,
+            with,
+            how,
+            repair_attempts,
+            pass_env,
+            no_wait,
+            json,
+        } => {
+            let mut asked = how.asked(&task, &with);
+            asked["repair_attempts"] = json!(repair_attempts);
+            asked["pass_env"] = json!(pass_env);
+            race::start(home, asked, (no_wait, json)).await
+        }
+        Tasks::Compare { race, json } => race::compare(home, &race, json).await,
+        Tasks::Pick {
+            candidate,
+            seen,
+            stop_others,
+        } => race::pick(home, &candidate, &seen, stop_others).await,
+        Tasks::Unpick { race } => race::unpick(home, &race).await,
         Tasks::Complete { task } => {
             change(home, "work_item.complete", json!({ "work_item_id": task })).await
         }

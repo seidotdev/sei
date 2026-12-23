@@ -2,7 +2,7 @@
 use super::{
     Result, StoreError, StorePool, duties, effects, feed, patrols,
     project::NOW,
-    queue, results,
+    queue, race, results,
     runs::{self, against},
     session, steps,
 };
@@ -575,6 +575,11 @@ pub(super) fn undeliverable(db: &Connection, id: &str) -> Result<Option<&'static
         &[
             ("w.kind<>'task'", "a Goal is not closed by one delivery"),
             (
+                race::IS.0,
+                "this is a race: pick a candidate with `sei tasks pick`, and complete that one",
+            ),
+            (race::UNPICKED.0, race::UNPICKED.1),
+            (
                 "w.execution_mode='wake_bot'",
                 "this Task only wakes its Bot, so it delivers nothing",
             ),
@@ -713,7 +718,7 @@ fn cancel_some(tx: &Transaction<'_>, root: &str) -> Result<CancelProgress> {
     Ok(CancelProgress { left, running })
 }
 
-fn close(tx: &Transaction<'_>, id: &str, how: &str) -> Result<()> {
+pub(super) fn close(tx: &Transaction<'_>, id: &str, how: &str) -> Result<()> {
     tx.execute(
         &format!("UPDATE work_items SET {how},next_run_at=NULL,last_progress_at={NOW},updated_at={NOW} WHERE id=?"),
         [id],
@@ -724,7 +729,10 @@ fn close(tx: &Transaction<'_>, id: &str, how: &str) -> Result<()> {
         tx.query_row("SELECT parent_id FROM work_items WHERE id=?", [id], |r| {
             r.get(0)
         })?;
-    parent.map_or(Ok(()), |parent| settle(tx, &parent))
+    match parent {
+        Some(parent) if !race::closed(tx, &parent, id)? => settle(tx, &parent),
+        _ => Ok(()),
+    }
 }
 
 /// `seen` is the version of the card that this answers, if it answers one.

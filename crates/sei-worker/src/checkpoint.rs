@@ -181,6 +181,68 @@ pub fn current_tree(repo: &Path) -> io::Result<String> {
     tree_of(&root, head.as_deref())
 }
 
+/// Changed and untracked files of the work tree, as they would be in a snapshot of it.
+pub fn uncommitted(repo: &Path) -> io::Result<Vec<String>> {
+    let root = toplevel(repo)?;
+    let head =
+        head_of(&root).ok_or_else(|| io::Error::other("the repository has no commit yet"))?;
+    let tree = tree_of(&root, Some(&head))?;
+    let changed = changes(&root, &head, &tree)?;
+    Ok(changed.into_iter().map(|change| change.path).collect())
+}
+
+/// `commit` with these paths as they are in the work tree now, as a commit kept under
+/// `refs/sei/starts/<id>`. The user's own index and files stay as they are.
+pub fn with_paths(repo: &Path, commit: &str, paths: &[String], id: &str) -> io::Result<String> {
+    let root = toplevel(repo)?;
+    let index = ScratchIndex::new(&root)?;
+    git(&root, &index.env(), &["read-tree", commit])?;
+    let mut args = vec!["--literal-pathspecs", "add", "-A", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    git(&root, &index.env(), &args)?;
+    let tree = text(git(&root, &index.env(), &["write-tree"])?);
+    let message = "changes that were not committed yet";
+    let made = git(
+        &root,
+        &[],
+        &["commit-tree", &tree, "-p", commit, "-m", message],
+    )?;
+    let made = text(made);
+    git(
+        &root,
+        &[],
+        &["update-ref", &format!("refs/sei/starts/{id}"), &made],
+    )?;
+    Ok(made)
+}
+
+/// Write `paths` into the checkout `into` as they are in `commit` of `repo`, and remove those that
+/// it does not have. Git follows no link on the way, so nothing outside of `into` is touched.
+pub fn put_back(repo: &Path, commit: &str, paths: &[String], into: &Path) -> io::Result<()> {
+    let index = ScratchIndex::new(repo)?;
+    let tree = format!("--work-tree={}", into.to_string_lossy());
+    let there: Vec<&String> = (paths.iter())
+        .filter(|path| git(repo, &[], &["cat-file", "-e", &format!("{commit}:{path}")]).is_ok())
+        .collect();
+    let gone: Vec<&String> = paths.iter().filter(|path| !there.contains(path)).collect();
+    if !gone.is_empty() {
+        // An index that has them, so that Git takes them away.
+        git(repo, &index.env(), &["read-tree", "--empty"])?;
+        let mut args = vec![&tree, "--literal-pathspecs", "add", "-f", "--"];
+        args.extend(gone.iter().map(|path| path.as_str()));
+        git(repo, &index.env(), &args)?;
+        let mut args = vec![&tree, "--literal-pathspecs", "rm", "-q", "-f", "--"];
+        args.extend(gone.iter().map(|path| path.as_str()));
+        git(repo, &index.env(), &args)?;
+    }
+    if !there.is_empty() {
+        let mut args = vec![&tree, "--literal-pathspecs", "checkout", "-q", commit, "--"];
+        args.extend(there.iter().map(|path| path.as_str()));
+        git(repo, &index.env(), &args)?;
+    }
+    Ok(())
+}
+
 /// Git's empty tree, the base of a repository with no commits.
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
