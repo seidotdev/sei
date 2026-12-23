@@ -255,7 +255,7 @@ impl OperationProof<'_> {
                     || !tx.query_row("SELECT EXISTS(SELECT 1 FROM timeline_events i JOIN timeline_events e ON e.id=i.causation_event_id
                         WHERE i.id=?1 AND e.id=?2 AND i.agent_id=e.agent_id AND i.physical_session_id=?3
                           AND e.physical_session_id=i.physical_session_id AND i.turn_id=?4 AND e.turn_id=i.turn_id
-                          AND e.kind='message.user' AND e.actor_kind='user' AND e.segment_id=i.segment_id
+                          AND e.kind='message.user' AND e.actor_kind IN ('user','system') AND e.segment_id=i.segment_id
                           AND e.stream_seq+1=i.stream_seq AND e.batch_end_stream_seq=i.stream_seq AND i.batch_end_stream_seq=i.stream_seq)",
                         (self.op.id.to_string(),request.input_id.to_string(),request.target.physical_session_id.to_string(),&request.target.turn_id),
                         |r|r.get::<_,bool>(0))? {

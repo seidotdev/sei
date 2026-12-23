@@ -1,7 +1,7 @@
 //! Bots: who they are, where they may work, and the Tasks they suggest. A Bot starts nothing by
 //! itself unless rules that the model has no say in allow exactly that.
 use super::{
-    Result, StoreError, StorePool, estop, graph, handoff,
+    Result, StoreError, StorePool, duties, estop, graph, handoff,
     project::{NOW, new_id, root_segment},
     session,
 };
@@ -420,6 +420,11 @@ fn propose(
     let bot = speaking(tx, &turn)?;
     // Somebody who stopped everything did not ask for more.
     estop::refuse_new(tx, None)?;
+    if duties::unread(tx, &bot, &turn)? {
+        return Err(StoreError::CannotRun(
+            "look at sei_board first: it says what happened to a Task that was given back to you",
+        ));
+    }
     let long = |text: &Option<String>| text.as_ref().is_some_and(|text| text.len() > TEXT);
     let title = asked.title.trim();
     if key.trim().is_empty()

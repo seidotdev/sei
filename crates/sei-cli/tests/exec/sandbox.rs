@@ -639,6 +639,23 @@ fn a_bot_starts_only_the_one_task_you_named_and_the_rest_when_you_approve() {
         "{board}"
     );
 
+    // Taken over, it is left alone. Given back, the Bot reads what was said and has it go on.
+    let session = of("two")["session_id"].as_str().unwrap().to_owned();
+    said(&["session", "takeover", &session]);
+    assert!(refused(home, &["tasks", "run", &id("two")]).contains("took"));
+    said(&["session", "send", &session, "fake:edit I did the hard part"]);
+    wait_for("the turn of the person", || !live(home, &session));
+    said(&["session", "hand-back", &session]);
+    wait_for("the Bot to have it go on", || {
+        let runs = of("two")["runs"].clone();
+        runs.as_array().unwrap().len() == 2 && !runs[0]["outcome"].is_null()
+    });
+    assert_eq!(of("two")["runs"][0]["outcome"], "completed");
+    let bots = walk(&home.join("space/bots"));
+    let woken = bots.iter().find(|f| f.ends_with("turns.log.woken"));
+    let woken = fs::read_to_string(woken.unwrap()).unwrap();
+    assert!(woken.contains("I did the hard part"), "{woken}");
+
     // What it may start by itself does not need a terminal, until the model is another one.
     let may = ["bot", "policy", "set", "builder", "--project", &project];
     said(&[&may[..], &["--allow-dispatch", "--max-open", "9"]].concat());

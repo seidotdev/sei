@@ -142,6 +142,9 @@ pub enum InputOrigin {
     /// The user the daemon runs as, from the peer check on its local socket.
     #[serde(rename = "origin_local_uid")]
     LocalUser(u32),
+    /// Sei itself, and only to a Bot that leads work something happened to.
+    #[serde(rename = "origin_host")]
+    Host {},
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1735,6 +1738,34 @@ pub struct DutyWake {
     pub run_id: Option<String>,
 }
 
+/// Something that came back to a lead, as it stands when the lead looks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Woken {
+    pub work_item_id: String,
+    pub title: String,
+    pub why: Option<String>,
+    /// The Tasks of the batch that came back.
+    pub parts: Vec<String>,
+    /// What was said in the Task's Session while a person had it.
+    pub since: Vec<Heard>,
+    /// There was more before that.
+    pub more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Heard {
+    pub at: String,
+    pub by: String,
+    pub text: String,
+}
+
+/// A Task that its lead wants to go on, because of this duty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoOn {
+    pub duty_id: String,
+    pub work_item_id: crate::id::WorkItemId,
+}
+
 /// How a Bot followed up, with the ID of what shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FollowUp {
@@ -2019,6 +2050,31 @@ pub trait TaskStore {
     ) -> StoreResult<GateAnswered>;
 }
 
+/// A Task that a person took over, or had taken over last.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Takeover {
+    /// Names this one takeover. Only it can be given back with it.
+    pub held_ref: String,
+    pub held: bool,
+    pub held_at: String,
+    pub work_item_id: crate::id::WorkItemId,
+    pub title: String,
+    pub session_id: AgentId,
+    /// The Bot that goes on with the Task after it.
+    pub lead: Option<AgentId>,
+}
+
+/// A person takes the Task of a Session out of the hands of its Bot, and gives it back.
+pub trait TakeoverStore {
+    /// By a Session with one open Task, or by the Task. `None` when nobody ever took it over.
+    async fn takeover(&self, of: &str) -> StoreResult<Option<Takeover>>;
+    /// Nothing starts or goes on for the Task from now on except what a person sends.
+    async fn hold_task(&self, of: &str) -> StoreResult<Takeover>;
+    /// Ends the takeover `held_ref`, and has the lead look at what happened meanwhile. To say it
+    /// again does nothing, and it never ends a later one.
+    async fn hand_back(&self, of: &str, held_ref: &str) -> StoreResult<Takeover>;
+}
+
 /// Who follows up on what was sent out. Nothing here starts a run of a Goal.
 pub trait DutyStore {
     /// Watch over `tasks`, parts of `work_item`, before the first of them runs. Its lead is woken
@@ -2029,10 +2085,22 @@ pub trait DutyStore {
         work_item: crate::id::WorkItemId,
         tasks: &[crate::id::WorkItemId],
     ) -> StoreResult<String>;
-    /// The leads to wake now. One that does not take it is woken again, a few times.
-    async fn due_wakes(&self) -> StoreResult<Vec<DutyWake>>;
-    /// `lead` takes it into `turn`. `false` when there is nothing left to do about it.
-    async fn admit_wake(&self, duty: &str, lead: AgentId, turn: &str) -> StoreResult<bool>;
+    /// Put one input from Sei in the queue of each lead that something came back to, for all of it
+    /// together. A lead whose turn did not follow up is woken again, a few times.
+    async fn wake_leads(&self) -> StoreResult<Vec<DutyWake>>;
+    /// What the lead's running turn was woken for. Only what it read here can go on in that turn,
+    /// and its last words then count as the answer to all of it.
+    async fn woken_for(&self, turn: PhysicalSessionId) -> StoreResult<Vec<Woken>>;
+    /// The turn wants the Task to go on that a person just gave back.
+    async fn goes_on(
+        &self,
+        turn: PhysicalSessionId,
+        task: crate::id::WorkItemId,
+    ) -> StoreResult<()>;
+    /// What turns that ended want to go on.
+    async fn to_go_on(&self) -> StoreResult<Vec<GoOn>>;
+    /// It goes on with this run, or cannot.
+    async fn went_on(&self, duty: &str, run: Option<&str>) -> StoreResult<()>;
     async fn follow_up(&self, duty: &str, lead: AgentId, how: &FollowUp) -> StoreResult<()>;
 }
 

@@ -846,7 +846,7 @@ fn settle(
             session.to_string(),
         ),
     )?;
-    duties::let_go(tx, &session.to_string())
+    duties::turn_ended(tx, session, physical, end.outcome)
 }
 
 /// What the vendor's thread holds word for word now that it confirmed `turn`: the positions

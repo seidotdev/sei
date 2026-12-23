@@ -566,7 +566,8 @@ pub(super) fn end(tx: &Transaction<'_>, run: &str, outcome: &str) -> Result<RunS
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     tx.execute(
-        &format!("UPDATE work_items SET active_agent_id=NULL,last_progress_at={NOW},updated_at={NOW} WHERE id=? AND active_agent_id=?"),
+        &format!("UPDATE work_items SET active_agent_id=CASE WHEN held_by_member_id IS NOT NULL THEN active_agent_id END,
+           last_progress_at={NOW},updated_at={NOW} WHERE id=? AND active_agent_id=?"),
         (&task, &agent),
     )?;
     // Guidance the run never took was meant for it alone. Its sender decides what becomes of it.

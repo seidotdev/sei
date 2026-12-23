@@ -248,6 +248,7 @@ def compact():
     finish("completed")
 
 calls, asks = 0, []
+woken = False
 def diary(prompt):
     # Codex keeps the tools a thread was started with.
     name, arguments = prompt.rsplit("fake:diary ", 1)[1].split(" ", 1)
@@ -271,6 +272,11 @@ def told(result):
     with open(os.environ["FAKE_TURNS_LOG"] + ".diary", "w") as f:
         json.dump(result, f)
     name, arguments = asks.pop(0)
+    if woken and name == "sei_board":
+        text = result["contentItems"][0]["text"]
+        with open(os.environ["FAKE_TURNS_LOG"] + ".woken", "w") as f:
+            f.write(text)
+        asks.extend(("sei_continue_task", {"task": one["work_item_id"]}) for one in json.loads(text)["waiting"])
     call = {"type": "dynamicToolCall", "id": "d%d" % calls, "tool": name, "arguments": arguments,
             "contentItems": result["contentItems"], "success": result["success"], "status": "completed"}
     send({"method": "item/completed", "params": {"threadId": thread, "turnId": "u1", "item": call}})
@@ -393,6 +399,10 @@ for line in sys.stdin:
         sent("prompt:" + prompt)
         if "fake:" in prompt:
             mode = prompt.rsplit("fake:", 1)[1].split()[0]
+        # Sei's own words to a Bot: it looks, and then wants all of it to go on.
+        woken = "Call sei_board first" in prompt.rsplit("fake:", 1)[-1]
+        if woken:
+            mode, prompt = "diary", "fake:diary sei_board {}"
         if prompt.startswith("The acceptance check failed"):
             mode = state("repair") or "count"
         if prompt.startswith("The usage limit"):

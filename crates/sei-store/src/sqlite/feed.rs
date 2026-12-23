@@ -21,6 +21,8 @@ const BACKGROUND_HOURS: i64 = 1;
 /// A question names what it holds up, one by one.
 const TASKS: usize = 20;
 const DEMAND: usize = 2000;
+/// Whoever took a Task over is reminded of it after this long. Nothing else comes of it.
+const HELD_MINUTES: i64 = 30;
 
 fn option(id: &str, label: &str, refused: Option<&str>) -> CardOption {
     CardOption {
@@ -300,12 +302,46 @@ fn sessions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
     Ok(())
 }
 
+/// Tasks that somebody took over and seems to have left.
+fn held(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
+    let mut query = db.prepare(&format!(
+        "SELECT w.held_ref,w.title,w.project_id,w.id,w.bound_agent_id,w.owner_agent_id,w.held_at
+         FROM work_items w JOIN agents a ON a.id=w.bound_agent_id
+         WHERE w.lifecycle='open' AND w.held_by_member_id IS NOT NULL AND a.status<>'running'
+           AND julianday(w.held_at)<julianday('now','-{HELD_MINUTES} minutes')
+           AND NOT EXISTS(SELECT 1 FROM timeline_events e WHERE e.agent_id=a.id AND e.seq>w.held_seq
+             AND julianday(e.occurred_at)>=julianday('now','-{HELD_MINUTES} minutes'))"
+    ))?;
+    let rows = query.query_map([], |r| {
+        Ok(FeedCard {
+            card_id: r.get(0)?,
+            kind: "held".into(),
+            version: String::new(),
+            needs_you: false,
+            title: r.get(1)?,
+            project_id: r.get(2)?,
+            work_item_id: r.get(3)?,
+            session_id: r.get(4)?,
+            lead: r.get(5)?,
+            options: vec![option("hand_back", "Give it back to its Bot", None)],
+            details: json!({}),
+            blocks: 0,
+            created_at: r.get(6)?,
+        })
+    })?;
+    for card in rows {
+        cards.push(versioned(card?)?);
+    }
+    Ok(())
+}
+
 /// What a person has to decide comes first, and of that what holds up the most.
 fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     let mut all = Vec::new();
     questions(db, &mut all)?;
     tasks(db, &mut all)?;
     sessions(db, &mut all)?;
+    held(db, &mut all)?;
     all.sort_by(|a, b| {
         let first = |c: &FeedCard| (!c.needs_you, -c.blocks);
         (first(a), &a.created_at, &a.card_id).cmp(&(first(b), &b.created_at, &b.card_id))

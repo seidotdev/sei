@@ -435,6 +435,22 @@ enum Session {
         #[command(flatten)]
         step: purge::Step,
     },
+    /// Take the Task of this Session over from its Bot. What runs now runs to its end; after that
+    /// only you go on with it, until you hand it back. Other Tasks are not affected.
+    Takeover {
+        /// Full Session ID or exact name, or the Task's ID.
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Give a Task that you took over back to its Bot, which first reads what happened to it
+    /// meanwhile.
+    HandBack {
+        /// Full Session ID or exact name, or the Task's ID.
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show what the running turn is doing, as far as its harness reported it.
     Status {
         /// Full Session ID or exact name.
@@ -1315,6 +1331,38 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             let params = json!({ "target": session_id, "shared": shared });
             return purge::run(home, "agent.purge", params, &session_id, step).await;
         }
+        Session::Takeover { target, json } => {
+            by_a_person().map_err(fail)?;
+            let params = json!({ "target": target });
+            let held = (call(home, "agent.takeover", params, None).await).map_err(fail)?;
+            if json {
+                println!("{held}");
+                return Ok(());
+            }
+            println!("taken over  {}", held_line(&held));
+            return Ok(());
+        }
+        Session::HandBack { target, json } => {
+            by_a_person().map_err(fail)?;
+            let params = json!({ "target": target });
+            let held = (call(home, "agent.holder", params, None).await).map_err(fail)?;
+            if held["held"] != true {
+                return Err((1, "nobody has taken this Task over".into()));
+            }
+            let params = json!({ "target": held["work_item_id"], "held_ref": held["held_ref"] });
+            let params = match remote::chosen() {
+                // A device names Sessions only.
+                Some(_) => json!({ "target": held["session_id"], "held_ref": held["held_ref"] }),
+                None => params,
+            };
+            let done = (call(home, "agent.hand_back", params, None).await).map_err(fail)?;
+            if json {
+                println!("{done}");
+                return Ok(());
+            }
+            println!("handed back  {}", held_line(&done));
+            return Ok(());
+        }
         Session::Status { target, json } => {
             let params = json!({ "target": target });
             let found = (call(home, "agent.get", params, None).await).map_err(fail)?;
@@ -1325,6 +1373,12 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             let text = |v: &serde_json::Value| line(v.as_str().unwrap_or_default());
             println!("{}  {}", text(&found["session_id"]), text(&found["status"]));
             println!("{}", next_line(&found["next"]));
+            if found["takeover"].is_object() {
+                println!(
+                    "you took its Task over at {}; `sei session hand-back` gives it back",
+                    text(&found["takeover"]["held_at"])
+                );
+            }
             if let Some(tokens) = found["context"]["tokens"].as_i64() {
                 match (
                     found["context"]["window"].as_i64(),
@@ -1614,6 +1668,11 @@ fn remedy(cause: &str, vendor: &str) -> String {
         "service_down" => "The thread is kept: check what the turn did, then resume".into(),
         _ => String::new(),
     }
+}
+
+fn held_line(held: &serde_json::Value) -> String {
+    let text = |key: &str| line(held[key].as_str().unwrap_or_default());
+    format!("{}  {}", text("work_item_id"), text("title"))
 }
 
 fn next_line(choice: &serde_json::Value) -> String {

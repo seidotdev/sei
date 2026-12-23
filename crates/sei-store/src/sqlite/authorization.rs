@@ -53,24 +53,9 @@ impl Authority<'_> {
     pub(super) fn may_run(&self, target: GrantTarget) -> Result<()> {
         self.require(Permission::WorkspaceWrite, target)?;
         match target {
-            GrantTarget::Agent(id) if self.confined(id)? => Ok(()),
+            GrantTarget::Agent(id) if confined(self.db, &id.to_string())? => Ok(()),
             _ => self.require(Permission::WorkspaceWrite, GrantTarget::Space(self.space)),
         }
-    }
-
-    /// Whether all that runs for this Session is in a sandbox. The Worker goes by the same place,
-    /// and runs nothing there that it cannot confine.
-    fn confined(&self, id: AgentId) -> Result<bool> {
-        let root: Option<String> = (self.db)
-            .query_row(
-                "SELECT c.root_path FROM agents a JOIN workspaces w ON w.id=a.workspace_id
-                 JOIN checkouts c ON c.id=w.checkout_id
-                 WHERE a.id=? AND a.kind='session' AND c.is_sei_managed=1 AND c.cleaned_at IS NULL",
-                [id.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(root.is_some_and(|root| sei_types::sandbox::place(root.as_ref()).is_some()))
     }
 
     // A Space manager or a direct Agent manager can remove a stale grant even after deletion.
@@ -312,6 +297,21 @@ pub(super) fn may_read<T>(
     Ok(found)
 }
 
+/// Whether all that runs for this Session is in a sandbox. The Worker goes by the same place, and
+/// runs nothing there that it cannot confine.
+pub(super) fn confined(db: &rusqlite::Connection, session: &str) -> Result<bool> {
+    let root: Option<String> = db
+        .query_row(
+            "SELECT c.root_path FROM agents a JOIN workspaces w ON w.id=a.workspace_id
+             JOIN checkouts c ON c.id=w.checkout_id
+             WHERE a.id=? AND a.kind='session' AND c.is_sei_managed=1 AND c.cleaned_at IS NULL",
+            [session],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(root.is_some_and(|root| sei_types::sandbox::place(root.as_ref()).is_some()))
+}
+
 /// Check that `origin` may give `agent` an input now. Returns the member a device belongs to.
 pub(super) fn input_origin(
     tx: &Connection,
@@ -323,6 +323,11 @@ pub(super) fn input_origin(
         #[cfg(unix)]
         InputOrigin::LocalUser(uid) if uid == nix::unistd::geteuid().as_raw() => Ok(None),
         InputOrigin::LocalUser(_) => Err(StoreError::Forbidden),
+        InputOrigin::Host {} => tx
+            .prepare_cached("SELECT 1 FROM agents WHERE id=? AND kind='bot'")?
+            .exists([agent.to_string()])?
+            .then_some(None)
+            .ok_or(StoreError::Forbidden),
         InputOrigin::Device(id) => {
             let (auth, member) = authority_of(tx, id)?;
             auth.may_run(GrantTarget::Agent(agent))?;
@@ -375,11 +380,15 @@ pub(super) fn authorize(
             let agent = op.expected.agent_id;
             let device = match req.origin {
                 InputOrigin::Device(device) => device,
-                InputOrigin::LocalUser(uid) => {
-                    input_origin(tx, agent, req.origin)?;
+                origin @ (InputOrigin::LocalUser(_) | InputOrigin::Host {}) => {
+                    input_origin(tx, agent, origin)?;
+                    let uid = match origin {
+                        InputOrigin::LocalUser(uid) => Some(uid),
+                        _ => None,
+                    };
                     let queued: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM agent_queue_items WHERE id=? AND agent_id=? AND origin_local_uid=?
-                           AND origin_device_id IS NULL AND sender_ref IS NULL AND target_task_id IS NULL)",
+                        "SELECT EXISTS(SELECT 1 FROM agent_queue_items WHERE id=? AND agent_id=? AND origin_local_uid IS ?3
+                           AND origin_host=(?3 IS NULL) AND origin_device_id IS NULL AND sender_ref IS NULL AND target_task_id IS NULL)",
                         (req.target.queue_item_id.to_string(), agent.to_string(), uid),
                         |r| r.get(0),
                     )?;

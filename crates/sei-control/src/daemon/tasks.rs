@@ -560,8 +560,41 @@ async fn due(shared: &Arc<Shared>, left: Vec<DueStep>) -> Result<Option<Duration
         });
     }
     due?;
+    leads(shared).await?;
     let next = shared.store.next_wake().await?;
     Ok(next.map(|ms| Duration::from_millis(ms.max(0) as u64)))
+}
+
+/// Start what a lead wants to go on, and wake each lead that something came back to.
+async fn leads(shared: &Arc<Shared>) -> Result<(), SeiError> {
+    use sei_store::DutyStore;
+    for next in shared.store.to_go_on().await? {
+        let asked = json!({ "work_item_id": next.work_item_id, "background": true });
+        // After a crash in between, it is still the same run.
+        let key = Some(format!("duty/{}", next.duty_id));
+        let run = match accept_run(shared, &asked, key).await {
+            Ok((accepted, launch)) => {
+                bots::go(shared, launch);
+                accepted["run"]["run_id"].as_str().map(str::to_owned)
+            }
+            // The next daemon does it.
+            Err(e) if e.code == ErrorCode::DaemonShuttingDown => continue,
+            Err(e) => {
+                eprintln!("sei: {} did not go on: {}", next.work_item_id, e.message);
+                None
+            }
+        };
+        shared.store.went_on(&next.duty_id, run.as_deref()).await?;
+    }
+    let mut woken: Vec<_> = (shared.store.wake_leads().await?.into_iter())
+        .map(|wake| wake.lead)
+        .collect();
+    woken.sort();
+    woken.dedup();
+    for lead in woken {
+        queue::pump(shared, lead);
+    }
+    Ok(())
 }
 
 /// Carry out a step without anybody waiting for it. All that a new turn is checked for is checked

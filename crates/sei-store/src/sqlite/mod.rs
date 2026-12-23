@@ -30,6 +30,7 @@ mod retry;
 mod runs;
 mod session;
 mod steps;
+mod takeover;
 mod workspaces;
 pub use retry::{ClosedAttempt, JournalRecord, RetryBilling, RetryEvidenceSource};
 mod repos;

@@ -109,6 +109,10 @@ pub(super) async fn respond(
             json!({ "target": session, "interactive": params["interactive"] }),
         ),
         "stop" => ("session.stop", json!({ "session_id": session })),
+        "hand_back" => (
+            "agent.hand_back",
+            json!({ "target": card.work_item_id, "held_ref": id }),
+        ),
         _ => return Err(closed()),
     };
     let view = acting(view, &card, runs(method)).await?;

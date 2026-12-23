@@ -8,7 +8,7 @@ use sei_link::{
     uds,
 };
 use sei_store::{
-    CheckpointStore, EffectStore, ProjectStore, SessionStore, WorkspaceStore,
+    CheckpointStore, EffectStore, ProjectStore, SessionStore, TakeoverStore, WorkspaceStore,
     sqlite::{StoreError, StorePool},
 };
 use sei_types::{
@@ -258,6 +258,8 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "agent.fork"
         | "agent.rewind" => (WorkspaceWrite, About::Session("target")),
         "session.stop" => (WorkspaceWrite, About::Session("session_id")),
+        "agent.holder" => (WorkspaceRead, About::Session("target")),
+        "agent.takeover" | "agent.hand_back" => (WorkspaceWrite, About::Session("target")),
         "surface.list" => (WorkspaceRead, About::Each),
         "surface.attach" => (WorkspaceRead, About::Workspace),
         "surface.open" | "surface.resize" | "surface.close" => (WorkspaceWrite, About::Workspace),
@@ -283,6 +285,7 @@ fn harmless(method: &str) -> bool {
             | "bot.list"
             | "estop.status"
             | "agent.queue_list"
+            | "agent.holder"
             | "usage.get"
             | "diary.search"
             | "checkpoint.list"
@@ -1457,8 +1460,9 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
         }
         result
     });
-    if run.is_some_and(|run| run.wakes_at.is_some()) {
-        // Before this turn is counted out, or nothing would keep the daemon up.
+    if !parked && (run.is_some() || place.project.is_none()) {
+        // It may rest, or something came back to a lead. Before this turn is counted out, or
+        // nothing would keep the daemon up.
         shared.update(|life| life.resting = true);
         shared.alarm.notify_one();
     }
@@ -2049,6 +2053,9 @@ async fn handle(
             found["inputs"] = json!(shared.store.queue(session).await?);
             found["operations"] =
                 json!(sei_store::BranchStore::operations(&shared.store, session).await?);
+            // Most Sessions have no Task that could be taken over.
+            let held = shared.store.takeover(&session.to_string()).await;
+            found["takeover"] = json!(held.ok().flatten().filter(|held| held.held));
             // Whether this daemon still has the Worker that would report more.
             let live = shared.live.lock().unwrap().get(&session).cloned();
             found["live"] = json!(live.is_some());
@@ -2056,6 +2063,27 @@ async fn handle(
                 found["turn"]["tools"] = json!(*live.tools.lock().unwrap());
             }
             Ok(found)
+        }
+        "agent.holder" => {
+            let of = held_target(shared, params).await?;
+            Ok(json!(shared.store.takeover(&of).await?))
+        }
+        "agent.takeover" => {
+            let of = held_target(shared, params).await?;
+            Ok(json!(shared.store.hold_task(&of).await?))
+        }
+        "agent.hand_back" => {
+            let of = held_target(shared, params).await?;
+            let held = params["held_ref"].as_str().ok_or_else(|| {
+                error(
+                    ErrorCode::InvalidParams,
+                    "name the takeover that ends, by its held_ref",
+                )
+            })?;
+            let done = shared.store.hand_back(&of, held).await?;
+            shared.update(|life| life.resting = true);
+            shared.alarm.notify_one();
+            Ok(json!(done))
         }
         "agent.send" => queue::send(shared, params, key).await,
         "agent.queue_list" => queue::list(shared, params).await,
@@ -2909,6 +2937,16 @@ async fn continuation(
         redactor,
         workspace: Some(workspace.workspace_id),
     })
+}
+
+/// A Task by its ID, or the Session it runs in.
+async fn held_target(shared: &View, params: &Value) -> Result<String, SeiError> {
+    let target = params["target"].as_str().unwrap_or_default();
+    if target.parse::<sei_types::id::WorkItemId>().is_ok() {
+        return Ok(target.to_owned());
+    }
+    let summary = resolve(&shared.store, target).await?;
+    Ok(summary.session_id.to_string())
 }
 
 /// Resolve a Session by its full ID or its exact, unique name. An ambiguous name never

@@ -1,7 +1,7 @@
 //! What a Bot sees and may ask for during its turn, and which projects a text names. The model
 //! only suggests: what comes of a suggestion is decided after the turn, without it.
 use crate::daemon::error;
-use sei_store::{BotStore, FeedStore, ProjectStore, TaskStore, sqlite::StorePool};
+use sei_store::{BotStore, DutyStore, FeedStore, ProjectStore, TaskStore, sqlite::StorePool};
 use sei_types::{
     error::{ErrorCode, SeiError},
     id::ProjectId,
@@ -37,7 +37,21 @@ pub async fn answer(
     let mut projects = store.projects().await?;
     projects.retain(|(p, _)| bot.projects.contains(&p.project_id));
     match tool {
-        Some("sei_board") => board(store, &bot, &projects).await,
+        Some("sei_board") => {
+            let mut board = board(store, &bot, &projects).await?;
+            let woken = store.woken_for(session.physical_session_id).await?;
+            board["waiting"] = json!(woken);
+            Ok(board)
+        }
+        Some("sei_continue_task") => {
+            let task = asked["task"].as_str().and_then(|id| id.parse().ok());
+            let task = task.ok_or_else(|| invalid("name the Task by its ID"))?;
+            store.goes_on(session.physical_session_id, task).await?;
+            Ok(
+                json!({ "work_item_id": task, "state": "goes on after this turn",
+                "note": "Sei checks everything again then, and tells you if it could not start." }),
+            )
+        }
         Some("sei_propose_task") => propose(store, session, redactor, &projects, asked).await,
         Some("sei_report_conflict") => conflict(store, session, redactor, asked).await,
         _ => Err(invalid("no such tool")),

@@ -4388,7 +4388,7 @@ mod handover {
                 use sei_types::{
                     id::AgentId,
                     schema::QueueItemStatus,
-                    store::{DutyWake, FollowUp},
+                    store::{BotChange, BotStore, DutyWake, FollowUp},
                 };
 
                 fn conn(dir: &tempfile::TempDir) -> Connection {
@@ -4422,6 +4422,14 @@ mod handover {
                     item: WorkItemId,
                     parts: &[WorkItemId],
                 ) -> Answer<String> {
+                    for bot in block_on(pool.bots(None)).unwrap() {
+                        let to = BotChange::Choose(Choice {
+                            provider: "codex".into(),
+                            model: None,
+                        });
+                        let key = format!("choose-{}", bot.id);
+                        block_on(pool.change_bot(&StoreCaller::Host, &key, bot.id, &to)).unwrap();
+                    }
                     block_on(pool.watch_batch(&format!("watch-{key}"), item, parts))
                 }
 
@@ -4444,7 +4452,7 @@ mod handover {
                 }
 
                 fn wakes(pool: &StorePool) -> Vec<DutyWake> {
-                    block_on(pool.due_wakes()).unwrap()
+                    block_on(pool.wake_leads()).unwrap()
                 }
 
                 /// The next time the lead is to be woken has come.
@@ -4566,44 +4574,29 @@ mod handover {
                     ended(&pool).unwrap();
                     assert_eq!(closed(&pool, &run).as_deref(), Some("completed"));
 
-                    // Whatever dies before the lead took it, it is woken for the same thing again.
+                    // It waits in the lead's queue, so that a restart neither loses nor repeats it.
                     let first = wakes(&pool).remove(0);
                     let lead = first.lead;
                     drop(pool);
                     let (pool, _) = starts(&space, "e", &[]);
-                    assert!(wakes(&pool).is_empty());
-                    later(&db);
-                    assert_eq!(wakes(&pool), std::slice::from_ref(&first));
-                    let admit = |pool: &StorePool, turn: &str| {
-                        block_on(pool.admit_wake(&first.duty_id, lead, turn)).unwrap()
-                    };
-                    assert!(admit(&pool, "one"));
-                    assert!(admit(&pool, "one"));
-                    assert!(!admit(&pool, "two"), "taken twice");
-                    // While a turn has it, nobody is woken for it.
                     later(&db);
                     assert!(wakes(&pool).is_empty());
-                    // It ended without a follow-up, so it is told again, five times in all. No
-                    // Bot takes turns yet, so a Session stands in for one.
-                    let lead_is = |id: AgentId| {
-                        let sql = "UPDATE coordination_duties SET lead_agent_id=? WHERE id=?";
-                        db.execute(sql, [id.to_string(), first.duty_id.clone()])
-                            .unwrap();
-                    };
-                    let turn = request(parts[0], "turn", None);
-                    let turn = block_on(pool.run_task(&StoreCaller::Host, &turn));
-                    let turn = turn.unwrap().session;
-                    lead_is(turn.session_id);
                     let taken = || state_of(&db, &first.duty_id, "admitted_ref IS NOT NULL");
-                    assert!(taken());
-                    end(&pool, &turn, Outcome::Succeeded, "t");
-                    assert!(!taken());
-                    lead_is(lead);
-                    for _ in 2..5 {
-                        db.execute("UPDATE coordination_duties SET admitted_ref=NULL", [])
-                            .unwrap();
-                        assert_eq!(wakes(&pool), std::slice::from_ref(&first));
+                    // Each turn that ends without a follow-up is told again, five times in all.
+                    for told in 1..=5 {
+                        let waits = block_on(pool.queue(lead)).unwrap();
+                        assert_eq!(waits.len(), 1, "{told}");
+                        let turn = block_on(pool.dispatch(waits[0].queue_item_id));
+                        let turn = turn.unwrap().unwrap().0;
+                        // While a turn has it, nobody is woken for it.
                         later(&db);
+                        assert!(wakes(&pool).is_empty());
+                        assert!(taken());
+                        end(&pool, &turn, Outcome::Succeeded, "t");
+                        assert!(!taken());
+                        if told < 5 {
+                            assert_eq!(wakes(&pool), std::slice::from_ref(&first));
+                        }
                     }
                     assert!(wakes(&pool).is_empty());
                     assert!(cards(&pool).is_empty());
@@ -4622,7 +4615,6 @@ mod handover {
                     assert!(cards(&pool).is_empty());
                     let other = follow(&FollowUp::Dispatch(batch)).unwrap_err();
                     assert_eq!(other.code, ErrorCode::Conflict);
-                    assert!(!admit(&pool, "three"));
                     assert_eq!(state(&db, &first.duty_id).0, "fulfilled");
                 }
 
@@ -4819,7 +4811,10 @@ mod handover {
                     change(&pool, "x", whole, Cancel).unwrap();
                     assert_eq!(block_on(pool.cancel_task(whole)).unwrap().left, 0);
                     assert_eq!(state(&db, &two.duty_id).0, "cancelled");
-                    assert!(!block_on(pool.admit_wake(&two.duty_id, two.lead, "t")).unwrap());
+                    let waits = block_on(pool.queue(two.lead)).unwrap();
+                    let sent = block_on(pool.dispatch(waits[0].queue_item_id));
+                    assert!(sent.unwrap().is_none());
+                    assert!(block_on(pool.queue(two.lead)).unwrap().is_empty());
                 }
 
                 #[test]

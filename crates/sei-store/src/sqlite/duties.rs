@@ -2,15 +2,18 @@
 //! was split up, never on a run of its own. Its row is also what wakes the lead, so neither a
 //! restart nor a late result can lose it or do it twice.
 use super::{
-    Result, StoreError, StorePool, graph,
+    Result, StoreError, StorePool, authorization, bots, graph, handoff,
     project::{NOW, new_id},
+    queue,
+    runs::{self, Check},
     session,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
-    id::{AgentId, GateId, WorkItemId},
+    event::Outcome,
+    id::{AgentId, GateId, PhysicalSessionId, WorkItemId},
     sanitize::canonical_content_sha256,
-    store::{DutyStore, DutyWake, FollowUp, StoreCaller, StoreResult},
+    store::{DutyStore, DutyWake, FollowUp, GoOn, Heard, StoreCaller, StoreResult, Woken},
 };
 use serde_json::json;
 
@@ -85,7 +88,7 @@ pub(super) fn expects(tx: &Transaction<'_>, batch: &str, task: &str) -> Result<(
 fn wake(tx: &Transaction<'_>, duty: &str, why: &str) -> Result<()> {
     tx.execute(
         &format!("UPDATE coordination_duties SET status='awaiting_fulfillment',wake_reason=?,deliveries=0,woken_at={NOW},next_delivery_at={NOW},
-           admitted_ref=NULL,deadline_at=NULL,left_ms=?,updated_at={NOW} WHERE id=?"),
+           admitted_ref=NULL,read_at=NULL,go_at=NULL,deadline_at=NULL,left_ms=?,updated_at={NOW} WHERE id=?"),
         (why, TIME, duty),
     )?;
     Ok(())
@@ -145,16 +148,76 @@ fn settle(tx: &Transaction<'_>, which: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn due(tx: &Transaction<'_>) -> Result<Vec<DutyWake>> {
+/// A person took the Task over again. What its lead did not follow up on by now is part of what it
+/// reads after the next hand-back: returns where that starts.
+pub(super) fn taken_over(tx: &Transaction<'_>, task: &str) -> Result<Option<i64>> {
+    let open = "work_item_id=? AND trigger_key LIKE 'handback/%' AND status IN ('awaiting_fulfillment','escalated')";
+    let since = tx.query_row(
+        &format!("SELECT min(since_seq) FROM coordination_duties WHERE {open}"),
+        [task],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        &format!("UPDATE coordination_duties SET status='cancelled',updated_at={NOW} WHERE {open}"),
+        [task],
+    )?;
+    Ok(since)
+}
+
+/// A person gave the Task back. Its lead looks at what happened since `since` before it goes on. A
+/// lead that has no harness cannot, and then the Task is simply free again.
+pub(super) fn given_back(tx: &Transaction<'_>, task: &str, held: &str, since: i64) -> Result<()> {
+    let lead: Option<String> = tx.query_row(
+        "SELECT owner_agent_id FROM work_items WHERE id=?",
+        [task],
+        |r| r.get(0),
+    )?;
+    match lead.map(|lead| handoff::choice(tx, &lead)) {
+        None | Some(Err(StoreError::Conflict)) => return Ok(()),
+        Some(choice) => choice?,
+    };
+    let id = format!("dty_{}", ulid::Ulid::generate());
+    let new = tx.execute(
+        &format!("INSERT INTO coordination_duties(id,work_item_id,batch_id,duty_kind,trigger_item_id,trigger_key,since_seq,lead_agent_id,status,created_at,updated_at)
+         SELECT ?1,w.id,?2,'exception',w.id,'handback/'||?2,?3,w.owner_agent_id,'watching_batch',{NOW},{NOW}
+         FROM work_items w WHERE w.id=?4 AND w.owner_agent_id IS NOT NULL"),
+        (&id, held, since, task),
+    )?;
+    if new > 0 {
+        wake(tx, &id, "a person gave the Task back")?;
+    }
+    Ok(())
+}
+
+fn wake_leads(tx: &Transaction<'_>) -> Result<Vec<DutyWake>> {
+    let leads: Vec<String> = tx
+        .prepare(&format!(
+            "SELECT DISTINCT d.lead_agent_id FROM coordination_duties d WHERE d.status='awaiting_fulfillment'
+             AND d.admitted_ref IS NULL AND NOT {IN_VAIN} AND d.next_delivery_at<={NOW} AND NOT {HELD} LIMIT 64"
+        ))?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut woken = Vec::new();
+    for lead in leads {
+        // One that cannot take it now keeps its deadline, and a person is asked after that.
+        if let Some(item) = queue::wake(tx, &lead)? {
+            woken.extend(tell(tx, &lead, &item)?);
+        }
+    }
+    Ok(woken)
+}
+
+/// Everything that is due for `lead` goes with the one input `item`.
+fn tell(tx: &Transaction<'_>, lead: &str, item: &str) -> Result<Vec<DutyWake>> {
     type Row = (String, String, String, String, Option<String>);
     let rows: Vec<Row> = tx
         .prepare(&format!(
-            "UPDATE coordination_duties SET deliveries=deliveries+1,next_delivery_at={AFTER} WHERE id IN (
-               SELECT d.id FROM coordination_duties d WHERE d.status='awaiting_fulfillment' AND d.admitted_ref IS NULL
-                 AND NOT {IN_VAIN} AND d.next_delivery_at<={NOW} AND NOT {HELD} ORDER BY d.next_delivery_at LIMIT 64)
+            "UPDATE coordination_duties SET admitted_ref=?2,read_at=NULL,deliveries=deliveries+1,next_delivery_at={AFTER} WHERE id IN (
+               SELECT d.id FROM coordination_duties d WHERE d.lead_agent_id=?1 AND d.status='awaiting_fulfillment' AND d.admitted_ref IS NULL
+                 AND NOT {IN_VAIN} AND d.next_delivery_at<={NOW} AND NOT {HELD} ORDER BY d.next_delivery_at LIMIT 16)
              RETURNING id,lead_agent_id,work_item_id,batch_id,trigger_key"
         ))?
-        .query_map([], |r| {
+        .query_map((lead, item), |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -165,19 +228,206 @@ fn due(tx: &Transaction<'_>) -> Result<Vec<DutyWake>> {
                 lead: lead.parse().map_err(|_| StoreError::Reconcile)?,
                 work_item_id,
                 batch_id,
-                run_id: trigger.and_then(|t| t.split('/').next().map(str::to_owned)),
+                run_id: (trigger.as_deref())
+                    .and_then(|t| t.split('/').next().filter(|id| id.starts_with("run_")))
+                    .map(str::to_owned),
             })
         })
         .collect()
 }
 
-/// A turn of `agent` ended. What it took and did not follow up on is given to it again.
-pub(super) fn let_go(tx: &Transaction<'_>, agent: &str) -> Result<()> {
+/// What the turn `?2` of the lead `?1` was woken for.
+const OF_TURN: &str =
+    "d.status='awaiting_fulfillment' AND d.lead_agent_id=?1 AND d.admitted_ref IN (
+    SELECT q.id FROM agent_queue_items q JOIN timeline_events e ON e.id=q.input_event_id
+    WHERE q.agent_id=?1 AND q.origin_host=1 AND e.physical_session_id=?2)";
+
+/// A turn of `agent` ended. What it read and then spoke about is followed up on, and a Task that it
+/// said goes on starts next. All else that it was woken for is given to it again.
+pub(super) fn turn_ended(
+    tx: &Transaction<'_>,
+    agent: AgentId,
+    turn: PhysicalSessionId,
+    outcome: Outcome,
+) -> Result<()> {
+    let of = (agent.to_string(), turn.to_string());
+    if outcome == Outcome::Succeeded {
+        let read: Vec<String> = tx
+            .prepare_cached(&format!("SELECT d.id FROM coordination_duties d WHERE {OF_TURN} AND d.read_at IS NOT NULL AND d.go_at IS NULL"))?
+            .query_map((&of.0, &of.1), |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let said: Option<String> = tx
+            .query_row(
+                "SELECT id FROM timeline_events WHERE agent_id=? AND physical_session_id=? AND kind='message.assistant'
+                 AND subagent_key IS NULL ORDER BY seq DESC LIMIT 1",
+                (&of.0, &of.1),
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(said) = said {
+            let said = FollowUp::Summary(said.parse().map_err(|_| StoreError::Reconcile)?);
+            for duty in read {
+                follow(tx, &duty, &of.0, &said)?;
+            }
+        }
+    }
     tx.execute(
-        "UPDATE coordination_duties SET admitted_ref=NULL
-         WHERE status='awaiting_fulfillment' AND lead_agent_id=? AND admitted_ref IS NOT NULL",
-        [agent],
+        &format!(
+            "UPDATE coordination_duties SET admitted_ref=NULL,go_at=NULL WHERE id IN (
+           SELECT d.id FROM coordination_duties d WHERE {OF_TURN} AND (d.go_at IS NULL OR NOT ?3))"
+        ),
+        (&of.0, &of.1, outcome == Outcome::Succeeded),
     )?;
+    Ok(())
+}
+
+/// Newest first until it is this much, and of each no more than that, in bytes.
+const TOLD: usize = 6 * 1024;
+const TOLD_EACH: usize = 1500;
+
+/// What the lead's running turn was woken for. From here on it knows.
+fn woken_for(tx: &Transaction<'_>, turn: &str) -> Result<Vec<Woken>> {
+    let lead = bots::speaking(tx, turn)?;
+    let of = (lead.as_str(), turn);
+    let mut all: Vec<(Woken, Option<String>, Option<i64>)> = tx
+        .prepare_cached(&format!(
+            "SELECT w.id,w.title,d.wake_reason,d.members_json,w.bound_agent_id,max(d.since_seq,w.context_reset_seq)
+             FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id WHERE {OF_TURN} ORDER BY d.woken_at,d.id"
+        ))?
+        .query_map(of, |r| {
+            let parts: Option<String> = r.get(3)?;
+            let woken = Woken {
+                work_item_id: r.get(0)?,
+                title: r.get(1)?,
+                why: r.get(2)?,
+                parts: parts.and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default(),
+                since: Vec::new(),
+                more: false,
+            };
+            Ok((woken, r.get(4)?, r.get(5)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (woken, session, since) in &mut all {
+        if let (Some(session), Some(since)) = (session, since) {
+            (woken.since, woken.more) = said_since(tx, session, *since)?;
+        }
+    }
+    tx.execute(
+        &format!("UPDATE coordination_duties SET read_at={NOW} WHERE id IN (SELECT d.id FROM coordination_duties d WHERE {OF_TURN})"),
+        of,
+    )?;
+    Ok(all.into_iter().map(|(woken, ..)| woken).collect())
+}
+
+/// What was said in a Session after `since` and is still a part of it, oldest first, and whether
+/// there was more. What was erased or rewound is not.
+fn said_since(db: &Connection, session: &str, since: i64) -> Result<(Vec<Heard>, bool)> {
+    let mut query = db.prepare_cached(
+        "SELECT e.occurred_at,e.actor_kind,e.payload_json->>'$.text' FROM agents a
+         JOIN segment_paths p ON p.segment_id=a.head_segment_id
+         JOIN timeline_events e ON e.segment_id=p.member_id AND e.stream_seq<=coalesce(p.end_seq,e.stream_seq)
+         WHERE a.id=? AND e.agent_id=a.id AND e.seq>? AND e.codec=0 AND e.subagent_key IS NULL
+           AND e.kind IN ('message.user','message.assistant') ORDER BY e.seq DESC",
+    )?;
+    let mut rows = query.query((session, since))?;
+    let (mut said, mut size) = (Vec::new(), 0);
+    while let Some(row) = rows.next()? {
+        let Some(mut text) = row.get::<_, Option<String>>(2)? else {
+            continue;
+        };
+        text.truncate(text.floor_char_boundary(TOLD_EACH));
+        size += text.len();
+        if size > TOLD {
+            said.reverse();
+            return Ok((said, true));
+        }
+        said.push(Heard {
+            at: row.get(0)?,
+            by: row.get(1)?,
+            text,
+        });
+    }
+    said.reverse();
+    Ok((said, false))
+}
+
+/// Whether a Task was given back for this turn whose lead has not looked yet at what happened to it.
+pub(super) fn unread(tx: &Transaction<'_>, lead: &str, turn: &str) -> Result<bool> {
+    Ok(tx
+        .prepare_cached(&format!(
+            "SELECT 1 FROM coordination_duties d WHERE {OF_TURN} AND d.read_at IS NULL AND d.trigger_key LIKE 'handback/%'"
+        ))?
+        .exists((lead, turn))?)
+}
+
+/// The lead read what a person did to the Task and wants its run to go on. It starts after the
+/// turn, when all of this is checked again.
+fn goes_on(tx: &Transaction<'_>, turn: &str, task: WorkItemId) -> Result<()> {
+    let lead = bots::speaking(tx, turn)?;
+    let id = task.to_string();
+    let duty: Option<(String, String, bool)> = tx
+        .query_row(
+            &format!(
+                "SELECT d.id,w.bound_agent_id,d.read_at IS NOT NULL FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id
+                 WHERE {OF_TURN} AND w.id=?3 AND d.trigger_key LIKE 'handback/%'"
+            ),
+            (&lead, turn, &id),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (duty, session, read) = duty.ok_or(StoreError::CannotRun(
+        "nobody just gave this Task back to you",
+    ))?;
+    if !read {
+        return Err(StoreError::CannotRun(
+            "look at sei_board first: it says what happened to this Task meanwhile",
+        ));
+    }
+    runs::refused(tx, task, Check::Start)?;
+    if !authorization::confined(tx, &session)? {
+        return Err(StoreError::CannotRun(
+            "this Task's Session is not in a sandbox, so only a person can run it",
+        ));
+    }
+    tx.execute(
+        &format!("UPDATE coordination_duties SET go_at={NOW} WHERE id=?"),
+        [duty],
+    )?;
+    Ok(())
+}
+
+/// The Tasks that a lead wants to go on, once its turn is over.
+fn to_go_on(db: &Connection) -> Result<Vec<GoOn>> {
+    let mut query = db.prepare_cached(
+        "SELECT d.id,d.work_item_id FROM coordination_duties d JOIN agent_queue_items q ON q.id=d.admitted_ref
+         JOIN timeline_events e ON e.id=q.input_event_id JOIN physical_sessions p ON p.id=e.physical_session_id
+         WHERE d.status='awaiting_fulfillment' AND d.go_at IS NOT NULL AND p.status<>'delivering' ORDER BY d.go_at,d.id",
+    )?;
+    let rows = query.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?;
+    rows.map(|row| {
+        let (duty_id, task) = row?;
+        Ok(GoOn {
+            duty_id,
+            work_item_id: task.parse().map_err(|_| StoreError::Reconcile)?,
+        })
+    })
+    .collect()
+}
+
+/// The run that the lead asked for started, or it did not, and then the lead is told again.
+fn went_on(tx: &Transaction<'_>, duty: &str, run: Option<&str>) -> Result<()> {
+    let going = "id=?1 AND status='awaiting_fulfillment' AND go_at IS NOT NULL";
+    match run {
+        Some(run) => tx.execute(
+            &format!("UPDATE coordination_duties SET status='fulfilled',fulfillment_kind='dispatch',fulfillment_ref=?2,deadline_at=NULL,left_ms=NULL,updated_at={NOW}
+             WHERE {going} AND EXISTS(SELECT 1 FROM runs r WHERE r.id=?2 AND r.task_id=work_item_id)"),
+            (duty, run),
+        )?,
+        None => tx.execute(
+            &format!("UPDATE coordination_duties SET admitted_ref=NULL,go_at=NULL WHERE {going}"),
+            [duty],
+        )?,
+    };
     Ok(())
 }
 
@@ -258,7 +508,9 @@ pub(super) fn overdue(tx: &Transaction<'_>) -> Result<()> {
 /// When the next one is overdue.
 pub(super) fn next(db: &Connection) -> Result<Option<String>> {
     Ok(db.query_row(
-        &format!("SELECT min(CASE WHEN {IN_VAIN} THEN min(d.deadline_at,d.next_delivery_at) ELSE d.deadline_at END)
+        // A delivery whose time has passed waits for the lead, not for the clock.
+        &format!("SELECT min(CASE WHEN {IN_VAIN} OR (d.admitted_ref IS NULL AND d.next_delivery_at>{NOW})
+           THEN min(d.deadline_at,d.next_delivery_at) ELSE d.deadline_at END)
          FROM coordination_duties d WHERE d.status='awaiting_fulfillment' AND d.deadline_at IS NOT NULL"),
         [],
         |r| r.get(0),
@@ -297,20 +549,31 @@ impl DutyStore for StorePool {
             .await
     }
 
-    async fn due_wakes(&self) -> StoreResult<Vec<DutyWake>> {
-        self.queued(due).await
+    async fn wake_leads(&self) -> StoreResult<Vec<DutyWake>> {
+        self.queued(wake_leads).await
     }
 
-    async fn admit_wake(&self, duty: &str, lead: AgentId, turn: &str) -> StoreResult<bool> {
-        let (duty, turn) = (duty.to_owned(), turn.to_owned());
-        self.queued(move |tx| {
-            Ok(tx.execute(
-                "UPDATE coordination_duties SET admitted_ref=?1 WHERE id=?2 AND lead_agent_id=?3 AND status='awaiting_fulfillment'
-                 AND (admitted_ref IS NULL OR admitted_ref=?1) AND id NOT IN (SELECT id FROM held_duties)",
-                (turn, duty, lead.to_string()),
-            )? > 0)
-        })
-        .await
+    async fn woken_for(&self, turn: PhysicalSessionId) -> StoreResult<Vec<Woken>> {
+        self.queued(move |tx| woken_for(tx, &turn.to_string()))
+            .await
+    }
+
+    async fn goes_on(&self, turn: PhysicalSessionId, task: WorkItemId) -> StoreResult<()> {
+        self.queued(move |tx| goes_on(tx, &turn.to_string(), task))
+            .await
+    }
+
+    async fn to_go_on(&self) -> StoreResult<Vec<GoOn>> {
+        let pool = self.clone();
+        blocking::unblock(move || pool.read(to_go_on))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn went_on(&self, duty: &str, run: Option<&str>) -> StoreResult<()> {
+        let (duty, run) = (duty.to_owned(), run.map(str::to_owned));
+        self.queued(move |tx| went_on(tx, &duty, run.as_deref()))
+            .await
     }
 
     async fn follow_up(&self, duty: &str, lead: AgentId, how: &FollowUp) -> StoreResult<()> {

@@ -656,3 +656,52 @@ fn a_finished_task_is_archived_reads_the_same_and_only_a_new_run_opens_it_again(
     wait_for("the rest to be archived", || count(archives) == 2);
     assert_eq!(read(), after);
 }
+
+#[test]
+fn a_task_taken_over_waits_for_its_hand_back_and_other_tasks_do_not() {
+    let (dir, project, log, up) = ready();
+    let home = dir.path();
+    let task = create(home, &project, &["Mine fake:edit"]);
+    let (code, _, said) = run(home, &task, &[]);
+    assert_eq!(code, 0, "{said}");
+    let session = shown(home, &task)["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let on = |what: &str, target: &str| super::session(home, &[what, target]);
+    let held = || on("status", &session).1.contains("you took its Task over");
+    let (code, _, said) = on("hand-back", &session);
+    assert!(code == 1 && said.contains("nobody has taken"), "{said}");
+    assert!(!held(), "to look at it is not to take it over");
+
+    // An agent cannot say that a person did.
+    let out = command(home, "hang", &["session", "takeover", &session])
+        .env("CLAUDECODE", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && !held());
+
+    let (code, shown, said) = on("takeover", &session);
+    assert!(code == 0 && shown.contains(&task), "{shown}{said}");
+    assert!(held());
+    let (code, _, said) = run(home, &task, &[]);
+    assert!(code == 1 && said.contains("took"), "{said}");
+    let other = create(home, &project, &["Another fake:edit"]);
+    assert_eq!(run(home, &other, &[]).0, 0);
+    // It is still theirs after the daemon went, and they go on in its Session.
+    drop(up);
+    let _up = resident(home, &log);
+    assert!(held());
+    queued(home, &session, "fake:edit by hand");
+    wait_for("the turn", || {
+        sent(&log).iter().any(|line| line.contains("by hand")) && !live(home, &session)
+    });
+
+    for _ in 0..2 {
+        // The second one finds nothing to give back.
+        on("hand-back", &task);
+    }
+    assert!(!held());
+    let (code, _, said) = run(home, &task, &[]);
+    assert_eq!(code, 0, "{said}");
+}

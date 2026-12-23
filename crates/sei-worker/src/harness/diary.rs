@@ -69,7 +69,9 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
             Tool {
                 name: "sei_board",
                 description: "The projects you may suggest work in, and the Tasks you are in \
-                    charge of: their state, why one waits, and what its last run reported.",
+                    charge of: their state, why one waits, and what its last run reported. \
+                    `waiting` is what Sei woke you for, with what was said in a Task's Session \
+                    while the user had taken it over.",
                 schema: schema(json!({}), &[]),
             },
             Tool {
@@ -88,6 +90,13 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                     }),
                     &["project", "title", "objective"],
                 ),
+            },
+            Tool {
+                name: "sei_continue_task",
+                description: "Have a Task go on that the user took over and has just given back \
+                    to you. Read `waiting` in sei_board first. If the user already finished the \
+                    work, or wants something else now, say so instead.",
+                schema: schema(json!({ "task": text("The Task's ID") }), &["task"]),
             },
             Tool {
                 name: "sei_report_conflict",

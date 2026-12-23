@@ -31,6 +31,7 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
     let caller = match input.origin {
         InputOrigin::LocalUser(_) => "host".to_owned(),
         InputOrigin::Device(id) => id.to_string(),
+        InputOrigin::Host {} => return Err(StoreError::Forbidden),
     };
     if input.idempotency_key.trim().is_empty()
         || input.content.trim().is_empty()
@@ -63,16 +64,23 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
     // Guidance goes to the running turn, whatever waits behind that.
     let steer = input.steer && running.is_some();
     let held = !steer && (blocked(tx, input.session_id)? || exists(tx, &agent, "status='paused'")?);
+    // What a person says goes before what Sei has to say.
+    tx.execute(
+        "UPDATE agent_queue_items SET position=(SELECT max(position)+2 FROM agent_queue_items WHERE agent_id=?1)
+         WHERE agent_id=?1 AND origin_host=1 AND status='pending'",
+        [&agent],
+    )?;
     let id: QueueItemId = new_id("que_");
     let (device, uid) = match input.origin {
         InputOrigin::Device(id) => (Some(id.to_string()), None),
         InputOrigin::LocalUser(uid) => (None, Some(uid)),
+        InputOrigin::Host {} => (None, None),
     };
     tx.execute(
         &format!(
             "INSERT INTO agent_queue_items(id,agent_id,position,channel,sender_ref,origin_device_id,
                origin_local_uid,content,pass_env_json,status,urgency,target_task_id,model_config_json,attended,created_at,updated_at)
-             VALUES(?1,?2,(SELECT coalesce(max(position),0)+1 FROM agent_queue_items WHERE agent_id=?2),
+             VALUES(?1,?2,(SELECT coalesce(max(position),0)+1 FROM agent_queue_items WHERE agent_id=?2 AND NOT (origin_host=1 AND status='pending')),
                'cli',?3,?4,?5,?6,?7,?8,?9,(SELECT id FROM work_items WHERE active_agent_id=?2 AND ?9='steer'),?10,?11,{NOW},{NOW})"
         ),
         (id.to_string(), &agent, sender, device, uid, &input.content, json!(input.pass_env).to_string(),
@@ -151,7 +159,64 @@ pub(super) fn check_bypass(tx: &Transaction<'_>, agent: AgentId, rebuild: bool) 
     Ok(())
 }
 
+/// What a lead is told. What happened is not copied into it: the Bot reads that where it is, and
+/// so does not see what was erased since.
+const WAKE: &str = "Sei: something came back in work that you lead. Call sei_board first: `waiting` \
+in it says what, and what happened there since. Then either go on with it or tell the person what \
+came of it. Do not repeat work that it shows as done.";
+
+/// Queue what wakes `lead`, or find what waits there already. Not when its queue is held, or it
+/// could not take it.
+pub(super) fn wake(tx: &Transaction<'_>, lead: &str) -> Result<Option<String>> {
+    let agent: AgentId = lead.parse().map_err(|_| StoreError::Reconcile)?;
+    // A Bot that nobody chose a harness for runs on nothing.
+    let choice = match check_open(tx, lead).and_then(|()| handoff::choice(tx, lead)) {
+        Err(StoreError::Conflict | StoreError::CannotRun(_)) => return Ok(None),
+        choice => choice?,
+    };
+    if blocked(tx, agent)? || exists(tx, lead, "status='paused'")? {
+        return Ok(None);
+    }
+    let waits = tx
+        .prepare_cached("SELECT id FROM agent_queue_items WHERE agent_id=? AND origin_host=1 AND status='pending'")?
+        .query_row([lead], |r| r.get(0))
+        .optional()?;
+    if waits.is_some() {
+        return Ok(waits);
+    }
+    let id = new_id::<QueueItemId>("que_").to_string();
+    tx.execute(
+        &format!(
+            "INSERT INTO agent_queue_items(id,agent_id,position,channel,origin_host,content,status,urgency,model_config_json,created_at,updated_at)
+             VALUES(?1,?2,(SELECT coalesce(max(position),0)+1 FROM agent_queue_items WHERE agent_id=?2),'cli',1,?3,'pending','queued',?4,{NOW},{NOW})"
+        ),
+        (&id, lead, WAKE, serde_json::to_string(&choice)?),
+    )?;
+    Ok(Some(id))
+}
+
+/// Take back what Sei queued for `agent`, or only what nobody waits for any more. A duty that was
+/// told of by it is told of again later.
+fn unwake(tx: &Transaction<'_>, agent: &str, all: bool) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE agent_queue_items AS q SET status='cancelled',content=NULL,updated_at={NOW}
+             WHERE agent_id=?1 AND origin_host=1 AND status='pending' AND (?2 OR NOT EXISTS(
+               SELECT 1 FROM coordination_duties d WHERE d.admitted_ref=q.id AND d.lead_agent_id=q.agent_id
+                 AND d.status='awaiting_fulfillment' AND d.id NOT IN (SELECT id FROM held_duties)))"
+        ),
+        (agent, all),
+    )?;
+    tx.execute(
+        "UPDATE coordination_duties SET admitted_ref=NULL WHERE status='awaiting_fulfillment'
+         AND admitted_ref IN (SELECT id FROM agent_queue_items WHERE agent_id=? AND origin_host=1 AND status='cancelled')",
+        [agent],
+    )?;
+    Ok(())
+}
+
 pub(super) fn pause(tx: &Transaction<'_>, agent: AgentId) -> Result<()> {
+    unwake(tx, &agent.to_string(), true)?;
     tx.execute(
         &format!("UPDATE agent_queue_items SET status='paused',updated_at={NOW} WHERE agent_id=? AND status='pending'"),
         [agent.to_string()],
@@ -234,7 +299,7 @@ fn steer(
         &format!(
             "UPDATE agent_queue_items SET urgency='steer',updated_at={NOW},
                target_task_id=(SELECT id FROM work_items WHERE active_agent_id=?2)
-             WHERE id=?1 AND status='pending' AND urgency='queued' AND input_event_id IS NULL
+             WHERE id=?1 AND status='pending' AND urgency='queued' AND input_event_id IS NULL AND origin_host=0
                AND (model_config_json IS NULL OR EXISTS(SELECT 1 FROM physical_sessions p WHERE p.id=?3
                  AND p.provider=json_extract(model_config_json,'$.provider')
                  AND (json_extract(model_config_json,'$.model') IS NULL OR p.model=json_extract(model_config_json,'$.model'))))
@@ -295,7 +360,8 @@ fn take_steer(
         let Some((id, content, device, uid)) = next else {
             return Ok(None);
         };
-        match origin(device, uid).and_then(|origin| authorization::input_origin(tx, agent, origin))
+        match origin(device, uid, false)
+            .and_then(|origin| authorization::input_origin(tx, agent, origin))
         {
             Ok(_) => {}
             Err(StoreError::Forbidden | StoreError::Revoked) => {
@@ -584,7 +650,7 @@ fn recall(tx: &Transaction<'_>, item: QueueItemId) -> Result<QueueEntry> {
     let withdrawn = tx.execute(
         &format!(
             "UPDATE agent_queue_items SET status='recalled',content=NULL,updated_at={NOW}
-             WHERE id=? AND status IN ('pending','paused') AND input_event_id IS NULL"
+             WHERE id=? AND status IN ('pending','paused') AND input_event_id IS NULL AND origin_host=0"
         ),
         [item.to_string()],
     )?;
@@ -691,31 +757,33 @@ fn review(tx: &Transaction<'_>, item: QueueItemId) -> Result<QueueEntry> {
 }
 
 /// Who queued it, if that is on record; nothing else is ever sent.
-pub(super) fn origin(device: Option<String>, uid: Option<u32>) -> Result<InputOrigin> {
-    match (device, uid) {
-        (Some(id), None) => id.parse().ok().map(InputOrigin::Device),
-        (None, Some(uid)) => Some(InputOrigin::LocalUser(uid)),
+pub(super) fn origin(device: Option<String>, uid: Option<u32>, host: bool) -> Result<InputOrigin> {
+    match (device, uid, host) {
+        (Some(id), None, false) => id.parse().ok().map(InputOrigin::Device),
+        (None, Some(uid), false) => Some(InputOrigin::LocalUser(uid)),
+        (None, None, true) => Some(InputOrigin::Host {}),
         _ => None,
     }
     .ok_or(StoreError::Forbidden)
 }
 
 fn dispatch(tx: &Transaction<'_>, item: QueueItemId) -> Result<Option<(DelegatedSession, String)>> {
-    type Head = (String, Option<String>, Option<u32>);
+    type Head = (String, Option<String>, Option<u32>, bool);
     let queued = entry(tx, item)?;
     let agent = queued.session_id;
+    unwake(tx, &agent.to_string(), false)?;
     let head: Option<Head> = tx
         .query_row(
-            "SELECT id,origin_device_id,origin_local_uid FROM agent_queue_items
+            "SELECT id,origin_device_id,origin_local_uid,origin_host FROM agent_queue_items
              WHERE agent_id=? AND status='pending' ORDER BY position,id LIMIT 1",
             [agent.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((_, device, uid)) = head.filter(|(id, ..)| *id == item.to_string()) else {
+    let Some((_, device, uid, host)) = head.filter(|(id, ..)| *id == item.to_string()) else {
         return Ok(None);
     };
-    let allowed = origin(device, uid).and_then(|origin| {
+    let allowed = origin(device, uid, host).and_then(|origin| {
         authorization::input_origin(tx, agent, origin)?;
         Ok(origin)
     });

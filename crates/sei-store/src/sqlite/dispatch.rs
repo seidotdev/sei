@@ -4,7 +4,7 @@ use sei_types::{
     event::{DispatchIntent, DispatchPhase, EventContent, Message, TurnScope},
     sanitize::canonical_content_sha256,
     schema::{ActorKind, DISPATCH_INTENT_VERSION, TrustRole},
-    store::{CommitReceipt, DispatchRequest, NewEvent},
+    store::{CommitReceipt, DispatchRequest, InputOrigin, NewEvent},
     transcript::Sourced,
 };
 
@@ -65,7 +65,7 @@ pub(super) fn record(
                 AND a.status='idle' AND (a.kind='session')=?5)
             -- Or a Bot or a delegated Session without a Task, opened for this one input just now.
             OR (p.status='delivering' AND a.status='running' AND NOT ?5
-                AND NOT EXISTS (SELECT 1 FROM work_items w WHERE w.active_agent_id=a.id)
+                AND NOT EXISTS (SELECT 1 FROM work_items w WHERE w.active_agent_id=a.id AND w.held_by_member_id IS NULL)
                 AND NOT EXISTS (SELECT 1 FROM timeline_events old WHERE old.physical_session_id=p.id)))
           AND a.paused_at IS NULL AND s.space_generation=?4 AND (s.estop_at IS NULL OR a.bot_role IN ('space_coordinator','project_coordinator')) AND s.transfer_state='normal' AND q.status='pending' AND q.input_event_id IS NULL AND q.content IS NOT NULL
           AND length(CAST(q.content AS BLOB))<=?7 AND q.channel=?6 AND q.provider_switch_json IS NULL
@@ -93,7 +93,10 @@ pub(super) fn record(
         trace_id: None,
         physical_session_id: Some(target.physical_session_id),
         raw_event_id: None,
-        actor_kind: ActorKind::User,
+        actor_kind: match req.origin {
+            InputOrigin::Host {} => ActorKind::System,
+            _ => ActorKind::User,
+        },
         is_state_block: false,
         occurred_at: op.occurred_at.clone(),
         content: EventContent::User(Sourced {
