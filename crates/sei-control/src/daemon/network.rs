@@ -13,8 +13,8 @@ use sei_store::DeviceStore;
 use sei_types::{
     id::DeviceId,
     schema::{
-        DeviceGrant, DeviceRole, DeviceTransport, GrantTarget, PairedDevice, PairingMethod,
-        Permission, RevocationReason,
+        DeviceGrant, DeviceKind, DeviceRole, DeviceTransport, GrantTarget, PairedDevice,
+        PairingMethod, Permission, RevocationReason,
     },
 };
 use sha2::{Digest, Sha256};
@@ -53,6 +53,8 @@ struct Open {
     failures: u8,
     label: Option<String>,
     grants: Vec<DeviceGrant>,
+    /// For a machine that runs Sessions, which gets no permission for anything else.
+    worker: bool,
 }
 
 pub(super) struct Network {
@@ -454,16 +456,19 @@ async fn let_in<S: tokio::io::AsyncRead + AsyncWrite + Unpin>(
     // Told of any change from before the check that follows.
     let changed = shared.network.changed.subscribe();
     let now = device(shared, &key).await?;
-    if now.is_none_or(|device| device.revoked_at.is_some()) {
+    let Some(now) = now.filter(|device| device.revoked_at.is_none()) else {
         return Ok(());
-    }
+    };
     shared
         .store
         .saw_device(id, path)
         .await
         .map_err(LinkError::Refused)?;
     let (ours, theirs) = UnixStream::pair()?;
-    if shared.network.admitted.send((ours, id)).is_err() {
+    if now.device_kind == DeviceKind::Worker {
+        // Never served like a client, whatever it sends.
+        tokio::spawn(hosts::serve(shared.clone(), ours, id));
+    } else if shared.network.admitted.send((ours, id)).is_err() {
         return Ok(());
     }
     let ended = wire
@@ -537,6 +542,14 @@ async fn enrol(
             }
             return Err(refused("that is not this invitation's token"));
         }
+        if offer.worker != (pair.kind == DeviceKind::Worker) {
+            return Err(refused(match offer.worker {
+                true => {
+                    "this invitation is for a machine that runs Sessions; use `sei worker join`"
+                }
+                false => "this invitation is not for a Worker; make one with `sei worker invite`",
+            }));
+        }
         // Taken before it is stored, so that two devices cannot both have it.
         offers.remove(&pair.offer).expect("just found")
     };
@@ -592,7 +605,11 @@ pub(super) async fn invite(shared: &Shared, params: &Value) -> Result<Value, Sei
             .and_then(|scope| scope.iter().map(|id| target(id.as_str()?)).collect())
             .ok_or_else(|| invalid("scope is a list of project and Session IDs"))?,
     };
-    let grants = grants(shared.store.space_id().await?, targets);
+    let worker = params["worker"] == true;
+    let grants = match worker {
+        true => Vec::new(),
+        false => grants(shared.store.space_id().await?, targets),
+    };
     shared.store.check_grants(grants.clone()).await?;
     let network = &shared.network;
     let host = network.host(&shared.path).await.map_err(internal)?;
@@ -615,6 +632,7 @@ pub(super) async fn invite(shared: &Shared, params: &Value) -> Result<Value, Sei
         failures: 0,
         label: params["label"].as_str().map(str::to_owned),
         grants,
+        worker,
     };
     {
         let mut offers = network.offers.lock().unwrap();

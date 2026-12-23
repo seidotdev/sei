@@ -625,7 +625,7 @@ fn upgrading_a_populated_run_database_installs_seals_and_effect_constraints() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            17
+            18
         );
         assert_eq!(
             db.query_row("SELECT count(*) FROM session_seals", [], |r| r
@@ -755,7 +755,7 @@ fn an_upgrade_that_fails_leaves_the_space_and_a_copy_as_they_were() {
     StorePool::rehearse_upgrade(&space, &scratch).unwrap();
     assert_eq!(version(&path), 3);
     drop(StorePool::open(&space).unwrap());
-    assert_eq!(version(&path), 17);
+    assert_eq!(version(&path), 18);
     assert_eq!(carried(&Connection::open(&path).unwrap()), rows);
     let left = fs::read_dir(&space).unwrap();
     assert!(

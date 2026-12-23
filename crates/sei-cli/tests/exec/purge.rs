@@ -30,7 +30,7 @@ fn grants(dir: &Path) -> i64 {
 }
 
 /// Permit a purge at a terminal and return the permission's ID.
-fn permit(dir: &Path, args: &[&str], typed: &str) -> String {
+pub(super) fn permit(dir: &Path, args: &[&str], typed: &str) -> String {
     let all = [args, &["--allow"]].concat();
     let (code, shown) = typing(command(dir, "hang", &all), &format!("{typed}\n"));
     assert_eq!(code, 0, "{shown}");
@@ -39,7 +39,7 @@ fn permit(dir: &Path, args: &[&str], typed: &str) -> String {
     id
 }
 
-fn end(id: &str) -> &str {
+pub(super) fn end(id: &str) -> &str {
     &id[id.len() - 6..]
 }
 

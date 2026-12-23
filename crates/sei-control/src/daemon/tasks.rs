@@ -584,6 +584,17 @@ pub(super) fn rest(limit: AtLimit, place: &Place, gate: &Option<Gate>) -> Option
     })
 }
 
+/// Try once more what a machine did not get done before it was lost.
+pub(super) fn again(place: &Place, gate: &Option<Gate>) -> NextStep {
+    NextStep {
+        prompt: "The machine you worked on was lost before your last turn ended, and what changed \
+                 there since that began is not here. See what is there now, and go on with the task."
+            .into(),
+        launch: launch(place, gate),
+        when: When::Now,
+    }
+}
+
 /// Give the failed check's output back.
 pub(super) fn repair(place: &Place, gate: &Option<Gate>) -> Option<NextStep> {
     let (_, prompt) = gate.as_ref()?.repair()?;

@@ -1,5 +1,6 @@
 //! The execution plane: managed checkouts on disk, the repository hooks and services that run
 //! in them, and the vendor harnesses that do the work. It never touches the store.
+pub mod carry;
 pub mod checkout;
 pub mod checkpoint;
 pub mod delivery;

@@ -5,6 +5,10 @@ use super::terminal::{Used, open};
 use super::*;
 use serde_json::{Value, json};
 
+// Under this name, so that whatever leaves sandboxes out leaves these out too.
+#[path = "workers.rs"]
+mod workers;
+
 fn done(dir: &Path, args: &[&str]) -> Value {
     let out = sei(dir, "hang", args);
     assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));

@@ -136,6 +136,7 @@ async fn run(
             held.push(lease);
         }
     }
+    let there = hosts::held_by(shared, review.scope.readers()).await?;
     let done = shared.store.purge(caller, &request).await;
     drop(held);
     // Runs and inputs that would have been told it are over.
@@ -145,12 +146,19 @@ async fn run(
     let cleared = finish_purges(&shared.path, &shared.store).await;
     let indexed = shared.derived.catch_up().await;
     let finished = indexed && matches!(cleared, Ok(true));
+    let workers = match request.vendor_copies {
+        true => hosts::erase(shared, there).await?,
+        false => (there.iter())
+            .map(|(host, _)| json!({ "worker": host.name, "kept": true }))
+            .collect(),
+    };
     let copies = match request.vendor_copies {
         true => delete(shared, review.copies).await?,
         false => json!(records(shared, review.copies).await?),
     };
     Ok(
-        json!({ "purge": done, "finished": finished, "blocked": cleared.err().map(|e| e.message), "vendor_transcripts": copies }),
+        json!({ "purge": done, "finished": finished, "blocked": cleared.err().map(|e| e.message), "vendor_transcripts": copies,
+            "workers": workers }),
     )
 }
 

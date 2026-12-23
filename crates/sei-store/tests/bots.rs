@@ -2,9 +2,9 @@
 use futures_lite::future::block_on;
 use sei_store::{
     AttentionStore, BotStore, BranchStore, ChannelStore, CheckStore, DutyStore, EffectStore,
-    FailureStore, FeedStore, LimitStore, LinkStore, ProjectStore, PurgeStore, QueueStore,
-    RaceStore, ResultStore, ReviewStore, SearchIndex, SessionStore, StopStore, TakeoverStore,
-    TaskStore, TimelineStore, WorkspaceStore,
+    FailureStore, FeedStore, HostStore, LimitStore, LinkStore, ProjectStore, PurgeStore,
+    QueueStore, RaceStore, ResultStore, ReviewStore, SearchIndex, SessionStore, StopStore,
+    TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
     sqlite::{SearchDb, StorePool},
 };
 use sei_types::{
@@ -4146,6 +4146,10 @@ fn a_turn_goes_on_with_another_account_only_at_the_same_address_and_where_that_i
     };
     s.pool.set_accounts(
         vec![
+            Lane {
+                harness: "claude".into(),
+                ..lane("other", "https://a.test/v1", false)
+            },
             lane("one", "https://a.test/v1", false),
             lane("two", "https://a.test/v1", false),
             lane("elsewhere", "https://b.test/v1", false),
@@ -4162,6 +4166,9 @@ fn a_turn_goes_on_with_another_account_only_at_the_same_address_and_where_that_i
     let task_id = s.add(&task(&s, "work"));
     let first = s.run(task_id, "first").unwrap().session;
     let own = |name: &str| Some(name.to_owned());
+    assert_eq!(s.picks(&first), (None, true));
+    // Another harness has one that this project may use too.
+    allow(&["other"]);
     assert_eq!(s.picks(&first), (None, true));
     allow(&["one", "two", "elsewhere"]);
     assert_eq!(s.picks(&first), (own("one"), true));
@@ -4235,4 +4242,213 @@ fn a_turn_goes_on_with_another_account_only_at_the_same_address_and_where_that_i
     assert_eq!(s.picks(&next), (own("spare"), true));
     assert!(reopen(None));
     assert_eq!(s.picks(&next), (None, true));
+}
+
+/// A machine that connects as a device of its own.
+fn machine(
+    s: &Space,
+    n: char,
+    turns: u32,
+) -> (sei_types::id::DeviceId, sei_types::store::HostFacts) {
+    let device = format!("dev_01ARZ3NDEKTSV4RRFFQ69G5FA{n}");
+    s.db()
+        .execute(
+            "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,paired_via,created_at)
+             SELECT ?1,id,'owner','box-' || ?2,'worker','key-' || ?2,'owner','cli_token','now' FROM hosts WHERE kind='local'",
+            (&device, n.to_string()),
+        )
+        .unwrap();
+    let facts = sei_types::store::HostFacts {
+        harnesses: [("codex".to_owned(), "/usr/bin/codex".to_owned())].into(),
+        turns,
+        window_secs: 300,
+        ..Default::default()
+    };
+    (device.parse().unwrap(), facts)
+}
+
+#[test]
+fn a_drained_or_lost_machine_gives_its_next_attempt_to_another_and_healthy_ones_keep_theirs() {
+    let s = space();
+    let on = |psn: sei_types::id::PhysicalSessionId| block_on(s.pool.elsewhere(psn)).unwrap();
+    let ((a, facts), (b, _)) = (machine(&s, 'A', 2), machine(&s, 'B', 2));
+    let first = block_on(s.pool.host_up(a, &facts)).unwrap();
+    let next = |when| NextStep {
+        prompt: "again".into(),
+        launch: json!({}),
+        when,
+    };
+    let end = |outcome| TurnSettlement {
+        outcome,
+        reason: "test".into(),
+        native_thread_id: Some("t1".into()),
+        turn_id: Some("v1".into()),
+        model: None,
+        verification: None,
+        usage: None,
+        cause: None,
+    };
+    let attempts = |task| {
+        let mut runs = block_on(s.pool.work_items(Some(task)))
+            .unwrap()
+            .remove(0)
+            .runs;
+        assert_eq!(runs.len(), 1);
+        let run = runs.remove(0);
+        let of = |a: sei_types::store::AttemptView| (a.attempt_no, a.reason, a.worker.unwrap());
+        (
+            run.attempts.into_iter().map(of).collect::<Vec<_>>(),
+            run.run_id,
+        )
+    };
+
+    let place = s.sandbox();
+    let task = s.add(&task(&s, "one"));
+    block_on(s.pool.put_on(place, first)).unwrap();
+    let run = s.run_in(task, "r", place).unwrap();
+    assert_eq!(on(run.session.physical_session_id), Some(first));
+    block_on(s.pool.claim_step(&run.session, "d")).unwrap();
+
+    // The turn that runs ends there. The run goes on elsewhere, and is still the same.
+    let second = block_on(s.pool.host_up(b, &facts)).unwrap();
+    block_on(s.pool.drain(first, true)).unwrap();
+    block_on(
+        s.pool
+            .finish_step(&run.session, end(Outcome::Failed), Some(next(When::Now))),
+    )
+    .unwrap();
+    let (turn, _) = block_on(s.pool.open_step(run.session.session_id)).unwrap();
+    assert_eq!(on(turn.physical_session_id), Some(second));
+    assert_eq!(turn.session_id, run.session.session_id);
+    // The thread stayed there, so this one is told what happened.
+    assert_eq!(turn.resume_thread_id, None);
+    let told = |turn: &DelegatedSession| {
+        let opened = sei_types::store::Opened {
+            subscription: true,
+            ..Default::default()
+        };
+        block_on(s.pool.hand_over(turn, &opened)).unwrap()
+    };
+    assert!(format!("{:?}", told(&turn)).contains("one"));
+    let replaced = vec![
+        (1, "first".to_owned(), "box-A".to_owned()),
+        (2, "worker_replaced".to_owned(), "box-B".to_owned()),
+    ];
+    assert_eq!(attempts(task), (replaced.clone(), run.run_id.clone()));
+    block_on(s.pool.claim_step(&turn, "d")).unwrap();
+
+    // Two machines that can both take it: nothing moves, however much one of them has to do.
+    block_on(s.pool.drain(first, false)).unwrap();
+    block_on(
+        s.pool
+            .finish_step(&turn, end(Outcome::Interrupted), Some(next(When::Now))),
+    )
+    .unwrap();
+    let (turn, _) = block_on(s.pool.open_step(run.session.session_id)).unwrap();
+    assert_eq!(on(turn.physical_session_id), Some(second));
+    assert_eq!(turn.resume_thread_id.as_deref(), Some("t1"));
+    assert_eq!(attempts(task).0, replaced);
+    block_on(s.pool.claim_step(&turn, "d")).unwrap();
+
+    // One that was lost a moment ago may come back, so the step rests.
+    block_on(s.pool.host_down(Some(second))).unwrap();
+    let rests = block_on(s.pool.finish_step(
+        &turn,
+        end(Outcome::Interrupted),
+        Some(next(When::Now)),
+    ));
+    assert!(rests.unwrap().unwrap().wakes_at.is_some());
+    let due = || {
+        let db = s.db();
+        db.execute(
+            "UPDATE run_steps SET next_wake_at='2020-01-01T00:00:00.000Z' WHERE phase='sleeping'",
+            [],
+        )
+        .unwrap();
+        block_on(s.pool.due_steps(false)).unwrap().len()
+    };
+    assert_eq!(due(), 0);
+    // It did not. What nobody runs in stays where it is all the same.
+    let idle = s.workspace(
+        "idle",
+        CheckoutKind::Worktree,
+        format!("/s/sandboxes/{}/0123456789abcdee/work/alpha", s.a),
+    );
+    block_on(s.pool.put_on(idle, second)).unwrap();
+    s.db()
+        .execute(
+            "UPDATE hosts SET last_seen_at='2020-01-01T00:00:00.000Z' WHERE status='offline'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(due(), 1);
+    let (turn, _) = block_on(s.pool.open_step(run.session.session_id)).unwrap();
+    assert_eq!(on(turn.physical_session_id), Some(first));
+    assert_eq!(attempts(task).0.len(), 3);
+    let roots = |at: &str| -> Vec<String> {
+        let db = s.db();
+        let mut all = db
+            .prepare("SELECT root_path FROM checkouts WHERE root_path LIKE ?")
+            .unwrap();
+        let all = all.query_map([at], |r| r.get(0)).unwrap();
+        all.map(Result::unwrap).collect()
+    };
+    let copies = |host| {
+        // One that is there and not known here is not in the answer.
+        let there = [roots("%/sandboxes/%"), vec!["/s/unknown".into()]].concat();
+        let mut all = block_on(s.pool.copies(host, there)).unwrap();
+        all.sort_by_key(|copy| copy.root_path.clone());
+        all.into_iter()
+            .map(|copy| (copy.workspace_id, copy.needed))
+            .collect::<Vec<_>>()
+    };
+    // What it still has of the first one is to go; the other one is where it was.
+    assert_eq!(copies(second), [(idle, true), (place, false)]);
+}
+
+#[test]
+fn a_machine_gets_only_what_can_leave_and_what_it_can_run() {
+    let s = space();
+    let (a, facts) = machine(&s, 'A', 1);
+    let local = block_on(s.pool.host_named("local")).unwrap();
+    block_on(s.pool.drain(local, true)).unwrap();
+    let (one, two) = (s.add(&task(&s, "one")), s.add(&task(&s, "two")));
+    // The user's own folder never goes anywhere by itself, and nobody else is there.
+    assert!(why(s.run(one, "own")).contains("only a sandbox"));
+    assert!(why(s.run_in(one, "none", s.sandbox())).contains("no connected machine"));
+    // A Bot still talks here.
+    let bot = s.create(&draft("bot", &[s.a])).unwrap().id;
+    let turn = s.turn(bot, "hello", true);
+    assert_eq!(
+        block_on(s.pool.elsewhere(turn.physical_session_id)).unwrap(),
+        None
+    );
+
+    let mut odd = facts.clone();
+    odd.refused = Some("another version".into());
+    let id = block_on(s.pool.host_up(a, &odd)).unwrap();
+    assert!(why(s.run_in(one, "odd", s.sandbox())).contains("no connected machine"));
+    odd = facts.clone();
+    odd.harnesses.clear();
+    // The same machine keeps its ID.
+    assert_eq!(block_on(s.pool.host_up(a, &odd)).unwrap(), id);
+    assert!(why(s.run_in(one, "bare", s.sandbox())).contains("no connected machine"));
+    block_on(s.pool.host_up(a, &facts)).unwrap();
+    let run = s.run_in(one, "good", s.sandbox()).unwrap();
+    assert_eq!(
+        block_on(s.pool.elsewhere(run.session.physical_session_id)).unwrap(),
+        Some(id)
+    );
+    // It takes one turn at a time.
+    let other = s.workspace(
+        "other",
+        CheckoutKind::Worktree,
+        format!("/s/sandboxes/{}/0123456789abcdee/work/alpha", s.a),
+    );
+    assert!(why(s.run_in(two, "full", other)).contains("no connected machine"));
+    s.ran(run, Outcome::Succeeded);
+    s.run_in(two, "free", other).unwrap();
+    // Taken out for good, it is nobody's any more, and its key's row stays.
+    block_on(s.pool.forget_host(id)).unwrap();
+    assert!(block_on(s.pool.host_named("box-A")).is_err());
 }

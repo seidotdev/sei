@@ -40,7 +40,10 @@ a_bot = os.path.basename(os.path.dirname(cwd)) == "bots"
 aside = a_bot and os.path.basename(cwd) == "aside"
 if a_bot:
     os.environ.setdefault("FAKE_TURNS_LOG", os.path.join(cwd, "turns.log"))
-thread = "t1"
+# Each sandbox counts by itself, and a real ID is never used twice.
+parts = os.environ.get("HOME", "").split("/")
+suffix = "-" + parts[-2] if parts[-4:-3] == ["sandboxes"] else ""
+thread = "t1" + suffix
 
 def send(message):
     sys.stdout.write(json.dumps(message) + "\n")
@@ -373,7 +376,7 @@ for line in sys.stdin:
             sys.exit("a thread was offered the wrong tools")
         if aside != bool(given.get("ephemeral")) or aside and given["dynamicTools"]:
             sys.exit("a private question was not kept private")
-        thread = "t%d" % (started() + 1)
+        thread = "t%d%s" % (started() + 1, suffix)
         sent("start")
         if os.environ.get("FAKE_TURNS_LOG") and capable:
             with open(os.environ["FAKE_TURNS_LOG"] + ".tools", "w") as f:
@@ -387,7 +390,7 @@ for line in sys.stdin:
     elif method == "thread/resume":
         thread = message["params"]["threadId"]
         refuse = os.environ.get("FAKE_TURNS_LOG", "") and os.path.exists(os.environ["FAKE_TURNS_LOG"] + ".refuse")
-        if os.environ.get("FAKE_RESUME") == "fail" or refuse or thread not in ["t1"] + ["t%d" % (n + 1) for n in range(started())]:
+        if os.environ.get("FAKE_RESUME") == "fail" or refuse or thread not in ["t%d%s" % (n + 1, suffix) for n in range(max(started(), 1))]:
             sent("resume-refused:" + str(thread))
             send({"id": ident, "error": {"code": -32600, "message": "no rollout found for thread"}})
         else:
@@ -410,6 +413,8 @@ for line in sys.stdin:
             mode, prompt = "diary", "fake:diary sei_board {}"
         if prompt.startswith("The acceptance check failed"):
             mode = state("repair") or "count"
+        if "The machine you worked on was lost" in prompt:
+            mode = "edit"
         if prompt.startswith("The usage limit"):
             mode = state("later") or "edit"
         if prompt.startswith("The user has approved"):
@@ -472,7 +477,7 @@ for line in sys.stdin:
             diary(prompt)
         elif mode in ("tool", "refuse", "mute"):
             tool()
-        elif mode == "full" and thread != "t1":
+        elif mode == "full" and thread != "t1" + suffix:
             edit()
         elif mode == "full":
             fail(FULL)

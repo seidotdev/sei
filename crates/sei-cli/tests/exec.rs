@@ -3379,7 +3379,7 @@ fn a_rewind_keeps_all_history_starts_a_clean_thread_and_can_be_undone() {
     let workers = || {
         let daemon = daemon_pid(dir.path()).to_string();
         let found = Command::new("pgrep")
-            .args(["-P", &daemon, "-f", " worker"])
+            .args(["-P", &daemon, "-f", " work"])
             .output();
         found
             .unwrap()

@@ -6,10 +6,10 @@ Sei uses the **exact same binary and workflow** whether you run on a single lapt
 
 | Mode | Command | When to use |
 |---|---|---|
-| **Single-Machine** | `sei daemon` | One Mac/Linux/Windows workstation (auto-starts a local Worker on the same machine) |
-| **Multi-Machine** | `sei daemon --no-worker` + `sei worker` on compute nodes | One always-on server coordinates 2+ machines (GPU boxes, cloud VMs, or extra workstations) |
+| **Single machine** | nothing to set up | Your agents run where you work |
+| **Several machines** | `sei worker` on each other one | Linux machines (a server, a cloud VM, a GPU box) run Sessions for your Space |
 
-There is no separate server product to learn. A single workstation and a multi-machine fleet run the same `sei daemon` inside one owner trust domain.
+There is no separate server product to learn. The Space stays on one machine, with its history, settings and credentials. The others only run what it gives them.
 
 ---
 
@@ -19,46 +19,73 @@ Sei scales cleanly without adding external database infrastructure:
 
 - **Fast Single-Backend SQLite**: Every `sei daemon` uses local SQLite with a separate, rebuildable full-text search index and local content-addressed object storage (for attachments, non-Git checkpoints, and sealed delegated Sessions).
 - **Horizontal Multi-Space Scaling**: Split independent projects or environments into separate Spaces (one `sei daemon` per Space) and manage them together from **All Spaces** in the app.
-- **High-Density Compute Workers**: Each `sei worker` connects strictly 1:1 to one Space and multiplexes isolated OS sandboxes locally using zero-copy Git worktrees and isolated `.git` metadata. To share one large machine (such as a multi-GPU server) across two independent Spaces without risking cross-Space contention, run separate isolated Worker instances with their own `--state-dir` and explicit resource slices (`--max-cpus`, `--max-ram`, `--gpus`).
+- **More machines for one Space**: Each `sei worker` works for one Space. A machine can work for two Spaces if it runs two of them, each with its own `--state-dir`.
 - **Cross-Space Hand-Off & MCP**: Independent Spaces stay strictly isolated. Move a Git branch and summary across Spaces with explicit **Hand-off**, or connect authorized capabilities over standard `sei mcp`.
 
 ---
 
 ## Adding Remote Workers
 
-1. Start your central daemon on your always-on host:
+A Worker is a Linux machine with the same version of Sei, `bubblewrap`, `git` and the coding CLIs you want to use there. The Space can be on macOS or Linux. Give the Space a [credential for a model](../cli/commands.md#credentials-that-sei-keeps) first, because the CLIs on a Worker never use a login of their own.
+
+If you can reach the machine over SSH, one command does all of it from the Space's machine:
 
 ```bash
-# Personal multi-machine server
-sei daemon --no-worker
-
-# With a public webhook URL
-sei daemon --no-worker --public-url https://sei.example.com
+sei worker bootstrap ssh://me@build-1
 ```
 
-2. Generate a worker enrollment token:
+It copies Sei to `~/.sei-worker` there, pairs it and starts it. SSH is used for that only, and your keys and agent are not lent to the machine. If the machine is of another kind than this one, name the right file with `--binary`. Sei checks the signature of a release, which has to be beside the file, or you give the file's `--sha256`.
+
+Without SSH, invite the machine and accept there:
 
 ```bash
-sei worker token create --name gpu-box-1
+sei worker invite --name build-1      # on the Space's machine; add --relay if they share no network
+sei worker join <link>                # on the other one
+sei worker run
 ```
 
-3. On each remote machine, connect a Worker (or bootstrap it in one shot over SSH):
+`sei worker run` works until it is stopped, and connects again by itself after an interruption. To have it start with the machine, let systemd run it:
+
+```ini
+# ~/.config/systemd/user/sei-worker.service
+[Service]
+ExecStart=%h/.sei-worker/sei worker run --state-dir %h/.sei-worker/state
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+### Running work there
+
+Only [sandboxes](../cli/commands.md#sandboxes) go to other machines. Name one when you make the workspace:
 
 ```bash
-sei worker join <token>
-sei worker install-service   # Optional: keep running across reboots
-
-# Or install and pair a remote host in one step over SSH (SSH closes as soon as pairing finishes)
-sei worker bootstrap ssh://gpu-box-1
+sei workspace new <project-id> --checkout sandbox --worker build-1
+sei exec --workspace <workspace-id> "Run the whole test suite and fix what fails"
 ```
 
-Each persistent remote Worker keeps its own isolated identity inside its state directory (never touching your `~/.ssh` keys), while an `--ephemeral` Worker keeps its identity strictly in memory for the lifetime of the job:
+The Space's own copy of the files stays the one that counts. It is sent before a turn, and what the turn changed comes back when it ends, before any check judges it. Files that Git ignores are not sent: let a `setup` hook in `sei.json` make them.
+
+To move a Session that exists already, with everything in its files:
 
 ```bash
-sei worker join <token> --ephemeral
+sei session move <session-id> --worker build-1
+sei session move <session-id> --worker local
 ```
 
-Workers run natively on macOS, Linux, Windows, and WSL. On networks that cannot reach GitHub, install Sei from signed release mirrors. Mobile apps (`iOS` and `Android`) stay pure thin clients with zero local execution surface.
+Your own project folder never moves. Such a Session goes on in a copy of it, as a sandbox, and the folder stays as it is.
+
+To keep the Space's machine free of Sessions, start it with `sei daemon start --no-worker`. Its Bots still answer there. Sandboxes that are on no machine yet go to the connected Worker that has the CLI and the least to do.
+
+### When a machine goes away
+
+- **For up to 5 minutes** its work goes on there by itself, and is picked up where it was when the connection is back. Nothing is sent twice.
+- **After that** a Task's run goes on on another machine, as its next attempt, from the last files that came back. What the lost machine still did is not used. If it returns, those files are kept in the workspace's repository, under `refs/sei/aside/`.
+- **An emergency stop** does not count a machine as stopped because it is silent. `sei estop --status` shows its turns as not confirmed until it is back and has stopped them.
+- **`sei worker drain <name>`** gives a machine no more turns. What runs there ends first, and the next attempt is somewhere else.
+
+A machine that has no copy it needs any more removes it by itself. It never touches anything outside its own directory.
 
 ---
 

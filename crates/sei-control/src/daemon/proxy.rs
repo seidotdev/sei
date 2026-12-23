@@ -35,7 +35,7 @@ pub(super) mod git;
 
 /// How the address ends that takes a push.
 const PUSH: &str = "/git-receive-pack";
-const SOCKET: &str = "proxy.sock";
+pub(super) const SOCKET: &str = "proxy.sock";
 /// More than a full context window with pictures.
 const MAX_REQUEST: usize = 32 * 1024 * 1024;
 /// A hundred of the longest messages.

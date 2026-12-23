@@ -329,6 +329,12 @@ pub async fn gone_within(group: u32, limit: Duration) -> bool {
     true
 }
 
+/// Whether a process has this ID, whoever's it is.
+pub fn is_there(pid: u32) -> bool {
+    i32::try_from(pid)
+        .is_ok_and(|pid| pid > 0 && kill(Pid::from_raw(pid), None) != Err(nix::errno::Errno::ESRCH))
+}
+
 /// One line of the process table.
 #[derive(Clone, Copy)]
 struct Entry {

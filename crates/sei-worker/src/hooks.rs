@@ -42,7 +42,7 @@ pub struct Hooks {
     pub teardown: Vec<Hook>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct Hook {
     pub cmd: String,
     /// Run in the background, tracked like a service until the workspace is archived.

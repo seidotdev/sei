@@ -1,6 +1,6 @@
 //! Sessions a project's coordinator delegates a turn to.
 use super::{
-    Result, StoreError, StorePool, authorization, duties, estop, group_commit, handoff,
+    Result, StoreError, StorePool, authorization, duties, estop, group_commit, handoff, hosts,
     project::{NOW, new_id},
     seal, steps,
 };
@@ -202,17 +202,18 @@ pub(super) fn create(
     estop::refuse_new(tx, goal)?;
     // The workspace must be live and its project active. The Bot in charge of the Task delegates,
     // and else the project's coordinator.
-    let (project, coordinator, host): (String, String, Option<String>) = tx
+    let (project, coordinator): (String, String) = tx
         .query_row(
-            "SELECT w.project_id, coalesce(?2,a.id), (SELECT id FROM hosts WHERE kind='local' AND deleted_at IS NULL ORDER BY created_at LIMIT 1)
+            "SELECT w.project_id, coalesce(?2,a.id)
              FROM workspaces w JOIN projects p ON p.id=w.project_id AND p.deleted_at IS NULL
              JOIN agents a ON a.project_id=p.id AND a.bot_role='project_coordinator'
              WHERE w.id=?1 AND w.archived_at IS NULL AND w.deleted_at IS NULL",
             (workspace.to_string(), lead),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?
         .ok_or(StoreError::Conflict)?;
+    let host = hosts::place(tx, Some(&workspace.to_string()), &choice.provider)?;
     let session: AgentId = new_id("agt_");
     let physical: PhysicalSessionId = new_id("psn_");
     let segment: i64 = tx.query_row(
@@ -376,11 +377,11 @@ pub(super) fn reopen(
         Option<String>,
         bool,
     );
-    let (workspace, coordinator, ordinal, thread, host, same, last, account, goes_on): Last = tx
+    let (workspace, coordinator, ordinal, thread, was, same, last, account, goes_on): Last = tx
         .query_row(
             "SELECT a.workspace_id,iif(a.kind='bot',a.id,a.parent_agent_id),
                (SELECT coalesce(max(ordinal),0) FROM physical_sessions WHERE agent_id=a.id),p.native_thread_id,
-               coalesce(p.host_id,(SELECT id FROM hosts WHERE kind='local' AND deleted_at IS NULL ORDER BY created_at LIMIT 1)),
+               p.host_id,
                coalesce(p.provider=?2 AND (?3 IS NULL OR p.model IS ?3),0),p.id,p.account_ref,
                a.status='idle' AND (p.id IS NULL OR (p.status='closed' AND p.native_thread_id IS NOT NULL)
                  OR NOT (p.provider=?2 AND (?3 IS NULL OR p.model IS ?3)))
@@ -399,6 +400,9 @@ pub(super) fn reopen(
     if rebuild.is_some_and(|asked| asked == goes_on && !(asked && last.is_none())) {
         return Err(StoreError::Conflict);
     }
+    let host = hosts::place(tx, workspace.as_deref(), &choice.provider)?;
+    // Its thread stayed on the machine it was on.
+    let stayed = last.is_some() && was.is_some() && was != host;
     let by_run = rebuild.is_none();
     // Without a thread there is nothing to come back to on any harness either.
     let rebuild = rebuild.unwrap_or(!goes_on) || last.is_none();
@@ -411,7 +415,7 @@ pub(super) fn reopen(
     };
     let thread = match &left {
         Some(left) => Some(left.thread.clone()),
-        None => thread.filter(|_| same && !rebuild),
+        None => thread.filter(|_| same && !rebuild && !stayed),
     };
     // A thread it comes back to goes on with the model it has.
     let model = (left.as_ref().map(|left| left.model.clone())).or(choice.model);

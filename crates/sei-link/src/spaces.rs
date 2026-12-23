@@ -284,37 +284,64 @@ pub async fn connect(home: &Path, name: &str) -> Result<Connection, LinkError> {
     for _ in 0..8 {
         let known = find(home, name)?;
         let connection = reach(&known).await?;
-        let is = &connection.ready;
-        let mut now = known.clone();
-        // Only the Space itself says this: it was sealed.
-        if let Ok(paths) = serde_json::from_value(is["paths"].clone()) {
-            now.paths = paths;
-        }
-        if let Ok(itself) = serde_json::from_value::<Itself>(is.clone()) {
-            let addressed_at = known.is.as_ref().map_or(0, |is| is.addressed_at);
-            now.is = Some(Itself {
-                addressed_at,
-                ..itself
-            });
-        }
-        let moved = serde_json::from_value(is["moved"].clone()).ok();
-        if let Some(handoff) = &moved {
-            now = now.moved(handoff)?;
-        }
-        if (&now.key, &now.paths, &now.is) != (&known.key, &known.paths, &known.is) {
-            change(home, |file| {
-                let found = (file.spaces.iter_mut()).find(|k| k.name == name && k.key == known.key);
-                if let Some(found) = found {
-                    *found = now;
-                }
-                Ok(())
-            })?;
-        }
-        if moved.is_none() {
+        if !learned(home, &known, &connection.ready)? {
             return Ok(connection);
         }
     }
     Err(LinkError::Unreachable("it moves around".into()))
+}
+
+/// Remember what the Space called `name` says about where it is.
+pub fn learn(home: &Path, name: &str, is: &Value) -> io::Result<()> {
+    learned(home, &find(home, name)?, is).map(drop)
+}
+
+/// Returns whether it is somewhere else now.
+fn learned(home: &Path, known: &Known, is: &Value) -> io::Result<bool> {
+    let mut now = known.clone();
+    // Only the Space itself says this: it was sealed.
+    if let Ok(paths) = serde_json::from_value(is["paths"].clone()) {
+        now.paths = paths;
+    }
+    if let Ok(itself) = serde_json::from_value::<Itself>(is.clone()) {
+        let addressed_at = known.is.as_ref().map_or(0, |is| is.addressed_at);
+        now.is = Some(Itself {
+            addressed_at,
+            ..itself
+        });
+    }
+    let moved = serde_json::from_value(is["moved"].clone()).ok();
+    if let Some(handoff) = &moved {
+        now = now.moved(handoff)?;
+    }
+    if (&now.key, &now.paths, &now.is) != (&known.key, &known.paths, &known.is) {
+        change(home, |file| {
+            let same = |k: &&mut Known| k.name == known.name && k.key == known.key;
+            if let Some(found) = file.spaces.iter_mut().find(same) {
+                *found = now;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(moved.is_some())
+}
+
+/// Connect to the Space called `name` as a machine that works for it. What comes over that is for
+/// [`crate::streams`].
+pub async fn join(home: &Path, name: &str) -> Result<tokio::net::UnixStream, LinkError> {
+    carried(&find(home, name)?).await.map(|(framed, _)| framed)
+}
+
+async fn carried(
+    known: &Known,
+) -> Result<(tokio::net::UnixStream, sei_types::schema::DeviceTransport), LinkError> {
+    let (wire, standing, path) = known.dial(&Greeting::default()).await?.made?;
+    if standing != Standing::Paired {
+        return Err(LinkError::Unreachable("it only offers to pair".into()));
+    }
+    let (ours, theirs) = tokio::net::UnixStream::pair()?;
+    tokio::spawn(wire.carry(theirs, std::future::pending()));
+    Ok((ours, path))
 }
 
 async fn reach(known: &Known) -> Result<Connection, LinkError> {
@@ -325,12 +352,7 @@ async fn reach(known: &Known) -> Result<Connection, LinkError> {
                 .into(),
         ));
     }
-    let (wire, standing, path) = known.dial(&Greeting::default()).await?.made?;
-    if standing != Standing::Paired {
-        return Err(LinkError::Unreachable("it only offers to pair".into()));
-    }
-    let (ours, theirs) = tokio::net::UnixStream::pair()?;
-    tokio::spawn(wire.carry(theirs, std::future::pending()));
+    let (ours, path) = carried(known).await?;
     let mut connection = Connection::greet(ours).await?;
     connection.ready["path"] = serde_json::to_value(path).map_err(io::Error::from)?;
     Ok(connection)

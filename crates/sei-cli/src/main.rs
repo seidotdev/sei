@@ -16,6 +16,7 @@ mod request;
 mod results;
 mod tasks;
 mod terminal;
+mod worker;
 use clap::{Parser, Subcommand};
 use sei_link::local::{self, Connection, LinkError};
 use sei_types::error::{ErrorCode, SeiError};
@@ -70,6 +71,11 @@ enum Command_ {
     Space {
         #[command(subcommand)]
         action: remote::Space,
+    },
+    /// Have other machines run Sessions for this Space, or run them here for another one.
+    Worker {
+        #[command(subcommand)]
+        action: worker::Worker,
     },
     /// Check the ways to a paired Space.
     Host {
@@ -291,7 +297,7 @@ enum Command_ {
     },
     /// Run one Worker over stdin and stdout. Started by the daemon.
     #[command(hide = true)]
-    Worker {
+    Work {
         /// Where the next daemon can join this Worker when its own is gone.
         #[arg(long)]
         rejoin: Option<PathBuf>,
@@ -356,6 +362,9 @@ enum Workspace {
         /// A project to include in a task folder. Repeat for each repository.
         #[arg(long = "repo")]
         repos: Vec<String>,
+        /// Have what works in this sandbox run on that machine; see `sei worker list`.
+        #[arg(long)]
+        worker: Option<String>,
     },
     /// Run the settle hooks and stop services marked to stop on settle.
     Settle { workspace_id: String },
@@ -452,6 +461,16 @@ enum Session {
         code: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Have a Session at rest go on on another machine, or on this one. It takes what is in its
+    /// files along, also what is not committed. A folder of yours stays as it is, and the Session
+    /// goes on in a copy of it.
+    Move {
+        /// The full Session ID.
+        session_id: String,
+        /// Its name or ID in `sei worker list`; `local` is this machine.
+        #[arg(long)]
+        worker: String,
     },
     /// Write a Session as a session file of another CLI, which can then resume it by its own
     /// ID. The file is a copy of its own. Prints its path.
@@ -784,6 +803,10 @@ enum Daemon {
         /// the service stops; `offline = true` in `config.toml` makes it permanent.
         #[arg(long)]
         offline: bool,
+        /// Give this machine no Sessions, only the turns of Bots, from now on. `sei worker drain
+        /// local --undo` ends that.
+        #[arg(long)]
+        no_worker: bool,
     },
     /// Stop the service.
     Stop,
@@ -890,6 +913,7 @@ fn main() -> ExitCode {
             Command_::Daemon { action } => action,
             Command_::Device { action } => return remote::device(&home, action).await.map_err(fail),
             Command_::Space { action } => return remote::space(&home, action).await.map_err(fail),
+            Command_::Worker { action } => return worker::run(&home, action).await.map_err(fail),
             Command_::Host { action } => return remote::host(&home, action).await.map_err(fail),
             Command_::Provider { action } => return provider(&home, action).await,
             Command_::Outbound { action } => return outbound(&home, action).await.map_err(fail),
@@ -1067,7 +1091,7 @@ fn main() -> ExitCode {
                 let code = sei_worker::sandbox::inside(port, socket, program).await;
                 std::process::exit(code.map_err(|e| (1, e.to_string()))?);
             }
-            Command_::Worker { rejoin, window } => {
+            Command_::Work { rejoin, window } => {
                 let mut terminate =
                     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                         .map_err(|e| (1, e.to_string()))?;
@@ -1098,7 +1122,17 @@ fn main() -> ExitCode {
                     .await
                     .map_err(|e| (e.exit_code(), e.to_string()))
             }
-            Daemon::Start { offline } => start(&home, offline).await.map_err(fail),
+            Daemon::Start { offline, no_worker } => {
+                async {
+                    start(&home, offline).await?;
+                    if no_worker {
+                        call(&home, "worker.drain", json!({ "worker": "local" }), None).await?;
+                    }
+                    Ok(())
+                }
+                .await
+                .map_err(fail)
+            }
             Daemon::Stop => stop(&home).await.map_err(fail),
             Daemon::Upgrade { wait } => upgrade(&home, wait).await,
             Daemon::Status => status(&home).await.map_err(fail),
@@ -1479,6 +1513,18 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
                 println!("{}", made["session_id"].as_str().unwrap_or_default());
             }
             open_tools(&made);
+            return Ok(());
+        }
+        Session::Move { session_id, worker } => {
+            let params = json!({ "session_id": session_id, "worker": worker });
+            let moved = (call(home, "session.move", params, None).await).map_err(fail)?;
+            let of = |name: &str| moved[name].as_str().unwrap_or_default();
+            println!("{}  {}", of("workspace_id"), of("root_path"));
+            let to = moved["worker"].as_str().unwrap_or_default();
+            match moved["copied"] == true {
+                true => eprintln!("it goes on on {to}, in a copy of its files in that workspace"),
+                false => eprintln!("it goes on on {to}"),
+            }
             return Ok(());
         }
         Session::ExportNative {
@@ -2525,8 +2571,9 @@ async fn workspace(home: &Path, action: Workspace) -> Result<(), LinkError> {
             checkout,
             base,
             repos,
+            worker,
         } => {
-            let params = json!({ "project_id": project_id, "title": title, "checkout": checkout, "base": base, "repos": repos });
+            let params = json!({ "project_id": project_id, "title": title, "checkout": checkout, "base": base, "repos": repos, "worker": worker });
             send(home, "workspace.create", params, Some(new_key())).await
         }
         Workspace::Settle { workspace_id } => {

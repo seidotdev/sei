@@ -225,6 +225,9 @@ fn being_away_and_a_guess_decide_nothing() {
     let card = feed(home)["cards"][0].clone();
     assert!(!card.to_string().contains("guess"), "{card}");
     assert!(!repo.join("ran.txt").exists());
+    // Whatever else goes on, the model is asked once.
+    let other = create(home, &project, &["Tidy up fake:edit"]);
+    assert_eq!(tasks::run(home, &other, &[]).0, 0);
     let seen = &card["version"].as_str().unwrap()[..8];
     good(
         home,
@@ -246,7 +249,7 @@ fn being_away_and_a_guess_decide_nothing() {
 
     let (code, shown, said) = run(home, &["mode", "active"]);
     assert!(
-        code == 0 && shown.contains("1 waiting for you") && shown.contains("Release"),
+        code == 0 && shown.contains("2 waiting for you") && shown.contains("Release"),
         "{shown} {said}"
     );
     assert!(good(home, &["mode", "--json"])["brief"].is_null());

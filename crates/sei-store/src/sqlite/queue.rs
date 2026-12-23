@@ -823,7 +823,8 @@ fn dispatch(tx: &Transaction<'_>, item: QueueItemId) -> Result<Option<(Delegated
         .exists([agent.to_string()])?;
     let rebuild = (!bot).then_some(false);
     let mut session = match session::reopen(tx, agent, queued.choice.as_ref(), rebuild) {
-        Err(StoreError::Conflict) => return Ok(None),
+        // No machine can take it at the moment. It waits for one.
+        Err(StoreError::Conflict | StoreError::CannotRun(_)) => return Ok(None),
         // Somebody else took the Session over since: it waits until that is settled.
         Err(StoreError::NotHeld) => {
             pause(tx, agent)?;

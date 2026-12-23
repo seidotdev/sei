@@ -1,0 +1,646 @@
+//! Other machines that run Sessions for a Space. Each is a process with a home of its own here.
+use super::super::proxy::{MODEL_KEY, start_with};
+use super::super::purging::{end, permit};
+use super::*;
+use std::process::Child;
+
+struct Machine {
+    dir: tempfile::TempDir,
+    run: Option<Child>,
+    space: PathBuf,
+}
+
+impl Machine {
+    /// One that joined as `name` and runs.
+    fn new(space: &Path, name: &str) -> Self {
+        let mut machine = Self::joined(space, name);
+        machine.start();
+        wait_for("it to connect", || worker(space, name)["online"] == true);
+        machine
+    }
+
+    fn joined(space: &Path, name: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        // The same programs as on the Space's machine, in another place.
+        let bin = dir.path().join("vendor/bin");
+        fs::create_dir_all(&bin).unwrap();
+        for file in fs::read_dir(space.join("vendor/bin")).unwrap().flatten() {
+            fs::copy(file.path(), bin.join(file.file_name())).unwrap();
+        }
+        let made = done(space, &["worker", "invite", "--name", name, "--json"]);
+        let link = made["link"].as_str().unwrap();
+        done(dir.path(), &["worker", "join", link]);
+        let space = space.to_owned();
+        Self {
+            dir,
+            run: None,
+            space,
+        }
+    }
+
+    fn start(&mut self) {
+        let log = fs::File::create(self.dir.path().join("run.log")).unwrap();
+        let run = command(self.dir.path(), "hang", &["worker", "run", "--turns", "2"])
+            .stderr(log)
+            .spawn();
+        self.run = Some(run.unwrap());
+    }
+
+    /// As when the machine drops off the network: nothing says goodbye. What it runs goes on.
+    fn lose(&mut self) {
+        let mut run = self.run.take().unwrap();
+        run.kill().unwrap();
+        run.wait().unwrap();
+    }
+
+    fn state(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap().join("space/worker")
+    }
+
+    /// Where its copy is of the checkout that the Space has at `root`.
+    fn copy(&self, space: &Path, root: &Path) -> PathBuf {
+        let all = space.canonicalize().unwrap().join("space/sandboxes");
+        let rel = root.strip_prefix(all).unwrap();
+        self.state().join("sandboxes").join(rel)
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let log = fs::read_to_string(self.dir.path().join("run.log"));
+            eprintln!("on the machine: {}", log.unwrap_or_default());
+            let list = sei(&self.space, "hang", &["worker", "list"]);
+            let log = fs::read_to_string(self.space.join("space/daemon.log"));
+            eprintln!(
+                "the Space: {}{}",
+                text(&list.stdout),
+                log.unwrap_or_default()
+            );
+        }
+        if let Some(mut run) = self.run.take() {
+            signal(run.id(), nix::sys::signal::Signal::SIGTERM);
+            let _ = run.wait();
+        }
+    }
+}
+
+fn worker(space: &Path, name: &str) -> Value {
+    let all = done(space, &["worker", "list", "--json"]);
+    let mut all = all["workers"].as_array().unwrap().iter();
+    all.find(|worker| worker["name"] == name)
+        .unwrap_or(&Value::Null)
+        .clone()
+}
+
+/// A sandbox workspace whose Sessions run on the machine `name`.
+fn on(space: &Path, project: &str, name: &str) -> (String, PathBuf) {
+    let new = ["workspace", "new", project, "--checkout", "sandbox"];
+    let made = done(space, &[&new[..], &["--worker", name]].concat());
+    let one = |name: &str| made["workspace"][name].as_str().unwrap().to_owned();
+    (one("workspace_id"), one("root_path").into())
+}
+
+#[test]
+fn a_machine_runs_sessions_with_no_key_no_history_and_no_say_in_the_space() {
+    let (dir, project, _log, service, _up) = ready();
+    let home = dir.path();
+    let build = Machine::new(home, "build");
+    let told = worker(home, "build");
+    for (name, value) in [("user.name", "t"), ("user.email", "t@t")] {
+        let mut git = Command::new("git");
+        git.arg("-C")
+            .arg(home.join("demo"))
+            .args(["config", name, value]);
+        assert!(git.status().unwrap().success());
+    }
+    assert_eq!(told["facts"]["turns"], 2, "{told}");
+    assert_eq!(told["here"], false);
+
+    let at = on(home, &project, "build");
+    let there_at = (at.0.clone(), build.copy(home, &at.1));
+    let space = home.canonicalize().unwrap().join("space");
+    let wanted = json!([
+        { "at": "llm", "path": "/responses", "model": "m1" },
+        sh("pwd; git log --format=%s | grep -x init"),
+        sh("echo one >made.txt && git add made.txt && git commit -qm made && echo two >loose.txt"),
+        sh(format!("cat {}", space.join("config.toml").display())),
+        sh(format!("cat {}", build.state().join("spaces.json").display())),
+        sh(format!("ls {} | grep sock", build.state().join("run").display())),
+    ]);
+    let (session, said) = inside(home, &there_at, "codex", &wanted);
+    let status = |n: usize| said["answers"][n]["status"].clone();
+    assert_eq!(status(0), 200, "{said}");
+    assert!(
+        said["answers"][1]["body"]
+            .as_str()
+            .unwrap()
+            .contains(there_at.1.to_str().unwrap()),
+        "it ran there: {said}"
+    );
+    assert_eq!(status(2), 0, "{said}");
+    for n in 3..6 {
+        assert_ne!(status(n), 0, "{said}");
+    }
+    assert_eq!(service.requests().len(), 1);
+
+    // What it did is here as well, committed or not.
+    let git = |args: &[&str]| {
+        let out = Command::new("git").arg("-C").arg(&at.1).args(args).output();
+        text(&out.unwrap().stdout).trim().to_owned()
+    };
+    assert_eq!(git(&["log", "-1", "--format=%s"]), "made");
+    assert_eq!(git(&["status", "--short"]), "?? loose.txt");
+    // The next turn finds it there, and what changed here in between.
+    fs::write(at.1.join("mine.txt"), "from here\n").unwrap();
+    let wanted = json!([sh("cat loose.txt mine.txt; rm loose.txt")]);
+    let (_, said) = inside(home, &there_at, &session, &wanted);
+    assert_eq!(said["answers"][0]["body"], "two\nfrom here\n", "{said}");
+    assert!(!at.1.join("loose.txt").exists() && at.1.join("mine.txt").exists());
+
+    // Nothing on the machine is a key of the Space, or its database.
+    let model = MODEL_KEY.as_bytes();
+    for file in walk(build.dir.path()) {
+        assert_ne!(file.extension().and_then(|e| e.to_str()), Some("db"));
+        if file.is_file() {
+            let bytes = fs::read(&file).unwrap_or_default();
+            let found = bytes.windows(model.len()).any(|part| part == model);
+            assert!(!found, "{}", file.display());
+        }
+    }
+    // With what it is let in by, it can do nothing but work.
+    for args in [
+        &["agents"][..],
+        &["logs", &session],
+        &["device", "list"],
+        &["session", "send", &session, "more"],
+        &["estop"],
+    ] {
+        let out = Command::new(SEI)
+            .args(["--home", build.state().to_str().unwrap(), "--host", "work"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}: {}", text(&out.stdout));
+        assert!(!text(&out.stdout).contains(&session), "{args:?}");
+    }
+
+    // Removed, it is not let in again, and says so. The Space still listens for another device.
+    let _laptop = paired(home, "laptop", &[]);
+    done(home, &["worker", "remove", "build"]);
+    assert_eq!(worker(home, "build"), Value::Null);
+    let mut build = build;
+    let mut run = build.run.take().unwrap();
+    wait_for("it to give up", || run.try_wait().unwrap().is_some());
+    assert!(!run.wait().unwrap().success());
+    assert!(
+        !there_at.1.exists(),
+        "what is here already is not kept there"
+    );
+    let (_, said) = inside(home, &at, &session, &json!([sh("cat made.txt")]));
+    assert_eq!(said["answers"][0]["body"], "one\n", "it goes on here");
+}
+
+/// The Space goes on with these times: a machine may be away for five times as many seconds.
+fn quick(home: &Path, up: Resident, more: &[&str], orphan: u32) -> Resident {
+    drop(up);
+    start_with(home, &home.join("turns.log"), more, orphan)
+}
+
+/// A Task that is run in `workspace` in the background, and the run once there is one.
+fn task(home: &Path, project: &str, at: &str, objective: &str, more: &[&str]) -> (Child, String) {
+    let new = [
+        "tasks",
+        "create",
+        "--project",
+        project,
+        "--objective",
+        objective,
+    ];
+    let made = sei(home, "hang", &[&new[..], more, &["Work"]].concat());
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let made: Value = serde_json::from_slice(&made.stdout).unwrap();
+    let task = made["work_item_id"].as_str().unwrap().to_owned();
+    let run = command(home, "hang", &["tasks", "run", &task, "--workspace", at])
+        .stdout(std::process::Stdio::piped())
+        .spawn();
+    (run.unwrap(), task)
+}
+
+fn runs(home: &Path, task: &str) -> Vec<Value> {
+    let list = done(home, &["run", "list", "--task", task, "--json"]);
+    let list = list.as_array().unwrap().iter();
+    list.map(|run| done(home, &["run", "show", run["run_id"].as_str().unwrap()]))
+        .collect()
+}
+
+/// Wait there until `go` is in the checkout, and then do this.
+fn waits(more: &str) -> Value {
+    let wait = "touch began; until [ -e go ]; do sleep 0.05; done; rm go began";
+    json!([sh(format!("{wait}; {more}"))])
+}
+
+#[test]
+fn a_drained_machine_ends_its_turn_and_the_same_run_goes_on_on_another_one() {
+    let (dir, project, _log, _service, up) = ready();
+    let home = dir.path();
+    let _up = quick(home, up, &[], 60);
+    let one = Machine::new(home, "one");
+    let at = on(home, &project, "one");
+    let two = Machine::new(home, "two");
+    let (first, second) = (one.copy(home, &at.1), two.copy(home, &at.1));
+    let objective = format!("fake:web {}", waits("echo 1 >answer.txt"));
+    let more = [
+        "--verify",
+        "test $(cat answer.txt) = 2",
+        "--repair-attempts",
+        "1",
+    ];
+    let (run, task) = task(home, &project, &at.0, &objective, &more);
+    wait_for("it to begin", || first.join("began").exists());
+    assert_eq!(worker(home, "one")["running"], 1);
+
+    done(home, &["worker", "drain", "one"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        first.join("began").exists(),
+        "what runs there is left alone"
+    );
+    fs::write(first.join("go"), "").unwrap();
+    // Its check fails, and the repair is given to the other machine, with what there is so far.
+    let out = run.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    for copy in [&at.1, &second] {
+        let answer = fs::read_to_string(copy.join("answer.txt")).unwrap();
+        assert_eq!(answer.trim(), "2");
+    }
+
+    let runs = runs(home, &task);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let attempts = runs[0]["attempts"].as_array().unwrap();
+    let of = |n: usize, name: &str| attempts[n][name].clone();
+    assert_eq!(attempts.len(), 2, "{attempts:?}");
+    assert_eq!(
+        (of(0, "worker"), of(1, "worker")),
+        (json!("one"), json!("two"))
+    );
+    assert_eq!(of(1, "reason"), "worker_replaced", "{attempts:?}");
+    assert_eq!(of(0, "session_id"), of(1, "session_id"));
+    // Nobody there needs the first copy any more.
+    wait_for("it to be removed", || !first.exists());
+}
+
+#[test]
+fn a_lost_connection_is_waited_for_and_a_lost_machine_is_replaced() {
+    let (dir, project, _log, _service, up) = ready();
+    let home = dir.path();
+    // Away for ten seconds at most.
+    let _up = quick(home, up, &[], 2);
+    let mut one = Machine::new(home, "one");
+    let at = on(home, &project, "one");
+    let first = one.copy(home, &at.1);
+    let objective = format!("fake:web {}", waits("echo x >>count"));
+    let started = |copy: &Path| {
+        let log = copy.ancestors().nth(2).unwrap().join("home/turns.log");
+        let prompt = |line: &&String| line.starts_with("prompt:");
+        sent(&log).iter().filter(prompt).count()
+    };
+
+    // The connection breaks and comes back: the same turn goes on, and nothing is sent again.
+    let (run, _) = task(home, &project, &at.0, &objective, &[]);
+    wait_for("it to begin", || first.join("began").exists());
+    one.lose();
+    wait_for("that to be seen", || worker(home, "one")["online"] == false);
+    fs::write(first.join("go"), "").unwrap();
+    wait_for("it to go on alone", || first.join("count").exists());
+    assert!(!at.1.join("count").exists());
+    one.start();
+    let out = run.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(fs::read_to_string(at.1.join("count")).unwrap(), "x\n");
+    assert_eq!(started(&first), 1);
+
+    // It does not come back in time: the run goes on elsewhere from what is known here.
+    let two = Machine::new(home, "two");
+    let second = two.copy(home, &at.1);
+    let (run, task) = task(home, &project, &at.0, &objective, &[]);
+    wait_for("it to begin", || first.join("began").exists());
+    one.lose();
+    fs::write(first.join("go"), "").unwrap();
+    let out = run.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(second.join("hello.txt").exists() && at.1.join("hello.txt").exists());
+    // What the first one did after all is kept, and changes nothing.
+    one.start();
+    wait_for("that copy to be removed", || !first.exists());
+    assert_eq!(fs::read_to_string(at.1.join("count")).unwrap(), "x\n");
+    let runs = runs(home, &task);
+    let attempts = runs[0]["attempts"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        attempts.last().unwrap()["reason"],
+        "worker_replaced",
+        "{attempts:?}"
+    );
+    let git = |args: &[&str]| {
+        let out = Command::new("git").arg("-C").arg(&at.1).args(args).output();
+        text(&out.unwrap().stdout).trim().to_owned()
+    };
+    let aside = git(&["for-each-ref", "--format=%(refname)", "refs/sei/aside"]);
+    assert_eq!(aside.lines().count(), 1, "{aside}");
+    assert_eq!(git(&["show", &format!("{aside}:count")]), "x\nx");
+}
+
+#[test]
+fn a_session_moves_with_its_files_and_the_space_can_leave_all_sessions_to_others() {
+    let (dir, project, _log, _service, up) = ready();
+    let home = dir.path();
+    let _up = quick(home, up, &["--no-worker"], 60);
+    // It has no machine for them, but its Bots still answer.
+    let own = done(home, &["workspace", "new", &project]);
+    let own = own["workspace"]["workspace_id"].as_str().unwrap();
+    let exec = |at: &str| {
+        let script = format!("fake:web {}", json!([sh("echo one >one.txt; pwd")]));
+        let mut args = vec!["exec", "--workspace", at, "--harness", "codex"];
+        if at == own {
+            args.extend(["--pass-env", "FAKE_TURNS_LOG"]);
+        }
+        args.push(&script);
+        sei(home, "hang", &args)
+    };
+    assert!(!exec(own).status.success());
+    assert!(!home.join("demo/one.txt").exists());
+    let new = [
+        "bot",
+        "create",
+        "helper",
+        "--specialty",
+        "Helps.",
+        "--harness",
+        "codex",
+    ];
+    done(home, &new);
+    let said = sei(home, "hang", &["bot", "send", "helper", "hello fake:env"]);
+    assert!(said.status.success(), "{}", text(&said.stderr));
+
+    // Work of a sandbox goes to the machine there is, without being told to.
+    let one = Machine::new(home, "one");
+    let at = sandbox(home, &project);
+    let out = exec(&at.0);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(one.copy(home, &at.1).join("one.txt").exists() && at.1.join("one.txt").exists());
+
+    // A folder of the user's stays where it is. The Session gets a copy of what is in it.
+    done(home, &["worker", "drain", "local", "--undo"]);
+    let out = exec(own);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let session: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let session = session["session"]["session_id"].as_str().unwrap();
+    fs::write(home.join("demo/loose.txt"), "mine\n").unwrap();
+    let out = sei(
+        home,
+        "hang",
+        &["session", "move", session, "--worker", "one"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let moved = text(&out.stdout);
+    let (moved, root) = moved.trim().split_once("  ").unwrap();
+    assert_ne!(moved, own);
+    let root = PathBuf::from(root);
+    let ask = |script: &str| {
+        let script = format!("fake:web {}", json!([sh(script)]));
+        done(home, &["-p", "-r", session, &script]);
+    };
+    ask("cat loose.txt one.txt >both.txt; rm loose.txt");
+    let copy = one.copy(home, &root);
+    assert_eq!(
+        fs::read_to_string(copy.join("both.txt")).unwrap(),
+        "mine\none\n"
+    );
+    assert!(home.join("demo/loose.txt").exists() && !home.join("demo/both.txt").exists());
+
+    // And back, with what is only there.
+    fs::write(copy.join("late.txt"), "late\n").unwrap();
+    done(home, &["session", "move", session, "--worker", "local"]);
+    ask("cat late.txt >>both.txt");
+    let both = fs::read_to_string(root.join("both.txt")).unwrap();
+    assert_eq!(both, "mine\none\nlate\n");
+
+    // One that has no room gets nothing, and the Session stays where it was.
+    let packs = one.state().join("packs");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode;
+    fs::set_permissions(&packs, mode(0o500)).unwrap();
+    let said = refused(home, &["session", "move", session, "--worker", "one"]);
+    assert!(said.contains("nothing was moved"), "{said}");
+    fs::set_permissions(&packs, mode(0o700)).unwrap();
+    ask("echo here >stayed.txt");
+    assert!(root.join("stayed.txt").exists());
+    // Nor does one that cannot be reached.
+    let mut one = one;
+    one.lose();
+    wait_for("that to be seen", || worker(home, "one")["online"] == false);
+    let said = refused(home, &["session", "move", session, "--worker", "one"]);
+    assert!(said.contains("not connected"), "{said}");
+    ask("echo still >here.txt");
+    assert!(root.join("here.txt").exists());
+}
+
+#[test]
+fn a_stop_is_not_confirmed_by_a_machine_that_is_away_and_reaches_it_when_it_is_back() {
+    let (dir, project, _log, _service, up) = ready();
+    let home = dir.path();
+    let _up = quick(home, up, &[], 2);
+    let mut one = Machine::new(home, "one");
+    let at = on(home, &project, "one");
+    let copy = one.copy(home, &at.1);
+    let objective = format!("fake:web {}", waits("true"));
+    let (mut run, _) = task(home, &project, &at.0, &objective, &[]);
+    wait_for("it to begin", || copy.join("began").exists());
+    one.lose();
+    wait_for("that to be seen", || worker(home, "one")["online"] == false);
+    let stop = sei(home, "hang", &["estop"]);
+    assert_eq!(stop.status.code(), Some(1), "{}", text(&stop.stdout));
+    let turn = || {
+        let status = done(home, &["estop", "--status", "--json"]);
+        status["stops"][0]["turns"][0]["state"].clone()
+    };
+    assert_eq!(turn(), "unconfirmed");
+    // Time proves nothing.
+    std::thread::sleep(Duration::from_secs(12));
+    assert_eq!(turn(), "unconfirmed");
+    one.start();
+    wait_for("it to be stopped there", || turn() != "unconfirmed");
+    let homes = copy.ancestors().nth(2).unwrap().join("home");
+    let pids = || {
+        let out = Command::new("pgrep")
+            .arg("-f")
+            .arg(&homes)
+            .output()
+            .unwrap();
+        text(&out.stdout)
+    };
+    wait_for("nothing to run there", || pids().is_empty());
+    assert!(!run.wait().unwrap().success());
+}
+
+/// It does what a machine does as far as the first question.
+#[test]
+fn a_machine_with_another_version_gets_no_work() {
+    let (dir, project, _log, _service, _up) = ready();
+    let home = dir.path();
+    let old = Machine::joined(home, "old");
+    let state = old.state();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let asked = runtime.block_on(async {
+        use sei_link::{spaces, streams};
+        let framed = spaces::join(&state, "work").await.unwrap();
+        let (opener, mut asked) = streams::over(framed, false);
+        let mut stream = asked.recv().await.unwrap();
+        let look: Value = streams::hear(&mut stream).await.unwrap();
+        assert_eq!(look["op"], "look");
+        let facts = json!({ "version": "0.0.1", "os": "linux", "arch": "x86_64", "cpus": 1,
+            "ram_bytes": 1, "free_bytes": 1, "harnesses": { "codex": "/bin/true" }, "turns": 9,
+            "window_secs": 0, "refused": null });
+        streams::say(&mut stream, &json!({ "ok": facts }))
+            .await
+            .unwrap();
+        drop(stream);
+        // Nor may it ask for anything but the way to a service.
+        let mut other = opener.open(&json!({ "op": "agent.list" })).await.unwrap();
+        let said = streams::hear::<Value>(&mut other).await;
+        assert!(said.is_err(), "{said:?}");
+        let list = tokio::task::spawn_blocking({
+            let home = home.to_owned();
+            move || worker(&home, "old")
+        });
+        list.await.unwrap()
+    });
+    assert_eq!(asked["online"], false, "{asked}");
+    let why = asked["facts"]["refused"].as_str().unwrap();
+    assert!(why.contains("0.0.1"), "{why}");
+    let new = ["workspace", "new", &project, "--checkout", "sandbox"];
+    let made = done(home, &[&new[..], &["--worker", "old"]].concat());
+    let at = made["workspace"]["workspace_id"].as_str().unwrap();
+    let said = refused(
+        home,
+        &["exec", "--workspace", at, "--harness", "codex", "fake:edit"],
+    );
+    assert!(said.contains("not connected"), "{said}");
+}
+
+#[test]
+fn what_is_purged_goes_from_other_machines_too_or_once_they_are_back() {
+    let (dir, project, _log, _service, up) = ready();
+    let home = dir.path();
+    let _up = quick(home, up, &[], 2);
+    let mut one = Machine::new(home, "one");
+    let begin = |word: &str| {
+        let at = on(home, &project, "one");
+        let there = (at.0.clone(), one.copy(home, &at.1));
+        let script = json!([sh(format!("echo {word} >left.txt"))]);
+        let (session, _) = inside(home, &there, "codex", &script);
+        assert!(holds(&one.state(), word));
+        (session, there.1)
+    };
+    let purge = |session: &str, more: &[&str]| {
+        let args = ["session", "purge", session];
+        let allow = format!("allow {}", end(session));
+        let grant = permit(home, &[&args[..], more].concat(), &allow);
+        let run = [&args[..], &["--grant", &grant]].concat();
+        let word = format!("purge {}\n", end(session));
+        let (code, shown) = typing(command(home, "hang", &run), &word);
+        assert!(code == 0 && shown.contains("on one:"), "{shown}");
+        shown
+    };
+    let (kept, kept_at) = begin("QUINCE");
+    let (first, first_at) = begin("PLUMCAKE");
+    let (second, second_at) = begin("MEDLAR");
+    let shown = purge(&kept, &[]);
+    assert!(shown.contains("may have it") && kept_at.exists(), "{shown}");
+    let shown = purge(&first, &["--vendor-transcripts"]);
+    assert!(shown.contains("was removed"), "{shown}");
+    assert!(!first_at.exists() && !holds(&one.state(), "PLUMCAKE"));
+
+    one.lose();
+    wait_for("that to be seen", || worker(home, "one")["online"] == false);
+    let shown = purge(&second, &["--vendor-transcripts"]);
+    assert!(shown.contains("once it is connected"), "{shown}");
+    assert!(second_at.exists());
+    one.start();
+    wait_for("it to go", || !second_at.exists());
+    assert!(!holds(&one.state(), "MEDLAR") && kept_at.exists());
+}
+
+fn holds(dir: &Path, word: &str) -> bool {
+    let has = |bytes: Vec<u8>| text(&bytes).contains(word);
+    (walk(dir).iter()).any(|file| file.is_file() && fs::read(file).is_ok_and(has))
+}
+
+/// Ends what was started there, whatever happens.
+struct Far(tempfile::TempDir);
+
+impl Drop for Far {
+    fn drop(&mut self) {
+        let program = self.0.path().join(".sei-worker/sei");
+        let _ = Command::new("pkill").arg("-f").arg(program).status();
+    }
+}
+
+#[test]
+fn a_machine_is_set_up_over_ssh_and_needs_no_ssh_afterwards() {
+    let (dir, _project, _log, _service, _up) = ready();
+    let home = dir.path();
+    let far = Far(tempfile::tempdir().unwrap());
+    let there = far.0.path();
+    let bin = home.join("bin");
+    fs::create_dir(&bin).unwrap();
+    // It does over there what it is told to, and what it was told is kept.
+    let ssh = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >>{0}/told\nfor last; do :; done\nHOME={0} exec sh -c \"$last\"\n",
+        there.display()
+    );
+    fs::write(bin.join("ssh"), ssh).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    fs::set_permissions(bin.join("ssh"), mode).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let set_up = |more: &[&str]| {
+        let args = [&["worker", "bootstrap"][..], more].concat();
+        let out = command(home, "hang", &args).env("PATH", &path).output();
+        let out = out.unwrap();
+        (out.status.success(), text(&out.stdout), text(&out.stderr))
+    };
+    let told = || fs::read_to_string(there.join("told")).unwrap_or_default();
+    // An option of ssh is no machine.
+    assert!(!set_up(&["-oProxyCommand=true"]).0);
+    assert_eq!(told(), "");
+    // Nor is any file a release.
+    let other = home.join("other");
+    fs::write(&other, "#!/bin/sh\n").unwrap();
+    let other = other.to_str().unwrap();
+    for more in [&[][..], &["--sha256", &"0".repeat(64)]] {
+        let args = [&["ssh://me@far", "--binary", other][..], more].concat();
+        let (done, _, why) = set_up(&args);
+        assert!(!done && why.to_lowercase().contains("sha"), "{why}");
+        assert!(!there.join(".sei-worker").exists());
+    }
+
+    let (done, said, why) = set_up(&["ssh://me@far", "--name", "far"]);
+    assert!(done, "{said}{why}");
+    assert!(said.contains("far  connected"), "{said}");
+    assert_eq!(worker(home, "far")["online"], true);
+    for line in told().lines().filter(|line| line.contains("BatchMode")) {
+        for option in [
+            "BatchMode=yes",
+            "ForwardAgent=no",
+            "ClearAllForwardings=yes",
+        ] {
+            assert!(line.contains(option), "{line}");
+        }
+    }
+    assert!(told().contains("worker join - "), "{}", told());
+    let running = Command::new("pgrep")
+        .arg("-f")
+        .arg(bin.join("ssh"))
+        .output();
+    assert_eq!(text(&running.unwrap().stdout), "");
+}

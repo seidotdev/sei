@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 
-const HOOK_TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const HOOK_TIMEOUT: Duration = Duration::from_secs(600);
 
 fn error(code: ErrorCode, message: impl Into<String>) -> SeiError {
     SeiError {
@@ -230,6 +230,17 @@ impl Workspaces {
             }
         }
         Ok(Ok(config))
+    }
+
+    /// The approved commands that prepare a checkout, for one that another machine makes.
+    pub async fn setup_of(
+        &self,
+        id: WorkspaceId,
+    ) -> Result<Vec<sei_worker::hooks::Hook>, SeiError> {
+        let workspace = self.store.workspace(id).await?;
+        let project = self.store.project(workspace.project_id).await?;
+        let config = self.hooks_for(&project, &workspace.root_path).await?;
+        Ok(config.map_or(Vec::new(), |config| config.hooks.setup))
     }
 
     #[allow(clippy::too_many_arguments)] // one argument per `workspace.create` field

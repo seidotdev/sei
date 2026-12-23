@@ -329,6 +329,16 @@ impl Sandbox {
         })
     }
 
+    /// Where Sei writes down what is about this sandbox. Nothing inside can read or change it.
+    pub fn note(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    /// What its history comes from. All sandboxes of a project share it.
+    pub fn source(&self) -> PathBuf {
+        self.mirror()
+    }
+
     /// Whether Sei made it, and made it whole.
     pub fn complete(&self) -> bool {
         fs::symlink_metadata(self.dir.join(OUTSIDE)).is_ok_and(|m| m.is_file())
@@ -377,6 +387,29 @@ struct Needs {
     program: OsString,
     read: Vec<PathBuf>,
     path: Vec<PathBuf>,
+}
+
+/// Try whether sandboxes made below `space` would hold.
+pub fn works(space: &Path) -> io::Result<()> {
+    let _one = CHANGING.lock().unwrap();
+    let at = space.join("sandboxes/prj_00000000000000000000000000/0000000000000000/work/check");
+    fs::create_dir_all(&at)?;
+    let sandbox = Sandbox::of(&at)?.ok_or_else(|| refuse("that is no place for a sandbox"))?;
+    let tried = (|| {
+        for dir in [
+            sandbox.home(),
+            sandbox.tmp(),
+            sandbox.mirror().join("objects"),
+        ] {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(sandbox.dir.join(OUTSIDE), "")?;
+        sandbox.check()
+    })();
+    let _ = sandbox.remove_dir();
+    let _ = sandbox.dir.parent().map(fs::remove_dir);
+    let _ = fs::remove_dir_all(sandbox.mirror());
+    tried
 }
 
 /// The homes of all sandboxes in `all`, where the harnesses in them keep their own records.

@@ -1,0 +1,351 @@
+//! Machines that run Sessions for a Space: from the Space's side, and on such a machine.
+use clap::Subcommand;
+use sei_link::{local::LinkError, offer::Offer, spaces};
+use sei_types::schema::DeviceKind;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+#[derive(Subcommand)]
+pub enum Worker {
+    /// Invite a machine to run Sessions for this Space. Run `sei worker join` with the link there.
+    ///
+    /// It gets no access to this Space's history, settings or credentials.
+    Invite {
+        /// What to call it, instead of its host name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Also let it reach this Space through the relay, from now on.
+        #[arg(long)]
+        relay: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Accept such an invitation on the machine that is to run Sessions.
+    Join {
+        /// `-` reads it from stdin.
+        link: String,
+        #[command(flatten)]
+        at: At,
+    },
+    /// Run Sessions for the Space this machine has joined, until it is stopped.
+    Run {
+        #[command(flatten)]
+        at: At,
+        /// How many turns it takes at once; half of its processors by default.
+        #[arg(long)]
+        turns: Option<std::num::NonZeroU32>,
+    },
+    /// Install this version of Sei on a machine over SSH, and have it join and run.
+    ///
+    /// SSH is used only for that, with your own keys, which stay here. If the machine restarts,
+    /// start `sei worker run` there again, or have its service manager do it.
+    Bootstrap {
+        /// Such as `ssh://me@build-1.example.com`.
+        target: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        relay: bool,
+        /// Sei for that machine, if it is of another kind than this one. The signature of the
+        /// release has to be beside it, in `<file>.sig`.
+        #[arg(long, value_name = "FILE")]
+        binary: Option<PathBuf>,
+        /// Take a file without a signature if it has exactly this SHA-256.
+        #[arg(long, requires = "binary")]
+        sha256: Option<String>,
+    },
+    /// List the machines that run Sessions, and what each one has and does.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Give a machine no more turns; `local` is the Space's own. Turns there go on to their end,
+    /// and Sessions that need another one go on elsewhere.
+    Drain {
+        worker: String,
+        /// Give it work again.
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Let a machine go. It cannot connect any more.
+    Remove {
+        worker: String,
+        /// Even if it is at work, or has files that are not here.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(clap::Args)]
+pub struct At {
+    /// Where all of its files go; `worker` in Sei's directory by default.
+    #[arg(long, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
+}
+
+impl At {
+    fn dir(self, home: &Path) -> PathBuf {
+        self.state_dir.unwrap_or_else(|| home.join("worker"))
+    }
+}
+
+fn invalid(why: impl Into<String>) -> LinkError {
+    io::Error::new(io::ErrorKind::InvalidInput, why.into()).into()
+}
+
+fn other(why: impl Into<String>) -> LinkError {
+    io::Error::other(why.into()).into()
+}
+
+pub async fn run(home: &Path, action: Worker) -> Result<(), LinkError> {
+    match action {
+        Worker::Invite { name, relay, json } => {
+            let made = invite(home, name, relay).await?;
+            if json {
+                println!("{made}");
+                return Ok(());
+            }
+            println!("{}\n", made["link"].as_str().unwrap_or_default());
+            eprintln!(
+                "On the other machine, run `sei worker join <link>` and then `sei worker run`. The \
+                 link works once, for 5 minutes."
+            );
+            if let Some(why) = made["direct_error"].as_str() {
+                eprintln!("Only the relay can be used: {why}");
+            }
+        }
+        Worker::Join { mut link, at } => {
+            if link == "-" {
+                link.clear();
+                io::stdin().take(64 * 1024).read_to_string(&mut link)?;
+            }
+            let offer = Offer::parse(link.trim())?;
+            let label = (nix::unistd::gethostname().ok())
+                .and_then(|name| name.into_string().ok())
+                .unwrap_or_else(|| "worker".into());
+            let (dir, name) = (at.dir(home), sei_control::host::SPACE);
+            spaces::pair(&dir, &offer, name, &label, DeviceKind::Worker).await?;
+            println!("Joined. `sei worker run` runs Sessions for that Space.");
+        }
+        Worker::Run { at, turns } => {
+            let mut terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let stop = async move {
+                tokio::select! {
+                    _ = terminate.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            };
+            let turns = turns.map(std::num::NonZeroU32::get);
+            sei_control::host::run(&at.dir(home), turns, stop).await?;
+        }
+        Worker::Bootstrap {
+            target,
+            name,
+            relay,
+            binary,
+            sha256,
+        } => bootstrap(home, &target, name, relay, binary, sha256).await?,
+        Worker::List { json } => {
+            let found = crate::call(home, "worker.list", json!({}), None).await?;
+            if json {
+                println!("{found}");
+                return Ok(());
+            }
+            for worker in found["workers"].as_array().into_iter().flatten() {
+                println!("{}", line(worker));
+            }
+        }
+        Worker::Drain { worker, undo } => {
+            let params = json!({ "worker": worker, "undo": undo });
+            let done = crate::call(home, "worker.drain", params, None).await?;
+            println!("{}", line(&done["worker"]));
+        }
+        Worker::Remove { worker, force } => {
+            let params = json!({ "worker": worker, "force": force });
+            let done = crate::call(home, "worker.remove", params, None).await?;
+            println!("Removed {}.", done["worker"].as_str().unwrap_or(&worker));
+            if done["was_connected"] != true {
+                eprintln!(
+                    "It was not connected. Files that a turn left only there are out of reach now; \
+                     its own copy is in `worker` in Sei's directory there."
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn line(worker: &Value) -> String {
+    let facts = &worker["facts"];
+    let here = worker["here"] == true;
+    let state = match () {
+        () if !worker["drained_at"].is_null() && (here || worker["online"] == true) => "drained",
+        () if here => "this machine",
+        () if !facts["refused"].is_null() && worker["online"] != true => "not used",
+        () if worker["online"] == true => "connected",
+        () => "away",
+    };
+    let id = worker["host_id"].as_str().unwrap_or("-");
+    let mut line = format!(
+        "{id}  {}  {state}  {} turns running  {} workspaces",
+        worker["name"].as_str().unwrap_or("-"),
+        worker["running"],
+        worker["workspaces"],
+    );
+    if facts.is_object() {
+        let gib = |name: &str| facts[name].as_u64().unwrap_or(0) >> 30;
+        let harnesses = facts["harnesses"].as_object();
+        let harnesses: Vec<_> = harnesses.into_iter().flat_map(|all| all.keys()).collect();
+        let harnesses = harnesses.into_iter().cloned().collect::<Vec<_>>().join(",");
+        line += &format!(
+            "  {}/{}  {} CPUs, {} GiB memory, {} GiB free  {harnesses}",
+            facts["os"].as_str().unwrap_or("?"),
+            facts["arch"].as_str().unwrap_or("?"),
+            facts["cpus"],
+            gib("ram_bytes"),
+            gib("free_bytes"),
+        );
+        if let Some(why) = facts["refused"].as_str() {
+            line += &format!("\n    {why}");
+        }
+    }
+    line
+}
+
+async fn invite(home: &Path, name: Option<String>, relay: bool) -> Result<Value, LinkError> {
+    let params = json!({ "worker": true, "label": name, "relay": relay });
+    crate::call(home, "device.pair_create", params, None).await
+}
+
+/// Where everything goes that this puts on the machine.
+const THERE: &str = "$HOME/.sei-worker";
+
+/// Run a command there. Nothing of this machine is lent to it: no keys, no ports.
+fn ssh(target: &str, command: &str, input: Stdio) -> Result<Vec<u8>, LinkError> {
+    let out = Command::new("ssh")
+        .args(["-o", "BatchMode=yes", "-o", "ForwardAgent=no"])
+        .args(["-o", "ClearAllForwardings=yes", "-o", "ForwardX11=no"])
+        .args(["-o", "PermitLocalCommand=no", target, command])
+        .stdin(input)
+        .stderr(Stdio::inherit())
+        .output()?;
+    match out.status.success() {
+        true => Ok(out.stdout),
+        false => Err(other(format!("SSH to {target} failed: {}", out.status))),
+    }
+}
+
+async fn bootstrap(
+    home: &Path,
+    target: &str,
+    name: Option<String>,
+    relay: bool,
+    binary: Option<PathBuf>,
+    sha256: Option<String>,
+) -> Result<(), LinkError> {
+    // SSH reads anything else as one of its options, or as a name from its settings.
+    if !target.starts_with("ssh://") || target.chars().any(char::is_whitespace) {
+        return Err(invalid("name the machine as ssh://<user>@<host>"));
+    }
+    let kind = ssh(target, "uname -sm", Stdio::null())?;
+    let kind = String::from_utf8_lossy(&kind).trim().to_owned();
+    let own = nix::sys::utsname::uname().map_err(io::Error::from)?;
+    let own = [own.sysname(), own.machine()].map(|part| part.to_string_lossy().into_owned());
+    if !kind.starts_with("Linux ") && !cfg!(debug_assertions) {
+        return Err(invalid(format!(
+            "only Linux machines can run Sessions for another; that is {kind}"
+        )));
+    }
+    let (file, sum) = match binary {
+        Some(file) => {
+            let bytes = std::fs::read(&file)?;
+            let sum = format!("{:x}", Sha256::digest(&bytes));
+            match sha256 {
+                Some(expected) if expected.eq_ignore_ascii_case(&sum) => {}
+                Some(_) => return Err(invalid(format!("the file has the SHA-256 {sum}"))),
+                None => {
+                    let mut signature = file.clone().into_os_string();
+                    signature.push(".sig");
+                    let signature = std::fs::read_to_string(&signature).map_err(|e| {
+                        invalid(format!(
+                            "{}: {e}; without a signature, name the file's --sha256",
+                            Path::new(&signature).display()
+                        ))
+                    })?;
+                    sei_control::host::check_release(&bytes, &signature).map_err(invalid)?;
+                }
+            }
+            (file, sum)
+        }
+        None if kind == own.join(" ") => {
+            let file = std::env::current_exe()?;
+            let sum = format!("{:x}", Sha256::digest(std::fs::read(&file)?));
+            (file, sum)
+        }
+        None => {
+            return Err(invalid(format!(
+                "that machine is {kind}, and this one is not; give it Sei with --binary"
+            )));
+        }
+    };
+    let take = format!(
+        "umask 077 && mkdir -p {THERE} && cat >{THERE}/sei.new && \
+         (sha256sum {THERE}/sei.new 2>/dev/null || shasum -a 256 {THERE}/sei.new)"
+    );
+    let got = ssh(target, &take, std::fs::File::open(&file)?.into())?;
+    if String::from_utf8_lossy(&got).split_whitespace().next() != Some(&sum) {
+        return Err(other(
+            "the file did not arrive as it was sent; nothing was started",
+        ));
+    }
+    let known = crate::call(home, "worker.list", json!({}), None).await?;
+    let known: Vec<_> = known["workers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|worker| worker["host_id"].clone())
+        .collect();
+    let made = invite(home, name, relay).await?;
+    // Not an argument: every user of that machine can read those.
+    let mut link = tempfile::tempfile()?;
+    link.write_all(made["link"].as_str().unwrap_or_default().as_bytes())?;
+    io::Seek::rewind(&mut link)?;
+    let start = format!(
+        "chmod 700 {THERE}/sei.new && mv {THERE}/sei.new {THERE}/sei && \
+         {THERE}/sei worker join - --state-dir {THERE}/state >&2 && \
+         (nohup {THERE}/sei worker run --state-dir {THERE}/state \
+         </dev/null >{THERE}/log 2>&1 & )"
+    );
+    ssh(target, &start, link.into())?;
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let now = crate::call(home, "worker.list", json!({}), None).await?;
+        let new = now["workers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|worker| !known.contains(&worker["host_id"]));
+        if let Some(new) = new
+            && (new["online"] == true || new["facts"]["refused"] != "just connected")
+        {
+            println!("{}", line(new));
+            return match new["online"] == true {
+                true => Ok(()),
+                false => Err(other("it is there, but cannot be used")),
+            };
+        }
+        if Instant::now() > until {
+            return Err(other(format!(
+                "it joined but has not connected; {THERE}/log there says why"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}

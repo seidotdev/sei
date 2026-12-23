@@ -24,6 +24,7 @@ mod checkpoints;
 mod graph;
 mod group_commit;
 mod handoff;
+mod hosts;
 mod limits;
 mod links;
 mod maintenance;

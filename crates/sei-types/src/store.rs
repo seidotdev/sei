@@ -1299,6 +1299,101 @@ pub trait QueueStore {
     async fn progress(&self, session: AgentId) -> StoreResult<Option<TurnProgress>>;
 }
 
+/// What a machine that runs Sessions says about itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFacts {
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    pub cpus: u32,
+    pub ram_bytes: u64,
+    /// Where its copies go.
+    pub free_bytes: u64,
+    /// The harnesses it can run, and where each one is there.
+    pub harnesses: std::collections::BTreeMap<String, String>,
+    /// How many turns it takes at once.
+    pub turns: u32,
+    /// For how long it may be away before its work goes on elsewhere.
+    #[serde(default)]
+    pub window_secs: u32,
+    /// Why it gets no work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostView {
+    pub host_id: Option<crate::id::HostId>,
+    pub name: String,
+    pub device_id: Option<crate::id::DeviceId>,
+    /// The machine of the Space itself.
+    pub here: bool,
+    pub online: bool,
+    pub drained_at: Option<String>,
+    pub last_seen_at: Option<String>,
+    pub facts: Option<HostFacts>,
+    /// Workspaces that are on it, and turns that run there now.
+    pub workspaces: u32,
+    pub running: u32,
+}
+
+/// A workspace that a machine has or had a copy of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostCopy {
+    pub workspace_id: crate::id::WorkspaceId,
+    /// Of the checkout in the Space.
+    pub root_path: String,
+    pub needed: bool,
+    /// Who works in it, the last one first.
+    pub sessions: Vec<AgentId>,
+}
+
+/// The machines that run Sessions.
+#[allow(async_fn_in_trait)]
+pub trait HostStore {
+    async fn hosts(&self) -> StoreResult<Vec<HostView>>;
+    async fn host_named(&self, name: &str) -> StoreResult<crate::id::HostId>;
+    /// The machine that connects as `device` is there and says this of itself.
+    async fn host_up(
+        &self,
+        device: crate::id::DeviceId,
+        facts: &HostFacts,
+    ) -> StoreResult<crate::id::HostId>;
+    /// It is not connected any more. Without one, none is.
+    async fn host_down(&self, host: Option<crate::id::HostId>) -> StoreResult<()>;
+    /// Whether it gets no more work. What it has stays until its next turn.
+    async fn drain(&self, host: crate::id::HostId, on: bool) -> StoreResult<()>;
+    async fn forget_host(&self, host: crate::id::HostId) -> StoreResult<()>;
+    /// The other machine that a turn runs on, if it is one.
+    async fn elsewhere(
+        &self,
+        turn: crate::id::PhysicalSessionId,
+    ) -> StoreResult<Option<crate::id::HostId>>;
+    /// Every workspace that it may have a copy of.
+    /// The checkouts that are on it by what the Space knows, and those at `roots`, needed there or
+    /// not.
+    async fn copies(
+        &self,
+        host: crate::id::HostId,
+        roots: Vec<String>,
+    ) -> StoreResult<Vec<HostCopy>>;
+    /// Returns where it was.
+    async fn put_on(
+        &self,
+        workspace: crate::id::WorkspaceId,
+        host: crate::id::HostId,
+    ) -> StoreResult<crate::id::HostId>;
+    /// Have a Session at rest work in `workspace` of its project from now on, on `host`.
+    async fn move_session(
+        &self,
+        session: AgentId,
+        workspace: crate::id::WorkspaceId,
+        host: crate::id::HostId,
+    ) -> StoreResult<()>;
+    /// Say something in the Session's history that Sei itself did.
+    async fn note(&self, session: AgentId, note: &str) -> StoreResult<()>;
+}
+
 /// Devices that may reach this Space from elsewhere. Each acts for its Owner, within its grants.
 pub trait DeviceStore {
     async fn devices(&self) -> StoreResult<Vec<crate::schema::PairedDevice>>;
@@ -1869,6 +1964,9 @@ pub struct AttemptView {
     pub attempt_no: i64,
     pub reason: String,
     pub physical_session_id: Option<String>,
+    /// The Worker it ran on, if not on the Space's own machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
     pub started_at: String,
     pub ended_at: Option<String>,
 }

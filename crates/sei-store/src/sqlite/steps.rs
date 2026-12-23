@@ -1,8 +1,8 @@
 //! The steps of a run. Each is stored before it is carried out and settled with what it did, so a
 //! daemon that starts later goes on where the last one stopped. One that rests costs nothing.
 use super::{
-    Result, StoreError, StorePool, bots, duties, effects, gates, graph, limits, project::NOW, runs,
-    session,
+    Result, StoreError, StorePool, bots, duties, effects, gates, graph, hosts, limits,
+    project::NOW, runs, session,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
@@ -197,10 +197,11 @@ pub(super) fn settle(
         close(tx, &step, phase, &said)?;
         register(tx, &step.run, &agent, &prompt, &launch, None)?;
         // It may have to wait.
+        let away = hosts::waits(tx, &agent)?;
         let wakes_at = tx
             .query_row(
-                &format!("UPDATE run_steps AS s SET phase='sleeping',next_wake_at={NOW} WHERE run_id=? AND ended_at IS NULL AND {} RETURNING next_wake_at", held()),
-                [&step.run],
+                &format!("UPDATE run_steps AS s SET phase='sleeping',next_wake_at={NOW} WHERE run_id=? AND ended_at IS NULL AND (? OR {}) RETURNING next_wake_at", held()),
+                (&step.run, away),
                 |r| r.get(0),
             )
             .optional()?;
@@ -310,8 +311,15 @@ fn open(tx: &Transaction<'_>, session: AgentId) -> Result<(DelegatedSession, Str
     }
     let mut turn = session::reopen(tx, session, None, None)?;
     let physical = turn.physical_session_id;
-    // It belongs to the attempt that is under way.
-    runs::moved_to(tx, session, physical)?;
+    // It belongs to the attempt that is under way, or on another machine to a new one.
+    if let Some(attempt) = runs::moved_to(tx, session, physical)? {
+        let name = format!("{attempt}/turn");
+        tx.execute(
+            "UPDATE run_steps SET step_name=? WHERE run_id=? AND step_name=?",
+            (&name, &step.run, &step.name),
+        )?;
+        step.name = name;
+    }
     let input = session::prompt(tx, session, physical, &step.state.prompt, ActorKind::System)?;
     turn.prompt_event_id = Some(input);
     step.state.turn = Some(turn.clone());
@@ -483,6 +491,14 @@ fn due(tx: &Transaction<'_>, left: bool, lanes: &[Lane]) -> Result<Vec<DueStep>>
             tx.execute(
                 "UPDATE run_steps SET next_wake_at=strftime('%Y-%m-%dT%H:%M:%fZ',?,'unixepoch') WHERE run_id=? AND step_name=?",
                 (until, &step.run, &step.name),
+            )?;
+            continue;
+        }
+        if phase == "sleeping" && hosts::waits(tx, &agent)? {
+            // Looked at again at once when a machine connects.
+            tx.execute(
+                "UPDATE run_steps SET next_wake_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','+30 seconds') WHERE run_id=? AND step_name=?",
+                (&step.run, &step.name),
             )?;
             continue;
         }

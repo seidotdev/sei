@@ -696,14 +696,46 @@ pub(super) fn open(tx: &Transaction<'_>, agent: AgentId) -> Result<bool> {
     )?)
 }
 
-/// The open run's attempt goes on in this vendor session.
-pub(super) fn moved_to(tx: &Transaction<'_>, agent: AgentId, to: PhysicalSessionId) -> Result<()> {
+/// The open run's attempt goes on in this vendor session. On another machine that is the next
+/// attempt, whose number is returned.
+pub(super) fn moved_to(
+    tx: &Transaction<'_>,
+    agent: AgentId,
+    to: PhysicalSessionId,
+) -> Result<Option<i64>> {
+    let replaced: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT r.id,r.attempt_no+1 FROM runs r JOIN run_attempts t ON t.run_id=r.id AND t.attempt_no=r.attempt_no
+             JOIN physical_sessions p ON p.id=?1
+             WHERE r.agent_id=?2 AND r.outcome IS NULL AND t.ended_at IS NULL AND t.execution_host_id<>p.host_id",
+            (to.to_string(), agent.to_string()),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((run, _)) = &replaced {
+        tx.execute(
+            &format!("UPDATE run_attempts SET ended_at={NOW} WHERE run_id=? AND ended_at IS NULL"),
+            [run],
+        )?;
+        tx.execute(
+            "UPDATE runs SET generation=generation+1,attempt_no=attempt_no+1 WHERE id=?",
+            [run],
+        )?;
+        tx.execute(
+            &format!(
+                "INSERT INTO run_attempts(run_id,attempt_no,execution_host_id,generation,reason,started_at)
+                 SELECT r.id,r.attempt_no,p.host_id,r.generation,'worker_replaced',{NOW}
+                 FROM runs r,physical_sessions p WHERE r.id=? AND p.id=?"
+            ),
+            (run, to.to_string()),
+        )?;
+    }
     tx.execute(
         "UPDATE run_attempts SET physical_session_id=?1 WHERE ended_at IS NULL AND (run_id,attempt_no)=
            (SELECT id,attempt_no FROM runs WHERE agent_id=?2 AND outcome IS NULL)",
         (to.to_string(), agent.to_string()),
     )?;
-    Ok(())
+    Ok(replaced.map(|(_, attempt)| attempt))
 }
 
 pub(super) fn end(tx: &Transaction<'_>, run: &str, outcome: &str) -> Result<RunState> {
@@ -760,8 +792,8 @@ fn runs(db: &rusqlite::Connection, task: &str) -> Result<Vec<RunView>> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut attempts = db.prepare(
-        "SELECT attempt_no,reason,physical_session_id,started_at,ended_at FROM run_attempts
-         WHERE run_id=? ORDER BY attempt_no",
+        "SELECT t.attempt_no,t.reason,t.physical_session_id,t.started_at,t.ended_at,h.name FROM run_attempts t
+         LEFT JOIN hosts h ON h.id=t.execution_host_id AND h.kind='remote_daemon' WHERE t.run_id=? ORDER BY t.attempt_no",
     )?;
     let mut steps = db.prepare(
         "SELECT step_name,phase,restart_count,next_wake_at,json_extract(result_json,'$.reason') FROM run_steps
@@ -776,6 +808,7 @@ fn runs(db: &rusqlite::Connection, task: &str) -> Result<Vec<RunView>> {
                     physical_session_id: r.get(2)?,
                     started_at: r.get(3)?,
                     ended_at: r.get(4)?,
+                    worker: r.get(5)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;

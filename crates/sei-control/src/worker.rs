@@ -3,13 +3,14 @@
 //!
 //! A Worker's turn can outlive the daemon. For that, the Worker listens on a socket of its own,
 //! and a file beside it holds what the next daemon must know to go on with the turn.
+use crate::remote::{Ask, Hosts, Remote};
 use sei_link::frame;
 use sei_store::{BlobStore, QueueStore, SessionStore, sqlite::StorePool};
 use sei_types::{
     envelope::{Envelope, Flag, Position, Reply},
     error::{ErrorCode, SeiError},
     event::{EventContent, Outcome, Phase, Source, Subject},
-    id::{EventId, ProjectId},
+    id::{EventId, HostId, ProjectId},
     schema::{ActorKind, DiaryChannel, TrustRole},
     store::{DelegatedSession, ExpectedHead, NewEvent, TurnSettlement},
 };
@@ -41,26 +42,73 @@ pub(crate) const MAX_SOCKET_PATH: usize = 100;
 
 /// Where a Worker waits for the next daemon: `<post>.sock` and `<post>.json`, outside the
 /// temporary directory, which its harness may write to.
-struct Post(PathBuf);
+pub(crate) struct Post(PathBuf);
 
 impl Post {
-    const DIR: &str = "run/w";
+    pub const DIR: &str = "run/w";
 
-    fn socket(&self) -> PathBuf {
+    pub fn at(home: &Path, id: &str) -> Self {
+        Self(home.join(Self::DIR).join(id))
+    }
+
+    pub fn socket(&self) -> PathBuf {
         self.0.with_extension("sock")
     }
 
-    fn remove(&self) {
+    pub fn remove(&self) {
         for name in ["sock", "json"] {
             let _ = std::fs::remove_file(self.0.with_extension(name));
         }
     }
 }
 
+/// How to start a Worker with the base environment, `values` and nothing else, and `tmp` as its
+/// temporary directory. Without a daemon it goes on for `window`.
+pub(crate) fn command(
+    post: &Post,
+    tmp: &Path,
+    values: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    window: Duration,
+) -> io::Result<tokio::process::Command> {
+    for dir in [Some(tmp), post.0.parent()].into_iter().flatten() {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    let mut command = tokio::process::Command::new(std::env::current_exe()?);
+    command.arg("work");
+    let socket = post.socket();
+    if !window.is_zero() && socket.as_os_str().len() <= MAX_SOCKET_PATH {
+        command.arg("--rejoin").arg(socket);
+        command.args(["--window-secs", &window.as_secs().to_string()]);
+    }
+    command
+        .env_clear()
+        .envs(sei_worker::process::base_env())
+        .envs(values)
+        .env("TMPDIR", tmp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    Ok(command)
+}
+
+/// Ask a Worker to end now.
+pub(crate) async fn leave(writer: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+    tell(writer, LEAVE).await
+}
+
 /// What a daemon keeps about a Worker for the one after it.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Record {
+    /// Of a Worker on this machine.
     pid: u32,
+    /// The other machine it runs on.
+    #[serde(default)]
+    host: Option<HostId>,
     session: DelegatedSession,
     /// `None` for a Bot.
     project: Option<ProjectId>,
@@ -81,6 +129,8 @@ pub(crate) enum Ended {
     Gone,
     /// It goes on, for the next daemon.
     Parked,
+    /// The machine it was on has been away for too long.
+    Lost,
 }
 
 /// A `WorkerOnly` connection reaches only the Worker methods; every management method is
@@ -182,7 +232,77 @@ async fn tell_of(
     frame::write(writer, &event).await
 }
 
+/// What a Worker says of itself to whoever joins it.
+struct Greeted {
+    link: Link,
+    groups: Groups,
+    /// Tools that run in it now.
+    tools: Value,
+}
+
 impl Link {
+    fn over(
+        read: impl AsyncRead + Unpin + Send + 'static,
+        write: impl AsyncWrite + Unpin + Send + 'static,
+        hold: &Arc<Hold>,
+        late: Vec<Value>,
+    ) -> Self {
+        Self {
+            frames: read_link(read, hold.clone()),
+            writer: Box::new(write),
+            claim: None,
+            report: None,
+            late,
+        }
+    }
+
+    /// Without anybody at the other end.
+    fn none() -> Self {
+        Self::over(
+            tokio::io::empty(),
+            tokio::io::sink(),
+            &Arc::default(),
+            Vec::new(),
+        )
+    }
+
+    /// Go on with a Worker that has this turn, or ask it to end if it has another.
+    async fn join(
+        mut read: impl AsyncRead + Unpin + Send + 'static,
+        mut write: impl AsyncWrite + Unpin + Send + 'static,
+        session: &DelegatedSession,
+        hold: &Arc<Hold>,
+    ) -> io::Result<Greeted> {
+        let said = tokio::time::timeout(GREETING, frame::read(&mut read)).await;
+        let turn = session.physical_session_id.to_string();
+        let data = match said {
+            Ok(Ok(Some(Envelope::Event { data, .. }))) if data["turn"] == turn => data,
+            // Such as a connection that ended again.
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(None)) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            _ => {
+                let _ = tell(&mut write, LEAVE).await;
+                return Err(io::Error::other("it does not have the turn on record"));
+            }
+        };
+        hold.set(data["pending"].as_array().map_or(0, Vec::len));
+        let group = |report: &str| {
+            let pid = data["last"][report]["pid"].as_u64()?;
+            u32::try_from(pid).ok()
+        };
+        let groups = Groups {
+            harness: group("worker.process"),
+            check: group("worker.check"),
+        };
+        let tools = data["last"]["worker.running"]["tools"].clone();
+        let link = Self::over(read, write, hold, facts(data));
+        Ok(Greeted {
+            link,
+            groups,
+            tools,
+        })
+    }
+
     /// Take in what arrived without a turn. `false` when the Worker is gone.
     fn drain(&mut self) -> bool {
         loop {
@@ -315,12 +435,50 @@ pub(crate) struct Runtime {
     running: Option<Running>,
 }
 
+/// The Worker's process, and how to reach it.
+enum Process {
+    Here {
+        /// Its own for as long as the link is open.
+        pid: u32,
+        /// `None` when an earlier daemon started it.
+        child: Option<tokio::process::Child>,
+    },
+    There {
+        remote: Remote,
+        id: String,
+        window: Duration,
+    },
+}
+
+impl Process {
+    /// Suspend it with all it started, or let it go on. `true` once all of it stands still.
+    async fn suspend(&self, on: bool) -> bool {
+        match self {
+            Self::Here { pid, .. } => {
+                matches!(sei_worker::process::suspend(*pid, on).await, Ok(true))
+            }
+            Self::There { remote, id, .. } => {
+                let suspend = Ask::Suspend { id: id.clone(), on };
+                (remote.ask(&suspend).await).is_ok_and(|said| said["still"] == true)
+            }
+        }
+    }
+
+    /// Only while the link is open.
+    async fn kill(&self) {
+        match self {
+            Self::Here { pid, .. } => kill(*pid),
+            Self::There { remote, id, .. } => {
+                drop(remote.ask(&Ask::Kill { id: id.clone() }).await);
+            }
+        }
+    }
+}
+
 struct Running {
-    /// Its own for as long as the link is open.
-    pid: u32,
-    /// `None` when an earlier daemon started it.
-    child: Option<tokio::process::Child>,
+    process: Process,
     link: Link,
+    hold: Arc<Hold>,
     /// The process groups the Worker started. If it dies, their guards stop them; this end
     /// only looks whether they are gone.
     groups: Groups,
@@ -342,12 +500,12 @@ impl Running {
     /// process it started was seen gone.
     async fn stop(self) -> (Vec<Value>, bool) {
         let Self {
-            pid,
-            mut child,
+            process,
             mut link,
             groups,
             tmp,
             post,
+            ..
         } = self;
         link.drain();
         let Link {
@@ -356,6 +514,30 @@ impl Running {
             mut late,
             ..
         } = link;
+        let (pid, mut child) = match process {
+            Process::Here { pid, child } => (pid, child),
+            Process::There { remote, id, .. } => {
+                let _ = tell(&mut writer, LEAVE).await;
+                let groups = [groups.harness, groups.check];
+                let groups = groups.into_iter().flatten().collect();
+                let saying = async {
+                    while let Some(frame) = frames.recv().await {
+                        if let Envelope::Event { data, .. } = frame {
+                            late.extend(facts(data));
+                        }
+                    }
+                };
+                let stop = Ask::Stop { id, groups };
+                let _ = tokio::join!(
+                    tokio::time::timeout(STOP_GRACE * 2, saying),
+                    remote.ask(&stop),
+                );
+                post.remove();
+                // Nothing of it runs on this machine. What does there, if it is out of reach now,
+                // is ended when that connects again.
+                return (late, true);
+            }
+        };
         let left = tokio::time::timeout(STOP_GRACE, async {
             let _ = tell(&mut writer, LEAVE).await;
             match &mut child {
@@ -400,11 +582,59 @@ impl Running {
 }
 
 /// Only for a Worker whose link is still open, which proves that the PID is its own.
-fn kill(pid: u32) {
+pub(crate) fn kill(pid: u32) {
     let _ = nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(pid as i32),
         nix::sys::signal::Signal::SIGKILL,
     );
+}
+
+/// What names a Worker of this Session in paths. Short, because some tools put sockets there and
+/// those paths are limited.
+fn short(session: &DelegatedSession) -> String {
+    let id = session.session_id.to_string();
+    id[id.len() - 10..].to_owned()
+}
+
+/// Find a Worker again whose connection ended. `None` once its machine has been away for longer
+/// than the Worker goes on alone, or says that it is gone. Being out of reach is no proof that it
+/// stopped, so while an emergency stop holds the turn only the machine itself can end the wait.
+async fn find(
+    remote: &Remote,
+    id: &str,
+    window: Duration,
+    session: &DelegatedSession,
+    hold: &Arc<Hold>,
+    turn: &crate::live::Turn,
+) -> Option<Greeted> {
+    let mut held = turn.hold.subscribe();
+    let until = tokio::time::Instant::now() + window;
+    let late = async {
+        tokio::time::sleep_until(until).await;
+        let _ = held.wait_for(|held| !*held).await;
+    };
+    let found = async {
+        loop {
+            remote.back().await;
+            let rejoin = Ask::Rejoin { id: id.to_owned() };
+            let joined = match remote.stream(&rejoin).await {
+                Ok((_, stream)) => {
+                    let (read, write) = tokio::io::split(stream);
+                    Link::join(read, write, session, hold).await
+                }
+                Err(e) => Err(e),
+            };
+            match joined {
+                Ok(found) => return Some(found),
+                Err(e) if e.kind() == io::ErrorKind::Other => return None,
+                Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
+    };
+    tokio::select! {
+        found = found => found,
+        () = late => None,
+    }
 }
 
 /// A Worker from an earlier daemon, and the permissions on its record.
@@ -414,7 +644,7 @@ type Joined = (
 );
 
 /// Join the Workers that an earlier daemon left at work. What is left of others is removed.
-pub(crate) async fn rejoin(home: &Path) -> Vec<Joined> {
+pub(crate) async fn rejoin(home: &Path, hosts: &Arc<Hosts>, window: Duration) -> Vec<Joined> {
     let mut joining = tokio::task::JoinSet::new();
     let posts = std::fs::read_dir(home.join(Post::DIR));
     for file in posts.into_iter().flatten().flatten() {
@@ -424,9 +654,10 @@ pub(crate) async fn rejoin(home: &Path) -> Vec<Joined> {
                 let tmp = home
                     .join(crate::daemon::TMP)
                     .join(path.file_stem().unwrap_or_default());
+                let hosts = hosts.clone();
                 joining.spawn(async move {
                     let post = Post(path);
-                    match Runtime::join(&post, tmp).await {
+                    match Runtime::join(&post, tmp, &hosts, window).await {
                         Ok(joined) => Some(joined),
                         Err(e) => {
                             eprintln!("sei: a Worker was not joined: {e}");
@@ -472,47 +703,79 @@ impl Runtime {
         home: &Path,
         window: Duration,
     ) -> io::Result<sei_worker::session::Loaded<Self>> {
-        // Short, because some tools put sockets here and those paths are limited.
-        let id = session.session_id.to_string();
-        let id = &id[id.len() - 10..];
-        let tmp = home.join(crate::daemon::TMP).join(id);
-        let post = Post(home.join(Post::DIR).join(id));
-        for dir in [&tmp, &home.join(Post::DIR)] {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
-        }
-        let mut command = tokio::process::Command::new(std::env::current_exe()?);
-        command.arg("worker");
-        let socket = post.socket();
-        if !window.is_zero() && socket.as_os_str().len() <= MAX_SOCKET_PATH {
-            command.arg("--rejoin").arg(socket);
-            command.args(["--window-secs", &window.as_secs().to_string()]);
-        }
-        let mut child = command
-            .env_clear()
-            .envs(sei_worker::process::base_env())
-            .envs(values)
-            .env("TMPDIR", &tmp)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()?;
+        let id = short(session);
+        let tmp = home.join(crate::daemon::TMP).join(&id);
+        let post = Post::at(home, &id);
+        let mut child = command(&post, &tmp, values, window)?.spawn()?;
         let pid = child
             .id()
             .ok_or_else(|| io::Error::other("the Worker exited at start"))?;
         let hold = Arc::<Hold>::default();
-        let link = Link {
-            frames: read_link(child.stdout.take().expect("piped"), hold.clone()),
-            writer: Box::new(child.stdin.take().expect("piped")),
-            claim: None,
-            report: None,
-            late: Vec::new(),
+        let (read, write) = (child.stdout.take(), child.stdin.take());
+        let link = Link::over(
+            read.expect("piped"),
+            write.expect("piped"),
+            &hold,
+            Vec::new(),
+        );
+        let process = Process::Here {
+            pid,
+            child: Some(child),
         };
-        Ok(sei_worker::session::Loaded {
+        Ok(Self::fresh(
+            session, project, harness, env, process, link, hold, tmp, post,
+        ))
+    }
+
+    /// The same on another machine, in the copy of the checkout that it has.
+    pub(crate) async fn start_there(
+        session: &DelegatedSession,
+        project: Option<ProjectId>,
+        harness: String,
+        given: Option<Value>,
+        home: &Path,
+        remote: Remote,
+        window: Duration,
+    ) -> io::Result<sei_worker::session::Loaded<Self>> {
+        let id = short(session);
+        let start = Ask::Start {
+            id: id.clone(),
+            given,
+            window_secs: window.as_secs(),
+        };
+        let (_, stream) = remote.stream(&start).await?;
+        let (read, write) = tokio::io::split(stream);
+        let hold = Arc::<Hold>::default();
+        let link = Link::over(read, write, &hold, Vec::new());
+        let post = Post::at(home, &id);
+        std::fs::create_dir_all(home.join(Post::DIR))?;
+        let process = Process::There { remote, id, window };
+        Ok(Self::fresh(
+            session,
+            project,
+            harness,
+            Vec::new(),
+            process,
+            link,
+            hold,
+            PathBuf::new(),
+            post,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)] // one per field that differs
+    fn fresh(
+        session: &DelegatedSession,
+        project: Option<ProjectId>,
+        harness: String,
+        env: Vec<String>,
+        process: Process,
+        link: Link,
+        hold: Arc<Hold>,
+        tmp: PathBuf,
+        post: Post,
+    ) -> sei_worker::session::Loaded<Self> {
+        sei_worker::session::Loaded {
             runtime: Self {
                 session: session.clone(),
                 project,
@@ -524,54 +787,67 @@ impl Runtime {
                 pinned: false,
                 leases: Default::default(),
                 running: Some(Running {
-                    pid,
-                    child: Some(child),
+                    process,
                     link,
+                    hold: hold.clone(),
                     groups: Groups::default(),
                     tmp,
                     post,
                 }),
             },
             hold,
-        })
+        }
+    }
+
+    /// The other machine it is on.
+    pub(crate) fn host(&self) -> Option<HostId> {
+        match &self.running.as_ref()?.process {
+            Process::Here { .. } => None,
+            Process::There { remote, .. } => Some(remote.host),
+        }
     }
 
     /// Connect to a Worker that an earlier daemon started, once it proves to be the one on record.
-    async fn join(post: &Post, tmp: PathBuf) -> io::Result<Joined> {
+    /// One on another machine is joined once that connects.
+    async fn join(
+        post: &Post,
+        tmp: PathBuf,
+        hosts: &Arc<Hosts>,
+        window: Duration,
+    ) -> io::Result<Joined> {
         let record = tokio::fs::read(post.0.with_extension("json")).await?;
         let record: Record = serde_json::from_slice(&record)?;
-        let stream = tokio::net::UnixStream::connect(post.socket()).await?;
-        let peer = stream.peer_cred()?;
-        if peer.uid() != nix::unistd::geteuid().as_raw() || peer.pid() != Some(record.pid as i32) {
-            return Err(io::Error::other("another process answers in its place"));
-        }
-        let (mut read, mut writer) = stream.into_split();
-        let said = tokio::time::timeout(GREETING, frame::read(&mut read)).await;
-        let turn = record.session.physical_session_id.to_string();
-        let data = match said {
-            Ok(Ok(Some(Envelope::Event { data, .. }))) if data["turn"] == turn => data,
-            _ => {
-                let _ = tell(&mut writer, LEAVE).await;
-                return Err(io::Error::other("it does not have the turn on record"));
-            }
-        };
         let hold = Arc::<Hold>::default();
-        hold.set(data["pending"].as_array().map_or(0, Vec::len));
-        let group = |report: &str| {
-            let pid = data["last"][report]["pid"].as_u64()?;
-            u32::try_from(pid).ok()
-        };
-        let groups = Groups {
-            harness: group("worker.process"),
-            check: group("worker.check"),
-        };
-        let tools = data["last"]["worker.running"]["tools"].clone();
-        let link = Link {
-            frames: read_link(read, hold.clone()),
-            writer: Box::new(writer),
-            claim: None,
-            report: None,
-            late: facts(data),
+        let (process, greeted) = match record.host {
+            Some(host) => {
+                let remote = Remote {
+                    hosts: hosts.clone(),
+                    host,
+                };
+                let id = short(&record.session);
+                let greeted = Greeted {
+                    link: Link::none(),
+                    groups: Groups::default(),
+                    tools: Value::Null,
+                };
+                (Process::There { remote, id, window }, greeted)
+            }
+            None => {
+                let stream = tokio::net::UnixStream::connect(post.socket()).await?;
+                let peer = stream.peer_cred()?;
+                if peer.uid() != nix::unistd::geteuid().as_raw()
+                    || peer.pid() != Some(record.pid as i32)
+                {
+                    return Err(io::Error::other("another process answers in its place"));
+                }
+                let (read, write) = stream.into_split();
+                let greeted = Link::join(read, write, &record.session, &hold).await?;
+                let process = Process::Here {
+                    pid: record.pid,
+                    child: None,
+                };
+                (process, greeted)
+            }
         };
         let runtime = Self {
             session: record.session,
@@ -580,14 +856,14 @@ impl Runtime {
             harness: record.harness,
             thread: record.thread,
             context: record.context,
-            tools,
+            tools: greeted.tools,
             pinned: false,
             leases: Default::default(),
             running: Some(Running {
-                pid: record.pid,
-                child: None,
-                link,
-                groups,
+                process,
+                link: greeted.link,
+                hold: hold.clone(),
+                groups: greeted.groups,
                 tmp,
                 post: Post(post.0.clone()),
             }),
@@ -600,8 +876,13 @@ impl Runtime {
     pub(crate) fn note(&mut self, session: &DelegatedSession) {
         let running = self.running.as_ref().expect("not stopped");
         self.session = session.clone();
+        let (pid, host) = match &running.process {
+            Process::Here { pid, .. } => (*pid, None),
+            Process::There { remote, .. } => (0, Some(remote.host)),
+        };
         let record = Record {
-            pid: running.pid,
+            pid,
+            host,
             session: self.session.clone(),
             project: self.project,
             env: self.env.clone(),
@@ -612,7 +893,7 @@ impl Runtime {
         };
         let write = || {
             use std::os::unix::fs::OpenOptionsExt;
-            if running.post.socket().as_os_str().len() > MAX_SOCKET_PATH {
+            if host.is_none() && running.post.socket().as_os_str().len() > MAX_SOCKET_PATH {
                 return Err(io::Error::other("this Space's path is too long"));
             }
             let staged = running.post.0.with_extension("new");
@@ -631,7 +912,7 @@ impl Runtime {
     /// Let what an earlier daemon suspended go on, now that the link proved whose it is.
     pub(crate) async fn thaw(&self) {
         if let Some(running) = &self.running {
-            let _ = sei_worker::process::suspend(running.pid, false).await;
+            running.process.suspend(false).await;
         }
     }
 
@@ -658,31 +939,61 @@ impl Runtime {
             check: running.groups.check.filter(|_| activity.is_none()),
             ..running.groups
         };
-        let pid = running.pid;
         let turn = host.turn.clone();
-        let mut cancel = turn.cancel.subscribe();
-        let mut hold = turn.hold.subscribe();
-        let stuck = async {
-            let _ = cancel.wait_for(|c| *c).await;
-            tokio::time::sleep(STOP_GRACE).await;
-            if *hold.borrow() {
-                let still = sei_worker::process::suspend(pid, true).await;
-                turn.frozen.store(
-                    matches!(still, Ok(true)),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                let _ = hold.wait_for(|held| !*held).await;
-                turn.frozen
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                let _ = sei_worker::process::suspend(pid, false).await;
+        let mut leaving = host.leaving.clone();
+        let mut activity = activity;
+        let ended = loop {
+            let mut cancel = turn.cancel.subscribe();
+            let mut hold = turn.hold.subscribe();
+            let process = &running.process;
+            let stuck = async {
+                let _ = cancel.wait_for(|c| *c).await;
+                tokio::time::sleep(STOP_GRACE).await;
+                if *hold.borrow() {
+                    let still = process.suspend(true).await;
+                    (turn.frozen).store(still, std::sync::atomic::Ordering::Relaxed);
+                    let _ = hold.wait_for(|held| !*held).await;
+                    (turn.frozen).store(false, std::sync::atomic::Ordering::Relaxed);
+                    process.suspend(false).await;
+                }
+                // Without it the link ends, and so does the turn.
+                process.kill().await;
+                std::future::pending::<()>().await;
+            };
+            let ended = tokio::select! {
+                ended = running.link.serve(activity.take(), host, given) => ended,
+                () = stuck => unreachable!(),
+            };
+            (turn.frozen).store(false, std::sync::atomic::Ordering::Relaxed);
+            let Process::There { remote, id, window } = &running.process else {
+                break ended;
+            };
+            if !*given || !matches!(ended, Ok(Ended::Gone) | Err(_)) {
+                break ended;
             }
-            // Without it the link ends, and so does the turn.
-            kill(pid);
-            std::future::pending::<()>().await;
-        };
-        let ended = tokio::select! {
-            ended = running.link.serve(activity, host, given) => ended,
-            () = stuck => unreachable!(),
+            let late = std::mem::take(&mut running.link.late);
+            let found = tokio::select! {
+                biased;
+                () = left(&mut leaving) => {
+                    running.link.late = late;
+                    break Ok(Ended::Parked);
+                }
+                found = find(remote, id, *window, host.session, &running.hold, &turn) => found,
+            };
+            match found {
+                Some(mut found) => {
+                    found.link.late.splice(0..0, late);
+                    host.groups = found.groups;
+                    if let Ok(tools) = serde_json::from_value(found.tools) {
+                        *turn.tools.lock().unwrap() = tools;
+                    }
+                    running.link = found.link;
+                }
+                None => {
+                    running.link.late = late;
+                    break Ok(Ended::Lost);
+                }
+            }
         };
         running.groups = host.groups;
         self.thread = match &ended {
@@ -753,6 +1064,8 @@ pub(crate) struct TurnHost<'a> {
     uploaded: HashSet<String>,
     groups: Groups,
     checkpoints: Option<&'a crate::checkpoint::Checkpoints>,
+    /// Set when the turn is on another machine: then its files are, too.
+    pub there: Option<&'a crate::daemon::Elsewhere>,
     /// The code the turn left, captured before its check ran.
     pub candidate: Option<sei_types::id::CheckpointId>,
     /// Set when the turn is to go on under the next daemon.
@@ -803,6 +1116,7 @@ impl<'a> TurnHost<'a> {
             uploaded: HashSet::new(),
             groups: Groups::default(),
             checkpoints,
+            there: None,
             candidate: None,
             leaving,
             zone,
@@ -875,6 +1189,9 @@ impl<'a> TurnHost<'a> {
                     .checkpoints
                     .zip(self.session.workspace_id)
                     .ok_or_else(|| invalid("this turn has no check"))?;
+                if let Some(there) = self.there {
+                    there.bring_back(self.store, self.session).await?;
+                }
                 let captured = checkpoints
                     .capture(
                         workspace,
@@ -1232,13 +1549,7 @@ mod tests {
         let (daemon, worker) = tokio::io::duplex(64 * 1024);
         let (daemon_r, daemon_w) = tokio::io::split(daemon);
         let served = tokio::spawn(async move {
-            let mut link = Link {
-                frames: read_link(daemon_r, Arc::default()),
-                writer: Box::new(daemon_w),
-                claim: None,
-                report: None,
-                late: Vec::new(),
-            };
+            let mut link = Link::over(daemon_r, daemon_w, &Arc::default(), Vec::new());
             let queues = watch::channel(()).0;
             let turn =
                 crate::live::Turn::new(session.session_id, session.physical_session_id, true);
@@ -1485,7 +1796,13 @@ mod tests {
                 }
             };
             let joining = async {
-                let joined = Runtime::join(&post, dir.path().join("tmp")).await;
+                let joined = Runtime::join(
+                    &post,
+                    dir.path().join("tmp"),
+                    &Arc::default(),
+                    Duration::ZERO,
+                )
+                .await;
                 joined.map(|(loaded, _)| loaded.runtime.leave()).is_ok()
             };
             tokio::join!(joining, answering)

@@ -90,6 +90,19 @@ pub async fn run(
     if done["blocked"].is_string() {
         eprintln!("What holds that up now: {}", text(&done["blocked"]));
     }
+    for one in all(&done["workers"]) {
+        let name = text(&one["worker"]);
+        eprintln!(
+            "- on {name}: {}",
+            match one["gone"].as_bool() {
+                Some(true) => "its copy of the files was removed, with what the harness kept there",
+                Some(false) =>
+                    "it cannot be reached now; its copy of the files, with what the harness kept \
+                     there, is removed once it is connected",
+                None => "what the harness there keeps beside its copy of the files may have it",
+            }
+        );
+    }
     let failed = copies(&done["vendor_transcripts"], false);
     if failed {
         return Err((

@@ -18,7 +18,10 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 ulid = { workspace = true, features = ["std"] }
+yamux = "0.14"
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

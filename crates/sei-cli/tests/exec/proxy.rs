@@ -8,8 +8,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const MODEL_KEY: &str = "synth-model-key-0d1f55aa";
-const SECOND_KEY: &str = "synth-second-key-93ce01";
+pub(super) const MODEL_KEY: &str = "synth-model-key-0d1f55aa";
+pub(super) const SECOND_KEY: &str = "synth-second-key-93ce01";
 pub(super) const TICKETS_KEY: &str = "synth-tickets-key-77b2c4";
 
 /// Every request as it came, and how many answers were cut off by the other side.
@@ -112,7 +112,13 @@ fn answer(mut stream: TcpStream, seen: &Mutex<Seen>) {
 }
 
 fn start(dir: &Path, log: &Path) -> Resident {
-    let out = command(dir, "hang", &["daemon", "start"])
+    start_with(dir, log, &[], 60)
+}
+
+/// The same with these options, and Workers that wait `orphan` seconds for a lost connection.
+pub(super) fn start_with(dir: &Path, log: &Path, more: &[&str], orphan: u32) -> Resident {
+    let out = command(dir, "hang", &[&["daemon", "start"], more].concat())
+        .env("SEI_ORPHAN_SECS", orphan.to_string())
         .env("FAKE_TURNS_LOG", log)
         .env("MODEL_KEY", MODEL_KEY)
         .env("SECOND_KEY", SECOND_KEY)
@@ -160,6 +166,12 @@ kind = "llm"
 harness = "codex"
 url = "{at}/v1"
 auth = "env://MODEL_KEY"
+[[credentials]]
+name = "elsewhere"
+kind = "llm"
+harness = "codex"
+url = "{at}/other"
+auth = "env://SECOND_KEY"
 [[credentials]]
 name = "second"
 kind = "llm"
@@ -561,7 +573,12 @@ fn account_rotation_switches_on_429_and_respects_reset_at_cooldown() {
     let (dir, project, log, service, _up) = ready();
     let home = dir.path();
     let allow = |grants: &[&str]| assert_eq!(outbound(home, &project, grants).0, 0);
-    allow(&["llm:work:m1", "llm:work:m2", "llm:second:m1"]);
+    allow(&[
+        "llm:work:m1",
+        "llm:work:m2",
+        "llm:elsewhere:m1",
+        "llm:second:m1",
+    ]);
     let refuse = |status: &str, more: &str, body: &str| {
         let answer = format!(
             "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{more}content-length: {}\r\n\r\n{body}",
@@ -614,9 +631,30 @@ fn account_rotation_switches_on_429_and_respects_reset_at_cooldown() {
         text(&out.stdout)
     );
 
-    // It goes back once that one works again.
+    // A turn that went over stays there, because the other one would have to read it all again.
+    reopen();
+    let before = service.requests().len();
+    let one = json!({ "at": "llm", "path": "/responses", "model": "m1" });
+    let mut later = one.clone();
+    later["wait"] = json!("again");
+    let args = ["exec", "--project", &project, "--no-wait"];
+    let wanted = web(&json!([one, later]));
+    let out = sei(home, "hang", &[&args[..], &PASS, &[&wanted]].concat());
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    wait_for("the turn to go over", || {
+        service.requests().len() == before + 2
+    });
     service.seen.lock().unwrap().refuses = None;
     reopen();
+    fs::write(log.with_extension("log.again"), "").unwrap();
+    wait_for("the second answer", || {
+        service.requests().len() == before + 3
+    });
+    assert!(service.requests()[before + 2].contains(SECOND_KEY));
+    // Nothing went to another address, though the project may use the account there.
+    assert!(!service.requests().iter().any(|r| r.contains("/other")));
+
+    // The next turn goes back once that one works again.
     assert_eq!(asks("m1"), (vec![first], 200));
     // Nothing was written down of either key.
     let db = rusqlite::Connection::open(home.join("space/sei.db")).unwrap();

@@ -44,6 +44,7 @@ mod checks;
 mod deliveries;
 mod estop;
 mod feed;
+mod hosts;
 mod lent;
 mod native;
 mod network;
@@ -56,6 +57,7 @@ mod review;
 mod tasks;
 mod terminal;
 mod tunnel;
+pub(crate) use hosts::Elsewhere;
 
 /// How long a cold-started daemon waits for its launcher's first connection.
 // The launcher connects within milliseconds of a measured cold start; this covers slow disks.
@@ -168,6 +170,9 @@ struct Shared {
     home: Value,
     path: std::path::PathBuf,
     store: StorePool,
+    /// The machines that run Sessions for this Space and are connected.
+    hosts: Arc<crate::remote::Hosts>,
+    /// This one.
     host: HostId,
     providers: crate::provider::Providers,
     /// How full a thread may get before the Session goes on in a new one.
@@ -324,6 +329,7 @@ fn harmless(method: &str) -> bool {
             | "daemon.db_verify"
             | "provider.list"
             | "device.list"
+            | "worker.list"
             | "device.revoke"
             | "session.list"
             | "bot.list"
@@ -603,7 +609,12 @@ pub async fn run(
     let keeps = config.accounts.keep_percent;
     store.set_accounts(proxy.lanes(), (keeps > 0).then_some(keeps.min(100)));
     let mut joined = Vec::new();
-    for (mut loaded, leases) in crate::worker::rejoin(&home).await {
+    let secs = |name: &str, usual: Duration| {
+        (ambient.get(name).and_then(|s| s.parse().ok())).map_or(usual, Duration::from_secs)
+    };
+    let window = secs("SEI_ORPHAN_SECS", sei_worker::link::WINDOW);
+    let hosts = Arc::<crate::remote::Hosts>::default();
+    for (mut loaded, leases) in crate::worker::rejoin(&home, &hosts, window * 5).await {
         let of = loaded.runtime.session.session_id;
         if let Some(project) = loaded.runtime.project {
             loaded.runtime.leases = proxy.resume(of, project, leases);
@@ -620,6 +631,11 @@ pub async fn run(
         .map(|(loaded, _)| loaded.runtime.session.physical_session_id)
         .collect();
     let generation = ulid::Ulid::generate().to_string();
+    {
+        use sei_store::HostStore;
+        // Each says so itself when it connects.
+        store.host_down(None).await.map_err(DaemonError::Init)?;
+    }
     // How the turns in a copy ended is not known here.
     if !matches!(held, Some(Held::Copy)) {
         use sei_store::TaskStore;
@@ -663,11 +679,7 @@ pub async fn run(
     listener.set_nonblocking(true).map_err(DaemonError::Io)?;
     let mut listener = tokio::net::UnixListener::from_std(listener).map_err(DaemonError::Io)?;
     let meta = std::fs::metadata(&home).map_err(DaemonError::Io)?;
-    let secs = |name: &str, usual: Duration| {
-        (ambient.get(name).and_then(|s| s.parse().ok())).map_or(usual, Duration::from_secs)
-    };
     let idle = secs("SEI_IDLE_UNLOAD_SECS", sei_worker::session::IDLE);
-    let window = secs("SEI_ORPHAN_SECS", sei_worker::link::WINDOW);
     let days = config.archive_after_days.map_or(30, |days| days.get());
     let archive_after = secs("SEI_ARCHIVE_SECS", DAY * days);
     let (admitted, mut devices) = tokio::sync::mpsc::unbounded_channel();
@@ -704,6 +716,7 @@ pub async fn run(
         generation,
         home: json!({ "dev": meta.dev(), "ino": meta.ino() }),
         path: home.clone(),
+        hosts,
         store: store.clone(),
         host: space.host_id,
         trust: tokio::sync::Mutex::new(()),
@@ -1617,6 +1630,8 @@ async fn one_turn(
     );
     host.daily = shared.daily;
     host.derived = Some(&shared.derived);
+    let there = shared.elsewhere(session, &place.cwd).await?;
+    host.there = there.as_ref();
     if place.project.is_none() {
         host.bot = Some(approved_env(shared, None, &Value::Null).await?.1);
     } else {
@@ -1639,6 +1654,7 @@ async fn one_turn(
         }
     };
     let candidate = host.candidate;
+    let away = matches!(report, Ok(crate::worker::Ended::Lost));
     if matches!(report, Ok(crate::worker::Ended::Parked)) {
         let mut loaded = lease.loaded().take().expect("still loaded");
         loaded.runtime.context["candidate"] = json!(candidate);
@@ -1675,8 +1691,17 @@ async fn one_turn(
         });
         limit.map(|_| kept)
     };
+    if away && let Some(there) = &there {
+        // It may have done something, and whatever comes of that still counts for nothing.
+        settlement.outcome = sei_types::event::Outcome::Interrupted;
+        settlement.reason = format!(
+            "{} was away for too long; what the turn did there is not used",
+            there.name
+        );
+    }
     // The check has not judged a turn that only stopped at a limit.
     let rest = limit.and_then(|limit| tasks::rest(limit, place, gate));
+    let rest = rest.or_else(|| away.then(|| tasks::again(place, gate)));
     // Nor one that stopped to ask for something.
     let rest = rest.or_else(|| tasks::hold(reported.map(|r| &r["outcome"]), place, gate));
     settlement.verification = gate.as_mut().map(|gate| {
@@ -1713,7 +1738,16 @@ async fn one_turn(
     };
     let next = next.filter(|_| !*turn.cancel.borrow());
     // Whoever sees that it ended also finds what it left.
+    let here = match &there {
+        Some(there) if candidate.is_none() && !away => {
+            let back = there.bring_back(&shared.store, session).await;
+            back.inspect_err(|e| eprintln!("sei: {}", e.message))
+                .is_ok()
+        }
+        _ => !away,
+    };
     if candidate.is_none()
+        && here
         && let Some(workspace) = session.workspace_id
         && let Err(e) = shared
             .checkpoints
@@ -1819,11 +1853,27 @@ async fn run_turn(
     wanted.retain(|c| c.harness.is_none() || Some(&c.name) == account.as_ref());
     host.account = Some(account.clone());
     wanted.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut cwd = place.cwd.clone();
+    let mut program = place.program.to_string_lossy().into_owned();
+    if let Some(there) = host.there {
+        let ready = async {
+            let found = there.copy.remote.program(&place.choice.provider);
+            program = found.map_err(|e| e.to_string())?;
+            cwd = there.prepare(shared, session).await?;
+            Ok::<_, String>(())
+        };
+        if let Err(why) = ready.await {
+            return not_sent(&why);
+        }
+    } else if !place.program.is_absolute() {
+        return not_sent(&format!("{} is not on this machine", place.choice.provider));
+    }
     loop {
         if let Some(mut loaded) = slot.take() {
             // A loaded process keeps the variables it was started with and its own thread.
             let runtime = &loaded.runtime;
-            let fits = runtime.env == place.requested
+            let fits = runtime.host() == host.there.map(|there| there.copy.remote.host)
+                && runtime.env == place.requested
                 && shared.proxy.serves(&runtime.leases, &wanted)
                 && runtime.harness == place.choice.provider
                 && session.resume_thread_id.is_some()
@@ -1846,17 +1896,39 @@ async fn run_turn(
                 }
                 None => Default::default(),
             };
-            values.extend(given);
-            let started = crate::worker::Runtime::start(
-                session,
-                place.project,
-                place.choice.provider.clone(),
-                place.requested.clone(),
-                values,
-                &shared.path,
-                shared.window,
-            );
-            let mut started = started.map_err(internal)?;
+            let provider = place.choice.provider.clone();
+            let mut started = match host.there {
+                Some(there) => {
+                    let given = given.and_then(|(_, given)| given.into_string().ok());
+                    let given = given.and_then(|given| serde_json::from_str(&given).ok());
+                    let started = crate::worker::Runtime::start_there(
+                        session,
+                        place.project,
+                        provider,
+                        given,
+                        &shared.path,
+                        there.copy.remote.clone(),
+                        shared.away(),
+                    );
+                    match started.await {
+                        Ok(started) => started,
+                        Err(e) => return not_sent(&format!("{}: {e}", there.name)),
+                    }
+                }
+                None => {
+                    values.extend(given);
+                    crate::worker::Runtime::start(
+                        session,
+                        place.project,
+                        provider,
+                        place.requested.clone(),
+                        values,
+                        &shared.path,
+                        shared.window,
+                    )
+                    .map_err(internal)?
+                }
+            };
             started.runtime.leases = leases;
             *slot = Some(started);
         }
@@ -1890,13 +1962,13 @@ async fn run_turn(
         // Names travel over the link; the values only in the Worker's environment, or for a
         // server that an editor lends, in the Worker's memory.
         let activity = json!({
-            "cwd": place.cwd, "prompt": told, "pass_env": place.requested,
+            "cwd": cwd, "prompt": told, "pass_env": place.requested,
             "resume_thread_id": session.resume_thread_id,
             "last_turn_id": session.last_turn_id,
             "returning_to": session.returning_to, "rollover": rollover, "model": session.model,
             "engine": place.choice.provider, "instructions": place.instructions,
             "delegates": place.project.is_none(), "lent": servers,
-            "program": place.program, "allow": place.allow,
+            "program": program, "allow": place.allow,
             "run_marker": session.physical_session_id, "limits": shared.turn_limits,
             "head": { "segment_id": head.head_segment_id, "path_version": head.path_version,
                       "expected_end_seq": head.stream_seq },
@@ -1921,6 +1993,9 @@ async fn run_turn(
         // A Worker that had left before it got the turn did nothing; a new one can take it.
         if reused && !given && matches!(ended, Ok(crate::worker::Ended::Gone)) {
             continue;
+        }
+        if !given && let Some(there) = host.there {
+            return not_sent(&format!("{} went away before it had the turn", there.name));
         }
         return ended.map_err(internal);
     }
@@ -2366,6 +2441,10 @@ async fn handle(
         "space.set_relay" => network::set_relay(shared, params).await,
         "device.pair_create" => network::invite(shared, params).await,
         "device.list" => network::list(shared).await,
+        "worker.list" => hosts::list(shared).await,
+        "worker.drain" => hosts::drain(shared, params).await,
+        "worker.remove" => hosts::remove(shared, params).await,
+        "session.move" => hosts::move_session(shared, params).await,
         "surface.open" => terminal::open(shared, params).await,
         "surface.list" => terminal::list(shared).await,
         "surface.resize" => terminal::resize(shared, params).await,
@@ -2655,6 +2734,7 @@ async fn handle(
                 .map(|r| r.as_str().and_then(|r| r.parse().ok()))
                 .collect::<Option<Vec<ProjectId>>>()
                 .ok_or_else(|| error(ErrorCode::InvalidParams, "repos must be project IDs"))?;
+            let worker = hosts::chosen(shared, params).await?;
             let opened = shared
                 .workspaces
                 .create(
@@ -2668,6 +2748,10 @@ async fn handle(
                     key.unwrap_or_else(|| ulid::Ulid::generate().to_string()),
                 )
                 .await?;
+            if let Some(worker) = worker {
+                use sei_store::HostStore;
+                (shared.store.put_on(opened.workspace.workspace_id, worker)).await?;
+            }
             serde_json::to_value(opened).map_err(internal)
         }
         "workspace.sandbox" => shared.workspaces.sandbox(workspace_id(params)?).await,
@@ -2899,8 +2983,13 @@ async fn prepare(
     };
     let told = shared.ambient.get(told);
     let program = match harness {
-        "opencode" => shared.providers.opencode(told)?,
-        _ => shared.providers.ready(harness, told).await?,
+        "opencode" => shared.providers.opencode(told),
+        _ => shared.providers.ready(harness, told).await,
+    };
+    let program = match program {
+        // Where it is there is asked once the turn has its place.
+        Err(_) if sandboxed && shared.hosts.has(harness) => harness.into(),
+        program => program?,
     };
     Ok((program, instructions))
 }
@@ -2937,7 +3026,7 @@ fn sandboxed(workspace: &sei_types::store::WorkspaceView) -> bool {
 }
 
 /// The variable that names another program for this harness.
-fn program_name(harness: &str) -> Option<&'static str> {
+pub(crate) fn program_name(harness: &str) -> Option<&'static str> {
     Some(match harness {
         "codex" => "SEI_CODEX_BIN",
         "claude" => "SEI_CLAUDE_BIN",

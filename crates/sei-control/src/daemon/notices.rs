@@ -206,5 +206,10 @@ mod tests {
             pace.next(at(1900), Quiet, true, true, &cards)[0]["count"],
             1
         );
+        // If all of them are answered before that, there is nothing to tell.
+        cards.push(card("gone", "gate", false));
+        assert!(pace.next(at(1901), Quiet, true, true, &cards).is_empty());
+        cards.pop();
+        assert!(pace.next(at(4000), Quiet, true, true, &cards).is_empty());
     }
 }
