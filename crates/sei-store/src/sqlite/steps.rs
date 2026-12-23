@@ -1,7 +1,7 @@
 //! The steps of a run. Each is stored before it is carried out and settled with what it did, so a
 //! daemon that starts later goes on where the last one stopped. One that rests costs nothing.
 use super::{
-    Result, StoreError, StorePool, duties, effects, gates, graph, project::NOW, runs, session,
+    Result, StoreError, StorePool, bots, duties, effects, gates, graph, project::NOW, runs, session,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
@@ -64,10 +64,14 @@ impl Step {
 }
 
 /// The step `s` may not go on yet: nobody knows what its run did outside, or its Task was given
-/// something to wait for since.
+/// something to wait for since, or the Bot in charge of it is paused.
 fn held() -> String {
     let unmet = graph::unmet("(SELECT o.task_id FROM runs o WHERE o.id=s.run_id)");
-    format!("({} OR {unmet})", effects::OPEN)
+    let paused = format!(
+        "EXISTS(SELECT 1 FROM runs o JOIN work_items w ON w.id=o.task_id WHERE o.id=s.run_id AND {})",
+        bots::PAUSED.0
+    );
+    format!("({} OR {unmet} OR {paused})", effects::OPEN)
 }
 
 /// The step a run is at. It has one at most.

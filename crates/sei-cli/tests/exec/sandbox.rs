@@ -387,8 +387,14 @@ fn sandbox_lets_pi_and_opencode_use_their_own_tools_unattended() {
             let args = [&["exec", "--harness", harness][..], more, &["fake:web []"]].concat();
             refused(home, &args)
         };
+        let before = sei(home, "hang", &["agents"]).stdout;
         let said = refuse(&["--project", &project, "--model", "m1"]);
         assert!(said.contains("sandbox"), "{said}");
+        assert_eq!(
+            sei(home, "hang", &["agents"]).stdout,
+            before,
+            "nothing is recorded"
+        );
         let said = refuse(&["--workspace", &at.0]);
         assert!(said.contains("--model"), "{said}");
 
@@ -428,8 +434,22 @@ fn sandbox_lets_pi_and_opencode_use_their_own_tools_unattended() {
         "opencode",
         "--model",
     ];
-    let said = refused(home, &[&open[..], &["unknown", "fake:web []"]].concat());
+    let with = |model: &str| refused(home, &[&open[..], &[model, "fake:web []"]].concat());
+    let said = with("unknown");
     assert!(said.contains("does not take the model"), "{said}");
+    let said = with("old");
+    assert!(said.contains("older than"), "{said}");
+    let pi = [
+        "exec",
+        "--workspace",
+        &at.0,
+        "--harness",
+        "pi",
+        "--model",
+        "swapped",
+    ];
+    let said = refused(home, &[&pi[..], &["fake:web []"]].concat());
+    assert!(said.contains("other tools"), "{said}");
 
     // Every request for the model counts, whatever it says about them itself.
     for (requests, status) in [(40, "completed"), (41, "failed")] {
@@ -446,6 +466,12 @@ fn sandbox_lets_pi_and_opencode_use_their_own_tools_unattended() {
             status == "failed",
             "{said}"
         );
+        // Each turn counts for itself.
+        if status == "completed" {
+            let made: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let session = made["session"]["session_id"].as_str().unwrap();
+            inside(home, &at, session, &json!([ask, ask]));
+        }
     }
 }
 
@@ -497,4 +523,148 @@ fn agent_exec_env_reveals_no_secret() {
         }
     }
     assert!(files >= 3);
+}
+
+#[test]
+fn a_bot_starts_only_the_one_task_you_named_and_the_rest_when_you_approve() {
+    let (dir, project, _log, _service, _up) = ready();
+    let home = dir.path();
+    let said = |args: &[&str]| {
+        let out = sei(home, "hang", args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        text(&out.stdout)
+    };
+    let new = ["bot", "create", "builder", "--specialty", "Builds things."];
+    said(&[&new[..], &["--projects", &project, "--harness", "codex"]].concat());
+    // The Bot's own turn must not take the mode of the work that it suggests.
+    let task = |title: &str, mode: &str| json!({ "project": "demo", "title": title, "objective": format!("{title} fake:{mode}") });
+    let ask = |words: &str, tasks: Value| {
+        let tasks = tasks.to_string().replace("fake:", "\\u0066ake:");
+        format!("{words} fake:diary sei_propose_task {tasks}")
+    };
+    let tasks = || -> Vec<Value> {
+        let all = done(home, &["tasks", "board", "--json"]);
+        all.as_array().unwrap().clone()
+    };
+    let of = |title: &str| tasks().into_iter().find(|t| t["title"] == title).unwrap();
+    let ended = |title: &str| {
+        wait_for("the run to end", || {
+            !of(title)["runs"][0]["outcome"].is_null()
+        });
+        of(title)
+    };
+    let send = |message: &str| {
+        typing(
+            command(home, "hang", &["bot", "send", "builder", message]),
+            "",
+        )
+    };
+
+    // Asked for at a terminal, in a project that is named: it starts, in a sandbox.
+    let (code, shown) = send(&ask("Do this in demo:", task("one", "edit")));
+    assert_eq!(code, 0, "{shown}");
+    assert!(
+        shown.contains("Noted.") && shown.contains("started  one"),
+        "{shown}"
+    );
+    assert!(shown.contains("sei tasks cancel"), "{shown}");
+    let one = ended("one");
+    assert_eq!(one["runs"][0]["outcome"], "completed", "{one}");
+    assert!(
+        !home.join("demo/hello.txt").exists(),
+        "it has a copy of its own"
+    );
+    let made = walk(&home.join("space"));
+    assert!(made.iter().any(|file| file.ends_with("hello.txt")));
+
+    // Two at once, or nobody at a terminal: it asks first.
+    let (_, shown) = send(&ask(
+        "Do these in demo:",
+        json!([task("two", "edit"), task("three", "hang")]),
+    ));
+    assert_eq!(shown.matches("suggested  ").count(), 2, "{shown}");
+    let shown = said(&[
+        "bot",
+        "send",
+        "builder",
+        &ask("In demo:", task("four", "edit")),
+    ]);
+    assert!(shown.contains("suggested  four"), "{shown}");
+    assert!(
+        ["two", "three", "four"]
+            .iter()
+            .all(|t| of(t)["runs"] == json!([]))
+    );
+
+    // Approved, it starts the same way, and the Bot sees what came of it.
+    let id = |title: &str| of(title)["id"].as_str().unwrap().to_owned();
+    said(&["bot", "proposals", "approve", "builder", &id("two")]);
+    assert_eq!(ended("two")["runs"][0]["outcome"], "completed");
+    said(&[
+        "bot",
+        "send",
+        "builder",
+        "How is it going? fake:diary sei_board {}",
+    ]);
+    let bots = walk(&home.join("space/bots"));
+    let board = bots
+        .iter()
+        .find(|f| f.ends_with("turns.log.diary"))
+        .unwrap();
+    let board = fs::read_to_string(board).unwrap();
+    assert!(
+        board.contains("completed") && board.contains("done"),
+        "{board}"
+    );
+
+    // What it may start by itself does not need a terminal, until the model is another one.
+    let may = ["bot", "policy", "set", "builder", "--project", &project];
+    said(&[&may[..], &["--allow-dispatch", "--max-open", "9"]].concat());
+    let shown = said(&[
+        "bot",
+        "send",
+        "builder",
+        &ask("Go on:", task("five", "edit")),
+    ]);
+    assert!(shown.contains("started  five"), "{shown}");
+    ended("five");
+    said(&[
+        "bot",
+        "set",
+        "builder",
+        "--harness",
+        "codex",
+        "--model",
+        "m2",
+    ]);
+    let shown = said(&[
+        "bot",
+        "send",
+        "builder",
+        &ask("Go on:", task("six", "edit")),
+    ]);
+    assert!(shown.contains("suggested  six"), "{shown}");
+
+    // A pause stops what runs for it, and says so for each.
+    said(&["bot", "proposals", "approve", "builder", &id("three")]);
+    let session = || {
+        of("three")["session_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    wait_for("the work", || {
+        let agents = said(&["agents"]);
+        agents
+            .lines()
+            .any(|l| l.starts_with(&session()) && l.contains("running"))
+    });
+    let shown = said(&["bot", "pause", "builder"]);
+    assert!(shown.contains(&format!("stopped {}", session())), "{shown}");
+    let why = refused(
+        home,
+        &["bot", "proposals", "approve", "builder", &id("four")],
+    );
+    assert!(why.contains("paused"), "{why}");
+    assert_eq!(of("four")["runs"], json!([]));
 }

@@ -4566,6 +4566,9 @@ fn mid_stream_failure_reconciles_effects_before_any_continuation() {
     assert_eq!((code, given.len()), (1, 0), "{given:?}");
 }
 
+#[path = "exec/bots.rs"]
+mod bots;
+
 #[path = "exec/budgets.rs"]
 mod budgets;
 

@@ -687,6 +687,8 @@ pub trait ProjectStore {
         id: crate::id::ProjectId,
     ) -> StoreResult<RegisteredProject>;
     async fn project(&self, id: crate::id::ProjectId) -> StoreResult<RegisteredProject>;
+    /// Every project there is, each with its title.
+    async fn projects(&self) -> StoreResult<Vec<(RegisteredProject, String)>>;
     /// Names of the launching-environment variables an Owner lets this project's harnesses
     /// see. Stored in the Space, never read from the repository.
     async fn harness_env(&self, id: crate::id::ProjectId) -> StoreResult<Vec<String>>;
@@ -808,6 +810,9 @@ pub struct SessionResumption {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub session_id: AgentId,
+    /// Set for the conversation of a Bot: what it is addressed by, without the `@`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
     pub title: String,
     pub status: String,
     /// The harness its latest turn ran on.
@@ -824,8 +829,10 @@ pub struct SessionSummary {
 pub struct DelegatedSession {
     pub session_id: AgentId,
     pub physical_session_id: crate::id::PhysicalSessionId,
+    /// The Bot in charge. A Bot is in charge of its own conversation.
     pub coordinator_id: AgentId,
-    pub workspace_id: crate::id::WorkspaceId,
+    /// `None` for a Bot, which works through others and has no files itself.
+    pub workspace_id: Option<crate::id::WorkspaceId>,
     /// `false` when the key replays an earlier delegation, whose turn is never run again.
     pub fresh: bool,
     /// The Session's current status.
@@ -1117,6 +1124,8 @@ pub trait SessionStore {
     ) -> StoreResult<Option<bool>>;
     /// Delegated Sessions, most recently active first.
     async fn list_sessions(&self) -> StoreResult<Vec<SessionSummary>>;
+    /// The Bots, each as the one conversation it is.
+    async fn conversations(&self) -> StoreResult<Vec<SessionSummary>>;
 
     /// Record facts about work a turn left running, after that turn was settled.
     async fn append_late(
@@ -1140,6 +1149,8 @@ pub struct QueueInput {
     pub steer: bool,
     /// The turn the sender was looking at. Any other one refuses the input.
     pub turn: Option<PhysicalSessionId>,
+    /// A person sent it from a screen just now. Only the machine's own user can say so.
+    pub attended: bool,
 }
 
 /// How far guidance for a running turn is known to have come.
@@ -1833,6 +1844,10 @@ pub struct WorkItemView {
     /// Newest first.
     pub runs: Vec<RunView>,
     pub budget: Option<BudgetView>,
+    /// The Bot in charge.
+    pub bot_id: Option<AgentId>,
+    /// The Bot suggested it.
+    pub proposed: bool,
 }
 
 /// Tasks, and the runs that carry them out one at a time in the Task's own Session.
@@ -2078,6 +2093,125 @@ pub trait NativeStore {
     /// The main conversation since the last reset, without inputs that were taken back or that
     /// nobody saw the end of. Sealed history is read too.
     async fn conversation(&self, session: AgentId) -> StoreResult<Conversation>;
+}
+
+/// A new specialist Bot. It is the same Bot wherever it is created from.
+#[derive(Clone, Debug, Serialize)]
+pub struct BotDraft {
+    #[serde(skip)]
+    pub idempotency_key: String,
+    /// What it is addressed by, as `@slug`.
+    pub slug: String,
+    pub title: String,
+    /// What it answers and does. It turns down everything else.
+    pub specialty: String,
+    /// The only projects it may propose work in. None means it only answers.
+    pub projects: Vec<crate::id::ProjectId>,
+    pub choice: Option<Choice>,
+}
+
+/// What an Owner changes about a Bot.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotChange {
+    /// What its next turns, and the work it delegates, run on. Ends what it may start by itself.
+    Choose(Choice),
+    Projects {
+        bind: Vec<crate::id::ProjectId>,
+        unbind: Vec<crate::id::ProjectId>,
+    },
+    /// It may start single Tasks of this project without asking, on the model it has now.
+    AllowDispatch {
+        project_id: crate::id::ProjectId,
+        max_open: u32,
+        days: u32,
+    },
+    ProposeFirst {
+        project_id: crate::id::ProjectId,
+    },
+    Pause,
+    Resume,
+}
+
+/// What a Bot may start in a project without asking.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DispatchGrant {
+    pub id: String,
+    pub project_id: crate::id::ProjectId,
+    pub model: String,
+    pub max_open: u32,
+    pub expires_at: String,
+    /// Why it no longer holds, if it does not.
+    pub revoked_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BotView {
+    pub id: AgentId,
+    pub slug: String,
+    pub title: String,
+    pub role: crate::schema::BotRole,
+    pub specialty: Option<String>,
+    pub status: String,
+    pub paused_at: Option<String>,
+    pub projects: Vec<crate::id::ProjectId>,
+    pub choice: Option<Choice>,
+    pub dispatch: Vec<DispatchGrant>,
+    /// Tasks it proposed that wait for an answer.
+    pub proposals: Vec<crate::id::WorkItemId>,
+}
+
+/// A Task that a Bot suggests during its turn.
+#[derive(Clone, Debug, Serialize)]
+pub struct Proposal {
+    pub project_id: crate::id::ProjectId,
+    pub title: String,
+    pub objective: Option<String>,
+    pub done_when: Option<String>,
+}
+
+/// What the host decided about the proposals of a turn that ended.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Proposed {
+    /// Approved by the rules alone. A run may start.
+    pub ready: Option<crate::id::WorkItemId>,
+    pub waiting: Vec<crate::id::WorkItemId>,
+}
+
+/// Bots: who they are, where they may work, and what they suggest.
+pub trait BotStore {
+    async fn create_bot(&self, caller: &StoreCaller, draft: &BotDraft) -> StoreResult<BotView>;
+    /// Every Bot, or only the one with this ID or slug.
+    async fn bots(&self, only: Option<&str>) -> StoreResult<Vec<BotView>>;
+    async fn change_bot(
+        &self,
+        caller: &StoreCaller,
+        key: &str,
+        bot: AgentId,
+        change: &BotChange,
+    ) -> StoreResult<BotView>;
+    /// Sessions of the Bot and its own conversation that still take a turn.
+    async fn at_work_for(&self, bot: AgentId) -> StoreResult<Vec<AgentId>>;
+    /// Keep a suggestion of the Bot's running turn as a draft. The same key gives the same one.
+    async fn propose(
+        &self,
+        turn: PhysicalSessionId,
+        key: &str,
+        proposal: &Proposal,
+    ) -> StoreResult<crate::id::WorkItemId>;
+    /// All that people said in a Bot's turn.
+    async fn said_in(&self, turn: PhysicalSessionId) -> StoreResult<Vec<String>>;
+    /// Decide what a Bot's turn that ended may start without asking. `named` are the projects
+    /// that the person's own words named. The model has no say in it.
+    async fn settle_proposals(
+        &self,
+        turn: PhysicalSessionId,
+        named: Vec<crate::id::ProjectId>,
+    ) -> StoreResult<Proposed>;
+    /// The last words of the last ended run of each Task the Bot is in charge of, by the run's
+    /// own vendor session. What came before a reset, or was purged, is not among them.
+    async fn reports(&self, bot: AgentId)
+    -> StoreResult<std::collections::HashMap<String, String>>;
 }
 
 /// Snapshots of a workspace's code, one numbered series per workspace and agent.

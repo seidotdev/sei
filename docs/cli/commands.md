@@ -245,6 +245,24 @@ A rollback is refused while any session's turn is running in the same checkout, 
 | `sei mcp pins` | Inspect pinned MCP tool hashes and quarantined drift |
 | `sei mcp trust <server>` | Review and approve pinned MCP tool definitions after a change |
 
+## Bots
+
+A Bot answers you and suggests work. It has no files, no shell and no network, and does none of the work itself: each Task that it starts runs in a Session of its own, in a new [sandbox](#sandboxes) with a copy of the project. That needs a [model credential that Sei keeps](#credentials-that-sei-keeps); without one the Task is not started, and Sei never runs it outside of a sandbox instead. Every Space has `@sei`, which works in all projects, and one coordinator for each project. Choose what they run on once, such as `sei bot set @sei --harness codex`, before you talk to them. The Bots you create work only in the projects that you name.
+
+Most of what a Bot suggests waits for you as a draft. It starts at once only if you asked for it yourself at a terminal, it is the one single Task that came of your message, and it is in the project that your message names by ID, name, folder or address, or in the only project the Bot has. Sei checks this itself, after the Bot's turn; what the model says about it does not count. From a script, a pipe or a paired device, everything waits for you, except what `sei bot policy` allows.
+
+| Command | Description |
+|---|---|
+| `sei bot create <name> --specialty "<text>" [--projects <id>,<id>] [--title <text>] [--harness codex\|claude] [--model <model>]` | Create a Bot that answers and suggests only what belongs to its specialty. There is one Bot of each name in a Space, whichever project you create it for. Without a project it only answers |
+| `sei bot list [--json]`, `sei bot status <bot> [--json]` | Show Bots with their projects; or one of them, with what it may start by itself there and the suggestions that wait for you |
+| `sei bot send <bot> "<message>"` | Say something to a Bot and wait for its answer. Then each Task that came of it is listed as `started` or `suggested`, with its project, what it runs on and how to take it back. Messages wait in line, and [`sei session queue`](#talking-to-a-running-session) works for Bots too |
+| `sei bot set <bot> [--harness <name>] [--model <model>] [--bind <project-id>] [--unbind <project-id>]` | Change what a Bot and its new Tasks run on, or where it may work. A change of model ends everything it may start by itself, and taking a project away ends that for this project. Tasks there start nothing new, and what runs goes on |
+| `sei bot proposals list\|approve\|withdraw <bot> [<task-id>]` | List what waits for you, start one, or turn it down. What you turned down once is never started by the Bot itself later |
+| `sei bot policy get <bot>`, `sei bot policy set <bot> --project <project-id> --allow-dispatch [--max-open <N>] [--days <N>]` | Show or set what a Bot may start without asking: single Tasks of one project, on the model it has now, while no more than `--max-open` of them are open, 1 at first, for 30 days unless you say otherwise. `--propose-first` ends it |
+| `sei bot pause <bot>`, `sei bot resume <bot>` | Stop a Bot and the Tasks that run for it. Each is listed as stopped or unconfirmed, and the command exits `1` if one is unconfirmed. Nothing starts for it until you resume it. Its Tasks stay, and `sei tasks run` goes on with one |
+
+Only you can create a Bot, change it, resume it or answer its suggestions: an agent that runs one of these commands is refused.
+
 ## Goals and dependencies
 
 | Command | Description |

@@ -1,5 +1,6 @@
-//! The tools Sei itself answers: a model looks up what its Session said and did before. A
-//! driver offers them to its vendor. The daemon alone decides what may be read, and how much.
+//! The tools Sei itself answers: a model looks up what its Session said and did before, and a
+//! Bot sees its board and suggests Tasks. A driver offers them to its vendor. The daemon alone
+//! decides what may be read, how much, and what comes of a suggestion.
 use super::{Approvals, Out};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -13,14 +14,15 @@ pub struct Tool {
     pub schema: Value,
 }
 
-pub fn tools() -> [Tool; 2] {
+/// `delegates` adds what a Bot works with, which has no files and no shell.
+pub fn tools(delegates: bool) -> Vec<Tool> {
     let schema = |properties: Value, required: &[&str]| {
         json!({ "type": "object", "properties": properties, "required": required,
             "additionalProperties": false })
     };
     let text = |about: &str| json!({ "type": "string", "description": about });
     let number = |about: &str| json!({ "type": "integer", "description": about });
-    [
+    let mut tools = vec![
         Tool {
             name: "sei_diary_read",
             description: "Read earlier parts of this conversation that you were not given, \
@@ -52,16 +54,52 @@ pub fn tools() -> [Tool; 2] {
                 &["event_id"],
             ),
         },
-    ]
+    ];
+    if delegates {
+        tools.extend([
+            Tool {
+                name: "sei_board",
+                description: "The projects you may suggest work in, and the Tasks you are in \
+                    charge of: their state, why one waits, and what its last run reported.",
+                schema: schema(json!({}), &[]),
+            },
+            Tool {
+                name: "sei_propose_task",
+                description: "Suggest one Task for another agent to carry out in a project. You \
+                    cannot do the work yourself. Sei decides after your turn whether it starts or \
+                    waits for the user, so never say that it has started. Suggest several only \
+                    when the user wants separate pieces of work.",
+                schema: schema(
+                    json!({
+                        "project": text("The project's ID, its exact name, or its Git URL"),
+                        "title": text("What is to be done, in one line"),
+                        "objective": text("All that the agent needs to know. It sees nothing of \
+                            this conversation"),
+                        "done_when": text("How to tell that it is done"),
+                    }),
+                    &["project", "title", "objective"],
+                ),
+            },
+        ]);
+    }
+    tools
+}
+
+fn own_name(name: &str) -> &str {
+    name.strip_prefix("mcp__")
+        .and_then(|name| name.strip_prefix(SERVER)?.strip_prefix("__"))
+        .unwrap_or(name)
 }
 
 /// Whether a vendor's name for a tool means one of these.
 pub fn ours(name: &str) -> bool {
-    let name = name
-        .strip_prefix("mcp__")
-        .and_then(|name| name.strip_prefix(SERVER)?.strip_prefix("__"))
-        .unwrap_or(name);
-    tools().iter().any(|tool| tool.name == name)
+    let name = own_name(name);
+    tools(true).iter().any(|tool| tool.name == name)
+}
+
+/// Whether what the tool returns is a copy of history.
+pub fn quotes_history(name: &str) -> bool {
+    own_name(name).starts_with("sei_diary_")
 }
 
 impl Approvals {

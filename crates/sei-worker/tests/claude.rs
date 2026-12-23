@@ -22,6 +22,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, tokio::sync::mpsc::UnboundedRece
     .map(|(k, v)| (OsString::from(k), OsString::from(v)));
     fs::create_dir_all(dir.join("work")).unwrap();
     let spec = TurnSpec {
+        delegates: false,
         engine: Engine::Claude,
         instructions: Some("Answer in English.".into()),
         last_turn_id: None,

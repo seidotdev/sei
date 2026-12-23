@@ -32,6 +32,7 @@ fn spec(dir: &Path, like: &str, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         access: Access::Write,
     }];
     let spec = TurnSpec {
+        delegates: false,
         engine: Engine::OpenCode,
         program: fixture(),
         cwd: work,
@@ -185,6 +186,30 @@ async fn acp_capability_probe_degrades_gracefully_without_guessing_quota_or_cost
     assert_eq!(outcome.not_sent, Some(NotSent::ThreadGone));
     let log = log(dir.path());
     assert!(!log.contains("session/"), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_costs_what_the_session_cost_more_and_only_if_both_are_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let spent = |outcome: TurnOutcome| outcome.usage.and_then(|usage| usage.cost_microusd);
+    let mut runtime = None;
+    for (so_far, cost) in [
+        ("0.25", Some(250_000)),
+        ("0.4", Some(150_000)),
+        ("0.4", None),
+    ] {
+        let prompt = format!("fake:cost {so_far}");
+        let (outcome, _) = turn(&mut runtime, dir.path(), "resume", &prompt).await;
+        assert_eq!(spent(outcome), cost, "{so_far}");
+    }
+    runtime.take().unwrap().stop().await;
+    // What the session had cost when another process went on with it, nobody said.
+    let (mut spec, _outs) = spec(dir.path(), "resume", "fake:cost 0.5");
+    spec.resume_thread_id = Some("ses-1".into());
+    let outcome = run_turn(&mut runtime, spec, pending()).await.unwrap();
+    assert_eq!(outcome.end, TurnEnd::Completed);
+    assert_eq!(spent(outcome), None);
+    runtime.unwrap().stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

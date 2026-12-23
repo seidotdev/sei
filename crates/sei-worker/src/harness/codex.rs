@@ -44,7 +44,7 @@ pub fn arguments(spec: &TurnSpec) -> super::Program {
 
 /// Offer our own tools with `thread/start`, whose pinned schema has no field for them. Codex
 /// keeps them with the thread, so a resume needs nothing. Everything else passes unchanged.
-async fn offer(client: DuplexStream, mut codex: ChildStdin) -> io::Result<()> {
+async fn offer(client: DuplexStream, mut codex: ChildStdin, delegates: bool) -> io::Result<()> {
     let mut client = BufReader::new(client);
     let mut line = Vec::new();
     loop {
@@ -55,11 +55,14 @@ async fn offer(client: DuplexStream, mut codex: ChildStdin) -> io::Result<()> {
         let frame = serde_json::from_slice::<Value>(&line).ok();
         let start = frame.filter(|frame| frame["method"] == "thread/start");
         if let Some(mut frame) = start {
-            let tools = diary::tools().map(|tool| {
+            let tools = diary::tools(delegates).into_iter().map(|tool| {
                 json!({ "type": "function", "name": tool.name,
                     "description": tool.description, "inputSchema": tool.schema })
             });
-            frame["params"]["dynamicTools"] = json!(tools);
+            frame["params"]["dynamicTools"] = tools.collect();
+            if delegates {
+                frame["params"]["environments"] = json!([]);
+            }
             codex.write_all(format!("{frame}\n").as_bytes()).await?;
             break;
         }
@@ -80,6 +83,8 @@ pub struct Session {
     /// The last of it about the account's limits.
     limits: Value,
     asked: Asked,
+    /// The turns get no environment, so neither files nor a shell.
+    delegates: bool,
 }
 
 /// How often Codex asked the model in this turn. It says so only once an answer and its tools
@@ -91,6 +96,26 @@ struct Asked {
     tokens: Option<u64>,
     /// The answer called a tool, so the model is asked again as soon as it is reported.
     called: bool,
+}
+
+/// The settings that leave a thread without an environment no tools but ours. What is left of
+/// Codex's own then has nothing it could read or change.
+fn no_tools(config: &Value) -> Value {
+    let servers = config["mcp_servers"].as_object().into_iter().flatten();
+    let off = servers.map(|(name, _)| (name.clone(), json!({ "enabled": false })));
+    let features = [
+        "apps",
+        "goals",
+        "image_generation",
+        "multi_agent",
+        "plugins",
+    ];
+    json!({
+        "web_search": "disabled",
+        "mcp_servers": off.collect::<serde_json::Map<_, _>>(),
+        "features": features.map(|name| (name.to_owned(), json!(false)))
+            .into_iter().collect::<serde_json::Map<_, _>>(),
+    })
 }
 
 /// A reply as JSON, also when it drifted from the pinned schema.
@@ -139,7 +164,7 @@ impl Session {
             version: env!("CARGO_PKG_VERSION").into(),
         };
         let (client, passed_on) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(offer(passed_on, parts.stdin));
+        tokio::spawn(offer(passed_on, parts.stdin, spec.delegates));
         let parts = ChildParts {
             stdin: client,
             stdout: parts.stdout,
@@ -158,11 +183,12 @@ impl Session {
             .map_err(unavailable)?;
         // In Sei's sandbox nothing is left to ask for, and another one does not start in it.
         let (asks, sandbox) = match spec.isolated() {
+            _ if spec.delegates => ("never", "read-only"),
             true => ("never", "danger-full-access"),
             false => ("on-request", "workspace-write"),
         };
         let mut settings = json!({ "cwd": spec.cwd, "approvalPolicy": asks, "sandbox": sandbox });
-        if let Some(extra) = &spec.instructions {
+        if spec.instructions.is_some() || spec.delegates {
             // This setting replaces the user's own, so theirs goes first. When theirs cannot be
             // read, the turn does not run without them.
             let config = connection
@@ -172,11 +198,17 @@ impl Session {
                 )
                 .await
                 .map_err(unavailable)?;
-            let own = config["config"]["developer_instructions"].as_str();
-            settings["developerInstructions"] = match own.filter(|own| !own.trim().is_empty()) {
-                Some(own) => json!(format!("{own}\n\n{extra}")),
-                None => json!(extra),
-            };
+            let config = &config["config"];
+            if let Some(extra) = &spec.instructions {
+                let own = config["developer_instructions"].as_str();
+                settings["developerInstructions"] = match own.filter(|own| !own.trim().is_empty()) {
+                    Some(own) => json!(format!("{own}\n\n{extra}")),
+                    None => json!(extra),
+                };
+            }
+            if spec.delegates {
+                settings["config"] = no_tools(config);
+            }
         }
         if let Some(model) = &spec.model {
             settings["model"] = json!(model);
@@ -199,6 +231,7 @@ impl Session {
                     account,
                     limits: Value::Null,
                     asked: Asked::default(),
+                    delegates: spec.delegates,
                 },
                 opened,
             ));
@@ -245,6 +278,7 @@ impl Session {
                 account,
                 limits: Value::Null,
                 asked: Asked::default(),
+                delegates: spec.delegates,
             },
             opened,
         ))
@@ -285,14 +319,16 @@ impl Session {
         self.before = None;
         self.notices();
         self.asked = Asked::default();
+        let mut params = json!({ "threadId": self.thread.thread_id(),
+            "input": [{ "type": "text", "text": prompt }] });
+        if self.delegates {
+            // Every time, because a resumed thread gets its environment back.
+            params["environments"] = json!([]);
+        }
         // Raw, so a reply that drifted from the pinned schema still yields the turn ID.
         let started = self
             .connection
-            .raw_request(
-                "turn/start",
-                Some(json!({ "threadId": self.thread.thread_id(),
-                    "input": [{ "type": "text", "text": prompt }] })),
-            )
+            .raw_request("turn/start", Some(params))
             .await
             .map_err(|e| match e {
                 ClientError::RpcRefusal { message, .. } => {

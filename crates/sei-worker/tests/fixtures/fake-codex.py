@@ -12,7 +12,7 @@ without a reply), compact (compact in the middle of a turn), hold (finish once
 $FAKE_TURNS_LOG.go exists), tool (run a command until $FAKE_TURNS_LOG.go exists, and only then
 read what turn/steer added), refuse (the same, but refuse turn/steer), mute (the same, but never
 answer turn/steer), diary (call the host tool that the prompt names after `fake:diary`, with the
-JSON arguments behind it), full (the first thread's context is full, a later one edits), error (fail with
+JSON arguments behind it, or once with each of a JSON list of them), full (the first thread's context is full, a later one edits), error (fail with
 the JSON error behind it), acted and open (the same, after a command that finished or one that did
 not), used (report the JSON token counts behind it), calls and uncounted (ask the model as often as
 $FAKE_TURNS_LOG.calls says, each answer but the last with three commands, one after the other;
@@ -34,6 +34,10 @@ if sys.argv[1:2] == ["fork"]:
 
 mode = os.environ.get("FAKE_CODEX", "edit")
 cwd = os.getcwd()
+# A Bot is given none of a project's variables.
+a_bot = os.path.basename(os.path.dirname(cwd)) == "bots"
+if a_bot:
+    os.environ.setdefault("FAKE_TURNS_LOG", os.path.join(cwd, "turns.log"))
 thread = "t1"
 
 def send(message):
@@ -243,26 +247,38 @@ def compact():
     item({"type": "agentMessage", "id": "m2", "text": "after the summary"})
     finish("completed")
 
-calls = 0
+calls, asks = 0, []
 def diary(prompt):
-    global calls
-    calls += 1  # A request ID is never used twice on a connection.
     # Codex keeps the tools a thread was started with.
     name, arguments = prompt.rsplit("fake:diary ", 1)[1].split(" ", 1)
     if name not in state("tools").split():
         return finish("failed")
-    call = {"type": "dynamicToolCall", "id": "d1", "tool": name, "arguments": json.loads(arguments), "status": "inProgress"}
+    given = json.loads(arguments)
+    asks[:] = [(name, one) for one in (given if isinstance(given, list) else [given])]
+    ask_host()
+
+def ask_host():
+    global calls
+    calls += 1  # A request ID is never used twice on a connection.
+    ident, (name, arguments) = "d%d" % calls, asks[0]
+    call = {"type": "dynamicToolCall", "id": ident, "tool": name, "arguments": arguments, "status": "inProgress"}
     send({"method": "item/started", "params": {"threadId": thread, "turnId": "u1", "item": call}})
-    send({"id": "d%d" % calls, "method": "item/tool/call", "params": {"threadId": thread, "turnId": "u1",
-          "callId": "d1", "tool": name, "arguments": json.loads(arguments)}})
+    send({"id": ident, "method": "item/tool/call", "params": {"threadId": thread, "turnId": "u1",
+          "callId": ident, "tool": name, "arguments": arguments}})
 
 def told(result):
     # The model's side of it, for the test to look at.
     with open(os.environ["FAKE_TURNS_LOG"] + ".diary", "w") as f:
         json.dump(result, f)
-    call = {"type": "dynamicToolCall", "id": "d1", "tool": "sei_diary_read", "arguments": {},
+    name, arguments = asks.pop(0)
+    call = {"type": "dynamicToolCall", "id": "d%d" % calls, "tool": name, "arguments": arguments,
             "contentItems": result["contentItems"], "success": result["success"], "status": "completed"}
     send({"method": "item/completed", "params": {"threadId": thread, "turnId": "u1", "item": call}})
+    if asks:
+        return ask_host()
+    if a_bot:
+        send({"method": "item/completed", "params": {"threadId": thread, "turnId": "u1",
+              "item": {"type": "agentMessage", "id": "m1", "text": "Noted."}}})
     finish("completed")
 
 def leave():
@@ -367,6 +383,8 @@ for line in sys.stdin:
     elif method == "turn/start":
         # A prompt of `fake:<mode>` picks this turn's behavior, for a daemon already running.
         prompt = (message.get("params", {}).get("input") or [{}])[0].get("text", "")
+        if a_bot and message["params"].get("environments") != []:
+            sys.exit("a Bot's turn could reach files")
         sent("prompt:" + prompt)
         if "fake:" in prompt:
             mode = prompt.rsplit("fake:", 1)[1].split()[0]

@@ -21,7 +21,7 @@ pub(super) fn new_id<T: std::str::FromStr>(prefix: &str) -> T {
         .unwrap_or_else(|_| unreachable!("a fresh ULID always parses"))
 }
 
-fn root_segment(tx: &Transaction<'_>) -> Result<i64> {
+pub(super) fn root_segment(tx: &Transaction<'_>) -> Result<i64> {
     let segment: i64 = tx.query_row(
         &format!("INSERT INTO segments(segment_uuid,created_at) VALUES(lower(hex(randomblob(16))),{NOW}) RETURNING segment_id"),
         [],
@@ -445,6 +445,20 @@ impl ProjectStore for StorePool {
         })
         .await
         .map_err(Into::into)
+    }
+
+    async fn projects(&self) -> StoreResult<Vec<(RegisteredProject, String)>> {
+        self.reading(|db| {
+            let mut query =
+                db.prepare("SELECT id,title FROM projects WHERE deleted_at IS NULL ORDER BY id")?;
+            let rows = query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
+            rows.map(|row| {
+                let (id, title) = row?;
+                Ok((load(db, &id)?, title))
+            })
+            .collect()
+        })
+        .await
     }
 
     async fn harness_env(&self, id: ProjectId) -> StoreResult<Vec<String>> {

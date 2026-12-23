@@ -172,7 +172,7 @@ pub(super) async fn import(
         .unwrap_or_else(|| format!("Imported from {}", from.name()));
     let workspace = match existing {
         Some(workspace) => workspace,
-        None => own_checkout(shared, project, &title, &key).await?,
+        None => own_checkout(shared, project, false, &title, &key).await?,
     };
     let new = SessionImport {
         idempotency_key: key,

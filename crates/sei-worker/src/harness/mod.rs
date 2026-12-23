@@ -249,6 +249,8 @@ pub struct TurnSpec {
     pub program: PathBuf,
     /// The workspace the turn works in; the harness may write only inside it.
     pub cwd: PathBuf,
+    /// A Bot's turn: it gets Sei's tools only, no files and no shell.
+    pub delegates: bool,
     pub prompt: String,
     /// Added to the vendor's and the user's own instructions, never in place of them.
     pub instructions: Option<String>,
@@ -456,6 +458,10 @@ impl Runtime {
     /// Start the vendor and open its thread. Nothing of the process is left when this fails.
     async fn start(spec: &TurnSpec) -> Result<Self, (NotSent, io::Error)> {
         let approvals = Arc::new(Approvals::new(spec.policy.clone(), spec.cwd.clone()));
+        if spec.delegates && !matches!(spec.engine, Engine::Codex | Engine::Claude) {
+            let why = "a Bot runs on codex or claude, whose own tools can be turned off";
+            return Err(unavailable(io::Error::other(why)));
+        }
         if let Some(sandbox) = Sandbox::of(&spec.cwd).map_err(unavailable)? {
             if let Some(why) = spec.kept_out() {
                 return Err(unavailable(io::Error::other(why)));

@@ -77,6 +77,16 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> io::Result<super::Program> {
     .map(String::from)
     .into();
     args.extend(spec.model.iter().map(|model| format!("--model={model}")));
+    if spec.delegates {
+        // No tool is left but Sei's own.
+        let only_ours = [
+            "--tools=",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--no-chrome",
+        ];
+        args.extend(only_ours.map(String::from));
+    }
     let env = [
         ("CLAUDE_CODE_ENTRYPOINT", "sdk-ts"),
         ("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1"),
@@ -227,7 +237,7 @@ impl Session {
         if let Some(extra) = &spec.instructions {
             prompt = prompt.with_append(extra);
         }
-        let tools = diary::tools().map(|tool| {
+        let tools = diary::tools(spec.delegates).into_iter().map(|tool| {
             let approvals = approvals.clone();
             async_tool(tool.name, tool.description, tool.schema, move |input| {
                 let answer = approvals.look_up(tool.name, input, None);
@@ -242,7 +252,7 @@ impl Session {
         let options = ClaudeAgentOptions::builder()
             .sdk_mcp_server(
                 diary::SERVER,
-                create_sdk_mcp_server(diary::SERVER, tools.into()),
+                create_sdk_mcp_server(diary::SERVER, tools.collect()),
             )
             .system_prompt_preset(prompt)
             // A prompt is text: it never runs as a slash command.

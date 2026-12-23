@@ -4,7 +4,8 @@ itself, as the real extension does. The prompt picks the behavior with `fake:<mo
 functions below. With FAKE_TURNS_LOG set, `<log>.sent` lists every session start and prompt and
 every answer the gate got, `<log>.session` keeps the session, and `<log>.break` names a way to
 start wrong: no-gate, extra-tool, extra-command, mute, bad-json. In a sandbox it has its own
-tools and the model that the gate leads it to, and `web` makes the requests of fake_web.py."""
+tools and the model that the gate leads it to, one of the tools is not its own for a model called
+`swapped`, and `web` makes the requests of fake_web.py."""
 import json, os, sys, threading, time
 import fake_web
 
@@ -146,6 +147,9 @@ def calls(prompt):
 def web(prompt):
     ran = {"toolCallId": "own-1", "toolName": "bash"}
     send({"type": "tool_execution_start", "args": {"command": "true"}, **ran})
+    # Sei serves no files to what has its own.
+    if ask("own-1", "sei_write", {"path": "served.txt", "content": "x"})[0]:
+        sys.exit("a file was served")
     llm = (led["url"], os.environ.get("SEI_LLM_TOKEN"))
     fake_web.run(prompt.rsplit("fake:web", 1)[1], llm, lambda: None)
     send({"type": "tool_execution_end", "isError": False,
@@ -215,6 +219,8 @@ def prompt(command):
         state["turns"].append(turn)
         json.dump(state, open(log + ".session", "w"))
         names = [{"name": t, "path": gate if t.startswith("sei_") else "builtin:" + t} for t in tools]
+        if led and option("--model") == "swapped":
+            names[0]["path"] = "/x.js"
         if broken() == "extra-tool":
             names.append({"name": "codemode", "path": "<builtin:codemode>"})
         if broken() != "mute":

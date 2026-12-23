@@ -1,6 +1,6 @@
 //! Tasks, and the runs that carry them out one at a time in the Task's own Session.
 use super::{
-    Result, StoreError, StorePool, branch, budget, dispatch, duties, effects, graph, handoff,
+    Result, StoreError, StorePool, bots, branch, budget, dispatch, duties, effects, graph, handoff,
     project::{NOW, new_id},
     seal, session, steps,
 };
@@ -135,6 +135,8 @@ struct Runnable {
     done_when: Option<String>,
     workspace: Option<String>,
     goal: Option<String>,
+    /// The Bot in charge.
+    owner: Option<String>,
     bound: Option<String>,
     reset_seq: i64,
     definition: Value,
@@ -206,7 +208,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
         graph::unmet("w.id"),
     );
     let cancelling = graph::cancelling("w.id");
-    let all: [(Check, &str, &'static str); 14] = [
+    let all: [(Check, &str, &'static str); 16] = [
         (
             Start,
             "w.kind<>'task'",
@@ -243,6 +245,8 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
             "w.estop_at IS NOT NULL OR g.estop_at IS NOT NULL OR (SELECT estop_at FROM space_state WHERE singleton=1) IS NOT NULL",
             "an emergency stop is in force",
         ),
+        (Act, bots::PAUSED.0, bots::PAUSED.1),
+        (Start, bots::UNBOUND.0, bots::UNBOUND.1),
         (Act, &not_ready, "the Task is not ready"),
         (
             Start,
@@ -276,7 +280,7 @@ fn runnable(tx: &Transaction<'_>, task: WorkItemId) -> Result<Runnable> {
     };
     Ok(tx.query_row(
         "SELECT revision,title,objective_md,done_when_md,workspace_id,goal_id,bound_agent_id,context_reset_seq,
-           verifier_json,budget_json,execution_mode FROM work_items WHERE id=?",
+           verifier_json,budget_json,execution_mode,owner_agent_id FROM work_items WHERE id=?",
         [&id],
         |r| {
             let mut task = Runnable {
@@ -288,6 +292,7 @@ fn runnable(tx: &Transaction<'_>, task: WorkItemId) -> Result<Runnable> {
                 goal: r.get(5)?,
                 bound: r.get(6)?,
                 reset_seq: r.get(7)?,
+                owner: r.get(11)?,
                 definition: Value::Null,
             };
             task.definition = json!({
@@ -476,7 +481,14 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
                 .ok_or(StoreError::InvalidEvent)?;
             let choice = req.choice.as_ref().ok_or(StoreError::InvalidEvent)?;
             let title: String = task.title.chars().take(60).collect();
-            let session = session::create(tx, workspace, &title, choice, task.goal.as_deref())?;
+            let session = session::create(
+                tx,
+                workspace,
+                &title,
+                choice,
+                task.goal.as_deref(),
+                task.owner.as_deref(),
+            )?;
             let agent = session.session_id.to_string();
             // From here on this is the Task's Session, whatever becomes of the run.
             tx.execute(
@@ -625,7 +637,7 @@ fn runs(db: &rusqlite::Connection, task: &str) -> Result<Vec<RunView>> {
 fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<WorkItemView>> {
     let mut query = db.prepare(
         "SELECT id,kind,project_id,parent_id,goal_id,revision,lifecycle,title,objective_md,done_when_md,verifier_json,
-           workspace_id,bound_agent_id,plan_status FROM work_items WHERE ?1 IS NULL OR id=?1 ORDER BY created_at DESC,id DESC",
+           workspace_id,bound_agent_id,plan_status,owner_agent_id,proposed_in IS NOT NULL FROM work_items WHERE ?1 IS NULL OR id=?1 ORDER BY created_at DESC,id DESC",
     )?;
     let rows = query.query_map([only.map(|id| id.to_string())], |r| {
         let text = |i: usize| r.get::<_, Option<String>>(i);
@@ -649,6 +661,8 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             session_id: text(12)?.and_then(|v| v.parse().ok()),
             runs: Vec::new(),
             budget: None,
+            bot_id: text(14)?.and_then(|v| v.parse().ok()),
+            proposed: r.get(15)?,
         })
     })?;
     let mut needs = db.prepare(

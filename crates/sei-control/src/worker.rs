@@ -62,7 +62,8 @@ impl Post {
 struct Record {
     pid: u32,
     session: DelegatedSession,
-    project: ProjectId,
+    /// `None` for a Bot.
+    project: Option<ProjectId>,
     env: Vec<String>,
     harness: String,
     thread: Option<String>,
@@ -274,7 +275,7 @@ impl Link {
 pub(crate) struct Runtime {
     /// The last turn it was given.
     pub session: DelegatedSession,
-    pub project: ProjectId,
+    pub project: Option<ProjectId>,
     /// The approved variables it was started with.
     pub env: Vec<String>,
     /// The harness it runs, and the vendor thread that is open in it.
@@ -441,7 +442,7 @@ impl Runtime {
     /// removed with it. Without a daemon it goes on for `window`.
     pub(crate) fn start(
         session: &DelegatedSession,
-        project: ProjectId,
+        project: Option<ProjectId>,
         harness: String,
         env: Vec<String>,
         values: Vec<(std::ffi::OsString, std::ffi::OsString)>,
@@ -717,6 +718,8 @@ pub(crate) struct TurnHost<'a> {
     zone: &'a str,
     /// What turns that no plan pays for may cost in a day.
     pub daily: Option<sei_types::policy::SpendingLimit>,
+    /// Set for a Bot's turn, which may suggest Tasks. What it writes is stored without secrets.
+    pub bot: Option<Arc<sei_worker::stream::Redactor>>,
 }
 
 fn invalid(message: &str) -> SeiError {
@@ -751,6 +754,7 @@ impl<'a> TurnHost<'a> {
             leaving,
             zone,
             daily: None,
+            bot: None,
         }
     }
 
@@ -785,12 +789,13 @@ impl<'a> TurnHost<'a> {
                 Ok(json!({}))
             }
             "worker.candidate" => {
-                let checkpoints = self
+                let (checkpoints, workspace) = self
                     .checkpoints
+                    .zip(self.session.workspace_id)
                     .ok_or_else(|| invalid("this turn has no check"))?;
                 let captured = checkpoints
                     .capture(
-                        self.session.workspace_id,
+                        workspace,
                         self.session.session_id,
                         sei_types::schema::CheckpointKind::TurnEnd,
                         params["turn_id"].as_str().map(str::to_owned),
@@ -836,7 +841,13 @@ impl<'a> TurnHost<'a> {
                     Some("sei_diary_event_payload") => {
                         crate::diary::event_payload(self.store, reader, own, asked).await
                     }
-                    _ => Err(invalid("no such tool")),
+                    tool => match &self.bot {
+                        Some(redactor) => {
+                            crate::bots::answer(self.store, self.session, redactor, tool, asked)
+                                .await
+                        }
+                        None => Err(invalid("no such tool")),
+                    },
                 }
             }
             "worker.opened" => {

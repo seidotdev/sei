@@ -56,6 +56,9 @@ struct Activity {
     #[serde(default)]
     model: Option<String>,
     cwd: PathBuf,
+    /// See [`harness::TurnSpec::delegates`].
+    #[serde(default)]
+    delegates: bool,
     prompt: String,
     #[serde(default)]
     resume_thread_id: Option<String>,
@@ -461,7 +464,8 @@ async fn work(
         known.turn.clone_from(&activity.run_marker);
         known.last.retain(|method, _| method == "worker.process");
     }
-    let before = snapshot(&activity.cwd);
+    let delegates = activity.delegates;
+    let before = (!delegates).then(|| snapshot(&activity.cwd));
     let cwd = activity.cwd.clone();
     // The values of the approved variables are the secrets this turn must never show.
     let redactor = Redactor::new(
@@ -485,6 +489,7 @@ async fn work(
             &activity.run_marker,
         ),
         cwd: activity.cwd,
+        delegates,
         prompt: activity.prompt,
         resume_thread_id: activity.resume_thread_id,
         // Nobody answers approvals over this link yet: anything not granted fails closed.
@@ -607,9 +612,12 @@ async fn work(
             runtime.stop().await;
         }
     }
-    match (before, snapshot(&cwd)) {
-        (Ok(before), Ok(after)) => outcome.workspace_changes = Some(changed(&before, &after)),
-        (Err(e), _) | (_, Err(e)) => outcome.workspace_check_error = Some(e.to_string()),
+    match before.map(|before| (before, snapshot(&cwd))) {
+        None => {}
+        Some((Ok(before), Ok(after))) => {
+            outcome.workspace_changes = Some(changed(&before, &after));
+        }
+        Some((Err(e), _) | (_, Err(e))) => outcome.workspace_check_error = Some(e.to_string()),
     }
     let verification = match &activity.verify {
         None => None,

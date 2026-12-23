@@ -267,7 +267,7 @@ impl Capture {
             self.sent();
         }
         // A copy would outlive the entry it was made of when that is erased.
-        let output = match super::diary::ours(&name) {
+        let output = match super::diary::quotes_history(&name) {
             true => "an earlier part of this Session's own history",
             false => done.output,
         };

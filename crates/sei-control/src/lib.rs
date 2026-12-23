@@ -1,4 +1,5 @@
 //! The `sei daemon` control plane.
+mod bots;
 pub mod cancel;
 pub mod checkpoint;
 pub mod daemon;

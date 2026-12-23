@@ -80,7 +80,7 @@ impl Setup {
         let folder = of("TMPDIR").map_or_else(std::env::temp_dir, Path::to_owned);
         let setup = Self(folder.join(format!("pi-{}", uuid::Uuid::new_v4())));
         fs::DirBuilder::new().mode(0o700).create(&setup.0)?;
-        let tools = diary::tools().map(|tool| {
+        let tools = diary::tools(false).into_iter().map(|tool| {
             let made = json!({ "description": tool.description,
                 "properties": tool.schema["properties"], "required": tool.schema["required"] });
             (tool.name.to_owned(), made)

@@ -254,6 +254,9 @@ fn device_scope_enforces_project_and_agent_allowlist() {
     assert_ne!(there(device, &["logs", &title]).0, 0);
     // The whole Space, its machine, and access itself.
     let path = other.to_str().unwrap();
+    let bot = run(dir.path(), &["bot", "status", "@sei", "--json"]).1;
+    let bot: serde_json::Value = serde_json::from_str(&bot).unwrap();
+    let sei = bot["id"].as_str().unwrap();
     for args in [
         &["daemon", "status"][..],
         &["provider", "list"],
@@ -267,6 +270,11 @@ fn device_scope_enforces_project_and_agent_allowlist() {
         &["session", "send", &shown, "go", "--pass-env", "FAKE_CODEX"],
         &["session", "fork", &shown, "--at-seq", "1", "--code"],
         &["session", "export-native", &shown, "--to", "codex"],
+        // A Bot may talk about every project.
+        &["bot", "list"],
+        &["logs", sei],
+        &["session", "send", sei, "go"],
+        &["bot", "pause", "@sei"],
     ] {
         let (code, out, said) = there(device, args);
         assert!(code == 3 && out.is_empty(), "{args:?}: {code} {out} {said}");

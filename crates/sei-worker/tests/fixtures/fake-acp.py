@@ -3,8 +3,8 @@
 behavior with `fake:<mode>`; see `turn` below. `<log>` (FAKE_TURNS_LOG) gets every line it
 receives. FAKE_ACP lists, separated by commas, what it is like: `load`, `resume` and `system` are
 capabilities; `v2`, `auth`, `lost` and `silent` are ways to start wrong. With
-OPENCODE_CONFIG_CONTENT it is OpenCode, which takes another model than one called `unknown`, and
-`web` makes the requests of fake_web.py."""
+OPENCODE_CONFIG_CONTENT it is OpenCode, which takes another model than one called `unknown`, is too
+old for one called `old`, and `web` makes the requests of fake_web.py."""
 import json, os, socket, sys
 import fake_web
 
@@ -99,6 +99,9 @@ def turn(text):
         say("Edited.", "m2")
         update("something_new_in_a_later_version", detail=1)
         update("usage_update", used=10, size=100, cost={"amount": 0.25, "currency": "USD"})
+    elif mode == "cost":
+        spent = float(text.split(" ")[1])
+        update("usage_update", used=10, size=100, cost={"amount": spent, "currency": "USD"})
     elif mode == "command":
         update("tool_call", toolCallId="call-x", title="Run it", kind="execute", status="pending",
                rawInput={"command": "touch ran"})
@@ -164,7 +167,8 @@ while True:
         send(id=asks["id"], result={
             "protocolVersion": 2 if "v2" in like else 1,
             "agentCapabilities": {"loadSession": "load" in like, "sessionCapabilities": can},
-            "agentInfo": {"name": "fake", "version": "1.19.6" if config else "1.2.3"}})
+            "agentInfo": {"name": "fake", "version":
+                          "1.2.3" if not config or config["model"].endswith("/old") else "1.19.6"}})
     elif method == "session/new" and "auth" in like:
         send(id=asks["id"], error={"code": -32000, "message": "Authentication required"})
     elif method in ("session/resume", "session/load") and "lost" in like:

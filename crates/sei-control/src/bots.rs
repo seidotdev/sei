@@ -1,0 +1,232 @@
+//! What a Bot sees and may ask for during its turn, and which projects a text names. The model
+//! only suggests: what comes of a suggestion is decided after the turn, without it.
+use crate::daemon::error;
+use sei_store::{BotStore, ProjectStore, TaskStore, sqlite::StorePool};
+use sei_types::{
+    error::{ErrorCode, SeiError},
+    id::ProjectId,
+    store::{BotView, DelegatedSession, Proposal, RegisteredProject},
+};
+use sei_worker::stream::Redactor;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
+/// Most Tasks one look at the board shows, newest first.
+const MOST_TASKS: usize = 50;
+/// Most text of a run's report on the board, in bytes.
+const REPORT: usize = 2000;
+
+type Project = (RegisteredProject, String);
+
+fn invalid(message: &str) -> SeiError {
+    error(ErrorCode::InvalidParams, message)
+}
+
+/// Answer a tool that only a Bot has, for the turn that runs.
+pub async fn answer(
+    store: &StorePool,
+    session: &DelegatedSession,
+    redactor: &Arc<Redactor>,
+    tool: Option<&str>,
+    asked: &Value,
+) -> Result<Value, SeiError> {
+    let id = session.session_id.to_string();
+    let bot = store.bots(Some(&id)).await?.pop();
+    let bot = bot.ok_or_else(|| invalid("no such tool"))?;
+    let mut projects = store.projects().await?;
+    projects.retain(|(p, _)| bot.projects.contains(&p.project_id));
+    match tool {
+        Some("sei_board") => board(store, &bot, &projects).await,
+        Some("sei_propose_task") => propose(store, session, redactor, &projects, asked).await,
+        _ => Err(invalid("no such tool")),
+    }
+}
+
+async fn board(store: &StorePool, bot: &BotView, projects: &[Project]) -> Result<Value, SeiError> {
+    let mut reports = store.reports(bot.id).await?;
+    let mut tasks = store.work_items(None).await?;
+    tasks.retain(|task| task.bot_id == Some(bot.id));
+    let more = tasks.len() > MOST_TASKS;
+    let tasks = tasks.into_iter().take(MOST_TASKS).map(|task| {
+        let last = task.runs.first();
+        let report = reports.remove(&task.id).map(|mut text| {
+            text.truncate(text.floor_char_boundary(REPORT));
+            text
+        });
+        json!({ "id": task.id, "title": task.title, "project": task.project_id,
+            "state": task.lifecycle, "plan": task.plan_status, "waits_for": task.held_back,
+            "last_run": last.map(|run| json!({ "running": run.outcome.is_none(),
+                "outcome": run.outcome, "ended_at": run.ended_at })),
+            "last_report": report })
+    });
+    Ok(json!({
+        "projects": projects.iter().map(|(p, title)| json!({ "id": p.project_id, "name": title,
+            "source": p.canonical_key })).collect::<Vec<_>>(),
+        "tasks": tasks.collect::<Vec<_>>(), "more": more,
+    }))
+}
+
+async fn propose(
+    store: &StorePool,
+    session: &DelegatedSession,
+    redactor: &Arc<Redactor>,
+    projects: &[Project],
+    asked: &Value,
+) -> Result<Value, SeiError> {
+    // Stored as a prompt is: without the secrets known here.
+    let text = |name: &str| {
+        let clean = |text: &str| redactor.all(text).text.trim().to_owned();
+        let text = asked[name].as_str().map(clean);
+        text.filter(|text| !text.is_empty())
+    };
+    let wanted = asked["project"].as_str().unwrap_or_default().trim();
+    let project = match exactly(wanted, projects).as_slice() {
+        [one] => *one,
+        [] => {
+            return Err(invalid(
+                "no project of yours has that ID, name or URL; `sei_board` lists them",
+            ));
+        }
+        _ => return Err(invalid("several projects have that name; give its ID")),
+    };
+    let proposal = Proposal {
+        project_id: project,
+        title: text("title").ok_or_else(|| invalid("a title is required"))?,
+        objective: Some(text("objective").ok_or_else(|| invalid("an objective is required"))?),
+        done_when: text("done_when"),
+    };
+    // The same suggestion twice in one turn is one: a harness may ask again after a lost answer.
+    let same = serde_json::to_vec(&proposal).map_err(|e| invalid(&e.to_string()))?;
+    let key = data_encoding::HEXLOWER.encode(&Sha256::digest(same));
+    let turn = session.physical_session_id;
+    let id = store.propose(turn, &key, &proposal).await?;
+    Ok(json!({ "work_item_id": id, "state": "suggested",
+        "note": "Nothing has started. Sei decides after this turn, or the user does." }))
+}
+
+/// The projects with exactly this ID, name or address.
+fn exactly(wanted: &str, projects: &[Project]) -> Vec<ProjectId> {
+    let address = crate::project::normalize_remote(wanted);
+    let is = |(p, title): &&Project| {
+        p.project_id.to_string() == wanted
+            || title == wanted
+            || p.root_path == wanted
+            || p.canonical_key == wanted
+            || (!address.is_empty() && p.canonical_key == address)
+    };
+    projects
+        .iter()
+        .filter(is)
+        .map(|(p, _)| p.project_id)
+        .collect()
+}
+
+/// The projects that a person's own words name: by ID, folder, address or name, or by the
+/// address of something in it, such as a pull request.
+pub fn named(text: &str, projects: &[Project]) -> Vec<ProjectId> {
+    let words = || {
+        let around = |c: char| c.is_whitespace() || "<>()[]{}\"'`,;，。；（）「」《》".contains(c);
+        text.split(around)
+            .map(|word| word.trim_end_matches(['.', ':', '!', '?']))
+            .filter(|word| !word.is_empty())
+    };
+    let addresses: Vec<String> = words()
+        .filter(|word| word.contains('/'))
+        .map(crate::project::normalize_remote)
+        .collect();
+    let is = |(p, title): &&Project| {
+        let id = p.project_id.to_string();
+        // Each project in one repository is named by the repository's address.
+        let source = p.canonical_key.split("#subdir:").next().unwrap_or_default();
+        let inside = |address: &String| {
+            (address.strip_prefix(source))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        words().any(|word| word == id || word == p.root_path)
+            || (!source.is_empty() && addresses.iter().any(inside))
+            || says(text, title)
+    };
+    projects
+        .iter()
+        .filter(is)
+        .map(|(p, _)| p.project_id)
+        .collect()
+}
+
+/// Whether the text has this name as a word of its own, not as a part of a longer one or of a
+/// path. Text without spaces between words, such as Chinese, may stand right beside it.
+fn says(text: &str, name: &str) -> bool {
+    let (text, name) = (text.to_lowercase(), name.trim().to_lowercase());
+    if name.is_empty() {
+        return false;
+    }
+    let joins = |c: char| c.is_ascii_alphanumeric() || "_-/@".contains(c);
+    text.match_indices(&name).any(|(at, _)| {
+        let mut after = text[at + name.len()..].chars();
+        let before = text[..at].chars().next_back();
+        let next = after.next();
+        // `site.com` is not `site`, but `site.` ends a sentence.
+        let dotted = |c: Option<char>, then: Option<char>| {
+            c == Some('.') && then.is_some_and(|c| c.is_ascii_alphanumeric())
+        };
+        !before.is_some_and(|c| joins(c) || c == '.')
+            && !next.is_some_and(joins)
+            && !dotted(next, after.next())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bot_project_matching_normalizes_repo_url_and_confirms_on_ambiguity() {
+        let project = |key: &str, root: &str, title: &str| {
+            let project = RegisteredProject {
+                project_id: format!("prj_{}", ulid::Ulid::generate()).parse().unwrap(),
+                coordinator_id: format!("agt_{}", ulid::Ulid::generate()).parse().unwrap(),
+                coordinator_slug: "x".into(),
+                canonical_key: key.into(),
+                root_path: root.into(),
+            };
+            (project, title.to_owned())
+        };
+        let all = [
+            project("github.com/acme/site", "/src/site", "site"),
+            project("github.com/acme/site-api", "/src/api", "site-api"),
+            project(
+                "github.com/acme/mono#subdir:web",
+                "/src/mono/web",
+                "web shop",
+            ),
+            project("github.com/acme/mono#subdir:app", "/src/mono/app", "mobile"),
+        ];
+        let id = |n: usize| all[n].0.project_id;
+        for (text, expected) in [
+            ("Fix the footer in site.", vec![0]),
+            ("SITE: fix the footer", vec![0]),
+            ("把 site里的页脚修好", vec![0]),
+            ("Fix https://github.com/acme/site/pull/7", vec![0]),
+            ("Fix git@github.com:Acme/site.git, please", vec![0]),
+            ("Fix the footer in site-api", vec![1]),
+            ("Look at /src/api", vec![1]),
+            ("Move it from site to site-api", vec![0, 1]),
+            ("Fix the web shop", vec![2]),
+            // The repository holds two projects, so it does not say which.
+            ("Fix https://github.com/acme/mono", vec![2, 3]),
+            ("Fix the footer", vec![]),
+            ("Fix my-site, website and site.com", vec![]),
+            ("Fix https://github.com/other/site", vec![]),
+            ("Fix https://github.com/acme/sites", vec![]),
+        ] {
+            let expected: Vec<_> = expected.into_iter().map(id).collect();
+            assert_eq!(named(text, &all), expected, "{text}");
+        }
+        assert_eq!(named(&format!("Fix {}", id(1)), &all), [id(1)]);
+        // What a model gives has to be all of it.
+        assert_eq!(exactly("ssh://git@github.com/acme/site.git", &all), [id(0)]);
+        assert_eq!(exactly("site", &all), [id(0)]);
+        assert!(exactly("the site", &all).is_empty() && exactly("", &all).is_empty());
+    }
+}

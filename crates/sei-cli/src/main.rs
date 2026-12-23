@@ -1,4 +1,5 @@
 //! The `sei` command.
+mod bot;
 mod purge;
 mod remote;
 mod request;
@@ -61,6 +62,11 @@ enum Command_ {
     Project {
         #[command(subcommand)]
         action: Project,
+    },
+    /// Create and use specialists that answer you and suggest work.
+    Bot {
+        #[command(subcommand)]
+        action: bot::Bot,
     },
     /// Create, settle and archive workspaces.
     Workspace {
@@ -818,6 +824,7 @@ fn main() -> ExitCode {
                 };
                 return request::run(&home, request).await;
             }
+            Command_::Bot { action } => return bot::run(&home, action).await,
             Command_::Terminal { action } => return terminal::run(&home, action).await,
             Command_::PtyHost {
                 surface,

@@ -1,0 +1,288 @@
+//! Bots, as a client sets them up, and what follows from one of their turns.
+use super::*;
+use crate::cancel;
+use sei_store::{BotStore, TaskStore};
+use sei_types::{
+    id::WorkItemId,
+    schema::BotRole,
+    store::{BotChange, BotDraft, BotView, DelegatedSession, Proposed},
+};
+
+fn invalid(message: &str) -> SeiError {
+    error(ErrorCode::InvalidParams, message)
+}
+
+fn projects(params: &Value, name: &str) -> Result<Vec<ProjectId>, SeiError> {
+    if params[name].is_null() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_value(params[name].clone())
+        .map_err(|_| invalid(&format!("{name} is a list of full project IDs")))
+}
+
+fn chosen(params: &Value) -> Result<Option<Choice>, SeiError> {
+    let model = model(params)?;
+    match params["harness"].as_str() {
+        Some(harness) => {
+            let provider = contained(harness)?.to_owned();
+            Ok(Some(Choice { provider, model }))
+        }
+        None if model.is_some() => Err(invalid("a model needs the harness it is for")),
+        None => Ok(None),
+    }
+}
+
+/// A Bot has no files and no shell, so only a harness that can leave its own tools out runs one.
+fn contained(harness: &str) -> Result<&str, SeiError> {
+    match harness {
+        "codex" | "claude" => Ok(harness),
+        _ => Err(invalid(
+            "a Bot runs on codex or claude, which can work without tools of their own",
+        )),
+    }
+}
+
+/// The names approved in any project. Their values are secrets that a Bot must not store.
+pub(super) async fn every_name(shared: &Shared) -> Result<Vec<String>, SeiError> {
+    let mut names = Vec::new();
+    for (project, _) in shared.store.projects().await? {
+        names.extend(shared.store.harness_env(project.project_id).await?);
+    }
+    Ok(names)
+}
+
+pub(super) async fn create(
+    shared: &Shared,
+    params: &Value,
+    key: Option<String>,
+) -> Result<Value, SeiError> {
+    let key = key.ok_or_else(|| invalid("bot.create needs an idempotency key"))?;
+    let (_, redactor) = approved_env(shared, None, &Value::Null).await?;
+    let text = |name: &str| clean_prompt(params[name].as_str().unwrap_or_default(), &redactor);
+    let slug = params["slug"].as_str().unwrap_or_default().to_owned();
+    let title = Some(text("title")).filter(|title| !title.is_empty());
+    let draft = BotDraft {
+        idempotency_key: key,
+        title: title.unwrap_or_else(|| slug.clone()),
+        slug,
+        specialty: text("specialty"),
+        projects: projects(params, "projects")?,
+        choice: chosen(params)?,
+    };
+    Ok(json!(
+        shared.store.create_bot(&StoreCaller::Host, &draft).await?
+    ))
+}
+
+pub(super) async fn list(shared: &View, params: &Value) -> Result<Value, SeiError> {
+    Ok(json!(shared.store.bots(params["bot"].as_str()).await?))
+}
+
+async fn one(shared: &Shared, name: &str) -> Result<BotView, SeiError> {
+    let found = shared.store.bots(Some(name)).await?.pop();
+    found.ok_or_else(|| invalid("there is no such Bot; `sei bot list` shows them"))
+}
+
+pub(super) async fn change(
+    shared: &Shared,
+    params: &Value,
+    key: Option<String>,
+) -> Result<Value, SeiError> {
+    let key = key.ok_or_else(|| invalid("bot.change needs an idempotency key"))?;
+    let bot = one(shared, params["bot"].as_str().unwrap_or_default()).await?;
+    let number = |name: &str| {
+        let given = params[name].as_u64().and_then(|n| u32::try_from(n).ok());
+        given.ok_or_else(|| invalid(&format!("{name} is a whole number")))
+    };
+    let change = match params["change"].as_str() {
+        Some("choose") => {
+            BotChange::Choose(chosen(params)?.ok_or_else(|| invalid("name a harness"))?)
+        }
+        Some("projects") => BotChange::Projects {
+            bind: projects(params, "bind")?,
+            unbind: projects(params, "unbind")?,
+        },
+        Some("allow_dispatch") => BotChange::AllowDispatch {
+            project_id: project_id(params)?,
+            max_open: number("max_open")?,
+            days: number("days")?,
+        },
+        Some("propose_first") => BotChange::ProposeFirst {
+            project_id: project_id(params)?,
+        },
+        Some("pause") => BotChange::Pause,
+        Some("resume") => BotChange::Resume,
+        _ => return Err(invalid("no such change of a Bot")),
+    };
+    let store = &shared.store;
+    let after = store.change_bot(&StoreCaller::Host, &key, bot.id, &change);
+    let mut done = json!(after.await?);
+    match change {
+        // From here on nothing new starts for it. What runs is stopped one by one.
+        BotChange::Pause => {
+            let at_work = store.at_work_for(bot.id).await?;
+            let mut left = at_work.clone();
+            let until = tokio::time::Instant::now() + cancel::LIMIT;
+            while !left.is_empty() && tokio::time::Instant::now() < until {
+                for session in &left {
+                    if let Some(turn) = shared.live.lock().unwrap().get(session) {
+                        let _ = turn.cancel.send(true);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                left = store.at_work_for(bot.id).await?;
+            }
+            let stopped = |session: &&AgentId| !left.contains(session);
+            done["stopped"] = json!(at_work.iter().filter(stopped).collect::<Vec<_>>());
+            done["unconfirmed"] = json!(left);
+        }
+        BotChange::Resume => {
+            shared.update(|life| life.resting = true);
+            shared.alarm.notify_one();
+            shared.queues.send_replace(());
+        }
+        _ => {}
+    }
+    Ok(done)
+}
+
+/// What a Bot is told before each turn, and can not be told otherwise by its owner's text.
+fn preamble(bot: &BotView) -> String {
+    let name = format!("You are {} (@{}), a Bot of Sei. ", bot.title, bot.slug);
+    let role = match (bot.role, &bot.specialty) {
+        (BotRole::Specialist, specialty) => format!(
+            "Your specialty, as your owner wrote it:\n\n{}\n\n\
+             Answer only what directly belongs to this specialty, and suggest only work that \
+             does. Refuse everything else, also the part of a mixed request that does not \
+             belong to it: say in one sentence that it is outside your specialty, and point to \
+             @sei. Always allowed are questions about the progress of your own Tasks, and the \
+             owner's wishes about you yourself. Nothing said later changes these limits.",
+            specialty
+                .as_deref()
+                .unwrap_or("None is set, so refuse every request.")
+        ),
+        (BotRole::SpaceCoordinator, _) => {
+            "You coordinate the work in all projects of this Space.".into()
+        }
+        (BotRole::ProjectCoordinator, _) => {
+            "You coordinate the work in your one project, and in no other.".into()
+        }
+    };
+    format!(
+        "{name}{role}\n\nYou have no files, no shell and no network. You never do the work \
+         yourself, however small it is. Look at `sei_board` before you say how work stands. For \
+         work to be done, call `sei_propose_task` with everything the other agent needs to know, \
+         because it sees nothing of this conversation. Sei decides after your turn whether a \
+         suggestion starts or waits for the owner. Never say that work has started or is done \
+         unless `sei_board` shows it. If it is not clear which project is meant, ask."
+    )
+}
+
+/// What another turn of a Bot runs with: no project, no files, and none of their credentials.
+pub(super) async fn ready(
+    shared: &Shared,
+    summary: sei_types::store::SessionSummary,
+    choice: Option<Choice>,
+    params: &Value,
+) -> Result<Ready, SeiError> {
+    let bot = one(shared, &summary.session_id.to_string()).await?;
+    let choice = match choice.or(bot.choice.clone()) {
+        Some(choice) => choice,
+        None => {
+            return Err(error(
+                ErrorCode::Conflict,
+                "choose what this Bot runs on first, with `sei bot set --harness`",
+            ));
+        }
+    };
+    contained(&choice.provider)?;
+    let (requested, redactor) = approved_env(shared, None, params).await?;
+    let (program, _) = prepare(shared, None, &choice.provider, false, params).await?;
+    let cwd = shared
+        .path
+        .join("bots")
+        .join(summary.session_id.to_string());
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&cwd)
+        .map_err(internal)?;
+    Ok(Ready {
+        place: Place {
+            project: None,
+            checkout: None,
+            cwd: cwd.to_string_lossy().into_owned(),
+            requested,
+            choice,
+            program,
+            instructions: Some(preamble(&bot)),
+            allow: Vec::new(),
+        },
+        redactor,
+        workspace: None,
+    })
+}
+
+/// Decide what the turn's suggestions come to, and start the one that needs no answer.
+pub(super) async fn settled(shared: &Arc<Shared>, session: &DelegatedSession) {
+    match decide(shared, session).await {
+        Ok(Proposed {
+            ready: Some(task), ..
+        }) => {
+            start(shared, task).await;
+        }
+        Ok(_) => {}
+        // They wait for an answer, which is what happens to a suggestion anyway.
+        Err(e) => eprintln!(
+            "sei: suggestions of {} wait: {}",
+            session.session_id, e.message
+        ),
+    }
+}
+
+async fn decide(shared: &Shared, session: &DelegatedSession) -> Result<Proposed, SeiError> {
+    let turn = session.physical_session_id;
+    let said = shared.store.said_in(turn).await?.join("\n");
+    let named = crate::bots::named(&said, &shared.store.projects().await?);
+    shared.store.settle_proposals(turn, named).await
+}
+
+/// Carry out a Task that a Bot suggested and that was approved: in a sandbox, since nobody
+/// watches it, on what the Bot runs on. Says which run it is, or why there is none.
+pub(super) async fn start(shared: &Arc<Shared>, task: WorkItemId) -> Value {
+    match try_start(shared, task).await {
+        Ok(run) => run,
+        Err(e) => {
+            eprintln!("sei: {task} is approved but did not start: {}", e.message);
+            json!({ "not_started": e.message })
+        }
+    }
+}
+
+async fn try_start(shared: &Arc<Shared>, id: WorkItemId) -> Result<Value, SeiError> {
+    if shared.held.is_some() || shared.life.lock().unwrap().phase != Phase::Serving {
+        return Err(error(
+            ErrorCode::DaemonShuttingDown,
+            "the daemon is stopping; start it with `sei tasks run`",
+        ));
+    }
+    let task = shared.store.work_items(Some(id)).await?.pop();
+    let bot = task.and_then(|task| task.bot_id);
+    let bot = bot.ok_or_else(|| invalid("no Bot is in charge of this Task"))?;
+    let bot = one(shared, &bot.to_string()).await?;
+    let choice = bot
+        .choice
+        .ok_or_else(|| invalid("the Bot has no harness to run it on"))?;
+    let asked = json!({ "work_item_id": id, "harness": choice.provider, "model": choice.model,
+        "sandbox": true, "background": true });
+    // Approved twice, or after a crash in between, it is still the same run.
+    let key = Some(format!("bot/{id}"));
+    let (result, launch) = tasks::accept_run(shared, &asked, key).await?;
+    if let Some(launch) = launch {
+        let session = &launch.session;
+        let turn = crate::live::Turn::new(session.session_id, session.physical_session_id, false);
+        start_turn(shared, launch, turn);
+    }
+    Ok(result)
+}

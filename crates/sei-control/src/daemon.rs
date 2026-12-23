@@ -31,6 +31,7 @@ use tokio::{
     sync::{Notify, broadcast::error::RecvError},
 };
 
+mod bots;
 mod branch;
 mod native;
 mod network;
@@ -238,6 +239,7 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         }
         "device.list" | "device.revoke" => (AccessManage, About::Space),
         "session.list" => (WorkspaceRead, About::Each),
+        "bot.list" => (WorkspaceRead, About::Space),
         "session.attach" | "agent.get" | "agent.queue_list" | "usage.get" => {
             (WorkspaceRead, About::Session("target"))
         }
@@ -272,6 +274,7 @@ fn harmless(method: &str) -> bool {
             | "device.list"
             | "device.revoke"
             | "session.list"
+            | "bot.list"
             | "agent.queue_list"
             | "usage.get"
             | "diary.search"
@@ -531,7 +534,9 @@ pub async fn run(
     let mut joined = Vec::new();
     for (mut loaded, leases) in crate::worker::rejoin(&home).await {
         let of = loaded.runtime.session.session_id;
-        loaded.runtime.leases = proxy.resume(of, loaded.runtime.project, leases);
+        if let Some(project) = loaded.runtime.project {
+            loaded.runtime.leases = proxy.resume(of, project, leases);
+        }
         match serde_json::from_value::<Kept>(loaded.runtime.context.clone()) {
             Ok(kept) => joined.push((loaded, kept)),
             Err(e) => {
@@ -796,7 +801,7 @@ async fn adopt(shared: &Arc<Shared>, loaded: Loaded, kept: Kept) -> Result<(), S
     let session = loaded.runtime.session.clone();
     let id = session.session_id;
     let running = shared.store.progress(id).await?;
-    let hold = shared.checkpoints.hold(kept.place.checkout)?;
+    let hold = shared.hold(&kept.place)?;
     if running.is_none_or(|now| now.turn != session.physical_session_id) {
         // Its turn is settled. Only work that went on after it is worth keeping.
         if loaded.hold.count() == 0 {
@@ -1305,7 +1310,8 @@ struct Launch {
     session: sei_types::store::DelegatedSession,
     prompt: String,
     /// The turn's share of the checkout lock; a rollback waits for every turn to release it.
-    hold: crate::checkpoint::TurnHold,
+    /// `None` for a Bot, which has no files.
+    hold: Option<crate::checkpoint::TurnHold>,
     gate: Option<crate::verify::Gate>,
     place: Place,
     /// The Worker that has the turn already, and the code captured before its check ran.
@@ -1318,8 +1324,9 @@ struct Launch {
 /// Where a Session's turns run and with what. The same for every turn of one request.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Place {
-    project: ProjectId,
-    checkout: sei_types::id::CheckoutId,
+    /// `None`, as is the checkout, for a Bot: it works through others.
+    project: Option<ProjectId>,
+    checkout: Option<sei_types::id::CheckoutId>,
     cwd: String,
     /// Names of the approved variables the turn was given.
     requested: Vec<String>,
@@ -1359,19 +1366,18 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
         mut joined,
     } = launch;
     // A series starts with a snapshot before the agent's first change here.
-    if joined.is_none() {
+    if joined.is_none()
+        && let Some(workspace) = session.workspace_id
+    {
         let start = shared
             .checkpoints
-            .baseline(session.workspace_id, session.session_id)
+            .baseline(workspace, session.session_id)
             .await;
         match (start, &mut gate) {
             // A step that went on later was checked against the same start before.
             (Ok(start), Some(gate)) => drop(gate.start.get_or_insert(start)),
             (Ok(_), None) => {}
-            (Err(e), _) => eprintln!(
-                "sei: no baseline checkpoint for {}: {}",
-                session.workspace_id, e.message
-            ),
+            (Err(e), _) => eprintln!("sei: no baseline checkpoint for {workspace}: {}", e.message),
         }
     }
     let mut stopped = None;
@@ -1413,6 +1419,10 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
     };
     drop(hold);
     let parked = matches!(&outcome, Err(e) if e.code == ErrorCode::DaemonShuttingDown);
+    if place.project.is_none() && !parked {
+        // While the turn still counts as live, so that nobody hears of its end before this.
+        bots::settled(&shared, &session).await;
+    }
     let result = outcome.map(|outcome| {
         let mut result = json!({ "outcome": outcome });
         if let Some(gate) = &gate {
@@ -1470,6 +1480,9 @@ async fn one_turn(
         &shared.derived.zone,
     );
     host.daily = shared.daily;
+    if place.project.is_none() {
+        host.bot = Some(approved_env(shared, None, &Value::Null).await?.1);
+    }
     // The Session is running, so facts an older process leaves wait until it is settled.
     let mut left = Vec::new();
     let (mut lease, report) = match joined {
@@ -1532,10 +1545,11 @@ async fn one_turn(
         .await;
     store_late(shared, session, left).await;
     if candidate.is_none()
+        && let Some(workspace) = session.workspace_id
         && let Err(e) = shared
             .checkpoints
             .capture(
-                session.workspace_id,
+                workspace,
                 session.session_id,
                 sei_types::schema::CheckpointKind::TurnEnd,
                 settlement.turn_id.clone(),
@@ -1543,8 +1557,8 @@ async fn one_turn(
             .await
     {
         eprintln!(
-            "sei: no checkpoint after the turn in {}: {}",
-            session.workspace_id, e.message
+            "sei: no checkpoint after the turn in {workspace}: {}",
+            e.message
         );
     }
     let stays = finished.is_ok() && reported.is_some_and(|r| r["stays"] == true);
@@ -1557,7 +1571,7 @@ async fn one_turn(
             && loaded.runtime.settle(&shared.store).await.unwrap_or(false)
         {
             // Work that goes on may still change files, so it keeps the turn's share.
-            if let Ok(hold) = shared.checkpoints.hold(place.checkout) {
+            if let Ok(hold) = shared.hold(place) {
                 loaded.hold.keep(hold);
             }
             *lease.loaded() = Some(loaded);
@@ -1604,7 +1618,11 @@ async fn run_turn(
         ))
     };
     let mut claimed = false;
-    let grants = shared.store.outbound(place.project).await?;
+    // A Bot runs on the harness's own login. A project's credentials are for work in it.
+    let grants = match place.project {
+        Some(project) => shared.store.outbound(project).await?,
+        None => Vec::new(),
+    };
     let mut wanted = shared.proxy.wanted(&place.choice.provider, &grants);
     wanted.sort_by(|a, b| a.name.cmp(&b.name));
     loop {
@@ -1628,8 +1646,12 @@ async fn run_turn(
                 Ok(values) => values,
                 Err(reason) => return not_sent(&reason),
             };
-            let (leases, given) =
-                (shared.proxy).lease(&shared.path, session.session_id, place.project, &wanted)?;
+            let (leases, given) = match place.project {
+                Some(project) => {
+                    (shared.proxy).lease(&shared.path, session.session_id, project, &wanted)?
+                }
+                None => Default::default(),
+            };
             values.extend(given);
             let started = crate::worker::Runtime::start(
                 session,
@@ -1663,6 +1685,7 @@ async fn run_turn(
             "last_turn_id": session.last_turn_id,
             "returning_to": session.returning_to, "rollover": rollover, "model": session.model,
             "engine": place.choice.provider, "instructions": place.instructions,
+            "delegates": place.project.is_none(),
             "program": place.program, "allow": place.allow,
             "run_marker": session.physical_session_id, "limits": shared.turn_limits,
             "head": { "segment_id": head.head_segment_id, "path_version": head.path_version,
@@ -1985,7 +2008,7 @@ async fn handle(
         }
         "usage.get" => {
             let agent = match params["target"].as_str() {
-                Some(target) => Some(resolve(&shared.store, target).await?.session_id),
+                Some(target) => Some(listener(&shared.store, target).await?.session_id),
                 None => None,
             };
             let provider = params["provider"].as_str().map(str::to_owned);
@@ -1993,7 +2016,7 @@ async fn handle(
         }
         "agent.get" => {
             let summary =
-                resolve(&shared.store, params["target"].as_str().unwrap_or_default()).await?;
+                listener(&shared.store, params["target"].as_str().unwrap_or_default()).await?;
             use sei_store::QueueStore;
             let session = summary.session_id;
             let mut found = json!(summary);
@@ -2038,7 +2061,7 @@ async fn handle(
                 shared.store.pause_queue(session).await?;
                 shared.queues.send_replace(());
             }
-            let mut summary = resolve(&shared.store, &session.to_string()).await?;
+            let mut summary = listener(&shared.store, &session.to_string()).await?;
             let deadline = tokio::time::Instant::now() + crate::worker::STOP_GRACE;
             let turn = loop {
                 let turn = shared.live.lock().unwrap().get(&session).cloned();
@@ -2050,7 +2073,7 @@ async fn handle(
                     break turn;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
-                summary = resolve(&shared.store, &session.to_string()).await?;
+                summary = listener(&shared.store, &session.to_string()).await?;
             };
             let Some(turn) = turn else {
                 use sei_store::TaskStore;
@@ -2127,6 +2150,9 @@ async fn handle(
         "provider.check_updates" => shared.providers.list(true).await,
         "provider.install" => shared.providers.install(name(params)?).await,
         "provider.update" => shared.providers.update(name(params)?).await,
+        "bot.create" => bots::create(shared, params, key).await,
+        "bot.list" => bots::list(shared, params).await,
+        "bot.change" => bots::change(shared, params, key).await,
         "work_item.create" => tasks::create(shared, params, key).await,
         "work_item.board" => tasks::board(shared, params).await,
         "work_item.goals" => tasks::goals(shared).await,
@@ -2188,7 +2214,7 @@ async fn handle(
                     // A process still holding a value whose approval was withdrawn must go.
                     let allowed = shared.store.harness_env(id).await?;
                     release(shared, |loaded| {
-                        loaded.runtime.project == id
+                        loaded.runtime.project == Some(id)
                             && !loaded.runtime.env.iter().all(|n| allowed.contains(n))
                     })
                     .await;
@@ -2320,7 +2346,7 @@ async fn handle(
         "workspace.settle" => shared.workspaces.settle(workspace_id(params)?).await,
         "workspace.archive" => {
             let workspace = workspace_id(params)?;
-            let here = |loaded: &Loaded| loaded.runtime.session.workspace_id == workspace;
+            let here = |loaded: &Loaded| loaded.runtime.session.workspace_id == Some(workspace);
             for session in shared.slots.keys() {
                 if params["force"] != true
                     && let Some(mut lease) = shared.slots.try_acquire(&session)
@@ -2423,10 +2449,11 @@ fn workspace_id(params: &Value) -> Result<WorkspaceId, SeiError> {
 }
 
 /// The project's approved names among `requested`, refused before anything is created, and
-/// the redactor for this project's known secrets.
+/// the redactor for this project's known secrets. Without a project it is for a Bot: it gets no
+/// variable, and the secrets of every project are known.
 async fn approved_env(
     shared: &Shared,
-    project: ProjectId,
+    project: impl Into<Option<ProjectId>>,
     params: &Value,
 ) -> Result<(Vec<String>, Arc<sei_worker::stream::Redactor>), SeiError> {
     let requested: Vec<String> = params["pass_env"]
@@ -2448,7 +2475,16 @@ async fn approved_env(
             ),
         ));
     }
-    let approved = shared.store.harness_env(project).await?;
+    let approved = match project.into() {
+        Some(project) => shared.store.harness_env(project).await?,
+        None if !requested.is_empty() => {
+            return Err(error(
+                ErrorCode::ScopeForbidden,
+                "a Bot gets no environment variables; what it starts gets those of its project",
+            ));
+        }
+        None => bots::every_name(shared).await?,
+    };
     let refused: Vec<&str> = requested
         .iter()
         .filter(|n| !approved.contains(n))
@@ -2484,7 +2520,7 @@ fn attended(params: &Value) -> bool {
 /// request is stored.
 async fn prepare(
     shared: &Shared,
-    project: ProjectId,
+    project: impl Into<Option<ProjectId>>,
     harness: &str,
     sandboxed: bool,
     params: &Value,
@@ -2515,9 +2551,14 @@ async fn prepare(
             });
         }
     };
-    let root = shared.store.project(project).await?.root_path;
-    let instructions = crate::project::local_instructions(Path::new(&root))
-        .map_err(|e| error(ErrorCode::InvalidParams, &format!("AGENTS.local.md: {e}")))?;
+    let instructions = match project.into() {
+        Some(project) => {
+            let root = shared.store.project(project).await?.root_path;
+            crate::project::local_instructions(Path::new(&root))
+                .map_err(|e| error(ErrorCode::InvalidParams, &format!("AGENTS.local.md: {e}")))?
+        }
+        None => None,
+    };
     let told = shared.ambient.get(told);
     let program = match harness {
         "opencode" => shared.providers.opencode(told)?,
@@ -2527,6 +2568,12 @@ async fn prepare(
 }
 
 impl Shared {
+    /// A turn's share of the lock on its files, if it has any.
+    fn hold(&self, place: &Place) -> Result<Option<crate::checkpoint::TurnHold>, SeiError> {
+        let hold = |checkout| self.checkpoints.hold(checkout);
+        place.checkout.map(hold).transpose()
+    }
+
     /// The values of approved variables, or why some are not there.
     fn values(&self, names: &[String]) -> Result<Vec<Variable>, String> {
         let missing: Vec<&str> = (names.iter().map(String::as_str))
@@ -2602,7 +2649,7 @@ async fn accept_exec(
         prepare(shared, project, &choice.provider, sandboxed, params).await?;
     let workspace = match existing {
         Some(workspace) => workspace,
-        None => own_checkout(shared, project, &title, &key).await?,
+        None => own_checkout(shared, project, false, &title, &key).await?,
     };
     // Refused while a rollback is changing the checkout, before the input is accepted.
     let hold = shared.checkpoints.hold(workspace.checkout_id)?;
@@ -2634,11 +2681,11 @@ async fn accept_exec(
         Some(Launch {
             session,
             prompt: shared.proxy.without(prompt, &shared.ambient).await,
-            hold,
+            hold: Some(hold),
             gate,
             place: Place {
-                project,
-                checkout: workspace.checkout_id,
+                project: Some(project),
+                checkout: Some(workspace.checkout_id),
                 cwd: workspace.root_path,
                 requested,
                 choice,
@@ -2651,10 +2698,11 @@ async fn accept_exec(
     ))
 }
 
-/// The project's own checkout, the default local isolation.
+/// The project's own checkout, the default local isolation, or a sandbox of its own.
 async fn own_checkout(
     shared: &Shared,
     project: ProjectId,
+    sandbox: bool,
     title: &str,
     key: &str,
 ) -> Result<sei_types::store::WorkspaceView, SeiError> {
@@ -2662,8 +2710,11 @@ async fn own_checkout(
         &StoreCaller::Host,
         project,
         Some(title.to_owned()),
-        CheckoutKind::LocalCheckout,
-        false,
+        match sandbox {
+            true => CheckoutKind::Worktree,
+            false => CheckoutKind::LocalCheckout,
+        },
+        sandbox,
         None,
         Vec::new(),
         format!("{key}/workspace"),
@@ -2693,7 +2744,7 @@ async fn accept_resume(
         redactor,
         workspace,
     } = continuation(shared, summary, asked, params).await?;
-    let hold = shared.checkpoints.hold(place.checkout)?;
+    let hold = shared.hold(&place)?;
     // Resuming only to watch is `attach`; a resumed turn always has something to send.
     let prompt = params["prompt"]
         .as_str()
@@ -2787,7 +2838,7 @@ async fn switch(shared: &View, params: &Value, key: Option<String>) -> Result<Va
 struct Ready {
     place: Place,
     redactor: Arc<sei_worker::stream::Redactor>,
-    workspace: WorkspaceId,
+    workspace: Option<WorkspaceId>,
 }
 
 /// Check that another turn may run on this Session, before anything about it is stored. It runs
@@ -2798,6 +2849,9 @@ async fn continuation(
     choice: Option<Choice>,
     params: &Value,
 ) -> Result<Ready, SeiError> {
+    if summary.bot.is_some() {
+        return bots::ready(shared, summary, choice, params).await;
+    }
     let gone = |what| {
         error(
             ErrorCode::Conflict,
@@ -2814,8 +2868,8 @@ async fn continuation(
         prepare(shared, project, &choice.provider, sandboxed, params).await?;
     Ok(Ready {
         place: Place {
-            project,
-            checkout: workspace.checkout_id,
+            project: Some(project),
+            checkout: Some(workspace.checkout_id),
             cwd: workspace.root_path,
             requested,
             choice,
@@ -2824,7 +2878,7 @@ async fn continuation(
             allow: Vec::new(),
         },
         redactor,
-        workspace: workspace.workspace_id,
+        workspace: Some(workspace.workspace_id),
     })
 }
 
@@ -2857,6 +2911,22 @@ async fn resolve(
             )
         }),
     }
+}
+
+/// Like [`resolve`], and a Bot too, by its ID or as `@slug`.
+async fn listener(
+    store: &StorePool,
+    target: &str,
+) -> Result<sei_types::store::SessionSummary, SeiError> {
+    let id = target.parse::<AgentId>().ok();
+    if let Some(slug) = target.strip_prefix('@').or(id.map(|_| "")) {
+        let mut bots = store.conversations().await?.into_iter();
+        let found = bots.find(|b| Some(b.session_id) == id || b.bot.as_deref() == Some(slug));
+        if let Some(found) = found {
+            return Ok(found);
+        }
+    }
+    resolve(store, target).await
 }
 
 const CANNOT_CONTINUE: &str = "the Session is running, or its harness can no longer continue \
@@ -2903,7 +2973,7 @@ fn recent(shared: &Shared, cwd: &str) -> Option<String> {
 /// Stream a Session's history after `cursor`; with `follow`, then its live turn until it
 /// settles. Leaving never stops the turn.
 async fn attach(stream: &mut UnixStream, shared: &View, id: String, params: &Value) -> bool {
-    let summary = match resolve(&shared.store, params["target"].as_str().unwrap_or_default()).await
+    let summary = match listener(&shared.store, params["target"].as_str().unwrap_or_default()).await
     {
         Ok(summary) => summary,
         Err(e) => return reply(stream, id, Err(e)).await.is_ok(),
@@ -3009,7 +3079,7 @@ async fn attach(stream: &mut UnixStream, shared: &View, id: String, params: &Val
             return false;
         }
     }
-    let status = match resolve(&shared.store, &session.to_string()).await {
+    let status = match listener(&shared.store, &session.to_string()).await {
         Ok(summary) => summary.status,
         Err(e) => return reply(&mut write, id, Err(e)).await.is_ok(),
     };

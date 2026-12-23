@@ -1,6 +1,7 @@
 mod authorization;
 mod backup;
 mod blob_fs;
+mod bots;
 mod branch;
 mod budget;
 mod cold;

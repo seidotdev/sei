@@ -64,7 +64,7 @@ async fn advance(shared: &Arc<Shared>, session: AgentId) -> Result<(), SeiError>
             }
         };
         // A rollback is changing the code; its end calls this again.
-        let Ok(hold) = shared.checkpoints.hold(ready.place.checkout) else {
+        let Ok(hold) = shared.hold(&ready.place) else {
             return Ok(());
         };
         if let Some((session, prompt)) = shared.store.dispatch(next.queue_item_id).await? {
@@ -92,7 +92,7 @@ async fn advance(shared: &Arc<Shared>, session: AgentId) -> Result<(), SeiError>
 
 /// Whether a queued input could run now, with nobody at a terminal.
 async fn ready(shared: &Shared, session: AgentId, entry: &QueueEntry) -> Result<Ready, SeiError> {
-    let summary = resolve(&shared.store, &session.to_string()).await?;
+    let summary = listener(&shared.store, &session.to_string()).await?;
     let params = json!({ "pass_env": entry.pass_env, "background": true });
     continuation(shared, summary, entry.choice.clone(), &params).await
 }
@@ -119,8 +119,9 @@ pub(super) async fn send(
         return Err(invalid("only guidance is for one turn"));
     }
     let content = params["content"].as_str().unwrap_or_default().trim();
-    let summary = resolve(&shared.store, params["target"].as_str().unwrap_or_default()).await?;
+    let summary = listener(&shared.store, params["target"].as_str().unwrap_or_default()).await?;
     let session = summary.session_id;
+    let a_bot = summary.bot.is_some();
     let harness = summary.provider.clone();
     let mut asked = params.clone();
     asked["background"] = json!(true);
@@ -141,6 +142,7 @@ pub(super) async fn send(
         },
         steer: steer && harness == "codex",
         turn,
+        attended: attended(params) && matches!(shared.caller, Caller::Local(_)),
     };
     let entry = (shared.store.enqueue(&input).await).map_err(|e| match e.code {
         ErrorCode::Conflict if turn.is_some() => error(
@@ -149,7 +151,9 @@ pub(super) async fn send(
         ),
         _ => explain(e, CANNOT_CONTINUE),
     })?;
-    remember(shared, params, session);
+    if !a_bot {
+        remember(shared, params, session);
+    }
     let now = entry.urgency == QueueItemUrgency::Steer;
     nudge(shared, session);
     pump(shared, session);
@@ -202,7 +206,12 @@ pub(super) async fn wait(
                         .is_none_or(|now| Some(now.turn) != entry.physical_session_id);
                     !over && matches!(entry.steer, None | Some(SteerState::HandedOver))
                 }
-                QueueItemStatus::Dispatched => entry.outcome.is_none(),
+                // Settled, a turn is live until what follows from it is decided too.
+                QueueItemStatus::Dispatched => {
+                    entry.outcome.is_none()
+                        || (shared.live.lock().unwrap().get(&session))
+                            .is_some_and(|t| Some(t.request) == entry.physical_session_id)
+                }
                 _ => false,
             };
             if !waits {
@@ -260,7 +269,7 @@ pub(super) async fn reorder(shared: &View, params: &Value) -> Result<Value, SeiE
 /// Give an input that still waits to the running turn. If that cannot be done it goes on waiting.
 pub(super) async fn steer(shared: &View, params: &Value) -> Result<Value, SeiError> {
     let entry = item(shared, params, None).await?;
-    let session = resolve(&shared.store, &entry.session_id.to_string()).await?;
+    let session = listener(&shared.store, &entry.session_id.to_string()).await?;
     if session.provider != "codex" {
         return Err(error(
             ErrorCode::Conflict,
@@ -326,7 +335,7 @@ pub(super) async fn resume(shared: &View, params: &Value) -> Result<Value, SeiEr
 
 async fn session(shared: &Shared, params: &Value) -> Result<AgentId, SeiError> {
     let target = params["target"].as_str().unwrap_or_default();
-    Ok(resolve(&shared.store, target).await?.session_id)
+    Ok(listener(&shared.store, target).await?.session_id)
 }
 
 fn turn_id(params: &Value) -> Result<Option<PhysicalSessionId>, SeiError> {

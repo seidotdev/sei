@@ -30,6 +30,12 @@ if "--fork-session" in sys.argv:
     sys.exit()
 
 log = os.environ.get("FAKE_TURNS_LOG")
+# A Bot is given none of a project's variables.
+a_bot = os.path.basename(os.path.dirname(os.getcwd())) == "bots"
+if a_bot:
+    if "--tools=" not in sys.argv:
+        sys.exit("a Bot was started with tools of its own")
+    log = log or os.path.join(os.getcwd(), "turns.log")
 session, resumed, model = "", False, "claude-fake"
 for arg in sys.argv[1:]:
     if arg.startswith("--session-id=") or arg.startswith("--resume="):
@@ -190,6 +196,8 @@ def diary(prompt, text):
         with open(str(log) + ".diary", "w") as f:
             json.dump(result, f)
         answer("t5", result["content"], result.get("isError", False))
+        if a_bot:
+            say("m1", "Noted.")
         end(prompt)
     waiting.update(may=lambda response: call(), diary=told)
 

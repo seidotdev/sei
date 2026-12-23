@@ -71,14 +71,15 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
     tx.execute(
         &format!(
             "INSERT INTO agent_queue_items(id,agent_id,position,channel,sender_ref,origin_device_id,
-               origin_local_uid,content,pass_env_json,status,urgency,target_task_id,model_config_json,created_at,updated_at)
+               origin_local_uid,content,pass_env_json,status,urgency,target_task_id,model_config_json,attended,created_at,updated_at)
              VALUES(?1,?2,(SELECT coalesce(max(position),0)+1 FROM agent_queue_items WHERE agent_id=?2),
-               'cli',?3,?4,?5,?6,?7,?8,?9,(SELECT id FROM work_items WHERE active_agent_id=?2 AND ?9='steer'),?10,{NOW},{NOW})"
+               'cli',?3,?4,?5,?6,?7,?8,?9,(SELECT id FROM work_items WHERE active_agent_id=?2 AND ?9='steer'),?10,?11,{NOW},{NOW})"
         ),
         (id.to_string(), &agent, sender, device, uid, &input.content, json!(input.pass_env).to_string(),
          if held { "paused" } else { "pending" }, if steer { "steer" } else { "queued" },
          // Fixed now: a later switch is for later inputs.
-         serde_json::to_string(&handoff::choice(tx, &agent)?)?),
+         serde_json::to_string(&handoff::choice(tx, &agent)?)?,
+         input.attended && uid.is_some()),
     )?;
     // Only the ID: a copy of the text would outlive a purge.
     session::receipt(
@@ -104,13 +105,16 @@ fn running(tx: &Transaction<'_>, agent: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
-/// A Session whose vendor thread is lost can only go on after an explicit rebuild.
+/// A Session whose vendor thread is lost can only go on after an explicit rebuild. A Bot just
+/// goes on: its conversation is the history, whichever thread it is in.
 fn check_open(tx: &Transaction<'_>, agent: &str) -> Result<()> {
     super::seal::not_archived(tx, agent)?;
+    super::bots::listens(tx, agent)?;
     let open: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agents a JOIN workspaces w ON w.id=a.workspace_id
+        "SELECT EXISTS(SELECT 1 FROM agents a LEFT JOIN workspaces w ON w.id=a.workspace_id
            AND w.archived_at IS NULL AND w.deleted_at IS NULL
-         WHERE a.id=? AND a.kind='session' AND a.status IN ('idle','running') AND a.deleted_at IS NULL)",
+         WHERE a.id=? AND (a.status IN ('idle','running') AND w.id IS NOT NULL
+           OR a.kind='bot' AND a.status IN ('idle','running','error')) AND a.deleted_at IS NULL)",
         [agent],
         |r| r.get(0),
     )?;
@@ -732,7 +736,11 @@ fn dispatch(tx: &Transaction<'_>, item: QueueItemId) -> Result<Option<(Delegated
     if dispatch::unresolved(tx, &agent.to_string())? || super::runs::open(tx, agent)? {
         return Ok(None);
     }
-    let mut session = match session::reopen(tx, agent, queued.choice.as_ref(), Some(false)) {
+    let bot = tx
+        .prepare_cached("SELECT 1 FROM agents WHERE id=? AND kind='bot'")?
+        .exists([agent.to_string()])?;
+    let rebuild = (!bot).then_some(false);
+    let mut session = match session::reopen(tx, agent, queued.choice.as_ref(), rebuild) {
         Err(StoreError::Conflict) => return Ok(None),
         // Somebody else took the Session over since: it waits until that is settled.
         Err(StoreError::NotHeld) => {

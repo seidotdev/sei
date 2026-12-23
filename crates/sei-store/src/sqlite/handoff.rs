@@ -55,10 +55,12 @@ pub(super) fn reset(tx: &Transaction<'_>, agent: &str) -> Result<i64> {
 /// Refused unless a person controls the Session: they took over exactly the Task it has, or
 /// they started or forked it and no Task ever ran on it. A Task's context starts at its reset boundary,
 /// which moving the conversation would step over; that it is idle just now proves nothing.
+/// A Bot's own conversation is always with the Owner.
 pub(super) fn controlled(tx: &Transaction<'_>, agent: &str) -> Result<()> {
     let held: bool = tx.query_row(
         "WITH tasks AS (SELECT * FROM work_items WHERE active_agent_id=?1 OR (bound_agent_id=?1 AND lifecycle='open'))
-         SELECT CASE WHEN EXISTS(SELECT 1 FROM tasks)
+         SELECT CASE WHEN EXISTS(SELECT 1 FROM agents WHERE id=?1 AND kind='bot') THEN 1
+           WHEN EXISTS(SELECT 1 FROM tasks)
            THEN NOT EXISTS(SELECT 1 FROM tasks WHERE active_agent_id IS NOT ?1 OR held_by_member_id IS NOT ?2)
            ELSE NOT EXISTS(SELECT 1 FROM work_items WHERE bound_agent_id=?1)
              AND NOT EXISTS(SELECT 1 FROM runs WHERE agent_id=?1)

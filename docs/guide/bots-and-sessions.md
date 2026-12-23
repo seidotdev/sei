@@ -1,6 +1,6 @@
 # Bots & Delegated Sessions
 
-> Built-in Space and Project coordination, specialist multi-project Bots, and incognito turns are planned features.
+> You can already talk to `@sei`, to project coordinators and to specialist Bots [from the command line](../cli/commands.md#bots). Bot memory, wake-ups, external threads, handover between Bots and incognito turns are planned.
 
 Sei is **Bot-only** at the conversation layer: you always talk to a named **Bot** with clear responsibilities, while every investigation, code edit, or deliverable runs inside an isolated **delegated Session** managed by that Bot.
 
@@ -52,11 +52,11 @@ You can click any running or sleeping delegated Session to inspect its timeline,
 
 ### Graduated Autonomy (Bound to Bot, Scope, and Model)
 
-Bot-initiated work, ambiguous or multi-task requests, and eyes-free voice commands start in propose-first mode: they create draft tasks for your approval before acting. A clear single task you submit directly to **`@sei`** or a project Bot on screen dispatches right away with a one-line summary naming the target project and assignee plus a one-click cancel option (external writes, pushes, and merges still require explicit approval). Over time, you can grant standing approval for specific scopes without handing over blanket autonomy:
+Bot-initiated work, ambiguous or multi-task requests, and eyes-free voice commands start in propose-first mode: they create draft tasks for your approval before acting. A clear single task you submit directly to **`@sei`** or a project Bot on screen dispatches right away with a summary that names the target project and what it runs on, and how to cancel it (external writes, pushes, and merges still require explicit approval). Over time, you can grant standing approval for specific scopes without handing over blanket autonomy:
 
 - **Bound to Bot, project, scope, and model** — Every standing approval applies only to the specific Bot, single authorized project, action scope, and model you approved, so approving a shared specialist Bot on one project never grants automatic actions on another project.
 - **No silent trust transfer across models** — Switching a Bot to a different model automatically returns that scope to propose-first approval until you explicitly re-approve it.
-- **Instant fallback** — A severe rejection, post-merge revert, or policy violation immediately returns that scope to manual approval. An emergency stop for the whole Space pauses every standing approval instead. When you release the stop, you choose which approvals to restore.
+- **Instant fallback (planned)** — A severe rejection, post-merge revert, or policy violation immediately returns that scope to manual approval. An emergency stop for the whole Space pauses every standing approval instead. When you release the stop, you choose which approvals to restore.
 
 ### When a Bot Wakes Up
 

@@ -112,7 +112,7 @@ pub(in crate::sqlite) fn switch_session(
     let running: Option<String> = tx
         .query_row(
             "SELECT p.id FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id AND p.agent_id=a.id
-             WHERE a.id=? AND a.kind='session' AND a.status='running' AND p.status='delivering'",
+             WHERE a.id=? AND a.status='running' AND p.status='delivering'",
             [&agent],
             |r| r.get(0),
         )
@@ -413,14 +413,14 @@ fn handles(kind: NativeHandleKind, native: Option<&str>) -> (Option<&str>, Optio
 }
 
 /// The previous writer can no longer attest delivery. Resolve each retained intent separately.
-/// A delegated Session's is resolved when its interrupted turn is settled.
+/// That of a turn is resolved when the interrupted turn is settled.
 pub(in crate::sqlite) fn recover_deliveries(pool: &super::super::StorePool) -> Result<()> {
     let mut after = 0;
     loop {
         let next: Option<(i64, String)> = pool.read(|db| {
             let mut query = db.prepare_cached(
                 "SELECT p.rowid,p.id FROM physical_sessions p JOIN agents a ON a.id=p.agent_id
-                 WHERE p.status='delivering' AND a.kind='bot' AND a.deleted_at IS NULL AND p.rowid>? ORDER BY p.rowid LIMIT 1",
+                 WHERE p.status='delivering' AND a.kind='bot' AND a.status<>'running' AND a.deleted_at IS NULL AND p.rowid>? ORDER BY p.rowid LIMIT 1",
             )?;
             Ok(query.query_row([after], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
         })?;

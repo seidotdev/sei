@@ -351,6 +351,7 @@ mod queue {
             content: text.into(),
             pass_env: Vec::new(),
             origin,
+            attended: false,
             steer: false,
             turn: None,
         }
@@ -561,6 +562,7 @@ mod queue {
 
     fn guide(pool: &StorePool, session: &DelegatedSession, key: &str, text: &str) -> QueueItemId {
         let guidance = QueueInput {
+            attended: false,
             steer: true,
             turn: Some(session.physical_session_id),
             ..input(session, key, text, me())
@@ -644,6 +646,7 @@ mod queue {
         assert_eq!(block_on(pool.queue_item(late)).unwrap().steer, None);
 
         let stale = QueueInput {
+            attended: false,
             steer: true,
             turn: Some(first.physical_session_id),
             ..input(&first, "stale", "for the first turn", me())
@@ -1637,6 +1640,7 @@ mod handover {
                 content: "written for what is shown now".into(),
                 pass_env: Vec::new(),
                 origin: sei_types::store::InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                attended: false,
                 steer: false,
                 turn: None,
             }))
@@ -1801,7 +1805,7 @@ mod handover {
             let snap = |kind| {
                 let new = sei_types::store::NewCheckpoint {
                     id: format!("cpk_{}", ulid::Ulid::generate()).parse().unwrap(),
-                    workspace_id: turn.workspace_id,
+                    workspace_id: turn.workspace_id.unwrap(),
                     agent_id: turn.session_id,
                     turn_id: None,
                     kind,
@@ -2015,6 +2019,7 @@ mod handover {
                 content: "asked before".into(),
                 pass_env: Vec::new(),
                 origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                attended: false,
                 steer: false,
                 turn: None,
             };
@@ -2215,6 +2220,7 @@ mod handover {
                 content: "may have run".into(),
                 pass_env: Vec::new(),
                 origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                attended: false,
                 steer: false,
                 turn: None,
             };
@@ -2292,7 +2298,7 @@ mod handover {
             SessionImport {
                 idempotency_key: key.into(),
                 request: json!({ "path": "/theirs" }),
-                workspace_id: turn.workspace_id,
+                workspace_id: turn.workspace_id.unwrap(),
                 bot: None,
                 title: "taken over".into(),
                 choice: on("claude"),
@@ -2501,7 +2507,7 @@ mod handover {
             end(&pool, &other, Outcome::Succeeded, "t0");
             let task = create(&pool, draft(&pool, "t")).unwrap();
             let first = RunRequest {
-                workspace_id: Some(other.workspace_id),
+                workspace_id: other.workspace_id,
                 ..request(task, "one", Some("codex"))
             };
             let run = run(&pool, &first).unwrap();
@@ -2596,7 +2602,7 @@ mod handover {
                     .unwrap()
             };
             let one = RunRequest {
-                workspace_id: Some(first.session.workspace_id),
+                workspace_id: first.session.workspace_id,
                 ..request(task, "one", Some("codex"))
             };
             // The same request again names the run it made, however long ago that was.
@@ -2759,6 +2765,7 @@ mod handover {
                 content: "faster".into(),
                 pass_env: Vec::new(),
                 origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                attended: false,
                 steer: true,
                 turn: Some(first.session.physical_session_id),
             };
@@ -3096,7 +3103,7 @@ mod handover {
                 let started = run(
                     &pool,
                     &RunRequest {
-                        workspace_id: Some(other.workspace_id),
+                        workspace_id: other.workspace_id,
                         ..request(task, "one", Some("codex"))
                     },
                 )
@@ -4734,6 +4741,7 @@ mod handover {
                         content: "and then this".into(),
                         pass_env: Vec::new(),
                         origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                        attended: false,
                         steer: false,
                         turn: None,
                     };
@@ -5289,6 +5297,7 @@ mod handover {
                     content: "go on".into(),
                     pass_env: Vec::new(),
                     origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                    attended: false,
                     steer: false,
                     turn: None,
                 }
@@ -5441,7 +5450,7 @@ mod handover {
                 let (pool, _, first) = finished(&dir.path().join("space"));
                 let task = create(&pool, draft(&pool, "other")).unwrap();
                 let second = RunRequest {
-                    workspace_id: Some(first.session.workspace_id),
+                    workspace_id: first.session.workspace_id,
                     ..request(task, "other", Some("codex"))
                 };
                 let second = run(&pool, &second).unwrap();
@@ -6023,7 +6032,7 @@ mod handover {
                     let snap = |refs: serde_json::Value| {
                         let new = sei_types::store::NewCheckpoint {
                             id: format!("cpk_{}", ulid::Ulid::generate()).parse().unwrap(),
-                            workspace_id: turn.workspace_id,
+                            workspace_id: turn.workspace_id.unwrap(),
                             agent_id: id,
                             turn_id: None,
                             kind: sei_types::schema::CheckpointKind::TurnEnd,
@@ -6108,7 +6117,7 @@ mod handover {
                     };
                     block_on(pool.purge(&me(), &request)).unwrap();
                     let listed = || -> Vec<_> {
-                        let all = block_on(pool.checkpoints(turn.workspace_id)).unwrap();
+                        let all = block_on(pool.checkpoints(turn.workspace_id.unwrap())).unwrap();
                         all.into_iter().map(|c| c.id).collect()
                     };
                     assert_eq!(listed(), [kept]);

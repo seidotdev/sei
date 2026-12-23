@@ -82,7 +82,7 @@ pub(super) async fn create(
 
 /// Decide about a Task or a Goal. Whoever waited for that is looked at again at once.
 pub(super) async fn change(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     method: &str,
     params: &Value,
     key: Option<String>,
@@ -109,6 +109,9 @@ pub(super) async fn change(
         },
     };
     let store = &shared.store;
+    // A suggestion is only that until somebody approves it, and then it is carried out.
+    let suggested = matches!(change, WorkItemChange::Approve)
+        && (store.work_items(Some(id)).await?.first()).is_some_and(|t| t.proposed);
     let stuck = (store.change_work_item(&StoreCaller::Host, &key, id, &change)).await?;
     let mut running = Vec::new();
     if let WorkItemChange::Cancel = change {
@@ -125,6 +128,9 @@ pub(super) async fn change(
     let mut done = json!({ "work_item_id": id, "stuck": stuck });
     if !running.is_empty() {
         done["unconfirmed"] = json!(running);
+    }
+    if suggested {
+        done["run"] = bots::start(shared, id).await;
     }
     Ok(done)
 }
@@ -206,12 +212,13 @@ async fn accept(
                 Some(id) => Some(shared.store.workspace(id).await?),
                 None => None,
             };
-            let sandboxed = existing.as_ref().is_some_and(sandboxed);
+            let sandbox = params["sandbox"] == true;
+            let sandboxed = existing.as_ref().map_or(sandbox, sandboxed);
             let (program, instructions) =
                 prepare(shared, project, &choice.provider, sandboxed, params).await?;
             let workspace = match existing {
                 Some(workspace) => workspace,
-                None => own_checkout(shared, project, &task.title, &key).await?,
+                None => own_checkout(shared, project, sandbox, &task.title, &key).await?,
             };
             if workspace.project_id != project {
                 return Err(invalid(
@@ -219,8 +226,8 @@ async fn accept(
                 ));
             }
             let place = Place {
-                project,
-                checkout: workspace.checkout_id,
+                project: Some(project),
+                checkout: Some(workspace.checkout_id),
                 cwd: workspace.root_path,
                 requested,
                 choice: choice.clone(),
@@ -228,7 +235,7 @@ async fn accept(
                 instructions,
                 allow: Vec::new(),
             };
-            let workspace = workspace.workspace_id;
+            let workspace = Some(workspace.workspace_id);
             let ready = Ready {
                 place,
                 redactor,
@@ -242,7 +249,7 @@ async fn accept(
         redactor,
         workspace,
     } = ready;
-    let hold = shared.checkpoints.hold(place.checkout)?;
+    let hold = shared.hold(&place)?;
     let check = task.verify.unwrap_or_default();
     let check = json!({ "verify": check["command"], "repair_attempts": check["repair_attempts"] });
     let gate = Gate::requested(&check, &place.cwd, &redactor).await?;
@@ -262,7 +269,7 @@ async fn accept(
             "fresh_context": fresh_context, "reviewed": reviewed }),
         task_id,
         revision: task.revision,
-        workspace_id: Some(workspace),
+        workspace_id: workspace,
         choice,
         fresh_context,
         reviewed,
@@ -514,7 +521,7 @@ async fn go_on(shared: &Arc<Shared>, step: DueStep) -> Result<(), SeiError> {
         gate.redactor = ready.redactor;
     }
     let hold = loop {
-        match shared.checkpoints.hold(ready.place.checkout) {
+        match shared.hold(&ready.place) {
             Ok(hold) => break hold,
             // It stays due for the next daemon.
             Err(_) if shared.life.lock().unwrap().phase >= Phase::Closed => return Ok(()),

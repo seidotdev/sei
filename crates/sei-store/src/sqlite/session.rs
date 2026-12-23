@@ -169,7 +169,7 @@ fn delegate(
         provider: req.provider.clone(),
         model: req.model.clone(),
     };
-    let mut delegated = create(tx, req.workspace_id, &req.title, &choice, None)?;
+    let mut delegated = create(tx, req.workspace_id, &req.title, &choice, None, None)?;
     let physical = delegated.physical_session_id;
     let input = prompt(
         tx,
@@ -197,15 +197,17 @@ pub(super) fn create(
     title: &str,
     choice: &Choice,
     goal: Option<&str>,
+    lead: Option<&str>,
 ) -> Result<DelegatedSession> {
-    // The workspace must be live and its project active; the coordinator delegates.
+    // The workspace must be live and its project active. The Bot in charge of the Task delegates,
+    // and else the project's coordinator.
     let (project, coordinator, host): (String, String, Option<String>) = tx
         .query_row(
-            "SELECT w.project_id, a.id, (SELECT id FROM hosts WHERE kind='local' AND deleted_at IS NULL ORDER BY created_at LIMIT 1)
+            "SELECT w.project_id, coalesce(?2,a.id), (SELECT id FROM hosts WHERE kind='local' AND deleted_at IS NULL ORDER BY created_at LIMIT 1)
              FROM workspaces w JOIN projects p ON p.id=w.project_id AND p.deleted_at IS NULL
              JOIN agents a ON a.project_id=p.id AND a.bot_role='project_coordinator'
-             WHERE w.id=? AND w.archived_at IS NULL AND w.deleted_at IS NULL",
-            [workspace.to_string()],
+             WHERE w.id=?1 AND w.archived_at IS NULL AND w.deleted_at IS NULL",
+            (workspace.to_string(), lead),
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
@@ -233,7 +235,7 @@ pub(super) fn create(
         session_id: session,
         physical_session_id: physical,
         coordinator_id: coordinator.parse().map_err(|_| StoreError::Reconcile)?,
-        workspace_id: workspace,
+        workspace_id: Some(workspace),
         fresh: true,
         status: "running".into(),
         prompt_event_id: None,
@@ -339,7 +341,7 @@ fn switch(
         choose(tx, session, choice)?;
         receipt(tx, &caller, key, SWITCH, &digest, choice)?;
     }
-    (list(tx)?.into_iter())
+    (list(tx, "session")?.into_iter())
         .find(|s| s.session_id == session)
         .ok_or(StoreError::Conflict)
 }
@@ -362,7 +364,7 @@ pub(super) fn reopen(
     // at rest needs a new one, and only when that was asked for.
     // On another harness or model its thread does not matter, only that its last turn did end.
     type Last = (
-        String,
+        Option<String>,
         String,
         i64,
         Option<String>,
@@ -374,15 +376,15 @@ pub(super) fn reopen(
     );
     let (workspace, coordinator, ordinal, thread, host, same, last, account, goes_on): Last = tx
         .query_row(
-            "SELECT a.workspace_id,a.parent_agent_id,
+            "SELECT a.workspace_id,iif(a.kind='bot',a.id,a.parent_agent_id),
                (SELECT coalesce(max(ordinal),0) FROM physical_sessions WHERE agent_id=a.id),p.native_thread_id,
                coalesce(p.host_id,(SELECT id FROM hosts WHERE kind='local' AND deleted_at IS NULL ORDER BY created_at LIMIT 1)),
                coalesce(p.provider=?2 AND (?3 IS NULL OR p.model IS ?3),0),p.id,p.account_ref,
                a.status='idle' AND (p.id IS NULL OR (p.status='closed' AND p.native_thread_id IS NOT NULL)
                  OR NOT (p.provider=?2 AND (?3 IS NULL OR p.model IS ?3)))
              FROM agents a LEFT JOIN physical_sessions p ON p.id=a.active_physical_session_id
-             JOIN workspaces w ON w.id=a.workspace_id AND w.archived_at IS NULL AND w.deleted_at IS NULL
-             WHERE a.id=?1 AND a.kind='session' AND a.status IN ('idle','error') AND a.deleted_at IS NULL",
+             LEFT JOIN workspaces w ON w.id=a.workspace_id AND w.archived_at IS NULL AND w.deleted_at IS NULL
+             WHERE a.id=?1 AND iif(a.kind='bot',a.paused_at IS NULL,w.id IS NOT NULL) AND a.status IN ('idle','error') AND a.deleted_at IS NULL",
             (session.to_string(), &choice.provider, &choice.model),
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
         )
@@ -444,7 +446,8 @@ pub(super) fn reopen(
         session_id: session,
         physical_session_id: physical,
         coordinator_id: coordinator.parse().map_err(|_| StoreError::Reconcile)?,
-        workspace_id: workspace.parse().map_err(|_| StoreError::Reconcile)?,
+        workspace_id: (workspace.map(|id| id.parse()).transpose())
+            .map_err(|_| StoreError::Reconcile)?,
         fresh: true,
         status: "running".into(),
         prompt_event_id: None,
@@ -507,15 +510,15 @@ pub(super) fn progress(
     }))
 }
 
-fn list(db: &rusqlite::Connection) -> Result<Vec<SessionSummary>> {
+fn list(db: &rusqlite::Connection, kind: &str) -> Result<Vec<SessionSummary>> {
     let mut query = db.prepare(
         "SELECT id,title,status,project_id,workspace_id,updated_at,
            (SELECT provider FROM physical_sessions p WHERE p.agent_id=agents.id ORDER BY ordinal DESC LIMIT 1),
-           model_config_json
+           model_config_json,CASE kind WHEN 'bot' THEN slug END
          FROM agents
-         WHERE kind='session' AND deleted_at IS NULL ORDER BY updated_at DESC, id DESC",
+         WHERE kind=? AND deleted_at IS NULL ORDER BY updated_at DESC, id DESC",
     )?;
-    let rows = query.query_map([], |r| {
+    let rows = query.query_map([kind], |r| {
         let text = |i: usize| r.get::<_, Option<String>>(i);
         Ok((
             r.get::<_, String>(0)?,
@@ -526,10 +529,11 @@ fn list(db: &rusqlite::Connection) -> Result<Vec<SessionSummary>> {
             r.get::<_, String>(5)?,
             text(6)?,
             r.get::<_, String>(7)?,
+            text(8)?,
         ))
     })?;
     rows.map(|row| {
-        let (id, title, status, project, workspace, updated_at, ran_on, choice) = row?;
+        let (id, title, status, project, workspace, updated_at, ran_on, choice, bot) = row?;
         let next: Option<Choice> = serde_json::from_str(&choice).ok();
         // A fork that has not run yet has only the choice.
         let provider = match (ran_on, &next) {
@@ -539,6 +543,7 @@ fn list(db: &rusqlite::Connection) -> Result<Vec<SessionSummary>> {
         };
         Ok(SessionSummary {
             session_id: id.parse().map_err(|_| StoreError::Reconcile)?,
+            bot,
             title,
             status,
             // Sessions from before there was a choice stay on the harness they ran on.
@@ -900,7 +905,7 @@ fn reconcile(tx: &Transaction<'_>, adopted: &[PhysicalSessionId]) -> Result<Vec<
     let open: Vec<(String, String)> = tx
         .prepare(
             "SELECT a.id,p.id FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
-             WHERE a.kind='session' AND a.status='running' AND p.status='delivering' AND a.deleted_at IS NULL
+             WHERE a.status='running' AND p.status='delivering' AND a.deleted_at IS NULL
                AND NOT EXISTS(SELECT 1 FROM run_steps s WHERE s.agent_id=a.id AND s.phase='pending')",
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1155,8 +1160,12 @@ impl SessionStore for StorePool {
 
     async fn list_sessions(&self) -> StoreResult<Vec<SessionSummary>> {
         let pool = self.clone();
-        blocking::unblock(move || pool.read(list))
+        blocking::unblock(move || pool.read(|db| list(db, "session")))
             .await
             .map_err(Into::into)
+    }
+
+    async fn conversations(&self) -> StoreResult<Vec<SessionSummary>> {
+        self.reading(|db| list(db, "bot")).await
     }
 }

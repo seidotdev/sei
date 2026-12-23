@@ -1,0 +1,632 @@
+//! Bots: who they are, where they may work, and the Tasks they suggest. A Bot starts nothing by
+//! itself unless rules that the model has no say in allow exactly that.
+use super::{
+    Result, StoreError, StorePool, graph, handoff,
+    project::{NOW, new_id, root_segment},
+    session,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction};
+use sei_types::{
+    id::{AgentId, PhysicalSessionId, ProjectId, WorkItemId},
+    sanitize::canonical_content_sha256,
+    store::{
+        BotChange, BotDraft, BotStore, BotView, Choice, DispatchGrant, Proposal, Proposed,
+        StoreCaller, StoreResult,
+    },
+};
+use serde_json::json;
+
+const CREATE: &str = "bot.create";
+const CHANGE: &str = "bot.change";
+const PROPOSE: &str = "bot.propose";
+/// Suggestions of one Bot that may wait for an answer at the same time.
+const WAITING: i64 = 20;
+/// Longest a Bot may start work by itself before somebody has to say so again.
+const MOST_DAYS: u32 = 90;
+/// Longest title and longest text of a suggestion, in bytes.
+const TITLE: usize = 300;
+const TEXT: usize = 32 * 1024;
+
+/// Whether the Bot `b` may work in the project `p`.
+const IN_SCOPE: &str = "(p.deleted_at IS NULL AND CASE b.bot_role WHEN 'space_coordinator' THEN 1
+    WHEN 'project_coordinator' THEN b.project_id=p.id
+    ELSE EXISTS(SELECT 1 FROM bot_projects bp WHERE bp.bot_id=b.id AND bp.project_id=p.id) END)";
+
+/// The Task `w` is in the charge of a Bot that somebody paused.
+pub(super) const PAUSED: (&str, &str) = (
+    "EXISTS(SELECT 1 FROM agents b WHERE b.id=w.owner_agent_id AND b.paused_at IS NOT NULL)",
+    "the Bot in charge of this Task is paused; `sei bot resume` lets it go on",
+);
+/// The Task `w` is in the charge of a Bot that no longer works in its project.
+pub(super) const UNBOUND: (&str, &str) = (
+    "EXISTS(SELECT 1 FROM agents b WHERE b.id=w.owner_agent_id AND b.bot_role='specialist'
+       AND NOT EXISTS(SELECT 1 FROM bot_projects bp WHERE bp.bot_id=b.id AND bp.project_id=w.project_id))",
+    "the Bot in charge of this Task no longer works in its project",
+);
+
+fn allows(db: &Connection, bot: &str, project: &str) -> Result<bool> {
+    Ok(db.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM agents b,projects p WHERE b.id=? AND p.id=? AND {IN_SCOPE})"
+        ),
+        [bot, project],
+        |r| r.get(0),
+    )?)
+}
+
+fn scope(db: &Connection, bot: &str) -> Result<Vec<ProjectId>> {
+    let mut query = db.prepare_cached(&format!(
+        "SELECT p.id FROM projects p JOIN agents b ON b.id=? WHERE {IN_SCOPE} ORDER BY p.id"
+    ))?;
+    let ids = query.query_map([bot], |r| r.get::<_, String>(0))?;
+    ids.map(|id| id?.parse().map_err(|_| StoreError::Reconcile))
+        .collect()
+}
+
+/// What a grant holds for. Another harness or model is another Bot as far as trust goes.
+fn runs_on(choice: &Choice) -> String {
+    let model = choice.model.as_deref().unwrap_or("default");
+    format!("{}/{model}", choice.provider)
+}
+
+fn choice(db: &Connection, bot: &str) -> Result<Option<Choice>> {
+    let config: String = db.query_row(
+        "SELECT model_config_json FROM agents WHERE id=?",
+        [bot],
+        |r| r.get(0),
+    )?;
+    Ok(match config.as_str() {
+        "{}" => None,
+        config => Some(serde_json::from_str(config)?),
+    })
+}
+
+fn views(db: &Connection, only: Option<&str>) -> Result<Vec<BotView>> {
+    let only = only.map(|name| name.strip_prefix('@').unwrap_or(name));
+    let mut query = db.prepare(
+        "SELECT id,slug,title,bot_role,persona_json->>'$.specialty',status,paused_at FROM agents
+         WHERE kind='bot' AND bot_role IS NOT NULL AND deleted_at IS NULL AND status<>'archived'
+           AND (?1 IS NULL OR id=?1 OR slug=?1) ORDER BY bot_role<>'space_coordinator',bot_role<>'project_coordinator',slug",
+    )?;
+    type Row = (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+    );
+    let rows: Vec<Row> = query
+        .query_map([only], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    rows.into_iter()
+        .map(|(id, slug, title, role, specialty, status, paused_at)| {
+            Ok(BotView {
+                projects: scope(db, &id)?,
+                choice: choice(db, &id)?,
+                dispatch: grants(db, &id)?,
+                proposals: proposals(db, &id)?,
+                id: id.parse().map_err(|_| StoreError::Reconcile)?,
+                slug,
+                title,
+                role: serde_json::from_value(json!(role))?,
+                specialty,
+                status,
+                paused_at,
+            })
+        })
+        .collect()
+}
+
+fn view(db: &Connection, id: &str) -> Result<BotView> {
+    views(db, Some(id))?.pop().ok_or(StoreError::Conflict)
+}
+
+/// The latest say about each project, also when it holds no longer.
+fn grants(db: &Connection, bot: &str) -> Result<Vec<DispatchGrant>> {
+    let mut query = db.prepare_cached(&format!(
+        "SELECT id,project_id,model,policy_json->>'$.max_open',expires_at,
+           coalesce(revoked_reason,CASE WHEN expires_at<={NOW} THEN 'expired' WHEN suspended_at IS NOT NULL THEN 'suspended' END)
+         FROM standing_grants g WHERE bot_id=? AND grant_kind='auto_dispatch' AND rowid=(SELECT max(rowid)
+           FROM standing_grants o WHERE o.bot_id=g.bot_id AND o.project_id=g.project_id AND o.grant_kind='auto_dispatch')
+         ORDER BY project_id"
+    ))?;
+    type Row = (String, String, String, u32, String, Option<String>);
+    let rows: Vec<Row> = query
+        .query_map([bot], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    rows.into_iter()
+        .map(
+            |(id, project, model, max_open, expires_at, revoked_reason)| {
+                Ok(DispatchGrant {
+                    id,
+                    project_id: project.parse().map_err(|_| StoreError::Reconcile)?,
+                    model,
+                    max_open,
+                    expires_at,
+                    revoked_reason,
+                })
+            },
+        )
+        .collect()
+}
+
+fn proposals(db: &Connection, bot: &str) -> Result<Vec<WorkItemId>> {
+    let mut query = db.prepare_cached(
+        "SELECT id FROM work_items WHERE owner_agent_id=? AND proposed_in IS NOT NULL
+           AND plan_status='draft' AND lifecycle='open' ORDER BY id",
+    )?;
+    let ids = query.query_map([bot], |r| r.get::<_, String>(0))?;
+    ids.map(|id| id?.parse().map_err(|_| StoreError::Reconcile))
+        .collect()
+}
+
+fn slug_ok(slug: &str) -> bool {
+    (1..=40).contains(&slug.len())
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && (slug.bytes()).all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &BotDraft) -> Result<BotView> {
+    let caller = session::caller_key(tx, caller)?;
+    if new.idempotency_key.trim().is_empty()
+        || new.title.trim().is_empty()
+        || new.title.len() > TITLE
+        || new.specialty.len() > TEXT
+        || (new.choice.as_ref()).is_some_and(|c| c.provider.trim().is_empty())
+    {
+        return Err(StoreError::InvalidEvent);
+    }
+    if !slug_ok(&new.slug) {
+        return Err(StoreError::CannotRun(
+            "a Bot's name has 1 to 40 small letters, digits and single hyphens between them",
+        ));
+    }
+    if new.specialty.trim().is_empty() {
+        return Err(StoreError::CannotRun(
+            "say what the Bot is for with `--specialty`; it turns down everything else",
+        ));
+    }
+    let digest = canonical_content_sha256(&serde_json::to_value(new)?)?;
+    if let Some(json) = session::prior_receipt(tx, &caller, &new.idempotency_key, CREATE, &digest)?
+    {
+        return view(tx, &serde_json::from_str::<String>(&json)?);
+    }
+    let taken = tx
+        .prepare("SELECT 1 FROM agents WHERE slug=?")?
+        .exists([&new.slug])?;
+    if taken {
+        return Err(StoreError::CannotRun(
+            "a Bot has this name already; a Bot is the same one everywhere, so add projects to it with `sei bot set --bind`",
+        ));
+    }
+    let id: AgentId = new_id("agt_");
+    let id = id.to_string();
+    let config = match &new.choice {
+        Some(choice) => serde_json::to_string(choice)?,
+        None => "{}".to_owned(),
+    };
+    let head = root_segment(tx)?;
+    tx.execute(
+        &format!("INSERT INTO agents(id,kind,bot_role,head_segment_id,slug,title,model_config_json,persona_json,created_at,updated_at)
+         VALUES(?,'bot','specialist',?,?,?,?,?,{NOW},{NOW})"),
+        (&id, head, &new.slug, new.title.trim(), config, json!({ "specialty": new.specialty.trim() }).to_string()),
+    )?;
+    for project in &new.projects {
+        bind(tx, &id, *project)?;
+    }
+    session::receipt(tx, &caller, &new.idempotency_key, CREATE, &digest, &id)?;
+    view(tx, &id)
+}
+
+fn bind(tx: &Transaction<'_>, bot: &str, project: ProjectId) -> Result<()> {
+    let known = tx
+        .prepare_cached("SELECT 1 FROM projects WHERE id=? AND deleted_at IS NULL")?
+        .exists([project.to_string()])?;
+    if !known {
+        return Err(StoreError::CannotRun("there is no such project"));
+    }
+    tx.execute(
+        &format!(
+            "INSERT OR IGNORE INTO bot_projects(bot_id,project_id,created_at) VALUES(?,?,{NOW})"
+        ),
+        (bot, project.to_string()),
+    )?;
+    Ok(())
+}
+
+fn revoke(tx: &Transaction<'_>, bot: &str, project: &str, why: &str) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE standing_grants SET revoked_at={NOW},revoked_reason=?
+             WHERE bot_id=? AND project_id=? AND grant_kind='auto_dispatch' AND revoked_at IS NULL"
+        ),
+        (why, bot, project),
+    )?;
+    Ok(())
+}
+
+fn change(
+    tx: &Transaction<'_>,
+    by: &StoreCaller,
+    key: &str,
+    bot: AgentId,
+    change: &BotChange,
+) -> Result<BotView> {
+    let caller = session::caller_key(tx, by)?;
+    if key.trim().is_empty() {
+        return Err(StoreError::InvalidEvent);
+    }
+    let digest = canonical_content_sha256(&json!({ "bot_id": bot, "change": change }))?;
+    let id = bot.to_string();
+    let before = view(tx, &id)?;
+    // Asked for again: what was changed since stays changed.
+    if session::prior_receipt(tx, &caller, key, CHANGE, &digest)?.is_some() {
+        return Ok(before);
+    }
+    match change {
+        BotChange::Choose(choice) => {
+            if choice.provider.trim().is_empty() {
+                return Err(StoreError::InvalidEvent);
+            }
+            tx.execute(
+                &format!("UPDATE agents SET model_config_json=?,updated_at={NOW} WHERE id=?"),
+                (serde_json::to_string(choice)?, &id),
+            )?;
+        }
+        BotChange::Projects { bind: to, unbind } => {
+            if before.role != sei_types::schema::BotRole::Specialist {
+                return Err(StoreError::CannotRun(
+                    "a coordinator's projects are given: @sei has all of them, and any other its own",
+                ));
+            }
+            for project in unbind {
+                tx.execute(
+                    "DELETE FROM bot_projects WHERE bot_id=? AND project_id=?",
+                    (&id, project.to_string()),
+                )?;
+            }
+            for project in to {
+                bind(tx, &id, *project)?;
+            }
+        }
+        BotChange::AllowDispatch {
+            project_id,
+            max_open,
+            days,
+        } => {
+            let project = project_id.to_string();
+            if !allows(tx, &id, &project)? {
+                return Err(StoreError::CannotRun(
+                    "the Bot does not work in this project",
+                ));
+            }
+            if *max_open == 0 || *days == 0 || *days > MOST_DAYS {
+                return Err(StoreError::CannotRun(
+                    "it needs a number of open Tasks of at least 1, for 1 to 90 days",
+                ));
+            }
+            let choice = before.choice.as_ref().ok_or(StoreError::CannotRun(
+                "choose what the Bot runs on first; the permission holds for that model only",
+            ))?;
+            let (member, device) = match by {
+                StoreCaller::Device { id, member_id } => (member_id.as_str(), Some(id.to_string())),
+                _ => (handoff::LOCAL_OWNER, None),
+            };
+            revoke(tx, &id, &project, "replaced")?;
+            tx.execute(
+                &format!("INSERT INTO standing_grants(id,bot_id,project_id,scope,model,grant_kind,policy_json,granted_by_member,granted_by_device,expires_at,created_at)
+                 VALUES(?,?,?,'leaf_task',?,'auto_dispatch',?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||?||' days'),{NOW})"),
+                (format!("grt_{}", ulid::Ulid::generate()), &id, &project, runs_on(choice),
+                 json!({ "max_open": max_open }).to_string(), member, device, days),
+            )?;
+        }
+        BotChange::ProposeFirst { project_id } => {
+            revoke(tx, &id, &project_id.to_string(), "withdrawn")?;
+        }
+        BotChange::Pause => {
+            tx.execute(
+                &format!("UPDATE agents SET paused_at=coalesce(paused_at,{NOW}),updated_at={NOW} WHERE id=?"),
+                [&id],
+            )?;
+        }
+        BotChange::Resume => {
+            tx.execute(
+                &format!("UPDATE agents SET paused_at=NULL,updated_at={NOW} WHERE id=?"),
+                [&id],
+            )?;
+        }
+    }
+    session::receipt(tx, &caller, key, CHANGE, &digest, &id)?;
+    view(tx, &id)
+}
+
+/// Refused if this is a Bot that takes no input now. Anything else is for others to judge.
+pub(super) fn listens(db: &Connection, agent: &str) -> Result<()> {
+    let why: Option<u8> = db
+        .query_row(
+            "SELECT CASE WHEN paused_at IS NOT NULL THEN 0 WHEN model_config_json='{}' THEN 1 END
+             FROM agents WHERE id=? AND kind='bot'",
+            [agent],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    match why {
+        None => Ok(()),
+        Some(0) => Err(StoreError::CannotRun(
+            "this Bot is paused; `sei bot resume` lets it go on",
+        )),
+        Some(_) => Err(StoreError::CannotRun(
+            "choose what this Bot runs on first, with `sei bot set --harness`",
+        )),
+    }
+}
+
+/// The Bot's own turn, and those of the runs it is in charge of.
+fn at_work(db: &Connection, bot: &str) -> Result<Vec<AgentId>> {
+    let mut query = db.prepare(
+        "SELECT id FROM agents WHERE id=?1 AND status='running'
+         UNION SELECT a.id FROM runs r JOIN work_items w ON w.id=r.task_id JOIN agents a ON a.id=r.agent_id
+           WHERE w.owner_agent_id=?1 AND r.outcome IS NULL AND a.status='running'",
+    )?;
+    let ids = query.query_map([bot], |r| r.get::<_, String>(0))?;
+    ids.map(|id| id?.parse().map_err(|_| StoreError::Reconcile))
+        .collect()
+}
+
+fn propose(
+    tx: &Transaction<'_>,
+    turn: PhysicalSessionId,
+    key: &str,
+    asked: &Proposal,
+) -> Result<WorkItemId> {
+    let turn = turn.to_string();
+    let bot: String = tx
+        .query_row(
+            "SELECT a.id FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
+             WHERE p.id=? AND p.status='delivering' AND a.kind='bot' AND a.status='running' AND a.paused_at IS NULL",
+            [&turn],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(StoreError::Fenced)?;
+    let long = |text: &Option<String>| text.as_ref().is_some_and(|text| text.len() > TEXT);
+    let title = asked.title.trim();
+    if key.trim().is_empty()
+        || title.is_empty()
+        || title.len() > TITLE
+        || long(&asked.objective)
+        || long(&asked.done_when)
+    {
+        return Err(StoreError::InvalidEvent);
+    }
+    // One harness may number its calls anew in each turn.
+    let key = format!("{turn}:{key}");
+    let digest = canonical_content_sha256(&serde_json::to_value(asked)?)?;
+    if let Some(json) = session::prior_receipt(tx, &bot, &key, PROPOSE, &digest)? {
+        return Ok(serde_json::from_str(&json)?);
+    }
+    let project = asked.project_id.to_string();
+    if !allows(tx, &bot, &project)? {
+        return Err(StoreError::CannotRun(
+            "this Bot does not work in that project",
+        ));
+    }
+    let waiting: i64 = tx.query_row(
+        "SELECT count(*) FROM work_items WHERE owner_agent_id=? AND proposed_in IS NOT NULL
+           AND plan_status='draft' AND lifecycle='open'",
+        [&bot],
+        |r| r.get(0),
+    )?;
+    if waiting >= WAITING {
+        return Err(StoreError::CannotRun(
+            "too many proposals of this Bot wait for an answer already",
+        ));
+    }
+    let id: WorkItemId = new_id("wrk_");
+    tx.execute(
+        &format!("INSERT INTO work_items(id,kind,origin_role,owner_agent_id,project_id,title,objective_md,done_when_md,plan_status,proposed_in,work_fingerprint,created_at,updated_at)
+         VALUES(?,'task','owner',?,?,?,?,?,'draft',?,?,{NOW},{NOW})"),
+        (id.to_string(), &bot, &project, title, &asked.objective, &asked.done_when, &turn,
+         canonical_content_sha256(&json!([project, title.to_lowercase()]))?),
+    )?;
+    session::receipt(tx, &bot, &key, PROPOSE, &digest, &id)?;
+    Ok(id)
+}
+
+/// The one suggestion of the turn that may start without asking, if there is such a one.
+fn direct(tx: &Transaction<'_>, turn: &str, named: &[ProjectId]) -> Result<Option<WorkItemId>> {
+    type Row = (String, String, String);
+    let of_turn: Vec<Row> = tx
+        .prepare("SELECT id,owner_agent_id,project_id FROM work_items WHERE proposed_in=?")?
+        .query_map([turn], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    // Two are a plan, and a plan is somebody's to approve.
+    let [(task, bot, project)] = of_turn.as_slice() else {
+        return Ok(None);
+    };
+    let plain: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_items w JOIN agents a ON a.id=w.owner_agent_id
+           JOIN physical_sessions p ON p.id=w.proposed_in AND p.agent_id=a.id AND p.status='closed'
+           WHERE w.id=? AND w.plan_status='draft' AND w.lifecycle='open' AND w.cancel_at IS NULL
+             AND w.parent_id IS NULL AND w.goal_id IS NULL AND a.paused_at IS NULL
+             AND NOT EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)
+             AND NOT EXISTS(SELECT 1 FROM work_item_edges e WHERE e.task_id=w.id)
+             -- Somebody said no to the same before.
+             AND NOT EXISTS(SELECT 1 FROM work_items o WHERE o.work_fingerprint=w.work_fingerprint
+               AND o.plan_status='rejected'))",
+        [task],
+        |r| r.get(0),
+    )?;
+    if !plain || !allows(tx, bot, project)? {
+        return Ok(None);
+    }
+    // All that the turn was told came from the person at the screen.
+    let attended: bool = tx.query_row(
+        "SELECT coalesce(min(q.attended=1 AND q.origin_local_uid IS NOT NULL),0) FROM agent_queue_items q
+         JOIN timeline_events e ON e.id=q.input_event_id WHERE q.agent_id=? AND e.physical_session_id=?",
+        [bot.as_str(), turn],
+        |r| r.get(0),
+    )?;
+    let named = match (named, scope(tx, bot)?.as_slice()) {
+        ([named], _) => Some(*named),
+        ([], [only]) => Some(*only),
+        // Which of them is for the person to say.
+        _ => None,
+    };
+    let told = attended && named.is_some_and(|named| named.to_string() == *project);
+    let granted = match choice(tx, bot)? {
+        None => false,
+        Some(choice) => tx.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM standing_grants g WHERE g.bot_id=?1 AND g.project_id=?2
+                   AND g.grant_kind='auto_dispatch' AND g.scope='leaf_task' AND g.model=?3
+                   AND g.revoked_at IS NULL AND g.suspended_at IS NULL AND g.expires_at>{NOW}
+                   AND (SELECT count(*) FROM work_items w WHERE w.owner_agent_id=?1 AND w.project_id=?2
+                     AND w.proposed_in IS NOT NULL AND w.plan_status='ready' AND w.lifecycle NOT IN ('completed','archived'))
+                     < g.policy_json->>'$.max_open')"
+            ),
+            (bot, project, runs_on(&choice)),
+            |r| r.get(0),
+        )?,
+    };
+    if !told && !granted {
+        return Ok(None);
+    }
+    match graph::approve(tx, task) {
+        Ok(()) => Ok(task.parse().ok()),
+        // It waits for somebody, as any other suggestion does.
+        Err(StoreError::CannotRun(_) | StoreError::Seals(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn settle(tx: &Transaction<'_>, turn: PhysicalSessionId, named: &[ProjectId]) -> Result<Proposed> {
+    let turn = turn.to_string();
+    let ready = direct(tx, &turn, named)?;
+    let mut query = tx.prepare(
+        "SELECT id FROM work_items WHERE proposed_in=? AND plan_status='draft' AND lifecycle='open' ORDER BY id",
+    )?;
+    let waiting = query
+        .query_map([turn], |r| r.get::<_, String>(0))?
+        .map(|id| id?.parse().map_err(|_| StoreError::Reconcile))
+        .collect::<Result<_>>()?;
+    Ok(Proposed { ready, waiting })
+}
+
+impl BotStore for StorePool {
+    async fn create_bot(&self, caller: &StoreCaller, draft: &BotDraft) -> StoreResult<BotView> {
+        let (caller, draft) = (caller.clone(), draft.clone());
+        self.queued(move |tx| create(tx, &caller, &draft)).await
+    }
+
+    async fn bots(&self, only: Option<&str>) -> StoreResult<Vec<BotView>> {
+        let (pool, only) = (self.clone(), only.map(str::to_owned));
+        blocking::unblock(move || pool.read(|db| views(db, only.as_deref())))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn change_bot(
+        &self,
+        caller: &StoreCaller,
+        key: &str,
+        bot: AgentId,
+        to: &BotChange,
+    ) -> StoreResult<BotView> {
+        let (caller, key, to) = (caller.clone(), key.to_owned(), to.clone());
+        self.queued(move |tx| change(tx, &caller, &key, bot, &to))
+            .await
+    }
+
+    async fn at_work_for(&self, bot: AgentId) -> StoreResult<Vec<AgentId>> {
+        let pool = self.clone();
+        blocking::unblock(move || pool.read(|db| at_work(db, &bot.to_string())))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn propose(
+        &self,
+        turn: PhysicalSessionId,
+        key: &str,
+        proposal: &Proposal,
+    ) -> StoreResult<WorkItemId> {
+        let (key, proposal) = (key.to_owned(), proposal.clone());
+        self.queued(move |tx| propose(tx, turn, &key, &proposal))
+            .await
+    }
+
+    async fn settle_proposals(
+        &self,
+        turn: PhysicalSessionId,
+        named: Vec<ProjectId>,
+    ) -> StoreResult<Proposed> {
+        self.queued(move |tx| settle(tx, turn, &named)).await
+    }
+
+    async fn said_in(&self, turn: PhysicalSessionId) -> StoreResult<Vec<String>> {
+        self.reading(move |db| {
+            // One that was purged meanwhile has no text, which is an error here: then nobody
+            // can tell what was said, and nothing starts by itself.
+            let mut query = db.prepare(
+                "SELECT e.payload_json->>'$.text' FROM agent_queue_items q
+                 JOIN timeline_events e ON e.id=q.input_event_id
+                 WHERE e.physical_session_id=? ORDER BY e.seq",
+            )?;
+            let said = query.query_map([turn.to_string()], |r| r.get(0))?;
+            Ok(said.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    async fn reports(
+        &self,
+        bot: AgentId,
+    ) -> StoreResult<std::collections::HashMap<String, String>> {
+        self.reading(move |db| {
+            let mut query = db.prepare(
+                "SELECT w.id,(SELECT e.payload_json->>'$.text' FROM timeline_events e
+                    WHERE e.physical_session_id=t.physical_session_id AND e.seq>w.context_reset_seq
+                      AND e.kind='message.assistant' AND e.codec=0 AND e.subagent_key IS NULL
+                    ORDER BY e.seq DESC LIMIT 1)
+                 FROM work_items w JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=w.id
+                    AND outcome IS NOT NULL ORDER BY admitted_at DESC,id DESC LIMIT 1)
+                 JOIN run_attempts t ON t.run_id=r.id AND t.attempt_no=r.attempt_no
+                 WHERE w.owner_agent_id=?",
+            )?;
+            let rows = query.query_map([bot.to_string()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            let mut reports = std::collections::HashMap::new();
+            for row in rows {
+                let (task, report) = row?;
+                reports.extend(report.map(|report| (task, report)));
+            }
+            Ok(reports)
+        })
+        .await
+    }
+}

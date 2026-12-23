@@ -1,0 +1,420 @@
+//! `sei bot`: specialists that answer, and suggest work that Sessions then carry out.
+use crate::{attended, by_a_person, call, fail, line, new_key, next_line, waited};
+use serde_json::{Value, json};
+use std::path::Path;
+
+#[derive(clap::Subcommand)]
+pub enum Bot {
+    /// Create a Bot. It has no files and no shell: it answers, and suggests Tasks.
+    Create {
+        /// What you call it by, such as `reviewer`.
+        slug: String,
+        /// What it answers and does. It turns down everything else.
+        #[arg(long, value_name = "TEXT")]
+        specialty: String,
+        /// The full IDs of the only projects it may suggest work in. Without any it only answers.
+        #[arg(long, value_name = "PROJECT", value_delimiter = ',')]
+        projects: Vec<String>,
+        #[arg(long)]
+        title: Option<String>,
+        /// codex or claude. The work it starts runs on the same.
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long, requires = "harness")]
+        model: Option<String>,
+    },
+    /// Every Bot, with where it may work.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// One Bot, with what it may start by itself and what waits for you.
+    Status {
+        bot: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Say something to a Bot, and wait for its answer.
+    ///
+    /// What it suggests waits for you, except one single Task that you just asked for at a
+    /// terminal in a project that you named, and what `sei bot policy` lets it start.
+    Send { bot: String, message: String },
+    /// Change what a Bot runs on, or where it may work. Either ends what it may start by itself
+    /// there.
+    Set {
+        bot: String,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long, requires = "harness")]
+        model: Option<String>,
+        /// Projects it may work in from now on.
+        #[arg(long, value_name = "PROJECT", value_delimiter = ',')]
+        bind: Vec<String>,
+        /// Projects it may no longer work in. What runs there goes on.
+        #[arg(long, value_name = "PROJECT", value_delimiter = ',')]
+        unbind: Vec<String>,
+    },
+    /// Stop a Bot and all that runs for it. Nothing new starts for it until you resume it.
+    Pause { bot: String },
+    /// Let a paused Bot, and what waits for it, go on.
+    Resume { bot: String },
+    /// What a Bot suggested and nobody has answered yet.
+    Proposals {
+        #[command(subcommand)]
+        action: Proposals,
+    },
+    /// What a Bot may start without asking.
+    Policy {
+        #[command(subcommand)]
+        action: Policy,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub enum Proposals {
+    List {
+        bot: String,
+    },
+    /// Start it, in a sandbox of its own.
+    Approve {
+        bot: String,
+        task: String,
+    },
+    /// Turn it down. The Bot may not start the same work by itself later.
+    Withdraw {
+        bot: String,
+        task: String,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub enum Policy {
+    Get {
+        bot: String,
+    },
+    /// Let it start single Tasks of one project, or have it ask again.
+    Set {
+        bot: String,
+        #[arg(long)]
+        project: String,
+        /// Start Tasks without asking, on the model that the Bot has now.
+        #[arg(
+            long,
+            conflicts_with = "propose_first",
+            required_unless_present = "propose_first"
+        )]
+        allow_dispatch: bool,
+        #[arg(long)]
+        propose_first: bool,
+        /// How many of its Tasks may be open there at once.
+        #[arg(long, value_name = "N", default_value_t = 1)]
+        max_open: u32,
+        /// How long this holds.
+        #[arg(long, value_name = "N", default_value_t = 30)]
+        days: u32,
+    },
+}
+
+type Done = Result<(), (u8, String)>;
+
+fn text<'a>(from: &'a Value, key: &str) -> &'a str {
+    from[key].as_str().unwrap_or_default()
+}
+
+fn all(from: &Value) -> impl Iterator<Item = &Value> {
+    from.as_array().into_iter().flatten()
+}
+
+async fn find(home: &Path, bot: &str) -> Result<Value, (u8, String)> {
+    let name = bot.trim_start_matches('@');
+    let mut found = (call(home, "bot.list", json!({ "bot": name }), None).await).map_err(fail)?;
+    match found.get_mut(0).map(Value::take) {
+        Some(bot) => Ok(bot),
+        None => Err((
+            2,
+            format!("there is no Bot {}; see `sei bot list`", line(bot)),
+        )),
+    }
+}
+
+async fn change(home: &Path, bot: &str, params: Value) -> Result<Value, (u8, String)> {
+    let mut params = params;
+    params["bot"] = find(home, bot).await?["id"].take();
+    let done = call(home, "bot.change", params, Some(new_key())).await;
+    done.map_err(fail)
+}
+
+pub async fn run(home: &Path, action: Bot) -> Done {
+    match action {
+        Bot::Create {
+            slug,
+            specialty,
+            projects,
+            title,
+            harness,
+            model,
+        } => {
+            by_a_person().map_err(fail)?;
+            let params = json!({ "slug": slug.trim_start_matches('@'), "specialty": specialty,
+                "projects": projects, "title": title, "harness": harness, "model": model });
+            let bot = call(home, "bot.create", params, Some(new_key())).await;
+            show(&bot.map_err(fail)?);
+        }
+        Bot::List { json } => {
+            let bots = (call(home, "bot.list", json!({}), None).await).map_err(fail)?;
+            if json {
+                println!("{bots}");
+                return Ok(());
+            }
+            for bot in all(&bots) {
+                println!(
+                    "{}  {:<8}  @{}  {}",
+                    text(bot, "id"),
+                    state(bot),
+                    text(bot, "slug"),
+                    line(text(bot, "title"))
+                );
+            }
+        }
+        Bot::Status { bot, json } => {
+            let bot = find(home, &bot).await?;
+            if json {
+                println!("{bot}");
+                return Ok(());
+            }
+            show(&bot);
+            proposals(home, &bot).await?;
+        }
+        Bot::Send { bot, message } => return send(home, &bot, message).await,
+        Bot::Set {
+            bot,
+            harness,
+            model,
+            bind,
+            unbind,
+        } => {
+            by_a_person().map_err(fail)?;
+            if harness.is_none() && bind.is_empty() && unbind.is_empty() {
+                return Err((
+                    2,
+                    "say what to change: --harness, --bind or --unbind".into(),
+                ));
+            }
+            if !(bind.is_empty() && unbind.is_empty()) {
+                let params = json!({ "change": "projects", "bind": bind, "unbind": unbind });
+                change(home, &bot, params).await?;
+            }
+            if harness.is_some() {
+                let params = json!({ "change": "choose", "harness": harness, "model": model });
+                change(home, &bot, params).await?;
+            }
+            show(&find(home, &bot).await?);
+        }
+        Bot::Pause { bot } => {
+            let done = change(home, &bot, json!({ "change": "pause" })).await?;
+            println!("paused @{}", text(&done, "slug"));
+            for session in all(&done["stopped"]) {
+                println!("stopped {}", session.as_str().unwrap_or_default());
+            }
+            let left: Vec<&str> = all(&done["unconfirmed"])
+                .filter_map(Value::as_str)
+                .collect();
+            if !left.is_empty() {
+                let left = left.join(", ");
+                return Err((
+                    1,
+                    format!(
+                        "not seen to stop in time: {left}. Nothing new starts; pause again to go on"
+                    ),
+                ));
+            }
+        }
+        Bot::Resume { bot } => {
+            by_a_person().map_err(fail)?;
+            let done = change(home, &bot, json!({ "change": "resume" })).await?;
+            println!("@{} goes on", text(&done, "slug"));
+        }
+        Bot::Proposals { action } => return answer(home, action).await,
+        Bot::Policy { action } => match action {
+            Policy::Get { bot } => dispatch(&find(home, &bot).await?),
+            Policy::Set {
+                bot,
+                project,
+                allow_dispatch,
+                propose_first: _,
+                max_open,
+                days,
+            } => {
+                by_a_person().map_err(fail)?;
+                let params = match allow_dispatch {
+                    true => json!({ "change": "allow_dispatch", "project_id": project,
+                        "max_open": max_open, "days": days }),
+                    false => json!({ "change": "propose_first", "project_id": project }),
+                };
+                dispatch(&change(home, &bot, params).await?);
+            }
+        },
+    }
+    Ok(())
+}
+
+async fn answer(home: &Path, action: Proposals) -> Done {
+    let (bot, task, method) = match &action {
+        Proposals::List { bot } => return proposals(home, &find(home, bot).await?).await,
+        Proposals::Approve { bot, task } => (bot, task, "work_item.approve"),
+        Proposals::Withdraw { bot, task } => (bot, task, "work_item.cancel"),
+    };
+    by_a_person().map_err(fail)?;
+    let bot = find(home, bot).await?;
+    if !all(&bot["proposals"]).any(|id| id == task.as_str()) {
+        let why = "that is not one of its suggestions that wait; see `sei bot proposals list`";
+        return Err((2, why.into()));
+    }
+    let done = call(
+        home,
+        method,
+        json!({ "work_item_id": task }),
+        Some(new_key()),
+    )
+    .await;
+    let done = done.map_err(fail)?;
+    match (method, done["run"]["not_started"].as_str()) {
+        ("work_item.cancel", _) => println!("withdrawn {task}"),
+        (_, Some(why)) => {
+            let next = format!("start it with `sei tasks run {task}`");
+            return Err((
+                1,
+                format!("approved, but not started: {}; {next}", line(why)),
+            ));
+        }
+        _ => println!("started {task}; stop it with `sei tasks cancel {task}`"),
+    }
+    Ok(())
+}
+
+async fn send(home: &Path, bot: &str, message: String) -> Done {
+    let bot = find(home, bot).await?;
+    let before = open_tasks(home, &bot).await?;
+    let params = json!({ "target": bot["id"], "content": message, "interactive": attended() });
+    let sent = (call(home, "agent.send", params, Some(new_key())).await).map_err(fail)?;
+    if sent["redacted"] == true {
+        eprintln!("a secret was removed from this message; the Bot gets it without");
+    }
+    let params =
+        json!({ "target": bot["id"], "queue_item_id": sent["queue_item_id"], "wait": true });
+    let item = (call(home, "agent.queue_list", params, None).await).map_err(fail)?;
+    waited(&item)?;
+    // Newest first: its answer is what it said after the last thing it was told.
+    let params = json!({ "agent_id": bot["id"], "limit": 100 });
+    let page = (call(home, "diary.read", params, None).await).map_err(fail)?;
+    let mut said: Vec<&Value> = all(&page["entries"])
+        .take_while(|e| text(e, "kind") != "message.user")
+        .filter(|e| text(e, "kind") == "message.assistant")
+        .collect();
+    said.reverse();
+    for part in said {
+        println!("{}", text(part, "text"));
+        if part["truncated"] == true {
+            eprintln!(
+                "sei: shortened; `sei logs {}` has all of it",
+                text(&bot, "id")
+            );
+        }
+    }
+    let after = open_tasks(home, &bot).await?;
+    let id = |task: &Value| text(task, "id").to_owned();
+    let new = after
+        .iter()
+        .filter(|task| !before.iter().any(|b| id(b) == id(task)));
+    for task in new {
+        suggestion(&bot, task);
+    }
+    Ok(())
+}
+
+/// The Tasks this Bot is in charge of that are not closed.
+async fn open_tasks(home: &Path, bot: &Value) -> Result<Vec<Value>, (u8, String)> {
+    let mut tasks = (call(home, "work_item.board", json!({}), None).await).map_err(fail)?;
+    let tasks = tasks.as_array_mut().map(std::mem::take).unwrap_or_default();
+    let its = |task: &Value| task["bot_id"] == bot["id"] && text(task, "lifecycle") == "open";
+    Ok(tasks.into_iter().filter(its).collect())
+}
+
+async fn proposals(home: &Path, bot: &Value) -> Done {
+    let waiting = open_tasks(home, bot).await?;
+    for task in waiting.iter().filter(|t| text(t, "plan_status") == "draft") {
+        suggestion(bot, task);
+    }
+    Ok(())
+}
+
+/// One Task with where it runs, on what, and how to answer or stop it.
+fn suggestion(bot: &Value, task: &Value) {
+    let id = text(task, "id");
+    let waits = text(task, "plan_status") == "draft";
+    println!(
+        "{}  {}\n  project: {}\n  runs on: {}, in a sandbox",
+        if waits { "suggested" } else { "started" },
+        line(text(task, "title")),
+        text(task, "project_id"),
+        next_line(&bot["choice"])
+    );
+    for (name, key) in [("objective", "objective"), ("done when", "done_when")] {
+        if let Some(said) = task[key].as_str() {
+            println!("  {name}: {}", line(said));
+        }
+    }
+    let slug = text(bot, "slug");
+    match waits {
+        true => println!(
+            "  start it:  sei bot proposals approve {slug} {id}\n  turn down: sei bot proposals withdraw {slug} {id}"
+        ),
+        false => println!("  stop it:   sei tasks cancel {id}"),
+    }
+}
+
+fn state(bot: &Value) -> &str {
+    match bot["paused_at"].is_null() {
+        true => text(bot, "status"),
+        false => "paused",
+    }
+}
+
+fn show(bot: &Value) {
+    println!(
+        "{}  {}  @{}  {}",
+        text(bot, "id"),
+        state(bot),
+        text(bot, "slug"),
+        line(text(bot, "title"))
+    );
+    if let Some(specialty) = bot["specialty"].as_str() {
+        println!("  specialty: {}", line(specialty));
+    }
+    match bot["choice"].is_null() {
+        true => println!("  runs on: nothing yet; `sei bot set --harness` chooses"),
+        false => println!("  runs on: {}", next_line(&bot["choice"])),
+    }
+    dispatch(bot);
+}
+
+/// Each project with what the Bot may do there.
+fn dispatch(bot: &Value) {
+    if all(&bot["projects"]).next().is_none() {
+        println!("  no projects: it only answers");
+    }
+    for project in all(&bot["projects"]) {
+        let grant = all(&bot["dispatch"])
+            .find(|g| g["project_id"] == *project && g["revoked_reason"].is_null());
+        let may = match grant {
+            Some(grant) => format!(
+                "starts Tasks by itself on {}, {} open at most, until {}",
+                line(text(grant, "model")),
+                grant["max_open"],
+                text(grant, "expires_at")
+            ),
+            None => "asks first".into(),
+        };
+        println!("  {}  {may}", project.as_str().unwrap_or_default());
+    }
+}
