@@ -1,7 +1,10 @@
 //! Git over HTTPS, for the project's own repository only. A push is an action towards the outside
 //! like any other: it is stored first and sent once, and whatever becomes unclear is looked up.
 use super::{Current, Denied, PUSH, Shared, allowed, whole};
-use crate::effects::{self, Remote};
+use crate::{
+    daemon::guards,
+    effects::{self, Remote},
+};
 use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Limited};
 use hyper::{
@@ -9,6 +12,7 @@ use hyper::{
     body::{Frame, Incoming},
     header,
 };
+use sei_plugin::hook::Act;
 use sei_proxy::{Credential, Kind, Refused, git, through};
 use sei_store::{EffectStore, ProjectStore};
 use sei_types::{
@@ -142,6 +146,13 @@ async fn push(
         payload: json!({ "old": push.old, "new": push.new }),
         what: format!("Push commit {} to {}", &push.new[..12], push.name),
     };
+    let what = json!({ "session_id": held.session, "to": wish.destination, "branch": push.name,
+        "from": push.old, "commit": push.new });
+    // First, so that nobody is asked to approve what comes to nothing. It holds for this push
+    // only: the next one is asked about again.
+    let (id, project) = (wish.operation_id.clone(), held.project);
+    let agreed = guards::cleared(shared, project, Act::Push, &id, &what).await;
+    let agreed = agreed.map_err(Denied::scope)?;
     let intent = match shared.store.permit(&wish).await.map_err(failed)? {
         Permit::Go(intent) => intent,
         Permit::No(why) => return Err(Denied::scope(why)),
@@ -153,6 +164,7 @@ async fn push(
             return Err(Denied(StatusCode::FORBIDDEN, "GATE_REQUIRED", message));
         }
     };
+    drop(agreed);
     let (_cut, cut) = watch::channel(());
     let host = Host {
         shared: shared.clone(),
@@ -178,6 +190,7 @@ async fn push(
             let settled = effects::settle(&host.shared.store, &host, left).await?;
             done = settled.into_iter().next().unwrap_or(done);
         }
+        guards::observed(&host.shared, project, Act::Push, &id, &what, &done.state).await;
         Ok((done, host.answer.lock().unwrap().take()))
     });
     let sent = sending.await;

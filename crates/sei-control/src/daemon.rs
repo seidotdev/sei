@@ -46,6 +46,7 @@ mod deliveries;
 mod estop;
 mod feed;
 mod flows;
+mod guards;
 mod hosts;
 mod lent;
 mod memory;
@@ -226,6 +227,7 @@ struct Shared {
     tools: tools::Tools,
     plugins: plugins::Plugins,
     flows: flows::Flows,
+    guards: guards::Guards,
     /// Where services tell what happened.
     webhooks: Option<std::net::SocketAddr>,
     funnel: Option<u16>,
@@ -368,6 +370,7 @@ fn harmless(method: &str) -> bool {
             | "plugin.list"
             | "plugin.calls"
             | "plugin.flows"
+            | "plugin.hooks"
             | "channel.messages"
     ) || of_a_copy(method).is_some()
 }
@@ -777,6 +780,7 @@ pub async fn run(
         tools: Default::default(),
         plugins: Default::default(),
         flows: Default::default(),
+        guards: Default::default(),
         webhooks: config.webhooks,
         funnel: config.funnel,
         observe: config.observe,
@@ -2655,6 +2659,9 @@ async fn handle(
         "plugin.on" => flows::add(shared, params).await,
         "plugin.off" => flows::end(shared, params).await,
         "plugin.flows" => flows::list(shared, params).await,
+        "plugin.hook" => guards::add(shared, params).await,
+        "plugin.unhook" => guards::end(shared, params).await,
+        "plugin.hooks" => guards::list(shared, params).await,
         "channel.connect" => channels::connect(shared, params).await,
         "channel.remove" => channels::remove(shared, params).await,
         "channel.list" => channels::list(shared).await,

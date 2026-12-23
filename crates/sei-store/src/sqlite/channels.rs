@@ -547,15 +547,19 @@ fn next(tx: &Transaction<'_>, id: ConnectorId) -> Result<NextPart> {
     )?;
     let first = "e.connector_id=?1 AND e.state='pending' AND NOT EXISTS(SELECT 1 FROM effect_receipts o
         WHERE o.connector_id=e.connector_id AND o.channel_key=e.channel_key AND o.rowid<e.rowid AND o.state IN ('pending','sending'))";
-    let due: Option<(String, String, String)> = tx
+    type Part = (String, String, String, Option<String>);
+    let due: Option<Part> = tx
         .query_row(
-            &format!("SELECT e.operation_id,b.external_thread_key,e.payload_json->>'$.text' FROM effect_receipts e JOIN channel_bindings b ON b.id=e.channel_key
+            &format!("SELECT e.operation_id,b.external_thread_key,e.payload_json->>'$.text',
+               iif(EXISTS(SELECT 1 FROM effect_receipts o WHERE {SAME} AND o.rowid<e.rowid),NULL,
+                 (SELECT json_group_array(o.payload_json->>'$.text' ORDER BY o.rowid) FROM effect_receipts o WHERE {SAME}))
+             FROM effect_receipts e JOIN channel_bindings b ON b.id=e.channel_key
              WHERE {first} AND coalesce(e.next_attempt_at,'')<={NOW} ORDER BY e.rowid LIMIT 1"),
             [id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((operation, thread, text)) = due else {
+    let Some((operation, thread, text, whole)) = due else {
         let wait: Option<i64> = tx.query_row(
             &format!("SELECT cast((julianday(min(e.next_attempt_at))-julianday('now'))*86400000 AS INTEGER) FROM effect_receipts e WHERE {first}"),
             [id.to_string()],
@@ -574,6 +578,7 @@ fn next(tx: &Transaction<'_>, id: ConnectorId) -> Result<NextPart> {
         operation,
         thread,
         text,
+        whole: whole.map(|all| serde_json::from_str(&all)).transpose()?,
     })
 }
 

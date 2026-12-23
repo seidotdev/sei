@@ -125,6 +125,26 @@ pub enum Plugin {
         #[arg(long)]
         json: bool,
     },
+    /// Have a plugin asked before, or told after, some of what leaves its project: a delivery, a
+    /// push of an agent, an answer in a channel. What it is asked before is not done unless it
+    /// agrees.
+    Hook {
+        /// The full ID of the plugin.
+        plugin: String,
+        hook: String,
+    },
+    /// Ask or tell it no more.
+    Unhook {
+        /// The ID of the hook, as `sei plugin hooks` shows it.
+        hook: String,
+    },
+    /// Show which plugins of a project are asked before what, and which are told.
+    Hooks {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show who asked which plugin for what in a project, and how it ended, the last one first.
     Calls {
         #[arg(long)]
@@ -417,6 +437,24 @@ pub async fn run(home: PathBuf, action: Plugin) -> Result<(), (u8, String)> {
                 }
             }
         }
+        Plugin::Hook { plugin, hook } => {
+            by_a_person().map_err(fail)?;
+            let params = json!({ "plugin_id": plugin, "hook": hook });
+            print_hook(&ask("plugin.hook", params).await?);
+        }
+        Plugin::Unhook { hook } => {
+            by_a_person().map_err(fail)?;
+            ask("plugin.unhook", json!({ "hook_id": hook })).await?;
+            println!("ended {hook}");
+        }
+        Plugin::Hooks { project, json } => {
+            let found = ask("plugin.hooks", json!({ "project_id": project })).await?;
+            if json {
+                println!("{found}");
+                return Ok(());
+            }
+            (found["hooks"].as_array().into_iter().flatten()).for_each(print_hook);
+        }
         Plugin::Calls { project, json } => {
             let found = ask("plugin.calls", json!({ "project_id": project })).await?;
             if json {
@@ -442,6 +480,25 @@ pub async fn run(home: PathBuf, action: Plugin) -> Result<(), (u8, String)> {
         }
     }
     Ok(())
+}
+
+fn print_hook(hook: &Value) {
+    let acts = hook["acts"].as_array().into_iter().flatten();
+    let acts: Vec<_> = acts.filter_map(Value::as_str).collect();
+    let does = match hook["vetoes"] == true {
+        true => "has to agree before each",
+        false => "is told of each",
+    };
+    println!(
+        "{}  {} of {} {does} {}",
+        text(hook, "id"),
+        text(hook, "hook"),
+        text(hook, "package"),
+        acts.join(", ")
+    );
+    if let Some(why) = hook["broken"].as_str() {
+        println!("  cannot be asked: {}", line(why));
+    }
 }
 
 fn compare(found: &Value) {

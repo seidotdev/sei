@@ -357,6 +357,21 @@ sei plugin off <rule-id>
 - **Going on:** the plugin can have the same Task go on, also with another harness. Sei first makes sure that this one can take it. If not, the Task stays where it was and the plugin is told why. Pi and OpenCode need a model that you choose, so a plugin cannot change to them.
 - **Limits:** a Task that has run 10 times does not go on by itself. Neither does work that took 200 steps, or whose steps failed again and again. You get a card then, to try again or to end it.
 
+#### Plugins that look at what leaves
+
+You can have a plugin asked before work is delivered, before an agent pushes, or before an answer goes to a channel. If it says no, that is not done. Other plugins only look, and are told afterwards.
+
+```sh
+sei plugin hook <plugin-id> release.freeze       # from now on this has to agree first
+sei plugin hooks --project <project-id>          # who is asked or told, and what is wrong with it
+sei plugin unhook <hook-id>
+```
+
+- **It says no:** you see the reason, and no approval of yours takes its place. Repair what it found, or end the hook with `unhook`. Nothing is then sent by itself: deliver, push or answer again.
+- **It cannot be asked:** that counts as a no. This is so when the plugin was removed, when a new version no longer has the hook, or when it gives no clear answer in 60 seconds.
+- **What it cannot do:** change what is sent, or approve something for you.
+- **One that only looks** never holds anything up. If it fails, you see that in `sei plugin calls`.
+
 ## Bots
 
 A Bot answers you and suggests work. It has no files, no shell and no network, and does none of the work itself: each Task that it starts runs in a Session of its own, in a new [sandbox](#sandboxes) with a copy of the project. That needs a [model credential that Sei keeps](#credentials-that-sei-keeps); without one the Task is not started, and Sei never runs it outside of a sandbox instead. Every Space has `@sei`, which works in all projects, and one coordinator for each project. Choose what they run on once, such as `sei bot set @sei --harness codex`, before you talk to them. The Bots you create work only in the projects that you name.

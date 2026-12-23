@@ -59,7 +59,7 @@ impl Service {
         }
     }
 
-    fn says(&self, id: i64, sender: i64, text: &str) {
+    pub fn says(&self, id: i64, sender: i64, text: &str) {
         self.chat
             .lock()
             .unwrap()
@@ -69,7 +69,7 @@ impl Service {
             "from": { "id": sender, "is_bot": false, "first_name": "Ann" } } }));
     }
 
-    fn sent(&self) -> Vec<Value> {
+    pub fn sent(&self) -> Vec<Value> {
         self.chat.lock().unwrap().sent.clone()
     }
 

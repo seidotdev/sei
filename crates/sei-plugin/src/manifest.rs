@@ -1,5 +1,5 @@
 //! `plugin.json`: all that a plugin is and wants, to be read before any of its code runs.
-use crate::{CONTRACT, Invalid, no, schema, workflow::Workflow};
+use crate::{CONTRACT, Invalid, hook, no, schema, workflow::Workflow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,6 +39,9 @@ pub struct Manifest {
     /// Work that it can carry on from one event to the next, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub workflows: BTreeMap<String, Workflow>,
+    /// What it wants to be asked before, or told after, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hooks: BTreeMap<String, hook::Hook>,
     /// Everything in the package, by its path.
     pub files: BTreeMap<String, File>,
     /// What only a later version of the contract explains.
@@ -174,7 +177,18 @@ impl Manifest {
             }
             text(&workflow.about, name)?;
         }
-        if self.run.is_empty() && !(self.provides.is_empty() && self.workflows.is_empty()) {
+        for (name, hook) in &self.hooks {
+            let taken = self.provides.contains_key(name) || self.workflows.contains_key(name);
+            if !named(name) || hook.version == 0 || taken || hook.on.is_empty() {
+                return no(format!(
+                    "{name:?} cannot be the name of a hook, or has no version or nothing in `on`"
+                ));
+            }
+            text(&hook.about, name)?;
+        }
+        let nothing =
+            self.provides.is_empty() && self.workflows.is_empty() && self.hooks.is_empty();
+        if self.run.is_empty() && !nothing {
             return no("it offers something, but has no program to do it");
         }
         Ok(())
@@ -222,16 +236,21 @@ impl Manifest {
         found.map(String::as_str)
     }
 
-    /// What it does if it is asked for `name`. A step of a workflow changes nothing by itself.
+    /// What it does if it is asked for `name`. A step of a workflow and a hook change nothing by
+    /// themselves.
     pub fn does(&self, name: &str) -> Option<Capability> {
-        let step = |workflow: &Workflow| Capability {
-            version: workflow.version,
-            about: workflow.about.clone(),
+        let looks = |version: u32, about: &str| Capability {
+            version,
+            about: about.to_owned(),
             effect: Effect::Read,
             input: serde_json::json!({}),
             output: serde_json::json!({ "type": "object" }),
         };
-        (self.provides.get(name).cloned()).or_else(|| self.workflows.get(name).map(step))
+        let step = |workflow: &Workflow| looks(workflow.version, &workflow.about);
+        let hook = |hook: &hook::Hook| looks(hook.version, &hook.about);
+        (self.provides.get(name).cloned())
+            .or_else(|| self.workflows.get(name).map(step))
+            .or_else(|| self.hooks.get(name).map(hook))
     }
 
     /// All that it gets once it is approved, one in each line. A later version that asks for a line
@@ -251,15 +270,24 @@ impl Manifest {
             .map(|(name, version)| format!("use {name} {version} of another plugin"));
         let workflows = (self.workflows.iter())
             .map(|(name, workflow)| format!("say what comes next in {name} {}", workflow.version));
+        let hooks = self.hooks.iter().map(|(name, hook)| {
+            let on: Vec<_> = hook.on.iter().map(|act| act.name()).collect();
+            let does = match hook.does {
+                hook::Does::Veto => "say no before each",
+                hook::Does::Observe => "be told of each",
+            };
+            format!("{does} {} as {name} {}", on.join(", "), hook.version)
+        });
         access
             .chain(provides)
             .chain(needs)
             .chain(workflows)
+            .chain(hooks)
             .collect()
     }
 }
 
-const KNOWN: [&str; 5] = ["run", "access", "provides", "needs", "workflows"];
+const KNOWN: [&str; 6] = ["run", "access", "provides", "needs", "workflows", "hooks"];
 
 /// Whether this version of the contract covers one that a plugin was made for.
 fn made_for(version: &str) -> Result<(), Invalid> {

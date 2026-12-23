@@ -35,6 +35,8 @@ const CALL: Duration = Duration::from_secs(300);
 /// How long a program has to leave by itself once it answered, and to be gone when it is ended.
 const LEAVE: Duration = Duration::from_millis(500);
 const GONE: Duration = Duration::from_secs(5);
+/// How long one that is asked before something is done may take. Somebody waits for that.
+const VETO: Duration = Duration::from_secs(60);
 /// How long one stays ready that nobody uses. Its files are checked again after that.
 const IDLE: Duration = Duration::from_secs(600);
 /// How many plugins may wait for one another.
@@ -131,6 +133,7 @@ pub(super) async fn decide(shared: &Shared, params: &Value) -> Result<Value, Sei
         return Ok(json!({ "refused": new.digest }));
     }
     let _one = shared.plugins.changing.lock().await;
+    let _asked = shared.plugins.asked.write().await;
     let (space, digest) = (shared.path.clone(), new.digest.clone());
     blocking(move || plugin::unpack(&path, &digest, &space)).await?;
     let done = (shared.store).install_plugin(project, &new).await;
@@ -177,6 +180,7 @@ pub(super) async fn list(shared: &Shared, params: &Value) -> Result<Value, SeiEr
 pub(super) async fn remove(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
     let plugin = plugin_of(params)?;
     let _one = shared.plugins.changing.lock().await;
+    let _asked = shared.plugins.asked.write().await;
     shared.store.remove_plugin(plugin).await?;
     // From here on it can begin nothing. What it does now ends with it.
     let mut up = shared.plugins.up.lock().await;
@@ -194,6 +198,8 @@ pub(super) async fn remove(shared: &Shared, params: &Value) -> Result<Value, Sei
 
 #[derive(Default)]
 pub(super) struct Plugins {
+    /// Who may say no does not change between the last answer and what is done then.
+    pub(super) asked: tokio::sync::RwLock<()>,
     /// Files and what the store says of them change together.
     changing: tokio::sync::Mutex<()>,
     /// What each installed plugin is as long as it is in use.
@@ -349,6 +355,7 @@ struct Asked {
     capability: String,
     version: u32,
     input: Value,
+    limit: Duration,
     /// This plugin, whatever the project gets it from.
     only: Option<PluginId>,
 }
@@ -405,7 +412,7 @@ fn one(shared: &Arc<Shared>, asked: Asked, left: oneshot::Receiver<()>) -> Answe
             tokio::select! {
                 () = ready.ctx.cancelled() => "this plugin was stopped or changed",
                 _ = left => "nobody waits for this any more",
-                () = tokio::time::sleep(CALL) => "it took longer than five minutes",
+                () = tokio::time::sleep(asked.limit) => "it took too long",
             }
         };
         let (outcome, note, done) = run(shared, &ready, &manifest, &plugin, &asked, id, stop).await;
@@ -656,6 +663,7 @@ async fn talk(
                     capability,
                     version,
                     input,
+                    limit: CALL,
                     only: None,
                 };
                 let answer = match known {
@@ -692,7 +700,30 @@ pub(super) async fn step(
         capability: due.workflow.clone(),
         version: due.version,
         input: due.asked.clone(),
+        limit: CALL,
         only: Some(due.plugin),
+    };
+    ask(shared, asked).await
+}
+
+/// Ask a hook before something is done, or tell it what was. It gets nothing done by itself.
+pub(super) async fn told(
+    shared: &Arc<Shared>,
+    project: ProjectId,
+    hook: &sei_types::store::PluginHook,
+    input: Value,
+) -> Result<Value, String> {
+    let asked = Asked {
+        project,
+        session: None,
+        may: Effect::Read,
+        chain: Vec::new(),
+        parent: None,
+        capability: hook.hook.clone(),
+        version: hook.version,
+        input,
+        limit: VETO,
+        only: Some(hook.plugin),
     };
     ask(shared, asked).await
 }
@@ -727,6 +758,7 @@ pub(super) async fn call(
             capability,
             version,
             input: params["input"].clone(),
+            limit: CALL,
             only,
         };
         let done = ask(shared, asked).await;
@@ -837,6 +869,7 @@ pub(super) async fn used(
             .and_then(|v| v.try_into().ok())
             .unwrap_or(1),
         input: input.clone(),
+        limit: CALL,
         only: None,
     };
     ask(shared, asked).await.map(|output| output.to_string())

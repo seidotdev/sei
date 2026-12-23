@@ -3,6 +3,7 @@
 //! follows when they say so.
 use super::*;
 use crate::checkpoint::kept;
+use sei_plugin::hook::Act;
 use sei_store::{DeliveryStore, ProjectStore, TaskStore};
 use sei_types::{
     id::WorkItemId,
@@ -110,7 +111,7 @@ fn told(view: &DeliveryView, output: Option<String>, files: Vec<Change>) -> Valu
 }
 
 pub(super) async fn deliver(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     params: &Value,
     key: Option<String>,
 ) -> Result<Value, SeiError> {
@@ -148,7 +149,7 @@ pub(super) async fn deliver(
 
 /// `None` if the branch moved meanwhile, so that what was checked is not what would be there.
 async fn round(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     work: &Work,
     task: WorkItemId,
     line: &str,
@@ -229,11 +230,21 @@ async fn round(
             return failed(shared, &intent, &why, output).await.map(Some);
         }
     }
+    let (lines, from, at) = (work.lines.clone(), base.clone(), new.clone());
+    let files = git(move || lines.files(&from, &at)).await?;
+    let what = json!({ "task_id": task, "title": work.of.title, "to": line, "from": base,
+        "commit": new, "files": files });
+    let id = work.of.project.0;
+    let agreed = match guards::cleared(shared, id, Act::Deliver, operation, &what).await {
+        Ok(agreed) => agreed,
+        Err(why) => return failed(shared, &intent, &why, None).await.map(Some),
+    };
     let (lines, project, to) = (work.lines.clone(), work.project(), line.to_owned());
     if git(move || place(&lines, &project, &to)).await? != (old.clone(), base.clone()) {
         return Ok(None);
     }
     shared.store.begin_delivery(&intent).await?;
+    drop(agreed);
     let (lines, to, at) = (work.lines.clone(), line.to_owned(), new.clone());
     let fact = git(move || {
         let moved = lines.advance(&to, old.as_deref(), &at);
@@ -247,13 +258,10 @@ async fn round(
     })
     .await?;
     let view = shared.store.delivery_is(operation, fact).await?;
+    guards::observed(shared, id, Act::Deliver, operation, &what, &view.state).await;
     let (lines, project, to) = (work.lines.clone(), work.project(), line.to_owned());
-    let files = git(move || {
-        lines.show_line(&project, &to)?;
-        lines.files(&base, &new)
-    });
     // It is delivered already; to see it is another matter.
-    let files = files.await.unwrap_or_default();
+    let _ = git(move || lines.show_line(&project, &to)).await;
     Ok(Some(told(&view, None, files)))
 }
 

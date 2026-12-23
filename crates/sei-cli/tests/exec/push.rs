@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 const GIT_KEY: &str = "synth-git-key-5e1c90d3";
 
-struct GitHost {
+pub struct GitHost {
     server: std::process::Child,
     files: PathBuf,
 }
@@ -26,7 +26,7 @@ impl GitHost {
     }
 
     /// How many pushes arrived here, whatever became of them.
-    fn pushes(&self) -> usize {
+    pub fn pushes(&self) -> usize {
         self.asked()
             .matches("POST /acme/demo.git/git-receive-pack ok")
             .count()
@@ -57,16 +57,16 @@ fn git(repo: &Path, args: &[&str]) -> String {
     text(&out.stdout).trim().to_owned()
 }
 
-fn commit(repo: &Path, what: &str) -> String {
+pub fn commit(repo: &Path, what: &str) -> String {
     git(repo, &["commit", "-q", "--allow-empty", "-m", what]);
     git(repo, &["rev-parse", "HEAD"])
 }
 
-struct Ready {
-    host: GitHost,
+pub struct Ready {
+    pub host: GitHost,
     up: Option<Resident>,
-    repo: PathBuf,
-    project: String,
+    pub repo: PathBuf,
+    pub project: String,
     log: PathBuf,
     dir: tempfile::TempDir,
 }
@@ -74,7 +74,7 @@ struct Ready {
 const TOPIC: &str = "git:forge:push:refs/heads/topic";
 
 /// A project whose repository is at the host too, with leave to fetch and to push `topic`.
-fn ready() -> Ready {
+pub fn ready() -> Ready {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let (files, repo) = (home.join("host"), home.join("demo"));
@@ -126,7 +126,7 @@ fn ready() -> Ready {
 }
 
 impl Ready {
-    fn home(&self) -> &Path {
+    pub fn home(&self) -> &Path {
         self.dir.path()
     }
 
@@ -181,7 +181,7 @@ impl Ready {
             .collect()
     }
 
-    fn push(&self, to: &str) -> (i64, String) {
+    pub fn push(&self, to: &str) -> (i64, String) {
         self.run(&[&["push", "origin", &format!("HEAD:{to}")]])
             .remove(0)
     }
@@ -201,7 +201,7 @@ impl Ready {
     }
 
     /// Everything that was ever to be sent: where, and what became of it.
-    fn effects(&self) -> Vec<(String, String)> {
+    pub fn effects(&self) -> Vec<(String, String)> {
         let db = rusqlite::Connection::open(self.home().join("space/sei.db")).unwrap();
         let mut query = db
             .prepare("SELECT action,state FROM effect_receipts ORDER BY rowid")

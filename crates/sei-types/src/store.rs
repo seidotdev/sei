@@ -3117,6 +3117,8 @@ pub enum NextPart {
         operation: String,
         thread: String,
         text: String,
+        /// All parts of the message, if this is the first one.
+        whole: Option<Vec<String>>,
     },
     /// Nothing for so many milliseconds.
     Wait(u64),
@@ -3255,6 +3257,24 @@ pub struct PluginBinding {
     pub broken: Option<String>,
 }
 
+/// A plugin that is asked before, or told after, some of what leaves its project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginHook {
+    pub id: crate::id::HookId,
+    pub plugin: crate::id::PluginId,
+    pub package: String,
+    /// Which version of the plugin is there now.
+    pub generation: i64,
+    pub hook: String,
+    pub version: u32,
+    /// Nothing is done without it. Otherwise it only looks.
+    pub vetoes: bool,
+    pub acts: std::collections::BTreeSet<String>,
+    pub created_at: String,
+    /// Why it cannot be asked. What it can say no to is not done until the user changed that.
+    pub broken: Option<String>,
+}
+
 /// One time that somebody asked for something of a plugin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginCall {
@@ -3333,6 +3353,15 @@ pub trait PluginStore {
         &self,
         project: Option<crate::id::ProjectId>,
     ) -> StoreResult<Vec<PluginBinding>>;
+    /// The user has the plugin asked or told as it offers now under this name.
+    async fn add_plugin_hook(
+        &self,
+        plugin: crate::id::PluginId,
+        hook: &str,
+    ) -> StoreResult<PluginHook>;
+    async fn end_plugin_hook(&self, hook: crate::id::HookId) -> StoreResult<()>;
+    /// Those of the project, also those that are broken.
+    async fn plugin_hooks(&self, project: crate::id::ProjectId) -> StoreResult<Vec<PluginHook>>;
     /// Write down that this is about to be done, if the plugin still is what `call` says. Returns
     /// its number.
     async fn begin_plugin_call(&self, call: &PluginCall) -> StoreResult<i64>;

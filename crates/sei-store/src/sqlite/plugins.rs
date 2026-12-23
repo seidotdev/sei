@@ -5,10 +5,10 @@ use super::{
 };
 use rusqlite::{Connection, Row, Transaction};
 use sei_types::{
-    id::{PluginId, ProjectId},
+    id::{HookId, PluginId, ProjectId},
     store::{
         Plugin, PluginBinding, PluginCall, PluginCallView, PluginContent, PluginDecision,
-        PluginOutcome, PluginStore, StoreResult,
+        PluginHook, PluginOutcome, PluginStore, StoreResult,
     },
 };
 use std::collections::BTreeMap;
@@ -244,6 +244,74 @@ fn bind(
     no_circle(tx, project)
 }
 
+fn hooks(db: &Connection, also: &str, of: &str) -> Result<Vec<PluginHook>> {
+    let mut query = db.prepare_cached(&format!(
+        "SELECT h.id,h.plugin_id,p.package,p.generation,h.hook,h.version,h.vetoes,h.acts_json,h.created_at,p.removed_at IS NULL,
+                p.manifest_json->('$.hooks.'||json_quote(h.hook))
+         FROM plugin_hooks h JOIN plugins p ON p.id=h.plugin_id WHERE h.ended_at IS NULL AND {also}=? ORDER BY h.id"
+    ))?;
+    let mut rows = query.query([of])?;
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id = |n| row.get::<_, String>(n);
+        let (version, vetoes): (u32, bool) = (row.get(5)?, row.get(6)?);
+        let acts: std::collections::BTreeSet<String> = serde_json::from_str(&id(7)?)?;
+        let now: Option<String> = row.get(10)?;
+        let now: serde_json::Value = serde_json::from_str(now.as_deref().unwrap_or("null"))?;
+        let on = now["on"].as_array();
+        let covers = |act: &String| on.is_some_and(|on| on.iter().any(|one| one == act.as_str()));
+        let same = now["version"] == version
+            && (now["does"] == "veto") == vetoes
+            && acts.iter().all(covers);
+        all.push(PluginHook {
+            id: id(0)?.parse().map_err(|_| StoreError::Reconcile)?,
+            plugin: id(1)?.parse().map_err(|_| StoreError::Reconcile)?,
+            package: row.get(2)?,
+            generation: row.get(3)?,
+            hook: row.get(4)?,
+            version,
+            vetoes,
+            acts,
+            created_at: row.get(8)?,
+            broken: match (row.get(9)?, same) {
+                (true, true) => None,
+                (true, false) => Some("the plugin no longer does this as you approved it".into()),
+                (false, _) => Some("the plugin was removed".into()),
+            },
+        });
+    }
+    Ok(all)
+}
+
+fn add_hook(tx: &Transaction<'_>, plugin: PluginId, hook: &str) -> Result<PluginHook> {
+    let there = (some(tx, "p.id=?", &plugin.to_string())?.pop())
+        .ok_or(StoreError::CannotRun("there is no such plugin"))?;
+    let does = &there.content.manifest["hooks"][hook];
+    let Some(version) = does["version"].as_u64() else {
+        return Err(StoreError::CannotRun("that plugin has no such hook"));
+    };
+    // What was there before may be of an earlier version, and the user just looked at this one.
+    tx.execute(
+        &format!("UPDATE plugin_hooks SET ended_at={NOW} WHERE plugin_id=? AND hook=? AND ended_at IS NULL"),
+        (plugin.to_string(), hook),
+    )?;
+    let id: HookId = new_id("hok_");
+    tx.execute(
+        &format!(
+            "INSERT INTO plugin_hooks(id,plugin_id,hook,version,vetoes,acts_json,created_at) VALUES(?,?,?,?,?,?,{NOW})"
+        ),
+        (
+            id.to_string(),
+            plugin.to_string(),
+            hook,
+            version as i64,
+            does["does"] == "veto",
+            does["on"].to_string(),
+        ),
+    )?;
+    (hooks(tx, "h.id", &id.to_string())?.pop()).ok_or(StoreError::Reconcile)
+}
+
 /// `ended` is for a call that comes to nothing.
 fn note(tx: &Transaction<'_>, call: &PluginCall, refused: Option<&str>) -> Result<i64> {
     let ended = if refused.is_some() { NOW } else { "NULL" };
@@ -373,6 +441,30 @@ impl PluginStore for StorePool {
 
     async fn plugin_bindings(&self, project: Option<ProjectId>) -> StoreResult<Vec<PluginBinding>> {
         self.reading(move |db| bindings(db, project)).await
+    }
+
+    async fn add_plugin_hook(&self, plugin: PluginId, hook: &str) -> StoreResult<PluginHook> {
+        let hook = hook.to_owned();
+        self.queued(move |tx| add_hook(tx, plugin, &hook)).await
+    }
+
+    async fn end_plugin_hook(&self, hook: HookId) -> StoreResult<()> {
+        self.queued(move |tx| {
+            let ended = tx.execute(
+                &format!("UPDATE plugin_hooks SET ended_at={NOW} WHERE id=? AND ended_at IS NULL"),
+                [hook.to_string()],
+            )?;
+            match ended {
+                0 => Err(StoreError::CannotRun("there is no such hook")),
+                _ => Ok(()),
+            }
+        })
+        .await
+    }
+
+    async fn plugin_hooks(&self, project: ProjectId) -> StoreResult<Vec<PluginHook>> {
+        self.reading(move |db| hooks(db, "p.project_id", &project.to_string()))
+            .await
     }
 
     async fn begin_plugin_call(&self, call: &PluginCall) -> StoreResult<i64> {

@@ -19,9 +19,9 @@ fn sh(dir: &Path, script: &str) -> String {
     text(&out.stdout).trim().to_owned()
 }
 
-struct Works {
-    home: PathBuf,
-    project: String,
+pub struct Works {
+    pub home: PathBuf,
+    pub project: String,
     check: String,
 }
 
@@ -51,7 +51,7 @@ impl Works {
         task
     }
 
-    fn completed(&self, title: &str, script: &str, on: Option<&str>) -> String {
+    pub fn completed(&self, title: &str, script: &str, on: Option<&str>) -> String {
         let task = self.task(title, script, on);
         answer(&self.home, &["tasks", "complete", &task]);
         task
@@ -62,7 +62,7 @@ impl Works {
         log.lines().count()
     }
 
-    fn cards(&self) -> Vec<Value> {
+    pub fn cards(&self) -> Vec<Value> {
         let all = answer(&self.home, &["feed", "list", "--json"]);
         let all = all["cards"].as_array().unwrap().clone();
         all.into_iter()
@@ -70,7 +70,7 @@ impl Works {
             .collect()
     }
 
-    fn lines(&self) -> PathBuf {
+    pub fn lines(&self) -> PathBuf {
         let dir = format!("space/deliveries/{}.git", self.project);
         self.home.join(dir)
     }
@@ -80,7 +80,7 @@ impl Works {
     }
 }
 
-fn works() -> (tempfile::TempDir, Works, PathBuf, Resident) {
+pub fn works() -> (tempfile::TempDir, Works, PathBuf, Resident) {
     let (dir, project, _log, up) = ready();
     let home = dir.path().to_owned();
     let demo = home.join("demo");

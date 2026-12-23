@@ -59,6 +59,7 @@ sei plugin call text.count --project <project-id> --input '{"text": "one two"}'
 | `provides` | What others can ask for. `effect` is `read` if it changes nothing, else `write`. `input` and `output` are JSON Schemas; `pack` refuses a keyword that Sei does not check |
 | `needs` | What it asks other plugins for, with the version: `{"text.count": 1}` |
 | `workflows` | [Work that it carries on](#work-that-goes-on) |
+| `hooks` | [What leaves the project, before or after it does](#look-at-what-leaves) |
 | `requires` | Members of this file without which it must not run. A Sei that does not know one refuses the plugin |
 
 Raise the `version` of a capability when a question or an answer that was right before no longer is.
@@ -110,6 +111,31 @@ Its `output` has the new `state`, at most 64 KB, and exactly one of these:
 | `"done": "…"` | End it, with a last word for the user |
 
 A step can be asked for twice, and only one answer counts. So only decide in it, and do nothing.
+
+## Look at what leaves
+
+A hook is asked before something leaves the project, or told after it did.
+
+```json
+"hooks": {
+  "release.freeze": { "version": 1, "about": "No deliveries on a Friday", "does": "veto", "on": ["deliver"] },
+  "release.log": { "version": 1, "about": "Counts what was delivered", "does": "observe", "on": ["deliver", "push"] }
+}
+```
+
+The program gets a `call` with the name of the hook, and this as its `input`:
+
+- `act`: one of those in `on`.
+- `id`: the same before and after.
+- `what`: all that is about to happen, and exactly that:
+  - `deliver`: `task_id`, `title`, `to` (the branch), `from`, `commit`, `files`
+  - `push`: `session_id`, `to` (the repository), `branch`, `from`, `commit`
+  - `reply`: `channel`, `kind`, `to` (the thread), and `parts` with the whole text
+- `became`, only with `observe`: `done`, `failed`, or `unknown` if nobody can say.
+
+A `veto` hook has 60 seconds to give one of two `output`s: `{"ok": true}` or `{"refuse": "why"}`. Anything else stops what was about to happen, just as a refusal does. A hook cannot change what is done, and it cannot allow what the user still has to approve.
+
+The output of an `observe` hook is not used, and nobody waits for it. If too many are waiting, it is not told.
 
 ## Sign it
 

@@ -6,6 +6,7 @@ use crate::{channels as said, hooks};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, header, server::conn::http1};
 use hyper_util::rt::TokioIo;
+use sei_plugin::hook::Act;
 use sei_proxy::{Refused, Socket};
 use sei_store::ChannelStore;
 use sei_types::{
@@ -452,7 +453,7 @@ async fn slack(
 
 /// Send what was approved, one part at a time, until `stopped`. A part is never cut off by that.
 async fn send(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     id: ConnectorId,
     channel: &ChannelView,
     mut stopped: watch::Receiver<bool>,
@@ -465,7 +466,24 @@ async fn send(
                 operation,
                 thread,
                 text,
+                whole,
             }) => {
+                let what = json!({ "channel": channel.credential, "kind": channel.kind,
+                    "to": thread, "parts": whole });
+                // The parts after the first one were in what it was asked about.
+                if let (Some(_), Some(project)) = (&whole, channel.project_id)
+                    && let Err(why) =
+                        guards::cleared(shared, project, Act::Reply, &operation, &what).await
+                {
+                    let fact = PartFact::Refused(why);
+                    if let Err(e) = shared.store.part_is(&operation, fact).await {
+                        eprintln!(
+                            "sei: that a message was refused was not kept: {}",
+                            e.message
+                        );
+                    }
+                    continue;
+                }
                 let (method, params) = said::sending(&channel.kind, &thread, &text);
                 let credential = match channel.kind.as_str() {
                     "github" => format!("{}/app", channel.credential),
@@ -483,8 +501,19 @@ async fn send(
                     Err(e @ Refused::Lost(_)) => PartFact::Unknown(why(e)),
                     Err(_) => PartFact::Later(UNREACHED),
                 };
+                let state = match fact {
+                    PartFact::Sent(_) => "sent",
+                    PartFact::Unknown(_) => "unknown",
+                    PartFact::Refused(_) => "failed",
+                    PartFact::Later(_) => "",
+                };
                 if let Err(e) = shared.store.part_is(&operation, fact).await {
                     eprintln!("sei: what became of a message was not kept: {}", e.message);
+                }
+                if let (false, Some(project), Some(_)) =
+                    (state.is_empty(), channel.project_id, &whole)
+                {
+                    guards::observed(shared, project, Act::Reply, &operation, &what, state).await;
                 }
                 continue;
             }

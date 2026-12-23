@@ -6,6 +6,8 @@ use super::*;
 use serde_json::{Value, json};
 
 // Under this name, so that whatever leaves sandboxes out leaves these out too.
+#[path = "guarded.rs"]
+mod guarded;
 #[path = "plugged.rs"]
 mod plugged;
 #[path = "workers.rs"]

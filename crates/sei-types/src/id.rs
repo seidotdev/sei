@@ -125,6 +125,7 @@ define_entity_id!(ConnectorId, "con_");
 define_entity_id!(PluginId, "plg_");
 define_entity_id!(RuleId, "rul_");
 define_entity_id!(FlowId, "flw_");
+define_entity_id!(HookId, "hok_");
 define_entity_id!(ChannelBindingId, "chn_");
 define_entity_id!(WorkItemId, "wrk_");
 define_entity_id!(WorkspaceSurfaceId, "srf_");
