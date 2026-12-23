@@ -183,6 +183,7 @@ async fn fixture(space: &Path) -> (StorePool, AgentId, EffectIntent) {
         reviewed: false,
         retry: None,
         batch: None,
+        scheduled_at: None,
         launch: json!({}),
     };
     let run = store.run_task(host, &run).await.unwrap();

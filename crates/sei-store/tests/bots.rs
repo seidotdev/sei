@@ -15,9 +15,10 @@ use sei_types::{
     store::{
         BotChange, BotDraft, BotView, Choice, ConflictSide, CutPoint, DelegatedSession, DiaryQuery,
         EffectClaim, EffectIntent, FeedCard, GateAnswer, GateAnswered, InputOrigin, NewEvent,
-        ProjectRegistration, Proposal, Proposed, QueueInput, RunRequest, RunStarted,
+        ProjectRegistration, Proposal, Proposed, QueueInput, RunRequest, RunStarted, Schedule,
         SessionDelegation, SessionResumption, SessionRewind, SliceReader, StopScope, StoppedTurn,
-        StoreCaller, Takeover, TurnSettlement, WorkItemChange, WorkItemDraft, WorkspaceCreate,
+        StoreCaller, Takeover, Timing, TurnSettlement, WorkItemChange, WorkItemDraft,
+        WorkspaceCreate,
     },
 };
 use serde_json::{Value, json};
@@ -212,6 +213,16 @@ impl Space {
     }
 
     fn run_in(&self, task: WorkItemId, key: &str, place: WorkspaceId) -> Answer<RunStarted> {
+        self.run_at(task, key, place, None)
+    }
+
+    fn run_at(
+        &self,
+        task: WorkItemId,
+        key: &str,
+        place: WorkspaceId,
+        at: Option<&str>,
+    ) -> Answer<RunStarted> {
         block_on(self.pool.run_task(
             &StoreCaller::Host,
             &RunRequest {
@@ -225,6 +236,7 @@ impl Space {
                 reviewed: false,
                 retry: None,
                 batch: None,
+                scheduled_at: at.map(str::to_owned),
                 launch: json!({ "place": "here" }),
             },
         ))
@@ -1821,4 +1833,253 @@ fn linked_agents_can_talk_once_each_way_and_a_link_gives_no_other_right() {
     s.give_back(&held).unwrap();
     block_on(s.pool.stop(&StoreCaller::Host, "stop", StopScope::Space)).unwrap();
     assert!(send(&turn, answers, "Go on").is_err());
+}
+
+#[test]
+fn scheduler_coalesces_missed_runs_after_sleep_and_prevents_same_task_overlap() {
+    let s = space();
+    let place = s.place();
+    let schedule = |when: Timing| {
+        let run = json!({ "harness": "codex", "pass_env": ["HOME"] });
+        WorkItemChange::Schedule(Some(Schedule { when, run }))
+    };
+    let hourly = || schedule(Timing::Every { seconds: 3600 });
+    let due = || block_on(s.pool.due_schedules()).unwrap();
+    let view = |id: WorkItemId| {
+        let task = block_on(s.pool.work_items(Some(id))).unwrap().remove(0);
+        (task.lifecycle.clone(), task.schedule, task.runs)
+    };
+    let db = rusqlite::Connection::open(s._dir.path().join("space/sei.db")).unwrap();
+    // As if it was set so many minutes ago, and nobody looked since.
+    let slept = |id: WorkItemId, minutes: i64| {
+        db.execute(
+            "UPDATE work_items SET trigger_config_json=json_set(trigger_config_json,'$.from',strftime('%Y-%m-%dT%H:%M:%fZ','now','-'||?2||' minutes')),
+               next_run_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-'||(?2-60)||' minutes') WHERE id=?1",
+            (id.to_string(), minutes),
+        )
+        .unwrap();
+    };
+    let ahead = |at: &Option<String>| *at.as_ref().unwrap() > jiff::Timestamp::now().to_string();
+
+    let nightly = s.add(&WorkItemDraft {
+        no_review: true,
+        ..task(&s, "nightly")
+    });
+    s.set("hourly", nightly, hourly()).unwrap();
+    assert!(due().is_empty() && ahead(&view(nightly).1.unwrap().next_run_at));
+    assert!(
+        block_on(s.pool.next_wake())
+            .unwrap()
+            .is_some_and(|ms| ms > 3_500_000)
+    );
+
+    // Three times passed. The last one was five minutes ago, and one run makes up for all.
+    slept(nightly, 185);
+    let now = due();
+    assert_eq!(
+        (now.len(), &now),
+        (1, &due()),
+        "asked again, it is the same"
+    );
+    assert_eq!(now[0].run["harness"], "codex");
+    let at = now[0].at.as_str();
+    let first = s.run_at(nightly, "n1", place, Some(at)).unwrap();
+    assert_eq!(
+        s.run_at(nightly, "n1", place, Some(at)).unwrap().run_id,
+        first.run_id
+    );
+    assert!(why(s.run_at(nightly, "n2", place, Some(at))).contains("under way"));
+    assert!(due().is_empty());
+    let (_, plan, runs) = view(nightly);
+    let plan = plan.unwrap();
+    assert!(plan.missed.is_none() && ahead(&plan.next_run_at));
+    assert_eq!(runs[0].scheduled_at.as_deref(), Some(at));
+    assert_eq!(runs[0].definition["missed"]["count"], 2);
+
+    // Its next time comes while it still runs: it is left out, and that is said once.
+    slept(nightly, 61);
+    let now = due().remove(0);
+    let busy = why(s.run_at(nightly, "n3", place, Some(&now.at)));
+    assert!(busy.contains("under way"), "{busy}");
+    for _ in 0..2 {
+        block_on(s.pool.skip_schedule(&now, &busy)).unwrap();
+    }
+    let missed = view(nightly).1.unwrap().missed.unwrap();
+    assert_eq!((missed.count, missed.last), (1, now.at));
+    assert!(missed.why.contains("under way"));
+
+    // One that repeats is not finished by a run, and nobody has to accept each.
+    s.ran(first, Outcome::Succeeded);
+    assert_eq!(view(nightly).0, "open");
+    assert!(s.cards().is_empty());
+
+    // Half an hour is too late. Nothing runs, and all of it is in one note.
+    db.execute("UPDATE runs SET admitted_at='2026-01-01T00:00:00.000Z'", [])
+        .unwrap();
+    slept(nightly, 210);
+    assert!(due().is_empty());
+    let plan = view(nightly).1.unwrap();
+    assert_eq!(plan.missed.unwrap().count, 4);
+    let card = s.cards().remove(0);
+    let asks = (card.kind.as_str(), card.needs_you);
+    assert_eq!(asks, ("missed", false), "it runs again by itself");
+    assert!(ahead(&plan.next_run_at));
+
+    // Nothing starts during a stop, nor for what is past once it is over.
+    slept(nightly, 61);
+    let now = due().remove(0);
+    assert_eq!(
+        now.run,
+        json!({ "pass_env": ["HOME"] }),
+        "it stays where it is"
+    );
+    db.execute(
+        "UPDATE space_state SET estop_at='2026-01-01T00:00:00.000Z'",
+        [],
+    )
+    .unwrap();
+    let stopped = why(s.run_at(nightly, "n4", place, Some(&now.at)));
+    assert!(stopped.contains("emergency stop"), "{stopped}");
+    block_on(s.pool.skip_schedule(&now, &stopped)).unwrap();
+    db.execute("UPDATE space_state SET estop_at=NULL", [])
+        .unwrap();
+    assert!(due().is_empty());
+    let late = why(s.run_at(nightly, "n5", place, Some(&now.at)));
+    assert!(late.contains("time is over"), "{late}");
+
+    // Without its schedule it is a Task like any other, and its last run was good.
+    s.set("off", nightly, WorkItemChange::Schedule(None))
+        .unwrap();
+    assert_eq!(
+        (view(nightly).0.as_str(), view(nightly).1),
+        ("completed", None)
+    );
+    let closed = why(s.set("closed", nightly, hourly()));
+    assert!(closed.contains("closed"), "{closed}");
+
+    // The one time of a Task passed: somebody has to know, because it does not come again.
+    let soon = (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(60)).to_string();
+    let once = s.add(&task(&s, "once"));
+    s.set("when-once", once, schedule(Timing::Once { at: soon }))
+        .unwrap();
+    db.execute(
+        "UPDATE work_items SET next_run_at='2026-01-01T09:00:00.000Z',
+           trigger_config_json=json_set(trigger_config_json,'$.when.once.at','2026-01-01T09:00:00.000Z') WHERE id=?",
+        [once.to_string()],
+    )
+    .unwrap();
+    assert!(due().is_empty() && view(once).1.unwrap().next_run_at.is_none());
+    let card = s.cards().remove(0);
+    assert_eq!((card.kind.as_str(), card.needs_you), ("missed", true));
+    assert_eq!(card.options[0].id, "run");
+    let ran = s.run_in(once, "o1", place).unwrap();
+    s.ran(ran, Outcome::Succeeded);
+    assert_eq!(s.cards().remove(0).kind, "review");
+}
+
+#[test]
+fn a_schedule_is_a_real_one_and_a_repeating_task_leaves_its_place_between_runs() {
+    let s = space();
+    let place = s.place();
+    let asks = |when: Timing| {
+        WorkItemChange::Schedule(Some(Schedule {
+            when,
+            run: json!({}),
+        }))
+    };
+    let cron = |expr: &str, zone: &str| {
+        let (expr, zone) = (expr.into(), zone.into());
+        asks(Timing::Cron { expr, zone })
+    };
+    let goal = s.add(&WorkItemDraft {
+        kind: WorkItemKind::Goal,
+        ..task(&s, "goal")
+    });
+    let of_goal = |key: &str| WorkItemDraft {
+        goal_id: Some(goal),
+        ..task(&s, key)
+    };
+    let one = s.add(&of_goal("one"));
+    let refuses = [
+        ("fields", cron("* * * * * *", "UTC"), "five fields"),
+        ("words", cron("tomorrow", "UTC"), "five fields"),
+        ("never", cron("0 0 30 2 *", "UTC"), "already over"),
+        ("zone", cron("0 9 * * *", "Mars/Base"), "time zone"),
+        ("often", asks(Timing::Every { seconds: 59 }), "one minute"),
+        (
+            "past",
+            asks(Timing::Once {
+                at: "2026-01-01T00:00:00Z".into(),
+            }),
+            "already over",
+        ),
+    ];
+    for (key, change, says) in refuses {
+        let said = why(s.set(key, one, change));
+        assert!(said.contains(says), "{key}: {said}");
+    }
+    let hourly = || asks(Timing::Every { seconds: 3600 });
+    assert!(why(s.set("when-goal", goal, hourly())).contains("a Goal"));
+    let part = s.add(&WorkItemDraft {
+        parent_id: Some(one),
+        ..of_goal("part")
+    });
+    for (key, id) in [("when-part", part), ("when-whole", one)] {
+        assert!(why(s.set(key, id, hourly())).contains("never finished"));
+    }
+
+    // Nine in the morning there, whatever the offset is on that day.
+    let daily = s.add(&of_goal("daily"));
+    s.set("when-daily", daily, cron("0 9 * * *", "Europe/Paris"))
+        .unwrap();
+    let next = block_on(s.pool.work_items(Some(daily)))
+        .unwrap()
+        .remove(0)
+        .schedule;
+    let next: jiff::Timestamp = next.unwrap().next_run_at.unwrap().parse().unwrap();
+    let there = next.in_tz("Europe/Paris").unwrap();
+    assert_eq!((there.hour(), there.minute()), (9, 0));
+
+    // A time zone that is not known on another machine stops that Task only, and somebody hears it.
+    let moved = s.add(&task(&s, "moved"));
+    s.set("when-moved", moved, cron("0 9 * * *", "Europe/Paris"))
+        .unwrap();
+    rusqlite::Connection::open(s._dir.path().join("space/sei.db"))
+        .unwrap()
+        .execute(
+            "UPDATE work_items SET next_run_at='2026-01-01T08:00:00.000Z',
+               trigger_config_json=replace(trigger_config_json,'Europe/Paris','Mars/Base') WHERE id=?",
+            [moved.to_string()],
+        )
+        .unwrap();
+    assert!(block_on(s.pool.due_schedules()).unwrap().is_empty());
+    let card = s.cards().remove(0);
+    assert!(
+        card.needs_you
+            && card.details["reason"]
+                .as_str()
+                .unwrap()
+                .contains("time zone")
+    );
+
+    // While it only waits for its time, another Task can have its place.
+    let limit = |most: u32| WorkItemChange::Update {
+        depends_on: vec![],
+        not_depends_on: vec![],
+        goal_id: None,
+        max_open: Some(most),
+        max_drafts: None,
+        budget: None,
+    };
+    s.set("two", goal, limit(2)).unwrap();
+    s.add(&of_goal("second"));
+    let full = block_on(
+        s.pool
+            .create_work_item(&StoreCaller::Host, &of_goal("third")),
+    );
+    assert!(why(full).contains("as many open Tasks"));
+    assert!(why(s.run_in(daily, "d1", place)).contains("as many open Tasks"));
+    s.set("three", goal, limit(3)).unwrap();
+    s.run_in(daily, "d1", place).unwrap();
+    assert_eq!(block_on(s.pool.goals()).unwrap()[0].open, 3);
 }

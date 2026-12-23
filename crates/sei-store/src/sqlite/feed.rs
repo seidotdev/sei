@@ -32,6 +32,11 @@ fn option(id: &str, label: &str, refused: Option<&str>) -> CardOption {
     }
 }
 
+/// A time that a Task was to run at passed, and nothing ran since. One that repeats only mentions it,
+/// and not over a run that needs somebody.
+const MISSED: &str = "(w.trigger_config_json->>'$.missed.last'>coalesce(r.admitted_at,'')
+  AND (w.next_run_at IS NULL OR r.id IS NULL OR r.outcome NOT IN ('failed','faulted')))";
+
 /// Fills in the version: a change of what is asked makes an earlier answer worthless. Who is in
 /// charge is not a part of it, because the answer goes to whoever that is by then.
 fn versioned(mut card: FeedCard) -> Result<FeedCard> {
@@ -139,6 +144,8 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         outcome: Option<String>,
         reason: Option<String>,
         split: bool,
+        missed: Option<String>,
+        goes_on: bool,
     }
     // A Task that somebody took over, or that waits for an answer, asks for nothing else.
     let rows: Vec<Row> = db
@@ -146,7 +153,8 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             "SELECT w.id,w.title,w.project_id,w.owner_agent_id,w.bound_agent_id,w.updated_at,w.lifecycle,w.plan_status,
                w.objective_md,w.done_when_md,r.id,r.outcome,
                (SELECT s.result_json->>'$.reason' FROM run_steps s WHERE s.run_id=r.id ORDER BY s.rowid DESC LIMIT 1),
-               EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id) AS split
+               EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id) AS split,
+               CASE WHEN {missed} THEN w.trigger_config_json->>'$.missed.why' END,w.next_run_at IS NOT NULL
              FROM work_items w LEFT JOIN runs r ON r.id=
                (SELECT id FROM runs l WHERE l.task_id=w.id ORDER BY l.admitted_at DESC,l.id DESC LIMIT 1)
              WHERE w.kind='task' AND w.execution_mode<>'wake_bot' AND (
@@ -158,8 +166,9 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                    AND NOT {held}
                    AND CASE WHEN EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)
                      THEN NOT EXISTS(SELECT 1 FROM work_items w2 WHERE w2.parent_id=w.id AND {undone})
-                     ELSE coalesce(r.outcome,'') IN ('completed','failed','faulted') END))))",
+                     ELSE coalesce(r.outcome,'') IN ('failed','faulted') OR (r.outcome='completed' AND w.next_run_at IS NULL) OR {missed} END))))",
             held = HELD.0,
+            missed = MISSED,
             undone = graph::UNDONE.replace("w.", "w2."),
         ))?
         .query_map([], |r| {
@@ -178,6 +187,8 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 outcome: r.get(11)?,
                 reason: r.get(12)?,
                 split: r.get(13)?,
+                missed: r.get(14)?,
+                goes_on: r.get(15)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -196,6 +207,9 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 false,
                 vec![start, option("reject", "Reject", None)],
             )
+        } else if row.missed.is_some() {
+            let run = option("run", "Run it now", None);
+            ("missed", !row.goes_on, vec![run, cancel])
         } else if row.split || row.outcome.as_deref() == Some("completed") {
             ("review", true, vec![accept(db)?, cancel])
         } else {
@@ -215,7 +229,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             lead: row.lead,
             options,
             details: json!({ "objective": row.objective, "done_when": row.done_when,
-                "run_id": row.run, "outcome": row.outcome, "reason": row.reason }),
+                "run_id": row.run, "outcome": row.outcome, "reason": row.missed.or(row.reason) }),
             blocks,
             created_at: row.updated_at,
         })?);

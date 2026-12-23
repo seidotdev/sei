@@ -1,8 +1,17 @@
 # Triggers & Automations
 
-> Goal checks and delivery limits are planned features.
+> You can already [run a Task on a schedule](../cli/commands.md#scripting-mcp--acp). Goal checks, events from other services and trigger files are planned features.
 
 Automate recurring and event-driven engineering work directly from your repository. All triggered jobs appear in **Tasks** alongside your direct work, with full logs and Feed notifications.
+
+## Run a Task on a schedule
+
+```bash
+sei tasks create --project <project-id> --no-review "Update the dependencies"
+sei tasks schedule <task-id> --cron "0 3 * * 1-5"
+```
+
+Every run goes on in the same Session, so the agent knows what it did last time. Sei starts one run at a time and never catches up with a pile of missed ones: after your laptop slept, it makes up for the last time if that was within ten minutes, and notes the rest. Sei has to be running at that time; it stays up while a Task is scheduled.
 
 ## Keep watch over a Goal
 

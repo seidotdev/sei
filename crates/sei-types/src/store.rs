@@ -1601,6 +1601,58 @@ pub struct WorkItemDraft {
     pub notify: bool,
 }
 
+/// When a Task runs by itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Timing {
+    /// Minutes, hours, days, months and weekdays, as in a crontab, in an IANA time zone.
+    Cron {
+        expr: String,
+        zone: String,
+    },
+    Every {
+        seconds: u32,
+    },
+    /// Once, at an RFC 3339 time.
+    Once {
+        at: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Schedule {
+    pub when: Timing,
+    /// What its runs are asked for, as `work_item.run_again` takes it. Where it runs and on what
+    /// only counts for the first one.
+    pub run: Value,
+}
+
+/// Times that passed without a run, since the last one that was for a time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Missed {
+    pub count: u32,
+    pub first: String,
+    pub last: String,
+    /// Of the last one.
+    pub why: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ScheduleView {
+    #[serde(flatten)]
+    pub schedule: Schedule,
+    pub next_run_at: Option<String>,
+    pub missed: Option<Missed>,
+}
+
+/// A Task whose time has come.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DueRun {
+    pub task_id: crate::id::WorkItemId,
+    pub at: String,
+    pub run: Value,
+}
+
 /// What somebody decides about a Task or a Goal that exists.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1612,6 +1664,8 @@ pub enum WorkItemChange {
     /// The person knows that it is completed.
     Seen,
     Cancel,
+    /// From now on it runs by itself, or not any more.
+    Schedule(Option<Schedule>),
     Update {
         depends_on: Vec<crate::id::WorkItemId>,
         not_depends_on: Vec<crate::id::WorkItemId>,
@@ -1670,6 +1724,8 @@ pub struct RunRequest {
     pub retry: Option<String>,
     /// The batch it was sent out in, which must be watched already.
     pub batch: Option<String>,
+    /// The time of the Task's schedule that it is for.
+    pub scheduled_at: Option<String>,
     /// What the daemon needs to go on with it after a restart. The store only keeps it.
     pub launch: Value,
 }
@@ -1948,6 +2004,8 @@ pub struct RunView {
     /// What it did, or may have done, outside of this machine.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<EffectView>,
+    /// The time of the schedule that it was for.
+    pub scheduled_at: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1977,6 +2035,7 @@ pub struct WorkItemView {
     pub bot_id: Option<AgentId>,
     /// The Bot suggested it.
     pub proposed: bool,
+    pub schedule: Option<ScheduleView>,
 }
 
 /// Tasks, and the runs that carry them out one at a time in the Task's own Session.
@@ -2006,6 +2065,11 @@ pub trait TaskStore {
     /// Admit one run and open its turn, in one transaction. The same key never starts a second.
     async fn run_task(&self, caller: &StoreCaller, request: &RunRequest)
     -> StoreResult<RunStarted>;
+    /// The Tasks whose time has come. Times that are over are merged into one note, and at most one
+    /// run makes up for them.
+    async fn due_schedules(&self) -> StoreResult<Vec<DueRun>>;
+    /// Nothing ran for this time, and nothing will.
+    async fn skip_schedule(&self, due: &DueRun, why: &str) -> StoreResult<()>;
     /// Take the run's step that `turn` carries out. After this, a daemon that dies leaves it to
     /// the turn's Worker or to nobody: it is never carried out twice. A turn that is of no run
     /// needs no step.

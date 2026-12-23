@@ -543,7 +543,10 @@ impl StorePool {
                     [],
                     |r| r.get(0),
                 )?;
-                let Some(first) = first.into_iter().chain(duties::next(db)?).min() else {
+                let Some(first) = (first.into_iter())
+                    .chain(duties::next(db)?)
+                    .chain(super::schedule::next(db)?)
+                    .min() else {
                     return Ok(None);
                 };
                 let first: jiff::Timestamp = first.parse().map_err(|_| StoreError::Reconcile)?;

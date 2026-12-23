@@ -30,6 +30,7 @@ mod queue;
 mod replay;
 mod retry;
 mod runs;
+mod schedule;
 mod session;
 mod steps;
 mod takeover;

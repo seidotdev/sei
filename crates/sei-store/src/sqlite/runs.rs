@@ -3,7 +3,7 @@ use super::{
     Result, StoreError, StorePool, bots, branch, budget, dispatch, duties, effects, feed, graph,
     handoff,
     project::{NOW, new_id},
-    seal, session, steps,
+    schedule, seal, session, steps,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -11,7 +11,7 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     schema::{ActorKind, WorkItemKind},
     store::{
-        AttemptView, CancelProgress, DelegatedSession, DispatchTask, DueStep, GateAnswer,
+        AttemptView, CancelProgress, DelegatedSession, DispatchTask, DueRun, DueStep, GateAnswer,
         GateAnswered, GateView, GoalView, MutualWait, NextStep, RunRequest, RunStarted, RunState,
         RunView, StepView, StoreCaller, StoreResult, TaskStore, TurnSettlement, WorkItemChange,
         WorkItemDraft, WorkItemView,
@@ -211,7 +211,8 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
         graph::unmet("w.id"),
     );
     let cancelling = graph::cancelling("w.id");
-    let all: [(Check, &str, &'static str); 17] = [
+    let no_place = graph::no_place();
+    let all: [(Check, &str, &'static str); 18] = [
         (
             Start,
             "w.kind<>'task'",
@@ -263,6 +264,11 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
             Start,
             "EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL)",
             "a run of this Task is under way",
+        ),
+        (
+            Start,
+            &no_place,
+            "the Goal has as many open Tasks as it may",
         ),
         (GoOn, effects::UNSETTLED, effects::UNSETTLED_WHY),
     ];
@@ -450,11 +456,20 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
         definition["choice"] = json!(req.choice);
         // Names only. Their approval is checked again for each turn.
         definition["pass_env"] = req.request["pass_env"].clone();
+        let trigger = match &req.scheduled_at {
+            Some(at) => {
+                if let Some(missed) = schedule::went(tx, &id, at)? {
+                    definition["missed"] = json!(missed);
+                }
+                format!("schedule:{at}")
+            }
+            None => format!("manual:{caller_key}:{}", req.idempotency_key),
+        };
         tx.execute(
-            &format!("INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,dispatch_batch_id,budget_json,admitted_at)
-             VALUES(?,?,?,?,?,?,?,?,?,(SELECT budget_json FROM work_items WHERE id=?2),{NOW})"),
-            (&run_id, &id, task.revision, definition.to_string(), format!("manual:{caller_key}:{}", req.idempotency_key), agent, member,
-             canonical_content_sha256(&json!(prompt))?, &req.batch),
+            &format!("INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,dispatch_batch_id,budget_json,admitted_at,scheduled_at)
+             VALUES(?,?,?,?,?,?,?,?,?,(SELECT budget_json FROM work_items WHERE id=?2),{NOW},?)"),
+            (&run_id, &id, task.revision, definition.to_string(), trigger, agent, member,
+             canonical_content_sha256(&json!(prompt))?, &req.batch, &req.scheduled_at),
         )?;
         Ok::<_, StoreError>(())
     };
@@ -589,7 +604,7 @@ pub(super) fn end(tx: &Transaction<'_>, run: &str, outcome: &str) -> Result<RunS
 fn runs(db: &rusqlite::Connection, task: &str) -> Result<Vec<RunView>> {
     let mut all: Vec<RunView> = db
         .prepare(
-            "SELECT id,task_revision,outcome,admitted_at,ended_at,definition_snapshot_json FROM runs
+            "SELECT id,task_revision,outcome,admitted_at,ended_at,definition_snapshot_json,scheduled_at FROM runs
              WHERE task_id=? ORDER BY admitted_at DESC,id DESC",
         )?
         .query_map([task], |r| {
@@ -603,6 +618,7 @@ fn runs(db: &rusqlite::Connection, task: &str) -> Result<Vec<RunView>> {
                 attempts: Vec::new(),
                 steps: Vec::new(),
                 effects: Vec::new(),
+                scheduled_at: r.get(6)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -645,7 +661,7 @@ fn runs(db: &rusqlite::Connection, task: &str) -> Result<Vec<RunView>> {
 fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<WorkItemView>> {
     let mut query = db.prepare(
         "SELECT id,kind,project_id,parent_id,goal_id,revision,lifecycle,title,objective_md,done_when_md,verifier_json,
-           workspace_id,bound_agent_id,plan_status,owner_agent_id,proposed_in IS NOT NULL FROM work_items WHERE ?1 IS NULL OR id=?1 ORDER BY created_at DESC,id DESC",
+           workspace_id,bound_agent_id,plan_status,owner_agent_id,proposed_in IS NOT NULL,trigger_config_json,next_run_at FROM work_items WHERE ?1 IS NULL OR id=?1 ORDER BY created_at DESC,id DESC",
     )?;
     let rows = query.query_map([only.map(|id| id.to_string())], |r| {
         let text = |i: usize| r.get::<_, Option<String>>(i);
@@ -671,6 +687,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             budget: None,
             bot_id: text(14)?.and_then(|v| v.parse().ok()),
             proposed: r.get(15)?,
+            schedule: schedule::view(r.get(16)?, r.get(17)?),
         })
     })?;
     let mut needs = db.prepare(
@@ -733,6 +750,14 @@ impl TaskStore for StorePool {
     ) -> StoreResult<RunStarted> {
         let (caller, request) = (caller.clone(), request.clone());
         self.queued(move |tx| run(tx, &caller, &request)).await
+    }
+
+    async fn due_schedules(&self) -> StoreResult<Vec<DueRun>> {
+        self.schedules_due().await
+    }
+
+    async fn skip_schedule(&self, due: &DueRun, why: &str) -> StoreResult<()> {
+        self.schedule_skipped(due, why).await
     }
 
     async fn claim_step(&self, turn: &DelegatedSession, owner: &str) -> StoreResult<()> {

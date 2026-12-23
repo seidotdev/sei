@@ -2518,6 +2518,7 @@ mod handover {
                 reviewed: false,
                 retry: None,
                 batch: None,
+                scheduled_at: None,
                 launch: json!({ "place": "here" }),
             }
         }

@@ -22,6 +22,19 @@ const TRIES: u32 = 256;
 /// A Task that is neither delivered nor given up. A patrol delivers nothing.
 pub(super) const UNDONE: &str = "w.kind='task' AND w.execution_mode<>'wake_bot' AND w.lifecycle NOT IN ('completed','archived') AND w.plan_status<>'rejected'";
 
+/// A Task that repeats and waits for its next time. It takes no place until then.
+const RESTS: &str = "w.next_run_at IS NOT NULL AND w.trigger_kind<>'once' AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL)";
+
+/// Whether its next run finds no place in its Goal.
+pub(super) fn no_place() -> String {
+    format!(
+        "{RESTS} AND g.id IS NOT NULL AND (SELECT count(*) FROM work_items o WHERE o.goal_id=g.id AND o.parent_id IS NULL
+           AND o.plan_status<>'draft' AND {} AND NOT ({}))>=coalesce(g.max_open,{LIMIT})",
+        UNDONE.replace("w.", "o."),
+        RESTS.replace("w.", "o."),
+    )
+}
+
 /// Whether something holds for `task` or anything it is a part of, as `p`.
 fn line(task: &str, holds: &str) -> String {
     format!(
@@ -71,6 +84,8 @@ struct Plan {
     /// Of the root: its Goal, and whether it still waits to be approved.
     goal: Vec<Option<String>>,
     draft: Vec<bool>,
+    /// The root waits for its next time, and takes no place.
+    rests: Vec<bool>,
     limits: HashMap<String, i64>,
 }
 
@@ -85,13 +100,15 @@ struct Course {
 impl Plan {
     // shortcut: reads every undone Task of the Space, until one has many thousands of them.
     fn load(db: &Connection) -> Result<Self> {
-        type Row = (String, Option<String>, Option<String>, bool, bool);
+        type Row = (String, Option<String>, Option<String>, bool, bool, bool);
         let rows: Vec<Row> = db
             .prepare(&format!(
-                "SELECT w.id,w.parent_id,w.goal_id,w.plan_status='draft',{} FROM work_items w WHERE {UNDONE} ORDER BY w.id",
+                "SELECT w.id,w.parent_id,w.goal_id,w.plan_status='draft',{},{RESTS} FROM work_items w WHERE {UNDONE} ORDER BY w.id",
                 given_up("w.id")
             ))?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })?
             .collect::<rusqlite::Result<_>>()?;
         let at: HashMap<&str, usize> = (rows.iter().enumerate())
             .map(|(i, row)| (row.0.as_str(), i))
@@ -129,6 +146,7 @@ impl Plan {
         Ok(Self {
             goal: root.iter().map(|&r| rows[r].2.clone()).collect(),
             draft: root.iter().map(|&r| rows[r].3).collect(),
+            rests: root.iter().map(|&r| rows[r].5).collect(),
             never: rows.iter().map(|row| row.4).collect(),
             ids: rows.into_iter().map(|row| row.0).collect(),
             waits,
@@ -143,7 +161,7 @@ impl Plan {
 
     fn now(&self) -> Course {
         let mut places = self.limits.clone();
-        for root in self.roots().filter(|&r| !self.draft[r]) {
+        for root in self.roots().filter(|&r| !self.draft[r] && !self.rests[r]) {
             if let Some(places) = self.goal[root].as_ref().and_then(|g| places.get_mut(g)) {
                 *places -= 1;
             }
@@ -306,7 +324,7 @@ fn places(db: &Connection, goal: &str, draft: bool) -> Result<(i64, i64)> {
     };
     Ok(db.query_row(
         &format!(
-            "SELECT (SELECT count(*) FROM work_items w WHERE w.goal_id=g.id AND w.parent_id IS NULL AND {UNDONE} AND w.plan_status{is}'draft'),
+            "SELECT (SELECT count(*) FROM work_items w WHERE w.goal_id=g.id AND w.parent_id IS NULL AND {UNDONE} AND NOT ({RESTS}) AND w.plan_status{is}'draft'),
                coalesce(g.{column},{LIMIT}) FROM work_items g WHERE g.id=? AND g.kind='goal'"
         ),
         [goal],
@@ -592,7 +610,7 @@ fn complete(tx: &Transaction<'_>, id: &str) -> Result<()> {
 pub(super) fn settle(tx: &Transaction<'_>, id: &str) -> Result<()> {
     let done: bool = tx.query_row(
         &format!(
-            "SELECT w.review=0 AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND NOT {}
+            "SELECT w.review=0 AND w.next_run_at IS NULL AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND NOT {}
                AND NOT EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.work_item_id=w.id)
                AND (EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id) OR 'completed' IS
                  (SELECT outcome FROM runs r WHERE r.task_id=w.id ORDER BY r.admitted_at DESC,r.id DESC LIMIT 1))
@@ -686,7 +704,7 @@ fn cancel_some(tx: &Transaction<'_>, root: &str) -> Result<CancelProgress> {
 
 fn close(tx: &Transaction<'_>, id: &str, how: &str) -> Result<()> {
     tx.execute(
-        &format!("UPDATE work_items SET {how},last_progress_at={NOW},updated_at={NOW} WHERE id=?"),
+        &format!("UPDATE work_items SET {how},next_run_at=NULL,last_progress_at={NOW},updated_at={NOW} WHERE id=?"),
         [id],
     )?;
     duties::closed(tx, id)?;
@@ -712,6 +730,7 @@ pub(super) fn change(
         WorkItemChange::Complete => "work_item.complete",
         WorkItemChange::Cancel => "work_item.cancel",
         WorkItemChange::Seen => "work_item.seen",
+        WorkItemChange::Schedule(_) => "work_item.schedule",
         WorkItemChange::Update { .. } => "work_item.update",
     };
     if key.trim().is_empty() {
@@ -729,6 +748,18 @@ pub(super) fn change(
             WorkItemChange::Cancel => {
                 cancel(tx, &id)?;
                 duties::changed(tx, &id, "it is cancelled")?;
+            }
+            WorkItemChange::Schedule(to) => {
+                refuse(against(
+                    tx,
+                    &id,
+                    &[(
+                        &format!("NOT ({UNDONE}) AND w.kind='task'"),
+                        "the Task is closed",
+                    )],
+                )?)?;
+                super::schedule::set(tx, &id, to.as_ref())?;
+                duties::changed(tx, &id, "when it runs")?;
             }
             WorkItemChange::Seen => {
                 tx.execute(

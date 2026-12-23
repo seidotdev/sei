@@ -97,6 +97,39 @@ pub enum Tasks {
     Complete { task: String },
     /// Give a Task up. Its history stays.
     Cancel { task: String },
+    /// Have a Task run by itself: at the times of a crontab, again and again after some time, or
+    /// once. A time that Sei was not running for is made up for within ten minutes, and once at
+    /// most; after that it is only noted.
+    #[command(group = clap::ArgGroup::new("when").required(true).args(["cron", "every", "at", "off"]))]
+    Schedule {
+        task: String,
+        /// Five fields: minute, hour, day of the month, month and weekday, such as `0 9 * * 1-5`.
+        #[arg(long, value_name = "EXPRESSION")]
+        cron: Option<String>,
+        /// Such as `30m` or `12h`.
+        #[arg(long, value_name = "TIME")]
+        every: Option<String>,
+        /// Such as `2026-12-24T21:00`.
+        #[arg(long, value_name = "TIME")]
+        at: Option<String>,
+        /// It only runs when somebody asks for it again.
+        #[arg(long)]
+        off: bool,
+        /// The time zone of `--cron` and `--at`, such as Europe/Paris, instead of the Space's.
+        #[arg(long, value_name = "ZONE", conflicts_with_all = ["every", "off"])]
+        timezone: Option<String>,
+        /// Where the first run works, instead of the project's own checkout.
+        #[arg(long, conflicts_with = "off")]
+        workspace: Option<String>,
+        /// What the first run is on. Later ones stay on what the Session is on.
+        #[arg(long, value_name = "NAME", conflicts_with = "off")]
+        harness: Option<String>,
+        #[arg(long, conflicts_with = "off")]
+        model: Option<String>,
+        /// Let the harness see this environment variable. Repeat for each.
+        #[arg(long = "pass-env", value_name = "NAME", conflicts_with = "off")]
+        pass_env: Vec<String>,
+    },
     /// Run a Task once and wait for it. Every run of a Task uses the same Session.
     ///
     /// Exits 0 only when the run is completed, with its check passed if the Task has one.
@@ -267,6 +300,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 if let Some(why) = item["held_back"].as_str() {
                     println!("    {why}");
                 }
+                scheduled(&item["schedule"], |told| println!("    {told}"));
                 used(&item["budget"], |told| println!("    {told}"));
             }
             Ok(())
@@ -320,6 +354,25 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
         Tasks::Cancel { task } => {
             change(home, "work_item.cancel", json!({ "work_item_id": task })).await
         }
+        Tasks::Schedule {
+            task,
+            cron,
+            every,
+            at,
+            off,
+            timezone,
+            workspace,
+            harness,
+            model,
+            pass_env,
+        } => {
+            // It lets work start later without anybody there.
+            by_a_person().map_err(fail)?;
+            let params = json!({ "work_item_id": task, "cron": cron, "every": every, "at": at,
+                "off": off, "zone": timezone, "workspace_id": workspace, "harness": harness,
+                "model": model, "pass_env": pass_env });
+            change(home, "work_item.schedule", params).await
+        }
         Tasks::Run {
             task,
             workspace,
@@ -369,6 +422,21 @@ fn used(budget: &Value, mut tell: impl FnMut(String)) {
     if let Some(max) = budget["max_tokens"].as_u64() {
         let least = least(&budget["without_tokens"]);
         tell(format!("used {least}{} of {max} tokens", budget["tokens"]));
+    }
+}
+
+/// When it runs next by itself, and what passed since the last time it did.
+fn scheduled(schedule: &Value, mut tell: impl FnMut(String)) {
+    if let Some(next) = schedule["next_run_at"].as_str() {
+        tell(format!("runs next at {next}"));
+    }
+    let missed = &schedule["missed"];
+    if let Some(count) = missed["count"].as_u64() {
+        let why = line(text(missed, "why"));
+        let last = text(missed, "last");
+        tell(format!(
+            "{count} of its times passed without a run, the last at {last}: {why}"
+        ));
     }
 }
 

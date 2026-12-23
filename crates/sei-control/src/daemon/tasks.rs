@@ -184,7 +184,7 @@ pub(super) async fn accept_retry(
         let asked = json!({ "harness": choice["provider"], "model": choice["model"],
             "pass_env": names, "background": params["background"],
             "interactive": params["interactive"] });
-        return accept(shared, &asked, key, task, Some(run.run_id)).await;
+        return accept(shared, &asked, key, task, Some(run.run_id), None).await;
     }
     Err(invalid("there is no such run"))
 }
@@ -211,7 +211,7 @@ pub(super) async fn accept_run(
     let task_id = item(params, "work_item_id")?.ok_or_else(|| invalid("a Task ID is required"))?;
     let found = shared.store.work_items(Some(task_id)).await?;
     let task: WorkItemView = (found.into_iter().next()).ok_or_else(|| invalid("no such Task"))?;
-    accept(shared, params, key, task, None).await
+    accept(shared, params, key, task, None, None).await
 }
 
 async fn accept(
@@ -220,6 +220,7 @@ async fn accept(
     key: Option<String>,
     task: WorkItemView,
     retry: Option<String>,
+    scheduled_at: Option<String>,
 ) -> Result<(Value, Option<Launch>), SeiError> {
     let key = key.ok_or_else(|| invalid("a run needs an idempotency key"))?;
     let task_id: WorkItemId = task.id.parse().map_err(internal)?;
@@ -311,6 +312,7 @@ async fn accept(
         retry,
         // Only a Bot sends out batches.
         batch: None,
+        scheduled_at,
         launch: launch(&place, &gate),
     };
     let started = shared.store.run_task(&StoreCaller::Host, &request).await?;
@@ -560,9 +562,97 @@ async fn due(shared: &Arc<Shared>, left: Vec<DueStep>) -> Result<Option<Duration
         });
     }
     due?;
+    scheduled(shared).await?;
     leads(shared).await?;
     let next = shared.store.next_wake().await?;
     Ok(next.map(|ms| Duration::from_millis(ms.max(0) as u64)))
+}
+
+/// Start each Task whose time has come. One that cannot run now does not get it later: its next
+/// time does.
+async fn scheduled(shared: &Arc<Shared>) -> Result<(), SeiError> {
+    for next in shared.store.due_schedules().await? {
+        let mut asked = next.run.clone();
+        asked["background"] = json!(true);
+        let key = Some(format!("schedule/{}/{}", next.task_id, next.at));
+        let task = shared.store.work_items(Some(next.task_id)).await?.pop();
+        let Some(task) = task else { continue };
+        match accept(shared, &asked, key, task, None, Some(next.at.clone())).await {
+            Ok((_, launch)) => bots::go(shared, launch),
+            // The next daemon does it.
+            Err(e) if e.code == ErrorCode::DaemonShuttingDown => {}
+            Err(e) => shared.store.skip_schedule(&next, &e.message).await?,
+        }
+    }
+    Ok(())
+}
+
+/// When a Task runs by itself, from what a client asked for.
+pub(super) async fn schedule(
+    shared: &Arc<Shared>,
+    params: &Value,
+    key: Option<String>,
+) -> Result<Value, SeiError> {
+    use sei_types::store::{Schedule, Timing};
+    let key = key.ok_or_else(|| invalid("a change needs an idempotency key"))?;
+    let id = item(params, "work_item_id")?.ok_or_else(|| invalid("a full Task ID is required"))?;
+    let task = shared.store.work_items(Some(id)).await?.pop();
+    let task = task.ok_or_else(|| invalid("no such Task"))?;
+    let zone = params["zone"].as_str().unwrap_or(&shared.derived.zone);
+    let given = |name: &str| params[name].as_str().map(str::trim);
+    let when = match (given("cron"), given("every"), given("at")) {
+        (None, None, None) if params["off"] == true => None,
+        (Some(expr), None, None) => Some(Timing::Cron {
+            expr: expr.into(),
+            zone: zone.into(),
+        }),
+        (None, Some(every), None) => {
+            let every: Option<jiff::SignedDuration> = every.parse().ok();
+            let seconds = every.and_then(|every| u32::try_from(every.as_secs()).ok());
+            Some(Timing::Every {
+                seconds: seconds.ok_or_else(|| invalid("say how often as `30m` or `12h`"))?,
+            })
+        }
+        (None, None, Some(at)) => {
+            let local = || at.parse::<jiff::civil::DateTime>().ok()?.in_tz(zone).ok();
+            let at = (at.parse::<jiff::Timestamp>().ok())
+                .or_else(|| local().map(|at| at.timestamp()))
+                .ok_or_else(|| invalid("say when as `2026-12-24T21:00`"))?;
+            Some(Timing::Once { at: at.to_string() })
+        }
+        _ => return Err(invalid("say one of cron, every, at or off")),
+    };
+    let to = match when {
+        None => None,
+        Some(when) => {
+            let run = json!({ "workspace_id": params["workspace_id"], "harness": params["harness"],
+                "model": params["model"], "pass_env": params["pass_env"], "background": true });
+            let project = task
+                .project_id
+                .ok_or_else(|| invalid("a Goal does not run itself"))?;
+            // What would refuse every run is said now. It is all checked again for each of them.
+            approved_env(shared, project, &run).await?;
+            if task.session_id.is_none() {
+                let existing = match params["workspace_id"].as_str() {
+                    Some(_) => Some(shared.store.workspace(workspace_id(params)?).await?),
+                    None => None,
+                };
+                let sandboxed = existing.as_ref().is_some_and(sandboxed);
+                let harness = params["harness"].as_str().unwrap_or("codex");
+                model(params)?;
+                prepare(shared, project, harness, sandboxed, &run).await?;
+            }
+            Some(Schedule { when, run })
+        }
+    };
+    let change = WorkItemChange::Schedule(to);
+    let stuck = (shared
+        .store
+        .change_work_item(&StoreCaller::Host, &key, id, &change))
+    .await?;
+    changed(shared, id, &change, false, stuck).await?;
+    let task = shared.store.work_items(Some(id)).await?.pop();
+    Ok(json!({ "work_item_id": id, "schedule": task.and_then(|task| task.schedule) }))
 }
 
 /// Start what a lead wants to go on, and wake each lead that something came back to.

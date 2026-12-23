@@ -2251,6 +2251,7 @@ async fn handle(
         "work_item.create" => tasks::create(shared, params, key).await,
         "work_item.board" => tasks::board(shared, params).await,
         "work_item.goals" => tasks::goals(shared).await,
+        "work_item.schedule" => tasks::schedule(shared, params, key).await,
         "work_item.approve" | "work_item.complete" | "work_item.cancel" | "work_item.update" => {
             tasks::change(shared, method, params, key).await
         }

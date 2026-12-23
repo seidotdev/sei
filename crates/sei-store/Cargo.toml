@@ -19,6 +19,7 @@ tempfile = "3"
 ulid = { workspace = true, features = ["std"] }
 thiserror.workspace = true
 time = { workspace = true, features = ["parsing", "formatting"] }
+croner = { version = "5.1.1", default-features = false, features = ["std", "jiff"] }
 jiff = "1.0.3"
 zstd = { version = "0.13", default-features = false }
 

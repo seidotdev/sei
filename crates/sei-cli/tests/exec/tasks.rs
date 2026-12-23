@@ -722,3 +722,79 @@ fn a_task_taken_over_waits_for_its_hand_back_and_other_tasks_do_not() {
     let (code, _, said) = run(home, &task, &[]);
     assert_eq!(code, 0, "{said}");
 }
+
+#[test]
+fn a_task_runs_by_itself_at_its_time_once_and_not_for_a_time_long_past() {
+    let (dir, project, log, up) = ready();
+    let home = dir.path();
+    let task = create(home, &project, &["--no-review", "Nightly fake:edit"]);
+    let schedule = |args: &[&str]| tasks(home, &[&["schedule", &task], args].concat());
+
+    // An agent cannot give itself work for later.
+    let out = command(home, "hang", &["tasks", "schedule", &task, "--every", "1h"])
+        .env("CLAUDECODE", "1")
+        .output()
+        .unwrap();
+    assert!(text(&out.stderr).contains("run the command yourself"));
+    for (args, says) in [
+        (&["--every", "5s"][..], "one minute"),
+        (&["--every", "soon"], "`30m`"),
+        (&["--at", "tonight"], "2026-12-24T21:00"),
+        (
+            &["--cron", "0 9 * * *", "--timezone", "Mars/Base"],
+            "time zone",
+        ),
+        (
+            &["--every", "1h", "--pass-env", "NOT_ALLOWED"],
+            "NOT_ALLOWED",
+        ),
+    ] {
+        let (code, _, said) = schedule(args);
+        assert!(code != 0 && said.contains(says), "{args:?}: {said}");
+    }
+    let (code, made, said) = schedule(&[&["--every", "1h"][..], &PASS].concat());
+    assert_eq!(code, 0, "{said}");
+    assert!(made["schedule"]["next_run_at"].is_string(), "{made}");
+    assert!(ended(home, &task).is_empty());
+
+    // Sei was not there at its time, which is so many minutes ago.
+    let slept = |minutes: i64| {
+        assert!(sei(home, "hang", &["daemon", "stop"]).status.success());
+        wait_for("the daemon to be gone", || daemon_gone(home));
+        let db = rusqlite::Connection::open(home.join("space/sei.db")).unwrap();
+        let changed = db.execute(
+            "UPDATE work_items SET next_run_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-'||?1||' minutes'),
+               trigger_config_json=json_set(trigger_config_json,'$.from',strftime('%Y-%m-%dT%H:%M:%fZ','now','-'||(?1+60)||' minutes'))
+             WHERE next_run_at IS NOT NULL",
+            [minutes],
+        );
+        assert_eq!(changed.unwrap(), 1);
+        drop(db);
+        let out = command(home, "hang", &["daemon", "start"])
+            .env("FAKE_TURNS_LOG", &log)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    };
+    let board = || text(&sei(home, "hang", &["tasks", "board"]).stdout);
+    slept(1);
+    wait_for("its run to be over", || ended(home, &task) == ["completed"]);
+    let run = shown(home, &task);
+    assert!(run["scheduled_at"].is_string(), "{run}");
+    assert!(board().contains("runs next at"), "{}", board());
+
+    // The next one goes on in the same Session.
+    slept(2);
+    wait_for("the second run", || ended(home, &task) == ["completed"; 2]);
+    assert_eq!(shown(home, &task)["session_id"], run["session_id"]);
+    let turns = sent(&log).len();
+
+    slept(40);
+    let passed = "1 of its times passed without a run";
+    wait_for("the note", || board().contains(passed));
+    assert_eq!((ended(home, &task).len(), sent(&log).len()), (2, turns));
+
+    assert_eq!(schedule(&["--off"]).0, 0);
+    assert!(!board().contains("runs next at"));
+    drop(up);
+}

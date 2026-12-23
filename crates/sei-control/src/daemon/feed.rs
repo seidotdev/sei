@@ -158,6 +158,14 @@ async fn about_task(
             let run = card.ok_or_else(closed)?.details["run_id"].clone();
             return tasks::retry(view, run, key).await;
         }
+        "run" => {
+            card.ok_or_else(closed)?;
+            bots::serving(view)?;
+            let asked = json!({ "work_item_id": task, "background": true });
+            let (result, launch) = tasks::accept_run(view, &asked, Some(key)).await?;
+            bots::go(view, launch);
+            return Ok(result);
+        }
         _ => return Err(closed()),
     };
     let store = match &card {
