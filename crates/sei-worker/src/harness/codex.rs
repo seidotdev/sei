@@ -798,7 +798,11 @@ impl ServerRequestHandler for Approvals {
                         what,
                     ))
                 }
-                // No grant covers user input, extra permissions, or tool calls.
+                ServerRequest::ToolRequestUserInput(r) => {
+                    self.question(subagent, Some(&r.turn_id), &json!(r.questions));
+                    None
+                }
+                // No grant covers extra permissions or tool calls.
                 other => {
                     self.ask(None, subagent, None, || other.method().to_owned());
                     None

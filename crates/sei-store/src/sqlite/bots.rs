@@ -12,10 +12,10 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     store::{
         BotChange, BotDraft, BotStore, BotView, Choice, DispatchGrant, Finding, Proposal, Proposed,
-        StoreCaller, StoreResult,
+        RunReport, StoreCaller, StoreResult,
     },
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 const CREATE: &str = "bot.create";
 const CHANGE: &str = "bot.change";
@@ -774,25 +774,36 @@ impl BotStore for StorePool {
     async fn reports(
         &self,
         bot: AgentId,
-    ) -> StoreResult<std::collections::HashMap<String, String>> {
+    ) -> StoreResult<std::collections::HashMap<String, RunReport>> {
         self.reading(move |db| {
-            let mut query = db.prepare(
+            let observed = session::OBSERVED;
+            let mut query = db.prepare(&format!(
                 "SELECT w.id,(SELECT e.payload_json->>'$.text' FROM timeline_events e
                     WHERE e.physical_session_id=t.physical_session_id AND e.seq>w.context_reset_seq
                       AND e.kind='message.assistant' AND e.codec=0 AND e.subagent_key IS NULL
+                    ORDER BY e.seq DESC LIMIT 1),
+                   (SELECT {observed}->'$.content_blocks[0]' FROM timeline_events e
+                    WHERE e.physical_session_id=t.physical_session_id AND e.seq>w.context_reset_seq
+                      AND e.kind='execution.observed' AND e.codec=0 AND {observed}->>'$.scope'='verification'
                     ORDER BY e.seq DESC LIMIT 1)
                  FROM work_items w JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=w.id
                     AND outcome IS NOT NULL ORDER BY admitted_at DESC,id DESC LIMIT 1)
                  JOIN run_attempts t ON t.run_id=r.id AND t.attempt_no=r.attempt_no
                  WHERE w.owner_agent_id=? AND w.origin_role='owner'",
-            )?;
+            ))?;
             let rows = query.query_map([bot.to_string()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?))
             })?;
             let mut reports = std::collections::HashMap::new();
             for row in rows {
-                let (task, report) = row?;
-                reports.extend(report.map(|report| (task, report)));
+                let (task, said, check): (_, Option<String>, _) = row?;
+                let check: Option<Value> = check.map(|c| serde_json::from_str(&c)).transpose()?;
+                let check = check.map(|c| {
+                    json!({ "command": c["command"], "status": c["status"], "exit_code": c["exit_code"] })
+                });
+                if said.is_some() || check.is_some() {
+                    reports.insert(task, RunReport { said, check });
+                }
             }
             Ok(reports)
         })

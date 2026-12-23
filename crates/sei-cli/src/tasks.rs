@@ -404,7 +404,7 @@ pub enum Gates {
     /// Allow exactly what was asked for, once. The run goes on in the background.
     Approve {
         gate_id: String,
-        /// Something the model should know.
+        /// Something the model should know, or the answer when the gate is a question.
         #[arg(long, value_name = "TEXT")]
         note: Option<String>,
     },

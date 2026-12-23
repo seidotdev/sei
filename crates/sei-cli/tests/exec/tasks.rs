@@ -358,6 +358,67 @@ fn a_run_waits_for_an_approval_without_a_daemon_and_then_does_exactly_that_once(
     }
 }
 
+#[test]
+fn a_run_that_asks_the_user_something_waits_for_an_answer_in_words() {
+    let (dir, _repo, project) = space();
+    let dir = dir.path();
+    allow(dir, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = dir.join("turns.log");
+    let task = create(dir, &project, &["Set it up fake:question"]);
+    let mut all = vec!["tasks", "run", &task];
+    all.extend(PASS);
+    all.extend(CLAUDE);
+    let mut run = command(dir, "hang", &all);
+    let out = run.env("FAKE_TURNS_LOG", &log).output().unwrap();
+    let said = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{said}");
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = result["run"]["gate_id"].as_str().unwrap().to_owned();
+    assert!(
+        said.contains(&format!("sei gate approve {id} --note")),
+        "{said}"
+    );
+    let (_, shown, _) = gate(dir, &log, &["inspect", &id]);
+    let asked = &shown["requests"][0];
+    assert_eq!(asked["what"], "answer: Which database? (Postgres | SQLite)");
+    assert_eq!(
+        asked["params"]["questions"][0]["options"][1]["description"],
+        "A file"
+    );
+
+    // A yes says nothing, and leaves it open.
+    let (code, _, said) = gate(dir, &log, &["approve", &id]);
+    assert!(code != 0 && said.contains("answer in words"), "{said}");
+    let before = sent(&log).len();
+    let answer = ["approve", &id, "--note", "SQLite, it is small"];
+    let (code, done, said) = gate(dir, &log, &answer);
+    assert_eq!((code, &done["status"]), (0, &"approved".into()), "{said}");
+    wait_for("the run to be completed", || {
+        ended(dir, &task) == ["completed"]
+    });
+    let given = sent(&log)[before..].join("\n");
+    assert!(
+        given.contains("Which database?") && given.contains("SQLite, it is small"),
+        "{given}"
+    );
+    wait_for("the daemon to go", || daemon_gone(dir));
+
+    // Without a run to hold, the next prompt is the answer.
+    let mut all = vec!["exec", "--project", &project];
+    all.extend(PASS);
+    all.extend(CLAUDE);
+    all.push("Set it up fake:question");
+    let mut run = command(dir, "hang", &all);
+    let out = run.env("FAKE_TURNS_LOG", &log).output().unwrap();
+    let said = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{said}");
+    assert!(
+        said.contains("Which database?") && said.contains("next prompt"),
+        "{said}"
+    );
+    wait_for("the daemon to go", || daemon_gone(dir));
+}
+
 fn shown_steps(dir: &Path, task: &str) -> usize {
     shown(dir, task)["steps"].as_array().unwrap().len()
 }

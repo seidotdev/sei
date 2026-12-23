@@ -712,6 +712,13 @@ impl Approvals {
         input: &Map<String, Value>,
         context: &ToolPermissionContext,
     ) -> PermissionResult {
+        if tool == "AskUserQuestion" {
+            let questions = input.get("questions").unwrap_or(&Value::Null);
+            self.question(context.agent_id.is_some(), None, questions);
+            return PermissionResult::deny(
+                "the turn ends here; an answer comes as the next prompt",
+            );
+        }
         let text = |key: &str| input.get(key).and_then(Value::as_str);
         let at = |path: &str| self.cwd.join(path);
         let target: Option<(PathBuf, Access)> = match tool {

@@ -1864,7 +1864,11 @@ async fn one_turn(
     let mut outcome = report.map_or(Value::Null, |r| r["outcome"].clone());
     if let Some(outcome) = outcome.as_object_mut() {
         // Shown by the gate, if one was opened.
-        outcome.remove("approvable");
+        if let Some(asked) = outcome.remove("approvable")
+            && asked[0]["tool"] == sei_types::store::QUESTION
+        {
+            outcome.insert("question".into(), json!(true));
+        }
         // A second turn in a row that the model took too long in.
         if settlement.cause == Some(sei_types::store::Cause::TimedOut)
             && shared.store.circuit_open(session.session_id).await?

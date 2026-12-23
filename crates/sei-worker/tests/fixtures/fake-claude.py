@@ -241,6 +241,8 @@ for line in sys.stdin:
         mode = text.rsplit("fake:", 1)[-1].split()[0]
         if text.startswith("The user has approved"):
             mode = "ask"
+        if text.startswith("You were stopped because you asked"):
+            mode = "used"
         if mode == "vanish":
             sys.exit(1)
         system("session_state_changed", state="running")
@@ -271,6 +273,14 @@ for line in sys.stdin:
                 "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "t4",
                 "input": {"command": "touch ran.txt", "description": "Worded anew by %d" % os.getpid()},
                 "permission_suggestions": []}})
+        elif mode == "question":
+            running = prompt
+            asks = {"questions": [{"question": "Which database?", "header": "Database", "multiSelect": False,
+                "options": [{"label": "Postgres", "description": "A server"}, {"label": "SQLite", "description": "A file"}]}]}
+            tool("t4", "AskUserQuestion", asks)
+            send({"type": "control_request", "request_id": "ask1", "request": {
+                "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "tool_use_id": "t4",
+                "input": asks, "permission_suggestions": []}})
         elif mode == "diary":
             diary(prompt, text)
         elif mode == "error":

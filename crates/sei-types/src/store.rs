@@ -2076,6 +2076,26 @@ pub enum When {
     Approved(Vec<Asked>),
 }
 
+/// What came of the last run of a Task.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunReport {
+    pub said: Option<String>,
+    /// The check that Sei ran itself: `command`, `status` and `exit_code`.
+    pub check: Option<Value>,
+}
+
+/// How much may be under way before what no person started waits.
+#[derive(Clone, Copy, Debug)]
+pub struct Most {
+    /// Of work for a person, waiting or about to.
+    pub minutes: u32,
+    /// Runs of the Tasks that one Bot is in charge of.
+    pub per_bot: u32,
+}
+
+/// The `tool` of an [`Asked`] that is a question to the user, answered in words.
+pub const QUESTION: &str = "question";
+
 /// One request of a harness that nobody could answer while its turn ran.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Asked {
@@ -2359,7 +2379,7 @@ pub trait AttentionStore {
     async fn has_room(
         &self,
         task: crate::id::WorkItemId,
-        most: u32,
+        most: Most,
         run: &serde_json::Value,
     ) -> StoreResult<bool>;
     /// Open questions about something on this machine that nobody guessed yet.
@@ -2989,7 +3009,7 @@ pub trait TaskStore {
     -> StoreResult<RunStarted>;
     /// The Tasks whose time has come. Times that are over are merged into one note, and at most one
     /// run makes up for them.
-    async fn due_schedules(&self, most: u32) -> StoreResult<Vec<DueRun>>;
+    async fn due_schedules(&self, most: Most) -> StoreResult<Vec<DueRun>>;
     /// Nothing ran for this time, and nothing will.
     async fn skip_schedule(&self, due: &DueRun, why: &str) -> StoreResult<()>;
     /// Take the run's step that `turn` carries out. After this, a daemon that dies leaves it to
@@ -4465,9 +4485,12 @@ pub trait BotStore {
         named: Vec<crate::id::ProjectId>,
     ) -> StoreResult<Proposed>;
     /// The last words of the last ended run of each Task the Bot is in charge of, by the run's
-    /// own vendor session. What came before a reset, or was purged, is not among them.
-    async fn reports(&self, bot: AgentId)
-    -> StoreResult<std::collections::HashMap<String, String>>;
+    /// own vendor session, and how Sei's own check of it ended. What came before a reset, or was
+    /// purged, is not among them.
+    async fn reports(
+        &self,
+        bot: AgentId,
+    ) -> StoreResult<std::collections::HashMap<String, RunReport>>;
 }
 
 /// Snapshots of a workspace's code, one numbered series per workspace and agent.

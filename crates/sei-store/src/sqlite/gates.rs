@@ -11,7 +11,7 @@ use sei_types::{
     id::{AgentId, GateId, PhysicalSessionId, WorkItemId},
     sanitize::canonical_content_sha256,
     schema::{ActorKind, GateStatus, GrantTarget},
-    store::{Asked, GateAnswer, GateAnswered, GateView, StoreCaller, StoreResult},
+    store::{Asked, GateAnswer, GateAnswered, GateView, QUESTION, StoreCaller, StoreResult},
 };
 use serde_json::{Value, json};
 
@@ -29,14 +29,22 @@ pub(super) fn open(
 ) -> Result<GateId> {
     let id: GateId = new_id("gat_");
     let payload = json!({ "run_id": run, "turn": turn, "requests": asked });
+    let (kind, title, yes) = match asked.first().is_some_and(|a| a.tool == QUESTION) {
+        true => ("question", "A run asks you something", "Answer"),
+        false => (
+            "approval",
+            "A run wants to do what nobody could approve",
+            "Approve once",
+        ),
+    };
     tx.execute(
         &format!("INSERT INTO gates(id,workspace_id,work_item_id,agent_id,kind,triggered_by_role,title,payload_json,created_at)
-         SELECT ?1,a.workspace_id,w.id,a.id,'approval',w.origin_role,'A run wants to do what nobody could approve',?2,{NOW}
+         SELECT ?1,a.workspace_id,w.id,a.id,?5,w.origin_role,?6,?2,{NOW}
          FROM runs r JOIN work_items w ON w.id=r.task_id JOIN agents a ON a.id=?3 WHERE r.id=?4"),
-        (id.to_string(), payload.to_string(), agent, run),
+        (id.to_string(), payload.to_string(), agent, run, kind, title),
     )?;
     let card = json!({ "gate_id": id, "run_id": run, "target_env": place(tx, agent)?, "options": [
-        { "id": "approve", "label": "Approve once", "persistence_scope": "once" },
+        { "id": "approve", "label": yes, "persistence_scope": "once" },
         { "id": "deny", "label": "Deny" },
     ] });
     say(tx, agent, "gate.opened", card)?;
@@ -140,13 +148,15 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
         Option<String>,
         bool,
         Option<String>,
+        bool,
     );
-    let (status, run, duty, agent, task, action, conflict): Row = tx
+    let (status, run, duty, agent, task, action, conflict, question): Row = tx
         .query_row(
             "SELECT status,payload_json->>'$.run_id',payload_json->>'$.duty_id',agent_id,work_item_id,
-               payload_json->>'$.request_sha256' IS NOT NULL,payload_json->'$.conflict' FROM gates WHERE id=?",
+               payload_json->>'$.request_sha256' IS NOT NULL,payload_json->'$.conflict',
+               COALESCE(payload_json->>'$.requests[0].tool'='question',0) FROM gates WHERE id=?",
             [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )
         .optional()?
         .ok_or(StoreError::CannotRun("there is no such gate"))?;
@@ -183,6 +193,11 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
         || (task.is_none() && !action && conflict.is_none())
     {
         return Err(nothing);
+    }
+    if said.approve && question && said.note.as_deref().is_none_or(|n| n.trim().is_empty()) {
+        return Err(StoreError::CannotRun(
+            "it is a question, so it needs an answer in words, as the note",
+        ));
     }
     if said.approve
         && run.is_some()

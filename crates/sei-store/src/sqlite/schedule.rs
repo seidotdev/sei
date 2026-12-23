@@ -7,7 +7,7 @@ use croner::{
 };
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension, Transaction};
-use sei_types::store::{ChannelEvent, DueRun, Missed, Schedule, ScheduleView, Timing};
+use sei_types::store::{ChannelEvent, DueRun, Missed, Most, Schedule, ScheduleView, Timing};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -275,12 +275,14 @@ pub(super) fn no_account(
     Ok(until.is_some())
 }
 
-fn due(tx: &Transaction<'_>, most: u32, accounts: &Accounts) -> Result<Vec<DueRun>> {
+fn due(tx: &Transaction<'_>, most: Most, accounts: &Accounts) -> Result<Vec<DueRun>> {
     let rows: Vec<Row> = tx
         .prepare_cached(&format!(
             "SELECT id,next_run_at,trigger_config_json,bound_agent_id IS NOT NULL,execution_mode='wake_bot',
                CASE execution_mode WHEN 'wake_bot' THEN owner_agent_id ELSE bound_agent_id END,project_id FROM work_items
-             WHERE lifecycle='open' AND next_run_at<={NOW} AND {FREE} ORDER BY next_run_at,id"
+             WHERE lifecycle='open' AND next_run_at<={NOW} AND {FREE}
+             ORDER BY ({}),next_run_at,id",
+            attention::at_work("work_items.owner_agent_id")
         ))?
         .query_map([], |r| r.try_into())?
         .collect::<rusqlite::Result<_>>()?;
@@ -306,7 +308,7 @@ fn due(tx: &Transaction<'_>, most: u32, accounts: &Accounts) -> Result<Vec<DueRu
         // One that is late for another reason is only noted, which needs no room.
         let fresh = waited.is_some() || event || now.duration_since(last) <= LATE;
         if fresh
-            && (!check && room.holds_back(&task, once, long)?
+            && (!check && (room.is_full(&task)? || room.holds_back(&task, once, long)?)
                 || no_account(
                     tx,
                     accounts,
@@ -366,6 +368,7 @@ fn due(tx: &Transaction<'_>, most: u32, accounts: &Accounts) -> Result<Vec<DueRu
             // It goes on where it is, also if somebody moved it to another harness since.
             run = serde_json::json!({ "pass_env": run["pass_env"] });
         }
+        room.starts(&task)?;
         all.push(DueRun {
             task_id: task.parse().map_err(|_| StoreError::Reconcile)?,
             at: stamp(last),
@@ -623,7 +626,7 @@ pub(super) fn view(kept: Option<String>, next: Option<String>) -> Option<Schedul
 impl super::StorePool {
     pub(super) async fn schedules_due(
         &self,
-        most: u32,
+        most: Most,
     ) -> sei_types::store::StoreResult<Vec<DueRun>> {
         let accounts = self.accounts_set();
         self.queued(move |tx| due(tx, most, &accounts)).await

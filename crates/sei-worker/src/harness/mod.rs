@@ -24,7 +24,8 @@ use capture::Capture;
 pub use capture::{Pending, PendingKind};
 use sei_types::limit::{Reached, Window};
 use sei_types::store::{
-    Asked as Wanted, Cause, Handover, HandoverState, Limit, Opened, Said, SteerState, Usage,
+    Asked as Wanted, Cause, Handover, HandoverState, Limit, Opened, QUESTION, Said, SteerState,
+    Usage,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1216,6 +1217,10 @@ impl Approvals {
                     state.allow.remove(at);
                     return true;
                 }
+                if state.wanted.first().is_some_and(|w| w.tool == QUESTION) {
+                    // The turn ends for its question. It can ask for this again after the answer.
+                    return false;
+                }
                 let what = what();
                 if let Some((tool, params, sha256)) = wanted {
                     let what = what.clone();
@@ -1233,6 +1238,57 @@ impl Approvals {
             }
         }
     }
+
+    /// Questions to the user. Nobody answers while the turn runs, so it ends for them, and the
+    /// answer starts the next one.
+    fn question(&self, subagent: bool, turn: Option<&str>, questions: &serde_json::Value) {
+        let mut state = self.state.lock().unwrap();
+        let other = matches!((turn, &state.turn), (Some(asks), Some(runs)) if asks != runs);
+        if !state.open || other || state.wanted.first().is_some_and(|w| w.tool != QUESTION) {
+            return;
+        }
+        let all: Option<Vec<_>> = questions
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(in_words)
+            .collect();
+        let all = all.filter(|all| !all.is_empty() && !subagent);
+        let sha256 = sei_types::sanitize::canonical_content_sha256(questions).ok();
+        let what = match (all, sha256) {
+            (Some(all), Some(sha256)) => {
+                let what = format!("answer: {}", all.join("; "));
+                state.wanted.push(Wanted {
+                    what: what.clone(),
+                    tool: QUESTION.into(),
+                    params: serde_json::json!({ "questions": questions }),
+                    sha256,
+                });
+                what
+            }
+            _ => "answer a question that cannot be answered here".into(),
+        };
+        state.blocked.push(what);
+        drop(state);
+        self.changed.notify_one();
+    }
+}
+
+/// A question with its options. None for one without text, or whose answer is a secret: an answer
+/// is stored, and given to the model as a prompt.
+fn in_words(question: &serde_json::Value) -> Option<String> {
+    let text = question["question"]
+        .as_str()
+        .filter(|t| !t.trim().is_empty())?;
+    if question["isSecret"] == true {
+        return None;
+    }
+    let options = question["options"].as_array().into_iter().flatten();
+    let options: Vec<_> = options.filter_map(|o| o["label"].as_str()).collect();
+    Some(match options.is_empty() {
+        true => text.to_owned(),
+        false => format!("{text} ({})", options.join(" | ")),
+    })
 }
 
 #[cfg(test)]
@@ -1252,6 +1308,35 @@ mod tests {
         };
         let answers = commands.iter().map(ask).collect();
         (answers, approvals.wanted())
+    }
+
+    #[test]
+    fn only_the_users_own_agent_asks_them_and_then_the_turn_wants_nothing_else() {
+        let asked = |subagent, before: bool| {
+            let approvals = Approvals::new(Policy::default(), "/repo".into());
+            approvals.open(&mpsc::channel(1).0, Vec::new());
+            let make = || {
+                let target = Some((Path::new("/elsewhere"), Access::Write));
+                let exact = || Some(("command".into(), "make".into()));
+                assert!(!approvals.ask_for(target, false, None, || "make".into(), exact));
+            };
+            if before {
+                make();
+            }
+            approvals.question(
+                subagent,
+                None,
+                &serde_json::json!([{ "question": "Which?" }]),
+            );
+            if !before {
+                make();
+            }
+            let wanted = approvals.wanted().into_iter();
+            wanted.map(|w| w.tool).collect::<Vec<_>>()
+        };
+        assert_eq!(asked(false, false), [QUESTION]);
+        assert_eq!(asked(false, true), ["command"]);
+        assert!(asked(true, false).is_empty());
     }
 
     #[test]

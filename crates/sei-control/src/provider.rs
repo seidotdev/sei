@@ -106,6 +106,9 @@ pub struct Feed {
     /// Once this many minutes of work wait for a person, no Task starts any more that nobody
     /// started by hand.
     pub most_minutes: std::num::NonZeroU32,
+    /// Runs of one Bot's Tasks at a time, for those that no person starts. A harness was seen to
+    /// take up to 333 MB, so four of them take a tenth of 16 GB.
+    pub most_per_bot: std::num::NonZeroU32,
     /// Let this model guess what you would answer, only to compare it: `claude:haiku`.
     #[serde(deserialize_with = "one")]
     pub guess: Option<Choice>,
@@ -115,7 +118,17 @@ impl Default for Feed {
     fn default() -> Self {
         Self {
             most_minutes: const { std::num::NonZeroU32::new(120).unwrap() },
+            most_per_bot: const { std::num::NonZeroU32::new(4).unwrap() },
             guess: None,
+        }
+    }
+}
+
+impl Feed {
+    pub fn most(&self) -> sei_types::store::Most {
+        sei_types::store::Most {
+            minutes: self.most_minutes.get(),
+            per_bot: self.most_per_bot.get(),
         }
     }
 }

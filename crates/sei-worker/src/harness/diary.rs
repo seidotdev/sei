@@ -174,6 +174,8 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                 name: "sei_board",
                 description: "The projects you may suggest work in, and the Tasks you are in \
                     charge of: their state, why one waits, and what its last run reported. \
+                    `checked` is the check that Sei ran itself on what that run left, so it need \
+                    not be run again. \
                     `waiting` is what Sei woke you for, with what was said in a Task's Session \
                     while the user had taken it over. One with `look_for` is a check: find out \
                     from this board whether its Goal needs something new, suggest only that, and \

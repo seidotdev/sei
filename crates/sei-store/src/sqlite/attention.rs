@@ -7,10 +7,11 @@ use sei_types::{
     id::GateId,
     id::WorkItemId,
     store::{
-        Attention, AttentionStore, Compared, FeedCard, Finished, Guess, Guessable, Presence,
+        Attention, AttentionStore, Compared, FeedCard, Finished, Guess, Guessable, Most, Presence,
         ReturnBrief, StoreResult,
     },
 };
+use std::collections::HashMap;
 
 /// Below this part of the limit, what waited goes on.
 const LOW: u32 = 2;
@@ -86,25 +87,58 @@ fn load(db: &Connection) -> Result<u32> {
     Ok(cards.saturating_add(under_way.saturating_mul(REVIEW)))
 }
 
+/// How many runs of the Tasks of `bot` take up a Worker now. One that rests takes none.
+pub(super) fn at_work(bot: &str) -> String {
+    format!(
+        "SELECT count(*) FROM work_items t JOIN runs r ON r.task_id=t.id WHERE t.owner_agent_id={bot}
+         AND r.outcome IS NULL AND NOT EXISTS(SELECT 1 FROM run_steps s WHERE s.run_id=r.id AND s.phase IN ('held','sleeping'))"
+    )
+}
+
 /// Whether there is room for one more that nobody asked for by hand.
 pub(super) struct Room<'a> {
     db: &'a Connection,
-    most: u32,
+    most: Most,
+    /// Those let go in this look, by Bot.
+    started: HashMap<String, u32>,
     away: bool,
     load: Option<u32>,
     let_go: bool,
 }
 
 impl<'a> Room<'a> {
-    pub(super) fn new(db: &'a Connection, most: u32) -> Result<Self> {
+    pub(super) fn new(db: &'a Connection, most: Most) -> Result<Self> {
         let away = away(db)?;
         Ok(Self {
             db,
             most,
+            started: HashMap::new(),
             away,
             load: None,
             let_go: false,
         })
+    }
+
+    fn bot(&self, task: &str) -> Result<Option<String>> {
+        let of = "SELECT owner_agent_id FROM work_items WHERE id=?";
+        Ok(self.db.query_row(of, [task], |r| r.get(0))?)
+    }
+
+    /// Whether the Bot in charge has as much under way as one Bot may, so that others get a turn.
+    pub(super) fn is_full(&self, task: &str) -> Result<bool> {
+        let Some(bot) = self.bot(task)? else {
+            return Ok(false);
+        };
+        let now: u32 = self.db.query_row(&at_work("?"), [&bot], |r| r.get(0))?;
+        let started = self.started.get(&bot).copied().unwrap_or(0);
+        Ok(now + started >= self.most.per_bot)
+    }
+
+    pub(super) fn starts(&mut self, task: &str) -> Result<()> {
+        if let Some(bot) = self.bot(task)? {
+            *self.started.entry(bot).or_default() += 1;
+        }
+        Ok(())
     }
 
     /// `asks` when its result waits for a person. `waited` says that it was held back before, and
@@ -131,8 +165,8 @@ impl<'a> Room<'a> {
         };
         // Those that waited go on one after the other, and only once there is some room again.
         let held = match waited {
-            None => load >= self.most,
-            Some(_) => self.let_go || load >= self.most / LOW,
+            None => load >= self.most.minutes,
+            Some(_) => self.let_go || load >= self.most.minutes / LOW,
         };
         self.let_go |= waited.is_some() && !held;
         Ok(held)
@@ -286,7 +320,7 @@ impl AttentionStore for StorePool {
     async fn has_room(
         &self,
         task: WorkItemId,
-        most: u32,
+        most: Most,
         run: &serde_json::Value,
     ) -> StoreResult<bool> {
         let (run, accounts) = (run.clone(), self.accounts_set());
@@ -296,7 +330,9 @@ impl AttentionStore for StorePool {
                 tx.query_row("SELECT project_id FROM work_items WHERE id=?", [&id], |r| {
                     r.get(0)
                 })?;
-            if !Room::new(tx, most)?.holds_back(&id, true, None)?
+            let mut room = Room::new(tx, most)?;
+            if !room.is_full(&id)?
+                && !room.holds_back(&id, true, None)?
                 && !schedule::no_account(tx, &accounts, None, project.as_deref(), &run)?
             {
                 return Ok(true);

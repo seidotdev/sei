@@ -1287,6 +1287,22 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
         Some("blocked") => Err((
             3,
             match result["run"]["gate_id"].as_str() {
+                Some(gate)
+                    if result["run"]["outcome"].is_null()
+                        && result["outcome"]["question"] == true =>
+                {
+                    format!(
+                        "{vendor} asks you something, and the run waits for it, also after a \
+                         restart: `sei gate inspect {gate}` shows the question, and `sei gate \
+                         approve {gate} --note \"<answer>\"` answers it"
+                    )
+                }
+                None if result["outcome"]["question"] == true => format!(
+                    "{vendor} asked you to {}. Answer it with your next prompt to this Session",
+                    result["outcome"]["end"]["requests"][0]
+                        .as_str()
+                        .unwrap_or("answer something")
+                ),
                 Some(gate) if result["run"]["outcome"].is_null() => format!(
                     "{vendor} asked for something not authorized. The run waits for your answer, \
                      also after a restart: `sei gate inspect {gate}` shows what it is, and \

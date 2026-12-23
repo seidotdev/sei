@@ -291,7 +291,7 @@ pub(super) async fn start_if_room(shared: &Arc<Shared>, task: WorkItemId) {
         Ok(choice) => json!({ "harness": choice.provider, "model": choice.model }),
         Err(_) => Value::Null,
     };
-    let most = shared.feed.most_minutes.get();
+    let most = shared.feed.most();
     match shared.store.has_room(task, most, &run).await {
         Ok(true) => drop(start(shared, task).await),
         Ok(false) => shared.alarm.notify_one(),

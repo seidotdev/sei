@@ -212,6 +212,25 @@ async fn a_turn_edits_the_workspace_with_only_the_allowed_environment() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_question_is_for_the_user_unless_its_answer_is_a_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    for (mode, answerable) in [("question", 1), ("secret", 0)] {
+        let outcome = run_turn(&mut None, spec(dir.path(), mode), pending())
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome.end, TurnEnd::Blocked { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.approvable.len(), answerable, "{outcome:?}");
+        for asked in &outcome.approvable {
+            assert_eq!(asked.what, "answer: Which database? (Postgres)");
+            assert_eq!(asked.tool, "question");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_unauthorized_command_fails_closed_at_once_without_running() {
     let dir = tempfile::tempdir().unwrap();
     let started = Instant::now();

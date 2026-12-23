@@ -456,6 +456,11 @@ for line in sys.stdin:
         elif mode == "env":
             note("env.json", json.dumps(dict(os.environ)))
             edit()
+        elif mode in ("question", "secret"):
+            send({"id": "q1", "method": "item/tool/requestUserInput", "params": {"threadId": thread, "turnId": "u1",
+                  "itemId": "i1", "isBlocking": True, "questions": [{"id": "db", "header": "Database",
+                  "question": "Which database?", "isSecret": mode == "secret",
+                  "options": [{"label": "Postgres", "description": "A server"}]}]}})
         elif mode == "edit":
             edit()
         elif mode == "count":

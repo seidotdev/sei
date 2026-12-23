@@ -147,7 +147,8 @@ async fn board(store: &StorePool, bot: &BotView, projects: &[Project]) -> Result
     let more = tasks.len() > MOST_TASKS;
     let tasks = tasks.into_iter().take(MOST_TASKS).map(|task| {
         let last = task.runs.first();
-        let report = reports.remove(&task.id).map(|mut text| {
+        let report = reports.remove(&task.id).unwrap_or_default();
+        let said = report.said.map(|mut text| {
             text.truncate(text.floor_char_boundary(REPORT));
             text
         });
@@ -160,7 +161,7 @@ async fn board(store: &StorePool, bot: &BotView, projects: &[Project]) -> Result
             "state": task.lifecycle, "plan": task.plan_status, "waits_for": task.held_back,
             "last_run": last.map(|run| json!({ "running": run.outcome.is_none(),
                 "outcome": run.outcome, "ended_at": run.ended_at })),
-            "last_report": report })
+            "last_report": said, "checked": report.check })
     });
     Ok(json!({
         "projects": projects.iter().map(|(p, title)| json!({ "id": p.project_id, "name": title,

@@ -13,7 +13,8 @@ use sei_types::{
     id::{DeviceId, GateId, PhysicalSessionId, WorkItemId},
     sanitize::canonical_content_sha256,
     store::{
-        CardOption, ConflictSide, FeedCard, FeedStore, MutualWait, StoreResult, WorkItemChange,
+        CardOption, ConflictSide, FeedCard, FeedStore, MutualWait, QUESTION, StoreResult,
+        WorkItemChange,
     },
 };
 use serde_json::{Value, json};
@@ -98,10 +99,11 @@ fn questions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             };
             let details = json!({ "requests": asked["requests"], "run_id": asked["run_id"],
                 "duty_id": asked["duty_id"], "target_env": place });
-            let options = vec![
-                option("approve", "Approve once", None),
-                option("deny", "Deny", None),
-            ];
+            let yes = match asked["requests"][0]["tool"] == QUESTION {
+                true => "Answer, in the note",
+                false => "Approve once",
+            };
+            let options = vec![option("approve", yes, None), option("deny", "Deny", None)];
             (options, details, waiting_for(db, task.as_deref())?)
         };
         cards.push(versioned(FeedCard {

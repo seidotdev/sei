@@ -7,8 +7,8 @@ use sei_types::{
     id::WorkItemId,
     schema::WorkItemKind,
     store::{
-        AtLimit, DelegatedSession, DueStep, GateAnswer, NextStep, RunRequest, RunState, When,
-        WorkItemChange, WorkItemDraft, WorkItemView,
+        AtLimit, DelegatedSession, DueStep, GateAnswer, NextStep, QUESTION, RunRequest, RunState,
+        When, WorkItemChange, WorkItemDraft, WorkItemView,
     },
 };
 use std::time::SystemTime;
@@ -577,6 +577,19 @@ pub(super) fn hold(
         return None;
     }
     let mut launch = launch(place, gate);
+    if asked[0].tool == QUESTION {
+        let what: Vec<_> = asked.iter().map(|a| a.what.as_str()).collect();
+        return Some(NextStep {
+            // The answer comes after it, as what the user adds. The thread may be a new one.
+            prompt: format!(
+                "You were stopped because you asked the user to {}. The user has answered. Go on \
+                 with the task.",
+                what.join("; ")
+            ),
+            launch,
+            when: When::Approved(asked),
+        });
+    }
     launch["place"]["allow"] = json!(asked.iter().map(|a| &a.sha256).collect::<Vec<_>>());
     Some(NextStep {
         prompt: "The user has approved what you asked for when you were stopped: exactly that, \
@@ -813,7 +826,7 @@ async fn due(shared: &Arc<Shared>, left: Vec<DueStep>) -> Result<Option<Duration
 /// Start each Task whose time has come. One that cannot run now does not get it later: its next
 /// time does.
 async fn scheduled(shared: &Arc<Shared>) -> Result<(), SeiError> {
-    let most = shared.feed.most_minutes.get();
+    let most = shared.feed.most();
     for next in shared.store.due_schedules(most).await? {
         if next.run["bot"] == true {
             match bots::try_start(shared, next.task_id).await {

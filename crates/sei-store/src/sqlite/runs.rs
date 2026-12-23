@@ -12,9 +12,9 @@ use sei_types::{
     schema::{ActorKind, WorkItemKind},
     store::{
         AttemptView, CancelProgress, DelegatedSession, DispatchTask, DueRun, DueStep, GateAnswer,
-        GateAnswered, GateView, GoalView, HandOver, MutualWait, NextStep, RunRequest, RunStarted,
-        RunState, RunView, StepView, StoreCaller, StoreResult, TaskStore, TurnSettlement,
-        WorkItemChange, WorkItemDraft, WorkItemView,
+        GateAnswered, GateView, GoalView, HandOver, Most, MutualWait, NextStep, RunRequest,
+        RunStarted, RunState, RunView, StepView, StoreCaller, StoreResult, TaskStore,
+        TurnSettlement, WorkItemChange, WorkItemDraft, WorkItemView,
     },
 };
 use serde_json::{Value, json};
@@ -989,7 +989,7 @@ impl TaskStore for StorePool {
         self.queued(move |tx| run(tx, &caller, &request)).await
     }
 
-    async fn due_schedules(&self, most: u32) -> StoreResult<Vec<DueRun>> {
+    async fn due_schedules(&self, most: Most) -> StoreResult<Vec<DueRun>> {
         self.schedules_due(most).await
     }
 
