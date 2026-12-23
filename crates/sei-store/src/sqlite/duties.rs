@@ -189,6 +189,48 @@ pub(super) fn given_back(tx: &Transaction<'_>, task: &str, held: &str, since: i6
     Ok(())
 }
 
+/// A person changed what holds for `item`. Whoever leads it, waits for it or works towards it is
+/// told once, through an item of its own. All others see it when they look at the board.
+pub(super) fn changed(tx: &Transaction<'_>, item: &str, what: &str) -> Result<()> {
+    let (kind, project): (String, Option<String>) = tx.query_row(
+        "SELECT kind,project_id FROM work_items WHERE id=?",
+        [item],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let affected: Vec<(String, String)> = tx
+        .prepare_cached(
+            "SELECT w.owner_agent_id,CASE WHEN max(w.id=?1) THEN ?1 ELSE min(w.id) END
+             FROM work_items w JOIN agents a ON a.id=w.owner_agent_id AND a.deleted_at IS NULL AND a.model_config_json<>'{}'
+             WHERE w.lifecycle='open' AND w.cancel_at IS NULL AND w.plan_status='ready' AND w.execution_mode<>'wake_bot'
+               AND (w.id=?1 OR w.goal_id=?1 OR w.parent_id=?1 OR w.id IN (SELECT goal_id FROM work_items WHERE id=?1)
+                 OR w.id IN (SELECT task_id FROM work_item_edges WHERE depends_on_id=?1))
+             GROUP BY w.owner_agent_id",
+        )?
+        .query_map([item], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (lead, own) in affected {
+        // It learns nothing of a project it does not work in, except that this concerns it.
+        let named = match &project {
+            Some(project) if !bots::allows(tx, &lead, project)? => "work it depends on".into(),
+            _ => format!("the {kind} {item}"),
+        };
+        let why = format!("a person changed {named}: {what}");
+        let id = format!("dty_{}", ulid::Ulid::generate());
+        let new = tx.execute(
+            &format!("INSERT INTO coordination_duties(id,work_item_id,batch_id,duty_kind,trigger_item_id,trigger_key,lead_agent_id,status,created_at,updated_at)
+             SELECT ?1,?2,?1,'exception',?3,'changed/'||?1,?4,'watching_batch',{NOW},{NOW}
+             -- It has not even been told of the last one.
+             WHERE NOT EXISTS(SELECT 1 FROM coordination_duties d WHERE d.work_item_id=?2 AND d.lead_agent_id=?4 AND d.wake_reason=?5
+               AND d.status='awaiting_fulfillment' AND d.admitted_ref IS NULL)"),
+            (&id, &own, item, &lead, &why),
+        )?;
+        if new > 0 {
+            wake(tx, &id, &why)?;
+        }
+    }
+    Ok(())
+}
+
 fn wake_leads(tx: &Transaction<'_>) -> Result<Vec<DutyWake>> {
     let leads: Vec<String> = tx
         .prepare(&format!(

@@ -336,7 +336,7 @@ fn held(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
 }
 
 /// What a person has to decide comes first, and of that what holds up the most.
-fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
+pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     let mut all = Vec::new();
     questions(db, &mut all)?;
     tasks(db, &mut all)?;

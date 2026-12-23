@@ -1,6 +1,6 @@
 # Bots & Delegated Sessions
 
-> You can already talk to `@sei`, to project coordinators and to specialist Bots [from the command line](../cli/commands.md#bots). Bot memory, wake-ups, external threads, handover between Bots and incognito turns are planned.
+> You can already talk to `@sei`, to project coordinators and to specialist Bots [from the command line](../cli/commands.md#bots). Bot memory, scheduled wake-ups, external threads and handover between Bots are planned.
 
 Sei is **Bot-only** at the conversation layer: you always talk to a named **Bot** with clear responsibilities, while every investigation, code edit, or deliverable runs inside an isolated **delegated Session** managed by that Bot.
 
@@ -38,10 +38,12 @@ You can click any running or sleeping delegated Session to inspect its timeline,
 
 ### Lightweight & Incognito Modes
 
-- **Side Chat (`/btw`)** — Ask a quick read-only question on any Bot or delegated Session — including already finished or archived Sessions — without adding anything to its timeline or reviving an expired provider process. On archived Sessions, Sei answers in memory from the preserved history (including bounded tool outputs for the Owner) and states clearly when an unlogged rationale was never recorded. If the question turns into real work, promote it into a task under that Bot.
-- **Incognito Turn (`--ephemeral`)** — Turn on incognito mode before sending a message to a Bot (or pass `--ephemeral` in the CLI). Sei branches into memory before writing anything to the Bot's persistent dialogue, blocks file edits and external writes unless you convert the answer into a tracked Task, and discards the exchange from Sei's database, search index, and memory when closed.
+- **Side question (`--btw`)** — Ask about any Bot or delegated Session, also one that is finished or archived, without adding anything to its history and without starting it again: `sei session send <session> --btw "Why did you drop the cache?"`. The answer comes from the history that Sei kept, and says so when something is not recorded.
+- **Private question (`--ephemeral`)** — Ask a Bot something that does not become a part of its conversation: `sei bot send <bot> --ephemeral "…"`.
 - **Unassigned Questions & Scratch Work** — Message **`@sei`** directly when your question is not tied to a project; if **`@sei`** needs a temporary directory for a throwaway script or draft, it dispatches a short-lived delegated Session in the Space's built-in Scratch workspace automatically.
 - **Headless One-Shot (`sei exec`)** — Run non-interactive checks or bounded verification-and-repair jobs from scripts and CI under the target project's Project Coordinator (or **`@sei`** outside a project).
+
+For side and private questions, the model has no tools and can change nothing. Sei keeps neither the question nor the answer, only how much the model was used. To keep a conclusion, write it into a Task yourself, with `sei tasks create`. The company that runs the model gets what you ask, under its own terms; Sei tells its tool not to save the conversation on your machine.
 
 ### Steering a Running Delegated Session
 

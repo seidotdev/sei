@@ -1,5 +1,5 @@
 //! `sei bot`: specialists that answer, and suggest work that Sessions then carry out.
-use crate::{attended, by_a_person, call, fail, line, new_key, next_line, waited};
+use crate::{aside, attended, by_a_person, call, fail, line, new_key, next_line, waited};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -38,7 +38,19 @@ pub enum Bot {
     ///
     /// What it suggests waits for you, except one single Task that you just asked for at a
     /// terminal in a project that you named, and what `sei bot policy` lets it start.
-    Send { bot: String, message: String },
+    Send {
+        bot: String,
+        #[arg(required_unless_present_any = ["ephemeral", "btw"])]
+        message: Option<String>,
+        /// Ask it something that is not kept: not in its conversation, and nowhere else in Sei.
+        /// It answers from its Tasks and what it knows, and can do nothing. Without a message
+        /// you can ask one question after the other.
+        #[arg(long, conflicts_with = "btw")]
+        ephemeral: bool,
+        /// The same, about its conversation so far.
+        #[arg(long)]
+        btw: bool,
+    },
     /// Change what a Bot runs on, or where it may work. Either ends what it may start by itself
     /// there.
     Set {
@@ -53,6 +65,12 @@ pub enum Bot {
         /// Projects it may no longer work in. What runs there goes on.
         #[arg(long, value_name = "PROJECT", value_delimiter = ',')]
         unbind: Vec<String>,
+        /// Tasks in its charge whose history it may read from now on: messages, and what was
+        /// run and what came of it. Without this it knows only a run's last words.
+        #[arg(long, value_name = "TASK", value_delimiter = ',')]
+        read_diary: Vec<String>,
+        #[arg(long, value_name = "TASK", value_delimiter = ',')]
+        no_read_diary: Vec<String>,
     },
     /// Stop a Bot and all that runs for it. Nothing new starts for it until you resume it.
     Pause { bot: String },
@@ -142,6 +160,34 @@ async fn find(home: &Path, bot: &str) -> Result<Value, (u8, String)> {
     }
 }
 
+/// `sei exec --ephemeral`: the Bot named, the project's own, or the one of the Space.
+pub async fn ask(
+    home: &Path,
+    agent: Option<String>,
+    project: Option<String>,
+    question: String,
+) -> Done {
+    let bot = match project {
+        None => find(home, agent.as_deref().unwrap_or("@sei")).await?,
+        Some(project) => {
+            let bots = (call(home, "bot.list", json!({}), None).await).map_err(fail)?;
+            let its = |bot: &&Value| {
+                bot["role"] == "project_coordinator" && all(&bot["projects"]).any(|p| *p == project)
+            };
+            let found = all(&bots).find(its).cloned();
+            found.ok_or_else(|| (2, "there is no such project; use its full ID".to_owned()))?
+        }
+    };
+    aside::ask(
+        home,
+        text(&bot, "id"),
+        "ephemeral",
+        Some(question),
+        (None, None),
+    )
+    .await
+}
+
 async fn change(home: &Path, bot: &str, params: Value) -> Result<Value, (u8, String)> {
     let mut params = params;
     params["bot"] = find(home, bot).await?["id"].take();
@@ -190,20 +236,43 @@ pub async fn run(home: &Path, action: Bot) -> Done {
             show(&bot);
             proposals(home, &bot).await?;
         }
-        Bot::Send { bot, message } => return send(home, &bot, message).await,
+        Bot::Send {
+            bot,
+            message,
+            ephemeral,
+            btw,
+        } => {
+            let bot = find(home, &bot).await?;
+            let mode = match (ephemeral, btw) {
+                (true, _) => "ephemeral",
+                (_, true) => "btw",
+                _ => return send(home, &bot, message.unwrap_or_default()).await,
+            };
+            return aside::ask(home, text(&bot, "id"), mode, message, (None, None)).await;
+        }
         Bot::Set {
             bot,
             harness,
             model,
             bind,
             unbind,
+            read_diary,
+            no_read_diary,
         } => {
             by_a_person().map_err(fail)?;
-            if harness.is_none() && bind.is_empty() && unbind.is_empty() {
+            let lists = [&bind, &unbind, &read_diary, &no_read_diary];
+            if harness.is_none() && lists.iter().all(|list| list.is_empty()) {
                 return Err((
                     2,
-                    "say what to change: --harness, --bind or --unbind".into(),
+                    "say what to change: --harness, --bind, --unbind, --read-diary or --no-read-diary"
+                        .into(),
                 ));
+            }
+            for (tasks, allow) in [(read_diary, true), (no_read_diary, false)] {
+                for task in tasks {
+                    let params = json!({ "change": "read_task", "task_id": task, "allow": allow });
+                    change(home, &bot, params).await?;
+                }
             }
             if !(bind.is_empty() && unbind.is_empty()) {
                 let params = json!({ "change": "projects", "bind": bind, "unbind": unbind });
@@ -302,9 +371,8 @@ async fn answer(home: &Path, action: Proposals) -> Done {
     Ok(())
 }
 
-async fn send(home: &Path, bot: &str, message: String) -> Done {
-    let bot = find(home, bot).await?;
-    let before = open_tasks(home, &bot).await?;
+async fn send(home: &Path, bot: &Value, message: String) -> Done {
+    let before = open_tasks(home, bot).await?;
     let params = json!({ "target": bot["id"], "content": message, "interactive": attended() });
     let sent = (call(home, "agent.send", params, Some(new_key())).await).map_err(fail)?;
     if sent["redacted"] == true {
@@ -327,17 +395,17 @@ async fn send(home: &Path, bot: &str, message: String) -> Done {
         if part["truncated"] == true {
             eprintln!(
                 "sei: shortened; `sei logs {}` has all of it",
-                text(&bot, "id")
+                text(bot, "id")
             );
         }
     }
-    let after = open_tasks(home, &bot).await?;
+    let after = open_tasks(home, bot).await?;
     let id = |task: &Value| text(task, "id").to_owned();
     let new = after
         .iter()
         .filter(|task| !before.iter().any(|b| id(b) == id(task)));
     for task in new {
-        suggestion(&bot, task);
+        suggestion(bot, task);
     }
     Ok(())
 }
@@ -406,6 +474,9 @@ fn show(bot: &Value) {
         false => println!("  runs on: {}", next_line(&bot["choice"])),
     }
     dispatch(bot);
+    for task in all(&bot["reads"]).filter_map(Value::as_str) {
+        println!("  may read the history of {task}");
+    }
 }
 
 /// Each project with what the Bot may do there.

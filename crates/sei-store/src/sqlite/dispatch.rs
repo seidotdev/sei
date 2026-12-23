@@ -95,6 +95,7 @@ pub(super) fn record(
         raw_event_id: None,
         actor_kind: match req.origin {
             InputOrigin::Host {} => ActorKind::System,
+            InputOrigin::Session(_) => ActorKind::Agent,
             _ => ActorKind::User,
         },
         is_state_block: false,

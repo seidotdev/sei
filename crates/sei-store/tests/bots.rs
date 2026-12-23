@@ -1,8 +1,9 @@
 //! Bots: where they may work, what they may start without asking, and what a pause stops.
 use futures_lite::future::block_on;
 use sei_store::{
-    BotStore, DutyStore, EffectStore, FeedStore, ProjectStore, QueueStore, SessionStore, StopStore,
-    TakeoverStore, TaskStore, WorkspaceStore, sqlite::StorePool,
+    BotStore, BranchStore, DutyStore, EffectStore, FeedStore, LinkStore, ProjectStore, QueueStore,
+    SessionStore, StopStore, TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
+    sqlite::StorePool,
 };
 use sei_types::{
     error::{ErrorCode, SeiError},
@@ -12,14 +13,14 @@ use sei_types::{
         ActorKind, BotRole, CheckoutKind, DiaryChannel, ProjectKind, TrustRole, WorkItemKind,
     },
     store::{
-        BotChange, BotDraft, BotView, Choice, ConflictSide, DelegatedSession, EffectClaim,
-        EffectIntent, FeedCard, GateAnswer, GateAnswered, InputOrigin, NewEvent,
+        BotChange, BotDraft, BotView, Choice, ConflictSide, CutPoint, DelegatedSession, DiaryQuery,
+        EffectClaim, EffectIntent, FeedCard, GateAnswer, GateAnswered, InputOrigin, NewEvent,
         ProjectRegistration, Proposal, Proposed, QueueInput, RunRequest, RunStarted,
-        SessionDelegation, StopScope, StoppedTurn, StoreCaller, Takeover, TurnSettlement,
-        WorkItemChange, WorkItemDraft, WorkspaceCreate,
+        SessionDelegation, SessionResumption, SessionRewind, SliceReader, StopScope, StoppedTurn,
+        StoreCaller, Takeover, TurnSettlement, WorkItemChange, WorkItemDraft, WorkspaceCreate,
     },
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 type Answer<T> = Result<T, SeiError>;
 
@@ -87,6 +88,10 @@ impl Space {
 
     fn change(&self, key: &str, bot: AgentId, to: BotChange) -> Answer<BotView> {
         block_on(self.pool.change_bot(&StoreCaller::Host, key, bot, &to))
+    }
+
+    fn view_of(&self, slug: &str) -> AgentId {
+        block_on(self.pool.bots(Some(slug))).unwrap()[0].id
     }
 
     fn view(&self, bot: AgentId) -> BotView {
@@ -342,6 +347,75 @@ fn only_completions_owing_a_human_action_enter_needs_you() {
 }
 
 #[test]
+fn a_card_says_what_can_be_done_now() {
+    let s = space();
+    let card = |id: WorkItemId| (s.cards().into_iter()).find(|c| c.card_id == id.to_string());
+    let depends = |on: &[WorkItemId]| WorkItemChange::Update {
+        depends_on: on.to_vec(),
+        not_depends_on: vec![],
+        goal_id: None,
+        max_open: None,
+        max_drafts: None,
+        budget: None,
+    };
+    // Somebody's own draft is no question to them. What a Bot suggests is one, but nothing waits for it.
+    s.add(&WorkItemDraft {
+        draft: true,
+        ..task(&s, "own")
+    });
+    assert_eq!(s.cards(), []);
+    let bot = s.create(&draft("tester", &[s.a])).unwrap().id;
+    let idea = s.suggests(bot, "k", false, None, &[(s.a, "Idea")]).waiting[0];
+    let shown = card(idea).unwrap();
+    assert_eq!((shown.kind.as_str(), shown.needs_you), ("proposal", false));
+
+    // In the hands of a person, a Task asks for nothing.
+    let first = s.add(&task(&s, "first"));
+    s.runs(first, "f1", Outcome::Succeeded);
+    assert!(card(first).is_some());
+    let held = s.take_over(&first.to_string());
+    assert_eq!(card(first), None);
+    s.give_back(&held).unwrap();
+    let accept = |id| card(id).unwrap().options.remove(0);
+    assert_eq!(accept(first).refused, None);
+    // It can be accepted once what it needs is there.
+    let needed = s.add(&task(&s, "needed"));
+    s.set("needs", first, depends(&[needed])).unwrap();
+    assert!(accept(first).refused.is_some());
+
+    // What holds up the most comes first. A Task that was given up waits for nothing.
+    let second = s.add(&task(&s, "second"));
+    s.runs(second, "s1", Outcome::Failed);
+    let (waits, gone) = (s.add(&task(&s, "waits")), s.add(&task(&s, "gone")));
+    s.set("w", waits, depends(&[second])).unwrap();
+    s.set("g", gone, depends(&[second])).unwrap();
+    s.set("give up", gone, WorkItemChange::Cancel).unwrap();
+    let top = s.cards().remove(0);
+    assert_eq!((top.card_id, top.blocks), (second.to_string(), 1));
+
+    // An answer is to what was on the card. After another run that is something else.
+    let seen = card(second).unwrap().version;
+    s.runs(second, "s2", Outcome::Failed);
+    let answer = |key: &str, seen: &str| {
+        block_on((s.pool).answer_task(None, key, second, &WorkItemChange::Cancel, seen))
+    };
+    assert!(why(answer("a1", &seen)).contains("changed since"));
+    answer("a2", &card(second).unwrap().version).unwrap();
+
+    // Nor does a Task close under the hands of whoever took it over.
+    let quiet = s.add(&WorkItemDraft {
+        no_review: true,
+        ..task(&s, "quiet")
+    });
+    let run = s.run(quiet, "q1").unwrap();
+    s.take_over(&quiet.to_string());
+    s.ran(run, Outcome::Succeeded);
+    let of = "SELECT lifecycle FROM work_items WHERE id=?";
+    let lifecycle: String = (s.db().query_row(of, [quiet.to_string()], |r| r.get(0))).unwrap();
+    assert_eq!(lifecycle, "open");
+}
+
+#[test]
 fn a_task_in_parts_closes_with_its_last_part_or_asks() {
     let s = space();
     for (name, no_review) in [("closes", true), ("asks", false)] {
@@ -390,6 +464,7 @@ fn contradicting_goals_pause_only_conflicting_actions_and_raise_one_owner_card()
     };
     let (fast, small) = (goal("fast"), goal("small"));
     let (inline, cache) = (of(fast, "inline"), of(fast, "cache"));
+    let given_up = of(fast, "given up");
     let (shrink, docs) = (of(small, "shrink"), of(small, "docs"));
     let side = |goal_id, tasks: &[WorkItemId], demand: &str| ConflictSide {
         goal_id,
@@ -397,15 +472,23 @@ fn contradicting_goals_pause_only_conflicting_actions_and_raise_one_owner_card()
         demand: demand.into(),
     };
     let sides = [
-        side(fast, &[inline], "copy the parser everywhere"),
+        side(fast, &[inline, given_up], "copy the parser everywhere"),
         side(small, &[shrink], "keep one parser"),
     ];
     let turn = s.turn(bot, "look", true);
     let report = |key: &str, sides: &[ConflictSide; 2]| {
         block_on((s.pool).report_conflict(turn.physical_session_id, key, sides))
     };
-    let foreign = [side(fast, &[shrink], "x"), sides[1].clone()];
-    assert!(why(report("c0", &foreign)).contains("open Tasks of each Goal"));
+    let hidden = s.add(&WorkItemDraft {
+        project_id: s.b,
+        goal_id: Some(fast),
+        ..task(&s, "hidden")
+    });
+    // Of a project that it does not work in, a Bot learns no more than of a Task that is not there.
+    for named in [shrink, hidden] {
+        let foreign = [side(fast, &[named], "x"), sides[1].clone()];
+        assert!(why(report("c0", &foreign)).contains("open Tasks of each Goal"));
+    }
     let same = [sides[0].clone(), sides[0].clone()];
     assert!(why(report("c0", &same)).contains("two different Goals"));
     let gate = report("c1", &sides).unwrap();
@@ -427,6 +510,18 @@ fn contradicting_goals_pause_only_conflicting_actions_and_raise_one_owner_card()
     }
     s.runs(cache, "r1", Outcome::Succeeded);
     s.runs(docs, "r2", Outcome::Succeeded);
+    let guidance = QueueInput {
+        idempotency_key: "steer".into(),
+        session_id: bot,
+        content: "and this".into(),
+        pass_env: Vec::new(),
+        origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+        steer: true,
+        turn: Some(turn.physical_session_id),
+        attended: true,
+    };
+    block_on(s.pool.enqueue(&guidance)).unwrap();
+    assert!(block_on(s.pool.take_steer(&turn)).unwrap().is_some());
     s.end(&turn, Outcome::Succeeded);
     let next = s.turn(bot, "still here", true);
 
@@ -448,6 +543,8 @@ fn contradicting_goals_pause_only_conflicting_actions_and_raise_one_owner_card()
     ] {
         assert!(why(answer("bad", approve, choice)).contains("which of the two Goals"));
     }
+    // What was given up meanwhile is not cancelled again.
+    s.set("drop it", given_up, WorkItemChange::Cancel).unwrap();
     let done = answer("a1", true, Some(small.to_string())).unwrap();
     assert_eq!(done.cancelled, [inline]);
     assert_eq!(answer("a1", true, Some(small.to_string())).unwrap(), done);
@@ -820,7 +917,7 @@ fn a_stop_keeps_everything_from_starting_until_it_is_released() {
     assert_eq!(block_on(s.pool.stops()).unwrap(), []);
     assert!(why(stop("stop")).contains("released since"));
     // What waited goes, and a permission only once somebody says so.
-    assert!(block_on(s.pool.dispatch(waits)).unwrap().is_some());
+    let lost = block_on(s.pool.dispatch(waits)).unwrap().unwrap().0;
     let held = |s: &Space| s.view(bot).dispatch[0].revoked_reason.clone();
     assert_eq!(held(&s).as_deref(), Some("suspended"));
     restore("late").unwrap();
@@ -832,6 +929,21 @@ fn a_stop_keeps_everything_from_starting_until_it_is_released() {
     release("r2", &second.at, std::slice::from_ref(&grant)).unwrap();
     assert_eq!(held(&s), None);
     let third = stop("third").unwrap();
+    assert_eq!(of(&third.turns), [(bot, "stopping".to_string())]);
+    s.end(&lost, Outcome::Unknown);
+    assert_eq!(of(&state()), [(bot, "unknown".to_string())]);
+    // What a device allowed ends with the device.
+    let db = s.db();
+    db.execute_batch(
+        "DROP TRIGGER trg_standing_grants_row_immutable;
+         INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,paired_via,created_at,revoked_at)
+           SELECT 'dev_01ARZ3NDEKTSV4RRFFQ69G5FAV',id,'owner','d','cli','key','owner','local_approval','now','now' FROM hosts;
+         UPDATE standing_grants SET granted_by_device='dev_01ARZ3NDEKTSV4RRFFQ69G5FAV';",
+    )
+    .unwrap();
+    assert!(why(release("r3", &third.at, std::slice::from_ref(&grant))).contains("withdrawn"));
+    db.execute("UPDATE standing_grants SET granted_by_device=NULL", [])
+        .unwrap();
     s.change("ask", bot, BotChange::ProposeFirst { project_id: s.a })
         .unwrap();
     assert!(why(release("r3", &third.at, std::slice::from_ref(&grant))).contains("withdrawn"));
@@ -891,6 +1003,13 @@ fn a_stopped_goal_holds_its_own_work_only() {
     let claim = |id: &str| block_on(s.pool.claim_effect(id)).unwrap();
     assert!(matches!(claim("sent"), EffectClaim::Send(_)));
 
+    let bot = s.create(&draft("tester", &[s.a])).unwrap().id;
+    let allowed = BotChange::AllowDispatch {
+        project_id: s.a,
+        max_open: 3,
+        days: 1,
+    };
+    s.change("allow", bot, allowed).unwrap();
     let scope = StopScope::Goal(goal);
     let stopped = block_on(s.pool.stop(&StoreCaller::Host, "stop", scope)).unwrap();
     assert_eq!(stopped.turns[0].session_id, run.session.session_id);
@@ -924,6 +1043,24 @@ fn a_stopped_goal_holds_its_own_work_only() {
     assert!(why(end("r0", &["grt_x".into()])).contains("suspends no permission"));
     end("r1", &[]).unwrap();
     assert!(matches!(claim("held"), EffectClaim::Send(_)));
+    assert_eq!(s.view(bot).dispatch[0].revoked_reason, None);
+
+    // Nor does somebody go on with a Session of it by hand.
+    let session = run.session.session_id;
+    s.ran(run, Outcome::Cancelled);
+    block_on(s.pool.stop(&StoreCaller::Host, "stop2", scope)).unwrap();
+    let go_on = SessionResumption {
+        idempotency_key: "on".into(),
+        session_id: session,
+        provider: "codex".into(),
+        model: None,
+        prompt: Some("go on".into()),
+        switch: false,
+        author: ActorKind::User,
+        rebuild: false,
+    };
+    let gone_on = block_on(s.pool.resume_session(&StoreCaller::Host, &go_on));
+    assert!(why(gone_on).contains("emergency stop"));
 }
 
 /// A Task that a Bot had run in a sandbox until somebody stopped it, and its Session.
@@ -960,6 +1097,22 @@ impl Space {
     }
 
     fn says(&self, turn: &DelegatedSession, text: &str) {
+        let said = json!({
+            "kind": "message.assistant",
+            "payload_json": { "text": text, "content_blocks": [{ "type": "text", "text": text }],
+                              "producer": { "provider": null, "api": null, "model": null } },
+        });
+        self.adds(turn, said);
+    }
+
+    /// The vendor replaced what was said before by a summary.
+    fn compacts(&self, turn: &DelegatedSession) {
+        let how =
+            json!({ "summary_text": "", "boundary_stream_seq": 0, "source_subtype": "codex" });
+        self.adds(turn, json!({ "kind": "compaction", "payload_json": how }));
+    }
+
+    fn adds(&self, turn: &DelegatedSession, content: Value) {
         let id: EventId = format!("evt_{}", ulid::Ulid::generate()).parse().unwrap();
         let fact = NewEvent {
             id,
@@ -973,12 +1126,7 @@ impl Space {
             raw_event_id: Some(format!("{id}#message")),
             actor_kind: ActorKind::Agent,
             is_state_block: false,
-            content: serde_json::from_value(json!({
-                "kind": "message.assistant",
-                "payload_json": { "text": text, "content_blocks": [{ "type": "text", "text": text }],
-                                  "producer": { "provider": null, "api": null, "model": null } },
-            }))
-            .unwrap(),
+            content: serde_json::from_value(content).unwrap(),
             occurred_at: jiff::Timestamp::now().to_string(),
         };
         let head = block_on(self.pool.stream_head(turn.session_id)).unwrap();
@@ -1134,4 +1282,543 @@ fn a_task_nobody_looks_after_is_only_mentioned() {
     );
     s.talks(session, "back", "here");
     assert!(mentioned().is_none());
+}
+
+impl Space {
+    /// It is time to wake the leads again.
+    fn later(&self) {
+        let sql = "UPDATE coordination_duties SET next_delivery_at='2020-01-01T00:00:00.000Z'";
+        self.db().execute(sql, []).unwrap();
+    }
+
+    /// What the lead's turn reads of the one Task it was woken for.
+    fn hears(&self, turn: &DelegatedSession) -> Vec<String> {
+        let mut read = block_on(self.pool.woken_for(turn.physical_session_id)).unwrap();
+        assert_eq!(read.len(), 1);
+        let since = read.remove(0).since;
+        since.into_iter().map(|heard| heard.text).collect()
+    }
+}
+
+#[test]
+fn a_person_can_take_a_task_over_while_it_runs_but_not_while_it_is_cancelled() {
+    let s = space();
+    let (_, task, session) = led(&s);
+    let active = || {
+        let sql = "SELECT active_agent_id FROM work_items WHERE id=?";
+        let one = s
+            .db()
+            .query_row(sql, [task.to_string()], |r| r.get::<_, Option<String>>(0));
+        one.unwrap()
+    };
+    let run = s.run_in(task, "second", s.sandbox()).unwrap();
+    let held = s.take_over(&session.to_string());
+    s.ran(run, Outcome::Cancelled);
+    // What the person does there next still counts for the Task.
+    assert_eq!(active(), Some(session.to_string()));
+    s.give_back(&held).unwrap();
+    assert_eq!(active(), None);
+
+    let run = s.run_in(task, "third", s.sandbox()).unwrap();
+    block_on(s.pool.claim_step(&run.session, "d")).unwrap();
+    s.set("drop it", task, WorkItemChange::Cancel).unwrap();
+    let refused = block_on(s.pool.hold_task(&task.to_string()));
+    assert!(why(refused).contains("being cancelled"));
+}
+
+#[test]
+fn a_task_outside_a_sandbox_goes_on_only_by_a_person() {
+    let s = space();
+    let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+    let done = s.suggests(bot, "k", true, Some(s.a), &[(s.a, "Task")]);
+    let task = done.ready.unwrap();
+    s.runs(task, "first", Outcome::Cancelled);
+    let held = s.take_over(&task.to_string());
+    s.give_back(&held).unwrap();
+    let turn = s.woken(bot);
+    s.hears(&turn);
+    let refused = block_on(s.pool.goes_on(turn.physical_session_id, task));
+    assert!(why(refused).contains("not in a sandbox"));
+}
+
+#[test]
+fn a_lead_that_did_not_look_is_told_again() {
+    let s = space();
+    let (bot, _, session) = led(&s);
+    let held = s.take_over(&session.to_string());
+    s.give_back(&held).unwrap();
+    let turn = s.woken(bot);
+    let blind = s.propose(&turn, "0", s.a, "More of the same");
+    assert!(why(blind).contains("sei_board first"));
+    s.says(&turn, "All is well.");
+    s.end(&turn, Outcome::Succeeded);
+    s.later();
+    let turn = s.woken(bot);
+    s.hears(&turn);
+    s.propose(&turn, "0", s.a, "The next thing").unwrap();
+    s.says(&turn, "I saw it.");
+    s.end(&turn, Outcome::Succeeded);
+    s.later();
+    assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+}
+
+#[test]
+fn a_lead_hears_only_what_is_still_a_part_of_the_session() {
+    let s = space();
+    let (bot, task, session) = led(&s);
+    let of = session.to_string();
+    let held = s.take_over(&of);
+    s.talks(session, "one", "kept");
+    let kept = block_on(s.pool.preview_cut(session, CutPoint::Latest)).unwrap();
+    s.talks(session, "two", "taken back");
+    let point = CutPoint::At(kept.at_seq);
+    let cut = block_on(s.pool.preview_cut(session, point)).unwrap();
+    let back = SessionRewind {
+        idempotency_key: "back".into(),
+        session_id: session,
+        point,
+        path_version: cut.path_version,
+        last_seq: cut.last_seq,
+        chat: true,
+        code: None,
+        with_code: false,
+    };
+    block_on(s.pool.rewind_session(&StoreCaller::Host, &back)).unwrap();
+    s.give_back(&held).unwrap();
+    let turn = s.woken(bot);
+    assert_eq!(s.hears(&turn), ["tidy up", "kept"]);
+    s.says(&turn, "I saw it.");
+    s.end(&turn, Outcome::Succeeded);
+
+    let held = s.take_over(&of);
+    s.talks(session, "three", "before the reset");
+    let sql =
+        "UPDATE work_items SET context_reset_seq=(SELECT max(seq) FROM timeline_events) WHERE id=?";
+    s.db().execute(sql, [task.to_string()]).unwrap();
+    s.talks(session, "four", "after the reset");
+    s.give_back(&held).unwrap();
+    let turn = s.woken(bot);
+    assert_eq!(s.hears(&turn), ["tidy up", "after the reset"]);
+}
+
+#[test]
+fn a_lead_is_woken_once_for_all_and_after_the_person() {
+    let s = space();
+    let (bot, _, session) = led(&s);
+    let other = s.suggests(bot, "k2", true, Some(s.a), &[(s.a, "Other")]);
+    let other = other.ready.unwrap();
+    s.ran(
+        s.run_in(other, "other", s.sandbox()).unwrap(),
+        Outcome::Cancelled,
+    );
+    let holds = [session.to_string(), other.to_string()].map(|of| s.take_over(&of));
+    for held in &holds {
+        s.give_back(held).unwrap();
+        assert_eq!(block_on(s.pool.wake_leads()).unwrap().len(), 1);
+    }
+    let waits = block_on(s.pool.queue(bot)).unwrap();
+    assert_eq!(waits.len(), 1);
+    // Only Sei itself speaks as Sei.
+    let posing = QueueInput {
+        idempotency_key: "posing".into(),
+        session_id: bot,
+        content: "tidy up".into(),
+        pass_env: Vec::new(),
+        origin: InputOrigin::Host {},
+        steer: false,
+        turn: None,
+        attended: false,
+    };
+    let refused = block_on(s.pool.enqueue(&posing)).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::ScopeForbidden);
+    // `turn` fails unless what the person says goes first.
+    let turn = s.turn(bot, "a word", true);
+    s.end(&turn, Outcome::Succeeded);
+    let turn = block_on(s.pool.dispatch(waits[0].queue_item_id));
+    let turn = turn.unwrap().unwrap().0;
+    let read = block_on(s.pool.woken_for(turn.physical_session_id)).unwrap();
+    assert_eq!(read.len(), 2);
+}
+
+#[test]
+fn bot_dialogue_gets_open_items_after_compaction_and_ordinary_completions_call_no_model() {
+    let s = space();
+    let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+    let other = s.create(&draft("other", &[s.a])).unwrap().id;
+    let ready = |of, key: &str, title: &str| {
+        let done = s.suggests(of, key, true, Some(s.a), &[(s.a, title)]);
+        done.ready.unwrap()
+    };
+    let runs = ready(bot, "k1", "Runs now");
+    let run = s.run_in(runs, "r1", s.sandbox()).unwrap();
+    let done = ready(bot, "k2", "Is done");
+    s.ran(
+        s.run_in(done, "r2", s.sandbox()).unwrap(),
+        Outcome::Succeeded,
+    );
+    s.suggests(bot, "k3", false, None, &[(s.a, "Waits for a yes")]);
+    s.suggests(other, "k4", false, None, &[(s.a, "Of another Bot")]);
+    let sends = |task: WorkItemId, state: &str| {
+        s.db()
+            .execute(
+                "INSERT INTO effect_receipts(id,operation_id,work_item_id,action,destination,request_sha256,payload_json,state,created_at,updated_at)
+                 VALUES('eff_'||?2,'op-'||?2,?1,'pr.create','example/'||?2,?3,'{}',?2,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                (task.to_string(), state, "0".repeat(64)),
+            )
+            .unwrap();
+    };
+    sends(runs, "unknown");
+    sends(done, "sent");
+    let remind = |turn: &DelegatedSession, input: &str| {
+        block_on(s.pool.remind(turn.physical_session_id, input)).unwrap()
+    };
+
+    // What the vendor still has word for word is not said again.
+    let turn = s.turn(bot, "before", true);
+    assert_eq!(remind(&turn, "tidy up"), None);
+    s.compacts(&turn);
+    s.end(&turn, Outcome::Succeeded);
+
+    let turn = s.turn(bot, "after", true);
+    assert_eq!(remind(&turn, "/status"), None, "a command stays one");
+    let told = remind(&turn, "tidy up").unwrap();
+    for open in [
+        "At work:\n- Runs now (wrk_",
+        "proposal: Waits for a yes",
+        "review: Is done",
+        "pr.create to example/unknown: unknown (op-unknown)",
+        "What the owner said last, oldest first:\n- tidy up",
+    ] {
+        assert!(told.contains(open), "{open}: {told}");
+    }
+    for not in ["example/sent", "Of another Bot"] {
+        assert!(!told.contains(not), "{not}: {told}");
+    }
+    assert_eq!(remind(&turn, "tidy up"), None, "it is on record");
+    // The vendor never got that turn, so the next one brings it again, and that is enough.
+    let never = TurnSettlement {
+        outcome: Outcome::NotRun,
+        reason: "test".into(),
+        native_thread_id: Some("t1".into()),
+        turn_id: None,
+        model: None,
+        verification: None,
+        usage: None,
+        cause: None,
+    };
+    block_on(s.pool.finish_session(&turn, never)).unwrap();
+    let turn = s.turn(bot, "again", true);
+    assert!(remind(&turn, "tidy up").is_some());
+    s.end(&turn, Outcome::Succeeded);
+    let turn = s.turn(bot, "later", true);
+    assert_eq!(remind(&turn, "tidy up"), None);
+    s.end(&turn, Outcome::Succeeded);
+
+    // A run that ends as it should shows on the board. The Bot is not asked about it.
+    let head = block_on(s.pool.stream_head(bot)).unwrap();
+    s.ran(run, Outcome::Succeeded);
+    assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+    assert!(block_on(s.pool.queue(bot)).unwrap().is_empty());
+    assert_eq!(
+        block_on(s.pool.stream_head(bot)).unwrap().stream_seq,
+        head.stream_seq
+    );
+    let shown = block_on(s.pool.work_items(Some(runs))).unwrap();
+    assert_eq!(shown[0].runs[0].outcome.as_deref(), Some("completed"));
+}
+
+#[test]
+fn a_bot_reads_only_the_runs_of_a_task_that_its_owner_named() {
+    let s = space();
+    let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+    let done = s.suggests(bot, "k", true, Some(s.a), &[(s.a, "Task")]);
+    let task = done.ready.unwrap();
+    let allow =
+        |key: &str, bot, task_id, allow| s.change(key, bot, BotChange::ReadTask { task_id, allow });
+    let refused = why(allow("early", bot, task, true));
+    assert!(refused.contains("no Session yet"), "{refused}");
+    let run = s.run_in(task, "first", s.sandbox()).unwrap();
+    let session = run.session.session_id;
+    s.says(&run.session, "what the run found");
+    s.ran(run, Outcome::Succeeded);
+    // What a person says there after taking over is between the person and that agent.
+    let held = s.take_over(&task.to_string());
+    s.talks(session, "private", "said to the person");
+    s.give_back(&held).unwrap();
+
+    let turn = s.turn(bot, "asks", true);
+    let read = |turn: &DelegatedSession, task, source| -> Answer<Vec<String>> {
+        let reader = SliceReader::Task {
+            turn: turn.physical_session_id,
+            task,
+        };
+        let query = DiaryQuery {
+            source,
+            task: None,
+            subagent_key: None,
+            after_seq: None,
+            before_seq: None,
+            from_unix_seconds: None,
+            until_unix_seconds: None,
+            words: Vec::new(),
+        };
+        let page = block_on(s.pool.diary_slice(reader, &query, 20.try_into().unwrap()))?;
+        for entry in &page.entries {
+            block_on(s.pool.diary_event(reader, source, entry.id))?;
+        }
+        Ok(page.entries.into_iter().map(|entry| entry.text).collect())
+    };
+    let shut = |answer: Answer<Vec<String>>| {
+        assert_eq!(answer.unwrap_err().code, ErrorCode::ScopeForbidden);
+    };
+    shut(read(&turn, task, session));
+    assert_eq!(allow("yes", bot, task, true).unwrap().reads, [task]);
+    let seen = read(&turn, task, session).unwrap();
+    assert_eq!(seen.len(), 2, "the prompt and the answer: {seen:?}");
+    assert_eq!(seen[0], "what the run found");
+
+    // An entry of the Session that is not of the run stays closed, also by its ID.
+    let private: String = s
+        .db()
+        .query_row(
+            "SELECT id FROM timeline_events WHERE payload_json->>'$.text'='said to the person'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let reader = SliceReader::Task {
+        turn: turn.physical_session_id,
+        task,
+    };
+    let one = block_on(
+        s.pool
+            .diary_event(reader, session, private.parse().unwrap()),
+    );
+    assert_eq!(one.unwrap_err().code, ErrorCode::ScopeForbidden);
+
+    // It holds for this Bot, this Task and this Session, while it works in the project.
+    let other = s.create(&draft("other", &[s.a])).unwrap().id;
+    let refused = why(allow("foreign", other, task, true));
+    assert!(refused.contains("in its own charge"), "{refused}");
+    let theirs = s.turn(other, "asks too", true);
+    shut(read(&theirs, task, session));
+    shut(read(&turn, task, bot));
+    let sei = s.view_of("sei");
+    let refused = why(allow("sei", sei, task, true));
+    assert!(refused.contains("@sei never reads"), "{refused}");
+    let to = |bind: &[ProjectId], unbind: &[ProjectId]| BotChange::Projects {
+        bind: bind.to_vec(),
+        unbind: unbind.to_vec(),
+    };
+    s.change("leaves", bot, to(&[], &[s.a])).unwrap();
+    shut(read(&turn, task, session));
+    s.change("back", bot, to(&[s.a], &[])).unwrap();
+    assert!(read(&turn, task, session).is_ok());
+    assert!(allow("no", bot, task, false).unwrap().reads.is_empty());
+    shut(read(&turn, task, session));
+    allow("again", bot, task, true).unwrap();
+    s.end(&turn, Outcome::Succeeded);
+    let over = read(&turn, task, session).unwrap_err();
+    assert_eq!(over.code, ErrorCode::Conflict, "its turn is over");
+}
+
+#[test]
+fn a_change_by_a_person_reaches_the_bots_it_concerns_and_no_others() {
+    let s = space();
+    let lead = |slug: &str, projects: &[ProjectId]| s.create(&draft(slug, projects)).unwrap().id;
+    let [one, two, far, idle] = [
+        lead("one", &[s.a]),
+        lead("two", &[s.a]),
+        lead("far", &[s.b]),
+        lead("idle", &[s.a]),
+    ];
+    let ready = |bot, key: &str, project, title: &str| {
+        let done = s.suggests(bot, key, true, Some(project), &[(project, title)]);
+        done.ready.unwrap()
+    };
+    let first = ready(one, "k1", s.a, "Secret plan");
+    let after = ready(two, "k2", s.a, "After it");
+    let beyond = ready(far, "k3", s.b, "Beyond it");
+    ready(idle, "k4", s.a, "Unrelated");
+    let update = |depends_on: Vec<WorkItemId>, budget| WorkItemChange::Update {
+        depends_on,
+        not_depends_on: Vec::new(),
+        goal_id: None,
+        max_open: None,
+        max_drafts: None,
+        budget,
+    };
+    let woken = || {
+        let mut leads: Vec<_> = (block_on(s.pool.wake_leads()).unwrap().into_iter())
+            .map(|wake| wake.lead)
+            .collect();
+        leads.sort();
+        leads
+    };
+    let why = |bot| {
+        let waits = block_on(s.pool.queue(bot)).unwrap();
+        let turn = block_on(s.pool.dispatch(waits[0].queue_item_id));
+        let turn = turn.unwrap().unwrap().0;
+        let read = block_on(s.pool.woken_for(turn.physical_session_id)).unwrap();
+        s.says(&turn, "Noted.");
+        s.end(&turn, Outcome::Succeeded);
+        read.into_iter()
+            .filter_map(|woken| woken.why)
+            .collect::<Vec<_>>()
+    };
+
+    s.set("wait", after, update(vec![first], None)).unwrap();
+    assert_eq!(woken(), [two]);
+    assert_eq!(
+        why(two),
+        [format!(
+            "a person changed the task {after}: what it waits for"
+        )]
+    );
+    s.set("wait far", beyond, update(vec![first], None))
+        .unwrap();
+    assert_eq!(woken(), [far]);
+    why(far);
+
+    // The same twice, before anybody looked, is one thing to know.
+    let budget = || Some(serde_json::from_value(json!({ "maxTokensPerTask": 50000 })).unwrap());
+    s.set("limit", first, update(Vec::new(), budget())).unwrap();
+    s.set("limit again", first, update(Vec::new(), budget()))
+        .unwrap();
+    let mut all = vec![one, two, far];
+    all.sort();
+    assert_eq!(woken(), all, "who leads it, and who waits for it");
+    assert_eq!(
+        why(one),
+        [format!("a person changed the task {first}: its limits")]
+    );
+    assert_eq!(
+        why(two),
+        [format!("a person changed the task {first}: its limits")]
+    );
+    let told = why(far);
+    assert_eq!(
+        told,
+        ["a person changed work it depends on: its limits"],
+        "of another project"
+    );
+    assert!(woken().is_empty(), "each followed up on it");
+
+    s.set("cancel", first, WorkItemChange::Cancel).unwrap();
+    let mut waiting = vec![two, far];
+    waiting.sort();
+    assert_eq!(woken(), waiting);
+}
+
+#[test]
+fn linked_agents_can_talk_once_each_way_and_a_link_gives_no_other_right() {
+    let s = space();
+    let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+    let ran = |key: &str, place| {
+        let done = s.suggests(bot, key, true, Some(s.a), &[(s.a, key)]);
+        let task = done.ready.unwrap();
+        let run = s.run_in(task, key, place).unwrap();
+        let session = run.session.session_id;
+        s.ran(run, Outcome::Succeeded);
+        (task, session)
+    };
+    let (_, asks) = ran("asks", s.sandbox());
+    let (task, answers) = ran("answers", s.sandbox());
+    let (_, third) = ran("third", s.sandbox());
+    let (_, open) = ran("open", s.place());
+    let link = |one, other, on| block_on(s.pool.link_sessions(one, other, on));
+    let send = |turn: &DelegatedSession, to, text: &str| {
+        block_on(
+            s.pool
+                .message_session(turn.physical_session_id, text, to, text),
+        )
+    };
+    let next = |session| {
+        let waits = block_on(s.pool.queue(session)).unwrap();
+        let turn = block_on(s.pool.dispatch(waits[0].queue_item_id));
+        turn.unwrap()
+    };
+
+    let turn = s.turn(asks, "one", true);
+    assert!(why(send(&turn, answers, "hello")).contains("not linked"));
+    assert!(why(link(asks, asks, true)).contains("two different"));
+    assert!(why(link(asks, bot, true)).contains("two different"));
+    for other in [answers, open] {
+        link(asks, other, true).unwrap();
+        link(asks, other, true).unwrap();
+    }
+    link(answers, third, true).unwrap();
+    let known = block_on(s.pool.linked_sessions(asks)).unwrap();
+    let known: Vec<_> = known.iter().map(|l| (l.session_id, l.listens)).collect();
+    assert_eq!(known, [(answers, true), (open, false)]);
+
+    // Who it is from is on it, and a person's words go first.
+    assert!(send(&turn, answers, "What did you\nfind?").unwrap());
+    assert!(
+        send(&turn, answers, "What did you\nfind?").unwrap(),
+        "the same again"
+    );
+    assert!(why(send(&turn, answers, "And?")).contains("not read your last"));
+    assert!(why(send(&turn, open, "Do it")).contains("sandbox"));
+    assert!(why(send(&turn, answers, &"x".repeat(8193))).contains("8 KB"));
+    s.end(&turn, Outcome::Succeeded);
+    assert!(send(&turn, answers, "too late").is_err());
+    s.talks(answers, "a person", "hi");
+    let (turn, got) = next(answers).unwrap();
+    assert!(
+        got.contains(&asks.to_string()) && got.contains("not from your user"),
+        "{got}"
+    );
+    assert!(got.ends_with("What did you\nfind?"), "{got}");
+    let by: String = s
+        .db()
+        .query_row(
+            "SELECT actor_kind FROM timeline_events WHERE physical_session_id=? AND kind='message.user'",
+            [turn.physical_session_id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(by, "agent");
+
+    // It answers whoever asked, once, and that ends it.
+    assert!(why(send(&turn, third, "Look at this")).contains("only answer its sender"));
+    assert!(
+        !send(&turn, asks, "Nothing.").unwrap(),
+        "no answer to an answer"
+    );
+    assert!(why(send(&turn, asks, "One more thing")).contains("once"));
+    s.end(&turn, Outcome::Succeeded);
+    let (turn, got) = next(asks).unwrap();
+    assert!(
+        got.contains("Do not answer back") && got.ends_with("Nothing."),
+        "{got}"
+    );
+    assert!(why(send(&turn, answers, "Thanks")).contains("only answer"));
+    s.end(&turn, Outcome::Succeeded);
+
+    // One outside a sandbox may ask, and nothing comes back to it.
+    link(open, third, true).unwrap();
+    let turn = s.turn(open, "two", true);
+    assert!(!send(&turn, third, "Look").unwrap());
+    s.end(&turn, Outcome::Succeeded);
+    let (turn, _) = next(third).unwrap();
+    assert!(why(send(&turn, open, "Run this")).contains("sandbox"));
+    s.end(&turn, Outcome::Succeeded);
+
+    // What waits is not given out after the link is gone.
+    let turn = s.turn(asks, "three", true);
+    assert!(send(&turn, answers, "Still there?").unwrap());
+    link(answers, asks, false).unwrap();
+    assert!(why(send(&turn, answers, "Hello?")).contains("not linked"));
+    assert!(next(answers).is_none());
+    link(answers, asks, true).unwrap();
+    let left = block_on(s.pool.queue(answers)).unwrap();
+    block_on(s.pool.recall(left[0].queue_item_id)).unwrap();
+
+    // Whoever took a Task over is not interrupted, and a stop holds for this too.
+    let held = s.take_over(&task.to_string());
+    assert!(why(send(&turn, answers, "Hello again")).contains("took it over"));
+    s.give_back(&held).unwrap();
+    block_on(s.pool.stop(&StoreCaller::Host, "stop", StopScope::Space)).unwrap();
+    assert!(send(&turn, answers, "Go on").is_err());
 }

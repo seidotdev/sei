@@ -6,6 +6,7 @@ pub mod daemon;
 mod derived;
 mod diary;
 pub mod effects;
+mod links;
 pub(crate) mod live;
 pub mod project;
 mod provider;

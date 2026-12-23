@@ -365,18 +365,20 @@ pub(super) fn outbound_now(
         .optional()?;
     let turn = turn.ok_or(StoreError::Forbidden)?;
     super::estop::refuse(db, &session.to_string())?;
-    let from: Vec<(Option<String>, Option<u32>, bool)> = db
+    type From = (Option<String>, Option<u32>, bool, Option<String>);
+    let from: Vec<From> = db
         .prepare(
-            "SELECT q.origin_device_id,q.origin_local_uid,q.origin_host FROM agent_queue_items q
+            "SELECT q.origin_device_id,q.origin_local_uid,q.origin_host,q.sender_ref FROM agent_queue_items q
              JOIN timeline_events e ON e.id=q.input_event_id
              WHERE q.agent_id=? AND q.status='dispatched' AND e.physical_session_id=?",
         )?
         .query_map([session.to_string(), turn], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    for (device, uid, host) in from {
-        super::authorization::input_origin(db, session, super::queue::origin(device, uid, host)?)?;
+    for (device, uid, host, sender) in from {
+        let origin = super::queue::origin(device, uid, host, sender.as_deref())?;
+        super::authorization::input_origin(db, session, origin)?;
     }
     listed(db, id, OUTBOUND)
 }

@@ -138,6 +138,16 @@ fn a_bot_has_no_files_answers_and_only_suggests_where_it_is_bound() {
     good(&["bot", "proposals", "withdraw", "reader", &last]);
     bad(&["bot", "proposals", "approve", "reader", &task]);
 
+    // Its vendor made a summary of the conversation, so the next message brings what is open.
+    let brought = |message: &str| {
+        good(&["bot", "send", "reader", message]);
+        let all = fs::read_to_string(place.join("turns.log.sent")).unwrap();
+        all.matches("was replaced by a summary").count()
+    };
+    let before = brought("fake:compact");
+    assert_eq!(brought("How is it going? fake:edit"), before + 1);
+    assert_eq!(brought("And now? fake:edit"), before + 1);
+
     // What it may start by itself ends with the model it was given for.
     let policy = [
         "bot",
@@ -209,4 +219,130 @@ fn a_bot_has_no_files_answers_and_only_suggests_where_it_is_bound() {
     assert!(shown.contains("suggested  From sei"), "{shown}");
     let why = bad(&["bot", "set", &of(&project), "--bind", &other]);
     assert!(why.contains("its own"), "{why}");
+}
+
+/// Every file under `dir` that holds `words`.
+fn holding(dir: &Path, words: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        match entry.file_type().unwrap().is_dir() {
+            true => found.extend(holding(&path, words)),
+            false => {
+                let bytes = fs::read(&path).unwrap_or_default();
+                if bytes.windows(words.len()).any(|w| w == words.as_bytes()) {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn a_private_question_is_answered_with_no_tools_and_kept_nowhere() {
+    let (dir, _repo, project) = space();
+    let home = dir.path();
+    let log = home.join("turns.log");
+    let _up = resident(home, &log);
+    let run = |args: &[&str]| {
+        let out = sei(home, "hang", args);
+        let code = out.status.code().unwrap();
+        (code, text(&out.stdout), text(&out.stderr))
+    };
+    let good = |args: &[&str]| {
+        let (code, said, why) = run(args);
+        assert_eq!(code, 0, "{args:?}: {why}");
+        said
+    };
+    let specialty = "Explains the demo project.";
+    let new = ["bot", "create", "reader", "--specialty", specialty];
+    good(&[&new[..], &["--projects", &project, "--harness", "codex"]].concat());
+    good(&["bot", "set", "@sei", "--harness", "claude"]);
+    good(&["bot", "send", "reader", "KEPTWORD fake:edit"]);
+    let db = rusqlite::Connection::open(home.join("space/sei.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let rows = || {
+        let all = [
+            "timeline_events",
+            "agent_queue_items",
+            "physical_sessions",
+            "agents",
+            "work_items",
+            "rpc_idempotency_receipts",
+        ];
+        all.map(|table| count(&format!("SELECT count(*) FROM {table}")))
+    };
+    let used = || {
+        count(
+            "SELECT count(*) FROM usage_attempts u JOIN agents a ON a.id=u.agent_id WHERE a.slug='reader'",
+        )
+    };
+    let (before, turns) = (rows(), used());
+
+    let seen = home.join("space/bots/aside/turns.log");
+    let ask = |how: &str| good(&["bot", "send", "reader", "SECRETWORD?", how]);
+    assert_eq!(ask("--ephemeral"), "Between us: SECRETWORD?\n");
+    let asked = sent(&seen).join("\n");
+    assert!(
+        asked.contains(specialty) && asked.contains("<board>"),
+        "{asked}"
+    );
+    assert!(
+        !asked.contains("KEPTWORD"),
+        "that is another conversation: {asked}"
+    );
+    ask("--btw");
+    let asked = sent(&seen).join("\n");
+    assert!(asked.contains("User: KEPTWORD"), "{asked}");
+    let said = good(&["exec", "--ephemeral", "SECRETWORD again"]);
+    assert_eq!(said, "Between us: SECRETWORD again\n");
+
+    // What it used is counted, and that is all that is left of it.
+    assert_eq!((rows(), used()), (before, turns + 2));
+    assert_eq!(
+        count("SELECT count(*) FROM usage_attempts WHERE input_tokens=40"),
+        2
+    );
+    fs::remove_dir_all(home.join("space/bots/aside")).unwrap();
+    let left = holding(&home.join("space"), "SECRETWORD");
+    assert!(left.is_empty(), "{left:?}");
+
+    // It ends with the client that asked, or with the work of the Space.
+    let hang = ["bot", "send", "reader", "fake:hang", "--btw"];
+    for by_client in [true, false] {
+        let mut client = command(home, "hang", &hang);
+        let mut client = client
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for("the question", || {
+            sent(&seen).iter().any(|line| line.ends_with("fake:hang"))
+        });
+        let of = |name: &str| -> i64 {
+            let pids = fs::read_to_string(seen.with_extension("log.pids")).unwrap_or_default();
+            let pids: Value = serde_json::from_str(&pids).unwrap_or_default();
+            pids[name].as_u64().unwrap_or_default() as i64
+        };
+        wait_for("its process", || of("codex") > 0);
+        let codex = of("codex");
+        match by_client {
+            true => client.kill().unwrap(),
+            false => drop(good(&["estop"])),
+        }
+        assert!(!client.wait().unwrap().success());
+        wait_for("the end of it", || !alive(codex));
+        fs::remove_dir_all(home.join("space/bots/aside")).unwrap();
+    }
+    let (code, _, why) = run(&["bot", "send", "reader", "Why?", "--ephemeral"]);
+    assert!(code != 0 && why.contains("emergency stop"), "{why}");
+
+    // An agent is not told in private what nobody could see it ask.
+    let out = command(home, "hang", &hang)
+        .env("CLAUDECODE", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && text(&out.stderr).contains("yourself"));
 }

@@ -1,4 +1,5 @@
 //! The `sei` command.
+mod aside;
 mod bot;
 mod estop;
 mod feed;
@@ -114,6 +115,18 @@ enum Command_ {
         /// A model that harness knows. Without it, the harness chooses.
         #[arg(long)]
         model: Option<String>,
+        /// Only ask a Bot: `--agent`, or the coordinator of `--project`, or else `@sei`. Neither
+        /// the question nor the answer is kept, and nothing can be changed.
+        #[arg(long, conflicts_with_all = ["workspace", "harness", "model", "pass_env", "no_wait", "command", "repair_attempts"])]
+        ephemeral: bool,
+        /// The Bot that `--ephemeral` asks.
+        #[arg(
+            long,
+            value_name = "BOT",
+            requires = "ephemeral",
+            conflicts_with = "project"
+        )]
+        agent: Option<String>,
         /// Let the harness see this environment variable, such as the credential its own
         /// configuration names. Repeat for each.
         #[arg(long = "pass-env", value_name = "NAME")]
@@ -311,7 +324,18 @@ enum Session {
     Send {
         /// Full Session ID or exact name.
         target: String,
-        content: String,
+        #[arg(required_unless_present = "btw")]
+        content: Option<String>,
+        /// Ask about the Session without telling it: it goes on, and neither your question nor
+        /// the answer is kept. Works on one that is over or archived too. Without content you
+        /// can ask one question after the other.
+        #[arg(long, conflicts_with_all = ["urgency", "turn", "pass_env", "json"])]
+        btw: bool,
+        /// What answers `--btw`: codex or claude. Otherwise what the Session runs on.
+        #[arg(long, value_name = "NAME", requires = "btw")]
+        harness: Option<String>,
+        #[arg(long, requires = "harness")]
+        model: Option<String>,
         /// `steer` adds the input to the turn that runs now, without stopping it. Where that is
         /// not possible, the input opens the next turn and the command says so.
         #[arg(long, value_parser = ["queued", "steer"], default_value = "queued")]
@@ -324,6 +348,17 @@ enum Session {
         #[arg(long)]
         json: bool,
     },
+    /// Let the agents of two Sessions send each other messages. Neither can read the other's
+    /// history or files. One that does not run in a sandbox can send, and gets no message. With
+    /// one ID, shows what that Session is linked to.
+    Link {
+        /// The full Session ID.
+        session: String,
+        /// The other one's.
+        other: Option<String>,
+    },
+    /// End that. What still waits to be read is not given out any more.
+    Unlink { session: String, other: String },
     /// Choose the harness and model of the Session's next inputs. A turn that runs now, and
     /// inputs that already wait, keep theirs. The new one is given what it has not seen of the
     /// conversation, with the first input it gets.
@@ -773,11 +808,16 @@ fn main() -> ExitCode {
                 workspace,
                 harness,
                 model,
+                ephemeral,
+                agent,
                 pass_env,
                 no_wait,
                 verify,
                 prompt,
             } => {
+                if ephemeral {
+                    return bot::ask(&home, agent, project, prompt).await;
+                }
                 let params = json!({ "project_id": project, "workspace_id": workspace,
                     "harness": harness, "model": model, "prompt": prompt, "pass_env": pass_env,
                     "background": no_wait, "interactive": attended(), "cwd": here().ok(), "verify": verify.command,
@@ -1198,16 +1238,49 @@ async fn follow(
     request::follow(&mut connection, target, live, positions, &cwd).await
 }
 
+async fn link(
+    home: &Path,
+    one: String,
+    other: Option<String>,
+    on: bool,
+) -> Result<(), (u8, String)> {
+    if other.is_some() {
+        by_a_person().map_err(fail)?;
+    }
+    let params = json!({ "session_id": one, "other": other, "on": on });
+    let linked = (call(home, "session.link", params, None).await).map_err(fail)?;
+    for other in linked.as_array().into_iter().flatten() {
+        let text = |name: &str| line(other[name].as_str().unwrap_or_default());
+        let note = match other["listens"] == true {
+            true => "",
+            false => "  not in a sandbox: it can send, and gets nothing",
+        };
+        println!(
+            "{}  {}  {}{note}",
+            text("session_id"),
+            text("status"),
+            text("title")
+        );
+    }
+    Ok(())
+}
+
 async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
     let (method, params, key) = match action {
         Session::Send {
             target,
             content,
+            btw,
+            harness,
+            model,
             urgency,
             turn,
             pass_env,
             json,
         } => {
+            if btw {
+                return aside::ask(home, &target, "btw", content, (harness, model)).await;
+            }
             let params = json!({ "target": target, "content": content, "pass_env": pass_env,
                 "urgency": urgency, "turn": turn, "cwd": here().ok() });
             let sent = (call(home, "agent.send", params, Some(new_key())).await).map_err(fail)?;
@@ -1230,6 +1303,8 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             }
             return Ok(());
         }
+        Session::Link { session, other } => return link(home, session, other, true).await,
+        Session::Unlink { session, other } => return link(home, session, Some(other), false).await,
         Session::Switch {
             target,
             harness,

@@ -31,7 +31,7 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
     let caller = match input.origin {
         InputOrigin::LocalUser(_) => "host".to_owned(),
         InputOrigin::Device(id) => id.to_string(),
-        InputOrigin::Host {} => return Err(StoreError::Forbidden),
+        InputOrigin::Host {} | InputOrigin::Session(_) => return Err(StoreError::Forbidden),
     };
     if input.idempotency_key.trim().is_empty()
         || input.content.trim().is_empty()
@@ -74,7 +74,7 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
     let (device, uid) = match input.origin {
         InputOrigin::Device(id) => (Some(id.to_string()), None),
         InputOrigin::LocalUser(uid) => (None, Some(uid)),
-        InputOrigin::Host {} => (None, None),
+        InputOrigin::Host {} | InputOrigin::Session(_) => (None, None),
     };
     tx.execute(
         &format!(
@@ -115,7 +115,7 @@ fn running(tx: &Transaction<'_>, agent: &str) -> Result<Option<String>> {
 
 /// A Session whose vendor thread is lost can only go on after an explicit rebuild. A Bot just
 /// goes on: its conversation is the history, whichever thread it is in.
-fn check_open(tx: &Transaction<'_>, agent: &str) -> Result<()> {
+pub(super) fn check_open(tx: &Transaction<'_>, agent: &str) -> Result<()> {
     super::seal::not_archived(tx, agent)?;
     super::bots::listens(tx, agent)?;
     let open: bool = tx.query_row(
@@ -161,7 +161,7 @@ pub(super) fn check_bypass(tx: &Transaction<'_>, agent: AgentId, rebuild: bool) 
 
 /// What a lead is told. What happened is not copied into it: the Bot reads that where it is, and
 /// so does not see what was erased since.
-const WAKE: &str = "Sei: something came back in work that you lead. Call sei_board first: `waiting` \
+const WAKE: &str = "Sei: something came back in work that you lead, or was changed in it. Call sei_board first: `waiting` \
 in it says what, and what happened there since. Then either go on with it or tell the person what \
 came of it. Do not repeat work that it shows as done.";
 
@@ -201,7 +201,7 @@ fn unwake(tx: &Transaction<'_>, agent: &str, all: bool) -> Result<()> {
     tx.execute(
         &format!(
             "UPDATE agent_queue_items AS q SET status='cancelled',content=NULL,updated_at={NOW}
-             WHERE agent_id=?1 AND origin_host=1 AND status='pending' AND (?2 OR NOT EXISTS(
+             WHERE agent_id=?1 AND origin_host=1 AND sender_ref IS NULL AND status='pending' AND (?2 OR NOT EXISTS(
                SELECT 1 FROM coordination_duties d WHERE d.admitted_ref=q.id AND d.lead_agent_id=q.agent_id
                  AND d.status='awaiting_fulfillment' AND d.id NOT IN (SELECT id FROM held_duties)))"
         ),
@@ -360,7 +360,7 @@ fn take_steer(
         let Some((id, content, device, uid)) = next else {
             return Ok(None);
         };
-        match origin(device, uid, false)
+        match origin(device, uid, false, None)
             .and_then(|origin| authorization::input_origin(tx, agent, origin))
         {
             Ok(_) => {}
@@ -650,7 +650,7 @@ fn recall(tx: &Transaction<'_>, item: QueueItemId) -> Result<QueueEntry> {
     let withdrawn = tx.execute(
         &format!(
             "UPDATE agent_queue_items SET status='recalled',content=NULL,updated_at={NOW}
-             WHERE id=? AND status IN ('pending','paused') AND input_event_id IS NULL AND origin_host=0"
+             WHERE id=? AND status IN ('pending','paused') AND input_event_id IS NULL AND (origin_host=0 OR sender_ref IS NOT NULL)"
         ),
         [item.to_string()],
     )?;
@@ -757,33 +757,42 @@ fn review(tx: &Transaction<'_>, item: QueueItemId) -> Result<QueueEntry> {
 }
 
 /// Who queued it, if that is on record; nothing else is ever sent.
-pub(super) fn origin(device: Option<String>, uid: Option<u32>, host: bool) -> Result<InputOrigin> {
+pub(super) fn origin(
+    device: Option<String>,
+    uid: Option<u32>,
+    host: bool,
+    sender: Option<&str>,
+) -> Result<InputOrigin> {
     match (device, uid, host) {
         (Some(id), None, false) => id.parse().ok().map(InputOrigin::Device),
         (None, Some(uid), false) => Some(InputOrigin::LocalUser(uid)),
-        (None, None, true) => Some(InputOrigin::Host {}),
+        (None, None, true) => match sender {
+            Some(sender) => super::links::origin(sender),
+            None => Some(InputOrigin::Host {}),
+        },
         _ => None,
     }
     .ok_or(StoreError::Forbidden)
 }
 
 fn dispatch(tx: &Transaction<'_>, item: QueueItemId) -> Result<Option<(DelegatedSession, String)>> {
-    type Head = (String, Option<String>, Option<u32>, bool);
+    type Head = (String, Option<String>, Option<u32>, bool, Option<String>);
     let queued = entry(tx, item)?;
     let agent = queued.session_id;
     unwake(tx, &agent.to_string(), false)?;
     let head: Option<Head> = tx
         .query_row(
-            "SELECT id,origin_device_id,origin_local_uid,origin_host FROM agent_queue_items
+            "SELECT id,origin_device_id,origin_local_uid,origin_host,sender_ref FROM agent_queue_items
              WHERE agent_id=? AND status='pending' ORDER BY position,id LIMIT 1",
             [agent.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((_, device, uid, host)) = head.filter(|(id, ..)| *id == item.to_string()) else {
+    let Some((_, device, uid, host, sender)) = head.filter(|(id, ..)| *id == item.to_string())
+    else {
         return Ok(None);
     };
-    let allowed = origin(device, uid, host).and_then(|origin| {
+    let allowed = origin(device, uid, host, sender.as_deref()).and_then(|origin| {
         authorization::input_origin(tx, agent, origin)?;
         Ok(origin)
     });

@@ -353,7 +353,7 @@ fn quoted(text: &str) -> String {
 }
 
 /// Whether the input itself is a command, which text in front of it would turn into prose.
-fn is_command(text: &str) -> bool {
+pub(super) fn is_command(text: &str) -> bool {
     quoted(text.trim_start().lines().next().unwrap_or_default()).starts_with("/\u{2060}")
 }
 

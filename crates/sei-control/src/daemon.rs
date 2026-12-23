@@ -31,6 +31,7 @@ use tokio::{
     sync::{Notify, broadcast::error::RecvError},
 };
 
+mod aside;
 mod bots;
 mod branch;
 mod estop;
@@ -255,6 +256,7 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         "agent.send"
         | "agent.queue_resume"
         | "agent.switch_provider"
+        | "agent.ask"
         | "agent.fork"
         | "agent.rewind" => (WorkspaceWrite, About::Session("target")),
         "session.stop" => (WorkspaceWrite, About::Session("session_id")),
@@ -329,6 +331,7 @@ fn runs(method: &str) -> bool {
             | "agent.queue_resume"
             | "agent.queue_move"
             | "agent.switch_provider"
+            | "agent.ask"
             | "surface.open"
             | "surface.resize"
             | "surface.close"
@@ -955,7 +958,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
         // Watching changes nothing, so it holds nothing up.
         let watching = matches!(
             method.as_str(),
-            "session.attach" | "diary.event_body" | "surface.attach"
+            "session.attach" | "diary.event_body" | "surface.attach" | "agent.ask"
         ) || params["wait"] == true;
         let admitted = match admit(&shared, &method) {
             Ok(request) => {
@@ -992,6 +995,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
                 .await,
             ),
             "session.attach" => Some(attach(&mut stream, &view, id.clone(), &params).await),
+            "agent.ask" => Some(aside::ask(&mut stream, &view, id.clone(), &params).await),
             "diary.event_body" => Some(body(&mut stream, &view, id.clone(), &params).await),
             "surface.attach" => {
                 terminal::attach(&mut stream, &view, id, &params).await;
@@ -1054,7 +1058,11 @@ fn admit(shared: &Arc<Shared>, method: &str) -> Result<Request, SeiError> {
         Phase::Draining
             if matches!(
                 method,
-                "session.exec" | "session.resume" | "work_item.run_again" | "run.retry"
+                "session.exec"
+                    | "session.resume"
+                    | "work_item.run_again"
+                    | "run.retry"
+                    | "agent.ask"
             ) =>
         {
             return Err(error(
@@ -1450,6 +1458,14 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
         // While the turn still counts as live, so that nobody hears of its end before this.
         bots::settled(&shared, &session).await;
     }
+    if !parked && place.project.is_some() {
+        use sei_store::LinkStore;
+        // What its agent told others waits in their queues.
+        let linked = shared.store.linked_sessions(session.session_id).await;
+        for other in linked.unwrap_or_default() {
+            queue::pump(&shared, other.session_id);
+        }
+    }
     let result = outcome.map(|outcome| {
         let mut result = json!({ "outcome": outcome });
         if let Some(gate) = &gate {
@@ -1510,6 +1526,8 @@ async fn one_turn(
     host.daily = shared.daily;
     if place.project.is_none() {
         host.bot = Some(approved_env(shared, None, &Value::Null).await?.1);
+    } else {
+        host.clean = Some(approved_env(shared, place.project, &Value::Null).await?.1);
     }
     // The Session is running, so facts an older process leaves wait until it is settled.
     let mut left = Vec::new();
@@ -1646,6 +1664,15 @@ async fn run_turn(
         ))
     };
     let mut claimed = false;
+    let mut told = prompt.to_owned();
+    if place.project.is_none() {
+        use sei_store::BotStore;
+        match (shared.store.remind(session.physical_session_id, prompt)).await {
+            Ok(Some(open)) => told = format!("{open}\n\n{prompt}"),
+            Ok(None) => {}
+            Err(e) => return not_sent(&e.message),
+        }
+    }
     // A Bot runs on the harness's own login. A project's credentials are for work in it.
     let grants = match place.project {
         Some(project) => shared.store.outbound(project).await?,
@@ -1708,7 +1735,7 @@ async fn run_turn(
         };
         // Names travel over the link; the values only in the Worker's environment.
         let activity = json!({
-            "cwd": place.cwd, "prompt": prompt, "pass_env": place.requested,
+            "cwd": place.cwd, "prompt": told, "pass_env": place.requested,
             "resume_thread_id": session.resume_thread_id,
             "last_turn_id": session.last_turn_id,
             "returning_to": session.returning_to, "rollover": rollover, "model": session.model,
@@ -2096,6 +2123,19 @@ async fn handle(
         "agent.rewind" => branch::rewind(shared, params, key).await,
         "agent.export_native" => native::export(shared, params).await,
         "agent.import_native" => native::import(shared, params, key).await,
+        "session.link" => {
+            use sei_store::LinkStore;
+            let id = |name: &str| {
+                let id = params[name].as_str().and_then(|id| id.parse().ok());
+                id.ok_or_else(|| error(ErrorCode::InvalidParams, "a link needs full Session IDs"))
+            };
+            let session: AgentId = id("session_id")?;
+            if !params["other"].is_null() {
+                let on = params["on"] == true;
+                (shared.store.link_sessions(session, id("other")?, on)).await?;
+            }
+            Ok(json!(shared.store.linked_sessions(session).await?))
+        }
         // Only a full ID stops work; a name could match the wrong Session.
         "session.stop" => {
             let session: AgentId = params["session_id"]

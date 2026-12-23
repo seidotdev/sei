@@ -86,8 +86,20 @@ fn closed_card_answer_has_no_effect_and_task_card_goes_to_current_lead() {
         let (code, _, said) = there(device.path(), &approve);
         assert_ne!(code, 0, "{said}");
     }
+    // To who may not see it, it is as if there was none.
+    let mut made_up = approve;
+    made_up[2] = "gat_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let none = there(stranger.path(), &made_up);
+    assert!(none.2.contains("there is no such card"), "{}", none.2);
+    assert_eq!(there(stranger.path(), &approve), none);
+    // Only a device with the whole Space may end an emergency stop, if there is one.
+    let release = ["estop", "--release", "--at", "2020-01-01T00:00:00.000Z"];
+    assert_eq!(there(all.path(), &release).0, 1);
+    assert_eq!(there(part.path(), &release).0, 3);
     let gate = ["gate", "approve", of(&card, "card_id")];
     assert_eq!(there(part.path(), &gate).0, 3);
+    let deny = ["gate", "deny", of(&card, "card_id")];
+    assert_eq!(there(stranger.path(), &deny).0, 3);
     for args in [&approve[..], &gate] {
         let mut by_agent = command(home, "hang", args);
         let out = by_agent.env("CLAUDECODE", "1").output().unwrap();

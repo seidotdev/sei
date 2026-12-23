@@ -33,7 +33,7 @@ fn chosen(params: &Value) -> Result<Option<Choice>, SeiError> {
 }
 
 /// A Bot has no files and no shell, so only a harness that can leave its own tools out runs one.
-fn contained(harness: &str) -> Result<&str, SeiError> {
+pub(super) fn contained(harness: &str) -> Result<&str, SeiError> {
     match harness {
         "codex" | "claude" => Ok(harness),
         _ => Err(invalid(
@@ -78,7 +78,7 @@ pub(super) async fn list(shared: &View, params: &Value) -> Result<Value, SeiErro
     Ok(json!(shared.store.bots(params["bot"].as_str()).await?))
 }
 
-async fn one(shared: &Shared, name: &str) -> Result<BotView, SeiError> {
+pub(super) async fn one(shared: &Shared, name: &str) -> Result<BotView, SeiError> {
     let found = shared.store.bots(Some(name)).await?.pop();
     found.ok_or_else(|| invalid("there is no such Bot; `sei bot list` shows them"))
 }
@@ -109,6 +109,11 @@ pub(super) async fn change(
         },
         Some("propose_first") => BotChange::ProposeFirst {
             project_id: project_id(params)?,
+        },
+        Some("read_task") => BotChange::ReadTask {
+            task_id: (params["task_id"].as_str().and_then(|id| id.parse().ok()))
+                .ok_or_else(|| invalid("name the Task by its ID"))?,
+            allow: params["allow"] == true,
         },
         Some("restore") => BotChange::Restore {
             grant_id: (params["grant_id"].as_str())
@@ -151,8 +156,8 @@ pub(super) async fn change(
     Ok(done)
 }
 
-/// What a Bot is told before each turn, and can not be told otherwise by its owner's text.
-fn preamble(bot: &BotView) -> String {
+/// Who a Bot is and what it may be asked, which its owner's text can not change.
+pub(super) fn role(bot: &BotView) -> String {
     let name = format!("You are {} (@{}), a Bot of Sei. ", bot.title, bot.slug);
     let role = match (bot.role, &bot.specialty) {
         (BotRole::Specialist, specialty) => format!(
@@ -173,8 +178,14 @@ fn preamble(bot: &BotView) -> String {
             "You coordinate the work in your one project, and in no other.".into()
         }
     };
+    format!("{name}{role}")
+}
+
+/// What a Bot is told before each turn.
+fn preamble(bot: &BotView) -> String {
+    let role = role(bot);
     format!(
-        "{name}{role}\n\nYou have no files, no shell and no network. You never do the work \
+        "{role}\n\nYou have no files, no shell and no network. You never do the work \
          yourself, however small it is. Look at `sei_board` before you say how work stands. For \
          work to be done, call `sei_propose_task` with everything the other agent needs to know, \
          because it sees nothing of this conversation. Sei decides after your turn whether a \

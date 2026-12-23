@@ -35,6 +35,9 @@ pub(super) fn slice(
     mut query: DiaryQuery,
     limit: NonZeroU32,
 ) -> Result<DiarySlice> {
+    if let SliceReader::Task { task, .. } = reader {
+        query.task = Some(task);
+    }
     // It goes back to the newest archive that was purged.
     let purged: Option<i64> = pool.read(|db| {
         let tx = db.unchecked_transaction()?;
@@ -69,13 +72,17 @@ pub(super) fn event(
 ) -> Result<ReadEvent> {
     let found = pool.read_event(source, event)?;
     let found = found.ok_or(StoreError::Forbidden)?;
-    if let SliceReader::Turn(_) = reader {
+    if reader != SliceReader::Owner {
+        let task = match reader {
+            SliceReader::Task { task, .. } => Some(task),
+            _ => None,
+        };
         let ReadEvent::Current(current) = &found else {
             return Err(StoreError::Forbidden);
         };
         let here = DiaryQuery {
             source,
-            task: None,
+            task,
             subagent_key: None,
             after_seq: Some(current.seq - 1),
             before_seq: Some(current.seq + 1),
@@ -200,6 +207,14 @@ pub(super) fn scope(
                     super::session::fenced(tx, turn, source)?;
                     super::handoff::reset(tx, &id)?
                 }
+                SliceReader::Task { turn, task: about } => {
+                    let bot = super::bots::speaking(tx, &turn.to_string())?;
+                    let bot = bot.parse().map_err(|_| StoreError::Reconcile)?;
+                    if task != Some(about) {
+                        return Err(StoreError::Forbidden);
+                    }
+                    return granted(tx, bot, None, source, about);
+                }
             };
             let version = tx
                 .query_row(
@@ -216,19 +231,43 @@ pub(super) fn scope(
     };
     match (reader.bot == source, task) {
         (true, None) => self_scope(tx, reader),
-        (false, Some(task_id)) => {
-            let grant = DiaryReadGrant {
-                source_session_id: source,
-                task_id,
-            };
-            let scope = task_scope(tx, reader.bot, reader.project, grant)?;
-            if !policy(tx, reader.bot)?.diary_read_grants.contains(&grant) {
-                return Err(StoreError::Forbidden);
-            }
-            Ok(scope)
-        }
+        (false, Some(task)) => granted(tx, reader.bot, reader.project, source, task),
         _ => Err(StoreError::Forbidden),
     }
+}
+
+fn granted(
+    tx: &rusqlite::Transaction<'_>,
+    bot: AgentId,
+    project: Option<ProjectId>,
+    source_session_id: AgentId,
+    task_id: sei_types::id::WorkItemId,
+) -> Result<(i64, i64)> {
+    let grant = DiaryReadGrant {
+        source_session_id,
+        task_id,
+    };
+    let scope = task_scope(tx, bot, project, grant)?;
+    if !policy(tx, bot)?.diary_read_grants.contains(&grant) {
+        return Err(StoreError::Forbidden);
+    }
+    Ok(scope)
+}
+
+/// Turns that runs of the Task took, and of no other. A Session can serve several Tasks.
+fn turns_of(tx: &rusqlite::Transaction<'_>, task: &str) -> Result<String> {
+    const TURNS: &str = "SELECT t.physical_session_id AS turn,r.task_id FROM runs r JOIN run_attempts t ON t.run_id=r.id
+        UNION SELECT s.result_json->>'$.turn',r.task_id FROM runs r JOIN run_steps s ON s.run_id=r.id";
+    Ok(tx.query_row(
+        &format!(
+            "WITH its(id) AS (SELECT id FROM work_items WHERE bound_agent_id=(SELECT bound_agent_id FROM work_items WHERE id=?1)),
+               turns(turn,task) AS (SELECT * FROM ({TURNS}) WHERE task_id IN (SELECT id FROM its))
+             SELECT json_group_array(turn) FROM (SELECT turn FROM turns WHERE turn IS NOT NULL
+               GROUP BY turn HAVING min(task)=?1 AND max(task)=?1)"
+        ),
+        [task],
+        |r| r.get(0),
+    )?)
 }
 
 fn read_snapshot(
@@ -264,20 +303,27 @@ fn read_snapshot(
         format!("INDEXED BY {index}")
     };
     // A dispatched input records the exact event ID. A turn or physical Session can span Tasks.
+    let turns = match query.task {
+        Some(task) => turns_of(tx, &task.to_string())?,
+        None => "[]".into(),
+    };
     let attribution = if query.task.is_some() {
-        "e.kind='message.user' AND e.actor_kind='user' AND e.acts_for_role<>'unknown'
+        "e.physical_session_id IN (SELECT value FROM json_each(:turns))
+           AND NOT EXISTS(SELECT 1 FROM agent_queue_items q WHERE q.input_event_id=e.id)
+         OR e.kind='message.user' AND e.actor_kind='user' AND e.acts_for_role<>'unknown'
          AND EXISTS(SELECT 1 FROM agent_queue_items q WHERE q.input_event_id=e.id
              AND q.agent_id=:source AND q.target_task_id=:task AND q.status='dispatched')
          AND NOT EXISTS(SELECT 1 FROM agent_queue_items q WHERE q.input_event_id=e.id
              AND (q.agent_id<>:source OR q.target_task_id IS NOT :task OR q.status<>'dispatched'))"
     } else {
-        ":task IS NULL"
+        ":task IS NULL AND :turns='[]'"
     };
     // A Session that was forked owns none of the events before the fork; its path bounds them.
     let (whose, settled) = match reader {
         Reader::Model(_) => ("e.agent_id=:source", "1"),
         Reader::Slice(SliceReader::Owner) => ("1", "1"),
         Reader::Slice(SliceReader::Turn(_)) => ("1", SETTLED),
+        Reader::Slice(SliceReader::Task { .. }) => ("e.agent_id=:source", SETTLED),
     };
     let words = serde_json::to_string(&query.words)?;
     let unconfirmed = super::dispatch::UNCONFIRMED_INPUT;
@@ -329,7 +375,7 @@ fn read_snapshot(
             ":source": source, ":task":query.task.map(|id| id.to_string()), ":segment": segment, ":end_seq": end_seq,
             ":first": first, ":after": after, ":before": query.before_seq,
             ":subagent": query.subagent_key, ":start": query.from_unix_seconds,
-            ":end": query.until_unix_seconds, ":words": words, ":limit": count + 1
+            ":end": query.until_unix_seconds, ":words": words, ":limit": count + 1, ":turns": turns
         })?;
         while let Some(row) = rows.next()? {
             if entries.len() == count as usize {

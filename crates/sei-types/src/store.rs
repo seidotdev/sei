@@ -145,6 +145,9 @@ pub enum InputOrigin {
     /// Sei itself, and only to a Bot that leads work something happened to.
     #[serde(rename = "origin_host")]
     Host {},
+    /// The agent of a Session that a person linked to this one.
+    #[serde(rename = "origin_session")]
+    Session(AgentId),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -329,6 +332,11 @@ pub enum SliceReader {
     /// The model of the turn that runs in this vendor session. It reads its own Session, from
     /// its last reset on, and only while it holds the write.
     Turn(PhysicalSessionId),
+    /// The Bot whose turn that is, about one Task in its charge that its owner let it read.
+    Task {
+        turn: PhysicalSessionId,
+        task: crate::id::WorkItemId,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -2075,6 +2083,30 @@ pub trait TakeoverStore {
     async fn hand_back(&self, of: &str, held_ref: &str) -> StoreResult<Takeover>;
 }
 
+/// Sessions whose agents may say something to each other, because a person linked them.
+pub trait LinkStore {
+    async fn link_sessions(&self, one: AgentId, other: AgentId, on: bool) -> StoreResult<()>;
+    async fn linked_sessions(&self, session: AgentId) -> StoreResult<Vec<Linked>>;
+    /// Queue a message of the agent whose turn runs, with its name on it. The same key sends it
+    /// once. Says whether an answer can come.
+    async fn message_session(
+        &self,
+        turn: PhysicalSessionId,
+        key: &str,
+        to: AgentId,
+        text: &str,
+    ) -> StoreResult<bool>;
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Linked {
+    pub session_id: AgentId,
+    pub title: String,
+    pub status: String,
+    /// It runs in a sandbox. Only a person gives work to one that does not.
+    pub listens: bool,
+}
+
 /// Who follows up on what was sent out. Nothing here starts a run of a Goal.
 pub trait DutyStore {
     /// Watch over `tasks`, parts of `work_item`, before the first of them runs. Its lead is woken
@@ -2289,6 +2321,11 @@ pub enum BotChange {
     ProposeFirst {
         project_id: crate::id::ProjectId,
     },
+    /// It may look up what was said and done in the runs of this Task, or no longer.
+    ReadTask {
+        task_id: crate::id::WorkItemId,
+        allow: bool,
+    },
     /// A permission that an emergency stop suspended holds again.
     Restore {
         grant_id: String,
@@ -2323,6 +2360,8 @@ pub struct BotView {
     pub dispatch: Vec<DispatchGrant>,
     /// Tasks it proposed that wait for an answer.
     pub proposals: Vec<crate::id::WorkItemId>,
+    /// Tasks whose history it may read.
+    pub reads: Vec<crate::id::WorkItemId>,
 }
 
 /// A Task that a Bot suggests during its turn.
@@ -2421,6 +2460,9 @@ pub trait BotStore {
         bot: AgentId,
         change: &BotChange,
     ) -> StoreResult<BotView>;
+    /// What a Bot's running turn has to be told in front of its `input`, once its vendor replaced
+    /// the conversation by a summary: all that is still open. It is on record then.
+    async fn remind(&self, turn: PhysicalSessionId, input: &str) -> StoreResult<Option<String>>;
     /// Sessions of the Bot and its own conversation that still take a turn.
     async fn at_work_for(&self, bot: AgentId) -> StoreResult<Vec<AgentId>>;
     /// Keep a suggestion of the Bot's running turn as a draft. The same key gives the same one.

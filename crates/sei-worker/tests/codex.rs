@@ -43,6 +43,7 @@ fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, Kept) {
     .map(|(k, v)| (OsString::from(k), OsString::from(v)));
     let spec = TurnSpec {
         delegates: false,
+        aside: false,
         engine: Engine::Codex,
         instructions: None,
         last_turn_id: None,

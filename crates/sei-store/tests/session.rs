@@ -3316,9 +3316,18 @@ mod handover {
                     .contains("triggered_by_role")
             );
 
-            // The Owner's own device can do it.
-            db.execute("UPDATE paired_devices SET revoked_at=NULL", [])
+            // The Owner's own device can do it, if it may answer at all.
+            for (scopes, refused) in [(&all[..3], true), (&all[..], false)] {
+                db.execute(
+                    "UPDATE paired_devices SET revoked_at=NULL,scopes_json=?",
+                    [json!(scopes).to_string()],
+                )
                 .unwrap();
+                if refused {
+                    let said = answer(&pool, &caller, gate, "k", false).unwrap_err();
+                    assert_eq!(said.code, ErrorCode::ScopeForbidden);
+                }
+            }
             let done = answer(&pool, &caller, gate, "k", true).unwrap();
             assert_eq!(done.status, "approved");
         }

@@ -36,6 +36,9 @@ if a_bot:
     if "--tools=" not in sys.argv:
         sys.exit("a Bot was started with tools of its own")
     log = log or os.path.join(os.getcwd(), "turns.log")
+aside = a_bot and os.path.basename(os.getcwd()) == "aside"
+if aside != ("--no-session-persistence" in sys.argv):
+    sys.exit("a private question was not kept private")
 session, resumed, model = "", False, "claude-fake"
 for arg in sys.argv[1:]:
     if arg.startswith("--session-id=") or arg.startswith("--resume="):
@@ -243,7 +246,10 @@ for line in sys.stdin:
         system("session_state_changed", state="running")
         for state in ("queued", "started"):
             send({"type": "command_lifecycle", "command_uuid": prompt, "state": state})
-        if mode == "hang":
+        if aside:
+            say("m1", "Between us: " + text.splitlines()[-1])
+            end(prompt)
+        elif mode == "hang":
             running = prompt
             tool("t3", "Bash", {"command": "make migrate"})
         elif mode == "ask":

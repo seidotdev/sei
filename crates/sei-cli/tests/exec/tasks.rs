@@ -645,6 +645,23 @@ fn a_finished_task_is_archived_reads_the_same_and_only_a_new_run_opens_it_again(
         assert!(said.contains("run its Task again or fork"), "{said}");
         assert!(!said.contains("--rebuild"), "{said}");
     }
+    // A question about it is answered from the archive, and it stays as it is.
+    let beside = ["session", "send", &id, "Why so?", "--btw"];
+    let out = sei(dir, "hang", &beside);
+    assert_eq!(
+        text(&out.stdout),
+        "Between us: Why so?\n",
+        "{}",
+        text(&out.stderr)
+    );
+    let asked = sent(&dir.join("space/bots/aside/turns.log")).join("\n");
+    assert!(asked.contains("User: Tidy OLDTITLE"), "{asked}");
+    assert!(asked.contains("say that it is not recorded"), "{asked}");
+    assert_eq!(count("SELECT count(*) FROM timeline_events"), 0);
+    assert_eq!(
+        count("SELECT count(*) FROM agents WHERE status='archived'"),
+        1
+    );
     let started = sent(&log).len();
     let (code, two, said) = run(dir, &task, &[]);
     assert_eq!(code, 0, "{said}");

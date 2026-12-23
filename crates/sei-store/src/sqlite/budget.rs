@@ -188,6 +188,19 @@ fn refuses(
     if let Some(reason) = task.map_or(Ok(None), |task| used_up(tx, &task))? {
         return because(Limit::OverBudget, reason);
     }
+    let spent = paid(tx, subscription, daily)?;
+    Ok(spent.map(|reason| Refused {
+        why: Limit::OverBudget,
+        reason,
+    }))
+}
+
+/// Why nothing more is sent today that is paid for by use, if so.
+fn paid(
+    tx: &Transaction<'_>,
+    subscription: bool,
+    daily: Option<SpendingLimit>,
+) -> Result<Option<String>> {
     let Some(daily) = daily.filter(|_| !subscription) else {
         return Ok(None);
     };
@@ -203,13 +216,12 @@ fn refuses(
     if spent < microusd(daily) {
         return Ok(None);
     }
-    let reason = format!(
+    Ok(Some(format!(
         "today's limit for paid use is reached: about {} of {}. It counts again from midnight UTC; \
          `api_usd_per_day` in config.toml sets it",
         usd(spent),
         usd(microusd(daily)),
-    );
-    because(Limit::OverBudget, reason)
+    )))
 }
 
 fn timeouts(db: &Connection, agent: &str) -> Result<i64> {
@@ -221,6 +233,24 @@ fn timeouts(db: &Connection, agent: &str) -> Result<i64> {
 }
 
 impl StorePool {
+    /// Whether a question about `agent` that leaves no trace may be sent.
+    pub async fn may_ask(
+        &self,
+        agent: sei_types::id::AgentId,
+        subscription: bool,
+        daily: Option<SpendingLimit>,
+    ) -> StoreResult<Option<Refused>> {
+        self.queued(move |tx| {
+            super::estop::refuse(tx, &agent.to_string())?;
+            let reason = paid(tx, subscription, daily)?;
+            Ok(reason.map(|reason| Refused {
+                why: Limit::OverBudget,
+                reason,
+            }))
+        })
+        .await
+    }
+
     /// Whether the thread that was opened for `turn` may get its prompt.
     pub async fn may_send(
         &self,

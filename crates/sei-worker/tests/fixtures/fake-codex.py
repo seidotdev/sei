@@ -36,6 +36,8 @@ mode = os.environ.get("FAKE_CODEX", "edit")
 cwd = os.getcwd()
 # A Bot is given none of a project's variables.
 a_bot = os.path.basename(os.path.dirname(cwd)) == "bots"
+# A question that leaves no trace.
+aside = a_bot and os.path.basename(cwd) == "aside"
 if a_bot:
     os.environ.setdefault("FAKE_TURNS_LOG", os.path.join(cwd, "turns.log"))
 thread = "t1"
@@ -367,8 +369,10 @@ for line in sys.stdin:
         given = message["params"]
         its_tools = {"sei_board", "sei_propose_task"} & {t["name"] for t in given.get("dynamicTools", [])}
         others = (given.get("config") or {}).get("web_search") != "disabled" or given.get("environments") != []
-        if len(its_tools) != (2 if a_bot else 0) or a_bot and others:
+        if len(its_tools) != (2 if a_bot and not aside else 0) or a_bot and others:
             sys.exit("a thread was offered the wrong tools")
+        if aside != bool(given.get("ephemeral")) or aside and given["dynamicTools"]:
+            sys.exit("a private question was not kept private")
         thread = "t%d" % (started() + 1)
         sent("start")
         if os.environ.get("FAKE_TURNS_LOG") and capable:
@@ -418,7 +422,12 @@ for line in sys.stdin:
                 f.write(mode + "\n")
         sys.stderr.write("log line on stderr only\n")
         sys.stderr.flush()
-        if mode == "env":
+        if aside and not prompt.endswith("fake:hang"):
+            used({"total": [40, 0, 5], "last": [40, 0, 5]})
+            item = {"type": "agentMessage", "id": "m1", "text": "Between us: " + prompt.splitlines()[-1]}
+            send({"method": "item/completed", "params": {"threadId": thread, "turnId": "u1", "item": item}})
+            finish("completed")
+        elif mode == "env":
             note("env.json", json.dumps(dict(os.environ)))
             edit()
         elif mode == "edit":

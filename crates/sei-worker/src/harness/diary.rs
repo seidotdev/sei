@@ -55,7 +55,29 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
             ),
         },
     ];
+    if !delegates {
+        tools.push(Tool {
+            name: "sei_session_message",
+            description: "Say something to the agent of another Session that the user linked to \
+                this one. Without arguments, lists those Sessions. It sees your message as one \
+                from you, not from the user, and nothing else of this conversation. An answer, if \
+                one comes, is a later message to you: do not wait for it.",
+            schema: schema(
+                json!({
+                    "session": text("The other Session's ID"),
+                    "text": text("What it should know or answer, up to 8 KB"),
+                }),
+                &[],
+            ),
+        });
+    }
     if delegates {
+        for tool in &mut tools {
+            tool.schema["properties"]["task"] = text(
+                "The ID of a Task in your charge, to read what happened in its runs instead. The \
+                 user has to allow it for each Task",
+            );
+        }
         let side = schema(
             json!({
                 "goal": text("The Goal's ID"),
@@ -122,7 +144,7 @@ fn own_name(name: &str) -> &str {
 /// Whether a vendor's name for a tool means one of these.
 pub fn ours(name: &str) -> bool {
     let name = own_name(name);
-    tools(true).iter().any(|tool| tool.name == name)
+    (tools(true).iter().chain(&tools(false))).any(|tool| tool.name == name)
 }
 
 /// Whether what the tool returns is a copy of history.

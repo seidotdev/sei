@@ -251,6 +251,8 @@ pub struct TurnSpec {
     pub cwd: PathBuf,
     /// A Bot's turn: it gets Sei's tools only, no files and no shell.
     pub delegates: bool,
+    /// A question that leaves no trace: not even Sei's tools, and the vendor keeps no thread.
+    pub aside: bool,
     pub prompt: String,
     /// Added to the vendor's and the user's own instructions, never in place of them.
     pub instructions: Option<String>,
@@ -285,6 +287,14 @@ pub struct TurnSpec {
 }
 
 impl TurnSpec {
+    /// The tools of Sei's own that it gets.
+    fn tools(&self) -> Vec<diary::Tool> {
+        match self.aside {
+            true => Vec::new(),
+            false => diary::tools(self.delegates),
+        }
+    }
+
     fn model_proxy(&self) -> Option<Model<'_>> {
         self.proxy.as_ref()?.model()
     }

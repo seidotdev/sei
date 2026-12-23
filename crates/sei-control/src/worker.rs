@@ -464,7 +464,7 @@ impl Runtime {
         let mut command = tokio::process::Command::new(std::env::current_exe()?);
         command.arg("worker");
         let socket = post.socket();
-        if socket.as_os_str().len() <= MAX_SOCKET_PATH {
+        if !window.is_zero() && socket.as_os_str().len() <= MAX_SOCKET_PATH {
             command.arg("--rejoin").arg(socket);
             command.args(["--window-secs", &window.as_secs().to_string()]);
         }
@@ -740,6 +740,12 @@ pub(crate) struct TurnHost<'a> {
     pub daily: Option<sei_types::policy::SpendingLimit>,
     /// Set for a Bot's turn, which may suggest Tasks. What it writes is stored without secrets.
     pub bot: Option<Arc<sei_worker::stream::Redactor>>,
+    /// Takes the secrets known here out of what one Session tells another.
+    pub clean: Option<Arc<sei_worker::stream::Redactor>>,
+    /// Set for a question that leaves no trace. It is about this one, which is charged for it.
+    pub aside: Option<sei_types::id::AgentId>,
+    /// Who pays for an aside, once its thread was open.
+    pub opened: Option<sei_types::store::Opened>,
 }
 
 fn invalid(message: &str) -> SeiError {
@@ -775,10 +781,37 @@ impl<'a> TurnHost<'a> {
             zone,
             daily: None,
             bot: None,
+            clean: None,
+            aside: None,
+            opened: None,
         }
     }
 
+    /// The same for an aside: whatever it reports is dropped here.
+    async fn overheard(
+        &mut self,
+        about: sei_types::id::AgentId,
+        params: Value,
+    ) -> Result<Value, SeiError> {
+        let opened: sei_types::store::Opened = serde_json::from_value(params)
+            .map_err(|_| invalid("an open thread needs to say if it was resumed"))?;
+        let refused = (self.store.may_ask(about, opened.subscription, self.daily)).await?;
+        self.opened = Some(opened);
+        Ok(json!(sei_types::store::Handover {
+            refused,
+            ..Default::default()
+        }))
+    }
+
     pub(crate) async fn handle(&mut self, method: &str, params: Value) -> Result<Value, SeiError> {
+        if let Some(about) = self.aside {
+            match method {
+                "worker.process" => {}
+                "worker.opened" => return self.overheard(about, params).await,
+                "worker.diary" => return Err(invalid("no such tool")),
+                _ => return Ok(Value::Null),
+            }
+        }
         match method {
             "worker.process" | "worker.check" => {
                 let pid = params["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
@@ -851,20 +884,39 @@ impl<'a> TurnHost<'a> {
             }
             // Who asks is this turn, whatever the arguments say.
             "worker.diary" => {
-                let reader = sei_types::store::SliceReader::Turn(self.session.physical_session_id);
-                let own = Some(self.session.session_id);
+                use sei_types::store::SliceReader;
+                let turn = self.session.physical_session_id;
                 let asked = &params["params"];
                 match params["tool"].as_str() {
-                    Some("sei_diary_read") => {
-                        crate::diary::read(self.store, reader, own, self.zone, asked).await
-                    }
-                    Some("sei_diary_event_payload") => {
-                        crate::diary::event_payload(self.store, reader, own, asked).await
+                    Some(tool @ ("sei_diary_read" | "sei_diary_event_payload")) => {
+                        let (reader, source) = match &self.bot {
+                            Some(_) if !asked["task"].is_null() => {
+                                crate::bots::about(self.store, turn, &asked["task"]).await?
+                            }
+                            _ => (SliceReader::Turn(turn), self.session.session_id),
+                        };
+                        let own = Some(source);
+                        let answer = match tool {
+                            "sei_diary_read" => {
+                                crate::diary::read(self.store, reader, own, self.zone, asked).await
+                            }
+                            _ => crate::diary::event_payload(self.store, reader, own, asked).await,
+                        };
+                        answer.map_err(|e| match reader {
+                            SliceReader::Task { .. } if e.code == ErrorCode::ScopeForbidden => {
+                                crate::bots::not_yours()
+                            }
+                            _ => e,
+                        })
                     }
                     tool => match &self.bot {
                         Some(redactor) => {
                             crate::bots::answer(self.store, self.session, redactor, tool, asked)
                                 .await
+                        }
+                        None if tool == Some("sei_session_message") => {
+                            let who = (self.session.session_id, turn);
+                            crate::links::message(self.store, who, &self.clean, asked).await
                         }
                         None => Err(invalid("no such tool")),
                     },

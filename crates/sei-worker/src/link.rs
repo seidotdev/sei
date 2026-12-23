@@ -59,6 +59,9 @@ struct Activity {
     /// See [`harness::TurnSpec::delegates`].
     #[serde(default)]
     delegates: bool,
+    /// See [`harness::TurnSpec::aside`].
+    #[serde(default)]
+    aside: bool,
     prompt: String,
     #[serde(default)]
     resume_thread_id: Option<String>,
@@ -490,6 +493,7 @@ async fn work(
         ),
         cwd: activity.cwd,
         delegates,
+        aside: activity.aside,
         prompt: activity.prompt,
         resume_thread_id: activity.resume_thread_id,
         // Nobody answers approvals over this link yet: anything not granted fails closed.

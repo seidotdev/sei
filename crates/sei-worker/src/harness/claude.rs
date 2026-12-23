@@ -87,6 +87,9 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> io::Result<super::Program> {
         ];
         args.extend(only_ours.map(String::from));
     }
+    if spec.aside {
+        args.push("--no-session-persistence".into());
+    }
     let env = [
         ("CLAUDE_CODE_ENTRYPOINT", "sdk-ts"),
         ("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1"),
@@ -237,7 +240,7 @@ impl Session {
         if let Some(extra) = &spec.instructions {
             prompt = prompt.with_append(extra);
         }
-        let tools = diary::tools(spec.delegates).into_iter().map(|tool| {
+        let tools = spec.tools().into_iter().map(|tool| {
             let approvals = approvals.clone();
             async_tool(tool.name, tool.description, tool.schema, move |input| {
                 let answer = approvals.look_up(tool.name, input, None);

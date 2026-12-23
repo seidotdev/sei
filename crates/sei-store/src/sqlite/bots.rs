@@ -1,13 +1,14 @@
 //! Bots: who they are, where they may work, and the Tasks they suggest. A Bot starts nothing by
 //! itself unless rules that the model has no say in allow exactly that.
 use super::{
-    Result, StoreError, StorePool, duties, estop, graph, handoff,
+    Result, StoreError, StorePool, diary, duties, estop, graph, handoff,
     project::{NOW, new_id, root_segment},
     session,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{AgentId, PhysicalSessionId, ProjectId, WorkItemId},
+    policy::DiaryReadGrant,
     sanitize::canonical_content_sha256,
     store::{
         BotChange, BotDraft, BotStore, BotView, Choice, DispatchGrant, Proposal, Proposed,
@@ -117,6 +118,7 @@ fn views(db: &Connection, only: Option<&str>) -> Result<Vec<BotView>> {
                 choice: choice(db, &id)?,
                 dispatch: grants(db, &id)?,
                 proposals: proposals(db, &id)?,
+                reads: reads(db, &id)?,
                 id: id.parse().map_err(|_| StoreError::Reconcile)?,
                 slug,
                 title,
@@ -175,6 +177,15 @@ fn proposals(db: &Connection, bot: &str) -> Result<Vec<WorkItemId>> {
     let mut query = db.prepare_cached(
         "SELECT id FROM work_items WHERE owner_agent_id=? AND proposed_in IS NOT NULL
            AND plan_status='draft' AND lifecycle='open' ORDER BY id",
+    )?;
+    let ids = query.query_map([bot], |r| r.get::<_, String>(0))?;
+    ids.map(|id| id?.parse().map_err(|_| StoreError::Reconcile))
+        .collect()
+}
+
+fn reads(db: &Connection, bot: &str) -> Result<Vec<WorkItemId>> {
+    let mut query = db.prepare_cached(
+        "SELECT g.value->>'$.taskId' FROM agents a,json_each(a.diary_read_grants_json,'$.diaryReadGrants') g WHERE a.id=?",
     )?;
     let ids = query.query_map([bot], |r| r.get::<_, String>(0))?;
     ids.map(|id| id?.parse().map_err(|_| StoreError::Reconcile))
@@ -346,6 +357,38 @@ fn change(
         BotChange::ProposeFirst { project_id } => {
             revoke(tx, &id, &project_id.to_string(), "withdrawn")?;
         }
+        BotChange::ReadTask { task_id, allow } => {
+            if before.role == sei_types::schema::BotRole::SpaceCoordinator {
+                return Err(StoreError::CannotRun(
+                    "@sei never reads what was said in a Session; let the Bot of the project do it",
+                ));
+            }
+            let source: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT bound_agent_id FROM work_items WHERE id=? AND kind='task'",
+                    [task_id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let policy = diary::policy(tx, bot)?;
+            let mut grants = policy.diary_read_grants;
+            grants.retain(|grant| grant.task_id != *task_id);
+            if *allow {
+                let source = source.flatten().ok_or(StoreError::CannotRun(
+                    "this Task has no Session yet, so there is nothing to read",
+                ))?;
+                grants.push(DiaryReadGrant {
+                    source_session_id: source.parse().map_err(|_| StoreError::Reconcile)?,
+                    task_id: *task_id,
+                });
+            }
+            diary::set_grants(tx, bot, policy.revision, &grants).map_err(|e| match e {
+                StoreError::Forbidden => StoreError::CannotRun(
+                    "a Bot reads only of Tasks in its own charge, in projects it works in",
+                ),
+                e => e,
+            })?;
+        }
         BotChange::Restore { grant_id } => estop::restore(tx, grant_id, Some(&id))?,
         BotChange::Pause => {
             tx.execute(
@@ -383,6 +426,23 @@ pub(super) fn listens(db: &Connection, agent: &str) -> Result<()> {
         Some(_) => Err(StoreError::CannotRun(
             "choose what this Bot runs on first, with `sei bot set --harness`",
         )),
+    }
+}
+
+impl StorePool {
+    /// The Bot that a Session works for.
+    pub async fn lead_of(&self, session: AgentId) -> StoreResult<Option<AgentId>> {
+        let pool = self.clone();
+        let find = move |db: &Connection| {
+            let sql = "SELECT parent_agent_id FROM agents WHERE id=?";
+            let lead: Option<Option<String>> =
+                (db.query_row(sql, [session.to_string()], |r| r.get(0))).optional()?;
+            let lead = lead
+                .flatten()
+                .map(|id| id.parse().map_err(|_| StoreError::Reconcile));
+            lead.transpose()
+        };
+        (blocking::unblock(move || pool.read(find)).await).map_err(Into::into)
     }
 }
 
@@ -572,6 +632,12 @@ impl BotStore for StorePool {
     ) -> StoreResult<BotView> {
         let (caller, key, to) = (caller.clone(), key.to_owned(), to.clone());
         self.queued(move |tx| change(tx, &caller, &key, bot, &to))
+            .await
+    }
+
+    async fn remind(&self, turn: PhysicalSessionId, input: &str) -> StoreResult<Option<String>> {
+        let input = input.to_owned();
+        self.queued(move |tx| super::open_work::remind(tx, turn, &input))
             .await
     }
 

@@ -639,6 +639,22 @@ fn a_bot_starts_only_the_one_task_you_named_and_the_rest_when_you_approve() {
         "{board}"
     );
 
+    // Only a run's last words are on the board. The rest it reads where its owner lets it.
+    let heard = |of: &Path, message: &str, to: &[&str]| {
+        said(&[to, &[message]].concat());
+        let all = walk(of);
+        let last = all.iter().find(|f| f.ends_with("turns.log.diary"));
+        fs::read_to_string(last.unwrap()).unwrap()
+    };
+    let bots = home.join("space/bots");
+    let about = json!({ "task": id("two") });
+    let look = format!("Look: fake:diary sei_diary_read {about}");
+    let told = heard(&bots, &look, &["bot", "send", "builder"]);
+    assert!(told.contains("--read-diary"), "{told}");
+    said(&["bot", "set", "builder", "--read-diary", &id("two")]);
+    let told = heard(&bots, &look, &["bot", "send", "builder"]);
+    assert!(told.contains("two fake:edit"), "{told}");
+
     // Taken over, it is left alone. Given back, the Bot reads what was said and has it go on.
     let session = of("two")["session_id"].as_str().unwrap().to_owned();
     said(&["session", "takeover", &session]);
@@ -655,6 +671,22 @@ fn a_bot_starts_only_the_one_task_you_named_and_the_rest_when_you_approve() {
     let woken = bots.iter().find(|f| f.ends_with("turns.log.woken"));
     let woken = fs::read_to_string(woken.unwrap()).unwrap();
     assert!(woken.contains("I did the hard part"), "{woken}");
+
+    // Its agent and that of another Session can tell each other something, once somebody links them.
+    let other = of("one")["session_id"].as_str().unwrap().to_owned();
+    assert!(said(&["session", "link", &session, &other]).contains(&other));
+    let tell = json!({ "session": other, "text": "fake:edit The port is 8080" });
+    let tell = tell.to_string().replace("fake:", "\\u0066ake:");
+    said(&[
+        "session",
+        "send",
+        &session,
+        &format!("fake:diary sei_session_message {tell}"),
+    ]);
+    wait_for("the message to arrive", || {
+        let log = said(&["logs", &other]);
+        log.contains("The port is 8080") && log.contains("not from your user")
+    });
 
     // What it may start by itself does not need a terminal, until the model is another one.
     let may = ["bot", "policy", "set", "builder", "--project", &project];

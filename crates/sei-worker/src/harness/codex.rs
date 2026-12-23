@@ -44,7 +44,12 @@ pub fn arguments(spec: &TurnSpec) -> super::Program {
 
 /// Offer our own tools with `thread/start`, whose pinned schema has no field for them. Codex
 /// keeps them with the thread, so a resume needs nothing. Everything else passes unchanged.
-async fn offer(client: DuplexStream, mut codex: ChildStdin, delegates: bool) -> io::Result<()> {
+async fn offer(
+    client: DuplexStream,
+    mut codex: ChildStdin,
+    tools: Vec<diary::Tool>,
+    delegates: bool,
+) -> io::Result<()> {
     let mut client = BufReader::new(client);
     let mut line = Vec::new();
     loop {
@@ -55,7 +60,7 @@ async fn offer(client: DuplexStream, mut codex: ChildStdin, delegates: bool) -> 
         let frame = serde_json::from_slice::<Value>(&line).ok();
         let start = frame.filter(|frame| frame["method"] == "thread/start");
         if let Some(mut frame) = start {
-            let tools = diary::tools(delegates).into_iter().map(|tool| {
+            let tools = tools.iter().map(|tool| {
                 json!({ "type": "function", "name": tool.name,
                     "description": tool.description, "inputSchema": tool.schema })
             });
@@ -164,7 +169,7 @@ impl Session {
             version: env!("CARGO_PKG_VERSION").into(),
         };
         let (client, passed_on) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(offer(passed_on, parts.stdin, spec.delegates));
+        tokio::spawn(offer(passed_on, parts.stdin, spec.tools(), spec.delegates));
         let parts = ChildParts {
             stdin: client,
             stdout: parts.stdout,
@@ -209,6 +214,9 @@ impl Session {
             if spec.delegates {
                 settings["config"] = no_tools(config);
             }
+        }
+        if spec.aside {
+            settings["ephemeral"] = json!(true);
         }
         if let Some(model) = &spec.model {
             settings["model"] = json!(model);

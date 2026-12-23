@@ -726,7 +726,10 @@ pub(super) fn change(
         match change {
             WorkItemChange::Approve => approve(tx, &id)?,
             WorkItemChange::Complete => complete(tx, &id)?,
-            WorkItemChange::Cancel => cancel(tx, &id)?,
+            WorkItemChange::Cancel => {
+                cancel(tx, &id)?;
+                duties::changed(tx, &id, "it is cancelled")?;
+            }
             WorkItemChange::Seen => {
                 tx.execute(
                     "UPDATE work_items SET notify_on_done=0 WHERE id=? AND lifecycle='completed'",
@@ -764,6 +767,19 @@ pub(super) fn change(
                 }
                 if let Some(asked) = budget {
                     super::budget::set(tx, &id, asked)?;
+                }
+                let waits = !(depends_on.is_empty() && not_depends_on.is_empty());
+                let limits = max_open.is_some() || max_drafts.is_some() || budget.is_some();
+                let what = [
+                    (waits, "what it waits for"),
+                    (goal_id.is_some(), "the Goal it is for"),
+                    (limits, "its limits"),
+                ];
+                let what: Vec<&str> = (what.into_iter())
+                    .filter_map(|(is, what)| is.then_some(what))
+                    .collect();
+                if !what.is_empty() {
+                    duties::changed(tx, &id, &what.join(", "))?;
                 }
             }
         }

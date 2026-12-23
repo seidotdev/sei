@@ -1,10 +1,13 @@
 //! What turns used. One row per turn, under the ID of its vendor session, so settling a turn
 //! again counts nothing twice.
-use super::{Result, StoreError, handoff, project::NOW};
+use super::{
+    Result, StoreError, StorePool, handoff,
+    project::{NOW, new_id},
+};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{AgentId, PhysicalSessionId},
-    store::{ContextUse, DelegatedSession, Usage, UsageTotal},
+    store::{ContextUse, DelegatedSession, Opened, StoreResult, Usage, UsageTotal},
 };
 
 /// A turn that reached its harness is recorded even if nobody said what it used.
@@ -15,13 +18,6 @@ pub(super) fn record(
     usage: Option<&Usage>,
 ) -> Result<()> {
     let usage = usage.cloned().unwrap_or_default();
-    // A figure no turn can reach is a mistake of whoever sent it, and must not stop the settlement.
-    let n = |figure: Option<u64>| {
-        figure
-            .and_then(|f| i64::try_from(f).ok())
-            .filter(|f| *f < 1 << 40)
-    };
-    let reported = usage.input_tokens.is_some() || usage.output_tokens.is_some();
     tx.execute(
         &format!(
             "INSERT OR IGNORE INTO usage_attempts(attempt_id,agent_id,work_item_id,provider,model,account_fingerprint,
@@ -36,13 +32,65 @@ pub(super) fn record(
             n(usage.output_tokens),
             n(usage.cached_tokens),
             n(usage.cost_microusd),
-            if reported { "reported" } else { "missing" },
+            status(&usage),
             n(usage.context_tokens),
             n(usage.context_window).filter(|w| *w > 0),
             n(usage.model_ms),
         ),
     )?;
     Ok(())
+}
+
+/// A figure no turn can reach is a mistake of whoever sent it, and must not stop the settlement.
+fn n(figure: Option<u64>) -> Option<i64> {
+    figure
+        .and_then(|f| i64::try_from(f).ok())
+        .filter(|f| *f < 1 << 40)
+}
+
+fn status(usage: &Usage) -> &'static str {
+    match usage.input_tokens.is_some() || usage.output_tokens.is_some() {
+        true => "reported",
+        false => "missing",
+    }
+}
+
+impl StorePool {
+    /// What a question about `agent` used that left no other trace.
+    pub async fn record_aside(
+        &self,
+        agent: AgentId,
+        provider: String,
+        model: Option<String>,
+        opened: Opened,
+        usage: Usage,
+    ) -> StoreResult<()> {
+        self.queued(move |tx| {
+            tx.execute(
+                &format!(
+                    "INSERT INTO usage_attempts(attempt_id,agent_id,provider,model,account_fingerprint,input_tokens,output_tokens,
+                       cached_tokens,cost_microusd,usage_status,occurred_at,model_ms,subscription)
+                     VALUES(?,?,?,coalesce(?,'unknown'),?,?,?,?,?,?,{NOW},?,?)"
+                ),
+                (
+                    new_id::<PhysicalSessionId>("psn_").to_string(),
+                    agent.to_string(),
+                    provider,
+                    model.or(opened.model),
+                    opened.account_ref,
+                    n(usage.input_tokens),
+                    n(usage.output_tokens),
+                    n(usage.cached_tokens),
+                    n(usage.cost_microusd),
+                    status(&usage),
+                    n(usage.model_ms),
+                    opened.subscription,
+                ),
+            )?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 pub(super) fn totals(

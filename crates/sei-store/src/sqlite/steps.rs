@@ -137,7 +137,11 @@ fn close(tx: &Transaction<'_>, step: &Step, phase: &str, said: &Value) -> Result
     if step.phase == "held" {
         gates::withdraw(tx, &step.run)?;
     }
-    // What was sent to the model stays in the Session's history only.
+    // What was sent to the model stays in the Session's history only, and here just where that is.
+    let mut said = said.clone();
+    if let (Some(turn), Some(said)) = (&step.state.turn, said.as_object_mut()) {
+        said.insert("turn".into(), json!(turn.physical_session_id));
+    }
     tx.execute(
         &format!("UPDATE run_steps SET phase=?,result_json=?,lease_owner=NULL,next_wake_at=NULL,state_json=NULL,ended_at={NOW}
          WHERE run_id=? AND step_name=?"),

@@ -12,6 +12,7 @@ async fn an_engine_without_a_sandbox_is_refused_before_anything_starts() {
         let (out, outs) = tokio::sync::mpsc::channel(16);
         let spec = TurnSpec {
             delegates: false,
+            aside: false,
             engine: Engine::OpenCode,
             program: program.clone(),
             cwd: dir.path().to_owned(),

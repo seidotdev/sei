@@ -4,8 +4,8 @@ use crate::daemon::error;
 use sei_store::{BotStore, DutyStore, FeedStore, ProjectStore, TaskStore, sqlite::StorePool};
 use sei_types::{
     error::{ErrorCode, SeiError},
-    id::ProjectId,
-    store::{BotView, ConflictSide, DelegatedSession, Proposal, RegisteredProject},
+    id::{AgentId, PhysicalSessionId, ProjectId},
+    store::{BotView, ConflictSide, DelegatedSession, Proposal, RegisteredProject, SliceReader},
 };
 use sei_worker::stream::Redactor;
 use serde_json::{Value, json};
@@ -34,8 +34,7 @@ pub async fn answer(
     let id = session.session_id.to_string();
     let bot = store.bots(Some(&id)).await?.pop();
     let bot = bot.ok_or_else(|| invalid("no such tool"))?;
-    let mut projects = store.projects().await?;
-    projects.retain(|(p, _)| bot.projects.contains(&p.project_id));
+    let projects = its_projects(store, &bot).await?;
     match tool {
         Some("sei_board") => {
             let mut board = board(store, &bot, &projects).await?;
@@ -56,6 +55,41 @@ pub async fn answer(
         Some("sei_report_conflict") => conflict(store, session, redactor, asked).await,
         _ => Err(invalid("no such tool")),
     }
+}
+
+/// Who reads, and whose history, when a Bot asks about a Task. The read itself decides if it may.
+pub async fn about(
+    store: &StorePool,
+    turn: PhysicalSessionId,
+    task: &Value,
+) -> Result<(SliceReader, AgentId), SeiError> {
+    let task = task.as_str().and_then(|id| id.parse().ok());
+    let task = task.ok_or_else(|| invalid("name the Task by its ID"))?;
+    let found = store.work_items(Some(task)).await?.pop();
+    let session = found.and_then(|task| task.session_id);
+    Ok((
+        SliceReader::Task { turn, task },
+        session.ok_or_else(not_yours)?,
+    ))
+}
+
+/// The same for a Task it may not read, one that never ran, and an entry that is not of it.
+pub fn not_yours() -> SeiError {
+    invalid(
+        "that is not in a Task's history that the user let you read; `sei bot set --read-diary` \
+         does that. sei_board has what a Task's last run reported",
+    )
+}
+
+async fn its_projects(store: &StorePool, bot: &BotView) -> Result<Vec<Project>, SeiError> {
+    let mut projects = store.projects().await?;
+    projects.retain(|(p, _)| bot.projects.contains(&p.project_id));
+    Ok(projects)
+}
+
+/// The board, for somebody who only looks.
+pub async fn overview(store: &StorePool, bot: &BotView) -> Result<Value, SeiError> {
+    board(store, bot, &its_projects(store, bot).await?).await
 }
 
 async fn board(store: &StorePool, bot: &BotView, projects: &[Project]) -> Result<Value, SeiError> {

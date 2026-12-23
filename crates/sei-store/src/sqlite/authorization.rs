@@ -328,6 +328,7 @@ pub(super) fn input_origin(
             .exists([agent.to_string()])?
             .then_some(None)
             .ok_or(StoreError::Forbidden),
+        InputOrigin::Session(from) => super::links::welcome(tx, from, agent).map(|()| None),
         InputOrigin::Device(id) => {
             let (auth, member) = authority_of(tx, id)?;
             auth.may_run(GrantTarget::Agent(agent))?;
@@ -380,18 +381,30 @@ pub(super) fn authorize(
             let agent = op.expected.agent_id;
             let device = match req.origin {
                 InputOrigin::Device(device) => device,
-                origin @ (InputOrigin::LocalUser(_) | InputOrigin::Host {}) => {
+                origin @ (InputOrigin::LocalUser(_)
+                | InputOrigin::Host {}
+                | InputOrigin::Session(_)) => {
                     input_origin(tx, agent, origin)?;
                     let uid = match origin {
                         InputOrigin::LocalUser(uid) => Some(uid),
                         _ => None,
                     };
-                    let queued: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM agent_queue_items WHERE id=? AND agent_id=? AND origin_local_uid IS ?3
-                           AND origin_host=(?3 IS NULL) AND origin_device_id IS NULL AND sender_ref IS NULL AND target_task_id IS NULL)",
-                        (req.target.queue_item_id.to_string(), agent.to_string(), uid),
-                        |r| r.get(0),
-                    )?;
+                    let sender: Option<Option<String>> = tx
+                        .query_row(
+                            "SELECT sender_ref FROM agent_queue_items WHERE id=? AND agent_id=? AND origin_local_uid IS ?3
+                               AND origin_host=(?3 IS NULL) AND origin_device_id IS NULL AND target_task_id IS NULL",
+                            (req.target.queue_item_id.to_string(), agent.to_string(), uid),
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let from = match origin {
+                        InputOrigin::Session(from) => Some(from),
+                        _ => None,
+                    };
+                    let queued = sender.is_some_and(|sender| match sender {
+                        Some(sender) => from.is_some() && super::links::sender(&sender) == from,
+                        None => from.is_none(),
+                    });
                     // shortcut: local inputs carry no Task yet; check its project here once they do.
                     if !queued || req.target.task.is_some() {
                         return Err(StoreError::Forbidden);
