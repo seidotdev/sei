@@ -33,6 +33,9 @@ pub(super) fn copy(src: &Connection, to: &Path, check: impl Fn() -> Result<()>) 
     use rusqlite::backup::{Backup, StepResult};
     let mut dst = Connection::open(to)?;
     let snapshot = src.unchecked_transaction()?;
+    // The view is fixed by the first read. Without one, each write from elsewhere would make the
+    // copy start over.
+    snapshot.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
     let backup = Backup::new(&snapshot, &mut dst)?;
     loop {
         check()?;
@@ -262,6 +265,26 @@ impl StorePool {
 
     pub fn wal_status(&self) -> Result<super::WalStatus> {
         self.writer.maintenance.status()
+    }
+
+    /// What is wrong with the storage, also when the database itself says nothing any more.
+    pub fn problems(&self) -> Vec<super::Problem> {
+        let health = &self.writer.health;
+        if health.check().is_err() {
+            let text = "Sei does not know whether its last write was kept, or that write never ends. \
+                 It stores nothing more, so that nothing gets lost unseen. Look after the disk, then \
+                 restart Sei: `sei daemon stop`. What was stored is still there.";
+            return vec![super::Problem::new("stopped", text.into())];
+        }
+        let mut problems = self.writer.maintenance.problems();
+        if let Some(took) = health.slow() {
+            let took = took.as_secs();
+            problems.push(super::Problem::new("slow", format!(
+                "Storing something took {took} seconds lately, and everything waits for that. The \
+                 disk may be overloaded or failing."
+            )));
+        }
+        problems
     }
 
     /// Run a passive checkpoint without disturbing existing readers.

@@ -152,6 +152,8 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         missed: Option<String>,
         goes_on: bool,
         holds_up: bool,
+        /// The name that the program gave which asked for it.
+        program: Option<String>,
     }
     // A Task that somebody took over, or that waits for an answer, asks for nothing else.
     let rows: Vec<Row> = db
@@ -160,13 +162,14 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                w.objective_md,w.done_when_md,r.id,r.outcome,
                (SELECT s.result_json->>'$.reason' FROM run_steps s WHERE s.run_id=r.id ORDER BY s.rowid DESC LIMIT 1),
                EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id) AS split,
-               CASE WHEN {missed} THEN w.trigger_config_json->>'$.missed.why' END,{goes_on},{holds_up}
+               CASE WHEN {missed} THEN w.trigger_config_json->>'$.missed.why' END,{goes_on},{holds_up},
+               iif({submitted},substr(w.event_match_key,5),NULL)
              FROM work_items w LEFT JOIN runs r ON r.id=
                (SELECT id FROM runs l WHERE l.task_id=w.id ORDER BY l.admitted_at DESC,l.id DESC LIMIT 1)
              WHERE w.kind='task' AND w.execution_mode<>'wake_bot' AND (
                (w.lifecycle='completed' AND w.notify_on_done=1)
                OR (w.lifecycle='open' AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND (
-                 (w.plan_status='draft' AND (w.proposed_in IS NOT NULL OR w.origin_role='unknown' OR {from}
+                 (w.plan_status='draft' AND (w.proposed_in IS NOT NULL OR w.origin_role='unknown' OR {from} OR {submitted}
                    OR {holds_up})
                    AND NOT EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND g.lifecycle<>'open'))
                  OR (w.plan_status='ready'
@@ -180,6 +183,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             missed = MISSED,
             goes_on = super::schedule::GOES_ON,
             from = channels::FROM,
+            submitted = super::runs::SUBMITTED,
             undone = graph::UNDONE.replace("w.", "w2."),
         ))?
         .query_map([], |r| {
@@ -201,6 +205,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 missed: r.get(14)?,
                 goes_on: r.get(15)?,
                 holds_up: r.get(16)?,
+                program: r.get(17)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -241,7 +246,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             lead: row.lead,
             options,
             details: json!({ "objective": row.objective, "done_when": row.done_when,
-                "run_id": row.run, "outcome": row.outcome, "reason": row.missed.or(row.reason) }),
+                "program": row.program, "run_id": row.run, "outcome": row.outcome, "reason": row.missed.or(row.reason) }),
             blocks,
             created_at: row.updated_at,
         })?);
@@ -359,6 +364,28 @@ fn held(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         cards.push(versioned(card?)?);
     }
     Ok(())
+}
+
+/// What is wrong with the Space's own storage. Nothing can be answered: it goes when it is over.
+fn storage(problems: &[super::Problem]) -> Result<Vec<FeedCard>> {
+    let card = |problem: &super::Problem| {
+        versioned(FeedCard {
+            card_id: format!("storage:{}", problem.kind),
+            kind: "storage".into(),
+            version: String::new(),
+            needs_you: true,
+            title: problem.text.clone(),
+            project_id: None,
+            work_item_id: None,
+            session_id: None,
+            lead: None,
+            options: Vec::new(),
+            details: json!({}),
+            blocks: 0,
+            created_at: String::new(),
+        })
+    };
+    problems.iter().map(card).collect()
 }
 
 /// What a person has to decide comes first, and of that what holds up the most.
@@ -495,16 +522,22 @@ fn report(
 impl FeedStore for StorePool {
     async fn cards(&self, device: Option<DeviceId>) -> StoreResult<Vec<FeedCard>> {
         let pool = self.clone();
+        let problems = self.problems();
         let read = move |db: &Connection| {
-            let all = cards(db)?;
+            let mut all = storage(&problems)?;
+            all.extend(cards(db)?);
             match device {
                 Some(device) => authorization::may_read(db, device, all, FeedCard::target),
                 None => Ok(all),
             }
         };
-        blocking::unblock(move || pool.read(read))
-            .await
-            .map_err(Into::into)
+        blocking::unblock(move || match pool.read(read) {
+            // The database says nothing any more, but why can still be said here.
+            Err(StoreError::Unknown) if device.is_none() => storage(&pool.problems()),
+            cards => cards,
+        })
+        .await
+        .map_err(Into::into)
     }
 
     async fn answer_task(

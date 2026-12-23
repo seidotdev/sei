@@ -2223,6 +2223,15 @@ pub trait TaskStore {
         caller: &StoreCaller,
         draft: &WorkItemDraft,
     ) -> StoreResult<crate::id::WorkItemId>;
+    /// A draft that another program on this machine asks for, under the name that it gives. For the
+    /// same key it always gets the same Task, however long ago that was.
+    async fn submit_work_item(
+        &self,
+        from: &str,
+        draft: &WorkItemDraft,
+    ) -> StoreResult<crate::id::WorkItemId>;
+    /// Whether the program of that name submitted this Task.
+    async fn submitted(&self, from: &str, id: crate::id::WorkItemId) -> StoreResult<bool>;
     /// Every Task and Goal with its runs, newest first, or only the one asked for.
     async fn work_items(
         &self,

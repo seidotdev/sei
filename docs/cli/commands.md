@@ -10,7 +10,9 @@ You rarely start the daemon yourself. The first local command that needs it star
 |---|---|
 | `sei daemon start` | Start the daemon, or keep an already running one, until you stop it |
 | `sei daemon stop` | Stop the daemon of the selected Space |
-| `sei daemon status` | Report whether the daemon runs, without starting it |
+| `sei daemon status` | Report whether the daemon runs, without starting it, and what is wrong with its storage, if anything is |
+| `sei daemon db backup <path>` | Write a copy of the database as it is now to a new file. Work goes on meanwhile. Attachments and archived history are not in it: keep a copy of the Space's `blobs` directory with it, or use [`sei space export`](#moving-copying-and-recovering-a-space), which puts everything into one encrypted file |
+| `sei daemon db verify [--json]` | Check that the database, up to 500 of the stored files and the newest [automatic backup](../guide/security.md#automatic-backups) are whole, and that no attachment is missing. Exits `1` if something is damaged. That all is whole does not show that it is the latest state |
 | `sei daemon upgrade [--wait <seconds>]` | After you install a new version of Sei, let it take over from the running daemon. Sei first tries the upgrade on a copy of the Space's data; if that fails, nothing changes. Running turns and background jobs go on under the new version, in the same processes; with `--wait`, they get that long to end first, and no new turn starts meanwhile. Commands and queued inputs wait for the moment the switch takes. If the new version cannot take over, the old one goes on; if it fails later than that, the next command starts Sei again, and turns that still run are picked up. Repository services stop, as with `sei daemon stop`. Run it where the variables that your projects receive are set, because the new daemon takes them from there. An older version of Sei changes nothing in a Space that a newer one upgraded: it says so and exits with `5` |
 | `sei daemon --no-worker` | Start a control-only server for multi-machine setups |
 | `sei daemon start --offline` | Keep Sei off the public network until the daemon stops: it installs, updates and looks up nothing. To make it permanent, put `offline = true` in `config.toml` in the Space directory. Sei never writes that file, and does not start while it holds a setting it does not know. A coding CLI still contacts its own model provider |
@@ -71,13 +73,6 @@ Run these on the machine itself, with the Space stopped (`sei daemon stop`). Pai
 `export`, `import` and `recover` ask for the passphrase or code, or read it from the first line of stdin. A Space that left, and a copy, can still be read, and devices can still be revoked there. Everything else exits with `5`.
 
 A file holds the history with its attachments, and the records of what was purged and revoked. It does not hold keys, credentials, `config.toml`, approvals of repository files, or the folders of projects and workspaces. Put those folders at the same paths on the new machine. Until they are there, their Sessions can be read but not continued, and snapshots cannot be restored.
-
-#### Planned
-
-| Command | Purpose |
-|---|---|
-| `sei daemon db backup <path>` | Save a snapshot using the running daemon. Keep the referenced files with the backup. |
-| `sei daemon db verify` | Check database integrity and sample stored content. A pass does not establish that the copy contains the latest changes. |
 
 ## Projects
 
@@ -307,6 +302,7 @@ Only you can create a Bot, change it, resume it, ask it in private or answer its
 | `proposal` | A Bot suggests a Task, somebody wrote in a [channel](#channels), or a draft holds up a Task that you approved. Only that last one needs you, once for all the Tasks that wait for it | `approve`, `reject` |
 | `delivery` | What a Task left was not delivered to its branch, or nobody knows whether it was. As long as that is not known, nothing else is delivered there | `seen` |
 | `undelivered` | An answer in a channel did not arrive completely, or nobody knows whether it did | `seen` |
+| `storage` | The disk is full, storing takes long, no automatic backup can be made, or Sei stopped storing because it cannot tell whether its last write was kept. The card says what to do | none: it goes when that is over |
 | `done` | A Task that you wanted to hear about was completed. It does not need you | `seen` |
 
 - **Contradicting Goals:** a Bot can report that Tasks of two Goals cannot both be done as asked, and it cannot decide that. Only the Tasks it names wait for your answer. Keeping one side cancels the named Tasks of the other.
@@ -359,6 +355,7 @@ GitHub, and every service that signs as [Standard Webhooks](https://www.standard
 
 ```toml
 webhooks = "127.0.0.1:4802"                # where events arrive; only private addresses
+funnel = 443                               # optional: a public address, see below
 
 [[credentials]]
 name = "repo"
@@ -379,7 +376,10 @@ sei channel list                           # shows http://127.0.0.1:4802/hook/co
 sei tasks schedule <task-id> --on <channel-id> --event pull_request.synchronize,check_run.completed --match repository.name=api
 ```
 
-Sei takes events over plain HTTP at that address and offers nothing else there. Put your own tunnel or web server with a public HTTPS address in front of it, and enter `https://<your-address>/hook/con_…` at the service, with the content type `application/json`.
+Sei takes events over plain HTTP at that address and offers nothing else there. The service needs a public HTTPS address, which you can get in two ways. Enter it at the service, with the content type `application/json`:
+
+- **With Tailscale Funnel:** set `funnel` to `443`, `8443` or `10000`. Sei then runs `tailscale funnel` itself, and `sei channel list` shows the public address, such as `https://<machine>.<tailnet>.ts.net/hook/con_…`. Your tailnet has to allow Funnel for this machine; if it does not, the list shows what Tailscale says about that. The address is open only while such a channel exists. It closes when you remove the last one, stop Sei or use `sei estop`, and also if Sei crashes. What a service sends meanwhile does not arrive, so send it again from there. Sei never changes what you use Tailscale for on another port, and refuses a port that is in use.
+- **With your own tunnel or web server** in front of it: `https://<your-address>/hook/con_…`.
 
 - **What counts:** Sei checks the signature before it reads anything. It refuses an event with a wrong one, a Standard Webhooks event that is more than five minutes old, and one over 1 MiB. An event that comes again within seven days does nothing, also when two webhooks tell of the same one.
 - **When it runs:** 15 seconds after the last event, and 90 seconds after the first at the latest. All events until then make one run, and the agent is told about the last five of them. What happens during a run waits for its end and then makes one more. Every other rule of [a schedule](#scripting-mcp--acp) holds.
@@ -467,5 +467,5 @@ When you release a stop, nothing starts again by itself. A turn that was suspend
 | `sei session queue move <queue-id> [--before <queue-id>]` · `queue jump <queue-id>` | Put a waiting input before another one, last, or first |
 | `sei session queue steer <queue-id> [--turn <turn-id>]` | Give an input that waits to the turn that runs now, as with `--urgency steer`. It stays the same input, with its queue ID, sender and place, and is sent once. When no turn runs, the named turn is over, the input is paused or the harness takes no input during a turn, the command exits `1` and the input goes on waiting |
 | `sei session queue resume <session-id\|name> [--reviewed <queue-id>] [--discard]` | Let paused inputs go on. A stop, a failed turn, a withdrawn approval or a lost connection pauses everything that waits, and nothing you type later goes past it. If nobody saw how an input ended, check what it left behind and name it with `--reviewed`; Sei records that you looked and never sends it again. `--discard` takes every waiting input back instead |
-| `sei acp` | Expose Sei over the Agent Client Protocol (ACP) for compatible editors and tools |
-| `sei mcp` | Expose explicitly allowlisted Bot capabilities over local stdio or owner-only socket with per-client capability tokens, budget limits, data-destination checks, and draft backlog-task proposals (returns a stable task ID immediately; strict conflict rejection on same-key different-params) *(planned)* |
+| `sei acp [--agent <bot>]` | Let an editor talk to a Bot over the Agent Client Protocol (ACP), to `@sei` unless you name another. The editor starts this command itself. It is the same conversation as everywhere else: the editor can load all of it, and closing the editor stops nothing. Work that the Bot suggests waits for your answer in Sei. [How to set it up](../plugins/overview.md#talk-to-a-bot-from-your-editor) |
+| `sei mcp serve` | Let another program on this machine suggest Tasks over the Model Context Protocol (MCP). The program starts this command itself and gets three tools: list the projects, submit a Task, and ask how far a Task is that it submitted. A submitted Task is a draft until you approve it in `sei feed`. [How to set it up](../plugins/overview.md#let-other-programs-suggest-tasks) |

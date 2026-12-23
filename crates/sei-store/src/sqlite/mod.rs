@@ -48,7 +48,7 @@ mod segment;
 mod settlement;
 mod timeline;
 mod transfer;
-pub use maintenance::WalStatus;
+pub use maintenance::{Problem, WalStatus};
 pub use transfer::SpaceFacts;
 mod objects;
 mod pool;

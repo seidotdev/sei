@@ -186,7 +186,8 @@ pub(super) fn set(tx: &Transaction<'_>, task: &str, to: Option<&Schedule>) -> Re
         (Timing::Once { .. }, _) => ("once", false),
         (Timing::Event { channel, .. }, _) => {
             let there = tx.execute(
-                "UPDATE work_items SET event_match_key=?1 WHERE id=?2 AND event_match_key IS NULL AND EXISTS(
+                "UPDATE work_items SET event_match_key=?1 WHERE id=?2
+                   AND (event_match_key IS NULL OR event_match_key LIKE 'mcp:%') AND EXISTS(
                    SELECT 1 FROM connectors c WHERE c.id=?1 AND c.kind IN ('github','webhook'))",
                 (channel, task),
             )?;

@@ -1,5 +1,5 @@
 use rusqlite::Connection;
-use sei_store::sqlite::StorePool;
+use sei_store::{BlobStore, FeedStore, ProjectStore, sqlite::StorePool};
 use std::fs;
 
 #[test]
@@ -367,6 +367,183 @@ fn cancelled_snapshot_leaves_no_destination() {
 }
 
 #[test]
+fn a_backup_comes_to_its_end_while_somebody_writes_all_the_time() {
+    let (dir, _, pool, db) = fixture();
+    db.execute_batch(
+        "CREATE TABLE filler(b); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000)
+         INSERT INTO filler SELECT randomblob(3000) FROM n",
+    )
+    .unwrap();
+    let path = dir.path().join("busy.db");
+    let steps = std::cell::Cell::new(0);
+    pool.backup_until(
+        &path,
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+        || {
+            // Between any two steps, something else is stored.
+            db.execute("UPDATE work_items SET title=title||'x' WHERE id=?", [ROOT])
+                .unwrap();
+            steps.set(steps.get() + 1);
+            steps.get() > 100
+        },
+    )
+    .unwrap();
+    assert!(steps.get() > 10);
+    let copy = Connection::open(&path).unwrap();
+    let title: String = copy
+        .query_row("SELECT title FROM work_items WHERE id=?", [ROOT], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(title.len() < 8, "one state, from when it began: {title}");
+}
+
+fn kinds(pool: &StorePool) -> Vec<&'static str> {
+    pool.problems().iter().map(|p| p.kind).collect()
+}
+
+#[test]
+fn what_is_wrong_with_the_storage_is_said_and_nothing_unsafe_is_written() {
+    let cards = |pool: &StorePool| -> Vec<(String, bool)> {
+        let cards = futures_lite::future::block_on(pool.cards(None)).unwrap();
+        let of_storage = cards.into_iter().filter(|c| c.kind == "storage");
+        of_storage.map(|c| (c.card_id, c.needs_you)).collect()
+    };
+    let write = |pool: &StorePool| futures_lite::future::block_on(pool.init_space());
+    let (_dir, path, pool, db) = fixture();
+    assert_eq!((kinds(&pool), cards(&pool)), (vec![], vec![]));
+    // SQLite reads only what is valid of it.
+    let log = path.join("sei.db-wal");
+    let log = fs::OpenOptions::new().write(true).open(log).unwrap();
+    let was = log.metadata().unwrap().len();
+    log.set_len(513 << 20).unwrap();
+    assert_eq!(kinds(&pool), ["log"]);
+    log.set_len(was).unwrap();
+
+    // A write that takes long is said, and it still counts.
+    let holds = |millis| {
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(millis));
+        db.execute_batch("COMMIT").unwrap();
+    };
+    std::thread::scope(|scope| {
+        let one = scope.spawn(|| write(&pool));
+        holds(2300);
+        one.join().unwrap().unwrap();
+    });
+    assert_eq!(kinds(&pool), ["slow"]);
+    drop(pool);
+
+    // No room: what is there can be read, nothing new is stored, and no backup is made.
+    let limits = std::time::Duration::from_secs(60);
+    let full = StorePool::open_with_limits(&path, u64::MAX / 2, limits).unwrap();
+    assert!(write(&full).is_err());
+    assert_eq!(kinds(&full), ["space"]);
+    assert_eq!(cards(&full), [("storage:space".into(), true)]);
+    assert!(full.back_up_if_due(std::time::Duration::ZERO).is_err());
+    assert_eq!(kinds(&full), ["space", "backup"]);
+    drop(full);
+
+    // A write that does not end: nobody can say what became of it, so nothing goes on.
+    let short = std::time::Duration::from_millis(200);
+    let stuck = StorePool::open_with_limits(&path, 0, short).unwrap();
+    std::thread::scope(|scope| {
+        let one = scope.spawn(|| write(&stuck));
+        holds(700);
+        one.join().unwrap().unwrap_err();
+    });
+    assert!(write(&stuck).is_err());
+    assert_eq!(kinds(&stuck), ["stopped"]);
+    assert_eq!(cards(&stuck), [("storage:stopped".into(), true)]);
+    drop(stuck);
+    // The write that did not end may take a moment to let go.
+    let after = (0..100).find_map(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        StorePool::open(&path).ok()
+    });
+    let after = after.unwrap();
+    write(&after).unwrap();
+    assert_eq!(kinds(&after), [] as [&str; 0]);
+}
+
+#[test]
+fn a_check_finds_a_damaged_file_and_a_damaged_backup() {
+    let (_dir, path, pool, db) = fixture();
+    let put = |bytes: &[u8]| futures_lite::future::block_on(pool.put(bytes)).unwrap();
+    let digest = put(b"an attachment");
+    let name: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    db.execute(
+        "INSERT INTO effect_receipts(id,operation_id,action,destination,request_sha256,payload_json,grant_ref,created_at,updated_at)
+         VALUES('eff_x','o','post','here',?1,json_object('file',?1),'user','n','n')",
+        [&name],
+    )
+    .unwrap();
+    let look = || pool.examine(10).unwrap();
+    let seen = look();
+    assert_eq!((seen.sound, seen.files, seen.looked_at), (true, 1, 1));
+    assert!(seen.damaged.is_empty() && seen.backup.is_none());
+
+    assert!(pool.back_up_if_due(std::time::Duration::ZERO).unwrap());
+    assert!(look().backup.unwrap().1);
+    let file = path
+        .join("blobs")
+        .join(&name[..2])
+        .join(&name[2..4])
+        .join(&name);
+    fs::write(&file, "another attachment").unwrap();
+    let auto = fs::read_dir(path.join("backups/auto")).unwrap();
+    let auto = auto.last().unwrap().unwrap().path();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(auto)
+        .unwrap()
+        .set_len(8192)
+        .unwrap();
+    let seen = look();
+    assert!(seen.sound && !seen.backup.unwrap().1);
+    assert!(seen.damaged[0].ends_with(&name), "{:?}", seen.damaged);
+    fs::write(&file, "an attachment").unwrap();
+    assert!(look().damaged.is_empty());
+
+    // A file that history names and that is gone. Only some files are read, but all are missed.
+    let gone = "0".repeat(64);
+    db.execute_batch(
+        "INSERT INTO segments(segment_uuid,created_at) VALUES ('root','now');
+        INSERT INTO agents(id,kind,head_segment_id,title,model_config_json,created_at,updated_at)
+        VALUES ('agt_fixture','bot',1,'test','{}','now','now');",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO timeline_events(id,agent_id,segment_id,stream_seq,batch_end_stream_seq,channel,
+           acts_for_role,actor_kind,kind,payload_json,content_sha256,occurred_at)
+         VALUES('evt_1','agt_fixture',1,1,1,'cli','owner','user','message.user',
+           json_object('output',json_object('blob_sha256',?1)),'fixture','now')",
+        [&gone],
+    )
+    .unwrap();
+    let seen = look();
+    assert!(seen.damaged[0].ends_with(&gone) && seen.damaged.len() == 1);
+    for n in 0..4 {
+        let digest = put(&[n]);
+        let name: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        db.execute(
+            "INSERT INTO agent_queue_items(id,agent_id,position,content,created_at,updated_at)
+             VALUES(?1,'agt_fixture',1,?2,'now','now')",
+            (format!("que_{n}"), &name),
+        )
+        .unwrap();
+    }
+    let some = pool.examine(2).unwrap();
+    assert!(some.files == 5 && some.looked_at < 3, "{}", some.looked_at);
+
+    // A row that refers to nothing.
+    db.execute_batch("UPDATE agent_queue_items SET agent_id='agt_none'")
+        .unwrap();
+    assert!(!look().sound);
+}
+
+#[test]
 fn root_and_subagent_inserts_agree_with_the_root_cursor() {
     let (_dir, _path, _pool, db) = fixture();
     db.execute_batch(
@@ -448,7 +625,7 @@ fn upgrading_a_populated_run_database_installs_seals_and_effect_constraints() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            15
+            16
         );
         assert_eq!(
             db.query_row("SELECT count(*) FROM session_seals", [], |r| r
@@ -578,7 +755,7 @@ fn an_upgrade_that_fails_leaves_the_space_and_a_copy_as_they_were() {
     StorePool::rehearse_upgrade(&space, &scratch).unwrap();
     assert_eq!(version(&path), 3);
     drop(StorePool::open(&space).unwrap());
-    assert_eq!(version(&path), 15);
+    assert_eq!(version(&path), 16);
     assert_eq!(carried(&Connection::open(&path).unwrap()), rows);
     let left = fs::read_dir(&space).unwrap();
     assert!(

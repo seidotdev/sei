@@ -4566,6 +4566,9 @@ fn mid_stream_failure_reconciles_effects_before_any_continuation() {
     assert_eq!((code, given.len()), (1, 0), "{given:?}");
 }
 
+#[path = "exec/acp.rs"]
+mod acp;
+
 #[path = "exec/bots.rs"]
 mod bots;
 
@@ -4586,6 +4589,9 @@ mod estop;
 
 #[path = "exec/feed.rs"]
 mod feed;
+
+#[path = "exec/mcp.rs"]
+mod mcp;
 
 #[path = "exec/proxy.rs"]
 mod proxy;

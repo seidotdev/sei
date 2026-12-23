@@ -138,6 +138,20 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
         );
         tools.extend([
             Tool {
+                name: crate::lent::TOOL,
+                description: "Use a tool that the user's editor lends you. Only when a message \
+                    says that there are some, and only until that message is answered. Without \
+                    arguments, lists them.",
+                schema: schema(
+                    json!({
+                        "tool": text("One of the list, as `server/tool`"),
+                        "arguments": json!({ "type": "object", "description": "What it takes, as \
+                            the list says", "additionalProperties": true }),
+                    }),
+                    &[],
+                ),
+            },
+            Tool {
                 name: "sei_board",
                 description: "The projects you may suggest work in, and the Tasks you are in \
                     charge of: their state, why one waits, and what its last run reported. \

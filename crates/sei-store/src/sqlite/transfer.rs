@@ -4,6 +4,7 @@
 use super::{Result, StoreError, StorePool, purge};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
@@ -150,6 +151,15 @@ fn facts(db: &Connection) -> Result<Option<SpaceFacts>> {
         .optional()?)
 }
 
+/// What [`StorePool::examine`] saw.
+pub struct Examination {
+    pub sound: bool,
+    pub files: usize,
+    pub looked_at: usize,
+    pub damaged: Vec<PathBuf>,
+    pub backup: Option<(std::time::SystemTime, bool)>,
+}
+
 impl StorePool {
     pub fn facts(&self) -> Result<SpaceFacts> {
         self.read(facts)?.ok_or(StoreError::Reconcile)
@@ -191,6 +201,64 @@ impl StorePool {
             }
             Ok(())
         })
+    }
+
+    /// Look at the database, at some of the stored files and at the newest automatic backup. That
+    /// all of it is whole does not show that it is the latest state.
+    pub fn examine(&self, files: usize) -> Result<Examination> {
+        let home = self.path.parent().unwrap();
+        let sound = match self.verify() {
+            Ok(()) => true,
+            Err(StoreError::Reconcile | StoreError::Sqlite(_)) => false,
+            Err(e) => return Err(e),
+        };
+        let all = self.objects()?;
+        // Others each time, evenly spread.
+        let every = all.len().div_ceil(files.max(1)).max(1);
+        let first = usize::from(ulid::Ulid::generate().to_bytes()[15]) % every;
+        let mut found = Examination {
+            sound,
+            files: all.len(),
+            looked_at: 0,
+            damaged: self.missing()?,
+            backup: self.newest()?,
+        };
+        for file in all.into_iter().skip(first).step_by(every) {
+            found.looked_at += 1;
+            let mut hash = Sha256::new();
+            let read = std::fs::File::open(home.join(&file))
+                .and_then(|mut from| std::io::copy(&mut from, &mut hash));
+            let is = format!("{:x}", hash.finalize());
+            if read.is_err() || file.file_stem().is_none_or(|name| *name != *is) {
+                found.damaged.push(file);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The attachments that history still refers to and that are not there.
+    fn missing(&self) -> Result<Vec<PathBuf>> {
+        let home = self.path.parent().unwrap();
+        let mut gone = self.read(|db| {
+            let all = db
+                .prepare(
+                    "SELECT j.value FROM timeline_events e, json_tree(e.payload_json) j
+                     WHERE e.codec<>254 AND instr(e.payload_json,'blob_sha256')
+                       AND j.key='blob_sha256' AND j.type='text'
+                     UNION SELECT j.value FROM session_seals s, json_each(s.blob_refs_json) j
+                     WHERE s.purged_at IS NULL AND j.type='text'",
+                )?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(all)
+        })?;
+        gone.retain(|name| name.len() == 64 && name.is_ascii());
+        let path = |name: String| {
+            let blobs = Path::new("blobs").join(&name[..2]);
+            blobs.join(&name[2..4]).join(name)
+        };
+        let gone = gone.into_iter().map(path);
+        Ok(gone.filter(|path| !home.join(path).is_file()).collect())
     }
 
     /// The stored objects that history still refers to, relative to the Space's directory. Purged

@@ -32,6 +32,7 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi
 ulid = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 rusqlite = "0.41.1"
 sei-worker = { path = "../sei-worker" }
 tempfile = "3"

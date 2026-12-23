@@ -407,6 +407,20 @@ fn group_capacity_decisions_by_prerequisite() {
     assert_eq!(s.cards(), []);
     s.set("no", idea, WorkItemChange::Cancel).unwrap();
     assert!(why(s.run(waiting[0], "r3")).contains("plan again"));
+
+    // The person's own draft is a question only when approved work waits for it.
+    let mine = s.add(&WorkItemDraft {
+        draft: true,
+        ..task(&s, "mine")
+    });
+    let asked = || {
+        let card = (s.cards().into_iter()).find(|c| c.card_id == mine.to_string());
+        card.is_some_and(|c| c.needs_you)
+    };
+    assert!(!asked());
+    let later = s.add(&task(&s, "later"));
+    s.set("w3", later, after(mine)).unwrap();
+    assert!(asked());
 }
 
 #[test]
@@ -3116,21 +3130,28 @@ fn project_result_search_requires_grant_and_inherited_scope() {
     let (old, before) = s.at_work(&task(&s, "old"));
     assert!(!s.finds(&before.session, &noted("early")).unwrap().shared);
     s.shares(Some(true), None);
+    assert!(!s.finds(&before.session, &noted("late")).unwrap().shared);
     let (_, reads) = s.at_work(&task(&s, "reads"));
     let secret = WorkItemDraft {
         kind: WorkItemKind::Goal,
         ..task(&s, "secret")
     };
     let secret = s.add(&secret);
-    let off = sharing(false);
-    s.set("off", secret, off).unwrap();
     let hidden = WorkItemDraft {
         goal_id: Some(secret),
         ..task(&s, "hidden")
     };
     let (_, hidden) = s.at_work(&hidden);
+    let first = s.finds(&hidden.session, &noted("first")).unwrap();
+    assert!(first.shared);
+    let off = sharing(false);
+    s.set("off", secret, off).unwrap();
     let (gives, given) = s.at_work(&task(&s, "gives"));
-    assert!(!s.finds(&hidden.session, &noted("inner")).unwrap().shared);
+    let inner = NewFinding {
+        replaces: Some(first.result.clone()),
+        ..noted("inner")
+    };
+    assert!(!s.finds(&hidden.session, &inner).unwrap().shared);
     let shared = s.finds(&given.session, &noted("lock")).unwrap();
     assert!(shared.shared);
     assert_eq!(
@@ -3159,11 +3180,16 @@ fn project_result_search_requires_grant_and_inherited_scope() {
         budget: None,
     };
     s.set("on", old, on(None)).unwrap();
-    assert_eq!(seen(&reads.session).unwrap(), ["lock", "early"]);
+    assert_eq!(seen(&reads.session).unwrap(), ["lock", "late", "early"]);
     // A Task that joins a Goal that is kept back takes its results along.
     s.ran(before, Outcome::Cancelled);
     s.set("join", old, on(Some(secret))).unwrap();
     assert_eq!(seen(&reads.session).unwrap(), ["lock"]);
+    // When the Goal is opened again, what was handed in under it while it was closed stays back,
+    // and so does the version that this took the place of.
+    s.set("open", secret, on(None)).unwrap();
+    assert_eq!(seen(&reads.session).unwrap(), ["lock", "late", "early"]);
+    assert!(why(s.open(&reads.session, &first.result)).contains("no such result"));
 
     // Another project has its own rights, and a Bot names the one it means.
     let other = WorkItemDraft {
@@ -3184,6 +3210,8 @@ fn project_result_search_requires_grant_and_inherited_scope() {
     };
     let place = block_on(s.pool.create_workspace(&StoreCaller::Host, &place)).unwrap();
     let elsewhere = s.run_in(elsewhere, "other", place.workspace_id).unwrap();
+    let both = (Some(true), None);
+    block_on((s.pool).set_sharing(&StoreCaller::Host, s.b, both)).unwrap();
     let to = |turn: &DelegatedSession, project| {
         block_on((s.pool).readable_results(turn.physical_session_id, project))
     };
@@ -3194,6 +3222,10 @@ fn project_result_search_requires_grant_and_inherited_scope() {
     assert!(why(to(&turn, None)).contains("name one project"));
     assert!(why(to(&turn, Some(s.b))).contains("not let you"));
     assert_eq!(to(&turn, Some(s.a)).unwrap(), s.a);
+    // A Bot stays out of a project that it does not work in, whatever that one allows.
+    let both = (None, Some(true));
+    block_on((s.pool).set_sharing(&StoreCaller::Host, s.b, both)).unwrap();
+    assert!(why(to(&turn, Some(s.b))).contains("not let you"));
     assert!(s.finds(&turn, &noted("a Bot has no Task")).is_err());
     s.end(&turn, Outcome::Succeeded);
     assert!(to(&turn, Some(s.a)).is_err(), "the turn is over");
@@ -3337,6 +3369,20 @@ fn revoked_results_disclose_no_metadata_even_with_stale_index() {
     s.shares(None, Some(false));
     assert!(why(s.looks(&reads.session, &index, Some(&last))).contains("not let you"));
     assert!(why(s.open(&reads.session, &given[9].2)).contains("not let you"));
+
+    // What one turn handed in goes with that turn, and what another one did stays.
+    let s = space();
+    let (_, run) = s.at_work(&task(&s, "twice"));
+    s.finds(&run.session, &noted("goes")).unwrap();
+    s.says(&run.session, "it said so here");
+    s.ran(run.clone(), Outcome::Succeeded);
+    let later = s.turn(run.session.session_id, "later", true);
+    s.finds(&later, &noted("stays")).unwrap();
+    s.end(&later, Outcome::Succeeded);
+    s.erase(&run.session);
+    let all = block_on(s.pool.results(s.a)).unwrap();
+    let left = |title: &str| all.iter().any(|r| r.title == title);
+    assert!(left("stays") && !left("goes"));
 }
 
 #[test]
@@ -3431,4 +3477,44 @@ fn failed_task_finding_remains_versioned_evidence() {
     assert!(why(s.open(&reads.session, &v1.result)).contains("no such result"));
     let turn = s.turn(session, "after", true);
     assert!(why(s.finds(&turn, &noted("late"))).contains("closed"));
+}
+
+#[test]
+fn a_program_gets_one_draft_for_one_key_for_good() {
+    let s = space();
+    let new = |key: &str| WorkItemDraft {
+        draft: true,
+        ..task(&s, key)
+    };
+    let submit = |from: &str, new: &WorkItemDraft| block_on(s.pool.submit_work_item(from, new));
+    let made = submit("notes", &new("one")).unwrap();
+    // Long after an ordinary request would be forgotten.
+    let forget = "DELETE FROM rpc_idempotency_receipts WHERE expires_at IS NOT NULL";
+    s.db().execute(forget, []).unwrap();
+    assert_eq!(submit("notes", &new("one")).unwrap(), made);
+    let other = WorkItemDraft {
+        title: "Another".into(),
+        ..new("one")
+    };
+    let refused = submit("notes", &other).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::ConflictIdempotency);
+    let theirs = submit("mail", &new("one")).unwrap();
+    assert_ne!(theirs, made);
+    let is_of = |from: &str, id| block_on(s.pool.submitted(from, id)).unwrap();
+    assert!(is_of("notes", made) && !is_of("notes", theirs));
+
+    // A stop lets nothing new in, and still says what there is.
+    let stop = block_on((s.pool).stop(&StoreCaller::Host, "stop", StopScope::Space)).unwrap();
+    assert!(why(submit("notes", &new("two"))).contains("emergency stop"));
+    assert_eq!(submit("notes", &new("one")).unwrap(), made);
+    let ids: Vec<_> = stop.suspended.iter().map(|s| s.id.clone()).collect();
+    block_on((s.pool).release(&StoreCaller::Host, "go", StopScope::Space, &stop.at, &ids)).unwrap();
+
+    // Another name does not get around the limit.
+    for n in 2..50 {
+        submit(&format!("p{n}"), &new("one")).unwrap();
+    }
+    assert!(why(submit("late", &new("one"))).contains("too many"));
+    s.approve(theirs).unwrap();
+    submit("late", &new("one")).unwrap();
 }

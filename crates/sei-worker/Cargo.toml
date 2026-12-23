@@ -19,6 +19,7 @@ sei-codex-app-server-client = "1.1.0"
 sei-link = { path = "../sei-link" }
 sei-types = { path = "../sei-types" }
 portable-pty = "0.9.0"
+rmcp = { version = "3.9.0", default-features = false, features = ["client", "transport-async-rw"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

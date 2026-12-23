@@ -70,6 +70,9 @@ async fn advance(shared: &Arc<Shared>, session: AgentId) -> Result<(), SeiError>
         if let Some((session, prompt)) = shared.store.dispatch(next.queue_item_id).await? {
             let turn =
                 crate::live::Turn::new(session.session_id, session.physical_session_id, false);
+            if let Some(lent) = shared.loans.of(next.queue_item_id).await {
+                let _ = turn.lent.set(lent);
+            }
             let launch = Launch {
                 session,
                 prompt,
@@ -123,6 +126,15 @@ pub(super) async fn send(
     let session = summary.session_id;
     let a_bot = summary.bot.is_some();
     let harness = summary.provider.clone();
+    let lease = match params["tools"].as_str() {
+        None => None,
+        Some(_) if !a_bot || steer => {
+            return Err(invalid(
+                "an editor's tools are lent for one message to a Bot",
+            ));
+        }
+        Some(lease) => Some(shared.loans.known(shared.caller, lease)?),
+    };
     let mut asked = params.clone();
     asked["background"] = json!(true);
     let ready = continuation(shared, summary, None, &asked).await?;
@@ -144,6 +156,11 @@ pub(super) async fn send(
         turn,
         attended: attended(params) && matches!(shared.caller, Caller::Local(_)),
     };
+    // Held until it is noted, so that the input does not start without them.
+    let mut lent = match lease {
+        Some(_) => Some(shared.loans.items.lock().await),
+        None => None,
+    };
     let entry = (shared.store.enqueue(&input).await).map_err(|e| match e.code {
         ErrorCode::Conflict if turn.is_some() => error(
             ErrorCode::Conflict,
@@ -151,6 +168,10 @@ pub(super) async fn send(
         ),
         _ => explain(e, CANNOT_CONTINUE),
     })?;
+    if let Some((items, lease)) = lent.as_mut().zip(lease) {
+        items.insert(entry.queue_item_id, lease);
+    }
+    drop(lent);
     if !a_bot {
         remember(shared, params, session);
     }

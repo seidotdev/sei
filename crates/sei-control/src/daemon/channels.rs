@@ -46,8 +46,9 @@ struct Running {
 pub(super) struct Channels {
     running: Mutex<HashMap<ConnectorId, Running>>,
     /// Where it listens for what happened now, or why it does not.
-    bound: watch::Sender<Option<Result<SocketAddr, String>>>,
+    pub(super) bound: watch::Sender<Option<Result<SocketAddr, String>>>,
     listener: Mutex<Option<JoinHandle<()>>>,
+    pub(super) tunnel: tunnel::Tunnel,
 }
 
 /// Whether it tells by itself.
@@ -87,11 +88,28 @@ pub(super) async fn start_all(shared: &Arc<Shared>) {
     if let Some(at) = shared.webhooks.filter(|_| !shared.providers.offline()) {
         let task = tokio::spawn(listen(shared.clone(), at));
         *shared.channels.listener.lock().unwrap() = Some(task);
+        if let Some(port) = shared.funnel {
+            tunnel::start(shared, port);
+        }
     }
     match shared.store.channels().await {
         Ok(all) => (all.into_iter().filter(|c| c.on)).for_each(|channel| start(shared, channel)),
         Err(e) => eprintln!("sei: no channel was connected: {}", e.message),
     }
+    if let Err(e) = open(shared).await {
+        eprintln!("sei: no public address was opened: {}", e.message);
+    }
+}
+
+/// Have a public address only while something may tell by it and nobody stopped everything.
+pub(super) async fn open(shared: &Shared) -> Result<(), SeiError> {
+    use sei_store::StopStore;
+    let told = (shared.channels.running.lock().unwrap().values()).any(|c| tells(&c.kind));
+    let stopped =
+        |stop: &sei_types::store::StopView| stop.scope == sei_types::store::StopScope::Space;
+    let open = told && !shared.store.stops().await?.iter().any(stopped);
+    shared.channels.tunnel.set(open);
+    Ok(())
 }
 
 /// Begin with a channel as it is now, once whatever still goes on with it has come to an end.
@@ -132,6 +150,7 @@ pub(super) async fn stop_all(shared: &Shared) {
     if let Some(listener) = shared.channels.listener.lock().unwrap().take() {
         listener.abort();
     }
+    shared.channels.tunnel.end().await;
     let all = std::mem::take(&mut *shared.channels.running.lock().unwrap());
     for running in all.values() {
         running.stop.send_replace(true);
@@ -257,9 +276,15 @@ async fn notice(shared: &Shared, request: Request<Incoming>) -> Result<StatusCod
 /// Say of a channel that tells by itself whether it can be reached, until that is cut off.
 async fn reachable(shared: &Shared, id: ConnectorId) {
     let mut bound = shared.channels.bound.subscribe();
+    let mut public = shared.channels.tunnel.public.subscribe();
     loop {
         let now = bound.borrow_and_update().clone();
+        let public_now = public.borrow_and_update().clone();
         match now {
+            Some(Ok(_)) if shared.funnel.is_some() && public_now.is_none() => {}
+            Some(Ok(_)) if let Some(Err(why)) = public_now => {
+                trouble(shared, id, &format!("no public address: {why}")).await;
+            }
             Some(Ok(_)) => {
                 if let Err(e) = shared.store.channel_is(id, None).await {
                     eprintln!("sei: the state of a channel was not kept: {}", e.message);
@@ -271,7 +296,11 @@ async fn reachable(shared: &Shared, id: ConnectorId) {
             }
             None => {}
         }
-        if bound.changed().await.is_err() {
+        let changed = tokio::select! {
+            changed = bound.changed() => changed,
+            changed = public.changed() => changed,
+        };
+        if changed.is_err() {
             return;
         }
     }
@@ -533,17 +562,21 @@ pub(super) async fn remove(shared: &Arc<Shared>, params: &Value) -> Result<Value
 async fn changed(shared: &Arc<Shared>) -> Result<(), SeiError> {
     let wanted = wanted(shared).await?;
     shared.update(|life| life.channels = wanted);
-    Ok(())
+    open(shared).await
 }
 
 pub(super) async fn list(shared: &Shared) -> Result<Value, SeiError> {
     let mut channels = json!(shared.store.channels().await?);
     let at = shared.channels.bound.borrow().clone();
+    let public = shared.channels.tunnel.public.borrow().clone();
     if let Some(Ok(at)) = at {
+        let at = public
+            .and_then(Result::ok)
+            .unwrap_or_else(|| format!("http://{at}"));
         for channel in channels.as_array_mut().into_iter().flatten() {
             if channel["on"] == true && channel["kind"].as_str().is_some_and(tells) {
                 let id = channel["channel_id"].as_str().unwrap_or_default();
-                channel["address"] = json!(format!("http://{at}/hook/{id}"));
+                channel["address"] = json!(format!("{at}/hook/{id}"));
             }
         }
     }

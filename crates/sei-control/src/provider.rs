@@ -45,6 +45,8 @@ pub struct Config {
     /// Where services tell what happened, apart from everything else. It speaks plain HTTP, so
     /// something in front of it has to have the public address and its certificate.
     pub webhooks: Option<std::net::SocketAddr>,
+    /// Give that a public address with Tailscale Funnel, on this port of it.
+    pub funnel: Option<u16>,
     pub relay: Option<Relay>,
     /// Credentials that only the daemon ever has. Harnesses ask it to make their requests.
     pub credentials: Vec<sei_proxy::Credential>,
@@ -97,6 +99,18 @@ impl Config {
             return Err(invalid(
                 "webhooks: use a private address, and something in front of it that speaks HTTPS",
             ));
+        }
+        if let Some(port) = config.funnel {
+            if config.webhooks.is_none() {
+                return Err(invalid(
+                    "funnel: set webhooks as well; nothing else gets a public address",
+                ));
+            }
+            if ![443, 8443, 10000].contains(&port) {
+                return Err(invalid(
+                    "funnel: Tailscale offers the ports 443, 8443 and 10000",
+                ));
+            }
         }
         for url in (config.relay.iter())
             .flat_map(|r| std::iter::once(&r.endpoint).chain(&r.public_endpoint))

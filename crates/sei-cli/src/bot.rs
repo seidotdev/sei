@@ -405,13 +405,13 @@ async fn send(home: &Path, bot: &Value, message: String) -> Done {
         .iter()
         .filter(|task| !before.iter().any(|b| id(b) == id(task)));
     for task in new {
-        suggestion(bot, task);
+        println!("{}", suggestion(bot, task));
     }
     Ok(())
 }
 
 /// The Tasks this Bot is in charge of that are not closed.
-async fn open_tasks(home: &Path, bot: &Value) -> Result<Vec<Value>, (u8, String)> {
+pub async fn open_tasks(home: &Path, bot: &Value) -> Result<Vec<Value>, (u8, String)> {
     let mut tasks = (call(home, "work_item.board", json!({}), None).await).map_err(fail)?;
     let tasks = tasks.as_array_mut().map(std::mem::take).unwrap_or_default();
     let its = |task: &Value| task["bot_id"] == bot["id"] && text(task, "lifecycle") == "open";
@@ -421,33 +421,33 @@ async fn open_tasks(home: &Path, bot: &Value) -> Result<Vec<Value>, (u8, String)
 async fn proposals(home: &Path, bot: &Value) -> Done {
     let waiting = open_tasks(home, bot).await?;
     for task in waiting.iter().filter(|t| text(t, "plan_status") == "draft") {
-        suggestion(bot, task);
+        println!("{}", suggestion(bot, task));
     }
     Ok(())
 }
 
 /// One Task with where it runs, on what, and how to answer or stop it.
-fn suggestion(bot: &Value, task: &Value) {
+pub fn suggestion(bot: &Value, task: &Value) -> String {
     let id = text(task, "id");
     let waits = text(task, "plan_status") == "draft";
-    println!(
-        "{}  {}\n  project: {}\n  runs on: {}, in a sandbox",
+    let mut said = format!(
+        "{}  {}\n  project: {}\n  runs on: {}, in a sandbox\n",
         if waits { "suggested" } else { "started" },
         line(text(task, "title")),
         text(task, "project_id"),
         next_line(&bot["choice"])
     );
     for (name, key) in [("objective", "objective"), ("done when", "done_when")] {
-        if let Some(said) = task[key].as_str() {
-            println!("  {name}: {}", line(said));
+        if let Some(wanted) = task[key].as_str() {
+            said.push_str(&format!("  {name}: {}\n", line(wanted)));
         }
     }
     let slug = text(bot, "slug");
-    match waits {
-        true => println!(
+    said + &match waits {
+        true => format!(
             "  start it:  sei bot proposals approve {slug} {id}\n  turn down: sei bot proposals withdraw {slug} {id}"
         ),
-        false => println!("  stop it:   sei tasks cancel {id}"),
+        false => format!("  stop it:   sei tasks cancel {id}"),
     }
 }
 

@@ -65,6 +65,17 @@ sei mcp trust <server-name>   # Re-approve after reviewing the diff
 
 ---
 
+## A Card Says That Something Is Wrong With the Storage
+
+`sei daemon status` shows the same as the card in `sei feed`, and `sei daemon db verify` checks what is stored. The card goes away by itself when the cause is gone.
+
+- **The disk is full.** Sei keeps some space free and starts nothing new until there is more. Free some space; nothing that is stored is lost.
+- **Storing takes long, or the log of the database grows.** Mostly another program is busy with the disk, or a program has `sei.db` open and does not let go. Close it.
+- **No automatic backup could be made.** The card says why. Work goes on, but there is no fresh copy.
+- **Sei stopped storing.** It could not tell whether its last write was kept, so it writes nothing more. Restart the daemon: it reads what is there and goes on from that.
+
+---
+
 ## Tracing Costs, Stalls & Offline Replay
 
 - **Inspect execution traces & spend**: Run `sei usage` or inspect the task's timeline to see end-to-end cost, token, cache-hit, and latency attribution (including conflict resolution, review, and background sub-tasks).

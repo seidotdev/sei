@@ -40,6 +40,7 @@ mod checks;
 mod deliveries;
 mod estop;
 mod feed;
+mod lent;
 mod native;
 mod network;
 pub(crate) mod proxy;
@@ -47,6 +48,7 @@ mod purge;
 mod queue;
 mod tasks;
 mod terminal;
+mod tunnel;
 
 /// How long a cold-started daemon waits for its launcher's first connection.
 // The launcher connects within milliseconds of a measured cold start; this covers slow disks.
@@ -197,8 +199,10 @@ struct Shared {
     network: network::Network,
     proxy: proxy::Proxy,
     channels: channels::Channels,
+    loans: Arc<lent::Loans>,
     /// Where services tell what happened.
     webhooks: Option<std::net::SocketAddr>,
+    funnel: Option<u16>,
     /// Why nothing here goes on, if so. It can be read all the same.
     held: Option<Held>,
     /// History copied from other Spaces. Only somebody on this machine reads it.
@@ -292,6 +296,8 @@ fn harmless(method: &str) -> bool {
             | "daemon.start"
             | "daemon.stop"
             | "daemon.drain"
+            | "daemon.db_backup"
+            | "daemon.db_verify"
             | "provider.list"
             | "device.list"
             | "device.revoke"
@@ -688,7 +694,9 @@ pub async fn run(
         network,
         proxy,
         channels: Default::default(),
+        loans: Default::default(),
         webhooks: config.webhooks,
+        funnel: config.funnel,
         held,
         copied: crate::transfer::histories(&home),
     });
@@ -1763,14 +1771,29 @@ async fn run_turn(
             }
             None => None,
         };
-        // Names travel over the link; the values only in the Worker's environment.
+        let lent = host
+            .turn
+            .lent
+            .get()
+            .filter(|lent| lent.over.has_changed().is_ok());
+        let servers = lent.map(|lent| lent.servers.as_slice()).unwrap_or_default();
+        if !servers.is_empty() {
+            let names: Vec<_> = servers.iter().map(|s| s.name.as_str()).collect();
+            told = format!(
+                "Sei: for this one message the user's editor lends you tools ({}). \
+                 `sei_editor_tool` lists and uses them.\n\n{told}",
+                names.join(", ")
+            );
+        }
+        // Names travel over the link; the values only in the Worker's environment, or for a
+        // server that an editor lends, in the Worker's memory.
         let activity = json!({
             "cwd": place.cwd, "prompt": told, "pass_env": place.requested,
             "resume_thread_id": session.resume_thread_id,
             "last_turn_id": session.last_turn_id,
             "returning_to": session.returning_to, "rollover": rollover, "model": session.model,
             "engine": place.choice.provider, "instructions": place.instructions,
-            "delegates": place.project.is_none(),
+            "delegates": place.project.is_none(), "lent": servers,
             "program": place.program, "allow": place.allow,
             "run_marker": session.physical_session_id, "limits": shared.turn_limits,
             "head": { "segment_id": head.head_segment_id, "path_version": head.path_version,
@@ -1861,6 +1884,8 @@ async fn finish_purges(home: &Path, store: &StorePool) -> Result<bool, SeiError>
     done
 }
 
+/// Files that one check reads.
+const SAMPLE: usize = 500;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 async fn back_up(store: &StorePool) {
@@ -2143,6 +2168,9 @@ async fn handle(
             Ok(json!(done))
         }
         "agent.send" => queue::send(shared, params, key).await,
+        "mcp_temporary.attach" => lent::attach(shared, params),
+        "mcp_temporary.renew" => lent::renew(shared, params),
+        "mcp_temporary.detach" => Ok(lent::detach(shared, params)),
         "agent.queue_list" => queue::list(shared, params).await,
         "agent.queue_recall" => queue::recall(shared, params).await,
         "agent.queue_move" => queue::reorder(shared, params).await,
@@ -2252,7 +2280,7 @@ async fn handle(
             Ok(
                 json!({ "launch_generation": shared.generation, "resident": life.resident, "clients": life.clients,
                         "remote": life.remote, "offline": shared.providers.offline(),
-                        "draining": life.phase == Phase::Draining }),
+                        "draining": life.phase == Phase::Draining, "storage": shared.store.problems() }),
             )
         }
         "daemon.start" if current() => {
@@ -2268,6 +2296,29 @@ async fn handle(
             ErrorCode::Conflict,
             "the daemon was restarted; check its status again",
         )),
+        "daemon.db_backup" => {
+            let to = params["path"].as_str().map(std::path::PathBuf::from);
+            let to = to.filter(|path| path.is_absolute()).ok_or_else(|| {
+                error(ErrorCode::InvalidParams, "a backup needs an absolute path")
+            })?;
+            let (store, at) = (shared.store.clone(), to.clone());
+            let made = tokio::task::spawn_blocking(move || store.backup(&at)).await;
+            made.map_err(internal)??;
+            Ok(json!({ "path": to }))
+        }
+        "daemon.db_verify" => {
+            let store = shared.store.clone();
+            let found = tokio::task::spawn_blocking(move || store.examine(SAMPLE)).await;
+            let found = found.map_err(internal)??;
+            let backup = found.backup.map(|(at, sound)| {
+                let age = at.elapsed().unwrap_or_default().as_secs();
+                json!({ "seconds_old": age, "sound": sound })
+            });
+            Ok(
+                json!({ "sound": found.sound, "files": found.files, "looked_at": found.looked_at,
+                "damaged": found.damaged, "backup": backup, "storage": shared.store.problems() }),
+            )
+        }
         "provider.list" => shared.providers.list(false).await,
         "provider.check_updates" => shared.providers.list(true).await,
         "provider.install" => shared.providers.install(name(params)?).await,
@@ -2279,6 +2330,8 @@ async fn handle(
         "estop.release" => estop::release(shared, params, key).await,
         "estop.status" => estop::status(shared).await,
         "work_item.create" => tasks::create(shared, params, key).await,
+        "work_item.submit" => tasks::submit(shared, params, key).await,
+        "work_item.submitted" => tasks::submitted(shared, params).await,
         "work_item.board" => tasks::board(shared, params).await,
         "work_item.goals" => tasks::goals(shared).await,
         "work_item.deliver" => deliveries::deliver(shared, params, key).await,
@@ -2411,6 +2464,12 @@ async fn handle(
                 ));
             };
             Ok(json!(proxy::git::settle(shared, id, arrived).await?))
+        }
+        "project.list" => {
+            let all = shared.store.projects().await?.into_iter();
+            let shown =
+                all.map(|(p, _)| json!({ "project_id": p.project_id, "path": p.root_path }));
+            Ok(shown.collect())
         }
         "project.inspect" => {
             let project = shared.store.project(project_id(params)?).await?;

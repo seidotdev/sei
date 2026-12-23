@@ -62,6 +62,9 @@ struct Activity {
     /// See [`harness::TurnSpec::aside`].
     #[serde(default)]
     aside: bool,
+    /// What the user's editor lends for this turn.
+    #[serde(default)]
+    lent: Vec<crate::lent::Server>,
     prompt: String,
     #[serde(default)]
     resume_thread_id: Option<String>,
@@ -89,6 +92,8 @@ struct Activity {
 pub const LEAVE: &str = "worker.leave";
 /// Its event that asks for the running turn to be cancelled, and reported.
 pub const CANCEL: &str = "turn.cancel";
+/// Its event that the tools lent for a turn, which it names, are taken back.
+pub const TOOLS_END: &str = "tools.end";
 /// How long a turn goes on without a daemon.
 pub const WINDOW: Duration = Duration::from_secs(60);
 
@@ -311,8 +316,12 @@ where
     let kick = steer.clone();
     let known = Arc::<Mutex<Known>>::default();
     let greeting = known.clone();
+    // The last turn whose lent tools are over.
+    let (over, _) = watch::channel(String::new());
+    let ending = over.clone();
     let reading = tokio::spawn(async move {
         let mut reader: Reader = Box::new(reader);
+        let mut given = String::new();
         'linked: loop {
             while let Ok(Some(frame)) = frame::read(&mut reader).await {
                 let sent = match frame {
@@ -322,17 +331,33 @@ where
                         let _ = link_closed.send(true);
                         Ok(())
                     }
+                    Envelope::Event { topic, data, .. } if topic == TOOLS_END => {
+                        ending.send_replace(data.as_str().unwrap_or_default().to_owned());
+                        Ok(())
+                    }
                     // The only other event: guidance may be waiting for the running turn.
                     Envelope::Event { .. } => {
                         kick.notify_one();
                         Ok(())
                     }
-                    frame => up.send(Up::Frame(frame)),
+                    frame => {
+                        if let Envelope::Response {
+                            reply: Reply::Success { result, .. },
+                            ..
+                        } = &frame
+                            && let Some(turn) = result["run_marker"].as_str()
+                        {
+                            given = turn.to_owned();
+                        }
+                        up.send(Up::Frame(frame))
+                    }
                 };
                 if sent.is_err() {
                     break 'linked;
                 }
             }
+            // Nobody can say any more that the editor still lends them.
+            ending.send_replace(given.clone());
             let Some(rejoin) = &rejoin else { break };
             if up.send(Up::Down).is_err() {
                 break;
@@ -372,8 +397,16 @@ where
             match claim(&mut link, &mut runtime, &cancel).await {
                 Ok(Some(activity)) => {
                     served = true;
-                    if let Err(e) =
-                        work(&mut link, &mut runtime, &cancel, &steer, &proxy, activity).await
+                    if let Err(e) = work(
+                        &mut link,
+                        &mut runtime,
+                        &cancel,
+                        &steer,
+                        &over,
+                        &proxy,
+                        activity,
+                    )
+                    .await
                     {
                         break Err(e);
                     }
@@ -456,6 +489,7 @@ async fn work(
     runtime: &mut Option<Runtime>,
     cancel: &watch::Sender<bool>,
     steer: &Arc<Notify>,
+    over: &watch::Sender<String>,
     proxy: &Option<Arc<crate::proxy::Local>>,
     activity: Activity,
 ) -> io::Result<()> {
@@ -475,8 +509,10 @@ async fn work(
         activity
             .pass_env
             .iter()
-            .filter_map(|n| std::env::var(n).ok()),
+            .filter_map(|n| std::env::var(n).ok())
+            .chain(activity.lent.iter().flat_map(|s| s.env.values().cloned())),
     );
+    let lent = crate::lent::Lent::new(activity.lent, activity.run_marker.clone(), redactor.clone());
     let (out, mut outs) = mpsc::channel(64);
     let spec = harness::TurnSpec {
         engine: activity.engine,
@@ -530,6 +566,14 @@ async fn work(
                     .call("worker.handed_over", json!({ "state": state, "native_thread_id": thread }))
                     .await
                     .map(|given| handover(given, answer)),
+                // It can take long, and nothing else waits for it.
+                Out::Diary { tool, params, answer } if tool == crate::lent::TOOL => {
+                    let lent = lent.clone();
+                    tokio::spawn(async move {
+                        let _ = answer.send(lent.call(params).await);
+                    });
+                    Ok(())
+                }
                 // Refused or not, the turn goes on.
                 Out::Diary { tool, params, answer } => {
                     let read = link
@@ -605,7 +649,17 @@ async fn work(
         }
         fenced
     };
-    let (outcome, fenced) = tokio::join!(turn, report_link);
+    let taken_back = async {
+        let mut over = over.subscribe();
+        let _ = over.wait_for(|turn| *turn == activity.run_marker).await;
+        lent.close().await;
+        std::future::pending().await
+    };
+    let (outcome, fenced) = tokio::select! {
+        done = async { tokio::join!(turn, report_link) } => done,
+        never = taken_back => never,
+    };
+    lent.close().await;
     let mut outcome = outcome.unwrap_or_else(|e| TurnOutcome {
         not_sent: Some(NotSent::NotStarted),
         ..TurnOutcome::failed(e.to_string())

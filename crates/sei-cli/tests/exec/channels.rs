@@ -621,3 +621,89 @@ fn webhook_rejects_invalid_hmac_and_filters_irrelevant_payloads_before_waking_mo
     assert_eq!(service.sent()[0], json!({ "body": "Looks good" }));
     assert_eq!((runs(), waits()), (1, false));
 }
+
+#[test]
+fn tailscale_funnel_runs_as_supervised_foreground_child_and_reaps_on_exit() {
+    let (dir, project, service) = ready();
+    let home = dir.path();
+    let config = home.join("space/config.toml");
+    let before = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("funnel = 8443\n{before}")).unwrap();
+    // It keeps what it is told next to itself.
+    let program = home.join("fake-tailscale.py");
+    fs::copy(fake_codex().with_file_name("fake-tailscale.py"), &program).unwrap();
+    let start = || {
+        let mut start = with_keys(home, &["daemon", "start"]);
+        let out = start.env("SEI_TAILSCALE_BIN", &program).output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        Resident(home.to_owned())
+    };
+    let pids = || -> Vec<i64> {
+        let said = fs::read_to_string(home.join("up")).unwrap_or_default();
+        said.split(' ').filter_map(|pid| pid.parse().ok()).collect()
+    };
+    let gone = |all: &[i64]| all.len() == 2 && !all.iter().any(|pid| alive(*pid));
+    let only = || parsed(home, &["channel", "list", "--json"])["channels"][0].clone();
+    let opened = || {
+        let address = only()["address"].as_str().unwrap_or_default().to_owned();
+        address.starts_with("https://m.example.ts.net:8443/hook/con_") && pids().len() == 2
+    };
+    let shut = || {
+        let all = pids();
+        assert!(gone(&all), "{all:?}");
+        fs::remove_file(home.join("up")).unwrap();
+    };
+
+    // Nothing is public before something is there to be told.
+    let up = start();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(pids().is_empty());
+    let add = ["channel", "add", "repo", "--project", &project];
+    done(home, &[&add[..], &["--allow", "ann"]].concat());
+    wait_for("the public address", opened);
+    let told = fs::read_to_string(home.join("told")).unwrap();
+    let here = told.strip_prefix("funnel --https=8443 http://127.0.0.1:");
+    assert!(
+        here.is_some_and(|port| port.parse::<u16>().is_ok()),
+        "{told}"
+    );
+
+    // A stop closes it before it says that all is stopped.
+    done(home, &["estop"]);
+    shut();
+    let stops = parsed(home, &["estop", "--status", "--json"]);
+    let at = stops["stops"][0]["at"].as_str().unwrap();
+    done(home, &["estop", "--release", "--at", at]);
+    wait_for("the public address", opened);
+
+    // The daemon leaves in order, and then without a word.
+    drop(up);
+    shut();
+    let up = start();
+    wait_for("the public address", opened);
+    signal(daemon_pid(home), nix::sys::signal::Signal::SIGKILL);
+    let all = pids();
+    wait_for("the tunnel to end", || gone(&all));
+    shut();
+    std::mem::forget(up);
+
+    // What the user has on that port stays theirs.
+    let taken = json!({ "TCP": { "8443": { "HTTPS": true } } });
+    fs::write(home.join("taken"), taken.to_string()).unwrap();
+    let up = start();
+    wait_for("the reason", || {
+        let said = only()["error"].as_str().unwrap_or_default().to_owned();
+        said.contains("something else uses port 8443")
+    });
+    assert!(pids().is_empty() && !opened());
+    fs::remove_file(home.join("taken")).unwrap();
+    drop(up);
+    let up = start();
+    wait_for("the public address", opened);
+    let id = only()["channel_id"].as_str().unwrap().to_owned();
+    done(home, &["channel", "remove", &id]);
+    let all = pids();
+    wait_for("the tunnel to end", || gone(&all));
+    drop(up);
+    drop(service);
+}

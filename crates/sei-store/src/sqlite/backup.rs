@@ -57,6 +57,13 @@ impl StorePool {
     /// Make a copy if the newest one is older than `every` and something was written since.
     /// A purge waits for this, so that no copy from before it can appear after it.
     pub fn back_up_if_due(&self, every: Duration) -> Result<bool> {
+        let made = self.back_up(every);
+        let why = made.as_ref().err().map(ToString::to_string);
+        *self.writer.maintenance.no_backup.lock().unwrap() = why;
+        made
+    }
+
+    fn back_up(&self, every: Duration) -> Result<bool> {
         let _serial = self.purge_lock.lock().unwrap();
         let home = self.path.parent().unwrap();
         let there = match purge::record_dir(home, AUTO, false)? {
@@ -105,6 +112,18 @@ impl StorePool {
             File::open(dir)?.sync_all()?;
         }
         Ok(())
+    }
+
+    /// When the newest automatic copy was made, and whether it is whole.
+    pub(super) fn newest(&self) -> Result<Option<(SystemTime, bool)>> {
+        let _serial = self.purge_lock.lock().unwrap();
+        let Some(dir) = purge::record_dir(self.path.parent().unwrap(), AUTO, false)? else {
+            return Ok(None);
+        };
+        let Some((_, path)) = list(&dir)?.pop() else {
+            return Ok(None);
+        };
+        Ok(Some((fs::metadata(&path)?.modified()?, covers(&path, 0))))
     }
 
     /// When something was last written to the database.

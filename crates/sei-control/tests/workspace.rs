@@ -1424,6 +1424,53 @@ async fn approved_worktree_paths_are_shared_or_copied_and_previews_stay_on_loopb
 }
 
 #[tokio::test]
+async fn worktree_include_blocks_copy_on_untrusted_repo_and_cleans_on_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = space();
+    let files = [
+        (
+            "sei.json",
+            r#"{"worktree": {"copyInclude": [".worktreeinclude"]}}"#,
+        ),
+        (".gitignore", "local/\n.env\n"),
+        (".worktreeinclude", "local/keys\n.env\n"),
+    ];
+    let root = repo(&s.dir, "app", &files);
+    fs::create_dir_all(root.join("local/keys")).unwrap();
+    fs::write(root.join("local/keys/a"), "synthetic").unwrap();
+    fs::write(root.join("local/keys/b"), "synthetic").unwrap();
+    fs::set_permissions(root.join("local/keys/b"), fs::Permissions::from_mode(0o000)).unwrap();
+    fs::write(root.join(".env"), "A=1").unwrap();
+    let project = s.project(&root, "app").await;
+    let open = async |key: &str| {
+        let (kind, host) = (CheckoutKind::Worktree, &StoreCaller::Host);
+        let made =
+            (s.workspaces).create(host, project, None, kind, false, None, vec![], key.into());
+        made.await.unwrap()
+    };
+    let has = |at: &str, name: &str| PathBuf::from(at).join(name).exists();
+    let first = open("k1").await;
+    assert!(first.paths.is_empty());
+    for name in ["local", ".env"] {
+        assert!(!has(&first.workspace.root_path, name), "{name}");
+    }
+
+    let HookState::NeedsApproval { config_sha256 } = first.hooks else {
+        panic!()
+    };
+    let id = first.workspace.workspace_id;
+    s.workspaces.approve_hooks(id, config_sha256).await.unwrap();
+    let second = open("k2").await;
+    let did: Vec<_> = (second.paths.iter())
+        .map(|linked| (linked.path.as_str(), linked.action))
+        .collect();
+    assert_eq!(did, [("local/keys", "skipped"), (".env", "copied")]);
+    assert!(second.paths[0].reason.is_some());
+    let at = &second.workspace.root_path;
+    assert!(!has(at, "local") && has(at, ".env"));
+}
+
+#[tokio::test]
 async fn checkpoint_refs_follow_the_data_contract_and_diff_reads_without_recording() {
     let s = space();
     let root = repo(&s.dir, "app", &[("a.txt", "1\n2\n")]);

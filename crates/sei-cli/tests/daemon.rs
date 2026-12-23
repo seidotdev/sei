@@ -341,3 +341,34 @@ fn a_space_from_a_newer_version_is_refused_with_a_reason_and_left_alone() {
     }
     assert_eq!([&path, &log].map(|f| fs::read(f).unwrap()), kept);
 }
+
+#[test]
+fn the_database_can_be_copied_and_checked_while_the_daemon_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("space");
+    let run = |args: &[&str]| sei(None, &home, args);
+    let said = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(run(&["daemon", "start"]).status.success());
+    let copy = dir.path().join("copy.db");
+    let backup = ["daemon", "db", "backup", copy.to_str().unwrap()];
+    let made = run(&backup);
+    assert!(made.status.success(), "{made:?}");
+    assert_eq!(copy.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    // Never in the place of another one.
+    assert!(!run(&backup).status.success());
+
+    let whole = run(&["daemon", "db", "verify"]);
+    assert!(whole.status.success(), "{whole:?}");
+    assert!(said(&whole).contains("database: whole") && said(&whole).contains("none yet"));
+    for part in ["backups", "backups/auto"] {
+        fs::create_dir(home.join(part)).unwrap();
+        fs::set_permissions(home.join(part), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(home.join("backups/auto/1.db"), "no database").unwrap();
+    let broken = run(&["daemon", "db", "verify"]);
+    assert_eq!(broken.status.code(), Some(1), "{broken:?}");
+    assert!(said(&broken).contains("backup: DAMAGED"), "{broken:?}");
+    assert!(said(&run(&["daemon", "status"])).contains("\"storage\":[]"));
+    assert!(run(&["daemon", "stop"]).status.success());
+    wait_exit(&home);
+}

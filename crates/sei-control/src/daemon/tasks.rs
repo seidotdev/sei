@@ -44,6 +44,15 @@ pub(super) async fn create(
     params: &Value,
     key: Option<String>,
 ) -> Result<Value, SeiError> {
+    make(shared, params, key, None).await
+}
+
+async fn make(
+    shared: &Shared,
+    params: &Value,
+    key: Option<String>,
+    from: Option<&str>,
+) -> Result<Value, SeiError> {
     let key = key.ok_or_else(|| invalid("work_item.create needs an idempotency key"))?;
     let kind = match params["kind"].as_str() {
         None | Some("task" | "check") => WorkItemKind::Task,
@@ -83,8 +92,53 @@ pub(super) async fn create(
         notify: params["notify"] == true,
         check,
     };
-    let id = (shared.store.create_work_item(&StoreCaller::Host, &draft)).await?;
+    let id = match from {
+        Some(program) => shared.store.submit_work_item(program, &draft).await?,
+        None => (shared.store.create_work_item(&StoreCaller::Host, &draft)).await?,
+    };
     Ok(json!({ "work_item_id": id }))
+}
+
+fn program(params: &Value) -> Result<&str, SeiError> {
+    (params["program"].as_str()).ok_or_else(|| invalid("the program that asks needs a name"))
+}
+
+/// Another program on this machine asks for a Task. It gets a draft and never more, whatever else
+/// it sends, and a person decides about it.
+pub(super) async fn submit(
+    shared: &Shared,
+    params: &Value,
+    key: Option<String>,
+) -> Result<Value, SeiError> {
+    let of = |name: &str| params[name].clone();
+    let asked = json!({ "project_id": of("project_id"), "title": of("title"),
+        "objective": of("objective"), "done_when": of("done_when"), "draft": true });
+    make(shared, &asked, key, Some(program(params)?)).await
+}
+
+/// How far a Task is that the same program submitted. Not what was said or done in it.
+pub(super) async fn submitted(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let id = item(params, "work_item_id")?.ok_or_else(|| invalid("a full Task ID is required"))?;
+    if !shared.store.submitted(program(params)?, id).await? {
+        return Err(invalid("you submitted no such Task"));
+    }
+    let found = shared.store.work_items(Some(id)).await?;
+    let task = found
+        .first()
+        .ok_or_else(|| invalid("there is no such Task"))?;
+    let run = task.runs.first();
+    let state = match (task.lifecycle.as_str(), task.plan_status.as_str()) {
+        ("completed", _) => "completed",
+        ("open", "draft") => "waits for the user's approval",
+        ("open", "ready") => match run.map(|run| run.outcome.as_deref()) {
+            None => "approved",
+            Some(None) => "running",
+            Some(Some("completed")) => "waits for the user to accept it",
+            Some(Some(_)) => "did not succeed; the user decides what is next",
+        },
+        _ => "turned down or cancelled",
+    };
+    Ok(json!({ "work_item_id": id, "state": state }))
 }
 
 /// Decide about a Task or a Goal. Whoever waited for that is looked at again at once.

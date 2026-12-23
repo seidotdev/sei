@@ -1,7 +1,7 @@
 //! Tasks, and the runs that carry them out one at a time in the Task's own Session.
 use super::{
     Result, StoreError, StorePool, bots, branch, budget, deliveries, dispatch, duties, effects,
-    feed, graph, handoff, patrols,
+    estop, feed, graph, handoff, patrols,
     project::{NOW, new_id},
     schedule, seal, session, steps,
 };
@@ -23,6 +23,73 @@ use std::num::NonZeroU64;
 const CREATE: &str = "work_item.create";
 const RUN: &str = "work_item.run_again";
 const RETRY: &str = "run.retry";
+const SUBMIT: &str = "work_item.submit";
+/// How many Tasks from other programs may wait for an answer at once, whatever they call themselves.
+const WAITING: i64 = 50;
+/// What stands before the name of the program that submitted a Task `w`.
+const TOOL: &str = "mcp:";
+pub(super) const SUBMITTED: &str = "w.event_match_key LIKE 'mcp:%'";
+
+/// A draft that another program on this machine asks for. What it was told once holds for good, so
+/// it can always ask again: it never makes a second Task.
+fn submit(tx: &Transaction<'_>, from: &str, new: &WorkItemDraft) -> Result<WorkItemId> {
+    let long = |text: &Option<String>| text.as_ref().is_some_and(|text| text.len() > bots::TEXT);
+    let (from, key) = (from.trim(), new.idempotency_key.trim());
+    if !(1..=200).contains(&from.len()) || !(1..=200).contains(&key.len()) {
+        return Err(StoreError::CannotRun(
+            "a program that submits a Task has a name, and a key for each request, of 200 bytes at most",
+        ));
+    }
+    if new.title.len() > bots::TITLE || long(&new.objective) || long(&new.done_when) {
+        return Err(StoreError::CannotRun(
+            "a title has 300 bytes at most, and the objective and done_when 32 KB each",
+        ));
+    }
+    let from = format!("{TOOL}{from}");
+    let asked = json!([new.project_id, new.title, new.objective, new.done_when]);
+    let digest = canonical_content_sha256(&asked)?;
+    let before: Option<(String, String)> = tx
+        .query_row(
+            "SELECT payload_sha256,response_json FROM rpc_idempotency_receipts
+             WHERE kind='task_submit' AND caller_key=? AND idempotency_key=?",
+            (&from, key),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((same, made)) = before {
+        return match same == digest {
+            true => Ok(serde_json::from_str(&made)?),
+            false => Err(StoreError::KeyConflict),
+        };
+    }
+    estop::refuse_new(tx, None)?;
+    let waiting: i64 = tx.query_row(
+        &format!("SELECT count(*) FROM work_items w WHERE {SUBMITTED} AND plan_status='draft' AND lifecycle='open'"),
+        [],
+        |r| r.get(0),
+    )?;
+    if waiting >= WAITING {
+        return Err(StoreError::CannotRun(
+            "too many Tasks from other programs wait for the user's answer already",
+        ));
+    }
+    // Two programs may use the same key.
+    let new = &WorkItemDraft {
+        idempotency_key: format!("{from}:{key}"),
+        ..new.clone()
+    };
+    let id = create(tx, &StoreCaller::Host, new)?;
+    tx.execute(
+        "UPDATE work_items SET event_match_key=? WHERE id=?",
+        (&from, id.to_string()),
+    )?;
+    tx.execute(
+        "INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json)
+         VALUES('task_submit',?,?,?,?,'completed',?)",
+        (&from, key, SUBMIT, &digest, serde_json::to_string(&id)?),
+    )?;
+    Ok(id)
+}
 
 fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &WorkItemDraft) -> Result<WorkItemId> {
     let caller = session::caller_key(tx, caller)?;
@@ -767,6 +834,28 @@ impl TaskStore for StorePool {
     ) -> StoreResult<WorkItemId> {
         let (caller, draft) = (caller.clone(), draft.clone());
         self.queued(move |tx| create(tx, &caller, &draft)).await
+    }
+
+    async fn submit_work_item(&self, from: &str, draft: &WorkItemDraft) -> StoreResult<WorkItemId> {
+        let (from, draft) = (from.to_owned(), draft.clone());
+        self.queued(move |tx| submit(tx, &from, &draft)).await
+    }
+
+    async fn submitted(&self, from: &str, id: WorkItemId) -> StoreResult<bool> {
+        let (pool, from) = (self.clone(), format!("{TOOL}{}", from.trim()));
+        let made = serde_json::to_string(&id).map_err(StoreError::from)?;
+        blocking::unblock(move || {
+            pool.read(|db| {
+                Ok(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM rpc_idempotency_receipts
+                     WHERE kind='task_submit' AND caller_key=? AND response_json=?)",
+                    (from, made),
+                    |r| r.get(0),
+                )?)
+            })
+        })
+        .await
+        .map_err(Into::into)
     }
 
     async fn work_items(&self, only: Option<WorkItemId>) -> StoreResult<Vec<WorkItemView>> {

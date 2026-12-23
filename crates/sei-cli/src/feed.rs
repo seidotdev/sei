@@ -128,7 +128,15 @@ fn show(found: &Value) {
             println!("    {}: {}", text(side, "title"), text(side, "demand"));
         }
         if card["kind"] == "proposal" {
+            // The name is what the program says of itself.
+            if let Some(program) = details["program"].as_str() {
+                println!("    asked for by the program {:?}", line(program));
+            }
             quote(details["objective"].as_str().unwrap_or_default());
+            if let Some(done) = details["done_when"].as_str() {
+                println!("    It is done when:");
+                quote(done);
+            }
         }
         if let Some(why) = details["reason"].as_str() {
             println!("    {}", line(why));

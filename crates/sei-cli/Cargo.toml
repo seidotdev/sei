@@ -12,8 +12,10 @@ name = "sei"
 path = "src/main.rs"
 
 [dependencies]
+agent-client-protocol = { version = "5.9.0", features = ["stdio"] }
 clap = { version = "4", features = ["derive"] }
 nix = { version = "0.31", features = ["hostname", "process", "term"] }
+rmcp = { version = "3.9.0", default-features = false, features = ["server"] }
 qrcode = { version = "0.14", default-features = false }
 rustix = { version = "1", features = ["termios"] }
 sei-control = { path = "../sei-control" }

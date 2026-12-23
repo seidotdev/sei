@@ -12,6 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Everybody waits for a write that takes this long. With 750 MB of history and a backup under way,
+/// the longest one measured took less than half a second.
+const SLOW: Duration = Duration::from_secs(2);
+const LATELY: Duration = Duration::from_secs(60 * 60);
+
 type Job = Box<dyn FnOnce(&mut Connection, &Health) + Send>;
 
 pub(super) struct Health {
@@ -19,6 +24,8 @@ pub(super) struct Health {
     active_since: Mutex<Option<Instant>>,
     failures: AtomicUsize,
     hard_limit: Duration,
+    /// The last write that took long, and when it ended.
+    slow: Mutex<Option<(Instant, Duration)>>,
 }
 
 impl Health {
@@ -36,6 +43,18 @@ impl Health {
         } else {
             Ok(())
         }
+    }
+    fn ended(&self) {
+        let began = self.active_since.lock().unwrap().take();
+        if let Some(took) = began.map(|t| t.elapsed()).filter(|took| *took >= SLOW) {
+            *self.slow.lock().unwrap() = Some((Instant::now(), took));
+        }
+    }
+    /// How long a write took lately, if that was too long.
+    pub fn slow(&self) -> Option<Duration> {
+        let slow = *self.slow.lock().unwrap();
+        slow.filter(|(at, _)| at.elapsed() < LATELY)
+            .map(|(_, took)| took)
     }
     fn poison(&self) -> StoreError {
         self.poisoned.store(true, Ordering::Release);
@@ -124,6 +143,7 @@ impl Writer {
             active_since: Mutex::new(None),
             failures: AtomicUsize::new(0),
             hard_limit,
+            slow: Mutex::new(None),
         });
         let writer_health = health.clone();
         let writer = thread::Builder::new()
@@ -148,7 +168,7 @@ impl Writer {
                                 }
                                 Ok(next)
                             });
-                        *writer_health.active_since.lock().unwrap() = None;
+                        writer_health.ended();
                         let mut delay = interval;
                         if let Ok(next) = result {
                             cursor = next;
@@ -166,7 +186,7 @@ impl Writer {
                         Ok(job) => {
                             *writer_health.active_since.lock().unwrap() = Some(Instant::now());
                             job(&mut db, &writer_health);
-                            *writer_health.active_since.lock().unwrap() = None;
+                            writer_health.ended();
                             idle = false;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => idle = true,

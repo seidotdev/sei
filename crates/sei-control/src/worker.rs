@@ -14,7 +14,7 @@ use sei_types::{
     store::{DelegatedSession, ExpectedHead, NewEvent, TurnSettlement},
 };
 use sei_worker::{
-    link::{CANCEL, LEAVE},
+    link::{CANCEL, LEAVE, TOOLS_END},
     session::Hold,
 };
 use serde_json::{Value, json};
@@ -155,13 +155,29 @@ pub(crate) async fn left(leaving: &mut watch::Receiver<bool>) {
     }
 }
 
+/// Resolves once an editor takes back what it lent.
+async fn taken_back(lent: &mut Option<watch::Receiver<()>>) {
+    match lent {
+        Some(over) => while over.changed().await.is_ok() {},
+        None => std::future::pending().await,
+    }
+}
+
 /// Tell the Worker something it does not answer.
 async fn tell(writer: &mut (impl AsyncWrite + Unpin), topic: &str) -> io::Result<()> {
+    tell_of(writer, topic, Value::Null).await
+}
+
+async fn tell_of(
+    writer: &mut (impl AsyncWrite + Unpin),
+    topic: &str,
+    data: Value,
+) -> io::Result<()> {
     let event = Envelope::Event {
         sub_id: String::new(),
         topic: topic.into(),
         position: Position::Live { ephemeral: Flag },
-        data: Value::Null,
+        data,
     };
     frame::write(writer, &event).await
 }
@@ -217,6 +233,7 @@ impl Link {
         let mut cancel = turn.cancel.subscribe();
         let mut leaving = host.leaving.clone();
         let mut cancelled = false;
+        let mut lent = turn.lent.get().map(|lent| lent.over.clone());
         loop {
             // Between two requests, so none is ever cut in half. One that waits here unread is
             // sent again to the next daemon.
@@ -225,6 +242,12 @@ impl Link {
                 () = async { drop(cancel.wait_for(|c| *c).await) }, if !cancelled => {
                     cancelled = true;
                     tell(&mut self.writer, CANCEL).await?;
+                    continue;
+                }
+                () = taken_back(&mut lent), if *given => {
+                    lent = None;
+                    let turn = json!(host.session.physical_session_id);
+                    tell_of(&mut self.writer, TOOLS_END, turn).await?;
                     continue;
                 }
                 () = left(&mut leaving), if *given => return Ok(Ended::Parked),

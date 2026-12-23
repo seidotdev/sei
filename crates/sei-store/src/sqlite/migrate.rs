@@ -8,7 +8,7 @@ use std::{
 
 pub(super) const INITIAL: &str = include_str!("../../migrations/0001_initial.sql");
 const APPLICATION: i64 = 0x53454931;
-const DATABASE_VERSION: i64 = 15;
+const DATABASE_VERSION: i64 = 16;
 /// Free space that a write leaves alone.
 pub(super) const RESERVE: u64 = 128 * 1024 * 1024;
 const RUN_ENGINE: &str = include_str!("../../migrations/0002_run_engine.sql");
@@ -280,6 +280,7 @@ fn install_schema(db: &mut Connection, version: i64) -> Result<()> {
         tx.execute_batch(include_str!("../../migrations/0013_cards.sql"))?;
     }
     tx.execute_batch(include_str!("../../migrations/0014_takeover.sql"))?;
+    tx.execute_batch(include_str!("../../migrations/0015_observed.sql"))?;
     if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err(StoreError::ForeignDatabase);
     }

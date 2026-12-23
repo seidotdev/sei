@@ -1,9 +1,11 @@
 //! The `sei` command.
+mod acp;
 mod aside;
 mod bot;
 mod channel;
 mod estop;
 mod feed;
+mod mcp;
 mod purge;
 mod remote;
 mod request;
@@ -77,6 +79,19 @@ enum Command_ {
     Bot {
         #[command(subcommand)]
         action: bot::Bot,
+    },
+    /// Let an editor talk to a Bot, over the Agent Client Protocol on stdin and stdout.
+    ///
+    /// Your editor starts this. What it lends the Bot, such as its MCP servers, the Bot has for
+    /// one message at a time.
+    Acp {
+        #[arg(long, value_name = "BOT", default_value = "@sei")]
+        agent: String,
+    },
+    /// Let other programs on this machine submit Tasks, over the Model Context Protocol.
+    Mcp {
+        #[command(subcommand)]
+        action: mcp::Mcp,
     },
     /// Take in messages from Telegram and Slack, and answer them.
     Channel {
@@ -749,8 +764,13 @@ enum Daemon {
         #[arg(long, default_value_t = 0, value_name = "SECONDS")]
         wait: u64,
     },
-    /// Report whether the service runs.
+    /// Report whether the service runs, and whether it can store what happens.
     Status,
+    /// Copy the database, or check what is stored.
+    Db {
+        #[command(subcommand)]
+        action: Db,
+    },
     /// Run the service in this process (used when Sei starts it on demand).
     #[command(hide = true)]
     Run {
@@ -762,6 +782,22 @@ enum Daemon {
         /// Take over from the daemon of this launch.
         #[arg(long, value_name = "GENERATION")]
         replaces: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum Db {
+    /// Write a copy of the database as it is now to a new file. Work goes on meanwhile.
+    ///
+    /// Attachments and archived history are not in it: keep a copy of the Space's `blobs`
+    /// directory with it, or use `sei space export`, which has everything in one encrypted file.
+    Backup { path: PathBuf },
+    /// Check that the database, some of the stored files and the newest automatic backup are whole.
+    ///
+    /// Exits 1 if something is not. That all is whole does not show that nothing is missing.
+    Verify {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -945,6 +981,8 @@ fn main() -> ExitCode {
                 return request::run(&home, request).await;
             }
             Command_::Bot { action } => return bot::run(&home, action).await,
+            Command_::Acp { agent } => return acp::serve(&home, &agent).await,
+            Command_::Mcp { action } => return mcp::run(home, action).await,
             Command_::Channel { action } => return channel::run(&home, action).await,
             Command_::Estop(asked) => return estop::run(&home, asked).await,
             Command_::Feed { action } => return feed::run(&home, action).await,
@@ -1012,6 +1050,7 @@ fn main() -> ExitCode {
             Daemon::Stop => stop(&home).await.map_err(fail),
             Daemon::Upgrade { wait } => upgrade(&home, wait).await,
             Daemon::Status => status(&home).await.map_err(fail),
+            Daemon::Db { action } => database(&home, action).await,
         }
     });
     finish(result)
@@ -2165,7 +2204,52 @@ async fn status(home: &Path) -> Result<(), LinkError> {
     };
     let status = connection.call("daemon.status", json!({})).await?;
     println!("Sei daemon running: {status}");
+    for problem in status["storage"].as_array().into_iter().flatten() {
+        println!("! {}", line(problem["text"].as_str().unwrap_or_default()));
+    }
     Ok(())
+}
+
+async fn database(home: &Path, action: Db) -> Result<(), (u8, String)> {
+    let json = match action {
+        Db::Backup { path } => {
+            let path = std::path::absolute(&path).map_err(|e| (2, e.to_string()))?;
+            let made = call(home, "daemon.db_backup", json!({ "path": path }), None).await;
+            made.map_err(fail)?;
+            println!("{}", path.display());
+            return Ok(());
+        }
+        Db::Verify { json } => json,
+    };
+    let found = (call(home, "daemon.db_verify", json!({}), None).await).map_err(fail)?;
+    let damaged = found["damaged"].as_array().map_or(0, Vec::len);
+    let whole = |sound: bool| if sound { "whole" } else { "DAMAGED" };
+    let sound = found["sound"] == true;
+    let backup = &found["backup"];
+    if json {
+        println!("{found}");
+    } else {
+        println!("database: {}", whole(sound));
+        println!(
+            "stored files: {} of {} checked, {damaged} missing or damaged",
+            found["looked_at"], found["files"]
+        );
+        for file in found["damaged"].as_array().into_iter().flatten() {
+            println!("  {}", line(file.as_str().unwrap_or_default()));
+        }
+        match backup["seconds_old"].as_u64() {
+            Some(age) => println!(
+                "newest automatic backup: {}, holds the state of {} minutes ago",
+                whole(backup["sound"] == true),
+                age / 60
+            ),
+            None => println!("newest automatic backup: none yet"),
+        }
+    }
+    match sound && damaged == 0 && backup["sound"] != false {
+        true => Ok(()),
+        false => Err((1, "something that is stored is damaged; keep a copy of the Space's directory before you do anything else".into())),
+    }
 }
 
 /// Each harness is reported by itself, and one that fails does not stop the next.

@@ -45,6 +45,14 @@ pub(crate) fn text(data: Value) -> Frame {
     }
 }
 
+/// Tool servers that an editor lends for one turn.
+#[derive(Clone)]
+pub(crate) struct Lent {
+    pub servers: Vec<sei_worker::lent::Server>,
+    /// Closes when they are taken back.
+    pub over: watch::Receiver<()>,
+}
+
 pub(crate) struct Turn {
     pub session: AgentId,
     /// The first turn of the request it belongs to, which that request's key stands for.
@@ -64,6 +72,8 @@ pub(crate) struct Turn {
     pub hold: watch::Sender<bool>,
     /// All that the Worker started was seen to stand still.
     pub frozen: std::sync::atomic::AtomicBool,
+    /// What the user's editor lends for this turn.
+    pub lent: std::sync::OnceLock<Lent>,
     /// Told when guidance was queued for this turn.
     pub steer: Notify,
     /// The turn's result once it is settled.
@@ -85,6 +95,7 @@ impl Turn {
             cancel: watch::channel(false).0,
             hold: watch::channel(false).0,
             frozen: Default::default(),
+            lent: Default::default(),
             steer: Notify::new(),
             done: watch::channel(None).0,
         })

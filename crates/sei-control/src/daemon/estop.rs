@@ -56,6 +56,7 @@ pub(super) async fn enforce(shared: &Shared) -> Result<HashSet<AgentId>, SeiErro
     }
     let picked = |surface: &_| of(surface).is_some_and(|session| screens.contains(&session));
     shared.workspaces.terminals.stop(picked).await;
+    channels::open(shared).await?;
     Ok(left)
 }
 
@@ -96,6 +97,7 @@ pub(super) async fn trigger(
                 (left.iter().filter_map(|session| live.get(session)))
                     .any(|turn| !turn.frozen.load(Ordering::Relaxed))
             };
+            let moving = moving || shared.channels.tunnel.is_open();
             if !moving || tokio::time::Instant::now() >= until {
                 return Ok::<_, SeiError>(());
             }

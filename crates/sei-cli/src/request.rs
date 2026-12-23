@@ -283,10 +283,8 @@ pub async fn follow(
                 return Ok(());
             }
             Err(LinkError::Refused(e)) if e.code == sei_types::error::ErrorCode::ResyncRequired => {
-                // History already shown is skipped by event ID; open blocks restart clean.
                 cursor = None;
-                printer.view.reset();
-                printer.shown.clear();
+                printer.restart();
             }
             Err(e) => return Err(crate::fail(e)),
         }
@@ -297,11 +295,12 @@ pub async fn follow(
 /// Renders events once each and joins live text by offset, so a replayed or resumed view
 /// never prints anything twice.
 #[derive(Default)]
-struct Printer {
+pub struct Printer {
     view: LiveView,
     shown: HashMap<String, String>,
     printed: HashSet<String>,
-    gap: bool,
+    /// Live text is missing.
+    pub gap: bool,
     positions: bool,
 }
 
@@ -312,7 +311,13 @@ impl Printer {
         }
     }
 
-    fn show(&mut self, topic: &str, data: &Value, out: &mut impl Write) {
+    /// The history comes anew: what was shown of it is skipped, and open blocks start clean.
+    pub fn restart(&mut self) {
+        self.view.reset();
+        self.shown.clear();
+    }
+
+    pub fn show(&mut self, topic: &str, data: &Value, out: &mut impl Write) {
         match topic {
             "agent.delta" => self.delta(data, out),
             "agent.event" => self.event(&data["event"], out),

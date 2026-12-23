@@ -19,6 +19,22 @@ pub struct WalStatus {
     pub oldest_reader: Option<Duration>,
 }
 
+/// The database asks SQLite to keep at most 128 MB of it. It is larger while a backup reads.
+const LOG: u64 = 512 * 1024 * 1024;
+
+/// Something is wrong with the Space's storage.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Problem {
+    pub kind: &'static str,
+    pub text: String,
+}
+
+impl Problem {
+    pub fn new(kind: &'static str, text: String) -> Self {
+        Self { kind, text }
+    }
+}
+
 /// Leave unresolved operations and permanent receipts available for reconciliation.
 pub(super) fn prune_expired_receipts(
     tx: &rusqlite::Transaction<'_>,
@@ -57,6 +73,8 @@ pub(super) struct Maintenance {
     pending: AtomicU64,
     next_reader: AtomicU64,
     readers: Mutex<BTreeMap<u64, Instant>>,
+    /// Why the last automatic backup was not made.
+    pub no_backup: Mutex<Option<String>>,
 }
 
 pub(super) struct ReadGuard<'a>(&'a Maintenance, u64);
@@ -74,6 +92,7 @@ impl Maintenance {
             pending: 0.into(),
             next_reader: 0.into(),
             readers: Default::default(),
+            no_backup: Default::default(),
         }
     }
     pub fn reading(&self) -> ReadGuard<'_> {
@@ -101,12 +120,51 @@ impl Maintenance {
         })
     }
     pub fn check_space(&self) -> Result<()> {
-        let status = self.status()?;
-        if status.free_bytes < self.reserve.max(status.wal_bytes) {
+        if self.full(&self.status()?) {
             return Err(StoreError::DiskPressure);
         }
         Ok(())
     }
+    fn full(&self, status: &WalStatus) -> bool {
+        status.free_bytes < self.reserve.max(status.wal_bytes)
+    }
+
+    /// What somebody has to know about, each with what to do about it.
+    pub fn problems(&self) -> Vec<Problem> {
+        let status = match self.status() {
+            Ok(status) => status,
+            Err(e) => {
+                return vec![Problem::new(
+                    "files",
+                    format!("Sei cannot look at its files: {e}"),
+                )];
+            }
+        };
+        let mut problems = Vec::new();
+        let mb = |bytes: u64| bytes >> 20;
+        if self.full(&status) {
+            let free = mb(status.free_bytes);
+            problems.push(Problem::new("space", format!(
+                "The disk is full: {free} MB are free. Nothing new is stored until there is more room. \
+                 Free some; Sei then goes on by itself."
+            )));
+        }
+        if status.wal_bytes > LOG {
+            let log = mb(status.wal_bytes);
+            problems.push(Problem::new("log", format!(
+                "The log of the database has grown to {log} MB, because something keeps reading an old \
+                 state of it. If another program has `sei.db` open, close it."
+            )));
+        }
+        if let Some(why) = &*self.no_backup.lock().unwrap() {
+            problems.push(Problem::new(
+                "backup",
+                format!("No automatic backup is made: {why}."),
+            ));
+        }
+        problems
+    }
+
     /// Whether the database can be rewritten: once beside it, once through its WAL.
     pub fn check_rewrite(&self) -> Result<()> {
         let size = fs::metadata(&self.path)?.len();
@@ -141,7 +199,8 @@ impl Maintenance {
         let db =
             Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         migrate::configure(&db, true)?;
-        db.busy_timeout(Duration::ZERO)?;
+        // Most readers are done in a moment.
+        db.busy_timeout(Duration::from_secs(1))?;
         match db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
             Ok((
                 r.get::<_, i64>(0)?,

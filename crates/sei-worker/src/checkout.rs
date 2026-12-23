@@ -359,6 +359,9 @@ pub fn link_paths(
         bytes += b;
         if let Err(e) = copy_tree(&real, &to) {
             let _ = fs::remove_dir_all(&to).or_else(|_| fs::remove_file(&to));
+            // And the folders that were made for it, as long as they are empty.
+            let made = to.ancestors().skip(1).take_while(|dir| *dir != wt);
+            let _ = made.map(fs::remove_dir).find(Result::is_err);
             out.push(skipped(path, e.to_string()));
             continue;
         }

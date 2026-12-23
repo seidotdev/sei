@@ -29,8 +29,8 @@ pub(super) const TITLE_FOR_BOT: &str =
     "iif(w.origin_role<>'owner','(written by somebody outside)',w.title)";
 
 /// Longest title and longest text of a suggestion, in bytes.
-const TITLE: usize = 300;
-const TEXT: usize = 32 * 1024;
+pub(super) const TITLE: usize = 300;
+pub(super) const TEXT: usize = 32 * 1024;
 
 /// Whether the Bot `b` may work in the project `p`.
 pub(super) const IN_SCOPE: &str =

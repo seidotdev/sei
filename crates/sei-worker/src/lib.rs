@@ -6,6 +6,7 @@ pub mod delivery;
 pub mod files;
 pub mod harness;
 pub mod hooks;
+pub mod lent;
 pub mod link;
 pub mod loss;
 pub mod native;
