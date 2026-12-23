@@ -256,13 +256,17 @@ async fn prepared(view: &View, params: &Value) -> Result<Asked, SeiError> {
         ));
     }
     prompt.push_str(&question);
+    let mut instructions = told(bot.as_ref(), &target, beside);
+    if let Some(bot) = &bot {
+        (instructions, _) = memory::instructions(view, bot, instructions).await?;
+    }
     let (cwd, limits) = room(view)?;
     Ok(Asked {
         about,
         counts_for: None,
         choice,
         program,
-        instructions: told(bot.as_ref(), &target, beside),
+        instructions,
         prompt,
         cwd,
         limits,

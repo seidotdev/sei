@@ -28,6 +28,7 @@ mod hosts;
 mod limits;
 mod links;
 mod maintenance;
+mod memory;
 mod migrate;
 mod mirror;
 mod native;

@@ -1,7 +1,7 @@
 //! Bots: who they are, where they may work, and the Tasks they suggest. A Bot starts nothing by
 //! itself unless rules that the model has no say in allow exactly that.
 use super::{
-    Result, StoreError, StorePool, budget, diary, duties, estop, graph, handoff, patrols,
+    Result, StoreError, StorePool, budget, diary, duties, estop, graph, handoff, memory, patrols,
     project::{NOW, new_id, root_segment},
     race, session,
 };
@@ -90,7 +90,8 @@ pub(super) fn choice(db: &Connection, bot: &str) -> Result<Option<Choice>> {
 fn views(db: &Connection, only: Option<&str>) -> Result<Vec<BotView>> {
     let only = only.map(|name| name.strip_prefix('@').unwrap_or(name));
     let mut query = db.prepare(
-        "SELECT id,slug,title,bot_role,persona_json->>'$.specialty',status,paused_at FROM agents
+        "SELECT id,slug,title,bot_role,
+           (SELECT text FROM bot_notes n WHERE n.bot_id=agents.id AND n.kind='specialty' AND n.until_version IS NULL),status,paused_at FROM agents
          WHERE kind='bot' AND bot_role IS NOT NULL AND deleted_at IS NULL AND status<>'archived'
            AND (?1 IS NULL OR id=?1 OR slug=?1) ORDER BY bot_role<>'space_coordinator',bot_role<>'project_coordinator',slug",
     )?;
@@ -245,10 +246,11 @@ fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &BotDraft) -> Result<
     };
     let head = root_segment(tx)?;
     tx.execute(
-        &format!("INSERT INTO agents(id,kind,bot_role,head_segment_id,slug,title,model_config_json,persona_json,created_at,updated_at)
-         VALUES(?,'bot','specialist',?,?,?,?,?,{NOW},{NOW})"),
-        (&id, head, &new.slug, new.title.trim(), config, json!({ "specialty": new.specialty.trim() }).to_string()),
+        &format!("INSERT INTO agents(id,kind,bot_role,head_segment_id,slug,title,model_config_json,created_at,updated_at)
+         VALUES(?,'bot','specialist',?,?,?,?,{NOW},{NOW})"),
+        (&id, head, &new.slug, new.title.trim(), config),
     )?;
+    memory::specialty(tx, &id, new.specialty.trim(), &json!({}))?;
     for project in &new.projects {
         bind(tx, &id, *project)?;
     }

@@ -46,6 +46,7 @@ mod estop;
 mod feed;
 mod hosts;
 mod lent;
+mod memory;
 mod native;
 mod network;
 mod notices;
@@ -333,6 +334,7 @@ fn harmless(method: &str) -> bool {
             | "device.revoke"
             | "session.list"
             | "bot.list"
+            | "bot.memory"
             | "estop.status"
             | "agent.queue_list"
             | "agent.holder"
@@ -1464,8 +1466,10 @@ struct Place {
     choice: Choice,
     /// The vendor CLI, checked when the request was accepted.
     program: std::path::PathBuf,
-    /// The project's `AGENTS.local.md`.
+    /// The project's `AGENTS.local.md`, or what a Bot is told about itself.
     instructions: Option<String>,
+    #[serde(default)]
+    told: Option<sei_types::memory::Told>,
     /// Digests of what somebody approved for the next turn only.
     #[serde(default)]
     allow: Vec<String>,
@@ -1835,6 +1839,21 @@ async fn run_turn(
             Err(e) => return not_sent(&e.message),
         }
     }
+    // Most vendors read instructions only when a conversation begins.
+    let mut changed = false;
+    if let Some(now) = &place.told {
+        let thread = session.resume_thread_id.clone();
+        let turn = session.physical_session_id;
+        match sei_store::MemoryStore::tell(&shared.store, turn, thread, now.clone(), prompt).await {
+            Ok(Some(news)) => {
+                changed = true;
+                let role = place.instructions.as_deref().filter(|_| news.role);
+                told = format!("{}\n\n{told}", memory::news(&news, role));
+            }
+            Ok(None) => {}
+            Err(e) => return not_sent(&e.message),
+        }
+    }
     // A Bot runs on the harness's own login. A project's credentials are for work in it.
     let grants = match place.project {
         Some(project) => shared.store.outbound(project).await?,
@@ -1872,7 +1891,8 @@ async fn run_turn(
         if let Some(mut loaded) = slot.take() {
             // A loaded process keeps the variables it was started with and its own thread.
             let runtime = &loaded.runtime;
-            let fits = runtime.host() == host.there.map(|there| there.copy.remote.host)
+            let fits = !changed
+                && runtime.host() == host.there.map(|there| there.copy.remote.host)
                 && runtime.env == place.requested
                 && shared.proxy.serves(&runtime.leases, &wanted)
                 && runtime.harness == place.choice.provider
@@ -2510,6 +2530,9 @@ async fn handle(
         "bot.create" => bots::create(shared, params, key).await,
         "bot.list" => bots::list(shared, params).await,
         "bot.change" => bots::change(shared, params, key).await,
+        "bot.memory" => memory::get(shared, params).await,
+        "bot.change_memory" => memory::change(shared, params, key).await,
+        "bot.tidy_memory" => memory::tidy(shared, params).await,
         "estop.trigger" => estop::trigger(shared, params, key).await,
         "estop.release" => estop::release(shared, params, key).await,
         "estop.status" => estop::status(shared).await,
@@ -3118,6 +3141,7 @@ async fn accept_exec(
                 choice,
                 program,
                 instructions,
+                told: None,
                 allow: Vec::new(),
             },
             joined: None,
@@ -3303,6 +3327,7 @@ async fn continuation(
             choice,
             program,
             instructions,
+            told: None,
             allow: Vec::new(),
         },
         redactor,

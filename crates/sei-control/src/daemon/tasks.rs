@@ -396,6 +396,7 @@ async fn accept(
                 choice: choice.clone(),
                 program,
                 instructions,
+                told: None,
                 allow: Vec::new(),
             };
             let workspace = Some(workspace.workspace_id);
@@ -713,6 +714,7 @@ async fn due(shared: &Arc<Shared>, left: Vec<DueStep>) -> Result<Option<Duration
     race::look(shared).await?;
     review::look(shared).await?;
     attention::guess(shared).await?;
+    memory::look(shared).await?;
     let next = shared.store.next_wake().await?;
     Ok(next.map(|ms| Duration::from_millis(ms.max(0) as u64)))
 }

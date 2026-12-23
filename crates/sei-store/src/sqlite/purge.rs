@@ -647,6 +647,7 @@ fn forget_session(tx: &Transaction<'_>, agent: AgentId) -> Result<()> {
     race::forget(tx, &agent)?;
     review::forget(tx, &agent)?;
     failures::forget(tx, &agent)?;
+    super::memory::forget(tx, &agent, None)?;
     tx.execute(
         "UPDATE work_items SET result_report_md=NULL,result_summary=NULL,artifacts_json=NULL WHERE bound_agent_id=?",
         [&agent],
@@ -744,6 +745,7 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
                 if let Some(turn) = turn {
                     gates::forget(tx, &agent, Some(&turn))?;
                     super::results::forget(tx, &agent, &turn)?;
+                    super::memory::forget(tx, &agent, Some(&turn))?;
                 }
                 let changed = tx.execute(
                     "UPDATE timeline_events SET codec=254,payload_json='{}' WHERE id=? AND codec<>254

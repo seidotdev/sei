@@ -1,10 +1,10 @@
 //! What agents hand in for others in their project, and how those find it.
 use crate::{daemon::error, derived::Derived};
-use sei_store::{ResultStore, sqlite::StorePool};
+use sei_store::{MemoryStore, ResultStore, sqlite::StorePool};
 use sei_types::{
     error::{ErrorCode, SeiError},
     id::{PhysicalSessionId, ProjectId},
-    store::NewFinding,
+    store::{NewFinding, SharedResult},
 };
 use sei_worker::stream::Redactor;
 use serde_json::{Value, json};
@@ -30,6 +30,7 @@ pub async fn find(
     match (text("query"), text("result")) {
         (None, Some(result)) => {
             let found = store.shared_result(turn, project, result.into()).await?;
+            read(store, turn, std::slice::from_ref(&found)).await?;
             Ok(json!({ "results": [found], "has_more": false, "note": NOTE }))
         }
         (Some(query), None) => {
@@ -38,6 +39,7 @@ pub async fn find(
             let candidates = derived.results(project, query).await?;
             let after = text("after").map(str::to_owned);
             let page = (store.shared_results(turn, Some(project), candidates, after)).await?;
+            read(store, turn, &page.items).await?;
             Ok(json!({ "results": page.items, "has_more": page.has_more, "note": NOTE }))
         }
         _ => Err(error(
@@ -45,6 +47,17 @@ pub async fn find(
             "give either `query` or `result`",
         )),
     }
+}
+
+/// A Bot's note must not carry what these say to other projects.
+async fn read(
+    store: &StorePool,
+    turn: PhysicalSessionId,
+    found: &[SharedResult],
+) -> Result<(), SeiError> {
+    let tasks = found.iter().filter_map(|of| of.task.parse().ok());
+    store.read_tasks(turn, tasks.collect()).await?;
+    Ok(())
 }
 
 /// Keep a finding, without the secrets known here.

@@ -3650,6 +3650,71 @@ pub struct Proposed {
 }
 
 /// Bots: who they are, where they may work, and what they suggest.
+/// What came of a wish to tidy up a Bot's notes.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Tidied {
+    pub version: i64,
+    /// Notes that the Bot no longer knows.
+    pub out: usize,
+    /// Notes that it only looks up now.
+    pub moved: usize,
+    /// What was not done, and why.
+    pub refused: Vec<String>,
+}
+
+/// What a Bot is for and what it noted, in all versions.
+pub trait MemoryStore {
+    /// All of it as it is now, or as it was at a version.
+    async fn memory(
+        &self,
+        bot: AgentId,
+        version: Option<i64>,
+    ) -> StoreResult<crate::memory::Memory>;
+    /// What the Bot is told of it: not what is only for a project it no longer works in.
+    async fn memory_for(&self, bot: AgentId) -> StoreResult<crate::memory::Memory>;
+    /// Every note there ever was and that was not erased, oldest first.
+    async fn memory_history(&self, bot: AgentId) -> StoreResult<Vec<crate::memory::Note>>;
+    async fn change_memory(
+        &self,
+        caller: &StoreCaller,
+        key: &str,
+        bot: AgentId,
+        change: &crate::memory::MemoryChange,
+    ) -> StoreResult<crate::memory::Memory>;
+    /// Keep what the Bot of this running turn wants to know later. `replaces` names an own note.
+    async fn remember(
+        &self,
+        turn: PhysicalSessionId,
+        text: &str,
+        project: Option<crate::id::ProjectId>,
+        replaces: Option<String>,
+    ) -> StoreResult<crate::memory::Note>;
+    /// The Bot is told this at the start of a conversation. In one that goes on in `thread`, only
+    /// what is new since its last turn there is returned, and nothing in front of a command.
+    async fn tell(
+        &self,
+        turn: PhysicalSessionId,
+        thread: Option<String>,
+        told: crate::memory::Told,
+        input: &str,
+    ) -> StoreResult<Option<crate::memory::News>>;
+    /// The Bot's turn is about to read what these Tasks did.
+    async fn read_tasks(
+        &self,
+        turn: PhysicalSessionId,
+        tasks: Vec<crate::id::WorkItemId>,
+    ) -> StoreResult<()>;
+    /// Do of a model's wishes what may be done.
+    async fn tidy_memory(
+        &self,
+        bot: AgentId,
+        wishes: Vec<serde_json::Value>,
+    ) -> StoreResult<Tidied>;
+    /// The Bots whose notes nearly fill their room and were not tidied up today. They count as
+    /// tidied from now on.
+    async fn to_tidy(&self) -> StoreResult<Vec<AgentId>>;
+}
+
 pub trait BotStore {
     async fn create_bot(&self, caller: &StoreCaller, draft: &BotDraft) -> StoreResult<BotView>;
     /// Every Bot, or only the one with this ID or slug.

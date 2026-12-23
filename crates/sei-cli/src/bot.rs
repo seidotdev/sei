@@ -55,6 +55,9 @@ pub enum Bot {
     /// there.
     Set {
         bot: String,
+        /// What it answers and does from now on.
+        #[arg(long, value_name = "TEXT")]
+        specialty: Option<String>,
         #[arg(long)]
         harness: Option<String>,
         #[arg(long, requires = "harness")]
@@ -71,6 +74,11 @@ pub enum Bot {
         read_diary: Vec<String>,
         #[arg(long, value_name = "TASK", value_delimiter = ',')]
         no_read_diary: Vec<String>,
+    },
+    /// What it keeps between conversations.
+    Memory {
+        #[command(subcommand)]
+        action: crate::memory::Memory,
     },
     /// Stop a Bot and all that runs for it. Nothing new starts for it until you resume it.
     Pause { bot: String },
@@ -252,6 +260,7 @@ pub async fn run(home: &Path, action: Bot) -> Done {
         }
         Bot::Set {
             bot,
+            specialty,
             harness,
             model,
             bind,
@@ -261,12 +270,16 @@ pub async fn run(home: &Path, action: Bot) -> Done {
         } => {
             by_a_person().map_err(fail)?;
             let lists = [&bind, &unbind, &read_diary, &no_read_diary];
-            if harness.is_none() && lists.iter().all(|list| list.is_empty()) {
+            let nothing = harness.is_none() && specialty.is_none();
+            if nothing && lists.iter().all(|list| list.is_empty()) {
                 return Err((
                     2,
-                    "say what to change: --harness, --bind, --unbind, --read-diary or --no-read-diary"
+                    "say what to change: --specialty, --harness, --bind, --unbind, --read-diary or --no-read-diary"
                         .into(),
                 ));
+            }
+            if let Some(specialty) = specialty {
+                crate::memory::specialty(home, &bot, specialty).await?;
             }
             for (tasks, allow) in [(read_diary, true), (no_read_diary, false)] {
                 for task in tasks {
@@ -308,6 +321,7 @@ pub async fn run(home: &Path, action: Bot) -> Done {
             let done = change(home, &bot, json!({ "change": "resume" })).await?;
             println!("@{} goes on", text(&done, "slug"));
         }
+        Bot::Memory { action } => return crate::memory::run(home, action).await,
         Bot::Proposals { action } => return answer(home, action).await,
         Bot::Policy { action } => match action {
             Policy::Get { bot } => dispatch(&find(home, &bot).await?),

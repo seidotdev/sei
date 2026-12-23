@@ -8,6 +8,7 @@ mod doctor;
 mod estop;
 mod feed;
 mod mcp;
+mod memory;
 mod mode;
 mod purge;
 mod race;

@@ -173,7 +173,7 @@ fn being_away_and_a_guess_decide_nothing() {
         json!({ "answer": "approve", "confidence": 0.9 }).to_string(),
     )
     .unwrap();
-    let _up = resident(home, &home.join("turns.log"));
+    let up = resident(home, &home.join("turns.log"));
     let (phone, _) = paired(home, "phone", &[]);
 
     // Neither an agent nor a wrong limit changes it.
@@ -225,7 +225,10 @@ fn being_away_and_a_guess_decide_nothing() {
     let card = feed(home)["cards"][0].clone();
     assert!(!card.to_string().contains("guess"), "{card}");
     assert!(!repo.join("ran.txt").exists());
-    // Whatever else goes on, the model is asked once.
+    // Whatever else goes on, the model is asked once, by the next daemon too.
+    drop(up);
+    wait_for("the daemon to go", || daemon_gone(home));
+    let _up = resident(home, &home.join("turns.log"));
     let other = create(home, &project, &["Tidy up fake:edit"]);
     assert_eq!(tasks::run(home, &other, &[]).0, 0);
     let seen = &card["version"].as_str().unwrap()[..8];

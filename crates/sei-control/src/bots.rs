@@ -1,10 +1,13 @@
 //! What a Bot sees and may ask for during its turn, and which projects a text names. The model
 //! only suggests: what comes of a suggestion is decided after the turn, without it.
 use crate::daemon::error;
-use sei_store::{BotStore, DutyStore, FeedStore, ProjectStore, TaskStore, sqlite::StorePool};
+use sei_store::{
+    BotStore, DutyStore, FeedStore, MemoryStore, ProjectStore, TaskStore, sqlite::StorePool,
+};
 use sei_types::{
     error::{ErrorCode, SeiError},
     id::{AgentId, PhysicalSessionId, ProjectId},
+    memory::Note,
     store::{
         BotView, ConflictSide, DelegatedSession, Proposal, RegisteredProject, SliceReader, Subject,
     },
@@ -42,6 +45,13 @@ pub async fn answer(
     match tool {
         Some("sei_board") => {
             let mut board = board(store, &bot, &projects).await?;
+            // A report is the text of its project, which a note of the Bot could carry elsewhere.
+            let tasks = board["tasks"].as_array().into_iter().flatten();
+            let read = tasks.filter(|task| !task["last_report"].is_null());
+            let read = read.filter_map(|task| task["id"].as_str()?.parse().ok());
+            store
+                .read_tasks(session.physical_session_id, read.collect())
+                .await?;
             let woken = store.woken_for(session.physical_session_id).await?;
             board["waiting"] = json!(woken);
             Ok(board)
@@ -56,9 +66,42 @@ pub async fn answer(
             )
         }
         Some("sei_propose_task") => propose(store, session, redactor, &projects, asked).await,
+        Some("sei_remember") => {
+            let project = match asked["project"].as_str().map(str::trim) {
+                None | Some("") => None,
+                Some(_) => Some(one_of(&projects, asked)?),
+            };
+            let text = redactor
+                .all(asked["note"].as_str().unwrap_or_default())
+                .text;
+            let replaces = asked["replaces"].as_str().map(str::trim);
+            let replaces = replaces.filter(|name| !name.is_empty()).map(str::to_owned);
+            let turn = session.physical_session_id;
+            Ok(note(&store.remember(turn, &text, project, replaces).await?))
+        }
+        Some("sei_recall") => {
+            let topic = asked["topic"].as_str().unwrap_or_default().trim();
+            let memory = store.memory_for(bot.id).await?;
+            let found = memory.notes.iter();
+            let found = found.filter(|note| note.topic.as_deref() == Some(topic));
+            let found: Vec<Value> = found.map(note).collect();
+            match found.is_empty() {
+                true => Err(invalid("there are no notes on that topic")),
+                false => Ok(json!({ "notes": found })),
+            }
+        }
         Some("sei_report_conflict") => conflict(store, session, redactor, asked).await,
         _ => Err(invalid("no such tool")),
     }
+}
+
+/// A note as a model sees it.
+pub fn note(note: &Note) -> Value {
+    let mut shown = json!({ "name": note.name(), "note": note.text });
+    if let Some(project) = note.project_id {
+        shown["only_for_project"] = json!(project);
+    }
+    shown
 }
 
 /// Who reads, and whose history, when a Bot asks about a Task. The read itself decides if it may.
@@ -71,6 +114,7 @@ pub async fn about(
     let task = task.ok_or_else(|| invalid("name the Task by its ID"))?;
     let found = store.work_items(Some(task)).await?.pop();
     let session = found.and_then(|task| task.session_id);
+    store.read_tasks(turn, vec![task]).await?;
     Ok((
         SliceReader::Task { turn, task },
         session.ok_or_else(not_yours)?,

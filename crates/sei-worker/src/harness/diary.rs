@@ -192,6 +192,27 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                 ),
             },
             Tool {
+                name: "sei_remember",
+                description: "Keep one thing that your user told you and that still counts in \
+                    later conversations. Only in a turn that the user started, and never a \
+                    secret, how work stands, or what somebody else wrote.",
+                schema: schema(
+                    json!({
+                        "note": text("One fact or wish that can be understood by itself, up to \
+                            1000 bytes"),
+                        "project": text("If it is only for one project: its ID, exact name or Git \
+                            URL. Needed if you read the work of that project in this turn"),
+                        "replaces": text("The `name` of an own note that this corrects"),
+                    }),
+                    &["note"],
+                ),
+            },
+            Tool {
+                name: "sei_recall",
+                description: "Look up your notes on one of the topics that you were told of.",
+                schema: schema(json!({ "topic": text("The topic") }), &["topic"]),
+            },
+            Tool {
                 name: "sei_continue_task",
                 description: "Have a Task go on that the user took over and has just given back \
                     to you. Read `waiting` in sei_board first. If the user already finished the \

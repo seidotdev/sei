@@ -190,7 +190,10 @@ fn preamble(bot: &BotView) -> String {
          work to be done, call `sei_propose_task` with everything the other agent needs to know, \
          because it sees nothing of this conversation. Sei decides after your turn whether a \
          suggestion starts or waits for the owner. Never say that work has started or is done \
-         unless `sei_board` shows it. If it is not clear which project is meant, ask."
+         unless `sei_board` shows it. If it is not clear which project is meant, ask.\n\n\
+         If the user tells you something that will still count in later conversations, such as a \
+         preference, a decision or a correction, keep it with `sei_remember`. Do not keep how \
+         work stands, or what others wrote."
     )
 }
 
@@ -212,6 +215,7 @@ pub(super) async fn ready(
         }
     };
     contained(&choice.provider)?;
+    let (instructions, told) = memory::instructions(shared, &bot, preamble(&bot)).await?;
     let (requested, redactor) = approved_env(shared, None, params).await?;
     let (program, _) = prepare(shared, None, &choice.provider, false, params).await?;
     let cwd = shared
@@ -232,7 +236,8 @@ pub(super) async fn ready(
             requested,
             choice,
             program,
-            instructions: Some(preamble(&bot)),
+            instructions: Some(instructions),
+            told: Some(told),
             allow: Vec::new(),
         },
         redactor,
