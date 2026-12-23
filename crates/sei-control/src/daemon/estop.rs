@@ -56,6 +56,9 @@ pub(super) async fn enforce(shared: &Shared) -> Result<HashSet<AgentId>, SeiErro
     }
     let picked = |surface: &_| of(surface).is_some_and(|session| screens.contains(&session));
     shared.workspaces.terminals.stop(picked).await;
+    if (shared.store.stops().await?.iter()).any(|stop| stop.scope == StopScope::Space) {
+        tools::stop_all(shared).await;
+    }
     channels::open(shared).await?;
     Ok(left)
 }

@@ -89,7 +89,7 @@ impl Editor {
     }
 }
 
-fn has(dir: &Path, what: &str) -> bool {
+pub(super) fn has(dir: &Path, what: &str) -> bool {
     fs::read_dir(dir).unwrap().flatten().any(|entry| {
         let path = entry.path();
         match entry.file_type().unwrap() {

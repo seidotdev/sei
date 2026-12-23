@@ -2568,6 +2568,7 @@ dependencies = [
  "jiff 1.1.1",
  "nix 0.31.4",
  "ring",
+ "rmcp",
  "rusqlite",
  "sei-crypto",
  "sei-link",

@@ -31,15 +31,15 @@ fn corpus(db: &Connection, project: Option<ProjectId>) -> Result<Corpus> {
     let mut query = db.prepare(&format!(
         "SELECT a.id,w.id,CASE WHEN w.id IS NULL THEN 'no_task'
              WHEN a.fork_from_agent_id IS NOT NULL OR a.fork_at_seq IS NOT NULL THEN 'fork'
-             WHEN {} OR EXISTS(SELECT 1 FROM agent_queue_items q JOIN work_items o ON o.bound_agent_id=replace(q.sender_ref,'/answer','')
-                WHERE q.agent_id=a.id AND q.origin_host=1 AND o.origin_role<>'owner') THEN 'written_outside'
+             WHEN {} OR {} THEN 'written_outside'
              WHEN EXISTS(SELECT 1 FROM session_seals s WHERE s.agent_id=a.id AND s.purged_at IS NOT NULL) THEN 'purged'
              WHEN EXISTS(SELECT 1 FROM runs r WHERE r.agent_id=a.id AND r.outcome IS NULL) THEN 'still_running'
              WHEN (SELECT r.outcome FROM runs r WHERE r.agent_id=a.id ORDER BY r.admitted_at DESC,r.rowid DESC LIMIT 1) IS NOT 'completed' THEN 'not_completed' END
          FROM agents a LEFT JOIN work_items w ON w.bound_agent_id=a.id
          WHERE a.kind='session' AND a.deleted_at IS NULL AND (?1 IS NULL OR coalesce(w.project_id,a.project_id)=?1)
          ORDER BY a.created_at,a.id",
-        results::OUTSIDE
+        results::OUTSIDE,
+        results::HEARD
     ))?;
     let rows = query.query_map([&project], |r| {
         Ok((

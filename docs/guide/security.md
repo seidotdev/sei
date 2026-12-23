@@ -113,7 +113,7 @@ Sei matches execution isolation to the trust level of each workload:
 Cloning or opening a third-party repository never auto-executes hidden code:
 
 - **Disabled by Default**: Repository-provided hooks, `.mcp.json` files, skills, and triggers stay disabled until you explicitly review and approve them — even when running native coding CLIs inside that repository.
-- **MCP Tool Pinning & Scanning**: Approved MCP tools are pinned by cryptographic hash of their names, descriptions, parameter schemas, and annotations. If an MCP server silently changes a tool definition mid-session, Sei quarantines it immediately until you re-approve it (`sei mcp trust <server>`). Tool descriptions are scanned for hidden prompt-injection patterns, and tool outputs are scrubbed of known secrets.
+- **MCP Tool Pinning & Scanning**: Approved MCP tools are pinned by cryptographic hash of their names, descriptions, parameter schemas, and annotations. If an MCP server changes a tool definition mid-session, Sei holds that tool back until you approve it again ([how](../cli/commands.md#tools-that-your-agents-share)). `sei mcp pins` points out text that is written to mislead a model, such as hidden characters or an order to keep something from you; that nothing is found does not make a tool harmless. Known secrets are taken out of what tools answer.
 - **Verified Skills**: Third-party skills are verified by deterministic content hashes (rejecting symlinks and path traversal). Your personal skills in `~/.agents/skills` load by default; skills from a repository still need your approval.
 - **Your Worktree Stays Clean**: Sei keeps its injected prompts and helper files outside your Git worktree, so an automated commit can never include Sei's own files.
 

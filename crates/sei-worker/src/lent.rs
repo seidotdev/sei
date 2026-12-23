@@ -2,28 +2,19 @@
 //! this Worker, from their first use until the turn ends or the editor takes them back. What
 //! starts them is in memory only.
 use crate::{
-    process::{self, Guard},
+    served::{self, Client, Program, START, Service, split},
     stream::Redactor,
 };
-use rmcp::{
-    Peer, RoleClient,
-    model::{CallToolRequestParams, Tool},
-    service::RunningService,
-};
+use rmcp::{Peer, RoleClient, model::Tool};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use tokio::sync::{Mutex, watch};
 
 /// The one tool a Bot reaches all of them through, because a vendor's thread keeps its list of
 /// tools for good.
 pub const TOOL: &str = "sei_editor_tool";
-/// How long a server may take to start and say what it has, and one call to answer.
-const START: Duration = Duration::from_secs(30);
-const CALL: Duration = Duration::from_secs(300);
 /// Most text of one answer.
 const MOST: usize = 64 * 1024;
-const LEAVE: Duration = Duration::from_millis(500);
-const GRACE: Duration = Duration::from_secs(2);
 
 /// How to start one, as the editor gave it. A server that is not a program does not fit in here.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -47,10 +38,9 @@ impl std::fmt::Debug for Server {
 
 struct Running {
     name: String,
-    service: RunningService<RoleClient, ()>,
+    service: Service,
     tools: Vec<Tool>,
-    child: tokio::process::Child,
-    guard: Guard,
+    program: Program,
 }
 
 pub struct Lent {
@@ -100,33 +90,9 @@ impl Lent {
         let Some(wanted) = asked["tool"].as_str() else {
             return self.list().await;
         };
-        let (server, tool) = wanted
-            .split_once('/')
-            .ok_or("name the tool as `server/tool`, as the list has it")?;
+        let (server, tool) = split(wanted)?;
         let peer = self.peer(server, tool).await?;
-        let mut call = CallToolRequestParams::new(tool.to_owned());
-        call.arguments = match &asked["arguments"] {
-            Value::Null => None,
-            Value::Object(given) => Some(given.clone()),
-            _ => return Err("arguments is an object".into()),
-        };
-        let done = tokio::time::timeout(CALL, peer.call_tool(call)).await;
-        let done = done.map_err(|_| "the tool did not answer in time")?;
-        let done = json!(done.map_err(|e| e.to_string())?);
-        let said = done["content"].as_array().into_iter().flatten();
-        let mut said: Vec<String> = said
-            .map(|part| match part["text"].as_str() {
-                Some(text) => text.to_owned(),
-                None => format!("[{}]", part["type"].as_str().unwrap_or("something else")),
-            })
-            .collect();
-        if said.is_empty() && !done["structuredContent"].is_null() {
-            said.push(done["structuredContent"].to_string());
-        }
-        match done["isError"] == true {
-            true => Err(said.join("\n")),
-            false => Ok(said.join("\n")),
-        }
+        served::ask(&peer, tool, &asked["arguments"]).await
     }
 
     /// Start them all, once. Dropping this halfway stops the ones it had started.
@@ -147,28 +113,22 @@ impl Lent {
     }
 
     async fn one(&self, server: &Server) -> Result<Running, String> {
-        let said = |e: std::io::Error| e.to_string();
-        let mut env = process::base_env();
-        env.push(("SEI_CLI_RUN".into(), (&self.run_marker).into()));
-        env.extend(server.env.iter().map(|(k, v)| (k.into(), v.into())));
-        let args: Vec<&str> = server.args.iter().map(String::as_str).collect();
-        let command = process::command(server.command.as_ref(), &args, &server.cwd, &env);
-        let mut child = (command.map_err(said)?.stderr(Stdio::null()).spawn()).map_err(said)?;
-        let guard = Guard::new(&child).map_err(said)?;
-        let ends = (
-            child.stdout.take().expect("piped"),
-            child.stdin.take().expect("piped"),
-        );
-        let service = rmcp::serve_client((), ends)
-            .await
-            .map_err(|e| e.to_string())?;
-        let tools = service.list_all_tools().await.map_err(|e| e.to_string())?;
+        let own = [("SEI_CLI_RUN".into(), (&self.run_marker).into())];
+        let given = (server.env.iter()).map(|(k, v)| (k.into(), v.into()));
+        let (service, program) = Program::start(
+            Client::new().0,
+            &server.command,
+            &server.args,
+            own.into_iter().chain(given),
+            &server.cwd,
+        )
+        .await?;
+        let tools = served::list(&service).await?;
         Ok(Running {
             name: server.name.clone(),
             service,
             tools,
-            child,
-            guard,
+            program,
         })
     }
 
@@ -177,10 +137,10 @@ impl Lent {
         let (mut tools, mut failed) = (Vec::new(), Vec::new());
         for server in self.start(&mut running).await {
             match server {
-                Ok(server) => tools.extend(server.tools.iter().map(|tool| {
-                    json!({ "tool": format!("{}/{}", server.name, tool.name),
-                        "description": tool.description, "arguments": tool.input_schema })
-                })),
+                Ok(server) => {
+                    let all = server.tools.iter();
+                    tools.extend(all.map(|tool| served::listed(&server.name, &json!(tool))));
+                }
                 Err(why) => failed.push(why),
             }
         }
@@ -207,8 +167,7 @@ impl Lent {
         let stopping = running.into_iter().flatten().flatten().map(async |server| {
             // Its end of the pipes closes with this, which is how a server is told to leave.
             let _ = server.service.cancel().await;
-            server.guard.stop(LEAVE, GRACE).await;
-            drop(server.child);
+            server.program.stop().await;
         });
         futures_util::future::join_all(stopping).await;
     }

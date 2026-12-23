@@ -15,7 +15,7 @@ use sei_types::{
     store::{DelegatedSession, ExpectedHead, NewEvent, TurnSettlement},
 };
 use sei_worker::{
-    link::{CANCEL, LEAVE, TOOLS_END},
+    link::{CANCEL, LEAVE, TOOL_ANSWER, TOOLS_END},
     session::Hold,
 };
 use serde_json::{Value, json};
@@ -140,7 +140,7 @@ fn admit(method: &str) -> Result<(), SeiError> {
         "worker.claim" | "worker.report" | "worker.events" | "worker.delta" | "worker.blob"
         | "worker.process" | "worker.check" | "worker.candidate" | "worker.steer"
         | "worker.steered" | "worker.running" | "worker.opened" | "worker.handed_over"
-        | "worker.diary" => Ok(()),
+        | "worker.diary" | "worker.tool" => Ok(()),
         _ => Err(SeiError {
             code: ErrorCode::ScopeForbidden,
             message: format!("a Worker connection cannot call {method}"),
@@ -209,6 +209,14 @@ pub(crate) async fn left(leaving: &mut watch::Receiver<bool>) {
 async fn taken_back(lent: &mut Option<watch::Receiver<()>>) {
     match lent {
         Some(over) => while over.changed().await.is_ok() {},
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolves once a tool of the project answered.
+async fn answered(desk: &mut Option<crate::daemon::Desk>) -> Value {
+    match desk {
+        Some(desk) => desk.answered().await,
         None => std::future::pending().await,
     }
 }
@@ -371,6 +379,10 @@ impl Link {
                     continue;
                 }
                 () = left(&mut leaving), if *given => return Ok(Ended::Parked),
+                answer = answered(&mut host.desk) => {
+                    tell_of(&mut self.writer, TOOL_ANSWER, answer).await?;
+                    continue;
+                }
                 () = turn.steer.notified() => {
                     // Only a nudge. The Worker asks for the guidance while its turn runs.
                     tell(&mut self.writer, "turn.steer").await?;
@@ -1080,6 +1092,8 @@ pub(crate) struct TurnHost<'a> {
     pub clean: Option<Arc<sei_worker::stream::Redactor>>,
     /// Set for a question that leaves no trace. It is about this one, which is charged for it.
     pub aside: Option<sei_types::id::AgentId>,
+    /// Asks the tools that the user connected to the project. Whoever has none waits for nothing.
+    pub desk: Option<crate::daemon::Desk>,
     /// What finds the results that others share.
     pub derived: Option<&'a crate::derived::Derived>,
     /// What the turn began to be paid with, if this daemon chose that.
@@ -1124,6 +1138,7 @@ impl<'a> TurnHost<'a> {
             bot: None,
             clean: None,
             aside: None,
+            desk: None,
             derived: None,
             account: None,
             opened: None,
@@ -1151,7 +1166,7 @@ impl<'a> TurnHost<'a> {
             match method {
                 "worker.process" => {}
                 "worker.opened" => return self.overheard(about, params).await,
-                "worker.diary" => return Err(invalid("no such tool")),
+                "worker.diary" | "worker.tool" => return Err(invalid("no such tool")),
                 _ => return Ok(Value::Null),
             }
         }
@@ -1227,6 +1242,11 @@ impl<'a> TurnHost<'a> {
                     .await?;
                 self.told();
                 Ok(json!({ "expected_end_seq": end }))
+            }
+            "worker.tool" => {
+                let desk = self.desk.as_mut().ok_or_else(|| invalid("no such tool"))?;
+                desk.ask(params);
+                Ok(Value::Null)
             }
             // Who asks is this turn, whatever the arguments say.
             "worker.diary" => {

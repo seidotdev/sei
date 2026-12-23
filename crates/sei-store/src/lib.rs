@@ -5,6 +5,6 @@ pub use sei_types::store::{
     ControlStore, CorpusStore, DeliveryStore, DeviceStore, DutyStore, EffectStore, FailureStore,
     FeedStore, HostStore, LimitStore, LinkStore, MemoryStore, MirrorStore, NativeStore,
     ProjectStore, PurgeStore, QueueStore, RaceStore, ReplayStore, ResultStore, ReviewStore,
-    SearchIndex, SessionStore, StopStore, TakeoverStore, TaskStore, TimelineStore, TraceStore,
-    WorkspaceStore,
+    SearchIndex, SessionStore, StopStore, TakeoverStore, TaskStore, TimelineStore, ToolStore,
+    TraceStore, WorkspaceStore,
 };

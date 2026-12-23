@@ -4823,3 +4823,107 @@ fn only_finished_work_of_the_owner_becomes_an_example() {
     s.ran(running, Outcome::Succeeded);
     assert_eq!(all(None).sessions.len(), 2);
 }
+
+#[test]
+fn a_shared_tool_counts_only_as_the_user_saw_it_and_only_for_the_users_own_work() {
+    use sei_store::ToolStore;
+    use sei_types::store::{Approved, ToolServer};
+    use std::collections::BTreeMap;
+    let s = space();
+    let new = ToolServer {
+        name: "tracker".into(),
+        projects: vec![s.a],
+        command: vec!["tracker-mcp".into()],
+        ..ToolServer::default()
+    };
+    block_on(s.pool.add_tools(&new)).unwrap();
+    let live = |all: &[(&str, &str)]| -> BTreeMap<String, String> {
+        let all = all
+            .iter()
+            .map(|(tool, digest)| ((*tool).into(), (*digest).into()));
+        all.collect()
+    };
+    let seen = |all: &[(&str, &str)]| block_on(s.pool.tools_seen("tracker", live(all))).unwrap();
+    // Nobody has looked at any of it, so there is nothing to compare with.
+    assert!(seen(&[("find", "1"), ("add", "1")]).held.is_empty() && s.cards().is_empty());
+    let approved = |digest: &str| Approved {
+        digest: digest.into(),
+        definition: json!({ "name": "find" }),
+    };
+    let find = BTreeMap::from([("find".to_owned(), approved("1"))]);
+    let approve = |find, others| block_on(s.pool.approve_tools("tracker", find, live(others)));
+    approve(find.clone(), &[("add", "1")]).unwrap();
+    assert!(seen(&[("find", "1"), ("add", "1")]).held.is_empty());
+
+    let one = |now: &[(&str, &str)]| {
+        seen(now);
+        let mut cards = s.cards();
+        assert_eq!(cards.len(), 1);
+        cards.remove(0)
+    };
+    let card = one(&[("find", "1"), ("add", "2")]);
+    assert_eq!(
+        (card.needs_you, &card.details["new"]),
+        (false, &json!(["add"]))
+    );
+    let old = card.version;
+    let card = one(&[("find", "2"), ("add", "1")]);
+    assert_eq!(
+        (card.needs_you, &card.details["changed"]),
+        (true, &json!(["find"]))
+    );
+    let decline = |seen: &str| block_on(s.pool.decline_tools(&card.card_id, seen));
+    assert!(decline(&old).is_err(), "it was another change");
+    decline(&card.version).unwrap();
+    let left = seen(&[("find", "2"), ("add", "1")]);
+    assert!(left.approved.is_empty() && left.held.is_empty() && s.cards().is_empty());
+
+    // The same program for one more project is the same; another one has to be looked at.
+    approve(find, &[]).unwrap();
+    let mut more = new.clone();
+    more.projects.push(s.b);
+    assert_eq!(block_on(s.pool.add_tools(&more)).unwrap().approved.len(), 1);
+    more.command = vec!["other-mcp".into()];
+    assert!(
+        block_on(s.pool.add_tools(&more))
+            .unwrap()
+            .approved
+            .is_empty()
+    );
+    assert!(
+        block_on(s.pool.channels()).unwrap().is_empty(),
+        "it is no channel"
+    );
+
+    let uses =
+        |turn: &DelegatedSession| block_on(s.pool.uses_tools(turn.physical_session_id)).unwrap();
+    let run = s.run(s.add(&task(&s, "mine")), "mine").unwrap();
+    block_on(s.pool.claim_step(&run.session, "d")).unwrap();
+    assert_eq!(uses(&run.session), Some(s.a));
+    s.end(&run.session, Outcome::Succeeded);
+    assert_eq!(uses(&run.session), None, "the turn is over");
+    let bot = s.create(&draft("desk", &[s.a])).unwrap().id;
+    let turn = s.turn(bot, "t", true);
+    assert_eq!(uses(&turn), None);
+    s.end(&turn, Outcome::Succeeded);
+    assert_eq!(uses(&turn), None);
+
+    let new = ChannelDraft {
+        kind: "telegram".into(),
+        credential: "chat".into(),
+        project_id: s.a,
+        bot_id: None,
+        allow: Vec::new(),
+    };
+    let channel = block_on(s.pool.connect_channel(&new)).unwrap().channel_id;
+    let theirs = message("1", "42", "use the tracker for me");
+    let theirs = block_on(s.pool.intake(channel.parse().unwrap(), &theirs));
+    let theirs = theirs.unwrap().unwrap();
+    s.approve(theirs).unwrap();
+    let run = s.run_in(theirs, "theirs", s.sandbox()).unwrap();
+    block_on(s.pool.claim_step(&run.session, "d")).unwrap();
+    assert_eq!(uses(&run.session), None);
+
+    block_on(s.pool.remove_tools("tracker")).unwrap();
+    assert!(block_on(s.pool.tool_servers()).unwrap().is_empty());
+}

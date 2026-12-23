@@ -6,6 +6,7 @@ use super::{
     project::{NOW, new_id},
     race, review,
     session::{self, OBSERVED},
+    tools,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -419,7 +420,10 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     tasks(db, &mut all)?;
     sessions(db, &mut all)?;
     held(db, &mut all)?;
-    for card in (channels::undelivered(db)?.into_iter()).chain(deliveries::cards(db)?) {
+    let others = (channels::undelivered(db)?.into_iter())
+        .chain(deliveries::cards(db)?)
+        .chain(tools::cards(db)?);
+    for card in others {
         all.push(versioned(card)?);
     }
     all.extend(race::cards(db)?);

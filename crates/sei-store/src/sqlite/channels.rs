@@ -104,7 +104,7 @@ fn view(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelView> {
 
 fn one(db: &Connection, id: ConnectorId) -> Result<ChannelView> {
     db.query_row(
-        &format!("SELECT {VIEW} FROM connectors c WHERE c.id=?"),
+        &format!("SELECT {VIEW} FROM connectors c WHERE c.id=? AND c.kind<>'mcp'"),
         [id.to_string()],
         view,
     )
@@ -692,8 +692,9 @@ impl ChannelStore for StorePool {
 
     async fn channels(&self) -> StoreResult<Vec<ChannelView>> {
         self.reading(|db| {
-            let mut query =
-                db.prepare(&format!("SELECT {VIEW} FROM connectors c ORDER BY c.rowid"))?;
+            let mut query = db.prepare(&format!(
+                "SELECT {VIEW} FROM connectors c WHERE c.kind<>'mcp' ORDER BY c.rowid"
+            ))?;
             Ok(query
                 .query_map([], view)?
                 .collect::<rusqlite::Result<_>>()?)

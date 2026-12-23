@@ -59,6 +59,7 @@ pub use search::SearchDb;
 mod segment;
 mod settlement;
 mod timeline;
+mod tools;
 mod transfer;
 pub use maintenance::{Problem, WalStatus};
 pub use transfer::SpaceFacts;

@@ -112,7 +112,8 @@ enum Command_ {
         #[arg(long, value_name = "BOT", default_value = "@sei")]
         agent: String,
     },
-    /// Let other programs on this machine submit Tasks, over the Model Context Protocol.
+    /// Connect servers of tools for your agents, and let other programs on this machine submit
+    /// Tasks, both over the Model Context Protocol.
     Mcp {
         #[command(subcommand)]
         action: mcp::Mcp,

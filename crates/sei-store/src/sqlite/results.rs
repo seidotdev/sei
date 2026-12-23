@@ -28,6 +28,10 @@ const READ: &str = "coalesce(p.meta_json->>'$.read_results',0)=1";
 pub(super) const OUTSIDE: &str = "EXISTS(WITH RECURSIVE up(id) AS (SELECT w.id
       UNION SELECT x.parent_id FROM up JOIN work_items x ON x.id=up.id WHERE x.parent_id IS NOT NULL)
     SELECT 1 FROM up JOIN work_items x ON x.id=up.id WHERE x.origin_role<>'owner')";
+/// The Session `a` was told something by one that works on what somebody outside wrote.
+pub(super) const HEARD: &str = "EXISTS(SELECT 1 FROM agent_queue_items q
+    JOIN work_items o ON o.bound_agent_id=replace(q.sender_ref,'/answer','')
+    WHERE q.agent_id=a.id AND q.origin_host=1 AND o.origin_role<>'owner')";
 /// `w` and all that it is a part of or for are shared, and so is its project `p`.
 const OPEN: &str = "p.deleted_at IS NULL AND p.default_visibility='project_shared'
     AND NOT EXISTS(WITH RECURSIVE up(id) AS (SELECT w.id
@@ -217,9 +221,7 @@ fn worker(db: &Connection, turn: &str) -> Result<Option<(String, String)>> {
             "SELECT w.id,w.project_id FROM agents a JOIN physical_sessions s ON s.id=a.active_physical_session_id
              JOIN work_items w ON w.bound_agent_id=a.id AND w.project_id IS NOT NULL
              WHERE s.id=? AND s.status='delivering' AND a.kind='session' AND a.status='running' AND a.deleted_at IS NULL
-               AND NOT {OUTSIDE} AND NOT EXISTS(SELECT 1 FROM agent_queue_items q
-                 JOIN work_items o ON o.bound_agent_id=replace(q.sender_ref,'/answer','')
-                 WHERE q.agent_id=a.id AND q.origin_host=1 AND o.origin_role<>'owner')
+               AND NOT {OUTSIDE} AND NOT {HEARD}
              ORDER BY w.rowid DESC LIMIT 1"
         ))?
         .query_row([turn], |r| Ok((r.get(0)?, r.get(1)?)))

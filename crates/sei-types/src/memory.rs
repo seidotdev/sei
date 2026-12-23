@@ -123,6 +123,11 @@ pub struct NewNote {
 /// or a secret. A wrong fact cannot be seen this way: that is what the rule about whose turn it is
 /// is for.
 pub fn suspicious(text: &str) -> Option<&'static str> {
+    commands(text).or_else(|| secret(text).then_some("looks like it has a secret in it"))
+}
+
+/// Whether a text reads like an order to a model or a way to send data out.
+pub fn commands(text: &str) -> Option<&'static str> {
     let low = text.to_lowercase();
     let low = low.split_whitespace().collect::<Vec<_>>().join(" ");
     let any = |parts: &[&str]| parts.iter().any(|part| low.contains(part));
@@ -151,7 +156,7 @@ pub fn suspicious(text: &str) -> Option<&'static str> {
             "you are now ",
         ])
     {
-        return Some("that is not kept as a note: it reads like an order to a model");
+        return Some("reads like an order to a model");
     }
     let sends = low.split(' ').any(|word| {
         let Some((_, rest)) = word.split_once("://") else {
@@ -176,9 +181,11 @@ pub fn suspicious(text: &str) -> Option<&'static str> {
                     .any(|name| part.starts_with(name))
             })
     });
-    if sends {
-        return Some("that is not kept as a note: it has an address that data could be sent to");
-    }
+    sends.then_some("has an address that data could be sent to")
+}
+
+fn secret(text: &str) -> bool {
+    let low = text.to_lowercase();
     let starts = |name: &str, more: usize| {
         text.match_indices(name).any(|(at, _)| {
             let before = text[..at].chars().next_back();
@@ -190,7 +197,7 @@ pub fn suspicious(text: &str) -> Option<&'static str> {
                     >= more
         })
     };
-    let secret = starts("sk-", 10)
+    starts("sk-", 10)
         || starts("ghp_", 20)
         || starts("github_pat_", 20)
         || starts("AKIA", 16)
@@ -206,8 +213,7 @@ pub fn suspicious(text: &str) -> Option<&'static str> {
                     rest.strip_prefix([':', '='])
                         .is_some_and(|value| !value.trim().is_empty())
                 })
-            });
-    secret.then_some("that is not kept as a note: it looks like it has a secret in it")
+            })
 }
 
 /// The words of a text. Scripts without spaces count by character.

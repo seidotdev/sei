@@ -13,5 +13,6 @@ pub mod sandbox;
 pub mod sanitize;
 pub mod schema;
 pub mod store;
+pub mod tools;
 pub mod trace;
 pub mod transcript;

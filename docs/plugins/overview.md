@@ -4,7 +4,7 @@ Extend Sei using open standards — **MCP servers**, **`SKILL.md` skills**, **CL
 
 ## Standard Extension Paths
 
-1. **MCP Servers** — Connect external tools and data sources over standard stdio or HTTP MCP. Sei pins approved tool definitions by cryptographic hash and strips secrets from agent environments.
+1. **MCP Servers** — [Connect external tools](../cli/commands.md#tools-that-your-agents-share) over standard stdio or HTTP MCP. Sei pins approved tool definitions by cryptographic hash, and agents never get the server's login.
 2. **Skills (`~/.agents/skills` & Repository Skills)** — Share reusable workflows with `SKILL.md` files across every coding CLI you run in Sei. Personal skills in `~/.agents/skills` load by default; repository-bundled skills stay disabled until you review and approve them.
 3. **Editor & Tool Integration (`sei acp` & `sei --json`)** — Drive Sei from compatible editors over the Agent Client Protocol (`sei acp`, which can lend a Bot its MCP servers for one message at a time) let other programs suggest Tasks over MCP (`sei mcp serve`), or script workflows cleanly via `sei --json` and webhooks.
 4. **Native Deck Cards** — Sei renders built-in native cards (`Gate`, `Form`, `Plan`, `Diff`, `Decision`, `Return Brief`, and `Race Compare`) across macOS, Windows, Linux, iOS, and Android with zero client-side script execution.
@@ -12,7 +12,7 @@ Extend Sei using open standards — **MCP servers**, **`SKILL.md` skills**, **CL
 ## Security Model
 
 - Repository-supplied hooks, `.mcp.json` entries, skills, and triggers are **disabled by default** until you explicitly review and approve them.
-- Approved MCP tools are hash-pinned against mid-session definition tampering; any drift quarantines the server until you run `sei mcp trust <server>`.
+- Approved MCP tools are hash-pinned against mid-session definition tampering; a tool that changed is held back until you look at it with `sei mcp pins <server>` and approve it with `sei mcp trust`.
 - Outbound requests that use stored credentials pass through Sei's credential proxy and require explicit named grants approved by the Space owner.
 
 ## Talk to a Bot from Your Editor

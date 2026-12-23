@@ -5,6 +5,7 @@ mod capture;
 mod claude;
 mod codex;
 mod diary;
+pub use diary::SHARED;
 pub mod installer;
 mod lines;
 mod pi;

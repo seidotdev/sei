@@ -4632,6 +4632,9 @@ mod tasks;
 #[path = "exec/terminal.rs"]
 mod terminal;
 
+#[path = "exec/tools.rs"]
+mod tools;
+
 #[path = "exec/trace.rs"]
 mod trace;
 

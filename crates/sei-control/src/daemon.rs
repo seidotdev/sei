@@ -59,8 +59,10 @@ mod race;
 mod review;
 mod tasks;
 mod terminal;
+mod tools;
 mod tunnel;
 pub(crate) use hosts::Elsewhere;
+pub(crate) use tools::Desk;
 
 /// How long a cold-started daemon waits for its launcher's first connection.
 // The launcher connects within milliseconds of a measured cold start; this covers slow disks.
@@ -219,6 +221,7 @@ struct Shared {
     proxy: proxy::Proxy,
     channels: channels::Channels,
     loans: Arc<lent::Loans>,
+    tools: tools::Tools,
     /// Where services tell what happened.
     webhooks: Option<std::net::SocketAddr>,
     funnel: Option<u16>,
@@ -357,6 +360,7 @@ fn harmless(method: &str) -> bool {
             | "account.list"
             | "feed.guesses"
             | "channel.list"
+            | "tools.list"
             | "channel.messages"
     ) || of_a_copy(method).is_some()
 }
@@ -760,6 +764,7 @@ pub async fn run(
         proxy,
         channels: Default::default(),
         loans: Default::default(),
+        tools: Default::default(),
         webhooks: config.webhooks,
         funnel: config.funnel,
         observe: config.observe,
@@ -875,6 +880,7 @@ pub async fn run(
     let _ = tokio::time::timeout(Duration::from_secs(1), told).await;
     connections.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(5), channels::stop_all(&shared)).await;
+    tools::stop_all(&shared).await;
     // What devices were told last still has to get out.
     if tokio::time::timeout(Duration::from_secs(1), &mut reachable)
         .await
@@ -1619,7 +1625,7 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
 /// or another turn waits. A turn left to a successor is not settled, and says so as an error.
 /// Says too how that leaves the run the turn is of, if any.
 async fn one_turn(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     session: &sei_types::store::DelegatedSession,
     place: &Place,
     prompt: &str,
@@ -1643,6 +1649,9 @@ async fn one_turn(
     );
     host.daily = shared.daily;
     host.derived = Some(&shared.derived);
+    host.desk = place
+        .project
+        .map(|project| tools::Desk::new(shared, session, project));
     let there = shared.elsewhere(session, &place.cwd).await?;
     host.there = there.as_ref();
     if place.project.is_none() {
@@ -2133,6 +2142,7 @@ async fn sweep(shared: Arc<Shared>) {
     loop {
         queue::pump_all(&shared).await;
         shared.derived.catch_up().await;
+        tools::rest(&shared).await;
         back_up(&shared.store).await;
         tokio::time::sleep(every).await;
         if shared.life.lock().unwrap().phase == Phase::Serving {
@@ -2611,6 +2621,11 @@ async fn handle(
         "attention.get" => attention::get(shared).await,
         "attention.set_mode" => attention::set(shared, params).await,
         "feed.respond" => feed::respond(shared, params, key).await,
+        "tools.add" => tools::add(shared, params).await,
+        "tools.list" => Ok(json!({ "servers": tools::all(shared).await? })),
+        "tools.look" => tools::look(shared, params).await,
+        "tools.approve" => tools::approve(shared, params).await,
+        "tools.remove" => tools::remove(shared, params).await,
         "channel.connect" => channels::connect(shared, params).await,
         "channel.remove" => channels::remove(shared, params).await,
         "channel.list" => channels::list(shared).await,

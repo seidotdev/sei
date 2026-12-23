@@ -3136,6 +3136,66 @@ pub enum PartFact {
     Later(u32),
 }
 
+/// Tools that agents of some projects share, from one server.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolServer {
+    #[serde(default)]
+    pub name: String,
+    pub projects: Vec<crate::id::ProjectId>,
+    /// The program that it is, with its arguments. Without one it is at the address of `credential`.
+    pub command: Vec<String>,
+    /// Which credential goes into which of its variables.
+    pub env: std::collections::BTreeMap<String, String>,
+    pub credential: Option<String>,
+    /// What the user approved, word for word, by the name of each tool.
+    #[serde(default)]
+    pub approved: std::collections::BTreeMap<String, Approved>,
+    /// The digests of what the user has seen and did not approve.
+    #[serde(default)]
+    pub declined: std::collections::BTreeMap<String, String>,
+    /// What came up since, and nobody has looked at. No agent can use it.
+    #[serde(default)]
+    pub held: std::collections::BTreeMap<String, String>,
+    /// Since when something is held.
+    #[serde(default)]
+    pub held_since: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approved {
+    pub digest: String,
+    pub definition: serde_json::Value,
+}
+
+#[allow(async_fn_in_trait)]
+pub trait ToolStore {
+    /// Add it, or change how it is started. What was approved of another program does not count.
+    async fn add_tools(&self, new: &ToolServer) -> StoreResult<ToolServer>;
+    async fn remove_tools(&self, name: &str) -> StoreResult<()>;
+    async fn tool_servers(&self) -> StoreResult<Vec<ToolServer>>;
+    /// Approve exactly these, and none of the others that it has now.
+    async fn approve_tools(
+        &self,
+        name: &str,
+        approved: std::collections::BTreeMap<String, Approved>,
+        declined: std::collections::BTreeMap<String, String>,
+    ) -> StoreResult<()>;
+    /// The answer to its card: go on without what is held.
+    async fn decline_tools(&self, card: &str, seen: &str) -> StoreResult<()>;
+    /// What it has now, by the digest of each. Returns what holds.
+    async fn tools_seen(
+        &self,
+        name: &str,
+        live: std::collections::BTreeMap<String, String>,
+    ) -> StoreResult<ToolServer>;
+    /// The project of a turn that may use shared tools now. None of a Bot, and none of work that
+    /// has something in it that somebody outside wrote.
+    async fn uses_tools(
+        &self,
+        turn: PhysicalSessionId,
+    ) -> StoreResult<Option<crate::id::ProjectId>>;
+}
+
 /// Chat services: what came from there, and what goes there.
 #[allow(async_fn_in_trait)]
 pub trait ChannelStore {

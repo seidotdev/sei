@@ -60,11 +60,11 @@ If one agent's saved state is damaged or incompatible, Sei sets that agent aside
 
 ## Why Was an MCP Tool Quarantined?
 
-Sei pins every approved MCP tool by the cryptographic hash of its name, description, parameter schema, and annotations. If an upstream MCP server changes a tool's definition or adds a new tool mid-session, Sei automatically quarantines it to protect your agents from silent prompt injection:
+Sei pins every approved MCP tool by the cryptographic hash of its name, description, parameter schema, and annotations. If an upstream MCP server changes a tool's definition or adds a new tool mid-session, Sei holds that tool back at once, because the new text could be written to mislead your agents. The server's other tools go on:
 
 ```bash
-sei mcp pins                  # Inspect changed or newly added tools
-sei mcp trust <server-name>   # Re-approve after reviewing the diff
+sei mcp pins <server>                 # Read what it was and what it is now
+sei mcp trust <server> --seen <code>  # Approve what you just read
 ```
 
 ---

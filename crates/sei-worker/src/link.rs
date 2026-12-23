@@ -14,13 +14,13 @@ use crate::{
 use sei_link::frame;
 use sei_types::{
     envelope::{Envelope, Reply},
-    error::SeiError,
+    error::{ErrorCode, SeiError},
     store::Handover,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -92,6 +92,8 @@ struct Activity {
 pub const LEAVE: &str = "worker.leave";
 /// Its event that asks for the running turn to be cancelled, and reported.
 pub const CANCEL: &str = "turn.cancel";
+/// Its event with what a tool of the project answered.
+pub const TOOL_ANSWER: &str = "tool.answer";
 /// Its event that the tools lent for a turn, which it names, are taken back.
 pub const TOOLS_END: &str = "tools.end";
 /// How long a turn goes on without a daemon.
@@ -130,6 +132,19 @@ impl Rejoin {
         })
         .await
         .ok()
+    }
+}
+
+/// Who waits for the answer of a project's tool. All of them are told when the daemon goes: nobody
+/// else knows what became of it, and asking again could do it twice.
+type Asked = Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<String, String>>>>>;
+
+const LOST: &str = "Sei was restarted meanwhile, so nobody knows whether the tool did this. Find \
+    out before you ask for it again";
+
+fn lose(asked: &Asked) {
+    for (_, answer) in asked.lock().unwrap().drain() {
+        let _ = answer.send(Err(LOST.into()));
     }
 }
 
@@ -177,6 +192,7 @@ struct Link {
     /// How often another daemon took the link over.
     joins: u64,
     known: Arc<Mutex<Known>>,
+    asked: Asked,
 }
 
 impl Link {
@@ -220,6 +236,16 @@ impl Link {
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Result<Value, Option<SeiError>> {
+        self.ask(method, params, true).await
+    }
+
+    /// `again` for what the next daemon can be asked as well if this one goes before it answers.
+    async fn ask(
+        &mut self,
+        method: &str,
+        params: Value,
+        again: bool,
+    ) -> Result<Value, Option<SeiError>> {
         if matches!(method, "worker.process" | "worker.check" | "worker.running") {
             let mut known = self.known.lock().unwrap();
             known.last.insert(method.into(), params.clone());
@@ -238,6 +264,14 @@ impl Link {
                 Some(Up::Down) => {}
                 Some(Up::Joined(writer)) => {
                     self.join(writer).await;
+                    if !again {
+                        return Err(Some(SeiError {
+                            code: ErrorCode::Conflict,
+                            message: LOST.into(),
+                            retryable: false,
+                            details: None,
+                        }));
+                    }
                     id = self.send(method, params.clone()).await.ok();
                 }
                 // No daemon came in time, or a frame the daemon never sends unasked.
@@ -319,6 +353,8 @@ where
     // The last turn whose lent tools are over.
     let (over, _) = watch::channel(String::new());
     let ending = over.clone();
+    let asked = Asked::default();
+    let answered = asked.clone();
     let reading = tokio::spawn(async move {
         let mut reader: Reader = Box::new(reader);
         let mut given = String::new();
@@ -333,6 +369,15 @@ where
                     }
                     Envelope::Event { topic, data, .. } if topic == TOOLS_END => {
                         ending.send_replace(data.as_str().unwrap_or_default().to_owned());
+                        Ok(())
+                    }
+                    Envelope::Event { topic, data, .. } if topic == TOOL_ANSWER => {
+                        let call = data["call"].as_str().unwrap_or_default();
+                        if let Some(answer) = answered.lock().unwrap().remove(call) {
+                            let said = |key: &str| data[key].as_str().map(str::to_owned);
+                            let failed = said("err").unwrap_or_default();
+                            let _ = answer.send(said("ok").ok_or(failed));
+                        }
                         Ok(())
                     }
                     // The only other event: guidance may be waiting for the running turn.
@@ -358,6 +403,7 @@ where
             }
             // Nobody can say any more that the editor still lends them.
             ending.send_replace(given.clone());
+            lose(&answered);
             let Some(rejoin) = &rejoin else { break };
             if up.send(Up::Down).is_err() {
                 break;
@@ -388,6 +434,7 @@ where
         next: 0,
         joins: 0,
         known,
+        asked,
     };
     let proxy = crate::proxy::Local::open().await?;
     let working = async {
@@ -573,6 +620,31 @@ async fn work(
                         let _ = answer.send(lent.call(params).await);
                     });
                     Ok(())
+                }
+                Out::Diary { tool, params, answer } if tool == harness::SHARED => {
+                    let call = uuid::Uuid::new_v4().to_string();
+                    {
+                        let mut asked = link.asked.lock().unwrap();
+                        asked.retain(|_, answer| !answer.is_closed());
+                        asked.insert(call.clone(), answer);
+                    }
+                    let sent = link
+                        .ask("worker.tool", json!({ "call": call, "params": params }), false)
+                        .await;
+                    let refused = match &sent {
+                        Ok(_) => None,
+                        Err(Some(e)) => Some(e.message.clone()),
+                        Err(None) => Some("the daemon is gone".into()),
+                    };
+                    if let Some(why) = refused
+                        && let Some(answer) = link.asked.lock().unwrap().remove(&call)
+                    {
+                        let _ = answer.send(Err(why));
+                    }
+                    match sent {
+                        Err(None) => Err(None),
+                        _ => Ok(()),
+                    }
                 }
                 // Refused or not, the turn goes on.
                 Out::Diary { tool, params, answer } => {

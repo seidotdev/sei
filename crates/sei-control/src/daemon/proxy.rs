@@ -102,7 +102,7 @@ fn class(kind: Kind) -> Option<(Class, &'static str)> {
         Kind::Service => Some((Class::Svc, "svc")),
         Kind::Git => Some((Class::Git, "git")),
         // No Worker gets these.
-        Kind::Telegram | Kind::Slack | Kind::Github | Kind::Webhook => None,
+        Kind::Telegram | Kind::Slack | Kind::Github | Kind::Webhook | Kind::Mcp => None,
     }
 }
 
@@ -334,6 +334,25 @@ impl Proxy {
             Kind::Webhook => Some("webhook"),
             _ => None,
         }
+    }
+
+    /// The credential of a server of tools.
+    pub fn of_tools(&self, name: &str) -> Option<&Credential> {
+        (self.credentials.iter()).find(|c| c.kind == Kind::Mcp && c.name == name)
+    }
+
+    /// Ask a server of tools, at exactly the address that its credential names.
+    pub async fn ask_tools(
+        &self,
+        name: &str,
+        request: Request<through::Body>,
+        ambient: &HashMap<String, String>,
+    ) -> Result<Response<through::Body>, String> {
+        let credential = self.of_tools(name).filter(|c| c.somewhere());
+        let credential = credential.ok_or("config.toml has no such server of tools now")?;
+        let secret = self.secret(credential, ambient).await?;
+        let sent = self.send(credential, &credential.url, &secret, request);
+        sent.await.map_err(|Denied(_, _, why)| why)
     }
 
     /// The credentials of a chat service, one or two.
@@ -640,7 +659,7 @@ impl Denied {
 }
 
 /// Read all of an answer. `Limited` would keep this from moving between threads.
-async fn all_of(mut rest: through::Body, most: usize) -> Result<Vec<u8>, String> {
+pub(super) async fn all_of(mut rest: through::Body, most: usize) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     while let Some(frame) = rest.frame().await {
         let frame = frame.map_err(|e| e.to_string())?;
@@ -652,7 +671,7 @@ async fn all_of(mut rest: through::Body, most: usize) -> Result<Vec<u8>, String>
     Ok(body)
 }
 
-fn whole(body: impl Into<Bytes>) -> through::Body {
+pub(super) fn whole(body: impl Into<Bytes>) -> through::Body {
     let body = Full::new(body.into());
     body.map_err(|never| match never {}).boxed()
 }

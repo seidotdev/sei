@@ -278,8 +278,40 @@ A rollback is refused while any session's turn is running in the same checkout, 
 | `sei provider update <name>` | Update a CLI with its own update command. One from Homebrew is left to `brew upgrade` |
 | `sei agents [--json]` | List your delegated Sessions with their status and whether a turn is running now. `pending` means the reply came but a command or subagent it started is still running. Read-only; it never wakes anything |
 | `sei usage [--agent <session-id\|name>] [--provider <name>] [--by model\|day\|goal\|purpose] [--json]` | Show what turns used, by harness and model: tokens with the share read from the cache, estimated cost, and output tokens per second. The figures are the harness's own. What it did not report is shown as unknown, with the number of turns, and never as zero. `--by` sums up the same figures by day in your [time zone](#triggers--diagnostics), by Goal, or by what they were for: turns, private questions, reviews, checks, guesses, or tidying up notes |
-| `sei mcp pins` | Inspect pinned MCP tool hashes and quarantined drift |
-| `sei mcp trust <server>` | Review and approve pinned MCP tool definitions after a change |
+| `sei mcp add <name> --project <project-id>... (--credential <credential> \| [--env <VARIABLE>=<credential>]... -- <command>...)` | Connect a [server of tools](#tools-that-your-agents-share) to projects, or change how it is started. Name it again with all its projects to change them. Another program, address or credential has to be approved anew |
+| `sei mcp pins [<server>] [--json]` | Show all that a server says of its tools now, word for word, what is odd about it, and which of them you approved. Without a server, list the servers. This starts the server |
+| `sei mcp trust <server> --seen <code> [--tool <name>]...` | Let agents use the tools that `sei mcp pins` just showed. `<code>` is what it ended with, so nothing else is approved. Without `--tool`, that is every tool that nothing serious was found in; the others are refused |
+| `sei mcp remove <server>` | Stop a server and forget what was approved of it. The folder that it ran in stays |
+
+### Tools that your agents share
+
+Agents of a project can use tools from servers that speak the Model Context Protocol (MCP), such as an issue tracker. First name the server's login in `config.toml`, as [another credential that Sei keeps](#credentials-that-sei-keeps):
+
+```toml
+[[credentials]]
+name = "tracker"
+kind = "mcp"
+auth = "op://Work/tracker/token"
+url = "https://tracker.example.com/mcp"    # Only for a server on the web
+```
+
+Restart the daemon. Then connect the server, look at what it has, and approve it:
+
+```sh
+sei mcp add tracker --project <project-id> --credential tracker
+# or a program on this machine, which gets its login in a variable:
+sei mcp add tracker --project <project-id> --env TRACKER_TOKEN=tracker -- npx -y @example/tracker-mcp
+
+sei mcp pins tracker
+sei mcp trust tracker --seen <code>
+```
+
+- **Who can use them:** Codex, Claude Code and the other harnesses, in Sessions of these projects, also in a sandbox or on another machine. A Session uses them through one tool of Sei, so a server that you add later is there at once. Bots cannot use them, and neither can work that has something in it that somebody outside wrote.
+- **What an agent reads:** only descriptions that you approved. An answer is marked as data from outside, with the tool and the start of the digest you approved. Secrets that Sei knows are taken out of it, and it is cut after 64 KB. It is kept only in the history of the Session that asked, so a purge of that Session removes it.
+- **When a tool changes:** Sei looks when the server says so, when it starts, and before a use if the last look is a minute old. A tool that says anything else than you approved, or is new, is held back at once. You get a card, and `sei mcp pins` shows both wordings. The other tools go on.
+- **One server for all:** the agents of a project share one process, which stops after ten minutes without use. Another project has its own. Agents never get the login. The emergency stop ends the servers too.
+- **What Sei does not do:** it does not sign in to a server for you in a browser, and it does not run the program in a sandbox. The program runs as your user, in `mcp/<name>` in the Space directory, with the variables that you name and none of your others. Connect only programs that you would run yourself.
+- **If an answer is lost,** for example because the daemon was restarted, the agent is told that nobody knows whether the tool did its work. Sei does not ask again.
 
 ## Bots
 

@@ -28,6 +28,8 @@ pub enum Kind {
     /// tells. The daemon alone uses these as well.
     Github,
     Webhook,
+    /// For a server of tools: with an address it is there, without one its program gets this.
+    Mcp,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -35,7 +37,7 @@ pub enum Kind {
 pub struct Credential {
     pub name: String,
     pub kind: Kind,
-    /// All but a webhook have one.
+    /// All but a webhook have one, and a server of tools may.
     #[serde(default = "nowhere")]
     pub url: Url,
     pub auth: AuthRef,
@@ -72,6 +74,11 @@ impl Credential {
         })
     }
 
+    /// Whether it has an address.
+    pub fn somewhere(&self) -> bool {
+        self.url != nowhere()
+    }
+
     /// What its address speaks, if it is a model provider's.
     pub fn api(&self) -> Option<ModelApi> {
         match self.harness.as_deref()? {
@@ -88,7 +95,7 @@ impl Credential {
             return Err("name has 1 to 32 lower-case letters, digits and hyphens");
         }
         let url = &self.url;
-        if (self.kind == Kind::Webhook) != (*url == nowhere()) {
+        if self.kind != Kind::Mcp && (self.kind == Kind::Webhook) == self.somewhere() {
             return Err("url is set for every kind but webhook");
         }
         if url.scheme() != "https" && !(test && url.scheme() == "http") {
@@ -127,10 +134,12 @@ impl Credential {
             return Err("api is set only for the harness pi or opencode");
         }
         if let Some(header) = &self.header
-            && (!matches!(self.kind, Kind::Llm | Kind::Service)
+            && (!matches!(self.kind, Kind::Llm | Kind::Service | Kind::Mcp)
                 || header.parse::<HeaderName>().is_err())
         {
-            return Err("header names the HTTP header of a model provider or service");
+            return Err(
+                "header names the HTTP header of a model provider, a service or a server of tools",
+            );
         }
         Ok(())
     }

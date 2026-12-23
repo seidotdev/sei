@@ -171,6 +171,12 @@ pub(super) async fn respond(
         store.message_seen(id, seen).await?;
         return Ok(json!({ "message_id": id, "seen": true }));
     }
+    if card.kind == "tools" {
+        use sei_store::ToolStore;
+        let store = acting(view, &card, false).await?.store;
+        store.decline_tools(id, seen).await?;
+        return Ok(json!({ "card_id": id, "declined": true }));
+    }
     if card.kind == "delivery" {
         let view = acting(view, &card, false).await?;
         deliveries::over(&view, id, seen).await?;

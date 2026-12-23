@@ -401,8 +401,11 @@ fn remember(
         ));
     }
     let text = cleaned(text)?;
-    if let Some(why) = memory::suspicious(text) {
-        return Err(StoreError::CannotRun(why));
+    if memory::suspicious(text).is_some() {
+        return Err(StoreError::CannotRun(
+            "that is not kept as a note: it reads like an order to a model, has an address that \
+             data could be sent to, or looks like it has a secret in it",
+        ));
     }
     known_project(tx, &bot, project)?;
     let read = read_in(tx, &turn)?;
