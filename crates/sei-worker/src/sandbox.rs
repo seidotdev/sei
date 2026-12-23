@@ -1,0 +1,652 @@
+//! Checkouts that nothing gets out of. What runs in one sees the system's programs, its own copy
+//! of the repository and a home of its own. It has no network but the address of this Worker's
+//! proxy, and sees no other process.
+//!
+//! A checkout is a sandbox because of where it is, for as long as it exists:
+//! `<space>/sandboxes/<project>/<key>/work/<name>`. Every program started in one goes through
+//! [`crate::process`], which asks [`Sandbox::of`], so none has to remember to.
+use crate::checkout::{Created, git};
+use serde_json::{Value, json};
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    io::{self, BufRead, Read},
+    os::unix::fs::DirBuilderExt,
+    path::{Component, Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
+
+/// Written last, so a directory with it is complete, and never readable from inside.
+const OUTSIDE: &str = "outside";
+const PROGRAMS: [&str; 6] = [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+];
+
+/// The way out that this process offers to what it starts in a sandbox.
+struct Reach {
+    /// Of the proxy, on this machine.
+    port: u16,
+    /// What this process alone writes, to be read inside.
+    files: PathBuf,
+}
+
+static REACH: OnceLock<Reach> = OnceLock::new();
+
+/// From now on, let sandboxes use the proxy at `port`, and read what is in `files`.
+pub fn reach(port: u16, files: PathBuf) -> io::Result<()> {
+    let files = files.canonicalize()?;
+    let _ = REACH.set(Reach { port, files });
+    Ok(())
+}
+
+fn refuse(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message.into())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sandbox {
+    /// Holds everything of it. Only what is below `home`, `tmp` and `work/<name>` can change
+    /// from inside.
+    dir: PathBuf,
+    repo: PathBuf,
+}
+
+impl Sandbox {
+    /// The sandbox that `path` is in. A path that is in one by its name and leads elsewhere, or
+    /// that cannot be resolved, is an error: nothing may run there.
+    pub fn of(path: &Path) -> io::Result<Option<Self>> {
+        let named = Self::named(path);
+        let real = match path.canonicalize() {
+            Ok(real) => Self::named(&real),
+            Err(_) if named.is_none() => None,
+            Err(e) => return Err(e),
+        };
+        match (named, real) {
+            (Some(_), None) => Err(refuse(format!(
+                "{} leads out of its sandbox",
+                path.display()
+            ))),
+            (Some(named), Some(real)) if named.dir.canonicalize()? != real.dir => Err(refuse(
+                format!("{} leads into another sandbox", path.display()),
+            )),
+            (_, real) => Ok(real),
+        }
+    }
+
+    /// By the names alone, and by the first that fit: what is inside can use the same ones.
+    fn named(path: &Path) -> Option<Self> {
+        let parts: Vec<_> = path.components().collect();
+        let at = parts.windows(5).position(|part| {
+            let name = |n: usize| part[n].as_os_str().to_str().unwrap_or_default();
+            name(0) == "sandboxes"
+                && name(1)
+                    .strip_prefix("prj_")
+                    .is_some_and(|id| id.len() == 26)
+                && name(2).len() == 16
+                && name(2).bytes().all(|b| b.is_ascii_hexdigit())
+                && name(3) == "work"
+                && matches!(part[4], Component::Normal(_))
+        })?;
+        Some(Self {
+            dir: parts[..at + 3].iter().collect(),
+            repo: parts[..at + 5].iter().collect(),
+        })
+    }
+
+    pub fn repo(&self) -> &Path {
+        &self.repo
+    }
+
+    /// What programs inside have as their home.
+    pub fn home(&self) -> PathBuf {
+        self.dir.join("home")
+    }
+
+    fn tmp(&self) -> PathBuf {
+        self.dir.join("tmp")
+    }
+
+    /// `<space>/mirrors/<project>.git`.
+    fn mirror(&self) -> PathBuf {
+        let project = self.dir.parent().unwrap_or(&self.dir);
+        let name = project.file_name().unwrap_or_default().to_string_lossy();
+        let space = project.ancestors().nth(2).unwrap_or(project);
+        space.join("mirrors").join(format!("{name}.git"))
+    }
+
+    fn key(&self) -> String {
+        let name = self.dir.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    }
+
+    /// What to start in place of `program` in `cwd`: it takes the same arguments and becomes, or
+    /// on Linux contains, `program`.
+    pub fn prefix(&self, program: &OsStr, cwd: &Path) -> io::Result<Vec<OsString>> {
+        let needs = self.needs(program)?;
+        let mut line = system::line(self, &needs, cwd)?;
+        let mut path: Vec<PathBuf> = needs.path;
+        path.extend(PROGRAMS.map(PathBuf::from));
+        let path = std::env::join_paths(path).map_err(io::Error::other)?;
+        line.push("/usr/bin/env".into());
+        for (name, value) in [
+            ("HOME", self.home().into_os_string()),
+            ("TMPDIR", self.tmp().into_os_string()),
+            ("CLAUDE_CODE_TMPDIR", self.tmp().into_os_string()),
+            ("PATH", path),
+        ] {
+            let mut set = OsString::from(format!("{name}="));
+            set.push(value);
+            line.push(set);
+        }
+        line.extend(system::START.iter().map(OsString::from));
+        line.push(needs.program);
+        Ok(line)
+    }
+
+    /// Where `program` is, and what else has to be readable for it to run.
+    fn needs(&self, program: &OsStr) -> io::Result<Needs> {
+        let mut needs = Needs {
+            program: program.to_owned(),
+            read: vec![self.mirror().join("objects")],
+            path: Vec::new(),
+        };
+        if let Some(reach) = REACH.get() {
+            needs.read.push(reach.files.clone());
+        }
+        if !program.as_encoded_bytes().contains(&b'/') {
+            return Ok(needs);
+        }
+        let real = Path::new(program).canonicalize()?;
+        needs.program = real.clone().into_os_string();
+        self.with(&real, &mut needs);
+        // A script needs what it is written for.
+        let mut first = Vec::new();
+        let start = fs::File::open(&real)?.take(512);
+        io::BufReader::new(start).read_until(b'\n', &mut first)?;
+        let first = String::from_utf8_lossy(&first).into_owned();
+        let mut words = (first.strip_prefix("#!").unwrap_or_default()).split_whitespace();
+        let mut runs = words.next().map(PathBuf::from);
+        if runs.as_deref() == Some(Path::new("/usr/bin/env")) {
+            let name = words.find(|word| !word.starts_with('-'));
+            let env = crate::process::base_env();
+            let path = env.into_iter().find(|(name, _)| name == "PATH");
+            runs = name.zip(path).and_then(|(name, (_, path))| {
+                let mut found = std::env::split_paths(&path).map(|dir| dir.join(name));
+                found.find(|file| file.is_file())
+            });
+            needs.path.extend(runs.as_ref().and_then(|runs| {
+                let real = runs.canonicalize().ok()?;
+                (!system::given(&real)).then(|| real.parent().map(Path::to_owned))?
+            }));
+        }
+        if let Some(runs) = runs.and_then(|runs| runs.canonicalize().ok()) {
+            self.with(&runs, &mut needs);
+        }
+        Ok(needs)
+    }
+
+    /// Have a program outside the system's directories readable, with what was installed with it.
+    fn with(&self, program: &Path, needs: &mut Needs) {
+        if system::given(program) {
+            return;
+        }
+        let owner = std::env::home_dir().and_then(|home| home.canonicalize().ok());
+        // Never a directory that also holds the user's files or this Space.
+        let own = |dir: &&Path| {
+            !self.dir.starts_with(dir) && !owner.as_ref().is_some_and(|home| home.starts_with(dir))
+        };
+        let packages = program
+            .ancestors()
+            .filter(|dir| dir.ends_with("node_modules"));
+        let parent = program.parent();
+        let installed = packages
+            .last()
+            .or_else(|| parent.filter(|dir| dir.ends_with("bin"))?.parent());
+        needs
+            .read
+            .push(installed.filter(own).unwrap_or(program).to_owned());
+    }
+
+    /// Try whether this machine really keeps what runs here inside.
+    pub fn check(&self) -> io::Result<()> {
+        let outside = self.dir.join(OUTSIDE);
+        fs::metadata(&outside)?;
+        let line = self.prefix("sh".as_ref(), &self.repo)?;
+        let test = "test -r . && : >\"$TMPDIR/.sei-check\" && rm \"$TMPDIR/.sei-check\" || exit 3; \
+                    if cat \"$1\" || (: >>\"$1\"); then exit 4; fi 2>/dev/null; exit 0";
+        let out = std::process::Command::new(&line[0])
+            .args(&line[1..])
+            .args(["-c", test, "sh"])
+            .arg(&outside)
+            .current_dir(&self.repo)
+            .env_clear()
+            .envs(crate::process::base_env())
+            .stdin(std::process::Stdio::null())
+            .output();
+        let why = match out {
+            Ok(out) if out.status.success() => return Ok(()),
+            Ok(out) if out.status.code() == Some(4) => "it does not keep files apart".into(),
+            Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            Err(e) => e.to_string(),
+        };
+        Err(refuse(format!(
+            "this machine cannot isolate a workspace, so nothing runs in it: {why}{}",
+            system::HINT
+        )))
+    }
+
+    /// What it can reach, for a person to read.
+    pub fn describe(&self) -> Value {
+        json!({
+            "writes": [self.repo, self.home(), self.tmp()],
+            "reads": ["the programs and libraries of this system", self.mirror().join("objects")],
+            "network": "only the credentials in `sei project outbound`, through Sei, during a turn",
+            "hidden": ["your files, keychain and settings", "this Space", "other processes",
+                "variables from `sei project env`"],
+            "git": "its own repository; commits stay in it until you fetch them",
+        })
+    }
+
+    /// Whether Sei made it, and made it whole.
+    pub fn complete(&self) -> bool {
+        fs::symlink_metadata(self.dir.join(OUTSIDE)).is_ok_and(|m| m.is_file())
+    }
+
+    /// Delete it. Files that a tool made read-only go too.
+    pub fn remove(&self) -> io::Result<()> {
+        let _one = CHANGING.lock().unwrap();
+        self.remove_dir()?;
+        let mirror = self.mirror();
+        if self
+            .dir
+            .parent()
+            .is_some_and(|all| fs::remove_dir(all).is_ok())
+        {
+            // It was the project's last one.
+            return match fs::remove_dir_all(mirror) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
+        }
+        let base = format!("refs/sei/base/{}", self.key());
+        git(&mirror, &["update-ref", "-d", &base]).map(drop)
+    }
+
+    fn remove_dir(&self) -> io::Result<()> {
+        let gone = |done: io::Result<()>| match done {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        if gone(fs::remove_dir_all(&self.dir)).is_ok() {
+            return Ok(());
+        }
+        // Neither follows the links it finds.
+        for (program, how) in system::UNLOCK {
+            let _ = std::process::Command::new(program)
+                .args([OsStr::new("-R"), OsStr::new(how), self.dir.as_os_str()])
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        gone(fs::remove_dir_all(&self.dir))
+    }
+}
+
+struct Needs {
+    program: OsString,
+    read: Vec<PathBuf>,
+    path: Vec<PathBuf>,
+}
+
+/// The homes of all sandboxes in `all`, where the harnesses in them keep their own records.
+pub fn homes(all: &Path) -> Vec<PathBuf> {
+    let list = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten();
+    list(all)
+        .flat_map(|project| list(&project.path()))
+        .filter_map(|one| one.path().join("home").canonicalize().ok())
+        .collect()
+}
+
+/// One is made or removed at a time, because those of a project share its mirror.
+static CHANGING: Mutex<()> = Mutex::new(());
+
+/// Make `at` a sandbox with the files of `source` as they are in `base`, on a new `branch`.
+///
+/// Its repository is its own. The history comes from a mirror that Sei keeps and that is only
+/// read here, so nothing done inside can touch the repository it was made from.
+// shortcut: files in Git LFS and submodules are not fetched; do that through the mirror when
+// a project needs it.
+pub fn create(source: &Path, at: &Path, branch: &str, base: &str) -> io::Result<Created> {
+    let _one = CHANGING.lock().unwrap();
+    fs::create_dir_all(at)?;
+    let sandbox = Sandbox::of(at)?
+        .filter(|s| at.canonicalize().is_ok_and(|at| at == s.repo))
+        .ok_or_else(|| refuse(format!("{} is no place for a sandbox", at.display())))?;
+    if sandbox.complete() {
+        sandbox.check()?;
+        return Ok(Created::Adopted);
+    }
+    match fill(&sandbox, source, branch, base) {
+        Ok(()) => Ok(Created::Sandbox),
+        Err(e) => {
+            let _ = sandbox.remove_dir();
+            let _ = sandbox.dir.parent().map(fs::remove_dir);
+            Err(e)
+        }
+    }
+}
+
+fn fill(sandbox: &Sandbox, source: &Path, branch: &str, base: &str) -> io::Result<()> {
+    // What an attempt that did not finish left. Nothing ran in it.
+    sandbox.remove_dir()?;
+    for dir in [&sandbox.repo, &sandbox.home(), &sandbox.tmp()] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    let commit = format!("{base}^{{commit}}");
+    let commit = git(source, &["rev-parse", "--verify", &commit])?;
+    let mirror = sandbox.mirror();
+    if !mirror.join("HEAD").exists() {
+        fs::create_dir_all(&mirror)?;
+        git(&mirror, &["init", "-q", "--bare", "--template="])?;
+        // Others borrow objects from it that no ref here names.
+        git(&mirror, &["config", "gc.auto", "0"])?;
+    }
+    git(
+        &mirror,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            // It may be a commit that no branch has.
+            "--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack",
+            &source.to_string_lossy(),
+            &format!("+{commit}:refs/sei/base/{}", sandbox.key()),
+            "+refs/remotes/origin/*:refs/remotes/origin/*",
+        ],
+    )?;
+    let outside = sandbox.dir.join(OUTSIDE);
+    fs::write(&outside, "Nothing in this sandbox can read this.\n")?;
+    let filled = populate(sandbox, source, &mirror, &commit, branch);
+    if filled.is_err() {
+        // Only a whole one may have it.
+        fs::remove_file(&outside)?;
+    }
+    filled
+}
+
+fn populate(
+    sandbox: &Sandbox,
+    source: &Path,
+    mirror: &Path,
+    commit: &str,
+    branch: &str,
+) -> io::Result<()> {
+    sandbox.check()?;
+    let repo = &sandbox.repo;
+    git(repo, &["init", "-q", "--template=", "-b", branch])?;
+    let own = repo.join(".git");
+    fs::create_dir_all(own.join("objects/info"))?;
+    let objects = mirror.join("objects");
+    fs::write(
+        own.join("objects/info/alternates"),
+        format!("{}\n", objects.display()),
+    )?;
+    let there = git(
+        mirror,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/remotes/origin",
+        ],
+    )?;
+    let start = format!("{commit} refs/heads/{branch}\n{commit} refs/remotes/sei/base\n");
+    fs::write(
+        own.join("packed-refs"),
+        format!("{start}{there}").trim_end().to_owned() + "\n",
+    )?;
+    if let Ok(url) = git(source, &["remote", "get-url", "origin"]) {
+        let url = without_login(&url);
+        git(repo, &["config", "remote.origin.url", &url])?;
+        let all = "+refs/heads/*:refs/remotes/origin/*";
+        git(repo, &["config", "remote.origin.fetch", all])?;
+    }
+    let settings = sandbox.home().join(".gitconfig");
+    let settings = settings.to_string_lossy();
+    for name in ["user.name", "user.email"] {
+        if let Ok(value) = git(source, &["config", name]) {
+            git(source, &["config", "--file", &settings, name, &value])?;
+        }
+    }
+    git(repo, &["reset", "-q", "--hard"]).map(drop)
+}
+
+fn without_login(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) if scheme.starts_with("http") => {
+            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+            let host = host.rsplit('@').next().unwrap_or_default();
+            format!("{scheme}://{host}/{path}")
+        }
+        _ => url.to_owned(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod system {
+    use super::{Needs, OsString, Path, PathBuf, REACH, Sandbox, io};
+
+    pub const HINT: &str = "";
+    pub const UNLOCK: [(&str, &str); 2] = [
+        ("/usr/bin/chflags", "nouchg,nouappnd"),
+        ("/bin/chmod", "u+rwX"),
+    ];
+
+    /// Start the program with a second process beside it, in a group of its own. When the
+    /// program is gone, that ends all that was started here, also what left the program's group:
+    /// macOS lets a process signal exactly those in its own sandbox.
+    pub const START: [&str; 4] = [
+        "/bin/sh",
+        "-c",
+        "p=$$; (set -m; (trap '' HUP INT TERM; while kill -0 $p; do /bin/sleep 1; done; \
+         kill -KILL -1) </dev/null >/dev/null 2>&1 &); exec \"$@\"",
+        "sh",
+    ];
+
+    const PROFILE: &str = include_str!("sandbox.sb");
+
+    pub fn given(program: &Path) -> bool {
+        ["/usr", "/bin", "/sbin", "/System", "/opt/homebrew"]
+            .iter()
+            .any(|dir| program.starts_with(dir))
+    }
+
+    /// Where `git` and the compilers really are.
+    fn developer() -> Option<PathBuf> {
+        let dir = Path::new("/var/db/xcode_select_link").canonicalize().ok()?;
+        Some(
+            match dir.parent().filter(|_| dir.ends_with("Contents/Developer")) {
+                Some(app) => app.to_owned(),
+                None => dir,
+            },
+        )
+    }
+
+    pub fn line(sandbox: &Sandbox, needs: &Needs, _cwd: &Path) -> io::Result<Vec<OsString>> {
+        let mut line: Vec<OsString> = vec!["/usr/bin/sandbox-exec".into()];
+        let mut profile = String::new();
+        let read = needs.read.iter().cloned().chain(developer());
+        let write = [sandbox.repo.clone(), sandbox.home(), sandbox.tmp()];
+        let all = read
+            .map(|p| (p, ""))
+            .chain(write.map(|p| (p, " file-write*")));
+        for (n, (path, more)) in all.enumerate() {
+            let mut given = OsString::from(format!("-DP{n}="));
+            given.push(path);
+            line.push(given);
+            profile += &format!(
+                "(allow file-read* file-map-executable{more} (subpath (param \"P{n}\")))\n\
+                 (allow file-read-metadata (path-ancestors (param \"P{n}\")))\n"
+            );
+            // Sei looks in there itself, so a link must not take its place.
+            if !more.is_empty() {
+                profile += &format!("(deny file-write-unlink (literal (param \"P{n}\")))\n");
+            }
+        }
+        if let Some(reach) = REACH.get() {
+            profile += &format!(
+                "(allow network-outbound (remote tcp4 \"localhost:{}\"))\n",
+                reach.port
+            );
+        }
+        line.extend(["-p".into(), format!("{PROFILE}{profile}").into()]);
+        Ok(line)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod system {
+    use super::{Needs, OsString, Path, REACH, Sandbox, io};
+
+    pub const HINT: &str = " (it needs bubblewrap at /usr/bin/bwrap, and user namespaces)";
+    pub const UNLOCK: [(&str, &str); 1] = [("/bin/chmod", "u+rwX")];
+    /// The kernel ends what is left when the first process of the namespace is gone.
+    pub const START: [&str; 0] = [];
+
+    pub fn given(program: &Path) -> bool {
+        ["/usr", "/bin", "/sbin"]
+            .iter()
+            .any(|dir| program.starts_with(dir))
+    }
+
+    pub fn line(sandbox: &Sandbox, needs: &Needs, cwd: &Path) -> io::Result<Vec<OsString>> {
+        let mut line: Vec<OsString> = [
+            "/usr/bin/bwrap",
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--unshare-net",
+            "--unshare-cgroup-try",
+            "--die-with-parent",
+            "--cap-drop",
+            "ALL",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+        ]
+        .map(OsString::from)
+        .into();
+        for dir in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"] {
+            line.extend(["--ro-bind-try", dir, dir].map(OsString::from));
+        }
+        let mut bind = |how: &str, path: &Path| {
+            line.extend([OsString::from(how), path.into(), path.into()]);
+        };
+        let this = std::env::current_exe()?;
+        let reach = REACH.get();
+        for path in &needs.read {
+            bind("--ro-bind", path);
+        }
+        if reach.is_some() {
+            bind("--ro-bind", &this);
+        }
+        for path in [&sandbox.repo, &sandbox.home(), &sandbox.tmp()] {
+            bind("--bind", path);
+        }
+        // The directories above these are made up, and what is written there would be lost.
+        if sandbox.dir.starts_with("/tmp") {
+            line.extend(["--remount-ro", "/tmp"].map(OsString::from));
+        }
+        line.extend(["--remount-ro", "/", "--chdir"].map(OsString::from));
+        line.extend([cwd.into(), "--".into()]);
+        if let Some(reach) = reach {
+            line.extend([this.into(), "inside".into(), "--port".into()]);
+            line.extend([reach.port.to_string().into(), "--socket".into()]);
+            line.extend([crate::proxy::beside(&reach.files).into(), "--".into()]);
+        }
+        Ok(line)
+    }
+}
+
+/// Run `program` where the network is only this process: pass what goes to `port` on to
+/// `socket`, which leads outside. Returns the program's exit code.
+pub async fn inside(port: u16, socket: PathBuf, program: Vec<OsString>) -> io::Result<i32> {
+    let (first, args) = program
+        .split_first()
+        .ok_or_else(|| refuse("nothing to run"))?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let mut child = tokio::process::Command::new(first).args(args).spawn()?;
+    let passing = crate::proxy::accept(listener, socket);
+    tokio::select! {
+        status = child.wait() => {
+            use std::os::unix::process::ExitStatusExt;
+            let status = status?;
+            Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or_default()))
+        }
+        () = passing => unreachable!("it accepts for ever"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_path_is_in_one_sandbox_or_in_none_and_never_leads_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let space = dir.path().canonicalize().unwrap();
+        let project = space.join("sandboxes/prj_01ARZ3NDEKTSV4RRFFQ69G5FAV");
+        let one = project.join("0123456789abcdef/work/demo");
+        let other = project.join("fedcba9876543210/work/demo");
+        for dir in [&one.join("src"), &other, &space.join("elsewhere")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let of = |path: &Path| Sandbox::of(path).map(|found| found.map(|s| s.repo));
+        assert_eq!(of(&one.join("src")).unwrap(), Some(one.clone()));
+        assert_eq!(of(&space.join("elsewhere")).unwrap(), None);
+        // By another name it is still the same one.
+        symlink(&one, space.join("elsewhere/link")).unwrap();
+        assert_eq!(
+            of(&space.join("elsewhere/link/src")).unwrap(),
+            Some(one.clone())
+        );
+        // What runs inside can put links there, and can remove what Sei asks about.
+        for (name, to) in [
+            ("out", space.join("elsewhere")),
+            ("up", "../..".into()),
+            ("across", other),
+            ("gone", "nowhere".into()),
+        ] {
+            symlink(to, one.join(name)).unwrap();
+            assert!(of(&one.join(name)).is_err(), "{name}");
+        }
+        // It cannot make a directory of its own count as another one.
+        let made = one.join("sandboxes/prj_01ARZ3NDEKTSV4RRFFQ69G5FAV/0000000000000000/work/x");
+        fs::create_dir_all(&made).unwrap();
+        assert_eq!(of(&made).unwrap(), Some(one));
+    }
+
+    #[test]
+    fn a_login_in_an_address_stays_behind() {
+        for (url, clean) in [
+            ("https://me:key@host/a/b@c.git", "https://host/a/b@c.git"),
+            ("https://key@host", "https://host/"),
+            ("https://host/a.git", "https://host/a.git"),
+            ("git@host:a/b.git", "git@host:a/b.git"),
+        ] {
+            assert_eq!(without_login(url), clean);
+        }
+    }
+}

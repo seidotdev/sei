@@ -3,7 +3,7 @@
 //!
 //! The host also keeps what the terminal shows. A viewer that falls behind, or comes back, gets
 //! that instead of the output it missed, and the program in the terminal never waits for one.
-use crate::process::base_env;
+use crate::{process::base_env, sandbox::Sandbox};
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
@@ -212,20 +212,36 @@ pub async fn host(spec: Spec) -> io::Result<()> {
     let pair = portable_pty::native_pty_system()
         .openpty(size(spec.cols, spec.rows))
         .map_err(failed)?;
-    let mut command = match spec.program.split_first() {
-        Some((program, args)) => {
+    let cwd = std::env::current_dir()?;
+    let sandbox = Sandbox::of(&cwd)?;
+    let mut command = match (&sandbox, spec.program.split_first()) {
+        (Some(sandbox), program) => {
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+            let (program, args) = program.unwrap_or((&shell, &[]));
+            let line = sandbox.prefix(program.as_ref(), &cwd)?;
+            let mut command = CommandBuilder::new(&line[0]);
+            command.args(&line[1..]);
+            command.args(args);
+            command
+        }
+        (None, Some((program, args))) => {
             let mut command = CommandBuilder::new(program);
             command.args(args);
             command
         }
-        None => CommandBuilder::new_default_prog(),
+        (None, None) => CommandBuilder::new_default_prog(),
     };
-    command.cwd(std::env::current_dir()?);
-    // Only what the daemon gave this process.
+    command.cwd(cwd);
+    // Only what the daemon gave this process, and no credential in a sandbox.
     command.env_clear();
-    for (name, value) in std::env::vars_os() {
+    let given: Vec<_> = match sandbox {
+        Some(_) => base_env(),
+        None => std::env::vars_os().collect(),
+    };
+    for (name, value) in given {
         command.env(name, value);
     }
+    command.env("SEI_CLI_RUN", "terminal");
     command.env("TERM", "xterm-256color");
     let mut child = pair.slave.spawn_command(command).map_err(failed)?;
     drop(pair.slave);
@@ -431,7 +447,7 @@ pub fn start(
     cwd: &Path,
     env: Vec<(OsString, OsString)>,
 ) -> io::Result<tokio::process::Child> {
-    let mut command = crate::process::confined(std::env::current_exe()?);
+    let mut command = crate::process::scoped(std::env::current_exe()?);
     command
         .args(["pty-host", "--surface", &spec.surface.to_string()])
         .arg("--socket")

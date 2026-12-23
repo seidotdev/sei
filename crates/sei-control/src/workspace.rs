@@ -11,6 +11,7 @@ use sei_worker::{
     checkout::{self, Created, Member},
     hooks::{HookRun, RepoConfig, Running},
     loss::{self, Loss},
+    sandbox::{self, Sandbox},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -153,6 +154,27 @@ impl Workspaces {
         self.home.join("worktrees")
     }
 
+    fn sandboxes(&self) -> PathBuf {
+        self.home.join("sandboxes")
+    }
+
+    /// What a sandbox workspace can reach, and whether this machine keeps it in right now.
+    pub async fn sandbox(&self, id: WorkspaceId) -> Result<Value, SeiError> {
+        let root = PathBuf::from(self.store.workspace(id).await?.root_path);
+        blocking(move || {
+            let sandbox = Sandbox::of(&root)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "this workspace is not a sandbox; `sei workspace new <project> --checkout \
+                     sandbox` makes one",
+                )
+            })?;
+            sandbox.check()?;
+            Ok(sandbox.describe())
+        })
+        .await
+    }
+
     /// The project as its checkout at `root` sees it: approval is per project and content.
     async fn config_at(
         &self,
@@ -207,6 +229,7 @@ impl Workspaces {
         project_id: ProjectId,
         title: Option<String>,
         kind: CheckoutKind,
+        sandbox: bool,
         base: Option<String>,
         members: Vec<ProjectId>,
         key: String,
@@ -231,7 +254,14 @@ impl Workspaces {
                 (project.root_path.clone(), None, None, false, None)
             }
             CheckoutKind::Worktree => {
-                let wt = dir.join(repo_name(&project.root_path));
+                let name = repo_name(&project.root_path);
+                let wt = match sandbox {
+                    true => (self.sandboxes().join(project_id.to_string()))
+                        .join(&hash)
+                        .join("work")
+                        .join(name),
+                    false => dir.join(name),
+                };
                 (
                     wt.to_string_lossy().into_owned(),
                     Some(branch.clone()),
@@ -295,6 +325,9 @@ impl Workspaces {
             base.clone(),
         );
         let checkouts = match kind {
+            CheckoutKind::Worktree if sandbox => {
+                vec![blocking(move || sandbox::create(&repo, &wt, &b, &bs)).await?]
+            }
             CheckoutKind::Worktree => vec![
                 blocking(move || checkout::create_worktree(&repo, &template, &wt, &b, &bs)).await?,
             ],
@@ -341,9 +374,11 @@ impl Workspaces {
                     .map_err(io_error)?;
                 let mut services = Vec::new();
                 let mut previews = Vec::new();
-                if hooks
-                    .iter()
-                    .all(|h| h.code.is_none_or(|c| c == 0) && !h.timed_out)
+                // Nothing outside a sandbox could reach a service in it.
+                if !sandbox
+                    && hooks
+                        .iter()
+                        .all(|h| h.code.is_none_or(|c| c == 0) && !h.timed_out)
                 {
                     self.running
                         .start_services(&id, &config.services, &cwd)
@@ -391,7 +426,9 @@ impl Workspaces {
             branch.to_owned(),
         );
         let _ = blocking(move || {
-            if members.is_empty() {
+            if let Some(sandbox) = Sandbox::of(&root)? {
+                sandbox.remove()
+            } else if members.is_empty() {
                 checkout::remove_worktree(&repo, &root, &branch)
             } else {
                 for m in members.iter().rev() {
@@ -497,8 +534,8 @@ impl Workspaces {
     /// List each once for the user and delete nothing: a retry with the same key may adopt it.
     pub async fn quarantine_orphans(&self) -> Result<(), SeiError> {
         let known = self.store.managed_checkouts().await?;
-        let (root, listed) = (
-            self.managed_root(),
+        let (roots, listed) = (
+            [self.managed_root(), self.sandboxes()],
             self.home.join("audit/quarantine.jsonl"),
         );
         let found = blocking(move || {
@@ -517,7 +554,8 @@ impl Workspaces {
                 .filter_map(|v| Some(v["path"].as_str()?.into()))
                 .collect();
             let mut found = Vec::new();
-            for project in read(&root)?.iter().filter(|p| p.is_dir()) {
+            let projects = [read(&roots[0])?, read(&roots[1])?].concat();
+            for project in projects.iter().filter(|p| p.is_dir()) {
                 for dir in read(project)?.into_iter().filter(|p| p.is_dir()) {
                     if !known.iter().any(|k| Path::new(k).starts_with(&dir))
                         && !listed.contains(&dir)
@@ -588,12 +626,20 @@ impl Workspaces {
         let lossy = losses.iter().any(|l| !l.is_empty());
         let deleting = view.managed && !view.cleaned && view.other_refs == 0 && view.owners > 0;
         if deleting && (view.running_agents > 0 || (lossy && !force)) {
+            let why = match view.running_agents {
+                0 => {
+                    let lost = losses.iter().filter(|l| !l.is_empty());
+                    let lost: Vec<String> = lost.map(Loss::to_string).collect();
+                    format!(
+                        "deleting this checkout would lose work; `--force` deletes it anyway\n{}",
+                        lost.join("\n")
+                    )
+                }
+                n => format!("{n} Session(s) are working in it; stop them first"),
+            };
             return Err(SeiError {
                 details: Some(json!({ "losses": losses, "running_agents": view.running_agents })),
-                ..error(
-                    ErrorCode::DirtyWorktree,
-                    "deleting this checkout would lose work; confirm with the Owner",
-                )
+                ..error(ErrorCode::DirtyWorktree, why)
             });
         }
         let key = id.to_string();
@@ -612,9 +658,16 @@ impl Workspaces {
                 why: "no_task_or_agent",
             }
         } else {
-            let root = self.managed_root();
+            let (root, sandboxes) = (self.managed_root(), self.sandboxes());
             let list = members.clone();
             let proven = blocking(move || {
+                if let [only] = &list[..]
+                    && let Some(sandbox) = Sandbox::of(Path::new(&only.worktree_path))?
+                {
+                    return Ok(
+                        sandbox.complete() && sandbox.repo().starts_with(sandboxes.canonicalize()?)
+                    );
+                }
                 Ok(!list.is_empty()
                     && list.iter().all(|m| {
                         checkout::owned(

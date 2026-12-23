@@ -1,0 +1,37 @@
+(version 1)
+(deny default)
+(allow process-exec process-fork)
+(allow signal (target same-sandbox))
+; Without this last pair, `ps` and sysctl tell the environment of every process of the user.
+(deny process-info*)
+(allow process-info* (target self))
+(allow sysctl-read
+  (sysctl-name-prefix "hw.") (sysctl-name-prefix "machdep.cpu.") (sysctl-name-prefix "vm.loadavg")
+  (sysctl-name "kern.argmax") (sysctl-name "kern.hostname") (sysctl-name "kern.maxfilesperproc")
+  (sysctl-name "kern.maxproc") (sysctl-name "kern.osproductversion") (sysctl-name "kern.osrelease")
+  (sysctl-name "kern.ostype") (sysctl-name "kern.osvariant_status") (sysctl-name "kern.osversion")
+  (sysctl-name "kern.secure_kernel") (sysctl-name "kern.usrstack64") (sysctl-name "kern.version")
+  (sysctl-name "sysctl.proc_cputype"))
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+(allow ipc-posix-sem)
+(allow pseudo-tty)
+(allow file-read* file-write* file-ioctl
+  (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+") (literal "/dev/null") (literal "/dev/zero")
+  (literal "/dev/tty") (subpath "/dev/fd"))
+(allow file-read*
+  (literal "/") (literal "/dev") (literal "/dev/random") (literal "/dev/urandom")
+  (literal "/dev/autofs_nowait") (literal "/dev/dtracehelper"))
+(allow file-read* file-map-executable
+  (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/System") (subpath "/Library/Apple")
+  (subpath "/Library/Developer/CommandLineTools") (subpath "/opt/homebrew") (subpath "/private/etc")
+  (subpath "/private/var/select") (subpath "/private/var/db/dyld")
+  (subpath "/private/var/db/timezone") (literal "/private/var/db/xcode_select_link"))
+; Homebrew keeps the data and settings of its services beside its programs.
+(deny file-read* (subpath "/opt/homebrew/var") (subpath "/opt/homebrew/etc")
+  (subpath "/usr/local/var") (subpath "/usr/local/etc"))
+(allow file-read* (subpath "/opt/homebrew/etc/openssl@3") (subpath "/usr/local/etc/openssl@3")
+  (subpath "/opt/homebrew/etc/ca-certificates") (subpath "/usr/local/etc/ca-certificates")
+  (literal "/opt/homebrew/etc/gitconfig") (literal "/usr/local/etc/gitconfig"))
+(allow file-read-metadata (literal "/etc") (literal "/var") (literal "/tmp") (literal "/private")
+  (literal "/private/var") (literal "/private/tmp") (literal "/private/var/db") (literal "/Library")
+  (literal "/Library/Developer"))

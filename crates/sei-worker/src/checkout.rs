@@ -16,18 +16,13 @@ pub enum Created {
     Plain { reason: String },
     /// An earlier attempt with the same key had already made it.
     Adopted,
+    /// In a sandbox, with a repository of its own.
+    Sandbox,
 }
 
-/// `git -C dir args`, trimmed stdout. Ported from `git_cow::git`, but with only the base
-/// environment: no credentials, and no `GIT_DIR`-style variables to redirect it.
+/// `git -C dir args`, trimmed stdout.
 pub fn git(dir: &Path, args: &[&str]) -> std::io::Result<String> {
-    let out = std::process::Command::new("git")
-        .env_clear()
-        .envs(crate::process::base_env())
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()?;
+    let out = crate::process::git(dir)?.args(args).output()?;
     if !out.status.success() {
         return Err(std::io::Error::other(format!(
             "git {args:?}: {}",
@@ -292,6 +287,13 @@ pub fn link_paths(
     shared: &[String],
     include: &[String],
 ) -> io::Result<Vec<Linked>> {
+    if crate::sandbox::Sandbox::of(wt)?.is_some() {
+        // These are often the files with keys in them.
+        let all = shared.iter().chain(include);
+        return Ok(all
+            .map(|path| skipped(path, "a sandbox gets no files that Git ignores"))
+            .collect());
+    }
     let root = source.canonicalize()?;
     let mut out = Vec::new();
     let (mut entries, mut bytes) = (0u64, 0u64);
@@ -322,11 +324,7 @@ pub fn link_paths(
             out.push(skipped(path, "resolves outside the source checkout"));
             continue;
         }
-        let ignored = std::process::Command::new("git")
-            .env_clear()
-            .envs(crate::process::base_env())
-            .arg("-C")
-            .arg(&root)
+        let ignored = crate::process::git(&root)?
             .args(["check-ignore", "-q", "--", path])
             .status()?
             .success();

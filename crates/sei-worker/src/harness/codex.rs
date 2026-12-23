@@ -156,8 +156,12 @@ impl Session {
             .from_child_parts(parts)
             .await
             .map_err(unavailable)?;
-        let mut settings = json!({ "cwd": spec.cwd, "approvalPolicy": "on-request",
-            "sandbox": "workspace-write" });
+        // In Sei's sandbox nothing is left to ask for, and another one does not start in it.
+        let (asks, sandbox) = match spec.isolated() {
+            true => ("never", "danger-full-access"),
+            false => ("on-request", "workspace-write"),
+        };
+        let mut settings = json!({ "cwd": spec.cwd, "approvalPolicy": asks, "sandbox": sandbox });
         if let Some(extra) = &spec.instructions {
             // This setting replaces the user's own, so theirs goes first. When theirs cannot be
             // read, the turn does not run without them.

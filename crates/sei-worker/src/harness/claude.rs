@@ -29,8 +29,18 @@ use tokio::{process::Child, sync::mpsc};
 /// are free inside the workspace, commands run in Claude Code's sandbox, and everything else
 /// is asked for.
 pub fn arguments(spec: &TurnSpec, thread: &str) -> io::Result<super::Program> {
-    let mut settings = json!({ "sandbox": { "enabled": true, "autoAllowBashIfSandboxed": true,
-        "allowUnsandboxedCommands": false, "failIfUnavailable": true } });
+    // In Sei's sandbox nothing is left to ask for, and another one does not start in it.
+    let (mut settings, asks) = match spec.isolated() {
+        true => (
+            json!({ "sandbox": { "enabled": false } }),
+            "--dangerously-skip-permissions",
+        ),
+        false => (
+            json!({ "sandbox": { "enabled": true, "autoAllowBashIfSandboxed": true,
+                "allowUnsandboxedCommands": false, "failIfUnavailable": true } }),
+            "--permission-mode=acceptEdits",
+        ),
+    };
     // The user's own settings may name another provider, and only these come before them. They
     // hold a permission then, so they do not go where every process can read them.
     let settings = match spec.model_proxy() {
@@ -56,7 +66,7 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> io::Result<super::Program> {
         "--include-partial-messages",
         "--replay-user-messages",
         "--permission-prompt-tool=stdio",
-        "--permission-mode=acceptEdits",
+        asks,
         "--setting-sources=user",
         &format!("--settings={settings}"),
         &format!("--add-dir={}", spec.cwd.display()),

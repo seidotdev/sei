@@ -1,7 +1,7 @@
 //! Project identity from a local path.
 use sei_types::{id::HostId, schema::ProjectKind};
 use sha2::{Digest, Sha256};
-use std::{io, path::Path, process::Command};
+use std::{io, path::Path};
 
 pub struct Identity {
     pub canonical_key: String,
@@ -11,14 +11,8 @@ pub struct Identity {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .env_clear()
-        .envs(sei_worker::process::base_env())
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()?;
+    let git = sei_worker::process::git(dir);
+    let out = git.ok()?.args(args).output().ok()?;
     let text = String::from_utf8(out.stdout).ok()?;
     (out.status.success() && !text.trim().is_empty()).then(|| text.trim().to_owned())
 }

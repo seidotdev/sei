@@ -11,6 +11,7 @@ pub mod native;
 pub mod policy;
 pub mod process;
 pub mod proxy;
+pub mod sandbox;
 pub mod session;
 pub mod stream;
 pub mod terminal;

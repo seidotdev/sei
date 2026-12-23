@@ -1,4 +1,5 @@
 //! Processes the Worker starts: a clean environment, their own process group, and a staged stop.
+use crate::sandbox::Sandbox;
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
@@ -75,7 +76,7 @@ pub fn granted() -> impl Iterator<Item = (String, String)> {
 /// and the kernel picks it before the daemon, the Workers and other commands when memory runs
 /// out. Where there is no systemd user manager, only the second holds. macOS has neither.
 /// It becomes `program` under the same process ID.
-pub fn confined(program: impl AsRef<OsStr>) -> Command {
+pub fn scoped(program: impl AsRef<OsStr>) -> Command {
     #[cfg(target_os = "linux")]
     {
         static SCOPE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -83,6 +84,39 @@ pub fn confined(program: impl AsRef<OsStr>) -> Command {
     }
     #[cfg(not(target_os = "linux"))]
     Command::new(program)
+}
+
+/// What `program` is started through in `cwd`: as [`scoped`], and inside the sandbox when `cwd`
+/// is in one. Nothing may start a program there in another way.
+pub fn confined(program: impl AsRef<OsStr>, cwd: &Path) -> io::Result<Command> {
+    let mut command = match Sandbox::of(cwd)? {
+        None => scoped(program),
+        Some(sandbox) => {
+            let line = sandbox.prefix(program.as_ref(), &cwd.canonicalize()?)?;
+            let mut command = scoped(&line[0]);
+            command.args(&line[1..]);
+            command
+        }
+    };
+    command.current_dir(cwd);
+    Ok(command)
+}
+
+/// Git in `dir` with only the base environment: no credentials, and no `GIT_DIR`-style variables
+/// to redirect it. In a sandbox it runs inside, because the repository's own settings name
+/// programs that Git starts.
+pub fn git(dir: &Path) -> io::Result<std::process::Command> {
+    let mut git = match Sandbox::of(dir)? {
+        None => std::process::Command::new("git"),
+        Some(sandbox) => {
+            let line = sandbox.prefix("git".as_ref(), &dir.canonicalize()?)?;
+            let mut git = std::process::Command::new(&line[0]);
+            git.args(&line[1..]).current_dir(dir);
+            git
+        }
+    };
+    git.env_clear().envs(base_env()).arg("-C").arg(dir);
+    Ok(git)
 }
 
 #[cfg(target_os = "linux")]
@@ -161,11 +195,15 @@ mod linux {
 }
 
 /// A piped command in its own process group with exactly `env`. The child dies with its handle.
-pub fn command(program: &Path, args: &[&str], cwd: &Path, env: &[(OsString, OsString)]) -> Command {
-    let mut command = confined(program);
+pub fn command(
+    program: &Path,
+    args: &[&str],
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+) -> io::Result<Command> {
+    let mut command = confined(program, cwd)?;
     command
         .args(args)
-        .current_dir(cwd)
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::piped())
@@ -173,7 +211,7 @@ pub fn command(program: &Path, args: &[&str], cwd: &Path, env: &[(OsString, OsSt
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .process_group(0);
-    command
+    Ok(command)
 }
 
 /// Waits for its stdin to close, then stops the process group it is in, itself last. It signals
@@ -299,6 +337,7 @@ mod tests {
         let env = base_env();
         let script = "sleep 60 >/dev/null 2>&1 & echo $! > pid";
         let mut leader = command(Path::new("/bin/sh"), &["-c", script], dir, &env)
+            .unwrap()
             .spawn()
             .unwrap();
         let guard = Guard::new(&leader).unwrap();
@@ -331,10 +370,12 @@ mod tests {
             }
         };
         let text = |out: &std::process::Output| String::from_utf8_lossy(&out.stdout).into_owned();
-        // With or without systemd, it is picked before this process.
+        // With or without systemd, it is picked before this process. A score only ever goes up.
+        let own = std::fs::read_to_string("/proc/self/oom_score_adj").unwrap();
+        let score = own.trim().parse::<i32>().unwrap().max(300);
         let script = "cat /proc/self/oom_score_adj; echo \"[$XDG_RUNTIME_DIR]\"; test $$ -gt 0";
-        let out = run(confined("sh"), script).await;
-        assert_eq!(text(&out), "300\n[]\n");
+        let out = run(scoped("sh"), script).await;
+        assert_eq!(text(&out), format!("{score}\n[]\n"));
         // `$$` reached the shell as written.
         assert!(out.status.success());
         let small = linux::open(64 << 20, &["MemorySwapMax=0"]).unwrap();
@@ -342,7 +383,7 @@ mod tests {
             eprintln!("no systemd user manager here: the memory limit was not tested");
             return;
         }
-        let beside = tokio::spawn(run(confined("sh"), "sleep 3; cat /proc/self/cgroup"));
+        let beside = tokio::spawn(run(scoped("sh"), "sleep 3; cat /proc/self/cgroup"));
         let hog = linux::command(&small, OsStr::new("sh"));
         // A fixed amount, and none of it is captured: this process has no limit of its own.
         let script = "python3 -c 'x = bytearray(256 << 20)' && echo survived";

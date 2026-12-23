@@ -18,13 +18,13 @@ struct Seen {
     cut: usize,
 }
 
-struct Service {
-    port: u16,
+pub(super) struct Service {
+    pub(super) port: u16,
     seen: Arc<Mutex<Seen>>,
 }
 
 impl Service {
-    fn requests(&self) -> Vec<String> {
+    pub(super) fn requests(&self) -> Vec<String> {
         self.seen.lock().unwrap().requests.clone()
     }
 }
@@ -111,11 +111,21 @@ fn start(dir: &Path, log: &Path) -> Resident {
 }
 
 /// A project whose Owner has allowed one model for each harness, and one page of a service.
-fn ready() -> (tempfile::TempDir, String, PathBuf, Service, Resident) {
+pub(super) fn ready() -> (tempfile::TempDir, String, PathBuf, Service, Resident) {
     let (dir, _, project) = space();
     let home = dir.path();
     allow(home, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     wait_for("the first daemon to go", || daemon_gone(home));
+    let bin = home.join("vendor/bin");
+    fs::create_dir_all(&bin).unwrap();
+    for name in [
+        "fake-codex.py",
+        "fake-claude.py",
+        "fake-pi.py",
+        "fake_web.py",
+    ] {
+        fs::copy(fake_codex().with_file_name(name), bin.join(name)).unwrap();
+    }
     let service = service();
     let at = format!("http://127.0.0.1:{}", service.port);
     let config = format!(
@@ -156,7 +166,7 @@ const ALLOWED: [&str; 5] = [
     "svc:tickets:/moved",
 ];
 
-fn outbound(dir: &Path, project: &str, allow: &[&str]) -> (i32, String, String) {
+pub(super) fn outbound(dir: &Path, project: &str, allow: &[&str]) -> (i32, String, String) {
     let mut args = vec!["project", "outbound", project];
     args.extend(allow.iter().flat_map(|grant| ["--allow", grant]));
     if allow.is_empty() {

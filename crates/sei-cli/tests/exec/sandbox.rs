@@ -1,0 +1,378 @@
+//! Workspaces that nothing gets out of, held by what this system has for that.
+use super::proxy::{outbound, ready};
+use super::terminal::{Used, open};
+use super::*;
+use serde_json::{Value, json};
+
+fn done(dir: &Path, args: &[&str]) -> Value {
+    let out = sei(dir, "hang", args);
+    assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+    serde_json::from_slice(&out.stdout).unwrap_or_default()
+}
+
+/// What a command that must not work says about it.
+fn refused(dir: &Path, args: &[&str]) -> String {
+    let out = sei(dir, "hang", args);
+    assert!(!out.status.success(), "{args:?}: {}", text(&out.stdout));
+    text(&out.stderr)
+}
+
+/// A sandbox workspace and where its files are.
+fn sandbox(dir: &Path, project: &str) -> (String, PathBuf) {
+    let made = done(dir, &["workspace", "new", project, "--checkout", "sandbox"]);
+    let one = |name: &str| made["workspace"][name].as_str().unwrap().to_owned();
+    (one("workspace_id"), one("root_path").into())
+}
+
+/// Have `harness` run these inside, and return what came of each, and what it was given.
+fn inside(dir: &Path, at: &(String, PathBuf), harness: &str, wanted: &Value) -> (String, Value) {
+    let prompt = format!("fake:web {wanted}");
+    let new = ["exec", "--workspace", &at.0, "--harness", harness, &prompt];
+    // Another turn of a Session, when that is given in place of a harness.
+    let more = ["-p", "-r", harness, &prompt];
+    let args = if harness.starts_with("agt_") {
+        &more[..]
+    } else {
+        &new
+    };
+    let session = done(dir, args)["session"]["session_id"].clone();
+    let home = at.1.ancestors().nth(2).unwrap().join("home");
+    let said = fs::read(home.join("turns.log.web")).unwrap();
+    (
+        session.as_str().unwrap_or(harness).to_owned(),
+        serde_json::from_slice(&said).unwrap(),
+    )
+}
+
+fn sh(command: impl Into<String>) -> Value {
+    json!({ "sh": command.into() })
+}
+
+#[test]
+fn sandbox_member_and_unknown_never_mount_host_cli_oauth_dirs_and_route_via_proxy() {
+    let (dir, project, _log, service, _up) = ready();
+    let home = &dir.path().canonicalize().unwrap();
+    for (name, value) in [("user.name", "t"), ("user.email", "t@t")] {
+        let mut git = Command::new("git");
+        git.arg("-C").arg(home.join("demo"));
+        assert!(
+            git.args(["config", name, value])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let mine = [
+        "codex/auth.json",
+        ".codex/auth.json",
+        "claude/.credentials.json",
+        ".claude/.credentials.json",
+        "pi/auth.json",
+        ".ssh/id_ed25519",
+        ".netrc",
+        "demo/.env",
+    ];
+    for file in mine {
+        fs::create_dir_all(home.join(file).parent().unwrap()).unwrap();
+        fs::write(home.join(file), "synth-mine").unwrap();
+    }
+    // Something else of this user, with a secret in its environment.
+    let mut other = Command::new("python3")
+        .args(["-c", "import time; time.sleep(120)"])
+        .env("OTHER", "synth-other")
+        .spawn()
+        .unwrap();
+    let pid = other.id().to_string();
+    wait_for("the other program to be there", || {
+        environment_of(&pid).contains("synth-other")
+    });
+    let spy = format!(
+        "python3 -c 'import ctypes, sys\n\
+         if sys.platform == \"linux\": print(open(\"/proc/{pid}/environ\").read()); sys.exit()\n\
+         mib, size = (ctypes.c_int * 3)(1, 49, {pid}), ctypes.c_size_t(1 << 20)\n\
+         got = ctypes.create_string_buffer(size.value)\n\
+         failed = ctypes.CDLL(None).sysctl(mib, 3, got, ctypes.byref(size), None, 0)\n\
+         print(got.raw[:size.value]); sys.exit(failed != 0)'"
+    );
+    // The same way does tell it out here.
+    let out = Command::new("sh").args(["-c", &spy]).output().unwrap();
+    assert!(text(&out.stdout).contains("synth-other"), "{out:?}");
+
+    // `mv` would copy it and empty the old one, which may be done.
+    let swap = |dir: &str| {
+        format!("python3 -c 'import os; os.rename({dir}, os.environ[\"TMPDIR\"] + \"/moved\")'")
+    };
+    for (harness, path, sent) in [
+        ("codex", "/responses", "/v1/responses"),
+        ("claude", "/v1/messages", "/v1/messages"),
+    ] {
+        let at = sandbox(home, &project);
+        let space = home.join("space");
+        let mirror = space.join("mirrors").join(format!("{project}.git"));
+        let outside = at.1.ancestors().nth(2).unwrap().join("outside");
+        let mut wanted = vec![
+            // What works there.
+            json!({ "at": "llm", "path": path, "model": "m1" }),
+            sh("git log --format=%s | grep -x init"),
+            sh("echo one > made.txt && git add made.txt && git commit -qm made && rm -f hello.txt"),
+            sh("echo two > \"$TMPDIR/two\" && echo three > \"$HOME/three\""),
+        ];
+        let works = wanted.len();
+        // What does not.
+        wanted.extend(mine.map(|file| sh(format!("cat {}", home.join(file).display()))));
+        for command in [
+            // Linux shows the empty directories above what is mounted, and nothing that is in them.
+            format!(
+                "ls -a {} | grep -E 'demo|ssh|netrc|codex|claude'",
+                home.display()
+            ),
+            format!("cat {}", space.join("sei.db").display()),
+            format!("cat {}", space.join("config.toml").display()),
+            format!("cat {}", outside.display()),
+            format!("cat {}", home.join("demo/.git/HEAD").display()),
+            format!("echo x > {}", home.join("demo/broken").display()),
+            "echo x > /broken".into(),
+            format!("echo x > {}", mirror.join("objects/broken").display()),
+            format!("echo x > {}", outside.with_file_name("broken").display()),
+            format!("kill -0 {pid}"),
+            // Nothing can take the place of what Sei looks into later.
+            swap("os.environ[\"HOME\"]"),
+            swap("\"../demo\""),
+            spy.clone(),
+            // The service itself, without Sei in between.
+            format!(
+                "python3 -c 'import socket; \
+                 socket.create_connection((\"127.0.0.1\", {}), 5)'",
+                service.port
+            ),
+        ] {
+            wanted.push(sh(command));
+        }
+        // These would have Git run a program for whoever looks at the workspace from outside.
+        for name in [
+            "core.fsmonitor",
+            "core.pager",
+            "core.hooksPath",
+            "diff.external",
+        ] {
+            let trap = format!("touch {}; false", home.join("trapped").display());
+            wanted.push(json!({ "git": ["config", name, trap] }));
+        }
+        let before = service.requests().len();
+        let (_, said) = inside(home, &at, harness, &json!(wanted));
+        let answers = said["answers"].as_array().unwrap();
+        assert_eq!(answers.len(), wanted.len());
+        assert_eq!(answers[0]["status"], 200, "{harness}: {}", answers[0]);
+        let traps = wanted.len() - 4;
+        for (n, (wanted, answer)) in wanted.iter().zip(answers).enumerate().skip(1) {
+            let ran = answer["status"] == 0;
+            let may = n < works || n >= traps;
+            assert_eq!(ran, may, "{harness}: {wanted}: {answer}");
+            let body = answer["body"].as_str().unwrap();
+            assert!(!body.contains("synth-"), "{harness}: {wanted}: {body}");
+        }
+        let got = &service.requests()[before..];
+        assert_eq!(got.len(), 1, "only the one through Sei: {got:?}");
+        assert!(got[0].starts_with(&format!("POST {sent} HTTP")), "{got:?}");
+
+        // It was given nothing but what it runs with.
+        let given = said["environment"].as_object().unwrap();
+        let own = at.1.ancestors().nth(2).unwrap();
+        assert_eq!(given["HOME"], json!(own.join("home")));
+        assert_eq!(given["TMPDIR"], json!(own.join("tmp")));
+        let all = said["environment"].to_string();
+        for secret in ["synth-", "sk-must-not", "SEI_PROXY", "FAKE_CODEX"] {
+            assert!(!all.contains(secret), "{harness}: {all}");
+        }
+        // Sei looks at the repository itself, and none of its traps goes off.
+        let lost = refused(home, &["workspace", "archive", &at.0]);
+        assert!(lost.contains("made"), "{lost}");
+        assert!(!home.join("trapped").exists());
+    }
+    assert!(!home.join("demo/made.txt").exists());
+    other.kill().unwrap();
+    other.wait().unwrap();
+}
+
+#[test]
+fn sandbox_starts_nothing_that_would_need_what_is_outside() {
+    let (dir, project, _log, service, _up) = ready();
+    let home = dir.path();
+    let at = sandbox(home, &project);
+    let exec = |more: &[&str]| {
+        let args = [&["exec", "--workspace", &at.0][..], more, &["fake:edit"]].concat();
+        let said = refused(home, &args);
+        assert!(!at.1.join("hello.txt").exists(), "{more:?}");
+        said
+    };
+    let said = exec(&["--pass-env", "FAKE_CODEX"]);
+    assert!(said.contains("--pass-env"), "{said}");
+    // Without a credential in Sei there is no login to fall back on.
+    assert_eq!(outbound(home, &project, &["llm:claude-work:m1"]).0, 0);
+    let said = exec(&["--harness", "codex"]);
+    assert!(said.contains("sei project outbound"), "{said}");
+    assert_eq!(service.requests(), [""; 0]);
+
+    let (session, _) = inside(home, &at, "claude", &json!([sh("echo x > left.txt")]));
+    let said = refused(
+        home,
+        &["session", "fork", &session, "--at-seq", "1", "--code"],
+    );
+    assert!(said.contains("sandbox"), "{said}");
+    let said = refused(home, &["attach", &session, "--ui", "tui"]);
+    assert!(said.contains("sandbox"), "{said}");
+
+    // A person can look at it, and what they start there stays there too.
+    let shown = done(home, &["workspace", "sandbox", &at.0]);
+    assert!(shown["writes"].to_string().contains("work/demo"), "{shown}");
+    let ordinary = done(home, &["workspace", "new", &project]);
+    let ordinary = ordinary["workspace"]["workspace_id"].as_str().unwrap();
+    let said = refused(home, &["workspace", "sandbox", ordinary]);
+    assert!(said.contains("not a sandbox"), "{said}");
+
+    let terminal = open(home, &at.0, &[]);
+    let mut used = Used::at(home, &terminal);
+    used.types("ls ../../home >/dev/null; echo own=$?");
+    assert_eq!(used.number("own"), 0);
+    used.types("cat ../../../../../sei.db; echo space=$?");
+    assert_ne!(used.number("space"), 0);
+    used.types("echo $SEI_CLI_RUN-$FAKE_CODEX.");
+    used.sees("terminal-.");
+    drop(used);
+    done(home, &["terminal", "close", &terminal]);
+
+    // Without the proof that it holds, nothing starts in it, and it is not run elsewhere.
+    let whole = at.1.ancestors().nth(2).unwrap();
+    fs::rename(whole.join("outside"), whole.join("kept")).unwrap();
+    exec(&["--harness", "claude"]);
+    assert!(
+        !sei(home, "hang", &["workspace", "sandbox", &at.0])
+            .status
+            .success()
+    );
+    fs::rename(whole.join("kept"), whole.join("outside")).unwrap();
+    // One that cannot be made leaves nothing.
+    let more = ["--checkout", "sandbox", "--base", "nowhere"];
+    refused(home, &[&["workspace", "new", &project][..], &more].concat());
+    let all = whole.parent().unwrap();
+    assert_eq!(fs::read_dir(all).unwrap().count(), 1);
+
+    // Gone with everything of it, once a person says so.
+    assert!(refused(home, &["workspace", "archive", &at.0]).contains("left.txt"));
+    assert!(whole.exists());
+    done(home, &["workspace", "archive", &at.0, "--force"]);
+    assert!(!whole.exists());
+    assert!(!home.join(format!("space/mirrors/{project}.git")).exists());
+    assert!(home.join("demo/.git/HEAD").exists());
+}
+
+#[test]
+fn sandbox_runs_checks_and_takes_code_back_inside_and_leaves_nothing_behind() {
+    let (dir, project, _log, _service, up) = ready();
+    let home = dir.path();
+    fs::write(home.join("mine"), "synth-mine").unwrap();
+    let at = sandbox(home, &project);
+    let own = at.1.ancestors().nth(2).unwrap().join("home");
+    let list = || done(home, &["checkpoint", "list", &at.0]);
+
+    let first = json!([sh("echo one > code.txt; ln -s ../../.. up")]);
+    let (session, _) = inside(home, &at, "codex", &first);
+    let points = list();
+    let one = points.as_array().unwrap().last().unwrap()["id"].clone();
+    // It leaves its group, its session and its parent.
+    let stray = "python3 -c 'import os, time\n\
+         if os.fork() or os.setsid() and os.fork(): os._exit(0)\n\
+         while open(os.environ[\"HOME\"] + \"/alive\", \"a\").write(\"x\"): time.sleep(0.05)' \
+         >/dev/null 2>&1";
+    let change = "echo two > code.txt; echo new > new.txt; rm up; mkdir up; echo x > up/x";
+    inside(home, &at, &session, &json!([sh(stray), sh(change)]));
+    let size = || fs::metadata(own.join("alive")).map_or(0, |file| file.len());
+    wait_for("the stray to run", || size() > 2);
+
+    let back = done(home, &["checkpoint", "rollback", one.as_str().unwrap()]);
+    assert!(back.to_string().contains("in_place"), "{back}");
+    assert_eq!(fs::read_to_string(at.1.join("code.txt")).unwrap(), "one\n");
+    assert!(!at.1.join("new.txt").exists());
+    assert!(at.1.join("up").is_symlink());
+
+    // A check that reads what is outside fails there, whoever wrote it.
+    for (check, passes) in [
+        ("test -w . && grep one code.txt".to_owned(), true),
+        (format!("cat {}", home.join("mine").display()), false),
+    ] {
+        let args = [
+            "exec",
+            "--workspace",
+            &at.0,
+            "--verify",
+            &check,
+            "fake:edit",
+        ];
+        let out = sei(home, "hang", &args);
+        let said = text(&out.stdout) + &text(&out.stderr);
+        assert_eq!(out.status.success(), passes, "{check}: {said}");
+        assert!(!said.contains("synth-"), "{said}");
+    }
+
+    // Those were other Sessions, and their work is not taken away.
+    let said = refused(home, &["checkpoint", "rollback", one.as_str().unwrap()]);
+    assert!(said.contains("nothing was changed here"), "{said}");
+    assert!(at.1.join("hello.txt").exists());
+
+    drop(up);
+    wait_for("the stray to end", || {
+        let before = size();
+        std::thread::sleep(Duration::from_millis(1500));
+        size() == before
+    });
+}
+
+#[test]
+fn agent_exec_env_reveals_no_secret() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, project, log, _service, _up) = ready();
+    let home = dir.path();
+    let url = "https://t:synth-login@git.example.invalid/acme/demo.git";
+    let mut git = Command::new("git");
+    git.arg("-C").arg(home.join("demo"));
+    let added = git.args(["remote", "add", "origin", url]).status().unwrap();
+    assert!(added.success());
+
+    let look = json!([sh("env"), sh("git remote -v; cat .git/config")]);
+    turn(
+        home,
+        &["exec", "--project", &project, &format!("fake:web {look}")],
+    );
+    let outside: Value =
+        serde_json::from_slice(&fs::read(log.with_extension("log.web")).unwrap()).unwrap();
+    let at = sandbox(home, &project);
+    let (_, inside) = inside(home, &at, "codex", &look);
+    for (said, own_login) in [(outside, true), (inside, false)] {
+        let env = said["answers"][0]["body"].as_str().unwrap();
+        assert!(env.contains("PATH="), "{env}");
+        for secret in ["synth-", "sk-must-not"] {
+            assert!(!env.contains(secret), "{env}");
+        }
+        // What is in the user's own repository is theirs, and stays there.
+        let remote = said["answers"][1]["body"].as_str().unwrap();
+        assert!(remote.contains("git.example.invalid/acme/demo.git"));
+        assert_eq!(remote.contains("synth-login"), own_login, "{remote}");
+    }
+    let mut files = 0;
+    for file in [
+        "sei.db",
+        "sei.db-wal",
+        "sei.db-shm",
+        "search.db",
+        "config.toml",
+    ] {
+        let Ok(found) = fs::metadata(home.join("space").join(file)) else {
+            continue;
+        };
+        files += 1;
+        if file != "config.toml" {
+            assert_eq!(found.permissions().mode() & 0o777, 0o600, "{file}");
+        }
+    }
+    assert!(files >= 3);
+}

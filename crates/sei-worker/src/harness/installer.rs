@@ -115,7 +115,7 @@ fn locate(program: &str) -> Option<(PathBuf, bool)> {
 }
 
 async fn ask(program: &Path, args: &[&str]) -> io::Result<std::process::Output> {
-    let child = command(program, args, Path::new("/"), &base_env()).spawn()?;
+    let child = command(program, args, Path::new("/"), &base_env())?.spawn()?;
     tokio::time::timeout(ASK, child.wait_with_output())
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "it did not answer in time"))?
@@ -296,6 +296,7 @@ pub(super) async fn download(url: &str) -> Result<Vec<u8>, SeiError> {
         url,
     ];
     let out = command(Path::new("curl"), &args, Path::new("/"), &base_env())
+        .map_err(internal)?
         .output()
         .await
         .map_err(internal)?;
@@ -313,7 +314,7 @@ pub(super) async fn download(url: &str) -> Result<Vec<u8>, SeiError> {
 
 /// Run a vendor's own program to its end, in a group that never outlives this call.
 async fn run(program: &Path, args: &[&OsStr]) -> Result<(), SeiError> {
-    let mut command = command(program, &[], Path::new("/"), &base_env());
+    let mut command = command(program, &[], Path::new("/"), &base_env()).map_err(internal)?;
     let child = command
         .args(args)
         .stdin(std::process::Stdio::null())

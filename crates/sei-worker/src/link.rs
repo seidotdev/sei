@@ -241,8 +241,19 @@ fn snapshot(cwd: &std::path::Path) -> io::Result<BTreeMap<String, Option<[u8; 32
     crate::loss::uncommitted(cwd)?
         .into_iter()
         .map(|path| {
-            let hash = match std::fs::read(cwd.join(&path)) {
-                Ok(bytes) => Some(Sha256::digest(&bytes).into()),
+            // What a link leads to is not in the workspace, and could be endless.
+            let file = cwd.join(&path);
+            let read = std::fs::symlink_metadata(&file).and_then(|meta| {
+                let mut hash = Sha256::new();
+                if meta.is_symlink() {
+                    hash.update(std::fs::read_link(&file)?.as_os_str().as_encoded_bytes());
+                } else if meta.is_file() {
+                    io::copy(&mut std::fs::File::open(&file)?, &mut hash)?;
+                }
+                Ok(hash.finalize().into())
+            });
+            let hash = match read {
+                Ok(hash) => Some(hash),
                 Err(e)
                     if matches!(
                         e.kind(),

@@ -7,6 +7,7 @@ use sei_types::{
     id::{WorkspaceId, WorkspaceSurfaceId},
     schema::WorkspaceSurface,
 };
+use sei_worker::sandbox::Sandbox;
 
 fn surface_id(params: &Value) -> Result<WorkspaceSurfaceId, SeiError> {
     (params["surface_id"].as_str())
@@ -60,6 +61,12 @@ async fn screen(view: &View, params: &Value) -> Result<(WorkspaceId, Wanted), Se
         )
     })?;
     let root = Path::new(&workspace.root_path);
+    if (Sandbox::of(root).map_err(internal)?).is_some() {
+        // Its way to the model is open only during a turn.
+        return Err(conflict(
+            "a Session in a sandbox has no screen of its own; use `sei attach`",
+        ));
+    }
     let (args, mut env) = sei_worker::harness::screen(&harness, &thread, root)
         .ok_or_else(|| conflict(&format!("{harness} has no screen that Sei can open safely")))?;
     let (names, _) = approved_env(view, workspace.project_id, params).await?;

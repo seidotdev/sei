@@ -598,10 +598,17 @@ impl Checkpoints {
                 None => Some("Sei has no earlier checkpoint to tell whether the directory changed"),
             }
         };
+        let sandboxed = sei_worker::sandbox::Sandbox::of(&dirs[0]).map_err(io_error)?;
+        let sandboxed = sandboxed.is_some();
         let result = match why {
             None => self.in_place(&goal_refs, &pre_refs, dirs[0].clone()).await.map(|()| {
                 json!({ "mode": "in_place", "state": goal_refs.state() })
             }),
+            // Beside a sandbox its code would be outside of it.
+            Some(reason) if sandboxed => Err(error(
+                ErrorCode::Conflict,
+                format!("{reason}, so nothing was changed here"),
+            )),
             Some(reason) if in_place_only => Err(error(
                 ErrorCode::Conflict,
                 format!("{reason}, so nothing was changed here; a fork can take the code along"),

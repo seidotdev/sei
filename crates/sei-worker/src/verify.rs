@@ -168,7 +168,7 @@ fn lexical(root: &Path, word: &str) -> Option<String> {
 }
 
 fn test_files(root: &Path) -> io::Result<Vec<String>> {
-    let listed = git_cow::git(
+    let listed = crate::checkout::git(
         root,
         &[
             "ls-files",
@@ -288,8 +288,7 @@ pub async fn run(
     }
     let start = Instant::now();
     let spawned = command(Path::new("/bin/sh"), &["-c", &check.command], root, env)
-        .stdin(std::process::Stdio::null())
-        .spawn();
+        .and_then(|mut command| command.stdin(std::process::Stdio::null()).spawn());
     let mut child = match spawned {
         Ok(child) => child,
         Err(e) => {

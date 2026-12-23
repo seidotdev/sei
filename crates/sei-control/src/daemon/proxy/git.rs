@@ -195,12 +195,13 @@ async fn push(
 
 /// Whether `new` has everything that `old` has, by the commits in this checkout.
 async fn goes_on(code: &Path, old: &str, new: &str) -> bool {
-    let mut git = tokio::process::Command::new("git");
-    git.env_clear().envs(sei_worker::process::base_env());
+    let Ok(git) = sei_worker::process::git(code) else {
+        return false;
+    };
+    let mut git = tokio::process::Command::from(git);
     // Whoever pushes could write files there that make one commit look like another.
     git.env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_GRAFT_FILE", "/dev/null");
-    git.arg("-C").arg(code);
     git.args([
         "-c",
         "core.commitGraph=false",

@@ -7,6 +7,7 @@ use sei_types::{
     schema::CheckoutKind,
     store::{Cut, CutPoint, SessionFork, SessionRewind},
 };
+use sei_worker::sandbox::Sandbox;
 
 fn conflict(message: impl AsRef<str>) -> SeiError {
     error(ErrorCode::Conflict, message.as_ref())
@@ -41,11 +42,20 @@ pub(super) async fn fork(
         return Ok(json!(original));
     }
     if request.with_code {
+        let source = resolve(&shared.store, &session_id.to_string()).await?;
+        if let Some(id) = source.workspace_id {
+            let root = shared.store.workspace(id).await?.root_path;
+            if (Sandbox::of(Path::new(&root)).map_err(internal)?).is_some() {
+                // The copy would be an ordinary worktree, and what is in it would run outside.
+                return Err(conflict(
+                    "code from a sandbox does not leave it with a fork; fork only the conversation",
+                ));
+            }
+        }
         let cut = (shared.store.preview_cut(session_id, CutPoint::At(at_seq))).await?;
         let snapshot = cut.checkpoint_id.ok_or_else(|| conflict(NO_CODE))?;
         let (commit, head) = shared.checkpoints.commit_of(snapshot).await?;
-        let project = resolve(&shared.store, &session_id.to_string())
-            .await?
+        let project = source
             .project_id
             .ok_or_else(|| conflict("the Session's project is gone"))?;
         // Its own worktree, so the source and whoever works there are not disturbed.
@@ -56,6 +66,7 @@ pub(super) async fn fork(
                 project,
                 None,
                 CheckoutKind::Worktree,
+                false,
                 Some(commit.clone()),
                 Vec::new(),
                 format!("{key}:code"),

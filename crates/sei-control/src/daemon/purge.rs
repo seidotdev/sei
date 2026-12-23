@@ -160,12 +160,24 @@ async fn records(
     copies: Vec<VendorCopy>,
 ) -> Result<Vec<(VendorCopy, Option<Vec<PathBuf>>)>, SeiError> {
     let env = shared.ambient.clone();
+    let sandboxes = shared.path.join("sandboxes");
     let look = move || {
+        let homes = sei_worker::sandbox::homes(&sandboxes);
         let env = |name: &str| env.get(name).cloned().or_else(|| std::env::var(name).ok());
         let find = |copy: &VendorCopy| {
             let format = Format::named(&copy.provider)?;
             let id = copy.native_id.parse().ok()?;
-            format.records(env, &id).ok()
+            let mut found = format.records(env, &id).ok()?;
+            for home in &homes {
+                let env = |name: &str| (name == "HOME").then(|| home.display().to_string());
+                // What runs in there could have put a link in the way.
+                let inside = |path: &PathBuf| {
+                    let real = path.parent().and_then(|dir| dir.canonicalize().ok());
+                    real.is_some_and(|dir| dir.starts_with(home))
+                };
+                found.extend(format.records(env, &id).ok()?.into_iter().filter(inside));
+            }
+            Some(found)
         };
         (copies.into_iter())
             .map(|copy| {

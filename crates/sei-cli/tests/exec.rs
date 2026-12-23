@@ -75,16 +75,17 @@ fn add(dir: &Path, path: &Path) -> String {
 
 fn command(dir: &Path, mode: &str, args: &[&str]) -> Command {
     let mut command = Command::new(SEI);
+    // Installed like the real ones, where a test needs that.
+    let installed = dir.join("vendor/bin/fake-codex.py");
+    let codex = Some(installed).filter(|file| file.exists());
+    let codex = codex.unwrap_or_else(fake_codex);
     command
         .arg("--home")
         .arg(dir.join("space"))
         .args(args)
-        .env("SEI_CODEX_BIN", fake_codex())
-        .env(
-            "SEI_CLAUDE_BIN",
-            fake_codex().with_file_name("fake-claude.py"),
-        )
-        .env("SEI_PI_BIN", fake_codex().with_file_name("fake-pi.py"))
+        .env("SEI_CODEX_BIN", &codex)
+        .env("SEI_CLAUDE_BIN", codex.with_file_name("fake-claude.py"))
+        .env("SEI_PI_BIN", codex.with_file_name("fake-pi.py"))
         .env("FAKE_CODEX", mode)
         // Session files are written there, and never where the real CLIs keep theirs.
         .env("CODEX_HOME", dir.join("codex"))
@@ -4578,6 +4579,9 @@ mod purging;
 
 #[path = "exec/remote.rs"]
 mod remote;
+
+#[path = "exec/sandbox.rs"]
+mod sandbox;
 
 #[path = "exec/tasks.rs"]
 mod tasks;

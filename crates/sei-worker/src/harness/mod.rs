@@ -13,6 +13,7 @@ pub mod registry;
 use crate::{
     policy::{Access, Decision, Policy},
     process::{self, Guard},
+    sandbox::Sandbox,
     stream::Redactor,
 };
 pub use acp::UNCONTAINED;
@@ -280,6 +281,32 @@ impl TurnSpec {
     fn model_proxy(&self) -> Option<(String, &str)> {
         self.proxy.as_ref()?.model()
     }
+
+    /// Whether it runs in a sandbox. What cannot be told apart counts as one, and does not start.
+    fn isolated(&self) -> bool {
+        !matches!(Sandbox::of(&self.cwd), Ok(None))
+    }
+
+    /// Why this turn cannot run in a sandbox: nothing of the user's is in one.
+    fn kept_out(&self) -> Option<&'static str> {
+        let own = |(name, _): &(OsString, OsString)| {
+            (name.to_str()).is_some_and(|n| n == "SEI_CLI_RUN" || process::BASE_ENV.contains(&n))
+        };
+        if !matches!(self.engine, Engine::Codex | Engine::Claude) {
+            // Pi's files are written by this process, and ACP engines have not been tried.
+            Some("only codex and claude run in a sandbox yet")
+        } else if !self.env.iter().all(own) {
+            Some("a sandbox gets no variables of yours; leave out --pass-env")
+        } else if self.model_proxy().is_none() {
+            Some(
+                "in a sandbox the harness has no login of its own; keep the model's credential in \
+                 config.toml and allow it with `sei project outbound <project> --allow \
+                 llm:<credential>:<model>`",
+            )
+        } else {
+            None
+        }
+    }
 }
 
 /// Live text from one stream is merged over this window before it is sent.
@@ -424,6 +451,12 @@ impl Runtime {
     /// Start the vendor and open its thread. Nothing of the process is left when this fails.
     async fn start(spec: &TurnSpec) -> Result<Self, (NotSent, io::Error)> {
         let approvals = Arc::new(Approvals::new(spec.policy.clone(), spec.cwd.clone()));
+        if let Some(sandbox) = Sandbox::of(&spec.cwd).map_err(unavailable)? {
+            if let Some(why) = spec.kept_out() {
+                return Err(unavailable(io::Error::other(why)));
+            }
+            sandbox.check().map_err(unavailable)?;
+        }
         // Claude Code and Pi take the ID of a new session; Codex gives one.
         let thread = spec.resume_thread_id.clone();
         let thread = thread.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -447,7 +480,7 @@ impl Runtime {
         env.extend(services.map(|(name, value)| (name.into(), value.into())));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let child = process::command(&spec.program, &args, &spec.cwd, &env)
-            .spawn()
+            .and_then(|mut command| command.spawn())
             .map_err(unavailable)?;
         // If this Worker dies, the guard stops the vendor and what it runs.
         let guard = Guard::new(&child).map_err(unavailable)?;

@@ -4,7 +4,10 @@ use sei_control::{
     cancel,
     effects::{Remote, carry_out, reconcile},
 };
-use sei_store::{EffectStore, ProjectStore, TaskStore, WorkspaceStore, sqlite::StorePool};
+use sei_store::{
+    EffectStore, ProjectStore, TaskStore, WorkspaceStore,
+    sqlite::{StoreError, StorePool},
+};
 use sei_types::{
     id::AgentId,
     schema::{CheckoutKind, ProjectKind, WorkItemKind},
@@ -88,6 +91,10 @@ impl Loopback {
         if self.crash.as_deref() == Some(at) {
             let me = nix::unistd::Pid::this();
             nix::sys::signal::kill(me, nix::sys::signal::Signal::SIGKILL).unwrap();
+            // The signal may reach another thread first; nothing more may happen here.
+            loop {
+                std::thread::park();
+            }
         }
     }
 
@@ -212,7 +219,16 @@ async fn one_that_dies() {
     };
     let given: Value = serde_json::from_str(&given).unwrap();
     let text = |key: &str| given[key].as_str().unwrap().to_owned();
-    let store = StorePool::open(Path::new(&text("space"))).unwrap();
+    // A process that another test starts holds a copy of the closed store's lock until it runs.
+    let start = Instant::now();
+    let store = loop {
+        match StorePool::open(Path::new(&text("space"))) {
+            Err(StoreError::WriterActive) if start.elapsed() < Duration::from_secs(5) => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            opened => break opened.unwrap(),
+        }
+    };
     let intent = EffectIntent {
         operation_id: "release-1".into(),
         agent_id: text("agent").parse().unwrap(),

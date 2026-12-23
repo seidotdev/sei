@@ -22,6 +22,22 @@ impl Loss {
     }
 }
 
+impl std::fmt::Display for Loss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:", self.path)?;
+        for file in &self.uncommitted {
+            write!(f, "\n  not committed: {file}")?;
+        }
+        for commit in &self.unpushed {
+            write!(f, "\n  only here: {commit}")?;
+        }
+        match &self.unreadable {
+            Some(why) => write!(f, "\n  Git could not tell what is in it: {why}"),
+            None => Ok(()),
+        }
+    }
+}
+
 const LIMIT: usize = 50;
 
 /// Inspect `wt`, whose own branch is `branch`.
@@ -70,6 +86,23 @@ fn fill(loss: &mut Loss, wt: &Path, branch: &str) -> std::io::Result<()> {
         {
             loss.uncommitted.push(file.to_owned());
         }
+    }
+    if crate::sandbox::Sandbox::of(wt)?.is_some() {
+        // Its whole repository goes with it, not only this branch.
+        let args = [
+            "log",
+            "--max-count=50",
+            "--format=%h %s",
+            "--exclude=refs/sei/*",
+            "--all",
+            "HEAD",
+            "--not",
+            "--remotes",
+        ];
+        let unpushed = git(wt, &args)?;
+        loss.unpushed.extend(unpushed.lines().map(str::to_owned));
+        loss.uncommitted.truncate(LIMIT);
+        return Ok(());
     }
     let others: Vec<String> = git(wt, &["for-each-ref", "--format=%(refname)", "refs/heads"])?
         .lines()

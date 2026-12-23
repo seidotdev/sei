@@ -34,7 +34,7 @@ fn workspace(dir: &Path, project: &str) -> String {
     workspace.unwrap_or_else(|| panic!("{made}")).to_owned()
 }
 
-fn open(dir: &Path, workspace: &str, more: &[&str]) -> String {
+pub(super) fn open(dir: &Path, workspace: &str, more: &[&str]) -> String {
     let args = [&["terminal", "open", workspace, "--detach"], more].concat();
     done(plain(dir, &args))
 }
@@ -46,7 +46,7 @@ fn listed(dir: &Path) -> Vec<String> {
 }
 
 /// A command that uses a terminal, with pipes in place of a screen and keys.
-struct Used {
+pub(super) struct Used {
     child: std::process::Child,
     shows: Arc<Mutex<String>>,
     says: Arc<Mutex<String>>,
@@ -64,11 +64,11 @@ impl Used {
         Self { child, shows, says }
     }
 
-    fn at(dir: &Path, id: &str) -> Self {
+    pub(super) fn at(dir: &Path, id: &str) -> Self {
         Self::of(plain(dir, &["terminal", "attach", id]))
     }
 
-    fn types(&mut self, line: &str) {
+    pub(super) fn types(&mut self, line: &str) {
         let stdin = self.child.stdin.as_mut().unwrap();
         stdin.write_all(format!("{line}\r").as_bytes()).unwrap();
     }
@@ -77,7 +77,7 @@ impl Used {
         self.shows.lock().unwrap().clone()
     }
 
-    fn sees(&self, text: &str) {
+    pub(super) fn sees(&self, text: &str) {
         let start = Instant::now();
         while !self.shown().contains(text) {
             let waited = start.elapsed();
@@ -87,7 +87,7 @@ impl Used {
     }
 
     /// The number that follows `name=`.
-    fn number(&self, name: &str) -> i64 {
+    pub(super) fn number(&self, name: &str) -> i64 {
         let read = || {
             let shown = self.shown();
             let (_, after) = shown.rsplit_once(&format!("{name}="))?;

@@ -154,7 +154,8 @@ A link inside one of those files may point elsewhere in the project. Sei refuses
 
 | Command | Description |
 |---|---|
-| `sei workspace new <project-id> [--title "..."] [--checkout local\|worktree\|dir\|task_folder] [--base <ref>] [--repo <project-id>]...` | Work in the project folder itself (`local`, the default), in a plain folder (`dir`), on a new branch in a separate worktree (`worktree`), or across several repositories at once (`task_folder`, one `--repo` per repository). A new worktree starts from the committed state of `--base` and never carries your uncommitted changes. If any repository in a task folder fails, the ones already made are removed. |
+| `sei workspace new <project-id> [--title "..."] [--checkout local\|worktree\|sandbox\|dir\|task_folder] [--base <ref>] [--repo <project-id>]...` | Work in the project folder itself (`local`, the default), in a plain folder (`dir`), on a new branch in a separate worktree (`worktree`), in a sealed-off copy (`sandbox`, see [Sandboxes](#sandboxes)), or across several repositories at once (`task_folder`, one `--repo` per repository). A new worktree or sandbox starts from the committed state of `--base` and never carries your uncommitted changes. If any repository in a task folder fails, the ones already made are removed. |
+| `sei workspace sandbox <workspace-id>` | Try out whether the sandbox holds on this machine, then show what it can read, write and reach |
 | `sei workspace approve-hooks <workspace-id>` | Show the repository files that would run and what they enable, then ask you to approve them |
 | `sei workspace settle <workspace-id>` | Run the settle hooks and stop services marked to stop on settle |
 | `sei workspace archive <workspace-id> [--force] [--reason "..."]` | Archive the workspace and, when safe, delete the worktree Sei created for it |
@@ -164,6 +165,29 @@ When the repository's configuration is approved, a new worktree also gets the pa
 Services and background hooks run until the workspace settles or is archived, or the daemon stops. If the daemon is killed instead, they are stopped within a few seconds, even when the command that started them has already exited. Whatever a foreground hook leaves running ends with that hook; mark a hook as `background` to keep it. A process that moves itself to a new session is outside Sei's reach.
 
 Archiving never deletes your own folder, even with `--force`. A worktree Sei created is deleted only when no other workspace uses it, an agent or task worked in it, and it holds nothing unsaved. If it has uncommitted files or commits that exist nowhere else, archiving stops and lists them; `--force` deletes anyway after you have reviewed that list. A worktree whose origin Sei cannot confirm is kept on disk and listed for you to handle. Every cleanup records who asked for it and why.
+
+### Sandboxes
+
+```sh
+sei project outbound <project-id> --allow llm:work:gpt-5.4
+sei workspace new <project-id> --checkout sandbox
+sei exec --workspace <workspace-id> "Update the dependencies and run the tests"
+```
+
+A sandbox is a copy of the repository with its own Git data and its own home folder. The operating system keeps everything that runs in it inside: the harness, its commands, `--verify` checks, hooks, terminals, and Git when Sei looks at the files.
+
+- **It can** change its copy, its home and its temporary folder, and read the system's programs and your repository's history.
+- **It cannot** read your other files, logins, keychain or this Space, see other programs, or change your repository.
+- **Its network** is only what `sei project outbound` lists for the project, through Sei, and only while a turn runs. Package registries are not reachable, so install steps that download something fail.
+- **It needs a model credential in Sei.** Your own Codex or Claude Code login is never available inside, so without a credential the turn does not start. `--pass-env` is refused for the same reason.
+- **Codex and Claude Code** can run in it. Pi and other harnesses cannot yet.
+- **Left out:** `sharedPaths`, `copyInclude`, services, a harness's own screen, and forks that copy the code. Files in Git LFS and submodules are not fetched.
+
+A workspace stays a sandbox for as long as it exists. If this machine cannot isolate it, Sei refuses to create it or to run anything in it, and never falls back to running without a sandbox. macOS has what it needs. Linux needs `bubblewrap` at `/usr/bin/bwrap` and user namespaces. Ubuntu 23.10 and later block those for `bwrap` until AppArmor allows it.
+
+Commits stay in the sandbox. To take them over, fetch from the `root_path` that `sei workspace new` printed, with Git 2.45.1 or newer, and review them first. Do not run Git or open an editor inside that folder yourself: its settings can name programs, and those would run as you.
+
+A sandbox limits what a program can reach. It does not limit how much disk space it uses, and it does not protect against a flaw in the operating system.
 
 ## Terminals
 

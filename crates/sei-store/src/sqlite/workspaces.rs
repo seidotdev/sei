@@ -43,18 +43,22 @@ fn caller_key(
     }
 }
 
+/// Agent `a` works in checkout `c`. One that names no checkout has its workspace's.
+const HERE: &str = "(a.checkout_id=c.id OR (a.checkout_id IS NULL AND a.workspace_id IN
+    (SELECT o.id FROM workspaces o WHERE o.checkout_id=c.id)))";
+
 fn view(db: &Connection, id: &str) -> Result<WorkspaceView> {
     let row = db
         .query_row(
-            "SELECT w.id,w.project_id,w.checkout_id,w.title,w.triage_status,c.kind,c.root_path,c.branch,
+            &format!("SELECT w.id,w.project_id,w.checkout_id,w.title,w.triage_status,c.kind,c.root_path,c.branch,
                 c.base_ref,c.is_sei_managed,c.repos_json,c.cleaned_at IS NOT NULL,
                 (SELECT count(*) FROM workspaces o WHERE o.checkout_id=c.id AND o.id<>w.id
                    AND o.archived_at IS NULL AND o.deleted_at IS NULL),
-                (SELECT count(*) FROM agents a WHERE a.checkout_id=c.id AND a.status='running'),
-                (SELECT count(*) FROM agents a WHERE a.checkout_id=c.id AND a.deleted_at IS NULL)
+                (SELECT count(*) FROM agents a WHERE a.status='running' AND {HERE}),
+                (SELECT count(*) FROM agents a WHERE a.deleted_at IS NULL AND {HERE})
                  + (SELECT count(*) FROM work_items t WHERE t.workspace_id=w.id)
              FROM workspaces w JOIN checkouts c ON c.id=w.checkout_id
-             WHERE w.id=? AND w.deleted_at IS NULL",
+             WHERE w.id=? AND w.deleted_at IS NULL"),
             [id],
             |r| {
                 Ok((

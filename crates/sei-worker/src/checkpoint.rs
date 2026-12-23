@@ -2,9 +2,10 @@
 //! alive by a `refs/sei/checkpoints/*` ref, so the user's index, status, branch and history never
 //! change. A plain directory is a manifest of regular files and in-tree links; its bytes live in
 //! the Space's blob store, which the caller owns.
+use crate::sandbox::Sandbox;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::OsString,
     fs, io,
     os::unix::fs::{PermissionsExt, symlink},
@@ -13,9 +14,7 @@ use std::{
 
 /// `git -C dir args` with the base environment plus `extra`. Raw stdout, so `-z` paths survive.
 fn git(dir: &Path, extra: &[(&str, &OsString)], args: &[&str]) -> io::Result<Vec<u8>> {
-    let out = std::process::Command::new("git")
-        .env_clear()
-        .envs(crate::process::base_env())
+    let out = crate::process::git(dir)?
         .envs(extra.iter().map(|(k, v)| (k, v)))
         // A snapshot commit needs an identity even where the user configured none.
         .args([
@@ -24,8 +23,6 @@ fn git(dir: &Path, extra: &[(&str, &OsString)], args: &[&str]) -> io::Result<Vec
             "-c",
             "user.email=checkpoint@sei.invalid",
         ])
-        .arg("-C")
-        .arg(dir)
         .args(args)
         .output()?;
     if !out.status.success() {
@@ -89,6 +86,10 @@ pub struct GitSnapshot {
 
 /// The repository root containing `dir`.
 pub fn toplevel(dir: &Path) -> io::Result<PathBuf> {
+    // In a sandbox the repository's own settings could name another directory.
+    if let Some(sandbox) = Sandbox::of(dir)? {
+        return Ok(sandbox.repo().to_owned());
+    }
     Ok(text(git(dir, &[], &["rev-parse", "--show-toplevel"])?).into())
 }
 
@@ -260,16 +261,6 @@ pub fn manifest_changes(from: &Manifest, to: &Manifest) -> Vec<Change> {
         .collect()
 }
 
-/// Files a snapshot holds, by path relative to the repository root.
-fn files(root: &Path, commit: &str) -> io::Result<BTreeSet<Vec<u8>>> {
-    let out = git(root, &[], &["ls-tree", "-r", "-z", "--name-only", commit])?;
-    Ok(out
-        .split(|b| *b == 0)
-        .filter(|p| !p.is_empty())
-        .map(<[u8]>::to_vec)
-        .collect())
-}
-
 /// True when the commit is still in the repository.
 pub fn present(repo: &Path, commit: &str) -> bool {
     git(
@@ -291,26 +282,15 @@ pub fn restore_in_place(target: &GitSnapshot, current: &GitSnapshot) -> io::Resu
             format!("snapshot {} is gone", target.commit),
         ));
     }
-    let keep = files(root, &target.commit)?;
-    for path in files(root, &current.commit)?.difference(&keep) {
-        use std::os::unix::ffi::OsStrExt;
-        let path = root.join(std::ffi::OsStr::from_bytes(path));
-        match fs::remove_file(&path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        // Directories the deleted files leave empty go too, up to the root.
-        let mut dir = path.parent();
-        while let Some(d) = dir.filter(|d| *d != root) {
-            if fs::remove_dir(d).is_err() {
-                break;
-            }
-            dir = d.parent();
-        }
-    }
+    // Git itself deletes and writes, so that it happens where the repository is, and through no
+    // link that was put in the way.
     let index = ScratchIndex::new(root)?;
-    git(root, &index.env(), &["read-tree", &target.commit])?;
-    git(root, &index.env(), &["checkout-index", "-a", "-f"])?;
+    git(root, &index.env(), &["read-tree", &current.commit])?;
+    git(
+        root,
+        &index.env(),
+        &["read-tree", "--reset", "-u", &target.commit],
+    )?;
     Ok(())
 }
 

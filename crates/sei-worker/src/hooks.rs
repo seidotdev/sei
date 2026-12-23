@@ -99,11 +99,10 @@ pub struct HookRun {
     pub timed_out: bool,
 }
 
-fn command(cmd: &str, cwd: &Path) -> Command {
-    let mut command = crate::process::confined("sh");
+fn command(cmd: &str, cwd: &Path) -> io::Result<Command> {
+    let mut command = crate::process::confined("sh", cwd)?;
     command
         .args(["-c", cmd])
-        .current_dir(cwd)
         // Repository commands get no credentials from the daemon's environment.
         .env_clear()
         .envs(base_env())
@@ -112,7 +111,7 @@ fn command(cmd: &str, cwd: &Path) -> Command {
         .stderr(Stdio::null())
         // Its own group, so stopping it also stops everything it started.
         .process_group(0);
-    command
+    Ok(command)
 }
 
 struct Tracked {
@@ -162,7 +161,7 @@ impl Running {
     ) -> io::Result<Vec<HookRun>> {
         let mut runs = Vec::new();
         for hook in hooks {
-            let mut child = command(&hook.cmd, cwd).spawn()?;
+            let mut child = command(&hook.cmd, cwd)?.spawn()?;
             let guard = Guard::new(&child)?;
             if hook.background {
                 self.track(
@@ -209,7 +208,7 @@ impl Running {
         cwd: &Path,
     ) -> io::Result<()> {
         for service in services {
-            let child = command(&service.cmd, cwd).spawn()?;
+            let child = command(&service.cmd, cwd)?.spawn()?;
             let guard = Guard::new(&child)?;
             self.track(
                 workspace,

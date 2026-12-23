@@ -3,7 +3,10 @@
 //! process nor anything it starts ever has a credential, only permissions that Sei made up.
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc, time::Duration};
-use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, UnixStream},
+};
 
 /// The variable that carries [`Given`]. A harness never sees it.
 pub const VARIABLE: &str = "SEI_PROXY";
@@ -58,16 +61,19 @@ impl Local {
         let given: Given = serde_json::from_str(&given)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        let socket = Arc::new(given.socket);
-        tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok((stream, _)) => drop(tokio::spawn(pass(stream, socket.clone()))),
-                    // Too many open files, for one, passes.
-                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        // The way out of a sandbox that has no network at all.
+        #[cfg(target_os = "linux")]
+        {
+            let inside = tokio::net::UnixListener::bind(beside(&std::env::temp_dir()))?;
+            let socket = Arc::new(given.socket.clone());
+            tokio::spawn(async move {
+                loop {
+                    take(inside.accept().await.map(|(stream, _)| stream), &socket).await;
                 }
-            }
-        });
+            });
+        }
+        crate::sandbox::reach(port, std::env::temp_dir())?;
+        tokio::spawn(accept(listener, given.socket));
         Ok(Some(Arc::new(Self {
             port,
             leases: given.leases,
@@ -135,8 +141,36 @@ impl Local {
     }
 }
 
-async fn pass(mut near: TcpStream, socket: Arc<PathBuf>) {
-    let _ = near.set_nodelay(true);
+/// Where a Worker with `files` as its directory takes what comes out of its sandboxes.
+#[cfg(target_os = "linux")]
+pub(crate) fn beside(files: &std::path::Path) -> PathBuf {
+    files.join("out.sock")
+}
+
+/// Pass every connection on to `socket`, for ever.
+pub(crate) async fn accept(listener: TcpListener, socket: PathBuf) {
+    let socket = Arc::new(socket);
+    loop {
+        let next = listener.accept().await.map(|(stream, _)| {
+            let _ = stream.set_nodelay(true);
+            stream
+        });
+        take(next, &socket).await;
+    }
+}
+
+async fn take<S>(next: io::Result<S>, socket: &Arc<PathBuf>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    match next {
+        Ok(stream) => drop(tokio::spawn(pass(stream, socket.clone()))),
+        // Too many open files, for one, passes.
+        Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+    }
+}
+
+async fn pass(mut near: impl AsyncRead + AsyncWrite + Unpin, socket: Arc<PathBuf>) {
     let connected = tokio::time::timeout(CHANGE, async {
         loop {
             match UnixStream::connect(&*socket).await {

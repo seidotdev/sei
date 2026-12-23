@@ -209,6 +209,16 @@ enum Command_ {
         #[arg(long = "window-secs", default_value_t = sei_worker::link::WINDOW.as_secs())]
         window: u64,
     },
+    /// Pass one port on to a socket while a program runs. Started inside a sandbox.
+    #[command(hide = true)]
+    Inside {
+        #[arg(long)]
+        port: u16,
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(last = true, required = true)]
+        program: Vec<std::ffi::OsString>,
+    },
     /// Host one terminal. Started by the daemon.
     #[command(hide = true)]
     PtyHost {
@@ -246,7 +256,8 @@ enum Workspace {
         project_id: String,
         #[arg(long)]
         title: Option<String>,
-        /// local, worktree, dir or task_folder.
+        /// local, worktree, sandbox, dir or task_folder. A sandbox is a copy with a repository and
+        /// a home of its own, and nothing that runs in it gets out.
         #[arg(long, default_value = "local")]
         checkout: String,
         /// Start point for a new branch.
@@ -267,6 +278,8 @@ enum Workspace {
         #[arg(long, default_value = "archived with sei workspace archive")]
         reason: String,
     },
+    /// Show what a sandbox workspace can read, write and reach, after trying it out.
+    Sandbox { workspace_id: String },
     /// Review and approve the repository configuration this workspace would run.
     ApproveHooks { workspace_id: String },
 }
@@ -823,6 +836,14 @@ fn main() -> ExitCode {
                     program,
                 };
                 return (sei_worker::terminal::host(spec).await).map_err(|e| (1, e.to_string()));
+            }
+            Command_::Inside {
+                port,
+                socket,
+                program,
+            } => {
+                let code = sei_worker::sandbox::inside(port, socket, program).await;
+                std::process::exit(code.map_err(|e| (1, e.to_string()))?);
             }
             Command_::Worker { rejoin, window } => {
                 let mut terminate =
@@ -2113,6 +2134,10 @@ async fn workspace(home: &Path, action: Workspace) -> Result<(), LinkError> {
                 None,
             )
             .await
+        }
+        Workspace::Sandbox { workspace_id } => {
+            let params = json!({ "workspace_id": workspace_id });
+            send(home, "workspace.sandbox", params, None).await
         }
         Workspace::Archive {
             workspace_id,

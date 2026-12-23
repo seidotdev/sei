@@ -2273,13 +2273,13 @@ async fn handle(
         "workspace.create" => {
             let kind = match params["checkout"].as_str().unwrap_or("local") {
                 "local" => CheckoutKind::LocalCheckout,
-                "worktree" => CheckoutKind::Worktree,
+                "worktree" | "sandbox" => CheckoutKind::Worktree,
                 "dir" => CheckoutKind::Directory,
                 "task_folder" => CheckoutKind::TaskFolder,
                 _ => {
                     return Err(error(
                         ErrorCode::InvalidParams,
-                        "checkout must be local, worktree, dir or task_folder",
+                        "checkout must be local, worktree, sandbox, dir or task_folder",
                     ));
                 }
             };
@@ -2297,6 +2297,7 @@ async fn handle(
                     project_id(params)?,
                     params["title"].as_str().map(str::to_owned),
                     kind,
+                    params["checkout"] == "sandbox",
                     params["base"].as_str().map(str::to_owned),
                     repos,
                     key.unwrap_or_else(|| ulid::Ulid::generate().to_string()),
@@ -2304,6 +2305,7 @@ async fn handle(
                 .await?;
             serde_json::to_value(opened).map_err(internal)
         }
+        "workspace.sandbox" => shared.workspaces.sandbox(workspace_id(params)?).await,
         "workspace.inspect_hooks" => shared.workspaces.hooks_review(workspace_id(params)?).await,
         "workspace.approve_hooks" => {
             let reviewed = params["config_sha256"]
@@ -2644,6 +2646,7 @@ async fn own_checkout(
         project,
         Some(title.to_owned()),
         CheckoutKind::LocalCheckout,
+        false,
         None,
         Vec::new(),
         format!("{key}/workspace"),

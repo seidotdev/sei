@@ -6,6 +6,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Sandbox workspaces need both, and Ubuntu keeps user namespaces from bubblewrap.
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: rustup update stable --no-self-update
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo fmt --all --check
