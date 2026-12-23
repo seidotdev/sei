@@ -626,7 +626,7 @@ impl Drop for Far {
 fn a_machine_is_set_up_over_ssh_and_needs_no_ssh_afterwards() {
     let (dir, _project, _log, _service, _up) = ready();
     let home = dir.path();
-    let far = Far(tempfile::tempdir().unwrap());
+    let far = Far(tempfile::tempdir_in("/tmp").unwrap());
     let there = far.0.path();
     let bin = home.join("bin");
     fs::create_dir(&bin).unwrap();

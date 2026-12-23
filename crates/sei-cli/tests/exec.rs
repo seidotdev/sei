@@ -2588,6 +2588,14 @@ fn a_finished_turn_is_searchable_at_once_and_a_bots_mirror_is_written_by_the_dae
     });
 }
 
+/// The command lines of all processes on this machine.
+fn processes() -> String {
+    let all = Command::new("ps")
+        .args(["-axww", "-o", "command="])
+        .output();
+    text(&all.unwrap().stdout)
+}
+
 /// Run `sei` at a terminal of its own; returns its exit code and everything shown there.
 fn at_terminal(command: Command) -> (i32, String) {
     typing(command, "")
@@ -2595,7 +2603,16 @@ fn at_terminal(command: Command) -> (i32, String) {
 
 /// The same, with somebody who types this.
 fn typing(mut command: Command, typed: &str) -> (i32, String) {
-    let spawn = "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))";
+    // The Python that comes with macOS waits for good at the end, unless that is an error.
+    let spawn = r#"
+import os, pty, sys
+def read(fd):
+    data = os.read(fd, 1024)
+    if not data:
+        raise OSError("the end")
+    return data
+sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:], read)))
+"#;
     let mut python = Command::new("python3");
     python.args(["-c", spawn]).arg(command.get_program());
     python.args(command.get_args()).stdin(Stdio::piped());
@@ -3937,8 +3954,9 @@ fn killing_the_daemon_again_and_again_loses_and_repeats_nothing_that_a_turn_repo
     fs::write(log.with_extension("log.go"), "").unwrap();
     let mut kills = 0;
     while live(dir.path(), &id) {
-        // Each time at another point of whatever it does.
-        std::thread::sleep(Duration::from_millis(3 + 7 * kills % 40));
+        // Each time at another point of whatever it does, and a little later, so that a slow
+        // machine gets somewhere too.
+        std::thread::sleep(Duration::from_millis(3 + 7 * kills % 40 + 2 * kills));
         let daemon = runtime.block_on(async {
             let stream = tokio::net::UnixStream::connect(&socket).await.ok()?;
             stream.peer_cred().unwrap().pid()

@@ -123,10 +123,7 @@ impl Plugged {
 
     /// Whether its program is there, in the eyes of this machine.
     fn runs(&self, name: &str) -> bool {
-        let program = format!("/plugin/{}", self.program(name));
-        let all = fs::read_dir("/proc").unwrap().flatten();
-        let mut said = all.filter_map(|one| fs::read(one.path().join("cmdline")).ok());
-        said.any(|line| text(&line).contains(&program))
+        processes().contains(&format!("/{}", self.program(name)))
     }
 }
 
@@ -522,12 +519,8 @@ fn a_ci_failure_becomes_one_piece_of_work_that_goes_on_after_everything_was_down
         flows().iter().any(|flow| flow["phase"] == "waiting")
     });
     assert_eq!(flows().len(), 1);
-    let pids = fs::read_dir("/proc").unwrap().flatten();
-    let mut said = pids.filter_map(|one| fs::read(one.path().join("cmdline")).ok());
-    assert!(
-        !said.any(|line| text(&line).contains(place.to_str().unwrap())),
-        "nothing runs for it"
-    );
+    let kept = format!("{}/space/plugins/", home.file_name().unwrap().display());
+    assert!(!processes().contains(&kept), "nothing runs for it");
 
     // Nobody is there any more, and the same address is served again.
     signal(daemon_pid(home), nix::sys::signal::Signal::SIGKILL);
