@@ -1,6 +1,6 @@
 //! What Tasks, Goals and paid accounts may use, and what holds a Session whose model keeps taking
 //! too long. Nothing is reserved: a turn that started goes on, and the next one is not sent.
-use super::{Result, StoreError, StorePool, project::NOW, race, runs, session};
+use super::{Result, StoreError, StorePool, attention, project::NOW, race, runs, session};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     policy::{Budget, SpendingLimit},
@@ -127,6 +127,21 @@ pub(super) fn of(db: &Connection, id: &str) -> Result<Option<BudgetView>> {
         .optional()?)
 }
 
+/// What a Goal has left that none of its open Tasks may use up, if it has a limit.
+pub(super) fn spare(db: &Connection, goal: &str) -> Result<Option<i64>> {
+    Ok(db
+        .query_row(
+            "SELECT max(0,b.limit_microusd-b.spent_microusd-coalesce((SELECT sum(max(0,t.limit_microusd-t.spent_microusd))
+               FROM work_items w JOIN budget_ledgers t ON t.scope_kind='work_item' AND t.scope_id=w.id AND t.window_key='lifetime'
+               WHERE w.goal_id=b.scope_id AND w.lifecycle='open'),0))
+             FROM budget_ledgers b JOIN work_items g ON g.id=b.scope_id AND g.budget_json IS NOT NULL
+             WHERE b.scope_kind='work_item' AND b.scope_id=? AND b.window_key='lifetime' AND b.limit_microusd IS NOT NULL",
+            [goal],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 /// Which budget leaves nothing for another turn of the Task, if one does.
 pub(super) fn used_up(db: &Connection, task: &str) -> Result<Option<String>> {
     let goal: Option<String> =
@@ -160,7 +175,7 @@ pub(super) fn used_up(db: &Connection, task: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
-fn usd(microusd: i64) -> String {
+pub(super) fn usd(microusd: i64) -> String {
     format!("${:.2}", microusd as f64 / 1_000_000.0)
 }
 
@@ -193,6 +208,9 @@ fn refuses(
         )
         .optional()?;
     if let Some(reason) = task.map_or(Ok(None), |task| used_up(tx, &task))? {
+        return because(Limit::OverBudget, reason);
+    }
+    if let Some(reason) = attention::used_up(tx)? {
         return because(Limit::OverBudget, reason);
     }
     let spent = paid(tx, subscription, daily)?;

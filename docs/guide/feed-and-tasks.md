@@ -1,6 +1,6 @@
 # Feed & Tasks
 
-> The Feed in the apps, merge approvals and presence modes are planned. In the CLI, [`sei feed`](../cli/commands.md#what-waits-for-you) shows and answers what waits for you now.
+> The Feed in the apps, notifications on your phone and merge approvals are planned. In the CLI, [`sei feed`](../cli/commands.md#what-waits-for-you) shows and answers what waits for you now, and [`sei mode`](../cli/commands.md#when-sei-interrupts-you) says whether you are there.
 
 Sei's workspace is organized around two primary hubs in the left sidebar: **Feed** (what agents need from you right now) and **Tasks** (everything planned, running, scheduled, or completed).
 

@@ -2465,6 +2465,7 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "clap",
+ "jiff 1.1.1",
  "nix 0.31.4",
  "qrcode",
  "ring",

@@ -12,6 +12,7 @@ name = "sei"
 path = "src/main.rs"
 
 [dependencies]
+jiff = "1.0.3"
 agent-client-protocol = { version = "5.9.0", features = ["stdio"] }
 clap = { version = "4", features = ["derive"] }
 nix = { version = "0.31", features = ["hostname", "process", "term"] }

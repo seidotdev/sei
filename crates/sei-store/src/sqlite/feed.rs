@@ -1,8 +1,8 @@
 //! What waits for a person. A card is read from what is there and never stored, so it can neither
 //! outlive what it stands for nor miss it.
 use super::{
-    Result, StoreError, StorePool, authorization, bots, channels, deliveries, dispatch, estop,
-    gates, graph,
+    Result, StoreError, StorePool, authorization, bots, budget, channels, deliveries, dispatch,
+    estop, gates, graph, limits,
     project::{NOW, new_id},
     race, review,
     session::{self, OBSERVED},
@@ -25,6 +25,8 @@ const TASKS: usize = 20;
 const DEMAND: usize = 2000;
 /// Whoever took a Task over is reminded of it after this long. Nothing else comes of it.
 const HELD_MINUTES: i64 = 30;
+/// A card that has waited this long counts as if one more Task waited for it.
+const AGES_HOURS: i64 = 4;
 
 pub(super) fn option(id: &str, label: &str, refused: Option<&str>) -> CardOption {
     CardOption {
@@ -121,7 +123,8 @@ fn questions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
 }
 
 /// Whether approved work waits for this Task, however many Tasks that are.
-const HOLDS_UP: &str = "EXISTS(SELECT 1 FROM work_item_edges e JOIN work_items d ON d.id=e.task_id
+pub(super) const HOLDS_UP: &str =
+    "EXISTS(SELECT 1 FROM work_item_edges e JOIN work_items d ON d.id=e.task_id
     WHERE e.depends_on_id=w.id AND d.lifecycle='open' AND d.plan_status='ready')";
 
 /// How many open Tasks wait for this one.
@@ -244,6 +247,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             let retry = option("retry", "Try the same again", None);
             ("failed", true, vec![retry, cancel])
         };
+        let over_budget = kind == "failed" && budget::used_up(db, &row.id)?.is_some();
         let blocks = waiting_for(db, Some(&row.id))?;
         cards.push(versioned(FeedCard {
             card_id: row.id.clone(),
@@ -257,7 +261,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             lead: row.lead,
             options,
             details: json!({ "objective": row.objective, "done_when": row.done_when,
-                "program": row.program, "race": row.race, "review": review, "run_id": row.run, "outcome": row.outcome, "reason": row.missed.or(row.reason) }),
+                "program": row.program, "race": row.race, "review": review, "run_id": row.run, "outcome": row.outcome, "reason": row.missed.or(row.reason), "over_budget": over_budget }),
             blocks,
             created_at: row.updated_at,
         })?);
@@ -378,7 +382,7 @@ fn held(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
 }
 
 /// What is wrong with the Space's own storage. Nothing can be answered: it goes when it is over.
-fn storage(problems: &[super::Problem]) -> Result<Vec<FeedCard>> {
+pub(super) fn storage(problems: &[super::Problem]) -> Result<Vec<FeedCard>> {
     let card = |problem: &super::Problem| {
         versioned(FeedCard {
             card_id: format!("storage:{}", problem.kind),
@@ -399,7 +403,16 @@ fn storage(problems: &[super::Problem]) -> Result<Vec<FeedCard>> {
     problems.iter().map(card).collect()
 }
 
-/// What a person has to decide comes first, and of that what holds up the most.
+/// How much more a card counts because it has waited, so that none waits forever behind others.
+fn waited(card: &FeedCard) -> i64 {
+    let since: Option<jiff::Timestamp> = card.created_at.parse().ok();
+    since.map_or(0, |since| {
+        jiff::Timestamp::now().duration_since(since).as_hours() / AGES_HOURS
+    })
+}
+
+/// What a person has to decide comes first, and of that what stops everything, then what holds up
+/// the most.
 pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     let mut all = Vec::new();
     questions(db, &mut all)?;
@@ -410,9 +423,12 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
         all.push(versioned(card)?);
     }
     all.extend(race::cards(db)?);
-    all.sort_by(|a, b| {
-        let first = |c: &FeedCard| (!c.needs_you, -c.blocks);
-        (first(a), &a.created_at, &a.card_id).cmp(&(first(b), &b.created_at, &b.card_id))
+    for card in limits::cards(db)? {
+        all.push(versioned(card)?);
+    }
+    all.sort_by_cached_key(|c| {
+        let first = (!c.needs_you, !c.urgent(), -c.blocks - waited(c));
+        (first, c.created_at.clone(), c.card_id.clone())
     });
     Ok(all)
 }

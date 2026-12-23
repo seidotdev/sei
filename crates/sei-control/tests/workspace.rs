@@ -670,7 +670,14 @@ async fn approved_hooks_run_from_the_snapshot_and_settle_stops_marked_services()
             .status
             .success()
     };
-    assert!(alive("sleep 311") && alive("sleep 312"));
+    // One that is just becoming the service has no command line for a moment.
+    for service in ["sleep 311", "sleep 312"] {
+        let started = std::time::Instant::now();
+        while !alive(service) {
+            assert!(started.elapsed().as_secs() < 5, "{service} did not start");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
 
     s.workspaces
         .settle(second.workspace.workspace_id)

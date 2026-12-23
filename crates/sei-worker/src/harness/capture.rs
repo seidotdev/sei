@@ -79,6 +79,8 @@ pub struct Capture {
     pub cause: Option<Cause>,
     /// When a limit it is over ends, in seconds since 1970, if the vendor said so.
     pub retry_at: Option<i64>,
+    /// How much of the account's allowance is used.
+    pub windows: Vec<sei_types::limit::Window>,
     /// How long the turn ran with no tool running, and since when it does so now.
     model: (Duration, Option<Instant>),
     /// How often the model was asked in this turn, by what the vendor says. One answer can
@@ -105,6 +107,7 @@ impl Capture {
             usage: Usage::default(),
             cause: None,
             retry_at: None,
+            windows: Vec::new(),
             model: (Duration::ZERO, None),
             rounds: 0,
             queue: Vec::new(),
@@ -121,6 +124,7 @@ impl Capture {
         self.usage = Usage::default();
         self.cause = None;
         self.retry_at = None;
+        self.windows.clear();
         self.model = (Duration::ZERO, None);
         self.rounds = 0;
     }

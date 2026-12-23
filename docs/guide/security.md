@@ -1,6 +1,6 @@
 # Security & Approvals
 
-> Purging is a planned feature.
+
 
 Sei is designed so you can delegate real engineering work to AI agents without handing over unrestricted access to your keys, repositories, or devices.
 

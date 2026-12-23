@@ -58,9 +58,18 @@ pub struct StorePool {
     pub(super) retry_source: Option<(String, std::sync::Arc<dyn super::RetryEvidenceSource>)>,
     readers: std::sync::Arc<std::sync::Mutex<Vec<Connection>>>,
     pub(super) purge_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    accounts: std::sync::Arc<std::sync::OnceLock<Accounts>>,
     /// Serializes mirror writes, and holds the last event each Bot's mirror includes.
     pub(super) mirror:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<sei_types::id::AgentId, i64>>>,
+}
+
+/// The accounts for models, as they are configured.
+#[derive(Clone, Default)]
+pub(super) struct Accounts {
+    pub lanes: std::sync::Arc<[sei_types::store::Lane]>,
+    /// How many percent of a login's allowance are left for whoever is there.
+    pub keeps: Option<u8>,
 }
 
 /// Nobody else on this machine may look into a Space.
@@ -78,6 +87,19 @@ fn check_directory(home: &Path) -> Result<()> {
 }
 
 impl StorePool {
+    /// Say once which credentials for models there are, and how many percent of a login's allowance
+    /// nothing uses that starts by itself.
+    pub fn set_accounts(&self, lanes: Vec<sei_types::store::Lane>, keeps: Option<u8>) {
+        let _ = self.accounts.set(Accounts {
+            lanes: lanes.into(),
+            keeps,
+        });
+    }
+
+    pub(super) fn accounts_set(&self) -> Accounts {
+        self.accounts.get().cloned().unwrap_or_default()
+    }
+
     pub fn open(home: &Path) -> Result<Self> {
         Self::open_with_limits(home, migrate::RESERVE, std::time::Duration::from_secs(60))
     }
@@ -120,6 +142,7 @@ impl StorePool {
             readers: Default::default(),
             retry_source: None,
             purge_lock: Default::default(),
+            accounts: Default::default(),
             mirror: Default::default(),
         };
         // Apply durable purge records before any recovery path can read or deliver history.

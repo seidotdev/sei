@@ -1,14 +1,17 @@
 //! What waits for a person, on this machine and on each device as far as it may see, and what
 //! comes of the answers. The first valid answer counts; a later one finds the card closed.
 use super::*;
-use sei_store::FeedStore;
+use sei_store::{FeedStore, TaskStore};
 use sei_types::{
     id::WorkItemId,
     store::{FeedCard, WorkItemChange},
 };
+use std::collections::HashMap;
 
 /// Cards in one list, unless asked otherwise.
 const LISTED: u64 = 20;
+/// Cards with one cause that are listed one by one.
+const TOGETHER: usize = 20;
 /// An answer names at least this much of the version that it was given to.
 const SEEN: usize = 8;
 
@@ -30,7 +33,7 @@ fn device(view: &View) -> Option<DeviceId> {
     }
 }
 
-async fn cards(view: &View) -> Result<Vec<FeedCard>, SeiError> {
+pub(super) async fn cards(view: &View) -> Result<Vec<FeedCard>, SeiError> {
     let mut cards = view.store.cards(device(view)).await?;
     if device(view).is_some() {
         // It uses programs and variables of this machine, as `run.retry` does.
@@ -52,10 +55,54 @@ pub(super) async fn list(view: &View, params: &Value) -> Result<Value, SeiError>
         Some("needs-you") => cards.retain(|card| card.needs_you),
         Some(_) => return Err(invalid("filter is all or needs-you")),
     }
+    let all = cards.len();
+    let minutes: u32 = cards.iter().map(FeedCard::minutes).sum();
+    let asked = cards.iter().filter(|card| card.needs_you);
+    let oldest = asked
+        .map(|card| card.created_at.as_str())
+        .filter(|at| !at.is_empty());
+    let oldest = oldest.min().map(str::to_owned);
     let limit = params["limit"].as_u64().unwrap_or(LISTED).clamp(1, 100) as usize;
-    let folded = cards.len().saturating_sub(limit);
-    cards.truncate(limit);
-    Ok(json!({ "cards": cards, "folded": folded, "needs_you": needs_you }))
+    let cards = together(cards, limit);
+    let folded = all - cards.len();
+    Ok(
+        json!({ "cards": cards, "folded": folded, "needs_you": needs_you,
+        "minutes": minutes, "oldest_at": oldest }),
+    )
+}
+
+/// The first `limit` things to look at. Cards with one cause are one of them and stand together,
+/// each with its own ID, version and choices.
+fn together(cards: Vec<FeedCard>, limit: usize) -> Vec<Value> {
+    let mut found: Vec<Vec<FeedCard>> = Vec::new();
+    let mut places = HashMap::new();
+    for card in cards {
+        let cause = card.cause().map(|(a, b, c)| [a, b, c].map(str::to_owned));
+        let place = match cause {
+            Some(cause) => *places.entry(cause).or_insert(found.len()),
+            None => found.len(),
+        };
+        match found.get_mut(place) {
+            Some(same) => same.push(card),
+            None => found.push(vec![card]),
+        }
+    }
+    let shown = found.into_iter().take(limit).flat_map(|same| {
+        let count = same.len();
+        same.into_iter()
+            .take(TOGETHER)
+            .enumerate()
+            .map(move |(nth, card)| {
+                let (urgent, minutes) = (card.urgent(), card.minutes());
+                let mut card = json!(card);
+                card["urgent"] = json!(urgent);
+                card["minutes"] = json!(minutes);
+                card["same_cause"] = json!((count > 1).then_some(count));
+                card["leads"] = json!(nth == 0);
+                card
+            })
+    });
+    shown.collect()
 }
 
 pub(super) async fn respond(
@@ -188,6 +235,11 @@ async fn about_task(
         "run" => {
             card.ok_or_else(closed)?;
             bots::serving(view)?;
+            // What a Bot wanted to start goes on the way it would have.
+            let found = view.store.work_items(Some(task)).await?.pop();
+            if found.is_some_and(|task| task.session_id.is_none() && task.bot_id.is_some()) {
+                return Ok(json!({ "work_item_id": task, "run": bots::start(view, task).await }));
+            }
             let asked = json!({ "work_item_id": task, "background": true });
             let (result, launch) = tasks::accept_run(view, &asked, Some(key)).await?;
             bots::go(view, launch);

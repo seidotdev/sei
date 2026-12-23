@@ -25,6 +25,19 @@ pub enum Feed {
         /// For an approval: something the model should know.
         #[arg(long, value_name = "TEXT")]
         note: Option<String>,
+        /// Give the same answer to exactly these other cards as well. Each is answered by itself.
+        #[arg(long, value_name = "CARD@VERSION", value_delimiter = ',')]
+        also: Vec<String>,
+    },
+    /// Print a line whenever something is worth interrupting you for, until you end it.
+    Watch {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare what a model guessed that you would answer with what you did: see `[feed] guess`.
+    Guesses {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -45,7 +58,7 @@ impl Feed {
 }
 
 pub async fn run(home: &Path, action: Feed) -> Result<(), (u8, String)> {
-    let (card, choice, seen, note) = match action {
+    let (card, choice, seen, note, also) = match action {
         Feed::List {
             filter,
             limit,
@@ -68,9 +81,88 @@ pub async fn run(home: &Path, action: Feed) -> Result<(), (u8, String)> {
             choice,
             seen,
             note,
-        } => (card, choice, seen, note),
+            also,
+        } => (card, choice, seen, note, also),
+        Feed::Watch { json } => return watch(home, json).await,
+        Feed::Guesses { json } => {
+            let found = (call(home, "feed.guesses", json!({}), None).await).map_err(fail)?;
+            if json {
+                println!("{found}");
+                return Ok(());
+            }
+            println!(
+                "{} the same as yours, {} it would have approved and you denied, {} it would have \
+                 denied and you approved, {} it could not tell",
+                found["same"],
+                found["would_have_approved"],
+                found["would_have_denied"],
+                found["unsure"]
+            );
+            return Ok(());
+        }
     };
     by_a_person().map_err(fail)?;
+    let mut all = vec![(card, seen)];
+    for one in also {
+        let (card, seen) =
+            (one.split_once('@')).ok_or((2, format!("{} is not <card>@<version>", line(&one))))?;
+        all.push((card.into(), seen.into()));
+    }
+    let (mut worst, many) = (None, all.len() > 1);
+    for (card, seen) in all {
+        if let Err((code, why)) = respond(home, &card, &choice, &seen, &note).await {
+            match many {
+                true => eprintln!("{}: {why}", line(&card)),
+                false => return Err((code, why)),
+            }
+            worst = Some(code);
+        }
+    }
+    match worst {
+        Some(code) => Err((code, "not every card was answered".into())),
+        None => Ok(()),
+    }
+}
+
+async fn watch(home: &Path, as_json: bool) -> Result<(), (u8, String)> {
+    let mut connection = crate::request::connect(home).await?;
+    let done = connection.call_streaming("feed.watch", json!({}), None, |_, told| {
+        if as_json {
+            println!("{told}");
+            return;
+        }
+        let one = |card: &Value| {
+            let text = |key: &str| line(card[key].as_str().unwrap_or_default());
+            let urgent = if card["urgent"] == true { "!" } else { " " };
+            println!(
+                "{urgent} {}  {:<10}  {}",
+                text("card_id"),
+                text("card_kind"),
+                text("title")
+            );
+        };
+        match told["kind"].as_str() {
+            Some("stopped") => println!("! an emergency stop is in force: `sei estop --status`"),
+            Some("summary") => {
+                println!(
+                    "{} wait for you, and {} Tasks wait for them: `sei needs-you`",
+                    told["count"], told["blocks"]
+                );
+                (told["cards"].as_array().into_iter().flatten()).for_each(one);
+            }
+            _ => one(told),
+        }
+    });
+    done.await.map(|_| ()).map_err(fail)
+}
+
+async fn respond(
+    home: &Path,
+    card: &str,
+    choice: &str,
+    seen: &str,
+    note: &Option<String>,
+) -> Result<(), (u8, String)> {
     let asked = json!({ "card_id": card, "choice": choice, "version": seen, "note": note,
         "interactive": attended() });
     let done = call(home, "feed.respond", asked, Some(new_key())).await;
@@ -82,7 +174,7 @@ pub async fn run(home: &Path, action: Feed) -> Result<(), (u8, String)> {
             format!("approved, but not started: {}; {next}", line(why)),
         ));
     }
-    println!("done: {} for {}", line(&choice), line(&card));
+    println!("done: {} for {}", line(choice), line(card));
     if !done["unconfirmed"].is_null() {
         return Err((
             1,
@@ -107,9 +199,29 @@ fn show(found: &Value) {
     if cards.is_empty() {
         println!("nothing waits for you");
     }
+    if let Some(minutes) = found["minutes"].as_u64().filter(|minutes| *minutes > 0) {
+        println!(
+            "{} wait for you, about {minutes} minutes of work, the oldest since {}",
+            found["needs_you"],
+            text(found, "oldest_at")
+        );
+    }
     for card in cards {
         let version: String = text(card, "version").chars().take(8).collect();
-        let mark = if card["needs_you"] == true { "!" } else { " " };
+        let mark = match card["needs_you"] == true {
+            _ if card["urgent"] == true => "!!",
+            true => "! ",
+            false => "  ",
+        };
+        // Its reason and its choices are those of the one above it.
+        if card["leads"] == false {
+            println!(
+                "   and {}  {version}  {}",
+                text(card, "card_id"),
+                text(card, "title")
+            );
+            continue;
+        }
         println!(
             "{mark} {}  {version}  {:<10}  {}",
             text(card, "card_id"),

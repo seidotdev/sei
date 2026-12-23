@@ -555,7 +555,10 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
     let run_id = (req.retry.clone()).unwrap_or_else(|| format!("run_{}", ulid::Ulid::generate()));
     let missed = match &req.scheduled_at {
         Some(at) => schedule::went(tx, &id, at)?,
-        None => None,
+        None => {
+            schedule::overtaken(tx, &id)?;
+            None
+        }
     };
     if req.retry.is_none()
         && let Some(events) = schedule::take_events(tx, &id)?
@@ -920,8 +923,8 @@ impl TaskStore for StorePool {
         self.queued(move |tx| run(tx, &caller, &request)).await
     }
 
-    async fn due_schedules(&self) -> StoreResult<Vec<DueRun>> {
-        self.schedules_due().await
+    async fn due_schedules(&self, most: u32) -> StoreResult<Vec<DueRun>> {
+        self.schedules_due(most).await
     }
 
     async fn skip_schedule(&self, due: &DueRun, why: &str) -> StoreResult<()> {

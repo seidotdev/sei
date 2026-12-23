@@ -7,7 +7,7 @@ use sei_types::{
     id::WorkItemId,
     schema::WorkItemKind,
     store::{
-        DelegatedSession, DueStep, GateAnswer, NextStep, RunRequest, RunState, When,
+        AtLimit, DelegatedSession, DueStep, GateAnswer, NextStep, RunRequest, RunState, When,
         WorkItemChange, WorkItemDraft, WorkItemView,
     },
 };
@@ -571,12 +571,16 @@ pub(super) async fn answer(
     Ok(told)
 }
 
-/// Go on when a limit of the account is over, `at` that many seconds since 1970.
-pub(super) fn rest(at: i64, place: &Place, gate: &Option<Gate>) -> Option<NextStep> {
+/// Go on when a limit of the account is over, or at once if another account can.
+pub(super) fn rest(limit: AtLimit, place: &Place, gate: &Option<Gate>) -> Option<NextStep> {
+    let when = match limit {
+        AtLimit { other: true, .. } => When::Now,
+        AtLimit { until, .. } => When::At(jiff::Timestamp::from_second(until?).ok()?.to_string()),
+    };
     Some(NextStep {
         prompt: "The usage limit that stopped you is over. Go on where you left off.".into(),
         launch: launch(place, gate),
-        when: When::At(jiff::Timestamp::from_second(at).ok()?.to_string()),
+        when,
     })
 }
 
@@ -697,6 +701,7 @@ async fn due(shared: &Arc<Shared>, left: Vec<DueStep>) -> Result<Option<Duration
     checks::look(shared).await?;
     race::look(shared).await?;
     review::look(shared).await?;
+    attention::guess(shared).await?;
     let next = shared.store.next_wake().await?;
     Ok(next.map(|ms| Duration::from_millis(ms.max(0) as u64)))
 }
@@ -704,7 +709,16 @@ async fn due(shared: &Arc<Shared>, left: Vec<DueStep>) -> Result<Option<Duration
 /// Start each Task whose time has come. One that cannot run now does not get it later: its next
 /// time does.
 async fn scheduled(shared: &Arc<Shared>) -> Result<(), SeiError> {
-    for next in shared.store.due_schedules().await? {
+    let most = shared.feed.most_minutes.get();
+    for next in shared.store.due_schedules(most).await? {
+        if next.run["bot"] == true {
+            match bots::try_start(shared, next.task_id).await {
+                Ok(_) => {}
+                Err(e) if e.code == ErrorCode::DaemonShuttingDown => {}
+                Err(e) => shared.store.skip_schedule(&next, &e.message).await?,
+            }
+            continue;
+        }
         let mut asked = next.run.clone();
         asked["background"] = json!(true);
         let key = Some(format!("schedule/{}/{}", next.task_id, next.at));

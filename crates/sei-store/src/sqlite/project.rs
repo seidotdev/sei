@@ -349,6 +349,10 @@ fn set_listed<T: serde::Serialize>(
 const HARNESS_ENV: &str = "harness_env";
 const OUTBOUND: &str = "outbound";
 
+pub(super) fn outbound(db: &rusqlite::Connection, id: &str) -> Result<Vec<OutboundGrant>> {
+    listed(db, id, OUTBOUND)
+}
+
 pub(super) fn outbound_now(
     db: &rusqlite::Connection,
     id: &str,
@@ -488,8 +492,7 @@ impl ProjectStore for StorePool {
     }
 
     async fn outbound(&self, id: ProjectId) -> StoreResult<Vec<OutboundGrant>> {
-        self.reading(move |db| listed(db, &id.to_string(), OUTBOUND))
-            .await
+        self.reading(move |db| outbound(db, &id.to_string())).await
     }
 
     async fn set_outbound(

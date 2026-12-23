@@ -1,14 +1,17 @@
 //! The steps of a run. Each is stored before it is carried out and settled with what it did, so a
 //! daemon that starts later goes on where the last one stopped. One that rests costs nothing.
 use super::{
-    Result, StoreError, StorePool, bots, duties, effects, gates, graph, project::NOW, runs, session,
+    Result, StoreError, StorePool, bots, duties, effects, gates, graph, limits, project::NOW, runs,
+    session,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
     event::Outcome,
     id::{AgentId, PhysicalSessionId},
     schema::ActorKind,
-    store::{DelegatedSession, DueStep, NextStep, RunState, StoreResult, TurnSettlement, When},
+    store::{
+        DelegatedSession, DueStep, Lane, NextStep, RunState, StoreResult, TurnSettlement, When,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -426,7 +429,7 @@ fn recover(
     Ok(broken)
 }
 
-fn due(tx: &Transaction<'_>, left: bool) -> Result<Vec<DueStep>> {
+fn due(tx: &Transaction<'_>, left: bool, lanes: &[Lane]) -> Result<Vec<DueStep>> {
     duties::overdue(tx)?;
     if left {
         tx.execute(
@@ -442,7 +445,7 @@ fn due(tx: &Transaction<'_>, left: bool) -> Result<Vec<DueStep>> {
                  OR EXISTS(SELECT 1 FROM space_state WHERE estop_at IS NOT NULL)
              FROM run_steps s JOIN runs r ON r.id=s.run_id AND r.outcome IS NULL JOIN work_items w ON w.id=r.task_id
              WHERE s.ended_at IS NULL AND ((s.phase='sleeping' AND s.next_wake_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now') AND NOT {})
-               OR (?1 AND s.phase='pending')) ORDER BY s.next_wake_at LIMIT ?2",
+               OR (?1 AND s.phase='pending')) ORDER BY s.next_wake_at,s.agent_id LIMIT ?2",
             held()
         ))?;
         let limit = if left { -1 } else { BATCH as i64 };
@@ -466,6 +469,23 @@ fn due(tx: &Transaction<'_>, left: bool) -> Result<Vec<DueStep>> {
             continue;
         }
         let step = current(tx, &agent)?.ok_or(StoreError::Reconcile)?;
+        if phase == "sleeping"
+            && let Some((project, harness, model)) = limits::next_of(tx, &agent)?
+            && let Some(until) = limits::waits(
+                tx,
+                lanes,
+                project.as_deref(),
+                &harness,
+                model.as_deref(),
+                None,
+            )?
+        {
+            tx.execute(
+                "UPDATE run_steps SET next_wake_at=strftime('%Y-%m-%dT%H:%M:%fZ',?,'unixepoch') WHERE run_id=? AND step_name=?",
+                (until, &step.run, &step.name),
+            )?;
+            continue;
+        }
         tx.execute(
             "UPDATE run_steps SET phase='pending',next_wake_at=NULL WHERE run_id=? AND step_name=?",
             (&step.run, &step.name),
@@ -531,7 +551,8 @@ impl StorePool {
     }
 
     pub(super) async fn steps_due(&self, left: bool) -> StoreResult<Vec<DueStep>> {
-        self.queued(move |tx| due(tx, left)).await
+        let lanes = self.accounts_set().lanes;
+        self.queued(move |tx| due(tx, left, &lanes)).await
     }
 
     pub(super) async fn step_wakes(&self) -> StoreResult<Option<i64>> {

@@ -769,6 +769,8 @@ pub(crate) struct TurnHost<'a> {
     pub aside: Option<sei_types::id::AgentId>,
     /// What finds the results that others share.
     pub derived: Option<&'a crate::derived::Derived>,
+    /// What the turn began to be paid with, if this daemon chose that.
+    pub account: Option<sei_types::store::Account>,
     /// Who pays for an aside, once its thread was open.
     pub opened: Option<sei_types::store::Opened>,
 }
@@ -809,6 +811,7 @@ impl<'a> TurnHost<'a> {
             clean: None,
             aside: None,
             derived: None,
+            account: None,
             opened: None,
         }
     }

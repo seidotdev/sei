@@ -1,10 +1,10 @@
 //! Bots: where they may work, what they may start without asking, and what a pause stops.
 use futures_lite::future::block_on;
 use sei_store::{
-    BotStore, BranchStore, ChannelStore, CheckStore, DutyStore, EffectStore, FailureStore,
-    FeedStore, LinkStore, ProjectStore, PurgeStore, QueueStore, RaceStore, ResultStore,
-    ReviewStore, SearchIndex, SessionStore, StopStore, TakeoverStore, TaskStore, TimelineStore,
-    WorkspaceStore,
+    AttentionStore, BotStore, BranchStore, ChannelStore, CheckStore, DutyStore, EffectStore,
+    FailureStore, FeedStore, LimitStore, LinkStore, ProjectStore, PurgeStore, QueueStore,
+    RaceStore, ResultStore, ReviewStore, SearchIndex, SessionStore, StopStore, TakeoverStore,
+    TaskStore, TimelineStore, WorkspaceStore,
     sqlite::{SearchDb, StorePool},
 };
 use sei_types::{
@@ -14,18 +14,19 @@ use sei_types::{
         AgentId, ChannelBindingId, ConnectorId, EventId, ProjectId, QueueItemId, WorkItemId,
         WorkspaceId,
     },
+    limit::{Reached, Window},
     schema::{
         ActorKind, BotRole, CheckoutKind, DiaryChannel, ProjectKind, TrustRole, WorkItemKind,
     },
     store::{
         BotChange, BotDraft, BotView, ChannelDraft, ChannelEvent, Choice, ConflictSide, CutPoint,
         DelegatedSession, DiaryQuery, EffectClaim, EffectIntent, EventFact, FailureNote, FeedCard,
-        Finding, GateAnswer, GateAnswered, Incoming, InputOrigin, Judged, NewEvent, NewFinding,
-        NextPart, PartFact, ProjectRegistration, Proposal, Proposed, PurgeRequest, PurgeTarget,
-        QueueInput, RaceStart, ResultPage, Review, RoundEnd, RunRequest, RunStarted, Schedule,
-        SessionDelegation, SessionResumption, SessionRewind, Shared, SharedResult, SliceReader,
-        StopScope, StoppedTurn, StoreCaller, Subject, Takeover, Timing, Trial, TurnSettlement,
-        Verdict, WorkItemChange, WorkItemDraft, WorkspaceCreate,
+        Finding, GateAnswer, GateAnswered, Incoming, InputOrigin, Judged, Lane, NewEvent,
+        NewFinding, NextPart, NextStep, PartFact, ProjectRegistration, Proposal, Proposed,
+        PurgeRequest, PurgeTarget, QueueInput, RaceStart, ResultPage, Review, RoundEnd, RunRequest,
+        RunStarted, Schedule, SessionDelegation, SessionResumption, SessionRewind, Shared,
+        SharedResult, SliceReader, StopScope, StoppedTurn, StoreCaller, Subject, Takeover, Timing,
+        Trial, TurnSettlement, Verdict, When, WorkItemChange, WorkItemDraft, WorkspaceCreate,
     },
 };
 use serde_json::{Value, json};
@@ -790,7 +791,10 @@ fn a_standing_permission_holds_for_one_project_and_one_model_until_either_change
         .unwrap()
     };
     let alone = |key: &str, project, title: &str| {
-        s.suggests(bot, key, false, None, &[(project, title)]).ready
+        let mut said = s.suggests(bot, key, false, None, &[(project, title)]);
+        // Nobody said so just now, so it also needs room.
+        assert_eq!(said.ready, None);
+        said.granted.pop()
     };
     let ended = |bot: AgentId| s.view(bot).dispatch[0].revoked_reason.clone();
 
@@ -1003,7 +1007,11 @@ fn nothing_starts_by_itself_past_what_somebody_allowed() {
     let vague = s.create(&vague).unwrap().id;
     assert!(why(allow("what", vague, s.a, 1, 1)).contains("choose what"));
 
-    let alone = |title: &str| s.suggests(bot, title, false, None, &[(s.a, title)]).ready;
+    let alone = |title: &str| {
+        let mut said = s.suggests(bot, title, false, None, &[(s.a, title)]);
+        assert_eq!(said.ready, None);
+        said.granted.pop()
+    };
     allow("first", bot, s.a, 9, 1).unwrap();
     assert!(alone("One").is_some());
     let ask = BotChange::ProposeFirst { project_id: s.a };
@@ -2077,7 +2085,7 @@ fn scheduler_coalesces_missed_runs_after_sleep_and_prevents_same_task_overlap() 
         WorkItemChange::Schedule(Some(Schedule { when, run }))
     };
     let hourly = || schedule(Timing::Every { seconds: 3600 });
-    let due = || block_on(s.pool.due_schedules()).unwrap();
+    let due = || block_on(s.pool.due_schedules(u32::MAX)).unwrap();
     let view = |id: WorkItemId| {
         let task = block_on(s.pool.work_items(Some(id))).unwrap().remove(0);
         (task.lifecycle.clone(), task.schedule, task.runs)
@@ -2286,7 +2294,7 @@ fn a_schedule_is_a_real_one_and_a_repeating_task_leaves_its_place_between_runs()
             [moved.to_string()],
         )
         .unwrap();
-    assert!(block_on(s.pool.due_schedules()).unwrap().is_empty());
+    assert!(block_on(s.pool.due_schedules(u32::MAX)).unwrap().is_empty());
     let card = s.cards().remove(0);
     assert!(
         card.needs_you
@@ -2643,7 +2651,7 @@ fn webhook_10_burst_events_dedupe_and_debounce_into_single_wake() {
         &[("repository.private", "false")],
     );
     let tell = |new: &ChannelEvent| block_on(s.pool.event(id, new)).unwrap();
-    let due = || block_on(s.pool.due_schedules()).unwrap();
+    let due = || block_on(s.pool.due_schedules(u32::MAX)).unwrap();
     let wakes = || view_of(&s, reviews).schedule.unwrap().next_run_at;
     // The quiet time after the last event is over.
     let later = || {
@@ -3150,7 +3158,7 @@ fn an_ended_goal_finishes_what_was_approved_and_begins_nothing() {
         s.pool.create_work_item(&StoreCaller::Host, &of_goal("New")),
     ));
     assert!(new.contains("ended"), "{new}");
-    assert!(block_on(s.pool.due_schedules()).unwrap().is_empty());
+    assert!(block_on(s.pool.due_schedules(u32::MAX)).unwrap().is_empty());
     assert!(!suggested());
 
     // What was approved goes on, also in parts. The run under way ends, and it was the last one.
@@ -3679,4 +3687,552 @@ fn a_program_gets_one_draft_for_one_key_for_good() {
     assert!(why(submit("late", &new("one"))).contains("too many"));
     s.approve(theirs).unwrap();
     submit("late", &new("one")).unwrap();
+}
+
+/// Runs the statement with the given ID.
+fn force(s: &Space, sql: &str, id: &str) {
+    assert_eq!(s.db().execute(sql, [id]).unwrap(), 1, "{sql}");
+}
+
+#[test]
+fn what_nobody_asked_for_waits_while_too_much_waits_for_a_person() {
+    let s = space();
+    let most = 30;
+    let due = || -> Vec<WorkItemId> {
+        let due = block_on(s.pool.due_schedules(most)).unwrap();
+        due.into_iter().map(|due| due.task_id).collect()
+    };
+    let room = |task| block_on(s.pool.has_room(task, most, &json!({}))).unwrap();
+    let waits = |task: WorkItemId| {
+        let task = block_on(s.pool.work_items(Some(task))).unwrap().remove(0);
+        task.schedule
+            .is_some_and(|schedule| schedule.waits_since.is_some())
+    };
+    let done: Vec<_> = (0..3)
+        .map(|n| s.add(&task(&s, &format!("done{n}"))))
+        .collect();
+    s.runs(done[0], "r0", Outcome::Succeeded);
+    s.runs(done[1], "r1", Outcome::Succeeded);
+
+    // Two reviews wait, and what is under way ends in a third.
+    let early = s.add(&task(&s, "early"));
+    assert!(room(early) && !waits(early));
+    let third = s.run(done[2], "r2").unwrap();
+    let bots: Vec<_> = (0..3)
+        .map(|n| s.add(&task(&s, &format!("bot{n}"))))
+        .collect();
+    assert!(bots.iter().all(|task| !room(*task) && waits(*task)));
+    s.ran(third, Outcome::Succeeded);
+
+    // Work that others wait for goes first, and so does all that a person starts.
+    let needed = s.add(&task(&s, "needed"));
+    s.add(&WorkItemDraft {
+        depends_on: vec![needed],
+        ..task(&s, "later")
+    });
+    assert!(room(needed));
+    s.runs(bots[2], "by hand", Outcome::Failed);
+    assert!(!waits(bots[2]));
+    // A Task that comes round again leaves nothing to look at, so it is not held back.
+    let hourly = s.add(&task(&s, "hourly"));
+    let run = json!({});
+    let when = Timing::Every { seconds: 3600 };
+    s.set(
+        "comes round",
+        hourly,
+        WorkItemChange::Schedule(Some(Schedule { when, run })),
+    )
+    .unwrap();
+    force(
+        &s,
+        "UPDATE work_items SET next_run_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
+        &hourly.to_string(),
+    );
+    assert_eq!(due(), [hourly]);
+    s.set("off", hourly, WorkItemChange::Schedule(None))
+        .unwrap();
+
+    // Room for a new one is not yet room for those that wait: that takes half of it.
+    s.set("c2", bots[2], WorkItemChange::Cancel).unwrap();
+    s.set("ok0", done[0], WorkItemChange::Complete).unwrap();
+    assert!(due().is_empty());
+    let soon = block_on(s.pool.next_wake()).unwrap().unwrap();
+    assert!((1..=30_001).contains(&soon), "{soon}");
+    s.set("ok1", done[1], WorkItemChange::Complete).unwrap();
+    // Then one goes on at a time.
+    let first = due();
+    assert_eq!(first.len(), 1);
+    // One that waited for hours goes on, whatever waits for a person.
+    let last = if first == [bots[0]] { bots[1] } else { bots[0] };
+    s.run(first[0], "goes on").unwrap();
+    assert!(due().is_empty() && waits(last));
+    force(
+        &s,
+        "UPDATE work_items SET trigger_config_json=json_set(trigger_config_json,'$.waits',strftime('%Y-%m-%dT%H:%M:%fZ','now','-5 hours')) WHERE id=?",
+        &last.to_string(),
+    );
+    assert_eq!(due(), [last]);
+    // Nothing of this answered anything.
+    assert_eq!(
+        s.cards()
+            .iter()
+            .filter(|card| card.kind == "review")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn being_away_limits_what_goes_on_and_approves_nothing() {
+    use sei_types::store::{Attention, Presence};
+    let s = space();
+    let set = |mode, most_microusd, most_workers| {
+        let to = Attention {
+            mode,
+            since: None,
+            most_microusd,
+            most_workers,
+        };
+        block_on(s.pool.set_attention(&to))
+    };
+    let used = |id: &str, usd: f64, before: &str| {
+        s.db()
+            .execute(
+                "INSERT INTO usage_attempts(attempt_id,agent_id,provider,model,usage_status,cost_microusd,occurred_at)
+                 SELECT ?1,id,'codex','m','reported',?2,strftime('%Y-%m-%dT%H:%M:%fZ','now',?3) FROM agents LIMIT 1",
+                (id, (usd * 1e6) as i64, before),
+            )
+            .unwrap();
+    };
+    let done = s.add(&task(&s, "waits for a review"));
+    s.runs(done, "r0", Outcome::Succeeded);
+    used("before", 50.0, "-1 hour");
+    assert!(set(Presence::Quiet, Some(1), None).is_err());
+    assert_eq!(set(Presence::Away, Some(2_000_000), Some(1)).unwrap(), None);
+
+    // One is at work, which is as many as was allowed, also for one that repeats.
+    let first = s.add(&task(&s, "first"));
+    let run = s.run(first, "r1").unwrap();
+    let next = s.add(&task(&s, "next"));
+    assert!(!block_on(s.pool.has_room(next, u32::MAX, &json!({}))).unwrap());
+    let may = |turn: &DelegatedSession| block_on(s.pool.may_send(turn, false, None)).unwrap();
+    assert_eq!(may(&run.session), None);
+    used("one", 1.5, "+0 seconds");
+    used("two", 0.5, "+0 seconds");
+    let refused = may(&run.session).expect("it is used up");
+    assert!(
+        refused.reason.contains("$2.00 of $2.00"),
+        "{}",
+        refused.reason
+    );
+    s.ran(run, Outcome::Failed);
+    assert!(!block_on(s.pool.has_room(next, u32::MAX, &json!({}))).unwrap());
+
+    // Said twice, it still goes on from when they left.
+    let (now, so_far) = block_on(s.pool.attention()).unwrap();
+    let again = set(Presence::Away, Some(9_000_000), None).unwrap().unwrap();
+    assert_eq!(
+        (&again.since, Some(&again)),
+        (now.since.as_ref().unwrap(), so_far.as_ref())
+    );
+    let extra = s.add(&WorkItemDraft {
+        no_review: true,
+        title: "ß".repeat(500),
+        ..task(&s, "extra")
+    });
+    s.runs(extra, "r2", Outcome::Succeeded);
+    let brief = set(Presence::Active, None, None).unwrap().unwrap();
+    assert_eq!((brief.decisions, brief.spent_microusd), (2, 2_000_000));
+    // What failed holds up nothing more than the review does, which waits longer.
+    assert_eq!(brief.blockers[0].0, done.to_string());
+    assert_eq!((brief.finished.tasks, brief.finished.failed_runs), (1, 1));
+    assert_eq!(brief.finished.names[0].chars().count(), 121);
+    // Nobody accepted, approved or retried anything meanwhile.
+    let lifecycle = |id| {
+        block_on(s.pool.work_items(Some(id))).unwrap()[0]
+            .lifecycle
+            .clone()
+    };
+    assert_eq!(
+        (lifecycle(done), lifecycle(first)),
+        ("open".into(), "open".into())
+    );
+    assert_eq!(set(Presence::Quiet, None, None).unwrap(), None);
+}
+
+#[test]
+fn cards_that_stop_everything_come_first_and_old_ones_move_up() {
+    let s = space();
+    let failed = |key: &str, after: usize| {
+        let id = s.add(&task(&s, key));
+        for n in 0..after {
+            s.add(&WorkItemDraft {
+                depends_on: vec![id],
+                ..task(&s, &format!("{key} {n}"))
+            });
+        }
+        s.runs(id, key, Outcome::Failed);
+        id.to_string()
+    };
+    let (none, two) = (failed("none", 0), failed("two", 2));
+    let order = || {
+        s.cards()
+            .into_iter()
+            .map(|card| card.card_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order(), [two.clone(), none.clone()]);
+    // After twelve hours it counts as much as one that three wait for.
+    force(
+        &s,
+        "UPDATE work_items SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-721 minutes') WHERE id=?",
+        &none,
+    );
+    assert_eq!(order(), [none.clone(), two.clone()]);
+    let spent = failed("spent", 0);
+    let budget = sei_types::policy::Budget {
+        max_tokens_per_task: Some(1),
+        ..Default::default()
+    };
+    s.set(
+        "budget",
+        spent.parse().unwrap(),
+        WorkItemChange::Update {
+            depends_on: vec![],
+            not_depends_on: vec![],
+            goal_id: None,
+            max_open: None,
+            max_drafts: None,
+            budget: Some(budget),
+            share_results: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(order()[2], spent);
+    force(&s, "INSERT INTO usage_attempts(attempt_id,agent_id,work_item_id,provider,model,usage_status,input_tokens,occurred_at)
+        SELECT 'u',bound_agent_id,id,'codex','m','reported',9,strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM work_items WHERE id=?", &spent);
+    assert_eq!(order(), [spent, none, two]);
+    assert!(s.cards()[0].urgent() && !s.cards()[1].urgent());
+}
+
+fn in_seconds(seconds: i64) -> i64 {
+    jiff::Timestamp::now().as_second() + seconds
+}
+
+const LATER: i64 = 3600;
+
+impl Space {
+    /// The turn ends at a limit. Returns whether another account can go on, and until when not.
+    fn limited(&self, run: &DelegatedSession, reached: Reached) -> (bool, Option<i64>) {
+        let turn = run.physical_session_id;
+        let said = block_on(
+            self.pool
+                .account_said(turn, None, Some(reached), &[], false),
+        );
+        let said = said.unwrap();
+        (said.other, said.until)
+    }
+
+    fn rests(&self, run: &RunStarted, until: i64) {
+        block_on(self.pool.claim_step(&run.session, "d")).unwrap();
+        let end = TurnSettlement {
+            outcome: Outcome::Failed,
+            reason: "limit".into(),
+            native_thread_id: Some("t1".into()),
+            turn_id: Some("v1".into()),
+            model: None,
+            verification: None,
+            usage: None,
+            cause: None,
+        };
+        let next = NextStep {
+            prompt: "go on".into(),
+            launch: json!({}),
+            when: When::At(jiff::Timestamp::from_second(until).unwrap().to_string()),
+        };
+        block_on(self.pool.finish_step(&run.session, end, Some(next))).unwrap();
+    }
+
+    /// Change what is kept of the first account at a limit.
+    fn pool_is(&self, what: &str, to: i64) {
+        let sql = format!(
+            "UPDATE space_state SET limits_json=json_set(limits_json,'$.pools[0].{what}',?)"
+        );
+        assert_eq!(self.db().execute(&sql, [to]).unwrap(), 1);
+    }
+
+    fn all_due(&self) {
+        let sql = "UPDATE run_steps SET next_wake_at='2000-01-01T00:00:00.000Z' WHERE phase='sleeping' AND ended_at IS NULL";
+        self.db().execute(sql, []).unwrap();
+    }
+
+    fn due(&self) -> usize {
+        self.all_due();
+        block_on(self.pool.due_steps(false)).unwrap().len()
+    }
+
+    fn picks(&self, turn: &DelegatedSession) -> (Option<String>, bool) {
+        let pick = block_on(self.pool.pick_account(turn.physical_session_id)).unwrap();
+        (pick.account, pick.open)
+    }
+}
+
+const SOON: Reached = Reached {
+    hard: false,
+    until: None,
+    whole: true,
+};
+
+#[test]
+fn runs_that_met_one_limit_make_one_card_and_go_on_in_small_groups_after_it() {
+    let s = space();
+    s.pool.set_accounts(vec![], Some(20));
+    let runs: Vec<_> = (0..10)
+        .map(|n| {
+            let task = s.add(&task(&s, &format!("t{n}")));
+            s.run(task, &format!("r{n}")).unwrap()
+        })
+        .collect();
+    let until = in_seconds(LATER);
+    let reached = Reached {
+        until: Some(until),
+        ..SOON
+    };
+    for run in &runs {
+        assert_eq!(s.limited(&run.session, reached), (false, Some(until)));
+        s.rests(run, until);
+    }
+    let limits =
+        || -> Vec<FeedCard> { (s.cards().into_iter().filter(|c| c.kind == "limit")).collect() };
+    let [card] = &limits()[..] else {
+        panic!("one card for one account")
+    };
+    assert_eq!((card.blocks, card.needs_you), (10, false));
+
+    // Nothing goes on by itself, not even what comes due, and nothing new begins. A person may.
+    assert_eq!(s.due(), 0);
+    let wake = block_on(s.pool.next_wake()).unwrap().unwrap();
+    assert!((3_500_000..=3_600_000).contains(&wake), "{wake}");
+    let new = s.add(&task(&s, "new"));
+    let run = json!({ "harness": "codex" });
+    let room = |run: &Value| block_on(s.pool.has_room(new, u32::MAX, run)).unwrap();
+    assert!(!room(&run));
+    let other = s.add(&task(&s, "other"));
+    let claude = json!({ "harness": "claude" });
+    assert!(block_on(s.pool.has_room(other, u32::MAX, &claude)).unwrap());
+    let by_hand = s.run(new, "by hand").unwrap();
+
+    // It is over: one tries it, then two, then four.
+    s.pool_is("until", in_seconds(-1));
+    assert_eq!((s.due(), s.due()), (1, 0));
+    let wake = block_on(s.pool.next_wake()).unwrap().unwrap();
+    assert!((1..=60_000).contains(&wake), "{wake}");
+    s.pool_is("from", in_seconds(-61));
+    assert_eq!((s.due(), s.due()), (2, 0));
+    s.pool_is("from", in_seconds(-121));
+    assert_eq!((s.due(), s.due()), (4, 0));
+    // The limit is back: whoever still waits goes on waiting, longer than the first time.
+    let (_, first) = s.limited(&by_hand.session, SOON);
+    assert!((119..=120).contains(&(first.unwrap() - in_seconds(0))));
+    assert_eq!(s.due(), 0);
+    s.pool_is("until", in_seconds(-400));
+    s.pool_is("from", in_seconds(-361));
+    assert_eq!(s.due(), 3);
+    assert!(limits().is_empty());
+}
+
+#[test]
+fn a_used_up_account_waits_for_a_person_or_for_a_turn_that_works() {
+    let s = space();
+    s.pool.set_accounts(vec![], Some(20));
+    let start = |name: &str| {
+        let task = s.add(&task(&s, name));
+        s.run(task, name).unwrap()
+    };
+    let (one, two) = (start("one"), start("two"));
+    let hard = Reached { hard: true, ..SOON };
+    s.rests(&two, in_seconds(LATER));
+    assert_eq!(s.limited(&one.session, hard), (false, None));
+    let card = s.cards().into_iter().find(|card| card.kind == "limit");
+    assert!(card.unwrap().needs_you);
+    // Only looked at again, which sends nothing.
+    assert_eq!(s.due(), 0);
+    let wake = block_on(s.pool.next_wake()).unwrap().unwrap();
+    assert!((3_500_000..=3_600_000).contains(&wake), "{wake}");
+
+    // One that began before says nothing about it, one that began since does.
+    let ago = |seconds: i64| {
+        let at = jiff::Timestamp::from_second(in_seconds(-seconds)).unwrap();
+        let sql = "UPDATE physical_sessions SET created_at=? WHERE id=?";
+        let turn = one.session.physical_session_id.to_string();
+        s.db().execute(sql, (at.to_string(), turn)).unwrap();
+    };
+    let works = || {
+        let turn = one.session.physical_session_id;
+        block_on(s.pool.account_said(turn, None, None, &[], true)).unwrap();
+        let views = block_on(s.pool.accounts()).unwrap();
+        views.iter().all(|view| view.limits.is_empty())
+    };
+    ago(60);
+    assert!(!works());
+    s.pool_is("since", in_seconds(-120));
+    assert!(works());
+    let wake = block_on(s.pool.next_wake()).unwrap().unwrap();
+    assert!(wake <= 0, "{wake}");
+    assert_eq!(block_on(s.pool.due_steps(false)).unwrap().len(), 1);
+
+    // The same when somebody says so.
+    let reopen = || block_on(s.pool.reopen_account("codex", None)).unwrap();
+    assert!(!reopen());
+    s.limited(&one.session, hard);
+    assert!(reopen() && s.cards().iter().all(|card| card.kind != "limit"));
+
+    // Whoever signs in with another account is not held to what the first one met.
+    let sql = "UPDATE physical_sessions SET account_ref=? WHERE id=?";
+    let turn = |run: &RunStarted| run.session.physical_session_id.to_string();
+    s.db().execute(sql, ("first", turn(&one))).unwrap();
+    s.limited(&one.session, hard);
+    let new = s.add(&task(&s, "new"));
+    let codex = json!({ "harness": "codex" });
+    let room = || block_on(s.pool.has_room(new, u32::MAX, &codex)).unwrap();
+    assert!(!room());
+    s.db().execute(sql, ("second", turn(&two))).unwrap();
+    assert!(room());
+}
+
+#[test]
+fn the_last_part_of_a_plan_is_left_for_whoever_is_there() {
+    let s = space();
+    s.pool.set_accounts(vec![], Some(20));
+    let first = s.add(&task(&s, "first"));
+    let first = s.run(first, "first").unwrap();
+    let says = |used_percent, until, model: Option<&str>| {
+        let window = Window {
+            name: "7 days".into(),
+            used_percent,
+            until: in_seconds(until),
+            model: model.map(str::to_owned),
+        };
+        let turn = first.session.physical_session_id;
+        block_on(s.pool.account_said(turn, None, None, &[window], true)).unwrap();
+    };
+    let new = s.add(&task(&s, "new"));
+    let room = |model: &str| {
+        let run = json!({ "harness": "codex", "model": model });
+        block_on(s.pool.has_room(new, u32::MAX, &run)).unwrap()
+    };
+    says(80, LATER, None);
+    assert!(room("m-large"));
+    says(81, LATER, None);
+    assert!(!room("m-large"));
+    // One that rests was begun already, so it goes on.
+    s.rests(&first, in_seconds(LATER));
+    assert_eq!(s.due(), 1);
+    says(81, LATER, Some("large"));
+    assert!(!room("m-large") && room("m-small"));
+    says(100, -1, None);
+    assert!(room("m-large"));
+    s.run(new, "by hand").unwrap();
+}
+
+#[test]
+fn a_turn_goes_on_with_another_account_only_at_the_same_address_and_where_that_is_allowed() {
+    let s = space();
+    let lane = |name: &str, url: &str, fallback| Lane {
+        name: name.into(),
+        harness: "codex".into(),
+        url: url.into(),
+        fallback,
+    };
+    s.pool.set_accounts(
+        vec![
+            lane("one", "https://a.test/v1", false),
+            lane("two", "https://a.test/v1", false),
+            lane("elsewhere", "https://b.test/v1", false),
+            lane("spare", "https://b.test/v1", true),
+            lane("secret", "https://a.test/v1", false),
+        ],
+        None,
+    );
+    let allow = |names: &[&str]| {
+        let grants = names.iter().map(|name| json!(format!("llm:{name}:m")));
+        let grants = serde_json::from_value(grants.collect()).unwrap();
+        block_on(s.pool.set_outbound(&StoreCaller::Host, s.a, grants)).unwrap();
+    };
+    let task_id = s.add(&task(&s, "work"));
+    let first = s.run(task_id, "first").unwrap().session;
+    let own = |name: &str| Some(name.to_owned());
+    assert_eq!(s.picks(&first), (None, true));
+    allow(&["one", "two", "elsewhere"]);
+    assert_eq!(s.picks(&first), (own("one"), true));
+
+    let until = in_seconds(LATER);
+    let reached = Reached {
+        hard: true,
+        until: Some(until),
+        whole: true,
+    };
+    let refused = |name: &str| {
+        let session = first.session_id;
+        let told = (s.pool).account_used(session, name, "m", Some(reached));
+        block_on(told).unwrap();
+    };
+    refused("one");
+    let at_limit = block_on(s.pool.at_limit("codex", "m")).unwrap();
+    assert_eq!(at_limit, [own("one")]);
+    assert_eq!(s.picks(&first), (own("two"), true));
+    // Of these no other one may stand in, so the first is asked and refuses by itself.
+    refused("two");
+    assert_eq!(s.picks(&first), (own("one"), false));
+    assert_eq!(s.limited(&first, reached), (false, Some(until)));
+    allow(&["one", "two", "secret"]);
+    assert_eq!(s.picks(&first), (own("secret"), true));
+    assert!(!s.limited(&first, SOON).0);
+    let reopen = |name| block_on(s.pool.reopen_account("codex", name)).unwrap();
+    assert!(reopen(own("one")));
+    assert!(s.limited(&first, SOON).0);
+    assert_eq!(s.picks(&first), (own("one"), true));
+
+    // A turn stays with nobody for good: the next one goes back, and the history says so.
+    block_on(s.pool.account_used(first.session_id, "two", "m", None)).unwrap();
+    s.end(&first, Outcome::Succeeded);
+    let next = s.run(task_id, "next").unwrap().session;
+    assert_eq!(s.picks(&next), (own("one"), true));
+    eprintln!(
+        "{:?}",
+        s.db()
+            .prepare("SELECT kind,codec,payload_json FROM timeline_events ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?
+            )))
+            .unwrap()
+            .collect::<Vec<_>>()
+    );
+    let notes: i64 = s
+        .db()
+        .query_row(
+            "SELECT count(*) FROM timeline_events WHERE kind='message.system'
+               AND payload_json LIKE '%on the credential one pays. Before it was the credential two, which is at its limit.%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(notes, 1);
+
+    // Another one goes first when somebody says so.
+    let rotate = || block_on(s.pool.rotate_account("codex")).unwrap();
+    assert_eq!(rotate(), own("two"));
+    assert!(reopen(own("two")));
+    assert_eq!(s.picks(&next), (own("two"), true));
+
+    // One that only stands in for the login pays for nothing while that works.
+    allow(&["spare"]);
+    assert_eq!(s.picks(&next), (None, true));
+    assert_eq!(s.limited(&next, reached), (true, Some(until)));
+    assert_eq!(s.picks(&next), (own("spare"), true));
+    assert!(reopen(None));
+    assert_eq!(s.picks(&next), (None, true));
 }

@@ -1,6 +1,6 @@
 //! When a Task runs by itself. A Task has one next time; those that passed without a run are merged
 //! into one note, so nothing is made up for twice however long the machine slept.
-use super::{Result, StoreError, graph, patrols, project::NOW};
+use super::{Result, StoreError, attention, graph, limits, patrols, pool::Accounts, project::NOW};
 use croner::{
     Cron,
     parser::{CronParser, Seconds, Year},
@@ -31,6 +31,11 @@ pub(super) const GOES_ON: &str = "(w.next_run_at IS NOT NULL OR w.trigger_kind='
 /// What happened during a run waits for the end of it.
 const FREE: &str = "(trigger_kind<>'webhook' OR NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=work_items.id AND r.outcome IS NULL))";
 
+/// Who waited this long for room goes first, however much waits for a person.
+const LONG: SignedDuration = SignedDuration::from_hours(4);
+/// How often it is looked whether there is room again, in seconds.
+const LOOK: u32 = 30;
+
 /// What happened since the last run, for the next one.
 #[derive(Default, Serialize, Deserialize)]
 struct Events {
@@ -52,6 +57,9 @@ struct Kept {
     missed: Option<Missed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     events: Option<Events>,
+    /// Since when there was no room for it, although its time had come.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waits: Option<String>,
 }
 
 fn stamp(at: Timestamp) -> String {
@@ -210,6 +218,7 @@ pub(super) fn set(tx: &Transaction<'_>, task: &str, to: Option<&Schedule>) -> Re
         from: stamp(now),
         missed: None,
         events: None,
+        waits: None,
     };
     let next = kept.after(now)?;
     if next.is_none() && kind != "webhook" {
@@ -223,19 +232,59 @@ pub(super) fn set(tx: &Transaction<'_>, task: &str, to: Option<&Schedule>) -> Re
     Ok(())
 }
 
-type Row = (String, String, String, bool, bool);
+type Row = (
+    String,
+    String,
+    String,
+    bool,
+    bool,
+    Option<String>,
+    Option<String>,
+);
 
-fn due(tx: &Transaction<'_>) -> Result<Vec<DueRun>> {
+/// Whether the account that it would use is at a limit, or keeps the rest for whoever is there.
+pub(super) fn no_account(
+    tx: &Transaction<'_>,
+    accounts: &Accounts,
+    session: Option<&str>,
+    project: Option<&str>,
+    run: &Value,
+) -> Result<bool> {
+    let of = match session {
+        Some(session) => limits::next_of(tx, session)?,
+        None => None,
+    };
+    let named = |name: &str| run[name].as_str().map(str::to_owned);
+    // As `sei tasks run` takes one.
+    let (project, harness, model) = of.unwrap_or_else(|| {
+        let harness = named("harness").unwrap_or_else(|| "codex".into());
+        (project.map(str::to_owned), harness, named("model"))
+    });
+    let (project, model) = (project.as_deref(), model.as_deref());
+    let until = limits::waits(
+        tx,
+        &accounts.lanes,
+        project,
+        &harness,
+        model,
+        accounts.keeps,
+    )?;
+    Ok(until.is_some())
+}
+
+fn due(tx: &Transaction<'_>, most: u32, accounts: &Accounts) -> Result<Vec<DueRun>> {
     let rows: Vec<Row> = tx
         .prepare_cached(&format!(
-            "SELECT id,next_run_at,trigger_config_json,bound_agent_id IS NOT NULL,execution_mode='wake_bot' FROM work_items
+            "SELECT id,next_run_at,trigger_config_json,bound_agent_id IS NOT NULL,execution_mode='wake_bot',
+               CASE execution_mode WHEN 'wake_bot' THEN owner_agent_id ELSE bound_agent_id END,project_id FROM work_items
              WHERE lifecycle='open' AND next_run_at<={NOW} AND {FREE} ORDER BY next_run_at,id"
         ))?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .query_map([], |r| r.try_into())?
         .collect::<rusqlite::Result<_>>()?;
     let now = Timestamp::now();
+    let mut room = attention::Room::new(tx, most)?;
     let mut all = Vec::new();
-    for (task, first, kept, bound, check) in rows {
+    for (task, first, kept, bound, check, session, project) in rows {
         let mut kept: Kept = serde_json::from_str(&kept)?;
         let from = time(&first)?;
         let event = matches!(kept.schedule.when, Timing::Event { .. });
@@ -248,8 +297,29 @@ fn due(tx: &Transaction<'_>) -> Result<Vec<DueRun>> {
             }
             last => last?.unwrap_or(from).max(from),
         };
+        let waited = kept.waits.as_deref().map(time).transpose()?;
+        let once = matches!(kept.schedule.when, Timing::Once { .. });
+        let long = waited.map(|since| now.duration_since(since) >= LONG);
+        // One that is late for another reason is only noted, which needs no room.
+        let fresh = waited.is_some() || event || now.duration_since(last) <= LATE;
+        if fresh
+            && (!check && room.holds_back(&task, once, long)?
+                || no_account(
+                    tx,
+                    accounts,
+                    session.as_deref(),
+                    project.as_deref(),
+                    &kept.schedule.run,
+                )?)
+        {
+            if waited.is_none() {
+                kept.waits = Some(stamp(now));
+                kept.store(tx, &task, Some(from))?;
+            }
+            continue;
+        }
         // What happened does not get old while Sei is away.
-        let on_time = event || now.duration_since(last) <= LATE;
+        let on_time = waited.is_some() || event || now.duration_since(last) <= LATE;
         // One of them runs if it still can. The others were merged into it.
         let (mut count, mut at, mut before) = (0, from, from);
         while count < COUNTED && (at < last || (at == last && !on_time)) {
@@ -265,7 +335,10 @@ fn due(tx: &Transaction<'_>) -> Result<Vec<DueRun>> {
             count,
             &first,
             &missed,
-            "Sei did not run at that time, or the machine slept",
+            match waited {
+                Some(_) => "there was no room for it",
+                None => "Sei did not run at that time, or the machine slept",
+            },
         );
         if !on_time {
             kept.store(tx, &task, kept.after(now)?)?;
@@ -297,6 +370,37 @@ fn due(tx: &Transaction<'_>) -> Result<Vec<DueRun>> {
         });
     }
     Ok(all)
+}
+
+/// Let a Task that a Bot started by itself wait until there is room.
+pub(super) fn wait(tx: &Transaction<'_>, task: &str, run: &Value) -> Result<()> {
+    let now = Timestamp::now();
+    let kept = Kept {
+        schedule: Schedule {
+            when: Timing::Once { at: stamp(now) },
+            run: json!({ "bot": true, "harness": run["harness"], "model": run["model"] }),
+        },
+        from: stamp(now),
+        missed: None,
+        events: None,
+        waits: Some(stamp(now)),
+    };
+    kept.store(tx, task, Some(now))?;
+    tx.execute(
+        "UPDATE work_items SET trigger_kind='once' WHERE id=?",
+        [task],
+    )?;
+    Ok(())
+}
+
+/// Somebody did not wait for it.
+pub(super) fn overtaken(tx: &Transaction<'_>, task: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE work_items SET trigger_kind='none',trigger_config_json=NULL,next_run_at=NULL
+         WHERE id=? AND trigger_kind='once' AND trigger_config_json->>'$.waits' IS NOT NULL",
+        [task],
+    )?;
+    Ok(())
 }
 
 /// What kinds of things happened and to what, without a word that somebody wrote.
@@ -335,6 +439,7 @@ fn skip(tx: &Transaction<'_>, due: &DueRun, why: &str) -> Result<()> {
         return Ok(());
     };
     kept.miss(1, &due.at, &due.at, why);
+    kept.waits = None;
     let next = kept.after(Timestamp::now().max(time(&due.at)?))?;
     kept.store(tx, &task, next)
 }
@@ -344,6 +449,7 @@ fn skip(tx: &Transaction<'_>, due: &DueRun, why: &str) -> Result<()> {
 pub(super) fn went(tx: &Transaction<'_>, task: &str, at: &str) -> Result<Option<Missed>> {
     let mut kept = kept(tx, task, at)?.ok_or(StoreError::CannotRun("that time is over"))?;
     let missed = kept.missed.take();
+    kept.waits = None;
     let next = kept.after(Timestamp::now().max(time(at)?))?;
     kept.store(tx, task, next)?;
     Ok(missed)
@@ -489,7 +595,12 @@ pub(super) fn tell(events: &Value) -> Option<String> {
 /// When the next one is due.
 pub(super) fn next(db: &Connection) -> Result<Option<String>> {
     Ok(db.query_row(
-        &format!("SELECT min(next_run_at) FROM work_items WHERE lifecycle='open' AND next_run_at IS NOT NULL AND {FREE}"),
+        // Whether there is room by now is looked at again and again.
+        &format!(
+            "SELECT min(CASE WHEN trigger_config_json->>'$.waits' IS NULL THEN next_run_at
+                    ELSE strftime('%Y-%m-%dT%H:%M:%fZ','now','+{LOOK} seconds') END)
+                  FROM work_items WHERE lifecycle='open' AND next_run_at IS NOT NULL AND {FREE}"
+        ),
         [],
         |r| r.get(0),
     )?)
@@ -501,12 +612,17 @@ pub(super) fn view(kept: Option<String>, next: Option<String>) -> Option<Schedul
         schedule: kept.schedule,
         next_run_at: next,
         missed: kept.missed,
+        waits_since: kept.waits,
     })
 }
 
 impl super::StorePool {
-    pub(super) async fn schedules_due(&self) -> sei_types::store::StoreResult<Vec<DueRun>> {
-        self.queued(due).await
+    pub(super) async fn schedules_due(
+        &self,
+        most: u32,
+    ) -> sei_types::store::StoreResult<Vec<DueRun>> {
+        let accounts = self.accounts_set();
+        self.queued(move |tx| due(tx, most, &accounts)).await
     }
 
     pub(super) async fn schedule_skipped(

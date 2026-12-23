@@ -11,7 +11,9 @@ use sei_store::ProjectStore;
 use sei_types::{
     error::{ErrorCode, SeiError},
     id::{AgentId, ProjectId},
+    limit::Reached,
     policy::{AuthRef, ModelApi, OutboundGrant},
+    store::{Account, Lane, LimitStore},
 };
 use sei_worker::proxy::{Class, Given, Lease};
 use sha2::{Digest, Sha256};
@@ -42,6 +44,13 @@ const MAX_ANSWER: usize = 8 * 1024 * 1024;
 const READ: Duration = Duration::from_secs(30);
 /// How soon a request under way ends once it is no longer allowed.
 const RECHECK: Duration = Duration::from_millis(500);
+/// A harness waits this long by itself. Another account would have to read the whole conversation
+/// again, which costs more than the wait. shortcut: estimated, measure it with real accounts.
+const PATIENCE: i64 = 60;
+/// How many accounts one request is sent with at most.
+const ACCOUNTS: usize = 3;
+/// More than any refusal.
+const MAX_REFUSAL: usize = 64 * 1024;
 /// How long whoever was refused may go on sending what nobody reads.
 const LINGER: Duration = Duration::from_secs(5);
 
@@ -51,6 +60,8 @@ struct Held {
     session: AgentId,
     project: ProjectId,
     credential: String,
+    /// What pays in its place, for a model.
+    using: Option<String>,
 }
 
 type Registry = Arc<Mutex<HashMap<String, Held>>>;
@@ -183,6 +194,52 @@ impl Proxy {
         self.credentials.iter().filter(used).collect()
     }
 
+    /// The credentials for models, for whoever chooses between them.
+    pub fn lanes(&self) -> Vec<Lane> {
+        let models = self.credentials.iter().filter(|c| c.kind == Kind::Llm);
+        let lane = |c: &Credential| Lane {
+            name: c.name.clone(),
+            harness: c.harness.clone().unwrap_or_default(),
+            // Two that speak differently cannot stand in for each other either.
+            url: format!("{:?} {}", c.api(), c.url),
+            fallback: c.fallback,
+        };
+        models.map(lane).collect()
+    }
+
+    /// Those that could send a request for a model in place of `of`: to the same address, for the
+    /// same harness, so nothing but who pays is another.
+    fn siblings<'a>(&'a self, of: &'a Credential) -> impl Iterator<Item = &'a Credential> {
+        (self.credentials.iter()).filter(move |c| {
+            c.kind == Kind::Llm
+                && (c.name != of.name && c.url == of.url)
+                && (c.harness == of.harness && c.api() == of.api())
+        })
+    }
+
+    /// Whether a Worker that was given `held` can go on now that `wanted` is to be used.
+    pub fn serves(&self, held: &Leases, wanted: &[&Credential]) -> bool {
+        let stands_in = |name: &str| {
+            let of = self.credentials.iter().find(|c| c.name == name);
+            of.is_some_and(|of| {
+                (self.siblings(of)).any(|c| wanted.iter().any(|wanted| wanted.name == c.name))
+            })
+        };
+        held.hashes.len() == wanted.len()
+            && (held.hashes.keys())
+                .all(|name| wanted.iter().any(|w| w.name == *name) || stands_in(name))
+    }
+
+    /// Have the model requests of this Worker paid for by `account` from now on.
+    pub fn pay_with(&self, held: &Leases, account: &Account) {
+        let mut registry = self.registry.lock().unwrap();
+        for hash in held.hashes.values() {
+            if let Some(held) = registry.get_mut(hash) {
+                held.using = account.clone();
+            }
+        }
+    }
+
     /// Make a Worker's permissions, and the variable that carries them to it.
     pub fn lease(
         &self,
@@ -236,6 +293,7 @@ impl Proxy {
                 session,
                 project,
                 credential: credential.clone(),
+                using: None,
             };
             registry.insert(hash.clone(), held);
         }
@@ -387,16 +445,8 @@ impl Proxy {
             let later = answer.headers().get(header::RETRY_AFTER);
             let later = later.and_then(|n| n.to_str().ok()?.parse().ok());
             let status = answer.status().as_u16();
-            // `Limited` would keep this from moving between threads.
-            let (mut rest, mut body) = (answer.into_body(), Vec::new());
-            while let Some(frame) = rest.frame().await {
-                let frame = frame.map_err(|e| Refused::Lost(e.to_string()))?;
-                body.extend_from_slice(frame.data_ref().map_or(&[], |data| &data[..]));
-                if body.len() > MAX_ANSWER {
-                    return Err(Refused::Lost("the answer is too long".into()));
-                }
-            }
-            Ok((status, later, body))
+            let body = all_of(answer.into_body(), MAX_ANSWER).await;
+            Ok((status, later, body.map_err(Refused::Lost)?))
         };
         // How far it got is not known.
         let late = |_| Refused::Lost("no answer in time".into());
@@ -579,6 +629,19 @@ impl Denied {
     }
 }
 
+/// Read all of an answer. `Limited` would keep this from moving between threads.
+async fn all_of(mut rest: through::Body, most: usize) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    while let Some(frame) = rest.frame().await {
+        let frame = frame.map_err(|e| e.to_string())?;
+        body.extend_from_slice(frame.data_ref().map_or(&[], |data| &data[..]));
+        if body.len() > most {
+            return Err("the answer is too long".into());
+        }
+    }
+    Ok(body)
+}
+
 fn whole(body: impl Into<Bytes>) -> through::Body {
     let body = Full::new(body.into());
     body.map_err(|never| match never {}).boxed()
@@ -675,27 +738,140 @@ async fn pass(
             format!("svc:{name}:{rest}")
         }
     };
-    allowed(shared, &lease, &what).await?;
-    *current.lock().unwrap() = Some((lease.clone(), what.clone()));
-    let unavailable = |message: String| Denied(StatusCode::BAD_GATEWAY, "UNAVAILABLE", message);
-    let base = credential.url.as_str().trim_end_matches('/');
-    let url: url::Url =
-        (format!("{base}{rest}").parse()).map_err(|_| Denied::scope("the address is not valid"))?;
-    let secret = shared.proxy.secret(credential, &shared.ambient).await;
-    let secret = secret.map_err(unavailable)?;
-    // Asking for the credential can take a person's time.
-    allowed(shared, &lease, &what).await?;
     // The length is that of the body again, whatever the request said.
     head.headers.remove(header::CONTENT_LENGTH);
-    shared
-        .proxy
-        .send(
-            credential,
-            &url,
-            &secret,
-            Request::from_parts(head, whole(body)),
-        )
-        .await
+    let request = Asking {
+        lease: &lease,
+        head,
+        body,
+        rest,
+    };
+    match credential.kind {
+        Kind::Llm => ask_model(shared, current, credential, &what, request).await,
+        _ => request.send(shared, current, credential, &what).await,
+    }
+}
+
+/// A request as the harness made it, which may be sent with more than one credential.
+struct Asking<'a> {
+    lease: &'a str,
+    head: hyper::http::request::Parts,
+    body: Bytes,
+    rest: String,
+}
+
+impl Asking<'_> {
+    async fn send(
+        &self,
+        shared: &Shared,
+        current: &Current,
+        credential: &Credential,
+        what: &str,
+    ) -> Result<Response<through::Body>, Denied> {
+        allowed(shared, self.lease, what).await?;
+        *current.lock().unwrap() = Some((self.lease.to_owned(), what.to_owned()));
+        let unavailable = |message: String| Denied(StatusCode::BAD_GATEWAY, "UNAVAILABLE", message);
+        let base = credential.url.as_str().trim_end_matches('/');
+        let url: url::Url = (format!("{base}{}", self.rest).parse())
+            .map_err(|_| Denied::scope("the address is not valid"))?;
+        let secret = shared.proxy.secret(credential, &shared.ambient).await;
+        let secret = secret.map_err(unavailable)?;
+        // Asking for the credential can take a person's time.
+        allowed(shared, self.lease, what).await?;
+        let request = Request::from_parts(self.head.clone(), whole(self.body.clone()));
+        (shared.proxy.send(credential, &url, &secret, request)).await
+    }
+}
+
+/// Send a request for a model. Where the account is at its limit and nothing was answered yet, the
+/// next one that the project may use for the same model at the same address is tried.
+async fn ask_model(
+    shared: &Shared,
+    current: &Current,
+    leased: &Credential,
+    what: &str,
+    request: Asking<'_>,
+) -> Result<Response<through::Body>, Denied> {
+    let proxy = &shared.proxy;
+    let model = what.splitn(3, ':').nth(2).unwrap_or_default();
+    let held = proxy.registry.lock().unwrap().get(request.lease).cloned();
+    let held = held.ok_or_else(|| Denied::scope("this permission is not in force"))?;
+    let harness = leased.harness.as_deref().unwrap_or_default();
+    // Without that, each of them finds out by itself.
+    let closed = (shared.store.at_limit(harness, model).await).unwrap_or_default();
+    let mut all: Vec<&Credential> = std::iter::once(leased)
+        .chain(proxy.siblings(leased))
+        .collect();
+    let used = held.using.as_deref().unwrap_or(&leased.name);
+    // The one that pays now keeps on paying while it can, and is asked if none can.
+    all.sort_by_key(|c| (closed.contains(&Some(c.name.clone())), c.name != used));
+    let mut left = None;
+    for credential in all.into_iter().take(ACCOUNTS) {
+        let what = format!("llm:{}:{model}", credential.name);
+        let mine = credential.name == used;
+        let answer = match request.send(shared, current, credential, &what).await {
+            Ok(answer) => answer,
+            // The first refusal says more than that there is nobody else.
+            Err(refused) => match left {
+                Some(answer) => return Ok(answer),
+                None if mine => return Err(refused),
+                None => continue,
+            },
+        };
+        let (answer, refused) = refusal(answer).await?;
+        let busy = matches!(answer.status().as_u16(), 502..=504);
+        let soon = |reached: &Reached| {
+            let until = reached.until.unwrap_or(i64::MAX);
+            !reached.hard && until <= jiff::Timestamp::now().as_second() + PATIENCE
+        };
+        match refused {
+            Some(reached) if !soon(&reached) => {
+                let told = (shared.store).account_used(
+                    held.session,
+                    &credential.name,
+                    model,
+                    Some(reached),
+                );
+                if let Err(e) = told.await {
+                    eprintln!("sei: a limit was not kept: {}", e.message);
+                }
+                left = Some(answer);
+            }
+            None if busy => left = Some(answer),
+            _ => {
+                if !mine && answer.status().is_success() {
+                    if let Some(held) = proxy.registry.lock().unwrap().get_mut(request.lease) {
+                        held.using = Some(credential.name.clone());
+                    }
+                    let told =
+                        (shared.store).account_used(held.session, &credential.name, model, None);
+                    if let Err(e) = told.await {
+                        eprintln!("sei: who pays was not kept: {}", e.message);
+                    }
+                }
+                return Ok(answer);
+            }
+        }
+    }
+    left.ok_or_else(|| Denied::scope("this project may not use any account for that model"))
+}
+
+/// Whether an answer says that the account is at a limit. Only one that is an error is read.
+async fn refusal(
+    answer: Response<through::Body>,
+) -> Result<(Response<through::Body>, Option<Reached>), Denied> {
+    if answer.status().as_u16() < 400 {
+        return Ok((answer, None));
+    }
+    let (head, body) = answer.into_parts();
+    let body = all_of(body, MAX_REFUSAL).await.map_err(|why| {
+        let why = format!("the service refused, and why was not readable: {why}");
+        Denied(StatusCode::BAD_GATEWAY, "UNAVAILABLE", why)
+    })?;
+    let header = |name: &str| head.headers.get(name)?.to_str().ok();
+    let now = jiff::Timestamp::now().as_second();
+    let reached = sei_types::limit::refusal(head.status.as_u16(), header, &body, now);
+    Ok((Response::from_parts(head, whole(body)), reached))
 }
 
 #[cfg(test)]

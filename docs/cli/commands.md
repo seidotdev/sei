@@ -120,7 +120,7 @@ url = "https://github.com"
 auth = "keychain://github-token/me"
 ```
 
-For Pi and OpenCode, add `api = "messages"` or `api = "responses"`: which of the two model interfaces is at `url`. Each harness can have one credential.
+For Pi and OpenCode, add `api = "messages"` or `api = "responses"`: which of the two model interfaces is at `url`. A harness can have several credentials: [the next one is used when one is at its limit](#when-an-account-is-at-its-limit).
 
 `auth` says where the key is kept: `env://NAME` for the environment the daemon starts in, `op://vault/item/field` for the 1Password CLI, or `keychain://service/account` for the system's keyring. Sei refuses a `config.toml` that holds the key itself. It is sent as a bearer token unless `header` names another header. Restart the daemon after a change, then allow each project what it needs:
 
@@ -130,11 +130,45 @@ sei project outbound <project-id> --allow llm:work:gpt-5.4 --allow "svc:tickets:
 
 The harness asks its model through Sei, with a permission that works only while one of the Session's turns runs. Sei checks each request, and again twice a second while it is answered. Anything else gets `SCOPE_FORBIDDEN` and is not sent. Sei also refuses addresses on this machine or a private network and answers that lead elsewhere, with `SSRF_BLOCKED`. If an answer repeats the key, Sei overwrites it.
 
-- Without a model credential, a harness uses its own login as before, and its own screen (`sei attach --ui tui`) always does. Pi and OpenCode use one only in a [sandbox](#sandboxes).
+- Without a model credential, or with only one that has `fallback = true`, a harness uses its own login as before, and its own screen (`sei attach --ui tui`) always does. Pi and OpenCode use one only in a [sandbox](#sandboxes).
 - Use of a model credential counts towards `api_usd_per_day`, because no plan pays for it.
 - Commands find a service in `SEI_SVC_<NAME>_URL` and send `SEI_SVC_<NAME>_LEASE` as the bearer token. Codex and Claude Code run commands in their own sandboxes, which usually have no network, so a command may not reach it.
 - The same limit holds for the Git address below.
 - Harnesses run as your user. This keeps a key out of their environment, files and history. It does not stop a program that can read your other files or talk to your keyring.
+
+#### When an account is at its limit
+
+A rate limit is over soon. A plan or a balance that is used up is not, and to ask again does not help. Sei tells the two apart, also when a gateway packs the answer into an error of its own.
+
+A harness that uses a credential goes on with the next one by itself, before anything of the answer has arrived. That is only a credential for the same harness, at the same `url`, that the project may use for the same model. Sei never changes the model or where your code is sent. If the limit is over within a minute, nothing changes, because another account would have to read the whole conversation again. The next turn starts with the first credential again once it works.
+
+Your own login comes first where a project has no credential. To let one stand in while the login is at its limit, add `fallback = true` to it and allow it for the project. It costs money that the plan would not have cost, so without this line it never happens:
+
+```toml
+[[credentials]]
+name = "spare"
+kind = "llm"
+harness = "codex"
+url = "https://api.openai.com/v1"
+auth = "env://OPENAI_API_KEY"
+fallback = true
+
+[accounts]
+keep_percent = 20
+```
+
+- If no account can go on, the run of a Task rests until the limit is over. All that starts by itself waits too. After that, one goes on in the first minute, two more in the second, four more in the third, and so on. Each one is checked again before it starts: an emergency stop, a pause, a withdrawn approval or a budget still holds it back.
+- What you start yourself is always tried.
+- When the service does not say when a plan or balance works again, nothing is tried again. `sei feed` shows it once, however many runs wait for it.
+- `keep_percent` of a plan's allowance stay for you: Tasks that start by themselves wait once only that much is left. `0` turns this off. Only Codex and Claude Code say how much is used.
+
+| Command | What it does |
+| :--- | :--- |
+| `sei account list [--json]` | Show each login and credential, what it cost in the last 24 hours, how much of a plan is used, and until when one is at its limit |
+| `sei account rotate <harness>` | Ask the next account first from now on. A turn that runs keeps its own |
+| `sei account reopen <harness> [<credential>]` | Say that an account works again, for example after you paid. What waited goes on in small groups |
+
+The history of a Session says which account paid from when on, by the name of the credential.
 
 #### Fetch and push with a login that Sei keeps
 
@@ -331,12 +365,14 @@ When no candidate is good, nothing starts again by itself. Go on with one of the
 
 ## What waits for you
 
-`sei feed list` shows as cards what Sei cannot go on with by itself, on this machine and on each paired device as far as that may look. A card is worked out from what is there at that moment: when the reason is gone, so is the card. Cards that need you are marked `!` and come first, and of those the ones that hold up the most other Tasks.
+`sei feed list` shows as cards what Sei cannot go on with by itself, on this machine and on each paired device as far as that may look. A card is worked out from what is there at that moment: when the reason is gone, so is the card. Cards that need you are marked `!` and come first. Of those, the ones that cannot wait are marked `!!` and are on top: trouble with Sei's own storage, and work whose budget is used up. Then come the ones that hold up the most other Tasks. The longer a card waits, the further it moves up.
+
+Tasks of one project that failed for the same reason are listed together and count as one of the cards that you ask for. Each of them keeps its own choices and is answered by itself.
 
 | Command | What it does |
 |---|---|
-| `sei feed list [--filter all\|needs-you] [--limit <N>] [--json]`, `sei needs-you [--json]` | List the cards with their version and choices, 20 unless you ask for more; the last line says how many are left out |
-| `sei feed respond <card> <choice> --seen <version> [--note "<text>"]` | Answer a card. If it asks something else since the version you looked at, nothing is done and you look again. Only the first answer counts: a later one, also from another device, says that the card is closed and changes nothing |
+| `sei feed list [--filter all\|needs-you] [--limit <N>] [--json]`, `sei needs-you [--json]` | List the cards with their version and choices, 20 unless you ask for more; the last line says how many are left out. The first line says about how many minutes of work wait for you, which is an estimate by the kind of card |
+| `sei feed respond <card> <choice> --seen <version> [--note "<text>"] [--also <card>@<version>,...]` | Answer a card. With `--also`, exactly the cards that you name get the same answer, each by itself: if one of them changed since, the others are still answered, and the command exits with an error. If it asks something else since the version you looked at, nothing is done and you look again. Only the first answer counts: a later one, also from another device, says that the card is closed and changes nothing |
 
 | Card | It is there while | Choices |
 |---|---|---|
@@ -357,6 +393,49 @@ When no candidate is good, nothing starts again by itself. Go on with one of the
 - **Contradicting Goals:** a Bot can report that Tasks of two Goals cannot both be done as asked, and it cannot decide that. Only the Tasks it names wait for your answer. Keeping one side cancels the named Tasks of the other.
 - **From a device:** it sees cards of the projects and Sessions it has access to. Whatever makes something run needs the same access as [a prompt](../guide/security.md) does. Trying a run again is only possible on this machine.
 - **From an agent:** a command that an agent runs cannot answer a card.
+
+### When Sei interrupts you
+
+| Command | What it does |
+|---|---|
+| `sei mode [active\|quiet\|afk] [--json]` | Say whether you are there, or show it |
+| `sei mode afk [--budget-usd <USD>] [--max-workers <N>]` | Say that you are away, and what may be used up until you are back |
+| `sei feed watch [--json]` | Print a line whenever something is worth interrupting you for, on this machine or on a paired device, until you end it. Use it to feed your own notifications |
+
+| Mode | What `sei feed watch` tells you |
+|---|---|
+| `active`, as long as you say nothing else | On this machine all that needs you. On paired devices only what cannot wait, since you are not there |
+| `quiet` | What cannot wait at once, and the rest as one line every 30 minutes |
+| `afk` | On every device all that needs you |
+
+- **What cannot wait** is what the feed marks with `!!`, and an emergency stop. It is told at once in every mode.
+- **Many at once:** two cards in a minute are told one by one. If there are more, they are told as one line after 90 seconds. A card that you answered in the meantime is left out.
+- **What does not need you** is never told. The one exception is a Task that you created with `--notify`: you are told once when it is completed.
+
+**While you are away**, nothing is ever approved, accepted or tried again in your place. The limits only take away: once about that much money is used, no further turn starts, and while so many Tasks are being worked on, nothing more starts by itself. What Codex uses does not count towards the money, because it does not say what a turn costs. `sei mode` shows what happened so far, and `sei mode active` shows it once more when you are back: what waits for you with the most pressing cards first, what was completed and delivered, what failed, and what it cost.
+
+### When too much waits for you
+
+Agents can start more work than you can look at. Once about two hours of work wait for you, Tasks that nobody started by hand wait as well: those that a Bot may start by itself, and those with a single time set by `sei tasks schedule --at`. Tasks that are under way count too, since you will look at their results. `sei tasks board` says since when a Task waits. When less than half of that is left, the Tasks that waited go on, one after the other.
+
+These never wait for this reason: what you start yourself, another try of a Task, a Task that others wait for, and one that runs again and again. A Task that waited for four hours goes on in any case.
+
+```toml
+# <Space folder>/config.toml
+[feed]
+most_minutes = 120
+```
+
+### Would a model have answered the same?
+
+You can let a model guess what you will answer when an agent asks to do something on this machine that it may not do by itself. The guess is only kept to be compared. It is not shown with the card, and it approves and denies nothing. Questions about anything that cannot be taken back, such as a push or a message, are never guessed.
+
+```toml
+[feed]
+guess = "claude:haiku"
+```
+
+`sei feed guesses [--json]` says how often the model agreed with you, and how often it would have approved what you denied. Each guess is one short model call that counts towards the Task's budget, and the model's vendor sees the question. Without this setting nothing is guessed.
 
 ## Channels
 

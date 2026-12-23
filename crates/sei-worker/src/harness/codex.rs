@@ -15,7 +15,10 @@ use sei_codex_app_server_client::{
         codex_codes::{ClientInfo, InitializeCapabilities, JsonRpcErrorData},
     },
 };
-use sei_types::store::{Cause, HandoverState, Opened, Said};
+use sei_types::{
+    limit::Window,
+    store::{Cause, HandoverState, Opened, Said},
+};
 use serde_json::{Value, json};
 use std::{io, path::PathBuf, pin::Pin, sync::Arc};
 use tokio::{
@@ -542,6 +545,7 @@ impl Session {
             ("turn/completed", _) => {
                 capture.cause = cause(&turn["error"]);
                 capture.retry_at = self.limited_until();
+                capture.windows = self.windows();
                 return Some(match turn["status"].as_str() {
                     Some("completed") => {
                         capture.leave_running();
@@ -584,6 +588,27 @@ impl Session {
                 Err(_) => return notices,
             }
         }
+    }
+
+    fn windows(&self) -> Vec<Window> {
+        let limits = &self.limits["rateLimits"];
+        // `codex` is what all models share.
+        let model = (limits["limitId"].as_str()).filter(|id| *id != "codex");
+        (["primary", "secondary"].iter())
+            .filter_map(|window| {
+                let window = &limits[window];
+                Some(Window {
+                    name: match window["windowDurationMins"].as_u64() {
+                        Some(minutes) if minutes % 1440 == 0 => format!("{} days", minutes / 1440),
+                        Some(minutes) => format!("{} hours", minutes.div_ceil(60)),
+                        None => "allowance".into(),
+                    },
+                    used_percent: u32::try_from(window["usedPercent"].as_i64()?).ok()?,
+                    until: window["resetsAt"].as_i64()?,
+                    model: model.map(str::to_owned),
+                })
+            })
+            .collect()
     }
 
     /// When the last of the limits the account has reached is over, as far as it was told.

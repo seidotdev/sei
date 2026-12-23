@@ -244,8 +244,11 @@ pub(super) async fn ready(
 pub(super) async fn settled(shared: &Arc<Shared>, session: &DelegatedSession) {
     match decide(shared, session).await {
         Ok(Proposed { ready, granted, .. }) => {
-            for task in ready.into_iter().chain(granted) {
+            if let Some(task) = ready {
                 start(shared, task).await;
+            }
+            for task in granted {
+                start_if_room(shared, task).await;
             }
         }
         // They wait for an answer, which is what happens to a suggestion anyway.
@@ -275,6 +278,22 @@ pub(super) async fn start(shared: &Arc<Shared>, task: WorkItemId) -> Value {
     }
 }
 
+/// The same for one that no person started. It waits while too much waits for them already.
+pub(super) async fn start_if_room(shared: &Arc<Shared>, task: WorkItemId) {
+    use sei_store::AttentionStore;
+    // Without one it does not start, and that says why.
+    let run = match choice(shared, task).await {
+        Ok(choice) => json!({ "harness": choice.provider, "model": choice.model }),
+        Err(_) => Value::Null,
+    };
+    let most = shared.feed.most_minutes.get();
+    match shared.store.has_room(task, most, &run).await {
+        Ok(true) => drop(start(shared, task).await),
+        Ok(false) => shared.alarm.notify_one(),
+        Err(e) => eprintln!("sei: {task} did not start: {}", e.message),
+    }
+}
+
 /// Refuse to start a run that no client waits for, unless this daemon goes on.
 pub(super) fn serving(shared: &Shared) -> Result<(), SeiError> {
     match shared.held.is_some() || shared.life.lock().unwrap().phase != Phase::Serving {
@@ -295,15 +314,19 @@ pub(super) fn go(shared: &Arc<Shared>, launch: Option<Launch>) {
     }
 }
 
-async fn try_start(shared: &Arc<Shared>, id: WorkItemId) -> Result<Value, SeiError> {
-    serving(shared)?;
+/// What the Bot in charge of a Task runs on.
+async fn choice(shared: &Shared, id: WorkItemId) -> Result<Choice, SeiError> {
     let task = shared.store.work_items(Some(id)).await?.pop();
     let bot = task.and_then(|task| task.bot_id);
     let bot = bot.ok_or_else(|| invalid("no Bot is in charge of this Task"))?;
     let bot = one(shared, &bot.to_string()).await?;
-    let choice = bot
-        .choice
-        .ok_or_else(|| invalid("the Bot has no harness to run it on"))?;
+    bot.choice
+        .ok_or_else(|| invalid("the Bot has no harness to run it on"))
+}
+
+pub(super) async fn try_start(shared: &Arc<Shared>, id: WorkItemId) -> Result<Value, SeiError> {
+    serving(shared)?;
+    let choice = choice(shared, id).await?;
     let race = sei_store::RaceStore::race_asked(&shared.store, id).await?;
     if !race.is_empty() {
         let asked = json!({ "sandbox": true });

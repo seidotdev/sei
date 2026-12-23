@@ -145,7 +145,7 @@ async fn take(shared: &Arc<Shared>, round: Round) -> bool {
     match shared.store.round_over(&round.duty_id, seen, end).await {
         Ok(start) => {
             for task in start {
-                bots::start(shared, task).await;
+                bots::start_if_room(shared, task).await;
             }
             true
         }

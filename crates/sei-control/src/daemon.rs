@@ -34,7 +34,9 @@ use tokio::{
 
 pub(crate) use race::candidates;
 pub(crate) use review::named as reviewer;
+mod accounts;
 mod aside;
+mod attention;
 mod bots;
 mod branch;
 mod channels;
@@ -45,6 +47,7 @@ mod feed;
 mod lent;
 mod native;
 mod network;
+mod notices;
 pub(crate) mod proxy;
 mod purge;
 mod queue;
@@ -194,6 +197,7 @@ struct Shared {
     /// The looks of checks that this daemon takes right now, by their duty.
     looks: Mutex<std::collections::HashSet<String>>,
     reviewers: crate::provider::Reviewers,
+    feed: crate::provider::Feed,
     /// Checks of one race run one after the other.
     races: Mutex<std::collections::HashMap<sei_types::id::WorkItemId, Arc<tokio::sync::Mutex<()>>>>,
     /// Told whenever another run may rest, or fewer do.
@@ -276,7 +280,11 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         "session.list" => (WorkspaceRead, About::Each),
         "bot.list" | "estop.status" => (WorkspaceRead, About::Space),
         "estop.trigger" => (WorkspaceWrite, About::Space),
-        "feed.list" => (WorkspaceRead, About::Each),
+        "feed.list" | "feed.watch" => (WorkspaceRead, About::Each),
+        "attention.get" => (WorkspaceRead, About::Space),
+        "attention.set_mode" => (AccessManage, About::Space),
+        "account.list" => (WorkspaceRead, About::Space),
+        "account.rotate" | "account.reopen" => (AccessManage, About::Space),
         "feed.respond" | "gate.resolve" => (GateApprove, About::Each),
         "estop.release" => (AccessManage, About::Space),
         "session.attach" | "agent.get" | "agent.queue_list" | "usage.get" => {
@@ -332,6 +340,9 @@ fn harmless(method: &str) -> bool {
             | "result.list"
             | "gate.list"
             | "feed.list"
+            | "attention.get"
+            | "account.list"
+            | "feed.guesses"
             | "channel.list"
             | "channel.messages"
     ) || of_a_copy(method).is_some()
@@ -589,6 +600,8 @@ pub async fn run(
     let offline = Arc::new(AtomicBool::new(offline || config.offline));
     let proxy = proxy::Proxy::new(config.credentials.clone(), &ambient, offline.clone())
         .map_err(DaemonError::Io)?;
+    let keeps = config.accounts.keep_percent;
+    store.set_accounts(proxy.lanes(), (keeps > 0).then_some(keeps.min(100)));
     let mut joined = Vec::new();
     for (mut loaded, leases) in crate::worker::rejoin(&home).await {
         let of = loaded.runtime.session.session_id;
@@ -717,6 +730,7 @@ pub async fn run(
         live: crate::live::Registry::default(),
         looks: Mutex::default(),
         reviewers: config.review,
+        feed: config.feed,
         races: Mutex::default(),
         alarm: Notify::new(),
         queues: Default::default(),
@@ -1026,7 +1040,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
         // Watching changes nothing, so it holds nothing up.
         let watching = matches!(
             method.as_str(),
-            "session.attach" | "diary.event_body" | "surface.attach" | "agent.ask"
+            "session.attach" | "diary.event_body" | "surface.attach" | "agent.ask" | "feed.watch"
         ) || params["wait"] == true;
         let admitted = match admit(&shared, &method) {
             Ok(request) => {
@@ -1063,6 +1077,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
                 .await,
             ),
             "session.attach" => Some(attach(&mut stream, &view, id.clone(), &params).await),
+            "feed.watch" => Some(notices::watch(&mut stream, &view, id.clone()).await),
             "agent.ask" => Some(aside::ask(&mut stream, &view, id.clone(), &params).await),
             "diary.event_body" => Some(body(&mut stream, &view, id.clone(), &params).await),
             "surface.attach" => {
@@ -1496,15 +1511,20 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
             }
             Err(e) => break Err(e),
         };
-        let Some((attempt, next)) = gate.as_ref().and_then(|g| g.repair()) else {
+        let repairs = gate.as_ref().and_then(|g| g.repair());
+        let open = run.as_ref().filter(|run| run.outcome.is_none());
+        let waits = open.is_some_and(|run| run.wakes_at.is_some() || run.gate_id.is_some());
+        // Its next step goes on at once with another account, or repairs what the check found.
+        if waits || (open.is_none() && repairs.is_none()) {
             break outcome;
-        };
+        }
         let cancelled = *turn.cancel.borrow();
         let resumed = if cancelled {
             Err("cancelled before the next repair".to_owned())
         } else if run.is_some() {
             tasks::next_step(&shared, &session, &place).await
         } else {
+            let (attempt, next) = repairs.expect("due");
             let resumed = repair(&shared, &session, &place, attempt, &next).await;
             (resumed.map(|session| (session, next))).map_err(|e| e.message)
         };
@@ -1636,9 +1656,27 @@ async fn one_turn(
     let reported = report.as_ref().ok().and_then(Option::as_ref);
     // The host settles every turn exactly once, whether the Worker reported, failed or died.
     let mut settlement = crate::worker::settlement(reported, session);
+    let limit = {
+        use sei_store::LimitStore;
+        let said = reported.map(|r| &r["outcome"]);
+        let of = |name: &str| said.map(|said| said[name].clone()).unwrap_or_default();
+        let limit = serde_json::from_value(of("reached")).unwrap_or_default();
+        let windows: Vec<_> = serde_json::from_value(of("windows")).unwrap_or_default();
+        let worked = settlement.outcome == sei_types::event::Outcome::Succeeded;
+        let turn = session.physical_session_id;
+        let kept = (shared.store).account_said(turn, host.account.take(), limit, &windows, worked);
+        // It is settled either way.
+        let kept = kept.await.unwrap_or_else(|e| {
+            eprintln!(
+                "sei: what was said of an account was not kept: {}",
+                e.message
+            );
+            Default::default()
+        });
+        limit.map(|_| kept)
+    };
     // The check has not judged a turn that only stopped at a limit.
-    let until = reported.and_then(|r| r["outcome"]["retry_at"].as_i64());
-    let rest = until.and_then(|at| tasks::rest(at, place, gate));
+    let rest = limit.and_then(|limit| tasks::rest(limit, place, gate));
     // Nor one that stopped to ask for something.
     let rest = rest.or_else(|| tasks::hold(reported.map(|r| &r["outcome"]), place, gate));
     settlement.verification = gate.as_mut().map(|gate| {
@@ -1657,7 +1695,11 @@ async fn one_turn(
     }
     let lost = settlement.outcome == sei_types::event::Outcome::Unknown;
     let next = match rest {
-        None if tasks::repair(place, gate).is_some() && !*turn.cancel.borrow() => {
+        // Nobody can repair anything with an account that is used up.
+        None if limit.is_none()
+            && tasks::repair(place, gate).is_some()
+            && !*turn.cancel.borrow() =>
+        {
             // For a candidate of a race this may take as long as the check does.
             let may = race::may_repair(shared, session).await;
             if !may.unwrap_or(false)
@@ -1765,13 +1807,24 @@ async fn run_turn(
         None => Vec::new(),
     };
     let mut wanted = shared.proxy.wanted(&place.choice.provider, &grants);
+    // Before the end of the history is read: it may say there who pays.
+    let account = match place.project.is_some() && !shared.proxy.lanes().is_empty() {
+        true => {
+            use sei_store::LimitStore;
+            let pick = shared.store.pick_account(session.physical_session_id);
+            pick.await?.account
+        }
+        false => None,
+    };
+    wanted.retain(|c| c.harness.is_none() || Some(&c.name) == account.as_ref());
+    host.account = Some(account.clone());
     wanted.sort_by(|a, b| a.name.cmp(&b.name));
     loop {
         if let Some(mut loaded) = slot.take() {
             // A loaded process keeps the variables it was started with and its own thread.
             let runtime = &loaded.runtime;
             let fits = runtime.env == place.requested
-                && (runtime.leases.hashes.keys()).eq(wanted.iter().map(|c| &c.name))
+                && shared.proxy.serves(&runtime.leases, &wanted)
                 && runtime.harness == place.choice.provider
                 && session.resume_thread_id.is_some()
                 && runtime.thread == session.resume_thread_id;
@@ -1808,6 +1861,7 @@ async fn run_turn(
             *slot = Some(started);
         }
         let loaded = slot.as_mut().expect("just loaded");
+        shared.proxy.pay_with(&loaded.runtime.leases, &account);
         // Read last: the turn's `message.user` is already on the stream.
         let head = shared.store.stream_head(session.session_id).await?;
         let rollover = match session.resume_thread_id {
@@ -2402,6 +2456,12 @@ async fn handle(
             tasks::change(shared, method, params, key).await
         }
         "feed.list" => feed::list(shared, params).await,
+        "feed.guesses" => attention::guesses(shared).await,
+        "account.list" => accounts::list(shared).await,
+        "account.rotate" => accounts::rotate(shared, params).await,
+        "account.reopen" => accounts::reopen(shared, params).await,
+        "attention.get" => attention::get(shared).await,
+        "attention.set_mode" => attention::set(shared, params).await,
         "feed.respond" => feed::respond(shared, params, key).await,
         "channel.connect" => channels::connect(shared, params).await,
         "channel.remove" => channels::remove(shared, params).await,

@@ -55,6 +55,22 @@ pub struct Config {
     pub credentials: Vec<sei_proxy::Credential>,
     pub sandbox: Sandboxes,
     pub review: Reviewers,
+    pub feed: Feed,
+    pub accounts: Accounts,
+}
+
+/// Who pays for models.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Accounts {
+    /// How many percent of a plan are left for you: nothing that starts by itself uses them.
+    pub keep_percent: u8,
+}
+
+impl Default for Accounts {
+    fn default() -> Self {
+        Self { keep_percent: 20 }
+    }
 }
 
 /// Who looks at work that others did, where a review is asked for.
@@ -67,6 +83,34 @@ pub struct Reviewers {
     pub by: Vec<Choice>,
     /// Rather have no review than one by a model of the same vendor.
     pub other_vendor_only: bool,
+}
+
+/// How much waits for a person before Sei goes easy on them.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Feed {
+    /// Once this many minutes of work wait for a person, no Task starts any more that nobody
+    /// started by hand.
+    pub most_minutes: std::num::NonZeroU32,
+    /// Let this model guess what you would answer, only to compare it: `claude:haiku`.
+    #[serde(deserialize_with = "one")]
+    pub guess: Option<Choice>,
+}
+
+impl Default for Feed {
+    fn default() -> Self {
+        Self {
+            most_minutes: const { std::num::NonZeroU32::new(120).unwrap() },
+            guess: None,
+        }
+    }
+}
+
+fn one<'a, D: serde::Deserializer<'a>>(from: D) -> Result<Option<Choice>, D::Error> {
+    let named = String::deserialize(from)?;
+    crate::daemon::reviewer(&named)
+        .map(Some)
+        .map_err(|e| serde::de::Error::custom(e.message))
 }
 
 fn reviewers<'a, D: serde::Deserializer<'a>>(from: D) -> Result<Vec<Choice>, D::Error> {
@@ -148,11 +192,6 @@ impl Config {
             let before = &config.credentials[..i];
             if before.iter().any(|c| c.name == credential.name) {
                 return Err(named("there are two of that name"));
-            }
-            if credential.harness.is_some()
-                && before.iter().any(|c| c.harness == credential.harness)
-            {
-                return Err(named("its harness has another one already"));
             }
         }
         for dir in &mut config.sandbox.read {

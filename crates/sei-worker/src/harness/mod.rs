@@ -20,6 +20,7 @@ use crate::{
 pub use acp::UNCONTAINED;
 use capture::Capture;
 pub use capture::{Pending, PendingKind};
+use sei_types::limit::{Reached, Window};
 use sei_types::store::{
     Asked as Wanted, Cause, Handover, HandoverState, Limit, Opened, Said, SteerState, Usage,
 };
@@ -153,6 +154,12 @@ pub struct TurnOutcome {
     /// When the limit that ended it is over, in seconds since 1970, if the vendor said so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_at: Option<i64>,
+    /// The limit of the account that ended it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reached: Option<Reached>,
+    /// How much of its allowance the account has used, if the vendor said so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<Window>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     /// The turn went on in a new thread, because this one was full or over the limit set for it.
@@ -223,6 +230,8 @@ impl TurnOutcome {
             not_sent: None,
             cause: None,
             retry_at: None,
+            reached: None,
+            windows: Vec::new(),
             usage: None,
             left_thread: None,
             approvable: Vec::new(),
@@ -812,10 +821,16 @@ impl Runtime {
                 TurnEnd::Cancelled | TurnEnd::Interrupted => !capture.left_background(),
                 _ => false,
             };
-        if matches!(outcome.end, TurnEnd::Failed { .. }) {
+        outcome.windows = std::mem::take(&mut capture.windows);
+        if let TurnEnd::Failed { reason } = &outcome.end {
             outcome.cause = over.map_or(capture.cause, |(cause, _)| Some(cause));
-            let limited = matches!(outcome.cause, Some(Cause::RateLimited | Cause::QuotaUsedUp));
-            outcome.retry_at = capture.retry_at.filter(|_| limited);
+            outcome.reached = account_limit(
+                &mut outcome.cause,
+                reason,
+                capture.retry_at,
+                &outcome.windows,
+            );
+            outcome.retry_at = outcome.reached.and_then(|reached| reached.until);
         }
         if let TurnEnd::Blocked { .. } = &outcome.end {
             // Its thread is as good as before.
@@ -1004,6 +1019,46 @@ fn by_status(status: u64) -> Option<Cause> {
         500.. => Some(Cause::ServiceDown),
         _ => None,
     }
+}
+
+/// Which limit of the account a failure is about, if any. A gateway may have packed the refusal
+/// into an error of its own, so what it says counts for more than what the vendor made of it.
+fn account_limit(
+    cause: &mut Option<Cause>,
+    reason: &str,
+    until: Option<i64>,
+    windows: &[Window],
+) -> Option<Reached> {
+    let told = match cause {
+        None | Some(Cause::RateLimited | Cause::QuotaUsedUp | Cause::ServiceDown) => {
+            sei_types::limit::told(reason, now())
+        }
+        _ => None,
+    };
+    if let Some(told) = told
+        && *cause != Some(Cause::QuotaUsedUp)
+    {
+        *cause = Some(match told.hard {
+            true => Cause::QuotaUsedUp,
+            false => Cause::RateLimited,
+        });
+    }
+    let hard = match cause {
+        Some(Cause::RateLimited) => false,
+        Some(Cause::QuotaUsedUp) => true,
+        _ => return None,
+    };
+    let full = windows.iter().find(|window| window.used_percent >= 100);
+    Some(Reached {
+        hard,
+        until: until.or(told.and_then(|told| told.until)),
+        whole: full.map_or(hard, |window| window.model.is_none()),
+    })
+}
+
+fn now() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |since| since.as_secs() as i64)
 }
 
 /// A failure that says nothing about whether the vendor still has the thread.

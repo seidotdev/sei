@@ -1742,6 +1742,8 @@ pub struct ScheduleView {
     pub schedule: Schedule,
     pub next_run_at: Option<String>,
     pub missed: Option<Missed>,
+    /// Its time has come, but there was no room for one more since then.
+    pub waits_since: Option<String>,
 }
 
 /// A Task whose time has come.
@@ -1811,6 +1813,15 @@ pub struct GoalView {
     pub drafts: i64,
     pub max_drafts: i64,
     pub stuck: Vec<MutualWait>,
+    /// How many of its Tasks were completed in the last 7 days, and what was used for all of them
+    /// then, as harnesses estimate it.
+    pub completed: i64,
+    pub cost_microusd: Option<i64>,
+    /// Some turns did not say what they cost, so more was used.
+    pub without_cost: bool,
+    /// What is left of its budget, and not set aside for one of its open Tasks. That much can go to
+    /// another Goal.
+    pub spare_microusd: Option<i64>,
 }
 
 /// Run a Task once, from its definition as it is now.
@@ -2038,6 +2049,229 @@ impl FeedCard {
             _ => None,
         }
     }
+}
+
+impl FeedCard {
+    /// It stops more than what it is about, or costs more the longer it waits.
+    pub fn urgent(&self) -> bool {
+        self.kind == "storage" || self.details["over_budget"] == true
+    }
+
+    /// About how long it takes to decide about it.
+    // shortcut: estimates, not measured; replace them once people have answered enough cards.
+    pub fn minutes(&self) -> u32 {
+        match self.kind.as_str() {
+            _ if !self.needs_you => 0,
+            "review" => REVIEW_MINUTES,
+            "race" => 15,
+            "failed" => 5,
+            "proposal" => 3,
+            _ => 2,
+        }
+    }
+
+    /// Those that failed in one project for the same reason are one thing to look at. Each is
+    /// still answered by itself.
+    pub fn cause(&self) -> Option<(&str, &str, &str)> {
+        let why = self.details["reason"]
+            .as_str()
+            .filter(|_| self.kind == "failed")?;
+        Some((&self.kind, self.project_id.as_deref()?, why))
+    }
+}
+
+/// What a Task delivered takes the longest to look at, apart from a race.
+pub const REVIEW_MINUTES: u32 = 10;
+
+/// Whether somebody is there to answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Presence {
+    /// At this machine.
+    #[default]
+    Active,
+    /// There, but not to be disturbed by what can wait.
+    Quiet,
+    #[serde(rename = "afk")]
+    Away,
+}
+
+/// Presence, and what may be used up until somebody is back.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attention {
+    pub mode: Presence,
+    pub since: Option<String>,
+    /// By what the harnesses estimate.
+    #[serde(rename = "budget_microusd")]
+    pub most_microusd: Option<i64>,
+    /// How many Tasks may be worked on at once before nothing more starts by itself.
+    #[serde(rename = "max_workers")]
+    pub most_workers: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Finished {
+    pub tasks: i64,
+    /// Of the last ones.
+    pub names: Vec<String>,
+    pub failed_runs: i64,
+    pub delivered: i64,
+}
+
+/// What somebody needs to know who comes back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReturnBrief {
+    pub since: String,
+    /// An emergency stop is in force.
+    pub stopped: bool,
+    pub decisions: u64,
+    /// The most pressing of them: the card and its title.
+    pub blockers: Vec<(String, String)>,
+    pub finished: Finished,
+    pub spent_microusd: i64,
+    /// Some turns did not say what they cost.
+    pub without_cost: bool,
+}
+
+/// What a model would have said to a question that a person decides.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Guess {
+    pub by: String,
+    /// Neither, if it could not tell.
+    pub approve: Option<bool>,
+    /// Between 0 and 1, by its own account.
+    pub confidence: f64,
+}
+
+/// A question that a model may guess the answer to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Guessable {
+    pub gate_id: crate::id::GateId,
+    pub session_id: crate::id::AgentId,
+    pub task_id: crate::id::WorkItemId,
+    pub task: String,
+    pub requests: Value,
+}
+
+/// A guess beside what the person decided.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Compared {
+    pub gate_id: String,
+    pub approved: bool,
+    #[serde(flatten)]
+    pub guess: Guess,
+}
+
+pub trait AttentionStore {
+    /// And what happened so far, while nobody is there.
+    async fn attention(&self) -> StoreResult<(Attention, Option<ReturnBrief>)>;
+    async fn presence(&self) -> StoreResult<Presence>;
+    /// Returns what happened if somebody was away until now.
+    async fn set_attention(&self, to: &Attention) -> StoreResult<Option<ReturnBrief>>;
+    /// Whether a Task that no person started may start now. If not, it comes up in
+    /// `due_schedules` once there is room: when what waits for a person takes less than half of
+    /// `most` minutes.
+    /// `run` names the `harness` and `model` it will use.
+    async fn has_room(
+        &self,
+        task: crate::id::WorkItemId,
+        most: u32,
+        run: &serde_json::Value,
+    ) -> StoreResult<bool>;
+    /// Open questions about something on this machine that nobody guessed yet.
+    async fn to_guess(&self) -> StoreResult<Vec<Guessable>>;
+    /// It is only kept to be compared. The question stays as open as it was.
+    async fn guessed(&self, gate: crate::id::GateId, guess: &Guess) -> StoreResult<()>;
+    /// Of the questions that a person has decided since, the latest first.
+    async fn guesses(&self) -> StoreResult<Vec<Compared>>;
+}
+
+/// A credential for a model, as the daemon is configured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lane {
+    pub name: String,
+    pub harness: String,
+    /// Two with the same address send to the same place, so one can stand in for the other.
+    pub url: String,
+    /// Only while the harness's own login is at its limit.
+    pub fallback: bool,
+}
+
+/// What pays for a turn: a credential, or `None` for the harness's own login.
+pub type Account = Option<String>;
+
+/// Which account a turn uses, of those its project may use for this harness.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Pick {
+    pub account: Account,
+    /// Whether that one is not at a limit.
+    pub open: bool,
+}
+
+/// What comes of a turn that ended at a limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AtLimit {
+    /// When it is worth to go on, in seconds since 1970. `None` when nobody knows.
+    pub until: Option<i64>,
+    /// Another account can go on at once.
+    pub other: bool,
+}
+
+/// One account at its limit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LimitView {
+    /// `None` when it holds for all of them.
+    pub model: Option<String>,
+    pub hard: bool,
+    pub until: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AccountView {
+    pub harness: String,
+    pub account: Account,
+    pub fallback: bool,
+    /// It is asked first.
+    pub first: bool,
+    pub limits: Vec<LimitView>,
+    /// What the vendor said last about how much is used.
+    pub windows: Vec<crate::limit::Window>,
+    /// How many runs wait for it.
+    pub waiting: i64,
+    /// Estimated by the harness, for the last 24 hours. Nobody was billed this for a subscription.
+    pub cost_microusd: Option<i64>,
+    pub without_cost: bool,
+}
+
+pub trait LimitStore {
+    /// Choose for this turn, and keep what pays for it with the turn.
+    async fn pick_account(&self, turn: PhysicalSessionId) -> StoreResult<Pick>;
+    /// Which of the harness's accounts are at a limit for this model.
+    async fn at_limit(&self, harness: &str, model: &str) -> StoreResult<Vec<Account>>;
+    /// A request of the running turn was refused by `credential`, or answered after another one
+    /// was.
+    async fn account_used(
+        &self,
+        session: AgentId,
+        credential: &str,
+        model: &str,
+        refused: Option<crate::limit::Reached>,
+    ) -> StoreResult<()>;
+    /// What the turn said about its account at its end. `worked` when a model answered to the end.
+    /// `picked` is what it began with, if that is known.
+    async fn account_said(
+        &self,
+        turn: PhysicalSessionId,
+        picked: Option<Account>,
+        reached: Option<crate::limit::Reached>,
+        windows: &[crate::limit::Window],
+        worked: bool,
+    ) -> StoreResult<AtLimit>;
+    async fn accounts(&self) -> StoreResult<Vec<AccountView>>;
+    /// Ask the next one of this harness first from now on. Returns which.
+    async fn rotate_account(&self, harness: &str) -> StoreResult<Account>;
+    /// Somebody says that this account works again.
+    async fn reopen_account(&self, harness: &str, account: Account) -> StoreResult<bool>;
 }
 
 pub trait FeedStore {
@@ -2562,7 +2796,7 @@ pub trait TaskStore {
     -> StoreResult<RunStarted>;
     /// The Tasks whose time has come. Times that are over are merged into one note, and at most one
     /// run makes up for them.
-    async fn due_schedules(&self) -> StoreResult<Vec<DueRun>>;
+    async fn due_schedules(&self, most: u32) -> StoreResult<Vec<DueRun>>;
     /// Nothing ran for this time, and nothing will.
     async fn skip_schedule(&self, due: &DueRun, why: &str) -> StoreResult<()>;
     /// Take the run's step that `turn` carries out. After this, a daemon that dies leaves it to
@@ -3312,7 +3546,7 @@ pub trait StopStore {
 pub struct Proposed {
     /// Approved by the rules alone. A run may start.
     pub ready: Option<crate::id::WorkItemId>,
-    /// Approved because the user lets this check start what it suggests.
+    /// Approved because the user lets this Bot or this check start what it suggests.
     pub granted: Vec<crate::id::WorkItemId>,
     pub waiting: Vec<crate::id::WorkItemId>,
 }

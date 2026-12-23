@@ -219,7 +219,7 @@ pub async fn run(home: &Path, request: Request) -> Result<(), (u8, String)> {
     .await
 }
 
-async fn connect(home: &Path) -> Result<Connection, (u8, String)> {
+pub async fn connect(home: &Path) -> Result<Connection, (u8, String)> {
     crate::open(home).await.map_err(crate::fail)
 }
 

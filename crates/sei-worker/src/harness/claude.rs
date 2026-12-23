@@ -13,7 +13,10 @@ use sei_claude_agent_sdk::{
     CLIConnectionError, ClaudeAgentClient, ClaudeAgentOptions, PermissionResult, SdkMcpToolResult,
     SystemPromptPreset, ToolPermissionContext, Transport, async_tool, create_sdk_mcp_server,
 };
-use sei_types::store::{Cause, Opened, Usage};
+use sei_types::{
+    limit::Window,
+    store::{Cause, Opened, Usage},
+};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -378,7 +381,26 @@ impl Session {
             "rate_limit_event" => {
                 let limit = &frame["rate_limit_info"];
                 let over = limit["status"] == "rejected";
-                capture.retry_at = limit["resetsAt"].as_i64().filter(|_| over);
+                let until = limit["resetsAt"].as_i64();
+                capture.retry_at = until.filter(|_| over);
+                let used = match over {
+                    true => Some(1.0),
+                    false => limit["utilization"].as_f64(),
+                };
+                if let (Some(name), Some(until), Some(used)) =
+                    (limit["rateLimitType"].as_str(), until, used)
+                    // What is paid for on top of the plan is no allowance.
+                    && !name.contains("overage")
+                {
+                    capture.windows.retain(|window| window.name != name);
+                    capture.windows.push(Window {
+                        name: name.into(),
+                        used_percent: (used * 100.0) as u32,
+                        until,
+                        // `seven_day_opus` is for that family alone.
+                        model: (name.strip_prefix("seven_day_")).map(str::to_owned),
+                    });
+                }
             }
             "result" => return self.result(frame, capture),
             _ => {}

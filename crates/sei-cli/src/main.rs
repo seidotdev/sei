@@ -1,4 +1,5 @@
 //! The `sei` command.
+mod account;
 mod acp;
 mod aside;
 mod bot;
@@ -7,6 +8,7 @@ mod doctor;
 mod estop;
 mod feed;
 mod mcp;
+mod mode;
 mod purge;
 mod race;
 mod remote;
@@ -114,6 +116,12 @@ enum Command_ {
     },
     /// Stop everything at once. Nothing new starts until a person releases it.
     Estop(estop::Estop),
+    Mode(mode::Mode),
+    /// See who pays for models, and which account is at its limit.
+    Account {
+        #[command(subcommand)]
+        action: account::Account,
+    },
     /// See what waits for you, and answer it.
     Feed {
         #[command(subcommand)]
@@ -260,7 +268,9 @@ enum Command_ {
         action: Diary,
     },
     /// Stop the running turn of one Session. Only a full Session ID is accepted.
-    Stop { session_id: String },
+    Stop {
+        session_id: String,
+    },
     /// Continue a Session's vendor thread with another prompt, sent once it resumed.
     Resume {
         session_id: String,
@@ -1024,6 +1034,8 @@ fn main() -> ExitCode {
             Command_::Mcp { action } => return mcp::run(home, action).await,
             Command_::Channel { action } => return channel::run(&home, action).await,
             Command_::Estop(asked) => return estop::run(&home, asked).await,
+            Command_::Mode(asked) => return mode::run(&home, asked).await,
+            Command_::Account { action } => return account::run(&home, action).await,
             Command_::Feed { action } => return feed::run(&home, action).await,
             Command_::NeedsYou { json } => {
                 return feed::run(&home, feed::Feed::needs_you(json)).await;

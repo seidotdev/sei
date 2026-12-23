@@ -9,6 +9,7 @@ use std::{
 };
 
 const MODEL_KEY: &str = "synth-model-key-0d1f55aa";
+const SECOND_KEY: &str = "synth-second-key-93ce01";
 pub(super) const TICKETS_KEY: &str = "synth-tickets-key-77b2c4";
 
 /// Every request as it came, and how many answers were cut off by the other side.
@@ -18,6 +19,8 @@ struct Seen {
     cut: usize,
     /// What the service says besides.
     page: String,
+    /// The answer to every request with this key.
+    refuses: Option<(&'static str, String)>,
 }
 
 pub(super) struct Service {
@@ -83,7 +86,10 @@ fn answer(mut stream: TcpStream, seen: &Mutex<Seen>) {
         std::thread::sleep(Duration::from_millis(30));
         sent.is_ok()
     };
-    if request.contains("/api/moved") {
+    let refused = (seen.lock().unwrap().refuses.clone()).filter(|(key, _)| request.contains(key));
+    if let Some((_, answer)) = refused {
+        stream.write_all(answer.as_bytes()).unwrap();
+    } else if request.contains("/api/moved") {
         let to = "HTTP/1.1 302 Found\r\nlocation: http://169.254.169.254/latest\r\ncontent-length: 0\r\n\r\n";
         stream.write_all(to.as_bytes()).unwrap();
     } else if request.contains("\"slow\"") {
@@ -91,7 +97,7 @@ fn answer(mut stream: TcpStream, seen: &Mutex<Seen>) {
         while say(&stream, "tick ") {}
         seen.lock().unwrap().cut += 1;
     } else {
-        let key = [MODEL_KEY, TICKETS_KEY]
+        let key = [MODEL_KEY, SECOND_KEY, TICKETS_KEY]
             .into_iter()
             .find(|key| request.contains(key))
             .unwrap_or("nothing");
@@ -109,6 +115,7 @@ fn start(dir: &Path, log: &Path) -> Resident {
     let out = command(dir, "hang", &["daemon", "start"])
         .env("FAKE_TURNS_LOG", log)
         .env("MODEL_KEY", MODEL_KEY)
+        .env("SECOND_KEY", SECOND_KEY)
         .env("TICKETS_KEY", TICKETS_KEY)
         .env("SEI_TEST_LOOPBACK", "1")
         .output()
@@ -153,6 +160,19 @@ kind = "llm"
 harness = "codex"
 url = "{at}/v1"
 auth = "env://MODEL_KEY"
+[[credentials]]
+name = "second"
+kind = "llm"
+harness = "codex"
+url = "{at}/v1"
+auth = "env://SECOND_KEY"
+[[credentials]]
+name = "spare"
+kind = "llm"
+harness = "codex"
+url = "{at}/v1"
+auth = "env://SECOND_KEY"
+fallback = true
 [[credentials]]
 name = "claude-work"
 kind = "llm"
@@ -534,4 +554,107 @@ fn a_turn_keeps_its_permission_when_its_daemon_dies() {
     let answers = told(&log)["answers"].clone();
     assert_eq!(answers[1]["status"], 200, "{answers}");
     assert_eq!(service.requests().len(), 2);
+}
+
+#[test]
+fn account_rotation_switches_on_429_and_respects_reset_at_cooldown() {
+    let (dir, project, log, service, _up) = ready();
+    let home = dir.path();
+    let allow = |grants: &[&str]| assert_eq!(outbound(home, &project, grants).0, 0);
+    allow(&["llm:work:m1", "llm:work:m2", "llm:second:m1"]);
+    let refuse = |status: &str, more: &str, body: &str| {
+        let answer = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{more}content-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        service.seen.lock().unwrap().refuses = Some((MODEL_KEY, answer));
+    };
+    // Which keys were sent, and what the harness saw of it.
+    let asks = |model: &str| {
+        let before = service.requests().len();
+        let wanted = json!([{ "at": "llm", "path": "/responses", "model": model }]);
+        let said = ask(home, &project, &log, "codex", &wanted);
+        let keys: Vec<_> = (service.requests()[before..].iter())
+            .map(|request| request.contains(SECOND_KEY))
+            .collect();
+        (keys, said["answers"][0]["status"].as_i64().unwrap())
+    };
+    let (first, second) = (false, true);
+    assert_eq!(asks("m1"), (vec![first], 200));
+
+    // One that is over soon is worth the wait: another account would have to read it all again.
+    refuse("429 Too Many Requests", "retry-after: 5\r\n", "{}");
+    assert_eq!(asks("m1"), (vec![first], 429));
+
+    // One that is not goes to the next account at once, and so does all that follows. A gateway
+    // may tell of it in its own words.
+    let body = r#"{"error":{"message":"429 {\"error\":{\"code\":\"insufficient_quota\"}}"}}"#;
+    refuse("500 Internal Server Error", "", body);
+    // Only for a model that the project may use there.
+    assert_eq!(asks("m2"), (vec![first], 500));
+    let reopen = || {
+        let out = sei(home, "hang", &["account", "reopen", "codex", "work"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(text(&out.stdout).contains("goes on"));
+    };
+    reopen();
+    assert_eq!(asks("m1"), (vec![first, second], 200));
+    assert_eq!(asks("m1"), (vec![second], 200));
+    let out = sei(home, "hang", &["account", "list"]);
+    let told = text(&out.stdout);
+    assert!(
+        told.contains("codex  work") && told.contains("used up"),
+        "{told}"
+    );
+    assert!(!told.contains("synth-"), "{told}");
+    let out = sei(home, "hang", &["feed", "list"]);
+    assert!(
+        text(&out.stdout).contains("work is used up"),
+        "{}",
+        text(&out.stdout)
+    );
+
+    // It goes back once that one works again.
+    service.seen.lock().unwrap().refuses = None;
+    reopen();
+    assert_eq!(asks("m1"), (vec![first], 200));
+    // Nothing was written down of either key.
+    let db = rusqlite::Connection::open(home.join("space/sei.db")).unwrap();
+    let kept: String = db
+        .query_row("SELECT limits_json FROM space_state", [], |r| r.get(0))
+        .unwrap();
+    assert!(!kept.contains("synth-"), "{kept}");
+}
+
+#[test]
+fn a_run_goes_on_with_a_credential_that_stands_in_for_the_login_and_only_until_that_works() {
+    let (dir, project, _, service, _up) = ready();
+    let home = dir.path();
+    assert_eq!(outbound(home, &project, &["llm:spare:m1"]).0, 0);
+    let paid = || -> Vec<Option<String>> {
+        let db = rusqlite::Connection::open(home.join("space/sei.db")).unwrap();
+        let mut query = db
+            .prepare("SELECT lane FROM physical_sessions ORDER BY rowid")
+            .unwrap();
+        let rows = query.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    let task = tasks::limited(home, &project, 3600);
+    let (code, result, said) = tasks::run(home, &task, &[]);
+    assert_eq!(code, 0, "{said} {result}");
+    // The login was at its limit, so the credential paid for the rest.
+    assert_eq!(paid(), [None, Some("spare".into())]);
+    assert!(service.requests().is_empty());
+    let out = sei(home, "hang", &["account", "list"]);
+    let told = text(&out.stdout);
+    let (login, spare) = told.split_once("codex  spare").unwrap();
+    assert!(
+        login.contains("at its limit until") && login.contains("5 hours: 100% used"),
+        "{told}"
+    );
+    assert!(spare.contains("only while the login is"), "{told}");
+    let out = sei(home, "hang", &["account", "reopen", "codex"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    turn(home, &["exec", "--project", &project, "fake:edit it"]);
+    assert_eq!(paid().last(), Some(&None));
 }

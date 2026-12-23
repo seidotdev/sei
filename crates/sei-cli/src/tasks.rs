@@ -493,6 +493,28 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                     goal["max_drafts"],
                     line(text(goal, "title"))
                 );
+                if let Some(cost) = goal["cost_microusd"].as_f64() {
+                    let done = goal["completed"].as_f64().unwrap_or_default();
+                    let each = match done > 0.0 {
+                        true => format!(", about ${:.2} for each", cost / 1e6 / done),
+                        false => String::new(),
+                    };
+                    let least = if goal["without_cost"] == true {
+                        " at least"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "    in 7 days: {done} completed,{least} about ${:.2} used{each}",
+                        cost / 1e6
+                    );
+                }
+                if let Some(spare) = goal["spare_microusd"].as_f64() {
+                    println!(
+                        "    about ${:.2} of its budget is not set aside for a Task",
+                        spare / 1e6
+                    );
+                }
                 blocked(&goal["stuck"], |told| println!("    {told}"));
             }
             Ok(())
@@ -777,7 +799,7 @@ pub fn reviewed(review: &Value, tell: impl Fn(String)) {
     }
 }
 
-fn usd(given: &str) -> Result<SpendingLimit, String> {
+pub fn usd(given: &str) -> Result<SpendingLimit, String> {
     let given: f64 = (given.parse()).map_err(|_| "give an amount in US dollars, such as 2.50")?;
     Ok(given.try_into()?)
 }
@@ -813,7 +835,12 @@ fn used(budget: &Value, mut tell: impl FnMut(String)) {
 /// When it runs next by itself, and what passed since the last time it did.
 fn scheduled(schedule: &Value, mut tell: impl FnMut(String)) {
     if let Some(next) = schedule["next_run_at"].as_str() {
-        tell(format!("runs next at {next}"));
+        match schedule["waits_since"].as_str() {
+            Some(since) => tell(format!(
+                "waits for room since {since}: too much waits for you, or as much runs as you allowed"
+            )),
+            None => tell(format!("runs next at {next}")),
+        }
     }
     let missed = &schedule["missed"];
     if let Some(count) = missed["count"].as_u64() {

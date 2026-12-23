@@ -1,6 +1,6 @@
 //! What waits for what: Tasks, their parts, what they depend on, and the places a Goal has.
 use super::{
-    Result, StoreError, StorePool, duties, effects, feed, patrols,
+    Result, StoreError, StorePool, budget, duties, effects, feed, patrols,
     project::NOW,
     queue, race, results, review,
     runs::{self, against},
@@ -876,7 +876,25 @@ fn goals(db: &Connection) -> Result<Vec<GoalView>> {
             let (here, rest) = (stuck.drain(..))
                 .partition(|wait: &MutualWait| wait.goal_id.as_deref() == Some(id.as_str()));
             stuck = rest;
+            let week = "strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')";
+            let completed = db.query_row(
+                &format!("SELECT count(*) FROM work_items WHERE goal_id=? AND lifecycle='completed' AND updated_at>={week}"),
+                [&id],
+                |r| r.get(0),
+            )?;
+            let (cost_microusd, without_cost) = db.query_row(
+                &format!(
+                    "SELECT sum(u.cost_microusd),count(*)>count(u.cost_microusd) FROM usage_attempts u
+                     JOIN work_items w ON w.id=u.work_item_id WHERE (w.goal_id=?1 OR w.id=?1) AND u.occurred_at>={week}"
+                ),
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             Ok(GoalView {
+                spare_microusd: budget::spare(db, &id)?,
+                completed,
+                cost_microusd,
+                without_cost,
                 id,
                 title,
                 lifecycle,

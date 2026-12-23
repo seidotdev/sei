@@ -579,8 +579,13 @@ fn propose(
     Ok(id)
 }
 
-/// The one suggestion of the turn that may start without asking, if there is such a one.
-fn direct(tx: &Transaction<'_>, turn: &str, named: &[ProjectId]) -> Result<Option<WorkItemId>> {
+/// The one suggestion of the turn that may start without asking, if there is such a one, and
+/// whether a person said so just now.
+fn direct(
+    tx: &Transaction<'_>,
+    turn: &str,
+    named: &[ProjectId],
+) -> Result<Option<(WorkItemId, bool)>> {
     type Row = (String, String, String);
     let of_turn: Vec<Row> = tx
         .prepare("SELECT id,owner_agent_id,project_id FROM work_items WHERE proposed_in=?")?
@@ -642,7 +647,7 @@ fn direct(tx: &Transaction<'_>, turn: &str, named: &[ProjectId]) -> Result<Optio
         return Ok(None);
     }
     match graph::approve(tx, task) {
-        Ok(()) => Ok(task.parse().ok()),
+        Ok(()) => Ok(task.parse().ok().map(|task| (task, told))),
         // It waits for somebody, as any other suggestion does.
         Err(StoreError::CannotRun(_) | StoreError::Seals(_)) => Ok(None),
         Err(e) => Err(e),
@@ -651,7 +656,7 @@ fn direct(tx: &Transaction<'_>, turn: &str, named: &[ProjectId]) -> Result<Optio
 
 fn settle(tx: &Transaction<'_>, turn: PhysicalSessionId, named: &[ProjectId]) -> Result<Proposed> {
     let turn = turn.to_string();
-    let ready = direct(tx, &turn, named)?;
+    let direct = direct(tx, &turn, named)?;
     let its = |which: &str| -> Result<Vec<WorkItemId>> {
         let mut query = tx.prepare(&format!(
             "SELECT id FROM work_items w WHERE proposed_in=? AND lifecycle='open' AND {which} ORDER BY id"
@@ -660,9 +665,11 @@ fn settle(tx: &Transaction<'_>, turn: PhysicalSessionId, named: &[ProjectId]) ->
         ids.map(|id| id?.parse().map_err(|_| StoreError::Reconcile))
             .collect()
     };
-    let granted = its(
+    let mut granted = its(
         "plan_status='ready' AND goal_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id)",
     )?;
+    let ready = direct.filter(|(_, told)| *told).map(|(task, _)| task);
+    granted.extend(direct.filter(|(_, told)| !told).map(|(task, _)| task));
     let waiting = its("plan_status='draft'")?;
     Ok(Proposed {
         ready,

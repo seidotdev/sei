@@ -394,7 +394,7 @@ fn an_approval_is_for_nothing_else_and_a_refusal_ends_the_run_as_a_ci_job_does()
 }
 
 /// A Task whose first turn stops at a limit of the account that is over in so many seconds.
-fn limited(dir: &Path, project: &str, seconds: u32) -> String {
+pub(super) fn limited(dir: &Path, project: &str, seconds: u32) -> String {
     let limit = serde_json::json!({ "message": "You've hit your usage limit.",
         "codexErrorInfo": "usageLimitExceeded", "resetsIn": seconds });
     let objective = format!("fake:error {limit}");

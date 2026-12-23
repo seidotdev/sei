@@ -52,6 +52,9 @@ pub struct Credential {
     /// The header that carries it as it is, such as `x-api-key`; a bearer token by default.
     #[serde(default)]
     pub header: Option<String>,
+    /// For a model: only pay with it while the harness's own login is at its limit.
+    #[serde(default)]
+    pub fallback: bool,
 }
 
 fn nowhere() -> Url {
@@ -108,6 +111,9 @@ impl Credential {
         }
         if (self.kind == Kind::Llm) != self.harness.is_some() {
             return Err("harness is set for kind = \"llm\", and only there");
+        }
+        if self.fallback && self.kind != Kind::Llm {
+            return Err("fallback is set only for kind = \"llm\"");
         }
         if let Some(harness) = self.harness.as_deref() {
             if !HARNESSES.contains(&harness) {

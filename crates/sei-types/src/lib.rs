@@ -6,6 +6,7 @@ pub mod error;
 pub mod event;
 pub mod gate;
 pub mod id;
+pub mod limit;
 pub mod policy;
 pub mod sandbox;
 pub mod sanitize;

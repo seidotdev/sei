@@ -491,8 +491,8 @@ fn is_of(target: &PurgeTarget, scope: &PurgeScope) -> bool {
     }
 }
 
-/// Say in the history that something was purged there, and nothing of what it was.
-fn leave_trace(tx: &Transaction<'_>, writer: &AgentId, note: &str) -> Result<()> {
+/// Have the host say something in the history of a Session, which is nothing of a turn.
+pub(super) fn leave_trace(tx: &Transaction<'_>, writer: &AgentId, note: &str) -> Result<()> {
     let kept: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND deleted_at IS NULL)",
         [writer.to_string()],
