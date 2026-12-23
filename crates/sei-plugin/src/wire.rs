@@ -2,8 +2,8 @@
 //! input and output. Its error output is only for people who look for a fault.
 //!
 //! Sei starts the program for each call anew and says `call`. The plugin may `ask` for what other
-//! plugins offer, or have a request `send`, and gets `answer` or `refused` for each. It ends
-//! with `done` or `failed`, and then leaves. Whatever it wants to keep, it has to say.
+//! plugins offer, have a request `send`, or `keep` something for the next time, and gets `answer`
+//! or `refused` for each. It ends with `done` or `failed`, and then leaves.
 use crate::request::Send;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -49,6 +49,16 @@ pub enum FromPlugin {
         id: u64,
         #[serde(flatten)]
         send: Send,
+    },
+    /// Read what it kept under this key. With a `revision`, put `value` in the place of exactly
+    /// that one, or delete it if there is no value. 0 stands for nothing.
+    Keep {
+        id: u64,
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<Value>,
     },
     Done {
         output: Value,

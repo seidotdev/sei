@@ -87,6 +87,36 @@ impl Host<'_> {
         serde_json::from_value(became).map_err(|e| e.to_string())
     }
 
+    /// What this plugin kept under `key`, and its revision: null and 0 if there is nothing.
+    pub fn kept(&mut self, key: &str) -> Result<(Value, i64), String> {
+        let (value, revision) = self.note(key, None, None)?;
+        Ok((value, revision))
+    }
+
+    /// Keep `value` in the place of exactly that revision; null deletes it. An error means that
+    /// somebody else was faster, so read it again.
+    pub fn keep(&mut self, key: &str, value: Value, revision: i64) -> Result<i64, String> {
+        Ok(self.note(key, Some(revision), Some(value))?.1)
+    }
+
+    fn note(
+        &mut self,
+        key: &str,
+        revision: Option<i64>,
+        value: Option<Value>,
+    ) -> Result<(Value, i64), String> {
+        self.asked += 1;
+        let keep = FromPlugin::Keep {
+            id: self.asked,
+            key: key.to_owned(),
+            revision,
+            value,
+        };
+        let mut said = self.answer(&keep)?;
+        let revision = said["revision"].as_i64().ok_or("Sei named no revision")?;
+        Ok((said["value"].take(), revision))
+    }
+
     fn answer(&mut self, asked: &FromPlugin) -> Result<Value, String> {
         say(self.to, asked).map_err(|e| e.to_string())?;
         match hear(self.from).map_err(|e| e.to_string())? {

@@ -2,17 +2,18 @@
 use futures_lite::future::block_on;
 use sei_store::{
     AttentionStore, BotStore, BranchStore, ChannelStore, CheckStore, DutyStore, EffectStore,
-    FailureStore, FeedStore, FlowStore, HostStore, LimitStore, LinkStore, MemoryStore, PluginStore,
-    ProjectStore, PurgeStore, QueueStore, RaceStore, RequestStore, ResultStore, ReviewStore,
-    SearchIndex, SessionStore, StopStore, TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
+    FailureStore, FeedStore, FlowStore, HostStore, LimitStore, LinkStore, MemoryStore, NoteStore,
+    PanelStore, PluginStore, ProjectStore, PurgeStore, QueueStore, RaceStore, RequestStore,
+    ResultStore, ReviewStore, SearchIndex, SessionStore, StopStore, TakeoverStore, TaskStore,
+    TimelineStore, WorkspaceStore,
     sqlite::{SearchDb, StorePool},
 };
 use sei_types::{
     error::{ErrorCode, SeiError},
     event::Outcome,
     id::{
-        AgentId, ChannelBindingId, ConnectorId, EventId, ProjectId, QueueItemId, WorkItemId,
-        WorkspaceId,
+        AgentId, ButtonId, ChannelBindingId, ConnectorId, DeviceId, EventId, ProjectId,
+        QueueItemId, WorkItemId, WorkspaceId,
     },
     limit::{Reached, Window},
     memory::{Memory, MemoryChange, NewNote, Note},
@@ -23,9 +24,9 @@ use sei_types::{
         BotChange, BotDraft, BotView, ChannelDraft, ChannelEvent, Choice, ConflictSide, CutPoint,
         DelegatedSession, DiaryQuery, DueFlow, EffectClaim, EffectIntent, EventFact, FailureNote,
         FeedCard, Finding, GateAnswer, GateAnswered, Incoming, InputOrigin, Judged, Lane, NewEvent,
-        NewFinding, NextPart, NextStep, PartFact, PluginContent, ProjectRegistration, Proposal,
-        Proposed, PurgeRequest, PurgeTarget, QueueInput, RaceStart, ResultPage, Review, RoundEnd,
-        Rule, RunRequest, RunStarted, Schedule, SessionDelegation, SessionResumption,
+        NewFinding, NextPart, NextStep, PanelButton, PartFact, PluginContent, ProjectRegistration,
+        Proposal, Proposed, PurgeRequest, PurgeTarget, QueueInput, RaceStart, ResultPage, Review,
+        RoundEnd, Rule, RunRequest, RunStarted, Schedule, SessionDelegation, SessionResumption,
         SessionRewind, Shared, SharedResult, SliceReader, Stepped, StopScope, StoppedTurn,
         StoreCaller, Subject, Takeover, Timing, Trial, TurnSettlement, Verdict, When,
         WorkItemChange, WorkItemDraft, WorkspaceCreate,
@@ -5241,7 +5242,10 @@ fn a_later_version_goes_on_only_with_what_it_can_read_and_changes_nothing_of_wha
     };
     let install = |n: &str, reads| block_on(s.pool.install_plugin(s.a, &made(n, reads))).unwrap();
     let update = |content: &PluginContent| {
+        let there = || block_on(s.pool.plugins(Some(s.a))).unwrap()[0].generation;
+        let before = there();
         let can = block_on(s.pool.may_update_plugin(s.a, content)).map_err(|e| e.message);
+        assert_eq!(there(), before, "to ask changes nothing");
         let done = block_on(s.pool.update_plugin(s.a, content)).map_err(|e| e.message);
         assert_eq!(can.err(), done.as_ref().err().cloned());
         done
@@ -5282,6 +5286,11 @@ fn a_later_version_goes_on_only_with_what_it_can_read_and_changes_nothing_of_wha
     assert!(update(&made("4", 1)).unwrap_err().contains("did not say"));
     block_on(s.pool.follow_plugin(one.id, true)).unwrap();
     block_on(s.pool.refuse_plugin(s.a, &made("5", 1))).unwrap();
+    let mut nobody = made("4", 1);
+    nobody.publisher = None;
+    let nobody = block_on(s.pool.install_plugin(s.b, &nobody)).unwrap();
+    assert!(block_on(s.pool.follow_plugin(nobody.id, true)).is_err());
+    block_on(s.pool.remove_plugin(nobody.id)).unwrap();
     let mut elsewhere = made("4", 1);
     elsewhere.source = "https://example.org/ci".into();
     let mut unsigned = made("4", 1);
@@ -5577,4 +5586,146 @@ fn a_request_of_a_plugin_is_kept_before_it_is_sent_and_never_repeated_while_nobo
     let last = block_on(s.pool.unsent_requests()).unwrap().remove(0);
     block_on(s.pool.end_rule(rule.id)).unwrap();
     assert!(matches!(claim(&last), EffectClaim::Withdrawn(_)));
+}
+
+#[test]
+fn what_a_plugin_keeps_is_its_own_and_only_the_user_gives_it_to_the_next_one() {
+    let s = space();
+    let made = |n: &str, form: u32| {
+        packed(
+            n,
+            json!({ "keeps": { "version": form, "about": "how far" } }),
+        )
+    };
+    let install = |content: &PluginContent| block_on(s.pool.install_plugin(s.a, content)).unwrap();
+    let read = |plugin, form| block_on(s.pool.plugin_note(plugin, form, "at")).unwrap();
+    let keep = |plugin, form, value: Option<Value>, revision| {
+        block_on(
+            s.pool
+                .keep_plugin_note(plugin, form, "at", value.as_ref(), revision),
+        )
+        .map_err(|e| e.message)
+    };
+    let one = install(&made("1", 1)).id;
+    assert_eq!(read(one, 1), (Value::Null, 0));
+    assert_eq!(keep(one, 1, Some(json!("a")), 0), Ok(1));
+    // Whoever is late changes nothing, also not after it was deleted and written anew.
+    assert!(keep(one, 1, Some(json!("late")), 0).is_err());
+    assert_eq!(keep(one, 1, None, 1), Ok(0));
+    assert!(keep(one, 1, None, 1).is_err());
+    assert_eq!(keep(one, 1, Some(json!("b")), 0), Ok(2));
+    assert!(keep(one, 1, Some(json!("late")), 1).is_err());
+    let large = json!("x".repeat(64 << 10));
+    assert!(keep(one, 1, Some(large), 2).is_err());
+    for (many, size) in [(999, 1), (1000, 1), (64, 60_000), (64, 65_536)] {
+        s.db()
+            .execute_batch(&format!(
+                "DELETE FROM plugin_notes WHERE key<>'at';
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{many})
+                 INSERT INTO plugin_notes SELECT '{one}',1,'k'||i,1,json_quote(hex(zeroblob({size}/2))),'' FROM n;"
+            ))
+            .unwrap();
+        let now = read(one, 1);
+        let done = keep(one, 1, Some(now.0), now.1);
+        assert_eq!(done.is_ok(), many == 999 || size == 60_000, "{many} {size}");
+    }
+    s.db()
+        .execute_batch("DELETE FROM plugin_notes WHERE key<>'at'; UPDATE plugin_notes SET revision=2; UPDATE plugins SET noted=2;")
+        .unwrap();
+
+    // A later version of it goes on with that, unless it uses another form.
+    assert_eq!(install(&made("2", 1)).id, one);
+    assert_eq!(read(one, 1), (json!("b"), 2));
+    assert_eq!(read(one, 2), (Value::Null, 0));
+    let other = block_on(s.pool.install_plugin(s.b, &made("1", 1)));
+    let other = other.unwrap().id;
+    assert_eq!(read(other, 1).1, 0, "another project");
+
+    // It is set aside with the plugin, and then nothing reaches it.
+    block_on(s.pool.remove_plugin(one)).unwrap();
+    assert_eq!(read(one, 1), (Value::Null, 0));
+    assert!(keep(one, 1, Some(json!("late")), 2).is_err());
+    let kept = || block_on(s.pool.plugin_notes(s.a)).unwrap();
+    assert!(kept()[0].removed_at.is_some());
+    let restore = |to| block_on(s.pool.restore_plugin_notes(to, one)).map_err(|e| e.message);
+    assert!(restore(other).is_err());
+    let mut elsewhere = made("3", 1);
+    elsewhere.source = "https://example.org/ci".into();
+    let mut stranger = made("4", 1);
+    stranger.publisher = Some("another".into());
+    let mut unsigned = made("5", 1);
+    unsigned.publisher = None;
+    for new in [elsewhere, stranger, unsigned] {
+        let new = install(&new).id;
+        assert_eq!(read(new, 1).1, 0);
+        assert!(restore(new).unwrap_err().contains("signature"));
+    }
+    let new = install(&made("6", 2)).id;
+    assert!(restore(new).unwrap_err().contains("form"));
+
+    let back = install(&made("7", 1)).id;
+    assert_eq!((back, read(back, 1).1), (new, 0), "the user did not say so");
+    assert_eq!(keep(back, 1, Some(json!("new")), 0), Ok(1));
+    assert!(restore(back).unwrap_err().contains("clear"));
+    block_on(s.pool.clear_plugin_notes(back)).unwrap();
+    assert_eq!(kept().len(), 1, "that of the one before stays");
+    restore(back).unwrap();
+    assert_eq!(read(back, 1), (json!("b"), 2));
+    assert!(keep(one, 1, Some(json!("late")), 2).is_err());
+    assert_eq!(keep(back, 1, Some(json!("c")), 2), Ok(3));
+    block_on(s.pool.remove_plugin(back)).unwrap();
+    block_on(s.pool.clear_plugin_notes(back)).unwrap();
+    assert_eq!(kept(), []);
+}
+
+#[test]
+fn a_button_counts_once_for_who_was_shown_it_and_only_for_the_plugin_as_it_was() {
+    let s = space();
+    let install = |n: &str| block_on(s.pool.install_plugin(s.a, &packed(n, json!({})))).unwrap();
+    let show = |plugin: &sei_types::store::Plugin, device| {
+        let panel = PanelButton {
+            plugin: plugin.id,
+            generation: plugin.generation,
+            panel: "ci.board".into(),
+            revision: "c1".into(),
+            button: Value::Null,
+            device,
+        };
+        let shown = block_on(s.pool.show_buttons(&panel, &[json!(1), json!(2)])).unwrap();
+        assert_eq!(
+            block_on(s.pool.button(shown[1])).unwrap(),
+            PanelButton {
+                button: json!(2),
+                ..panel
+            }
+        );
+        shown
+    };
+    let press = |id, device| block_on(s.pool.press_button(id, device)).map_err(|e| e.message);
+    let phone: DeviceId = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap();
+    let plugin = install("1");
+    let one = show(&plugin, Some(phone));
+    assert!(press(one[0], None).unwrap_err().contains("not yours"));
+    press(one[0], Some(phone)).unwrap();
+    assert!(press(one[0], Some(phone)).unwrap_err().contains("already"));
+    let later = install("2");
+    assert!(press(one[1], Some(phone)).unwrap_err().contains("old"));
+
+    let two = show(&later, None);
+    let ago = |id: ButtonId, minutes: i64| {
+        let set = "UPDATE plugin_buttons SET expires_at=strftime('%Y-%m-%dT%H:%M:%fZ','now',?1||' minutes') WHERE id=?2";
+        s.db().execute(set, (-minutes, id.to_string())).unwrap();
+    };
+    ago(two[0], 1);
+    assert!(press(two[0], None).unwrap_err().contains("old"));
+    // What was pressed is remembered for a day, and the rest only as long as it counts.
+    ago(one[0], 60);
+    show(&later, None);
+    assert!(block_on(s.pool.button(two[0])).is_err());
+    assert!(press(one[0], Some(phone)).unwrap_err().contains("already"));
+    ago(one[0], 60 * 25);
+    show(&later, None);
+    assert!(block_on(s.pool.button(one[0])).is_err());
+    block_on(s.pool.remove_plugin(later.id)).unwrap();
+    assert!(press(two[1], None).is_err());
 }

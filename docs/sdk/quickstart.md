@@ -29,6 +29,14 @@ Give a request that changes something a key, from `newKey()` or `new_key()`. Whe
 
 An error from the Space has one of the protocol's codes, such as `SCOPE_FORBIDDEN` or `CARD_CLOSED`. Treat a code that you do not know as a refusal. After `DEVICE_REVOKED`, pair again.
 
+### Panels of plugins
+
+`plugin.panels` lists what [plugins have to show](../plugins/write.md#show-something). `plugin.panel` opens one, and gives each button a `button_id` and `changes`, which says whether it can change something. `plugin.press` presses it, with `fields` for what the user typed or chose.
+
+- **If you do not know the `kind` of a part,** at any depth, show the `summary` and nothing else of the panel. Say that a newer version of your application shows more.
+- **Draw all of it as text.** What a panel says comes from the plugin, and often from people outside.
+- **Do not press a button later.** What the user typed can stay on the device while there is no connection. A press cannot: open the panel again and have the user press the new button. Use no key for `plugin.press`. When its answer is lost, open the panel to see what became of it.
+
 ### Versions
 
 Sei understands the current protocol version and the one before it. When a client and a Space are too far apart, the connection is refused, and the message says which side to upgrade.

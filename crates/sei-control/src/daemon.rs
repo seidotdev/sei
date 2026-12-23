@@ -55,6 +55,7 @@ mod native;
 mod network;
 mod notices;
 mod observe;
+mod panels;
 mod plugins;
 mod prompter;
 pub(crate) mod proxy;
@@ -326,6 +327,8 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         "session.stop" => (WorkspaceWrite, About::Session("session_id")),
         "agent.holder" => (WorkspaceRead, About::Session("target")),
         "agent.takeover" | "agent.hand_back" => (WorkspaceWrite, About::Session("target")),
+        "plugin.panels" | "plugin.panel" => (WorkspaceRead, About::Space),
+        "plugin.press" => (WorkspaceWrite, About::Space),
         "surface.list" => (WorkspaceRead, About::Each),
         "surface.attach" => (WorkspaceRead, About::Workspace),
         "surface.open" | "surface.resize" | "surface.close" => (WorkspaceWrite, About::Workspace),
@@ -378,6 +381,8 @@ fn harmless(method: &str) -> bool {
             | "plugin.flows"
             | "plugin.hooks"
             | "plugin.requests"
+            | "plugin.kept"
+            | "plugin.panels"
             | "channel.messages"
     ) || of_a_copy(method).is_some()
 }
@@ -2705,6 +2710,12 @@ async fn handle(
         "plugin.allow" => requests::allow(shared, params).await,
         "plugin.disallow" => requests::end(shared, params).await,
         "plugin.requests" => requests::list(shared, params).await,
+        "plugin.kept" => plugins::kept(shared, params).await,
+        "plugin.panels" => panels::list(shared).await,
+        "plugin.panel" => panels::open(shared, params).await,
+        "plugin.press" => panels::press(shared, params).await,
+        "plugin.restore" => plugins::restore(shared, params).await,
+        "plugin.clear" => plugins::clear(shared, params).await,
         "channel.connect" => channels::connect(shared, params).await,
         "channel.remove" => channels::remove(shared, params).await,
         "channel.list" => channels::list(shared).await,

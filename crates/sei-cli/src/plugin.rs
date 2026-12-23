@@ -190,6 +190,45 @@ pub enum Plugin {
         #[arg(long)]
         json: bool,
     },
+    /// List what plugins have to show, or open one of their panels. Its buttons have IDs then.
+    Panel {
+        /// The full ID of the plugin.
+        #[arg(requires = "panel")]
+        plugin: Option<String>,
+        panel: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Press a button of a panel that you opened here in the last 10 minutes. It works once, and
+    /// only if what it is about is still the same.
+    Press {
+        /// The ID of the button, as `sei plugin panel` shows it.
+        button: String,
+        /// What goes into the fields that it takes along, as JSON, such as `{"branch": "main"}`.
+        #[arg(long, default_value = "{}")]
+        fields: String,
+    },
+    /// Show what the plugins of a project keep for themselves, and what removed ones left behind.
+    Kept {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Give a plugin that you installed again what it kept before you removed it.
+    Restore {
+        /// The full ID of the plugin that is installed.
+        plugin: String,
+        /// The ID that it had before, as `sei plugin kept` shows it.
+        #[arg(long)]
+        from: String,
+    },
+    /// Delete for good what a plugin keeps for itself, whether it is installed or not. Its Tasks,
+    /// and what you decided about it, stay.
+    Clear {
+        /// The full ID of the plugin.
+        plugin: String,
+    },
     /// Show who asked which plugin for what in a project, and how it ended, the last one first.
     Calls {
         #[arg(long)]
@@ -332,7 +371,23 @@ pub async fn run(home: PathBuf, action: Plugin) -> Result<(), (u8, String)> {
             match (json, done["refused"].as_str()) {
                 (true, _) => println!("{done}"),
                 (false, Some(_)) => println!("refused; nothing was installed"),
-                (false, None) => println!("installed {}", text(&done, "id")),
+                (false, None) => {
+                    println!("installed {}", text(&done, "id"));
+                    let kept = ask("plugin.kept", json!({ "project_id": project })).await?;
+                    let left = kept["kept"].as_array().into_iter().flatten();
+                    let same = ["package", "source", "publisher"];
+                    for one in left.filter(|one| {
+                        one["removed_at"].is_string()
+                            && one["publisher"].is_string()
+                            && same.iter().all(|name| one[name] == done[name])
+                    }) {
+                        println!(
+                            "it kept something here before you removed it. `sei plugin restore {} --from {}` gives it back, `sei plugin clear {1}` deletes it",
+                            text(&done, "id"),
+                            text(one, "plugin")
+                        );
+                    }
+                }
             }
         }
         Plugin::Trust { plugin, end } => {
@@ -557,6 +612,84 @@ pub async fn run(home: PathBuf, action: Plugin) -> Result<(), (u8, String)> {
                 );
             }
         }
+        Plugin::Panel {
+            plugin: Some(plugin),
+            panel: Some(panel),
+            json,
+        } => {
+            let params = json!({ "plugin_id": plugin, "panel": panel });
+            let found = ask("plugin.panel", params).await?;
+            if json {
+                println!("{found}");
+                return Ok(());
+            }
+            println!("{}, by {}", text(&found, "panel"), text(&found, "package"));
+            println!("{}", line(text(&found, "summary")));
+            let body = found["body"].as_array().map_or(&[][..], Vec::as_slice);
+            match sei_plugin::panel::known(body) {
+                true => draw(body, 0),
+                false => println!("upgrade Sei to see more of it, and to do something here"),
+            }
+        }
+        Plugin::Panel { json, .. } => {
+            let found = ask("plugin.panels", json!({})).await?;
+            if json {
+                println!("{found}");
+                return Ok(());
+            }
+            for one in found["panels"].as_array().into_iter().flatten() {
+                println!(
+                    "{}  {}  {}: {}",
+                    text(one, "plugin_id"),
+                    text(one, "panel"),
+                    text(one, "package"),
+                    line(text(one, "about"))
+                );
+            }
+        }
+        Plugin::Press { button, fields } => {
+            by_a_person().map_err(fail)?;
+            let fields: Value = serde_json::from_str(&fields)
+                .map_err(|e| (64, format!("--fields is no JSON: {e}")))?;
+            let params = json!({ "button_id": button, "fields": fields });
+            println!("{:#}", ask("plugin.press", params).await?["output"]);
+        }
+        Plugin::Kept { project, json } => {
+            let found = ask("plugin.kept", json!({ "project_id": project })).await?;
+            if json {
+                println!("{found}");
+                return Ok(());
+            }
+            for one in found["kept"].as_array().into_iter().flatten() {
+                println!(
+                    "{}  {} {}  {} notes, {} bytes, in form {}, {}",
+                    text(one, "plugin"),
+                    text(one, "package"),
+                    text(one, "version"),
+                    one["notes"],
+                    one["bytes"],
+                    one["format"],
+                    match one["removed_at"].as_str() {
+                        Some(at) => format!("set aside since {at}"),
+                        None => format!("last changed {}", text(one, "updated_at")),
+                    }
+                );
+            }
+        }
+        Plugin::Restore { plugin, from } => {
+            by_a_person().map_err(fail)?;
+            ask(
+                "plugin.restore",
+                json!({ "plugin_id": plugin, "from": from }),
+            )
+            .await?;
+            println!("{plugin} has what {from} kept");
+        }
+        Plugin::Clear { plugin } => {
+            by_a_person().map_err(fail)?;
+            ask("plugin.clear", json!({ "plugin_id": plugin })).await?;
+            println!("deleted what {plugin} kept");
+        }
         Plugin::Calls { project, json } => {
             let found = ask("plugin.calls", json!({ "project_id": project })).await?;
             if json {
@@ -582,6 +715,73 @@ pub async fn run(home: PathBuf, action: Plugin) -> Result<(), (u8, String)> {
         }
     }
     Ok(())
+}
+
+/// The parts of a panel, as text.
+fn draw(body: &[Value], deep: usize) {
+    use sei_plugin::panel::{Part, Tone, part};
+    let toned = |tone: Option<Tone>| match tone {
+        Some(Tone::Good) => "[good] ",
+        Some(Tone::Warn) => "[warning] ",
+        Some(Tone::Bad) => "[bad] ",
+        None => "",
+    };
+    let edge = "  ".repeat(deep);
+    for one in body {
+        match part(one) {
+            Ok(Some(Part::Text { text, tone })) => {
+                for text in text.lines() {
+                    println!("{edge}{}{}", toned(tone), line(text));
+                }
+            }
+            Ok(Some(Part::Facts { facts })) => {
+                for (name, is) in facts {
+                    println!("{edge}{}: {}", line(&name), line(&is));
+                }
+            }
+            Ok(Some(Part::List { items })) => {
+                for item in items {
+                    let detail = item.detail.map(|text| format!(": {}", line(&text)));
+                    println!(
+                        "{edge}- {}{}{}",
+                        toned(item.tone),
+                        line(&item.title),
+                        detail.unwrap_or_default()
+                    );
+                }
+            }
+            Ok(Some(Part::Field(field))) => println!(
+                "{edge}{} ({}): {}",
+                line(&field.label),
+                match field.options.is_empty() {
+                    true => field.name,
+                    false => line(&format!("{}, one of {}", field.name, json!(field.options))),
+                },
+                line(&json!(field.value).to_string())
+            ),
+            Ok(Some(Part::Button(button))) => println!(
+                "{edge}[{}] {}, which asks for {} {}{}{}",
+                line(&button.label),
+                text(one, "button_id"),
+                line(&button.does),
+                line(&json!(button.input).to_string()),
+                match button.with.is_empty() {
+                    true => String::new(),
+                    false => line(&format!(" with {}", button.with.join(", "))),
+                },
+                if one["changes"] == true {
+                    " and can change things"
+                } else {
+                    ""
+                }
+            ),
+            Ok(Some(Part::Group { title, body })) => {
+                println!("{edge}{}", line(&title));
+                draw(&body, deep + 1);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn print_hook(hook: &Value) {

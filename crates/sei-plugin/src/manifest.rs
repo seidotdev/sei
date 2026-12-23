@@ -55,6 +55,12 @@ pub struct Manifest {
     /// Requests to services outside that it wants sent, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub requests: BTreeMap<String, Request>,
+    /// What it can show in every client, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub panels: BTreeMap<String, Shows>,
+    /// What it wants to keep for itself from one call to the next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeps: Option<Keeps>,
     /// Everything in the package, by its path.
     pub files: BTreeMap<String, File>,
     /// What only a later version of the contract explains.
@@ -67,6 +73,21 @@ pub enum Access {
     /// The files of the project's checkout, only to read.
     #[serde(rename = "project.files")]
     ProjectFiles,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shows {
+    pub version: u32,
+    pub about: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Keeps {
+    /// Goes up when it can no longer read what an earlier package kept.
+    pub version: u32,
+    pub about: String,
 }
 
 /// One thing that a plugin does when it is asked to.
@@ -211,6 +232,18 @@ impl Manifest {
             text(&harness.about, name)?;
             harness.check(name)?;
         }
+        for (name, panel) in &self.panels {
+            let taken = self.provides.contains_key(name)
+                || self.workflows.contains_key(name)
+                || self.hooks.contains_key(name)
+                || self.harnesses.contains_key(name);
+            if !named(name) || panel.version == 0 || taken {
+                return no(format!(
+                    "{name:?} cannot be the name of a panel, or has no version"
+                ));
+            }
+            text(&panel.about, name)?;
+        }
         for (nth, (name, request)) in self.requests.iter().enumerate() {
             if !named(name) || request.version == 0 {
                 return no(format!(
@@ -226,8 +259,15 @@ impl Manifest {
                 ));
             }
         }
+        if let Some(keeps) = &self.keeps {
+            if keeps.version == 0 {
+                return no("what it keeps has no version");
+            }
+            text(&keeps.about, "what it keeps")?;
+        }
         let nothing =
             self.provides.is_empty() && self.workflows.is_empty() && self.hooks.is_empty();
+        let nothing = nothing && self.panels.is_empty();
         let mut harnesses = self.harnesses.values();
         let nothing = nothing && !harnesses.any(|h| h.speaks == Speaks::Own);
         if self.run.is_empty() && !nothing {
@@ -278,8 +318,8 @@ impl Manifest {
         found.map(String::as_str)
     }
 
-    /// What it does if it is asked for `name`. A step of a workflow and a hook change nothing by
-    /// themselves.
+    /// What it does if it is asked for `name`. A step of a workflow, a hook and a panel change
+    /// nothing by themselves.
     pub fn does(&self, name: &str) -> Option<Capability> {
         let looks = |version: u32, about: &str| Capability {
             version,
@@ -293,6 +333,7 @@ impl Manifest {
         (self.provides.get(name).cloned())
             .or_else(|| self.workflows.get(name).map(step))
             .or_else(|| self.hooks.get(name).map(hook))
+            .or_else(|| (self.panels.get(name)).map(|panel| looks(panel.version, &panel.about)))
     }
 
     /// All that it gets once it is approved, one in each line. A later version that asks for a line
@@ -328,7 +369,18 @@ impl Manifest {
             )
         });
         let requests = self.requests.iter().map(|(name, one)| one.asks(name));
+        let keeps = self.keeps.iter().map(|keeps| {
+            format!(
+                "keep up to 4 MB for itself, in form {}: {}",
+                keeps.version, keeps.about
+            )
+        });
+        let panels = self.panels.iter().map(|(name, panel)| {
+            format!("show the panel {name} {}: {}", panel.version, panel.about)
+        });
         access
+            .chain(panels)
+            .chain(keeps)
             .chain(requests)
             .chain(harnesses)
             .chain(provides)
@@ -339,7 +391,7 @@ impl Manifest {
     }
 }
 
-const KNOWN: [&str; 8] = [
+const KNOWN: [&str; 10] = [
     "run",
     "access",
     "provides",
@@ -348,6 +400,8 @@ const KNOWN: [&str; 8] = [
     "hooks",
     "harnesses",
     "requests",
+    "keeps",
+    "panels",
 ];
 
 /// Whether this version of the contract covers one that a plugin was made for.
@@ -428,18 +482,18 @@ mod tests {
         assert_eq!(read(|_| ()).unwrap().unknown, BTreeMap::new());
         let later = |p: &mut Value| {
             p["sei_plugin"] = json!("1.9");
-            p["panels"] = json!({ "main": 1 });
+            p["lamps"] = json!({ "main": 1 });
         };
         let known = read(later).unwrap();
-        assert_eq!(known.unknown.keys().collect::<Vec<_>>(), ["panels"]);
+        assert_eq!(known.unknown.keys().collect::<Vec<_>>(), ["lamps"]);
         // What this version cannot explain is refused where it could matter.
         for (change, why) in [
             (json!({ "sei_plugin": "2.0" }), "upgrade Sei"),
             (json!({ "sei_plugin": "0.9" }), "no longer supports"),
             (json!({ "sei_plugin": "1" }), "no version"),
             (
-                json!({ "panels": {}, "requires": ["panels"] }),
-                "needs \"panels\"",
+                json!({ "lamps": {}, "requires": ["lamps"] }),
+                "needs \"lamps\"",
             ),
             (json!({ "access": ["project.files", "home"] }), "home"),
         ] {
@@ -502,6 +556,28 @@ mod tests {
             assert!(with(change.clone()).is_err(), "{change}");
         }
         assert!(read(|p| p["harnesses"] = json!({ "ci.check": good })).is_err());
+    }
+
+    #[test]
+    fn what_it_keeps_and_has_sent_is_told_plainly() {
+        let keeps = |of: Value| read(|p| p["keeps"] = of).map(|manifest| manifest.asks());
+        let asks = keeps(json!({ "version": 2, "about": "How far it read" })).unwrap();
+        assert!(asks.contains("keep up to 4 MB for itself, in form 2: How far it read"));
+        assert!(keeps(json!({ "version": 0, "about": "a" })).is_err());
+        assert!(keeps(json!({ "version": 1, "about": "a\nb" })).is_err());
+
+        let one = |url: &str| {
+            json!({ "version": 1, "about": "a", "method": "POST", "url": url,
+                "headers": { "idempotency-key": "{operation}" },
+                "input": { "type": "object", "additionalProperties": false } })
+        };
+        let two = |url: &str| {
+            let first = one("https://example.com/a");
+            read(|p| p["requests"] = json!({ "one": first, "two": one(url) }))
+        };
+        two("https://example.com/b").unwrap();
+        let said = two("https://example.com/a").unwrap_err();
+        assert!(said.0.contains("allow both"), "{said}");
     }
 
     #[test]

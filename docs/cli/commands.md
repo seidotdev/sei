@@ -381,13 +381,42 @@ A new version is a new package, so `sei plugin install` shows what is different 
 ```sh
 sei plugin trust <plugin-id>                                       # its later versions may take its place; --end takes this back
 sei plugin install example-ci-1.1.0.sei-plugin --project <project-id> --update
-sei plugin refuse <plugin-id> <digest>                             # this version never runs again
+sei plugin refuse <digest> --project <project-id>                  # this version never runs again
 ```
 
 - **What `--update` puts in place:** a later version by the same author from the same source, that asks for nothing more than you approved and still has all that you chose from it. Anything else is refused, and you look at it as before. A version that you already decided about is never put in place this way. An older one neither.
 - **Tried first:** Sei starts the new version alone before it takes the place of the old one. If it gives no answer, the old one stays.
 - **What goes on right now** ends with the version that it began with.
 - **Work that waits** goes on with the new version. If that says that it cannot read what the old one kept, the old one brings this work to its end, and you turn the workflow on again for new work.
+
+#### What a plugin keeps for itself
+
+A plugin can keep something from one call to the next, such as how far it read a list. Its package has to say so, and you approve that with the rest. No other plugin and no other project can read it.
+
+```sh
+sei plugin kept --project <project-id>              # who keeps how much, also of plugins that you removed
+sei plugin restore <plugin-id> --from <former-id>   # give it back after you installed the plugin again
+sei plugin clear <plugin-id>                        # delete it for good
+```
+
+- **After you remove a plugin,** what it kept is set aside, and nothing can read it. Sei never deletes it by itself.
+- **After you install it again,** it starts with nothing, and `install` tells you what is there from before. You decide whether it gets that back. That works only in the same project, and only for a signed plugin by the same author from the same source, in a version that can read it. What you allowed before does not come back with it.
+- **`clear`** deletes nothing else: Tasks, requests that nobody knows the end of, and what you decided all stay.
+
+#### What a plugin shows
+
+A plugin can have panels: something to read, and buttons that have the plugin do what it offers.
+
+```sh
+sei plugin panel                                     # which panels there are
+sei plugin panel <plugin-id> ci.board                # open one; each button has an ID
+sei plugin press <button-id> --fields '{"branch": "main"}'
+```
+
+- **A button works once,** within 10 minutes, and only on the device where you opened the panel. If what it is about has changed since, nothing is done, and you open the panel again.
+- **It approves nothing.** What needs your approval still asks for it.
+- **From a paired device** you need access to the whole Space. Without a connection nothing is pressed, and nothing is sent later.
+- **If your Sei is older** than a part of the panel, you see its summary only.
 
 #### Work that a plugin carries on
 

@@ -62,6 +62,8 @@ sei plugin call text.count --project <project-id> --input '{"text": "one two"}'
 | `hooks` | [What leaves the project, before or after it does](#look-at-what-leaves) |
 | `requests` | [What Sei sends for it to a service outside](#send-something-to-a-service) |
 | `harnesses` | [Coding agents that it makes known to Sei](#a-coding-agent) |
+| `keeps` | [What it keeps for itself](#keep-something) |
+| `panels` | [What it shows to the user](#show-something) |
 | `requires` | Members of this file without which it must not run. A Sei that does not know one refuses the plugin |
 
 Raise the `version` of a capability when a question or an answer that was right before no longer is.
@@ -75,10 +77,11 @@ One JSON object in each line, on standard input and output. Standard error is fo
 | `{"call": {"capability", "version", "input", "plugin", "project"}}` | `{"done": {"output": …}}` or `{"failed": {"why": "…"}}`, and then it ends |
 | `{"answer": {"id", "output"}}` or `{"refused": {"id", "why"}}` | `{"ask": {"id", "capability", "version", "input"}}`, with a new `id` each time |
 | The same two | `{"send": {"id", "name", "input"}}`, to have [one of your requests](#send-something-to-a-service) sent |
+| The same two | `{"keep": {"id", "key"}}`, to read [what you kept](#keep-something), or with `revision` and `value` to change it |
 
 - `plugin` is the folder with your files, and `project` the one with the files of the project, if you may read it. Both are read-only. `/tmp` is yours for this one call.
 - There is no network and no other program to start. The user chooses who answers what you `ask`.
-- Keep nothing between two calls. A call can end at any time, and it is never made twice.
+- Files that you write are gone after the call. A call can end at any time, and it is never made twice.
 - A line has at most 4 MB. Members that you do not know can be added, so pass over them.
 
 In Rust, `sei_plugin::serve` does all of this.
@@ -177,6 +180,65 @@ Ask for one as a [step of a workflow](#work-that-goes-on), or with `send` during
 - `answer`, and `why` if it is not `done`.
 
 What Sei does not send at all, it refuses with the reason. It sends each request once and never again, so do not ask for another one because of `unknown`. Until that is settled, Sei refuses more of the same kind anyway.
+
+## Keep something
+
+```json
+"keeps": { "version": 1, "about": "How far it read the list of issues" }
+```
+
+Each thing has a key, a value and a revision:
+
+| The program says | `output` of the answer |
+|---|---|
+| `{"keep": {"id": 1, "key": "cursor"}}` | `{"value": …, "revision": 7}`, or `{"value": null, "revision": 0}` if there is nothing |
+| `{"keep": {"id": 2, "key": "cursor", "revision": 7, "value": …}}` | `{"revision": 8}` |
+| `{"keep": {"id": 3, "key": "cursor", "revision": 8, "value": null}}` | `{"revision": 0}`. It is deleted |
+
+- **Two calls at once:** a change counts only for the revision that you name. If another call was faster, you get `refused`. Read again, and decide anew.
+- **Limits:** 1000 keys, 64 KB for each value and 4 MB in all.
+- **Who can change it:** each step of a workflow and each hook, and a call whose `effect` is `write`. All can read it.
+- **`version`:** raise it when you can no longer read what an earlier package kept. The new one then starts with nothing.
+- **It is no proof:** the user can delete it. Do not count on it to know whether something was sent. [Sei knows that](#send-something-to-a-service).
+
+## Show something
+
+A panel is what the user sees of your plugin, in the command line and in every application. You say what is in it, and each client draws that in its own way. There is no HTML and no script.
+
+```json
+"panels": {
+  "ci.board": { "version": 1, "about": "The last builds" }
+}
+```
+
+When the user opens it, the program gets a `call` with the name of the panel and an empty `input`. It can read, but change nothing. Its `output`:
+
+```json
+{
+  "summary": "1 of 3 builds failed",
+  "revision": "build-812",
+  "body": [
+    { "kind": "facts", "facts": [["Branch", "main"], ["Failed", "test-linux"]] },
+    { "kind": "field", "name": "branch", "label": "Branch", "takes": "text", "value": "main" },
+    { "kind": "button", "label": "Build again", "does": "ci.build", "with": ["branch"] }
+  ]
+}
+```
+
+| `kind` | Members |
+|---|---|
+| `text` | `text`, and `tone` if you want: `good`, `warn` or `bad` |
+| `facts` | `facts`: a list of names and what they are |
+| `list` | `items`, each with `title`, and `detail` and `tone` if you want |
+| `field` | `name`, `label`, `takes`, `value`. `takes` is `text`, `switch`, or `choice` with `options` |
+| `button` | `label`, `does`, `input`, `with`. `does` is something in your `provides`. It gets `input`, and the fields that `with` names |
+| `group` | `title` and `body` |
+
+- **`summary` has to say all that matters.** A client that does not know a `kind` in the panel shows the summary and nothing else.
+- **`revision`** is what the buttons are about, such as the ID of the last build. Before a button does anything, Sei asks for the panel again. If the revision or the button is different, nothing is done and the user looks again. Without `revision`, any change counts.
+- **A button works once,** for 10 minutes, on the device that showed it. A new version of the plugin ends it.
+- **It is no approval.** A button does what your plugin may do anyway. It cannot answer a question of Sei, and Sei still asks where it always does.
+- **Limits:** 200 parts, 50 buttons, 256 KB, and 60 seconds for the answer.
 
 ## A coding agent
 

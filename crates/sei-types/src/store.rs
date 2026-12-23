@@ -3595,6 +3595,80 @@ pub enum Stepped {
     Failed(String),
 }
 
+/// What one installation of a plugin keeps for itself, in one form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kept {
+    pub plugin: crate::id::PluginId,
+    pub package: String,
+    pub version: String,
+    pub source: String,
+    pub publisher: Option<String>,
+    pub format: u32,
+    pub notes: i64,
+    pub bytes: i64,
+    pub updated_at: String,
+    /// Since when nothing can read it.
+    pub removed_at: Option<String>,
+}
+
+#[allow(async_fn_in_trait)]
+pub trait NoteStore {
+    /// What is kept under this key, and its revision: null and 0 if there is nothing.
+    async fn plugin_note(
+        &self,
+        plugin: crate::id::PluginId,
+        format: u32,
+        key: &str,
+    ) -> StoreResult<(serde_json::Value, i64)>;
+    /// Put this in the place of exactly that revision, or delete it. Returns the new revision.
+    async fn keep_plugin_note(
+        &self,
+        plugin: crate::id::PluginId,
+        format: u32,
+        key: &str,
+        value: Option<&serde_json::Value>,
+        revision: i64,
+    ) -> StoreResult<i64>;
+    async fn plugin_notes(&self, project: crate::id::ProjectId) -> StoreResult<Vec<Kept>>;
+    /// Give one that is installed what the same plugin kept before it was removed.
+    async fn restore_plugin_notes(
+        &self,
+        to: crate::id::PluginId,
+        from: crate::id::PluginId,
+    ) -> StoreResult<()>;
+    async fn clear_plugin_notes(&self, plugin: crate::id::PluginId) -> StoreResult<()>;
+}
+
+/// A button of a panel, as somebody was shown it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanelButton {
+    pub plugin: crate::id::PluginId,
+    pub generation: i64,
+    pub panel: String,
+    /// What the panel was about then.
+    pub revision: String,
+    pub button: serde_json::Value,
+    /// Who was shown it. Nothing stands for the Space's own machine.
+    pub device: Option<crate::id::DeviceId>,
+}
+
+#[allow(async_fn_in_trait)]
+pub trait PanelStore {
+    /// Give each of `buttons` in this panel a number that can be used once.
+    async fn show_buttons(
+        &self,
+        panel: &PanelButton,
+        buttons: &[serde_json::Value],
+    ) -> StoreResult<Vec<crate::id::ButtonId>>;
+    async fn button(&self, id: crate::id::ButtonId) -> StoreResult<PanelButton>;
+    /// Use it up, if it still counts and the plugin is the same.
+    async fn press_button(
+        &self,
+        id: crate::id::ButtonId,
+        device: Option<crate::id::DeviceId>,
+    ) -> StoreResult<()>;
+}
+
 #[allow(async_fn_in_trait)]
 pub trait FlowStore {
     /// The user has a plugin carry on work after these events.

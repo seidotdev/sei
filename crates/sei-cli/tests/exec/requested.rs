@@ -1,5 +1,5 @@
 //! What a plugin has sent to a service outside, against one on this machine.
-use super::super::{channels, plugins::Author, proxy::request, tools::Space, *};
+use super::super::{channels, plugins::Author, proxy::request, remote, tools::Space, *};
 use serde_json::{Value, json};
 use std::{
     io::Write,
@@ -263,6 +263,7 @@ impl Requested {
         let port = service.port;
         let config = format!(
             r#"webhooks = "127.0.0.1:0"
+listen = "127.0.0.1:0"
 [[credentials]]
 name = "ci"
 kind = "service"
@@ -377,7 +378,8 @@ service = "codebuild"
         let plugin = self.s.json(&list)["plugins"][0]["id"].take();
         let plugin = plugin.as_str().unwrap().to_owned();
         for capability in ["ci.build", "ci.show"] {
-            self.s.done(&["plugin", "bind", &plugin, capability]);
+            let bind = ["plugin", "bind", &plugin, capability, "--instead"];
+            self.s.done(&bind);
         }
         plugin
     }
@@ -795,5 +797,179 @@ fn work_that_waits_goes_on_in_another_version_and_what_it_sent_is_not_sent_again
         (r.service.asked(), flows().len()),
         (3, 3),
         "nothing began anew"
+    );
+}
+
+/// Counts how often it was called.
+const COUNTS: &str = r#"#!/usr/bin/env python3
+import json, sys
+call = json.loads(sys.stdin.readline())["call"]
+def say(what):
+    print(json.dumps(what), flush=True)
+    return json.loads(sys.stdin.readline())
+def keep(revision, value):
+    return say({"keep": {"id": 2, "key": "count", "revision": revision, "value": value}})
+if call["capability"] in ("ci.build", "ci.show"):
+    was = say({"keep": {"id": 1, "key": "count"}})["answer"]["output"]
+    told = keep(was["revision"], (was["value"] or 0) + 1)
+    late = keep(was["revision"], "late")
+    print(json.dumps({"done": {"output": {"was": was["value"], "told": [told, late]}}}))
+else:
+    print(json.dumps({"done": {"output": {}}}))
+"#;
+
+#[test]
+fn a_plugin_goes_on_with_what_it_kept_and_after_a_removal_only_if_the_user_wants_that() {
+    let r = Requested::new();
+    assert!(r.author.sei(&["plugin", "key", "mine"]).status.success());
+    let pack = |version: &str| {
+        r.package("ci", version, Some("mine"), |manifest, program| {
+            manifest["keeps"] = json!({ "version": 1, "about": "How often it was called" });
+            *program = COUNTS.into();
+        })
+    };
+    let count = |capability: &str| {
+        let out = r.call(capability, "main").output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let one = r.approve(&pack("1"));
+    let first = count("ci.build");
+    assert_eq!(first["was"], Value::Null);
+    assert_eq!(
+        first["told"][0]["answer"]["output"],
+        json!({ "revision": 1 })
+    );
+    let late = first["told"][1]["refused"]["why"].as_str().unwrap();
+    assert!(late.contains("read it again"), "{late}");
+    r.die();
+    assert_eq!(count("ci.build")["was"], 1);
+    let looks = count("ci.show");
+    assert_eq!(looks["was"], 2);
+    let why = looks["told"][0]["refused"]["why"].as_str().unwrap();
+    assert!(why.contains("only asked to read"), "{why}");
+
+    assert_eq!(r.approve(&pack("2")), one);
+    assert_eq!(count("ci.build")["was"], 2);
+    r.s.done(&["plugin", "remove", &one]);
+    let three = pack("3");
+    let done = r.install(&three.0, &["--approve", &three.1]);
+    let hint = format!("--from {one}");
+    assert!(text(&done.stdout).contains(&hint), "{}", text(&done.stdout));
+    let two = r.approve(&three);
+    assert_ne!(two, one);
+    assert_eq!(count("ci.show")["was"], Value::Null);
+    let restore = ["plugin", "restore", &two, "--from", &one];
+    let agent = r.s.command(&restore).env("CLAUDECODE", "1").output();
+    assert!(!agent.unwrap().status.success(), "only the user decides");
+    r.s.done(&restore);
+    assert_eq!(count("ci.build")["was"], 3);
+    r.s.done(&["plugin", "clear", &two]);
+    assert_eq!(count("ci.build")["was"], Value::Null);
+    let kept = ["plugin", "kept", "--project", &r.s.project, "--json"];
+    let kept = r.s.json(&kept)["kept"].take();
+    assert_eq!(
+        (kept[0]["plugin"].as_str(), &kept[1]),
+        (Some(&*two), &Value::Null)
+    );
+}
+
+/// Shows how many builds there were, and has buttons for one more and for a look.
+const BOARD: &str = r#"#!/usr/bin/env python3
+import json, sys
+call = json.loads(sys.stdin.readline())["call"]
+def say(what):
+    print(json.dumps(what), flush=True)
+    return json.loads(sys.stdin.readline())
+was = say({"keep": {"id": 1, "key": "count"}})["answer"]["output"]
+count, output = was["value"] or 0, {}
+if call["capability"] == "ci.board":
+    button = {"kind": "button", "label": "Build", "does": "ci.build", "input": {"size": "l"}, "with": ["branch"]}
+    look = {"kind": "button", "label": "Look", "does": "ci.show"}
+    field = {"kind": "field", "name": "branch", "label": "Branch", "takes": "text", "value": "main"}
+    body = [{"kind": "facts", "facts": [["Builds", str(count)]]},
+            {"kind": "group", "title": "Again", "body": [field, button, look]}]
+    if count == 2:
+        body.append({"kind": "chart", "button_id": "mine"})
+    output = {"summary": f"{count} builds", "body": body}
+elif call["capability"] == "ci.build":
+    say({"keep": {"id": 2, "key": "count", "revision": was["revision"], "value": count + 1}})
+    output = {"built": call["input"]}
+print(json.dumps({"done": {"output": output}}))
+"#;
+
+#[test]
+fn a_button_does_once_what_was_seen_and_only_where_it_was_seen() {
+    let r = Requested::new();
+    let plugin = r.approve(&r.package("ci", "1", None, |manifest, program| {
+        manifest["keeps"] = json!({ "version": 1, "about": "How many builds there were" });
+        manifest["panels"] = json!({ "ci.board": { "version": 1, "about": "The builds" } });
+        *program = BOARD.into();
+    }));
+    let home = r.s.dir.path();
+    let (phone, _) = remote::paired(home, "phone", &[]);
+    let (part, _) = remote::paired(home, "part", &["--scope", &r.s.project]);
+    let panels = r.s.json(&["plugin", "panel", "--json"])["panels"].take();
+    assert_eq!(
+        (&panels[0]["panel"], &panels[0]["about"], &panels[1]),
+        (&json!("ci.board"), &json!("The builds"), &Value::Null)
+    );
+    let open = ["plugin", "panel", &plugin, "ci.board", "--json"];
+    let buttons = |panel: Value| {
+        let of = &panel["body"][1]["body"];
+        assert_eq!(
+            (&of[1]["changes"], &of[2]["changes"]),
+            (&json!(true), &json!(false))
+        );
+        [1, 2].map(|n| of[n]["button_id"].as_str().unwrap().to_owned())
+    };
+    let at_phone = |args: &[&str]| remote::there(phone.path(), args);
+    let opened_there = || buttons(serde_json::from_str(&at_phone(&open).1).unwrap());
+    let press = |button: &str| r.s.refused(&["plugin", "press", button]);
+
+    let [build, look] = buttons(r.s.json(&open));
+    let [there, _] = opened_there();
+    assert!(press(&there).contains("not yours"));
+    let (code, _, said) = at_phone(&["plugin", "press", &build]);
+    assert!(code != 0 && said.contains("not yours"), "{said}");
+    let (code, _, said) = remote::there(part.path(), &open);
+    assert!(code != 0, "{said}");
+    let mut agent = r.s.command(&["plugin", "press", &build]);
+    let agent = agent.env("CLAUDECODE", "1").output().unwrap();
+    assert!(!agent.status.success(), "only a person presses a button");
+
+    r.s.done(&["plugin", "press", &look]);
+    assert!(
+        press(&look).contains("already"),
+        "nothing changed, but it is used up"
+    );
+    let press_with = |fields: &'static str| ["plugin", "press", &build, "--fields", fields];
+    let refused = r.s.refused(&press_with(r#"{"size": "xl"}"#));
+    assert!(refused.contains("takes no"), "{refused}");
+    let done = r.s.json(&press_with(r#"{"branch": "dev"}"#));
+    assert_eq!(done["built"], json!({ "size": "l", "branch": "dev" }));
+    // The phone still shows the panel from before that build.
+    let (code, _, said) = at_phone(&["plugin", "press", &there]);
+    assert!(code != 0 && said.contains("has changed"), "{said}");
+    let [there, _] = opened_there();
+    let (code, done, said) = at_phone(&["plugin", "press", &there]);
+    assert!(code == 0 && done.contains("main"), "{said}");
+
+    let shown = r.s.done(&open[..4]);
+    assert!(
+        shown.contains("2 builds") && shown.contains("upgrade") && !shown.contains("btn_"),
+        "{shown}"
+    );
+    let shown = r.s.json(&open);
+    assert_eq!(
+        shown["body"][2]["button_id"], "mine",
+        "it is no number of Sei"
+    );
+    assert!(
+        !r.s.command(&["plugin", "press", "mine"])
+            .output()
+            .unwrap()
+            .status
+            .success()
     );
 }

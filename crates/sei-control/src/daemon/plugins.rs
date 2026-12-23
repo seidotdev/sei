@@ -8,7 +8,7 @@ use sei_plugin::{
     Effect, Manifest, schema,
     wire::{Call, FromPlugin, LINE, ToPlugin},
 };
-use sei_store::{PluginStore, ProjectStore, StopStore};
+use sei_store::{NoteStore, PluginStore, ProjectStore, StopStore};
 use sei_types::{
     id::{PluginId, ProjectId},
     store::{Plugin, PluginCall, PluginContent, PluginOutcome, StopScope},
@@ -31,12 +31,12 @@ use tokio::{
 };
 
 /// How long one call may take, with all that it asks of others.
-const CALL: Duration = Duration::from_secs(300);
+pub(super) const CALL: Duration = Duration::from_secs(300);
 /// How long a program has to leave by itself once it answered, and to be gone when it is ended.
 const LEAVE: Duration = Duration::from_millis(500);
 const GONE: Duration = Duration::from_secs(5);
 /// How long one that is asked before something is done may take. Somebody waits for that.
-const VETO: Duration = Duration::from_secs(60);
+pub(super) const VETO: Duration = Duration::from_secs(60);
 /// How long a version has to show that it can run, before it takes the place of another one.
 const TRIAL: Duration = Duration::from_secs(10);
 /// How long one stays ready that nobody uses. Its files are checked again after that.
@@ -190,6 +190,23 @@ pub(super) async fn refuse(shared: &Shared, params: &Value) -> Result<Value, Sei
 pub(super) async fn follow(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
     let on = params["on"] == true;
     shared.store.follow_plugin(plugin_of(params)?, on).await?;
+    Ok(json!({}))
+}
+
+/// What plugins keep in a project, also those that were removed.
+pub(super) async fn kept(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    Ok(json!({ "kept": shared.store.plugin_notes(project_of(params)?).await? }))
+}
+
+/// Give one plugin what the same one kept before it was removed.
+pub(super) async fn restore(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let from = plugin_of(&json!({ "plugin_id": params["from"] }))?;
+    (shared.store.restore_plugin_notes(plugin_of(params)?, from)).await?;
+    Ok(json!({}))
+}
+
+pub(super) async fn clear(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    shared.store.clear_plugin_notes(plugin_of(params)?).await?;
     Ok(json!({}))
 }
 
@@ -409,23 +426,23 @@ pub(super) async fn stop_all(shared: &Shared) {
 
 /// What somebody wants of a plugin, and who.
 #[derive(Clone)]
-struct Asked {
-    project: ProjectId,
+pub(super) struct Asked {
+    pub(super) project: ProjectId,
     /// Whose agent began it. The user did if there is none.
-    session: Option<AgentId>,
+    pub(super) session: Option<AgentId>,
     /// The most that whoever asks may have done.
-    may: Effect,
+    pub(super) may: Effect,
     /// The plugins that wait for this, the first one first.
-    chain: Vec<PluginId>,
-    parent: Option<i64>,
-    capability: String,
-    version: u32,
-    input: Value,
-    limit: Duration,
+    pub(super) chain: Vec<PluginId>,
+    pub(super) parent: Option<i64>,
+    pub(super) capability: String,
+    pub(super) version: u32,
+    pub(super) input: Value,
+    pub(super) limit: Duration,
     /// This plugin, whatever the project gets it from.
-    only: Option<PluginId>,
+    pub(super) only: Option<PluginId>,
     /// This version of it, and not the one that is installed.
-    digest: Option<String>,
+    pub(super) digest: Option<String>,
 }
 
 impl Asked {
@@ -442,7 +459,7 @@ impl Asked {
 }
 
 /// Ask, and end everything that comes of it when nobody waits for the answer any more.
-async fn ask(shared: &Arc<Shared>, asked: Asked) -> Result<Value, String> {
+pub(super) async fn ask(shared: &Arc<Shared>, asked: Asked) -> Result<Value, String> {
     let (waits, left) = oneshot::channel::<()>();
     let shared = shared.clone();
     // Apart, so that how it ended is written down whoever leaves.
@@ -610,7 +627,6 @@ fn launch(
 /// Start a version that is to take the place of another one, alone and with nothing to do. Any
 /// answer shows that it can run here.
 async fn tries(shared: &Shared, new: &PluginContent) -> Result<(), SeiError> {
-    use sei_store::StopStore;
     let no = |why: &str| {
         let version = &new.version;
         invalid(&format!(
@@ -813,6 +829,41 @@ async fn talk(
                         failed("its answer is not what it promises", why)
                     }
                 };
+            }
+            Ok(FromPlugin::Keep {
+                id,
+                key,
+                revision,
+                value,
+            }) => {
+                let goes_on = manifest.workflows.contains_key(&asked.capability)
+                    || manifest.hooks.contains_key(&asked.capability);
+                let reads = !goes_on && does.effect.min(asked.may) < Effect::Write;
+                let done = match (&manifest.keeps, revision) {
+                    (None, _) => Err("its plugin.json does not say that it keeps something".into()),
+                    (Some(form), None) => (shared
+                        .store
+                        .plugin_note(plugin.id, form.version, &key)
+                        .await)
+                        .map(|(value, revision)| json!({ "value": value, "revision": revision }))
+                        .map_err(|e| e.message),
+                    (Some(_), Some(_)) if reads => {
+                        Err("it was only asked to read something, so it cannot change this".into())
+                    }
+                    (Some(form), Some(revision)) => {
+                        let value = value.as_ref();
+                        let store = &shared.store;
+                        (store
+                            .keep_plugin_note(plugin.id, form.version, &key, value, revision)
+                            .await)
+                            .map(|revision| json!({ "revision": revision }))
+                            .map_err(|e| e.message)
+                    }
+                };
+                say = Some(match done {
+                    Ok(output) => ToPlugin::Answer { id, output },
+                    Err(why) => ToPlugin::Refused { id, why },
+                });
             }
             Ok(FromPlugin::Send { id: send_id, send }) => {
                 let may = does.effect.min(asked.may);

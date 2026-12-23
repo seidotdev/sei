@@ -4,7 +4,7 @@ pub use sei_types::store::{
     AttentionStore, BlobStore, BotStore, BranchStore, ChannelStore, CheckStore, CheckpointStore,
     ControlStore, CorpusStore, DeliveryStore, DeviceStore, DutyStore, EffectStore, FailureStore,
     FeedStore, FlowStore, HostStore, LimitStore, LinkStore, MemoryStore, MirrorStore, NativeStore,
-    PluginStore, ProjectStore, PurgeStore, QueueStore, RaceStore, ReplayStore, RequestStore,
-    ResultStore, ReviewStore, SearchIndex, SessionStore, StopStore, TakeoverStore, TaskStore,
-    TimelineStore, ToolStore, TraceStore, WorkspaceStore,
+    NoteStore, PanelStore, PluginStore, ProjectStore, PurgeStore, QueueStore, RaceStore,
+    ReplayStore, RequestStore, ResultStore, ReviewStore, SearchIndex, SessionStore, StopStore,
+    TakeoverStore, TaskStore, TimelineStore, ToolStore, TraceStore, WorkspaceStore,
 };

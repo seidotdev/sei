@@ -8,7 +8,8 @@ use std::{
 
 pub(super) const INITIAL: &str = include_str!("../../migrations/0001_initial.sql");
 const APPLICATION: i64 = 0x53454931;
-pub(super) const DATABASE_VERSION: i64 = 2 + LATER.len() as i64;
+/// Of the format that this version of Sei writes.
+pub const DATABASE_VERSION: i64 = 2 + LATER.len() as i64;
 /// Free space that a write leaves alone.
 pub(super) const RESERVE: u64 = 128 * 1024 * 1024;
 const RUN_ENGINE: &str = include_str!("../../migrations/0002_run_engine.sql");
@@ -235,7 +236,7 @@ pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
 }
 
 /// Each leads from one version to the next. One that was published is never changed.
-const LATER: [&str; 23] = [
+const LATER: [&str; 25] = [
     RUN_ENGINE,
     include_str!("../../migrations/0003_session_seals.sql"),
     include_str!("../../migrations/0004_governance_ledgers.sql"),
@@ -259,6 +260,8 @@ const LATER: [&str; 23] = [
     include_str!("../../migrations/0022_harness_checks.sql"),
     include_str!("../../migrations/0023_plugin_requests.sql"),
     include_str!("../../migrations/0024_plugin_versions.sql"),
+    include_str!("../../migrations/0025_plugin_notes.sql"),
+    include_str!("../../migrations/0026_plugin_panels.sql"),
 ];
 
 fn install_schema(db: &mut Connection, version: i64) -> Result<()> {

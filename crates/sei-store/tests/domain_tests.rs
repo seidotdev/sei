@@ -3,7 +3,10 @@ mod seal;
 use futures_lite::future::block_on;
 use rusqlite::Connection;
 use seal::{create_delegated_session, register_pack};
-use sei_store::{ControlStore, sqlite::StorePool};
+use sei_store::{
+    ControlStore,
+    sqlite::{DATABASE_VERSION, StorePool},
+};
 use sei_types::{
     event::{EventContent, Message},
     id::{AgentId, EventId},
@@ -980,9 +983,9 @@ fn upgrading_the_previous_layout_preserves_history_and_rolls_back_failed_ddl() {
     for _ in 0..2 {
         let pool = StorePool::open(&space).unwrap();
         assert_eq!(
-            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            25
+            DATABASE_VERSION
         );
         assert_eq!(
             db.query_row(
@@ -1101,7 +1104,7 @@ fn interim_inline_layout_keeps_the_original_proof_and_requires_its_guard() {
       DETACH populated;").unwrap();
     let space = old;
     let version = || {
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap()
     };
     assert_eq!(version(), 1);
@@ -1129,7 +1132,7 @@ fn interim_inline_layout_keeps_the_original_proof_and_requires_its_guard() {
     assert_eq!(proof(), original);
     db.execute_batch(&guard).unwrap();
     let pool = StorePool::open(&space).unwrap();
-    assert_eq!(version(), 25);
+    assert_eq!(version(), DATABASE_VERSION);
     assert_eq!(submit(&pool, batch()).unwrap(), receipt);
     assert_eq!(proof(), original);
 }

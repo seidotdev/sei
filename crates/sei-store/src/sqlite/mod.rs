@@ -33,6 +33,7 @@ mod memory;
 mod migrate;
 mod mirror;
 mod native;
+mod notes;
 mod open_work;
 mod patrols;
 mod project;
@@ -66,12 +67,14 @@ pub use maintenance::{Problem, WalStatus};
 pub use transfer::SpaceFacts;
 mod flows;
 mod objects;
+mod panels;
 mod plugins;
 mod pool;
 mod upcast;
 mod usage;
 mod writer;
 
+pub use migrate::DATABASE_VERSION;
 pub use pool::StorePool;
 use sei_types::error::ErrorCode;
 
