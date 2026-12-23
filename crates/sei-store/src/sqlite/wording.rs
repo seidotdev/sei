@@ -65,11 +65,8 @@ pub(super) fn edit(tx: &Transaction<'_>, id: &str, new: &Wording) -> Result<()> 
     }
     tx.execute("UPDATE work_items SET revision=revision+1 WHERE id=?", [id])?;
     if says {
-        let check = [("w.execution_mode='wake_bot'", "")];
-        // What starts by itself was permitted for what the check looked for until now.
-        if against(tx, id, &check)?.is_some() {
-            patrols::revoke(tx, id, "what it says was changed")?;
-        }
+        // What a check may start by itself was permitted for what it looked for until now.
+        patrols::revoke(tx, id, "what it says was changed")?;
         duties::changed(tx, id, "what it says")?;
     }
     if ends {

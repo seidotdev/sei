@@ -156,8 +156,8 @@ mod tests {
             loans.renew(&left).is_err(),
             "what is over does not come back"
         );
-        assert!(loans.of(item).await.is_none());
         assert!(loans.items.lock().await.is_empty(), "nothing piles up");
+        assert!(loans.of(item).await.is_none());
         let device = "dev_01KD0000000000000000000001".parse().unwrap();
         assert!(loans.known(Caller::Device(device), &kept).is_err());
         tokio::time::sleep(LEASE + Duration::from_secs(1)).await;

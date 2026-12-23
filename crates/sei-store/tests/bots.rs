@@ -4547,6 +4547,10 @@ fn a_drained_or_lost_machine_gives_its_next_attempt_to_another_and_healthy_ones_
             [],
         )
         .unwrap();
+    // All that is known of the thread speaks for it, but where it is.
+    s.db()
+        .execute_batch("UPDATE physical_sessions SET status='closed',model='m',account_ref='a' WHERE status<>'open'")
+        .unwrap();
     assert_eq!(due(), 1);
     let (turn, _) = block_on(s.pool.open_step(run.session.session_id)).unwrap();
     assert_eq!(on(turn.physical_session_id), Some(first));
@@ -4680,6 +4684,7 @@ fn every_version_of_what_a_bot_knows_can_be_seen_and_come_back() {
     let s = space();
     let bot = s.create(&draft("keeper", &[s.a])).unwrap().id;
     let first = s.adds_note(bot, "Short words.");
+    assert_eq!(s.adds_note(bot, "Short words."), first, "it knows that");
     let wrong = s.adds_note(bot, "Ship on Fridays.");
     let change = MemoryChange::Specialty("Keeps the docs honest.".into());
     s.writes(bot, "for", change).unwrap();
@@ -4781,8 +4786,24 @@ fn a_bot_notes_only_what_its_owner_tells_it_and_what_went_stays_out() {
     s.talks(session, "own", "Done by hand.");
     s.give_back(&held).unwrap();
     let woken = s.woken(bot);
-    let refused = why(s.notes(&woken, "The user works by hand.", None, None));
-    assert!(refused.contains("your owner started"), "{refused}");
+    let by_hand = || why(s.notes(&woken, "The user works by hand.", None, None));
+    assert!(by_hand().contains("your owner started"));
+    let word = QueueInput {
+        idempotency_key: "word".into(),
+        session_id: bot,
+        content: "and be brief".into(),
+        pass_env: Vec::new(),
+        origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+        steer: true,
+        turn: Some(woken.physical_session_id),
+        attended: true,
+    };
+    block_on(s.pool.enqueue(&word)).unwrap();
+    assert!(block_on(s.pool.take_steer(&woken)).unwrap().is_some());
+    assert!(
+        by_hand().contains("your owner started"),
+        "not that one alone"
+    );
     s.end(&woken, Outcome::Succeeded);
 
     // Full is full, for the owner too, and nothing of what did not fit is left.
@@ -4802,6 +4823,9 @@ fn a_bot_notes_only_what_its_owner_tells_it_and_what_went_stays_out() {
     assert_eq!(block_on(s.pool.memory(bot, None)).unwrap(), before);
     assert_eq!(block_on(s.pool.to_tidy()).unwrap(), [bot]);
     assert!(block_on(s.pool.to_tidy()).unwrap().is_empty(), "once a day");
+    let turn = s.turn(bot, "one more", true);
+    assert!(why(s.notes(&turn, &long(22), None, None)).contains("no room"));
+    assert_eq!(block_on(s.pool.memory(bot, None)).unwrap(), before);
 }
 
 #[test]

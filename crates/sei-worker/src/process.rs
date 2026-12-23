@@ -597,6 +597,11 @@ mod tests {
         // Together they may use no more than their slice, however much each one may.
         let slice = format!("seitest{}.slice", std::process::id());
         super::limit(&slice, Some(1), Some(128 << 20)).unwrap();
+        let swap = std::process::Command::new("systemctl")
+            .args(["--user", "show", "--property=MemorySwapMax", &slice])
+            .output()
+            .unwrap();
+        assert_eq!(text(&swap), "MemorySwapMax=0\n", "nor does it swap");
         let of = |slice: &str| scoped_in(Some(slice.to_owned()), "sh");
         let hog = "python3 -c 'x = bytearray(256 << 20)' && echo survived";
         assert!(!text(&run(of(&slice), hog).await).contains("survived"));

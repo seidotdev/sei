@@ -395,6 +395,10 @@ fn a_bot_keeps_what_you_tell_it_and_you_see_and_change_all_of_it() {
     ];
     assert_eq!(texts(), imported);
     assert_eq!(known()["notes"][2]["source"]["line"], 5);
+    fs::write(&file, format!("One.\n\n{}\n", "w".repeat(1001))).unwrap();
+    let (code, _, why) = run(&["bot", "memory", "import", "reader", file.to_str().unwrap()]);
+    assert!(code != 0 && why.contains("line 3 is longer"), "{why}");
+    assert_eq!(texts(), imported, "none of it");
     let say = |message: &str| good(&["bot", "send", "reader", message]);
     say("hi fake:env");
     good(&["bot", "set", "reader", "--specialty", "Explains the demo."]);

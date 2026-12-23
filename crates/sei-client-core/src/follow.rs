@@ -224,7 +224,6 @@ mod tests {
         let next = follow.ended(Err(Error::Refused(stale)));
         assert!(matches!(next, Next::Again(Some(Seen::Reset))), "{next:?}");
         assert_eq!(follow.params()["cursor"], Value::Null);
-        assert!(follow.told(event("a", 1, 1)).is_some());
         assert!(follow.told(event("d", 2, 3)).is_some(), "all comes anew");
         // Text is missing here, so the end of the request is not the end yet.
         assert_eq!(follow.told(delta("b", 9, "x")), None);

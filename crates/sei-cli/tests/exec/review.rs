@@ -213,6 +213,12 @@ fn a_goal_is_done_when_all_its_tasks_are_and_somebody_else_says_so() {
         "{shown}"
     );
     assert_eq!(t.lifecycle(&goal), "open");
+    // It says nothing about what was added after it.
+    let third = make("Third");
+    assert_eq!(run(&t.home, &third, &[]).0, 0);
+    assert_eq!(tasks(&t.home, &["complete", &third]).0, 0);
+    refused(&t, &["complete", &goal], NO_PART);
+    assert_eq!(tasks(&t.home, &["review", &goal]).0, 0);
     assert_eq!(tasks(&t.home, &["complete", &goal]).0, 0);
     assert_eq!(t.lifecycle(&goal), "completed");
 }
