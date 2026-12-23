@@ -241,10 +241,11 @@ servers, waiting = [], {}
 # What a Bot has of Sei's, which the real one asks for.
 offered = ["sei_board"] if a_bot and "--no-session-persistence" not in sys.argv else []
 record(".claude", str(os.getpid()))
-if resumed and log and os.path.exists(log + ".refuse"):
+refuses = log and os.path.exists(log + ".refuse") and open(log + ".refuse").read()
+if refuses or resumed and refuses == "":
     record(".sent", "resume-refused")
     send({"type": "result", "subtype": "error_during_execution", "is_error": True,
-          "errors": ["No conversation found with session ID: " + session]})
+          "errors": [refuses or "No conversation found with session ID: " + session]})
     sys.exit(1)
 record(".sent", "resume" if resumed else "start")
 running = None

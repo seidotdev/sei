@@ -286,6 +286,10 @@ impl Session {
                             let gone = io::Error::other("Claude Code no longer has it");
                             return Err((NotSent::ThreadGone, gone));
                         }
+                        // It names what to install, and quotes nothing.
+                        if error.starts_with("Sandbox required but unavailable") {
+                            return Err(unavailable(io::Error::other(error)));
+                        }
                     }
                 }
                 return Err(unavailable(e));

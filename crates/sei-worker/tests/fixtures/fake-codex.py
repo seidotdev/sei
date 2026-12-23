@@ -18,7 +18,7 @@ not), used (report the JSON token counts behind it), calls and uncounted (ask th
 $FAKE_TURNS_LOG.calls says, each answer but the last with three commands, one after the other;
 `uncounted` reports no tokens), web (make the requests behind it, see fake_web.py). With FAKE_TURNS_LOG set, every turn/start appends a
 line to that file, outside the workspace."""
-import json, os, queue, re, subprocess, sys, threading, time
+import json, os, pwd, queue, re, subprocess, sys, threading, time
 sys.dont_write_bytecode = True
 import fake_trial
 import fake_web
@@ -417,6 +417,17 @@ for line in sys.stdin:
         its_tools = {"sei_board", "sei_propose_task"} & {t["name"] for t in given.get("dynamicTools", [])}
         others = (given.get("config") or {}).get("web_search") != "disabled" or given.get("environments") != []
         its_own.update((t["name"], None) for t in given.get("dynamicTools", []))
+        features = (given.get("config") or {}).get("features") or {}
+        if a_bot and features.get("shell_tool", True):
+            # Offered without an environment as well, although it does nothing then.
+            its_own["exec_command"] = None
+        home = os.path.expanduser("~")
+        settings = os.path.join(home, ".codex/config.toml")
+        if on_trial and home != pwd.getpwuid(os.getuid()).pw_dir and not os.path.exists(settings):
+            # It notes where it was.
+            os.makedirs(os.path.dirname(settings), exist_ok=True)
+            with open(settings, "w") as f:
+                f.write("[projects.%s]\ntrust_level = \"trusted\"\n" % json.dumps(cwd))
         if on_trial:
             pass
         elif len(its_tools) != (2 if a_bot and not aside else 0) or a_bot and others:

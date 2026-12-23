@@ -230,6 +230,16 @@ async fn a_prompt_with_an_unknown_fate_is_not_sent_again_and_a_lost_session_gets
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn what_the_user_has_to_install_for_claude_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let why = "Sandbox required but unavailable: socat not installed";
+    fs::write(log(dir.path()) + ".refuse", why).unwrap();
+    let (turn, _outs) = spec(dir.path(), "fake:edit");
+    let refused = run_turn(&mut None, turn, pending()).await.unwrap_err();
+    assert_eq!(refused.to_string(), why);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_plan_pays_only_when_no_key_does() {
     for (payer, plan) in [
         (

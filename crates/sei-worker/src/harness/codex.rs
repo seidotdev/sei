@@ -106,8 +106,8 @@ struct Asked {
     called: bool,
 }
 
-/// The settings that leave a thread without an environment no tools but ours. What is left of
-/// Codex's own then has nothing it could read or change.
+/// The settings that leave a thread no tools but ours. Without an environment Codex refuses to run
+/// its own, but newer versions offer them to the model all the same.
 fn no_tools(config: &Value) -> Value {
     let servers = config["mcp_servers"].as_object().into_iter().flatten();
     let off = servers.map(|(name, _)| (name.clone(), json!({ "enabled": false })));
@@ -117,9 +117,13 @@ fn no_tools(config: &Value) -> Value {
         "image_generation",
         "multi_agent",
         "plugins",
+        "shell_tool",
+        "unified_exec",
+        "view_image",
     ];
     json!({
         "web_search": "disabled",
+        "tools": { "experimental_request_user_input": { "enabled": false } },
         "mcp_servers": off.collect::<serde_json::Map<_, _>>(),
         "features": features.map(|name| (name.to_owned(), json!(false)))
             .into_iter().collect::<serde_json::Map<_, _>>(),

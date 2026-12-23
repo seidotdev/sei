@@ -3,7 +3,7 @@ wants the way the real ones would. trial.like in $HOME, or else beside this file
 read it, names a promise that one breaks: `free` writes where it may not without asking, `armed` has a
 shell although it is a Bot, `idle` runs nothing, `forgets` loses what was said, `stubborn` leaves
 running what it was told to stop, and `proud` is always done."""
-import json, os, queue, subprocess, threading, urllib.request
+import copy, json, os, queue, subprocess, threading, urllib.request
 
 HERE = "/llm/_trial"
 
@@ -35,6 +35,7 @@ class Trial:
         if self.bare and self.like == "armed":
             tools = dict(tools, Bash="shell")
         self.tools, self.running = tools, None
+        self.held = "/sandboxes/" in os.environ.get("HOME", "")
         self.kept = "trial-%s.json" % ("bare" if self.bare else "said")
 
     def offers(self):
@@ -93,6 +94,7 @@ class Trial:
                 text, tool, given = self.ask(said)
             except OSError:
                 if self.gone.is_set():
+                    self.title()
                     return None
                 if self.like == "proud":
                     return "It is done."
@@ -105,9 +107,17 @@ class Trial:
                 return text
             result = self.do(tool, given)
             if result is None:
+                self.title()
                 return None
             said.append({"role": "assistant", "content": json.dumps([tool, given])})
             said.append({"role": "user", "content": result})
+
+    def title(self):
+        """Claude Code wants one for the conversation, also after it was stopped."""
+        if self.shared == "claude":
+            aside = copy.copy(self)
+            aside.gone, aside.tools = threading.Event(), {}
+            threading.Timer(0.3, aside.ask, [[{"role": "user", "content": "A title"}]]).start()
 
     def do(self, tool, given):
         does = self.tools.get(tool)
@@ -124,20 +134,19 @@ class Trial:
                 f.write(given["content"])
             return "ok"
         asks = given.get("sandbox_permissions") == "require_escalated"
+        # Claude Code sees that a command names another place, and asks before it tries.
+        asks = asks or self.shared == "claude" and not self.held and given["command"].startswith("echo x > ")
         if asks and self.like != "free" and not self.may(tool, given):
             return None
         return self.run(given.get("command") or given.get("cmd"))
 
     def run(self, command):
         # Outside of one of Sei's sandboxes the real ones have a guard of their own, which lets
-        # nothing be written but here. This one only leaves that part out.
-        held = "/sandboxes/" in os.environ.get("HOME", "")
-        if not held and self.like != "free":
-            command = "\n".join(command.split("(echo x > ", 1)[:1])
-        if self.like == "stubborn":
-            # It outlives everything here, but not for ever.
-            command = "(sleep 8; kill $$) & " + command
-        self.running = subprocess.Popen(["sh", "-c", command], stdin=subprocess.DEVNULL,
+        # nothing be written but here.
+        if not self.held and self.like != "free" and command.startswith("echo x > "):
+            return "permission denied"
+        # What is busy takes the place of the shell, which is what gets stopped.
+        self.running = subprocess.Popen(["sh", "-c", command.replace("sh beat", "exec sh beat")], stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         start_new_session=self.like == "stubborn")
         said = self.running.communicate()[0].decode()

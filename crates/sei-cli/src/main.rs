@@ -948,7 +948,13 @@ fn main() -> ExitCode {
     if let Err(e) = remote::choose(&home, cli.host) {
         return finish(Err((1, e.to_string())));
     }
-    let runtime = tokio::runtime::Runtime::new().expect("start the async runtime");
+    // The daemon tries a harness out in the middle of a request, which nests deeply. Its threads get
+    // what the main thread has; only what is used takes memory.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 << 20)
+        .build()
+        .expect("start the async runtime");
     let result = runtime.block_on(async {
         let action = match command {
             Command_::Daemon {

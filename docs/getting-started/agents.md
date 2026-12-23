@@ -12,7 +12,7 @@ Sei connects natively to:
 - **OpenCode**, in a [sandbox workspace](../cli/commands.md#sandboxes)
 - **Other coding agents**, through a [plugin](../cli/commands.md#plugins) that says how to run them, in a sandbox workspace
 
-Codex and Claude Code run commands in their own sandboxes. These four agents can run in a [sandbox workspace](../cli/commands.md#sandboxes), which holds the whole program. Pi has no sandbox of its own, so elsewhere Sei gives it less: it works only while you wait at a terminal, and it can read and edit files in the workspace but cannot run commands. It does not follow symbolic links, never touches Git's own files, and does not change files that configure agents, editors or hooks, such as `sei.json`, `.claude` or `.vscode`. This limits what Pi offers its model. It is not a sandbox around the Pi program itself, so use it with a Pi you trust.
+Codex and Claude Code run commands in their own sandboxes. On Linux, Claude Code needs `bubblewrap` and `socat` for that, and does not start without them. These four agents can run in a [sandbox workspace](../cli/commands.md#sandboxes), which holds the whole program. Pi has no sandbox of its own, so elsewhere Sei gives it less: it works only while you wait at a terminal, and it can read and edit files in the workspace but cannot run commands. It does not follow symbolic links, never touches Git's own files, and does not change files that configure agents, editors or hooks, such as `sei.json`, `.claude` or `.vscode`. This limits what Pi offers its model. It is not a sandbox around the Pi program itself, so use it with a Pi you trust.
 
 ## Detecting or Installing Agents
 
