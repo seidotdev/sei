@@ -152,6 +152,8 @@ async fn fixture(space: &Path) -> (StorePool, AgentId, EffectIntent) {
     };
     let workspace = store.create_workspace(host, &workspace).await.unwrap();
     let task = WorkItemDraft {
+        no_review: false,
+        notify: false,
         idempotency_key: "t".into(),
         kind: WorkItemKind::Task,
         project_id,

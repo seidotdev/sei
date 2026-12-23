@@ -34,6 +34,7 @@ use tokio::{
 mod bots;
 mod branch;
 mod estop;
+mod feed;
 mod native;
 mod network;
 pub(crate) mod proxy;
@@ -242,6 +243,8 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         "session.list" => (WorkspaceRead, About::Each),
         "bot.list" | "estop.status" => (WorkspaceRead, About::Space),
         "estop.trigger" => (WorkspaceWrite, About::Space),
+        "feed.list" => (WorkspaceRead, About::Each),
+        "feed.respond" | "gate.resolve" => (GateApprove, About::Each),
         "estop.release" => (AccessManage, About::Space),
         "session.attach" | "agent.get" | "agent.queue_list" | "usage.get" => {
             (WorkspaceRead, About::Session("target"))
@@ -285,6 +288,7 @@ fn harmless(method: &str) -> bool {
             | "checkpoint.list"
             | "work_item.board"
             | "gate.list"
+            | "feed.list"
     ) || of_a_copy(method).is_some()
 }
 
@@ -2182,6 +2186,8 @@ async fn handle(
         "work_item.approve" | "work_item.complete" | "work_item.cancel" | "work_item.update" => {
             tasks::change(shared, method, params, key).await
         }
+        "feed.list" => feed::list(shared, params).await,
+        "feed.respond" => feed::respond(shared, params, key).await,
         "gate.list" => tasks::gates(shared, params).await,
         "gate.resolve" => tasks::answer(shared, params, key).await,
         "diary.erase_event" | "agent.purge" => purge::ask(shared, method, params).await,

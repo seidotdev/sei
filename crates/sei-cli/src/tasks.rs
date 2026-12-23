@@ -1,5 +1,5 @@
 //! `sei tasks` and `sei run`: what is to be done, and each time it was tried.
-use crate::{Verify, attended, call, exec, fail, line, new_key, send};
+use crate::{Verify, attended, by_a_person, call, exec, fail, line, new_key, send};
 use sei_types::policy::SpendingLimit;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -40,6 +40,12 @@ pub enum Tasks {
         /// Start no more turns once they used this many tokens, in and out.
         #[arg(long, value_name = "N")]
         budget_tokens: Option<u64>,
+        /// Close it when a run passed, instead of asking you to accept what it delivered.
+        #[arg(long)]
+        no_review: bool,
+        /// Remind you once in `sei feed list` when it is completed.
+        #[arg(long)]
+        notify: bool,
         #[command(flatten)]
         verify: Verify,
         title: String,
@@ -205,6 +211,7 @@ pub async fn gates(home: &Path, action: Gates) -> Result<(), (u8, String)> {
         Gates::Approve { gate_id, note } => (gate_id, "approve", note),
         Gates::Deny { gate_id, reason } => (gate_id, "deny", reason),
     };
+    by_a_person().map_err(fail)?;
     let params = json!({ "gate_id": gate_id, "answer": answer, "note": note });
     let sent = send(home, "gate.resolve", params, Some(new_key())).await;
     sent.map_err(fail)
@@ -224,13 +231,15 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             done_when,
             budget_usd,
             budget_tokens,
+            no_review,
+            notify,
             verify,
             title,
         } => {
             let params = json!({ "project_id": project, "kind": kind, "parent_id": parent,
                 "goal_id": goal, "title": title, "objective": objective, "done_when": done_when,
                 "depends_on": depends_on, "draft": draft, "from_task_id": from_task,
-                "budget": budget(budget_usd, budget_tokens),
+                "budget": budget(budget_usd, budget_tokens), "no_review": no_review, "notify": notify,
                 "verify": verify.command, "repair_attempts": verify.repair_attempts });
             let sent = send(home, "work_item.create", params, Some(new_key())).await;
             sent.map_err(fail)

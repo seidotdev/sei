@@ -1,6 +1,7 @@
 //! The `sei` command.
 mod bot;
 mod estop;
+mod feed;
 mod purge;
 mod remote;
 mod request;
@@ -71,6 +72,16 @@ enum Command_ {
     },
     /// Stop everything at once. Nothing new starts until a person releases it.
     Estop(estop::Estop),
+    /// See what waits for you, and answer it.
+    Feed {
+        #[command(subcommand)]
+        action: feed::Feed,
+    },
+    /// List only what waits for you: the same as `sei feed list --filter needs-you`.
+    NeedsYou {
+        #[arg(long)]
+        json: bool,
+    },
     /// Create, settle and archive workspaces.
     Workspace {
         #[command(subcommand)]
@@ -829,6 +840,10 @@ fn main() -> ExitCode {
             }
             Command_::Bot { action } => return bot::run(&home, action).await,
             Command_::Estop(asked) => return estop::run(&home, asked).await,
+            Command_::Feed { action } => return feed::run(&home, action).await,
+            Command_::NeedsYou { json } => {
+                return feed::run(&home, feed::Feed::needs_you(json)).await;
+            }
             Command_::Terminal { action } => return terminal::run(&home, action).await,
             Command_::PtyHost {
                 surface,

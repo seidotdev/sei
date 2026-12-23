@@ -71,7 +71,7 @@ pub(super) fn record(
           AND length(CAST(q.content AS BLOB))<=?7 AND q.channel=?6 AND q.provider_switch_json IS NULL
           AND (q.model_config_json IS NULL OR ((a.kind='session' OR p.status='delivering') AND json_extract(q.model_config_json,'$.provider')=p.provider
             AND (json_extract(q.model_config_json,'$.model') IS NULL OR json_extract(q.model_config_json,'$.model')=p.model)))
-          AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.status='pending' AND (g.agent_id=q.agent_id OR g.work_item_id=q.target_task_id))
+          AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.status='pending' AND g.payload_json->'$.conflict' IS NULL AND (g.agent_id=q.agent_id OR g.work_item_id=q.target_task_id))
           AND NOT EXISTS (SELECT 1 FROM rpc_idempotency_receipts WHERE kind='purge_outbox' AND state='pending')
           AND q.urgency='queued' AND NOT EXISTS (
               SELECT 1 FROM agent_queue_items prior WHERE prior.agent_id=q.agent_id AND prior.status='pending'
@@ -378,7 +378,7 @@ fn unconfirmed_queue(scope: &str) -> String {
               AND intent.kind='execution.observed' AND intent.schema_version=3) OR (({UNCONFIRMED_INPUT}) AND NOT {RESOLVED})))")
 }
 
-fn has_unconfirmed(db: &rusqlite::Connection, agent: &str) -> Result<bool> {
+pub(super) fn has_unconfirmed(db: &rusqlite::Connection, agent: &str) -> Result<bool> {
     let mut query = db.prepare_cached(&format!(
         "{} SELECT {}",
         retry_positions(QUEUE_SEGMENTS),

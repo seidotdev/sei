@@ -2494,6 +2494,8 @@ mod handover {
                 draft: false,
                 from_task: None,
                 budget: None,
+                no_review: false,
+                notify: false,
             }
         }
 
@@ -3192,8 +3194,133 @@ mod handover {
                 gate_id,
                 approve,
                 note: Some("mind the step".into()),
+                choice: None,
             };
             block_on(pool.resolve_gate(caller, &answer))
+        }
+
+        #[test]
+        fn non_owner_caller_cannot_resolve_gate_or_start_execution() {
+            use sei_store::DeviceStore;
+            use sei_types::{
+                schema::{GrantTarget, Permission},
+                store::WorkItemChange,
+            };
+            const DEVICE: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+            let dir = tempfile::tempdir().unwrap();
+            let (pool, task, run_) = started(&dir.path().join("space"));
+            let gate = asks(&pool, &run_.session);
+            let other = create(&pool, draft(&pool, "other")).unwrap();
+            let db = db(&dir);
+            db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let id = DEVICE.parse().unwrap();
+            let caller = StoreCaller::Device {
+                id,
+                member_id: "owner".into(),
+            };
+            let space = block_on(pool.space_id()).unwrap();
+            let all = [
+                "workspace.read",
+                "workspace.write",
+                "workspace.manage",
+                "gate.approve",
+            ]
+            .map(|permission| json!({ "permission": permission, "target": { "space": space } }));
+
+            let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+            let done = || {
+                (
+                    count("SELECT count(*) FROM runs"),
+                    count("SELECT count(*) FROM agent_queue_items"),
+                    count("SELECT count(*) FROM gates WHERE status='pending'"),
+                )
+            };
+            let before = done();
+            let tries = |says: ErrorCode| {
+                let said =
+                    [true, false].map(|yes| answer(&pool, &caller, gate, "k", yes).map(drop));
+                let start = block_on(pool.run_task(&caller, &request(other, "r", Some("codex"))));
+                let input = QueueInput {
+                    idempotency_key: "i".into(),
+                    session_id: run_.session.session_id,
+                    content: "go on".into(),
+                    pass_env: Vec::new(),
+                    origin: InputOrigin::Device(id),
+                    steer: false,
+                    turn: None,
+                    attended: false,
+                };
+                let input = block_on(pool.enqueue(&input)).map(drop);
+                let accept = WorkItemChange::Complete;
+                let write = (pool).acting(
+                    id,
+                    Permission::WorkspaceWrite,
+                    GrantTarget::Space(space),
+                    true,
+                );
+                let change =
+                    block_on(write.change_work_item(&caller, "c", task, &accept)).map(drop);
+                for tried in said.into_iter().chain([start.map(drop), input, change]) {
+                    assert_eq!(tried.unwrap_err().code, says);
+                }
+                assert_eq!(done(), before);
+            };
+            // Nobody knows this device.
+            tries(ErrorCode::ScopeForbidden);
+            db.execute(
+                "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+                 SELECT ?,id,'owner','d','cli','key','member',?,'local_approval','now' FROM hosts",
+                (DEVICE, json!(all).to_string()),
+            )
+            .unwrap();
+            // Every permission there is does not make somebody else the Owner.
+            for role in ["member", "admin", "observer"] {
+                db.execute("UPDATE paired_devices SET role=?", [role])
+                    .unwrap();
+                tries(ErrorCode::ScopeForbidden);
+            }
+            db.execute(
+                "UPDATE paired_devices SET role='owner',scopes_json=NULL",
+                [],
+            )
+            .unwrap();
+            tries(ErrorCode::ScopeForbidden);
+            db.execute(
+                "UPDATE paired_devices SET scopes_json=?,revoked_at='now'",
+                [json!(all).to_string()],
+            )
+            .unwrap();
+            tries(ErrorCode::DeviceRevoked);
+
+            // Who something is done for has no default: left out, nothing is stored.
+            for table in ["gates", "work_items", "timeline_events", "channel_bindings"] {
+                let column = db
+                    .query_row(
+                        "SELECT \"notnull\"=1 AND dflt_value IS NULL FROM pragma_table_info(?)
+                         WHERE name IN ('triggered_by_role','origin_role','acts_for_role')",
+                        [table],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .unwrap();
+                assert!(column, "{table}");
+            }
+            let left_out = db.execute(
+                "INSERT INTO gates(id,agent_id,kind,title,payload_json,created_at)
+                 SELECT 'gat_x',agent_id,kind,title,payload_json,created_at FROM gates",
+                [],
+            );
+            assert!(
+                left_out
+                    .unwrap_err()
+                    .to_string()
+                    .contains("triggered_by_role")
+            );
+
+            // The Owner's own device can do it.
+            db.execute("UPDATE paired_devices SET revoked_at=NULL", [])
+                .unwrap();
+            let done = answer(&pool, &caller, gate, "k", true).unwrap();
+            assert_eq!(done.status, "approved");
         }
 
         #[test]

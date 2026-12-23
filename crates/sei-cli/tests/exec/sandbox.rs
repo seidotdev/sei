@@ -295,6 +295,21 @@ fn sandbox_lets_a_device_of_one_project_have_something_run_and_nothing_else_does
 
     let (code, _, said) = send(open);
     assert!(code == 3 && said.contains("confined"), "{code} {said}");
+    // A worktree of Sei's own is no sandbox either.
+    let tree = ["workspace", "new", &project, "--checkout", "worktree"];
+    let tree = done(home, &tree);
+    let tree = tree["workspace"]["workspace_id"].as_str().unwrap();
+    let exec = [
+        "exec",
+        "--workspace",
+        tree,
+        "--harness",
+        "claude",
+        "fake:edit",
+    ];
+    let managed = done(home, &exec)["session"]["session_id"].clone();
+    let (code, _, said) = send(managed.as_str().unwrap());
+    assert!(code == 3 && said.contains("confined"), "{code} {said}");
     let (code, _, said) = send(&session);
     assert_eq!(code, 0, "{said}");
     wait_for("the prompt from there to run", || {

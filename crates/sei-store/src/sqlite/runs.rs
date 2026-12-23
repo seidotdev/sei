@@ -1,6 +1,7 @@
 //! Tasks, and the runs that carry them out one at a time in the Task's own Session.
 use super::{
-    Result, StoreError, StorePool, bots, branch, budget, dispatch, duties, effects, graph, handoff,
+    Result, StoreError, StorePool, bots, branch, budget, dispatch, duties, effects, feed, graph,
+    handoff,
     project::{NOW, new_id},
     seal, session, steps,
 };
@@ -94,8 +95,8 @@ fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &WorkItemDraft) -> Re
     // Only a Task that is no part of another takes a place.
     let stands = !goal && new.parent_id.is_none();
     tx.execute(
-        &format!("INSERT INTO work_items(id,kind,parent_id,goal_id,origin_role,owner_agent_id,project_id,title,objective_md,done_when_md,verifier_json,plan_status,created_at,updated_at)
-         VALUES(?,?,?,?,'owner',?,?,?,?,?,?,?,{NOW},{NOW})"),
+        &format!("INSERT INTO work_items(id,kind,parent_id,goal_id,origin_role,owner_agent_id,project_id,title,objective_md,done_when_md,verifier_json,plan_status,review,notify_on_done,created_at,updated_at)
+         VALUES(?,?,?,?,'owner',?,?,?,?,?,?,?,?,?,{NOW},{NOW})"),
         rusqlite::params![
             id.to_string(),
             if goal { "goal" } else { "task" },
@@ -108,6 +109,8 @@ fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &WorkItemDraft) -> Re
             new.done_when,
             new.verify.as_ref().map(Value::to_string),
             if stands { "draft" } else { "ready" },
+            !new.no_review,
+            new.notify,
         ],
     )?;
     let own = id.to_string();
@@ -208,7 +211,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
         graph::unmet("w.id"),
     );
     let cancelling = graph::cancelling("w.id");
-    let all: [(Check, &str, &'static str); 16] = [
+    let all: [(Check, &str, &'static str); 17] = [
         (
             Start,
             "w.kind<>'task'",
@@ -246,6 +249,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
             "an emergency stop is in force",
         ),
         (Act, bots::PAUSED.0, bots::PAUSED.1),
+        (Act, feed::HELD.0, feed::HELD.1),
         (Start, bots::UNBOUND.0, bots::UNBOUND.1),
         (Act, &not_ready, "the Task is not ready"),
         (
@@ -444,6 +448,8 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
         }
         let mut definition = task.definition.clone();
         definition["choice"] = json!(req.choice);
+        // Names only. Their approval is checked again for each turn.
+        definition["pass_env"] = req.request["pass_env"].clone();
         tx.execute(
             &format!("INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,dispatch_batch_id,budget_json,admitted_at)
              VALUES(?,?,?,?,?,?,?,?,?,(SELECT budget_json FROM work_items WHERE id=?2),{NOW})"),
@@ -570,6 +576,7 @@ pub(super) fn end(tx: &Transaction<'_>, run: &str, outcome: &str) -> Result<RunS
         (&agent, &task),
     )?;
     duties::ended(tx, run, outcome)?;
+    graph::settle(tx, &task)?;
     Ok(RunState {
         run_id: run.to_owned(),
         outcome: Some(outcome.to_owned()),

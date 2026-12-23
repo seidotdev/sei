@@ -4575,6 +4575,9 @@ mod budgets;
 #[path = "exec/estop.rs"]
 mod estop;
 
+#[path = "exec/feed.rs"]
+mod feed;
+
 #[path = "exec/proxy.rs"]
 mod proxy;
 

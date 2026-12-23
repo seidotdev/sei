@@ -44,7 +44,7 @@ pub(super) const UNBOUND: (&str, &str) = (
     "the Bot in charge of this Task no longer works in its project",
 );
 
-fn allows(db: &Connection, bot: &str, project: &str) -> Result<bool> {
+pub(super) fn allows(db: &Connection, bot: &str, project: &str) -> Result<bool> {
     Ok(db.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM agents b,projects p WHERE b.id=? AND p.id=? AND {IN_SCOPE})"
@@ -398,6 +398,18 @@ fn at_work(db: &Connection, bot: &str) -> Result<Vec<AgentId>> {
         .collect()
 }
 
+/// The Bot whose turn this is, while it takes it.
+pub(super) fn speaking(tx: &Transaction<'_>, turn: &str) -> Result<String> {
+    tx.query_row(
+        "SELECT a.id FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
+         WHERE p.id=? AND p.status='delivering' AND a.kind='bot' AND a.status='running' AND a.paused_at IS NULL",
+        [turn],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or(StoreError::Fenced)
+}
+
 fn propose(
     tx: &Transaction<'_>,
     turn: PhysicalSessionId,
@@ -405,15 +417,7 @@ fn propose(
     asked: &Proposal,
 ) -> Result<WorkItemId> {
     let turn = turn.to_string();
-    let bot: String = tx
-        .query_row(
-            "SELECT a.id FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
-             WHERE p.id=? AND p.status='delivering' AND a.kind='bot' AND a.status='running' AND a.paused_at IS NULL",
-            [&turn],
-            |r| r.get(0),
-        )
-        .optional()?
-        .ok_or(StoreError::Fenced)?;
+    let bot = speaking(tx, &turn)?;
     // Somebody who stopped everything did not ask for more.
     estop::refuse_new(tx, None)?;
     let long = |text: &Option<String>| text.as_ref().is_some_and(|text| text.len() > TEXT);

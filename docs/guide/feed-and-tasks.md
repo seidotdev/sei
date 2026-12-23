@@ -1,6 +1,6 @@
 # Feed & Tasks
 
-> Merge approvals are a planned feature.
+> The Feed in the apps, merge approvals and presence modes are planned. In the CLI, [`sei feed`](../cli/commands.md#what-waits-for-you) shows and answers what waits for you now.
 
 Sei's workspace is organized around two primary hubs in the left sidebar: **Feed** (what agents need from you right now) and **Tasks** (everything planned, running, scheduled, or completed).
 

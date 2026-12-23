@@ -56,6 +56,15 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
         },
     ];
     if delegates {
+        let side = schema(
+            json!({
+                "goal": text("The Goal's ID"),
+                "tasks": json!({ "type": "array", "items": { "type": "string" },
+                    "description": "The IDs of its Tasks that would act on this" }),
+                "demand": text("What this Goal asks for that the other rules out"),
+            }),
+            &["goal", "tasks", "demand"],
+        );
         tools.extend([
             Tool {
                 name: "sei_board",
@@ -78,6 +87,16 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                         "done_when": text("How to tell that it is done"),
                     }),
                     &["project", "title", "objective"],
+                ),
+            },
+            Tool {
+                name: "sei_report_conflict",
+                description: "Two Goals ask for things that contradict each other, so that Tasks \
+                    of one would undo or prevent what the other wants. The user is asked which \
+                    one counts. Only the Tasks you name wait for the answer.",
+                schema: schema(
+                    json!({ "first": side.clone(), "second": side }),
+                    &["first", "second"],
                 ),
             },
         ]);

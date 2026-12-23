@@ -75,6 +75,8 @@ pub(super) async fn create(
         draft: params["draft"].as_bool().unwrap_or(false),
         from_task: item(params, "from_task_id")?,
         budget: budget(params)?,
+        no_review: params["no_review"] == true,
+        notify: params["notify"] == true,
     };
     let id = (shared.store.create_work_item(&StoreCaller::Host, &draft)).await?;
     Ok(json!({ "work_item_id": id }))
@@ -113,16 +115,32 @@ pub(super) async fn change(
     let suggested = matches!(change, WorkItemChange::Approve)
         && (store.work_items(Some(id)).await?.first()).is_some_and(|t| t.proposed);
     let stuck = (store.change_work_item(&StoreCaller::Host, &key, id, &change)).await?;
-    let mut running = Vec::new();
-    if let WorkItemChange::Cancel = change {
-        running = cancel::tree(store, id, cancel::LIMIT, |session| {
-            // Accepted a moment ago, it is not live yet and is told the next time.
-            if let Some(turn) = shared.live.lock().unwrap().get(&session) {
-                let _ = turn.cancel.send(true);
-            }
-        })
-        .await?;
-    }
+    changed(shared, id, &change, suggested, stuck).await
+}
+
+/// Stop what still runs of a Task that is being cancelled. Returns the turns not seen to end.
+async fn stop(shared: &Shared, id: WorkItemId) -> Result<Vec<Value>, SeiError> {
+    cancel::tree(&shared.store, id, cancel::LIMIT, |session| {
+        // Accepted a moment ago, it is not live yet and is told the next time.
+        if let Some(turn) = shared.live.lock().unwrap().get(&session) {
+            let _ = turn.cancel.send(true);
+        }
+    })
+    .await
+}
+
+/// What follows from a decision that is stored: `suggested` work starts, other work stops.
+pub(super) async fn changed(
+    shared: &Arc<Shared>,
+    id: WorkItemId,
+    change: &WorkItemChange,
+    suggested: bool,
+    stuck: Vec<sei_types::store::MutualWait>,
+) -> Result<Value, SeiError> {
+    let running = match change {
+        WorkItemChange::Cancel => stop(shared, id).await?,
+        _ => Vec::new(),
+    };
     shared.update(|life| life.resting = true);
     shared.alarm.notify_one();
     let mut done = json!({ "work_item_id": id, "stuck": stuck });
@@ -159,12 +177,29 @@ pub(super) async fn accept_retry(
         let run = task.runs.swap_remove(run);
         let (verify, choice) = (&run.definition["verify"], &run.definition["choice"]);
         task.verify = Some(verify.clone()).filter(|verify| !verify.is_null());
+        let names = match &params["pass_env"] {
+            Value::Null => &run.definition["pass_env"],
+            names => names,
+        };
         let asked = json!({ "harness": choice["provider"], "model": choice["model"],
-            "pass_env": params["pass_env"], "background": params["background"],
+            "pass_env": names, "background": params["background"],
             "interactive": params["interactive"] });
         return accept(shared, &asked, key, task, Some(run.run_id)).await;
     }
     Err(invalid("there is no such run"))
+}
+
+/// Try a run again as the answer to its card, without a client that waits for it.
+pub(super) async fn retry(
+    shared: &Arc<Shared>,
+    run: Value,
+    key: String,
+) -> Result<Value, SeiError> {
+    bots::serving(shared)?;
+    let asked = json!({ "run_id": run, "background": true });
+    let (result, launch) = accept_retry(shared, &asked, Some(key)).await?;
+    bots::go(shared, launch);
+    Ok(result)
 }
 
 /// Accept one run of a Task, in the Session that every run of it uses.
@@ -343,15 +378,17 @@ fn gate_id(params: &Value) -> Result<sei_types::id::GateId, SeiError> {
 }
 
 pub(super) async fn answer(
-    shared: &Shared,
+    shared: &View,
     params: &Value,
     key: Option<String>,
 ) -> Result<Value, SeiError> {
     let gate_id = gate_id(params)?;
-    let approve = match params["answer"].as_str() {
-        Some("approve") => true,
-        Some("deny") => false,
-        _ => return Err(invalid("answer is approve or deny")),
+    let (approve, choice) = match params["answer"].as_str() {
+        Some("approve") => (true, None),
+        Some("deny") => (false, None),
+        // Between two Goals. The store knows whether the gate asks that.
+        Some(goal) => (true, Some(goal.to_owned())),
+        None => return Err(invalid("answer is approve or deny")),
     };
     let mut answer = GateAnswer {
         // Without a key a second answer still finds the gate closed.
@@ -359,6 +396,7 @@ pub(super) async fn answer(
         gate_id,
         approve,
         note: None,
+        choice,
     };
     if let Some(note) = params["note"].as_str() {
         // Stored, and given to the model, as a prompt is: without the secrets known here.
@@ -366,22 +404,39 @@ pub(super) async fn answer(
         let session = found.first().and_then(|gate| gate.session_id);
         let session = session.ok_or_else(|| invalid("there is no such gate"))?;
         let summary = resolve(&shared.store, &session.to_string()).await?;
-        let project = (summary.project_id).ok_or_else(|| invalid("the project is gone"))?;
-        let (_, redactor) = approved_env(shared, project, &json!({})).await?;
+        let (_, redactor) = approved_env(shared, summary.project_id, &json!({})).await?;
         answer.note = Some(clean_prompt(note, &redactor)).filter(|note| !note.is_empty());
     }
-    let done = shared
-        .store
-        .resolve_gate(&StoreCaller::Host, &answer)
-        .await?;
-    if approve {
-        // Before this request is counted out, or nothing would keep the daemon up.
-        shared.update(|life| life.resting = true);
-        shared.alarm.notify_one();
-    } else {
-        shared.queues.send_replace(());
+    let caller = match shared.caller {
+        Caller::Local(_) => StoreCaller::Host,
+        Caller::Device(id) => {
+            use sei_store::DeviceStore;
+            let devices = shared.shared.store.devices().await?;
+            let device = devices.into_iter().find(|device| device.id == id);
+            let device = device
+                .ok_or_else(|| error(ErrorCode::ScopeForbidden, "this device is not known here"))?;
+            StoreCaller::Device {
+                id,
+                member_id: device.member_id,
+            }
+        }
+    };
+    // It checks by itself, in the same transaction, what a device may answer.
+    let done = shared.shared.store.resolve_gate(&caller, &answer).await?;
+    // Before this request is counted out, or nothing would keep the daemon up.
+    shared.update(|life| life.resting = true);
+    shared.alarm.notify_one();
+    // Guidance or an input may have waited behind it.
+    shared.queues.send_replace(());
+    let mut told = json!(done);
+    let mut running = Vec::new();
+    for task in done.cancelled {
+        running.extend(stop(shared, task).await?);
     }
-    Ok(json!(done))
+    if !running.is_empty() {
+        told["unconfirmed"] = json!(running);
+    }
+    Ok(told)
 }
 
 /// Go on when a limit of the account is over, `at` that many seconds since 1970.

@@ -284,7 +284,7 @@ fn take_steer(
                  JOIN space_state s ON s.singleton=1 AND s.estop_at IS NULL AND s.transfer_state='normal'
                  WHERE q.agent_id=?1 AND q.status='pending' AND q.urgency='steer' AND q.content IS NOT NULL
                    AND q.target_task_id IS (SELECT id FROM work_items WHERE active_agent_id=?1)
-                   AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.status='pending'
+                   AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.status='pending' AND g.payload_json->'$.conflict' IS NULL
                      AND (g.agent_id=q.agent_id OR g.work_item_id=q.target_task_id))
                    AND NOT EXISTS (SELECT 1 FROM rpc_idempotency_receipts WHERE kind='purge_outbox' AND state='pending')
                  ORDER BY q.position,q.id LIMIT 1",

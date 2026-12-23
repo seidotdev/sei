@@ -1,11 +1,11 @@
 //! What a Bot sees and may ask for during its turn, and which projects a text names. The model
 //! only suggests: what comes of a suggestion is decided after the turn, without it.
 use crate::daemon::error;
-use sei_store::{BotStore, ProjectStore, TaskStore, sqlite::StorePool};
+use sei_store::{BotStore, FeedStore, ProjectStore, TaskStore, sqlite::StorePool};
 use sei_types::{
     error::{ErrorCode, SeiError},
     id::ProjectId,
-    store::{BotView, DelegatedSession, Proposal, RegisteredProject},
+    store::{BotView, ConflictSide, DelegatedSession, Proposal, RegisteredProject},
 };
 use sei_worker::stream::Redactor;
 use serde_json::{Value, json};
@@ -39,6 +39,7 @@ pub async fn answer(
     match tool {
         Some("sei_board") => board(store, &bot, &projects).await,
         Some("sei_propose_task") => propose(store, session, redactor, &projects, asked).await,
+        Some("sei_report_conflict") => conflict(store, session, redactor, asked).await,
         _ => Err(invalid("no such tool")),
     }
 }
@@ -54,7 +55,7 @@ async fn board(store: &StorePool, bot: &BotView, projects: &[Project]) -> Result
             text.truncate(text.floor_char_boundary(REPORT));
             text
         });
-        json!({ "id": task.id, "title": task.title, "project": task.project_id,
+        json!({ "id": task.id, "title": task.title, "project": task.project_id, "goal": task.goal_id,
             "state": task.lifecycle, "plan": task.plan_status, "waits_for": task.held_back,
             "last_run": last.map(|run| json!({ "running": run.outcome.is_none(),
                 "outcome": run.outcome, "ended_at": run.ended_at })),
@@ -103,6 +104,37 @@ async fn propose(
     let id = store.propose(turn, &key, &proposal).await?;
     Ok(json!({ "work_item_id": id, "state": "suggested",
         "note": "Nothing has started. Sei decides after this turn, or the user does." }))
+}
+
+/// Two Goals want what does not go together. The user decides which one counts.
+async fn conflict(
+    store: &StorePool,
+    session: &DelegatedSession,
+    redactor: &Arc<Redactor>,
+    asked: &Value,
+) -> Result<Value, SeiError> {
+    let side = |name: &str| {
+        let side = &asked[name];
+        let id = |id: &Value| id.as_str().and_then(|id| id.parse().ok());
+        let tasks = side["tasks"].as_array().into_iter().flatten().map(id);
+        let demand = redactor.all(side["demand"].as_str().unwrap_or_default());
+        Some(ConflictSide {
+            goal_id: id(&side["goal"])?,
+            tasks: tasks.collect::<Option<_>>()?,
+            demand: demand.text,
+        })
+    };
+    let ids = || invalid("name each Goal and its Tasks by their IDs; `sei_board` lists them");
+    let sides = [
+        side("first").ok_or_else(ids)?,
+        side("second").ok_or_else(ids)?,
+    ];
+    let same = serde_json::to_vec(&sides).map_err(|e| invalid(&e.to_string()))?;
+    let key = data_encoding::HEXLOWER.encode(&Sha256::digest(same));
+    let turn = session.physical_session_id;
+    let id = store.report_conflict(turn, &key, &sides).await?;
+    Ok(json!({ "gate_id": id, "state": "asked",
+        "note": "The Tasks you named wait until the user decides. All other work goes on." }))
 }
 
 /// The projects with exactly this ID, name or address.

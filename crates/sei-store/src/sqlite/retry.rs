@@ -175,7 +175,7 @@ pub(super) fn record(
         AND e.kind='message.user' AND e.actor_kind='user' AND e.codec=0 AND e.schema_version=1
         AND e.channel=q.channel AND e.subagent_key IS NULL AND e.segment_id=?
         AND e.seq>max(a.context_reset_seq,coalesce(owner.context_reset_seq,0),coalesce(task.context_reset_seq,0))
-        AND NOT EXISTS(SELECT 1 FROM gates g WHERE g.status='pending' AND (g.agent_id=q.agent_id OR g.work_item_id=q.target_task_id))
+        AND NOT EXISTS(SELECT 1 FROM gates g WHERE g.status='pending' AND g.payload_json->'$.conflict' IS NULL AND (g.agent_id=q.agent_id OR g.work_item_id=q.target_task_id))
         AND NOT EXISTS(SELECT 1 FROM rpc_idempotency_receipts WHERE kind='purge_outbox' AND state='pending')",
         params![binding,closed.space.to_string(),i64::try_from(target.space_generation.get()).map_err(|_|StoreError::Conflict)?,
         target.physical_session_id.to_string(),closed.provider,agent,target.queue_item_id.to_string(),input.to_string(),

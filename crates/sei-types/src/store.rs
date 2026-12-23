@@ -1582,6 +1582,12 @@ pub struct WorkItemDraft {
     pub from_task: Option<crate::id::WorkItemId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<crate::policy::Budget>,
+    /// Nobody has to accept what it delivers: a run that passed closes it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_review: bool,
+    /// Remind the person once when it is completed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub notify: bool,
 }
 
 /// What somebody decides about a Task or a Goal that exists.
@@ -1592,6 +1598,8 @@ pub enum WorkItemChange {
     Approve,
     /// What it delivered is accepted.
     Complete,
+    /// The person knows that it is completed.
+    Seen,
     Cancel,
     Update {
         depends_on: Vec<crate::id::WorkItemId>,
@@ -1764,6 +1772,85 @@ pub struct GateAnswer {
     pub approve: bool,
     /// Given to the model with an approval, kept with a refusal.
     pub note: Option<String>,
+    /// For two Goals that contradict each other: the ID of the one that counts, or `both`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
+}
+
+/// One of two Goals that want what does not go together.
+#[derive(Clone, Debug, Serialize)]
+pub struct ConflictSide {
+    pub goal_id: crate::id::WorkItemId,
+    /// Its Tasks that would act on this. Only they wait for the answer.
+    pub tasks: Vec<crate::id::WorkItemId>,
+    pub demand: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CardOption {
+    pub id: String,
+    pub label: String,
+    /// Why this cannot be chosen now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// Something that waits for a person, or that one wanted to hear about.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FeedCard {
+    pub card_id: String,
+    /// `gate`, `review`, `failed`, `queue`, `background`, `proposal` or `done`.
+    pub kind: String,
+    /// An answer names the one it was given to.
+    pub version: String,
+    /// Work stands still until somebody answers.
+    pub needs_you: bool,
+    pub title: String,
+    pub project_id: Option<String>,
+    pub work_item_id: Option<String>,
+    pub session_id: Option<String>,
+    /// The Bot in charge now, which goes on with the answer.
+    pub lead: Option<String>,
+    pub options: Vec<CardOption>,
+    pub details: Value,
+    /// How many Tasks wait for it.
+    pub blocks: i64,
+    pub created_at: String,
+}
+
+impl FeedCard {
+    /// What a device needs access to for this card. `None` is the whole Space.
+    pub fn target(&self) -> Option<crate::schema::GrantTarget> {
+        use crate::schema::GrantTarget::{Agent, Project};
+        let about_session = matches!(self.kind.as_str(), "gate" | "queue" | "background");
+        match (&self.session_id, &self.project_id) {
+            (Some(session), _) if about_session => session.parse().ok().map(Agent),
+            (_, Some(project)) => project.parse().ok().map(Project),
+            _ => None,
+        }
+    }
+}
+
+pub trait FeedStore {
+    /// All cards there are now, or those that the device may see, the most pressing one first.
+    async fn cards(&self, device: Option<crate::id::DeviceId>) -> StoreResult<Vec<FeedCard>>;
+    /// Decide about the Task of a card, unless what the card asks has changed since `seen`,
+    /// which is its version or the start of it. The key belongs to the device, if one asks.
+    async fn answer_task(
+        &self,
+        device: Option<crate::id::DeviceId>,
+        key: &str,
+        id: crate::id::WorkItemId,
+        change: &WorkItemChange,
+        seen: &str,
+    ) -> StoreResult<Vec<MutualWait>>;
+    /// Ask which of two Goals counts, for the Bot that takes this turn.
+    async fn report_conflict(
+        &self,
+        turn: PhysicalSessionId,
+        key: &str,
+        sides: &[ConflictSide; 2],
+    ) -> StoreResult<crate::id::GateId>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1772,6 +1859,9 @@ pub struct GateAnswered {
     pub status: String,
     pub session_id: AgentId,
     pub run: Option<RunState>,
+    /// Tasks that are to be stopped now, because the other Goal counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cancelled: Vec<crate::id::WorkItemId>,
 }
 
 /// Where a run is after one of its steps ended.

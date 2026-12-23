@@ -289,11 +289,22 @@ pub(super) fn readable(
     device: sei_types::id::DeviceId,
     agents: Vec<AgentId>,
 ) -> Result<Vec<AgentId>> {
+    may_read(db, device, agents, |agent| Some(GrantTarget::Agent(*agent)))
+}
+
+/// Those of `all` that the device may read now. Without a target, one is about the whole Space.
+pub(super) fn may_read<T>(
+    db: &Connection,
+    device: sei_types::id::DeviceId,
+    all: Vec<T>,
+    target: impl Fn(&T) -> Option<GrantTarget>,
+) -> Result<Vec<T>> {
     let (auth, _) = authority_of(db, device)?;
     let mut found = Vec::new();
-    for agent in agents {
-        match auth.require(Permission::WorkspaceRead, GrantTarget::Agent(agent)) {
-            Ok(()) => found.push(agent),
+    for one in all {
+        let target = target(&one).unwrap_or(GrantTarget::Space(auth.space));
+        match auth.require(Permission::WorkspaceRead, target) {
+            Ok(()) => found.push(one),
             Err(StoreError::Forbidden) => {}
             Err(e) => return Err(e),
         }

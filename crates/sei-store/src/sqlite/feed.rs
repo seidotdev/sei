@@ -1,0 +1,468 @@
+//! What waits for a person. A card is read from what is there and never stored, so it can neither
+//! outlive what it stands for nor miss it.
+use super::{
+    Result, StoreError, StorePool, authorization, bots, dispatch, estop, gates, graph,
+    project::{NOW, new_id},
+    session::{self, OBSERVED},
+};
+use rusqlite::{Connection, OptionalExtension, Transaction};
+use sei_types::{
+    id::{DeviceId, GateId, PhysicalSessionId, WorkItemId},
+    sanitize::canonical_content_sha256,
+    store::{
+        CardOption, ConflictSide, FeedCard, FeedStore, MutualWait, StoreResult, WorkItemChange,
+    },
+};
+use serde_json::{Value, json};
+
+const REPORT: &str = "feed.report_conflict";
+/// What still runs this long after its turn is no longer expected to end by itself.
+const BACKGROUND_HOURS: i64 = 1;
+/// A question names what it holds up, one by one.
+const TASKS: usize = 20;
+const DEMAND: usize = 2000;
+
+fn option(id: &str, label: &str, refused: Option<&str>) -> CardOption {
+    CardOption {
+        id: id.into(),
+        label: label.into(),
+        refused: refused.map(str::to_owned),
+    }
+}
+
+/// Fills in the version: a change of what is asked makes an earlier answer worthless. Who is in
+/// charge is not a part of it, because the answer goes to whoever that is by then.
+fn versioned(mut card: FeedCard) -> Result<FeedCard> {
+    let asked = json!([card.card_id, card.kind, card.title, card.details]);
+    card.version = canonical_content_sha256(&asked)?;
+    Ok(card)
+}
+
+fn questions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
+    type Row = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+    );
+    let rows: Vec<Row> = db
+        .prepare(
+            "SELECT q.id,q.title,q.work_item_id,q.agent_id,
+               coalesce(w.owner_agent_id,CASE a.kind WHEN 'bot' THEN a.id END),q.payload_json,q.created_at,
+               coalesce(w.project_id,k.project_id)
+             FROM gates q LEFT JOIN work_items w ON w.id=q.work_item_id LEFT JOIN agents a ON a.id=q.agent_id
+             LEFT JOIN workspaces k ON k.id=a.workspace_id WHERE q.status='pending'",
+        )?
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, title, task, agent, lead, payload, created_at, project_id) in rows {
+        let mut asked: Value = serde_json::from_str(&payload)?;
+        let conflict = asked["conflict"].take();
+        let (options, details, blocks) = if conflict.is_object() {
+            let mut options: Vec<_> = (conflict["sides"].as_array().into_iter().flatten())
+                .map(|side| {
+                    let goal = side["goal_id"].as_str().unwrap_or_default();
+                    let title = side["title"].as_str().unwrap_or_default();
+                    option(
+                        goal,
+                        &format!("Keep “{title}”, cancel the other Tasks"),
+                        None,
+                    )
+                })
+                .collect();
+            options.push(option("both", "They fit together: go on with both", None));
+            let holds = conflict["holds"].as_array().map_or(0, Vec::len);
+            (options, conflict, holds as i64)
+        } else {
+            let place = match &agent {
+                Some(agent) => gates::place(db, agent)?,
+                None => None,
+            };
+            let details = json!({ "requests": asked["requests"], "run_id": asked["run_id"],
+                "duty_id": asked["duty_id"], "target_env": place });
+            let options = vec![
+                option("approve", "Approve once", None),
+                option("deny", "Deny", None),
+            ];
+            (options, details, waiting_for(db, task.as_deref())?)
+        };
+        cards.push(versioned(FeedCard {
+            card_id: id,
+            kind: "gate".into(),
+            version: String::new(),
+            needs_you: true,
+            title,
+            project_id,
+            work_item_id: task,
+            session_id: agent,
+            lead,
+            options,
+            details,
+            blocks,
+            created_at,
+        })?);
+    }
+    Ok(())
+}
+
+/// How many open Tasks wait for this one.
+fn waiting_for(db: &Connection, task: Option<&str>) -> Result<i64> {
+    Ok(db
+        .prepare_cached(
+            "SELECT count(*) FROM work_item_edges e JOIN work_items d ON d.id=e.task_id
+             WHERE e.depends_on_id=? AND d.lifecycle='open'",
+        )?
+        .query_row([task], |r| r.get(0))?)
+}
+
+fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
+    struct Row {
+        id: String,
+        title: String,
+        project: Option<String>,
+        lead: Option<String>,
+        session: Option<String>,
+        updated_at: String,
+        lifecycle: String,
+        plan: String,
+        objective: Option<String>,
+        done_when: Option<String>,
+        run: Option<String>,
+        outcome: Option<String>,
+        reason: Option<String>,
+        split: bool,
+    }
+    // A Task that somebody took over, or that waits for an answer, asks for nothing else.
+    let rows: Vec<Row> = db
+        .prepare(&format!(
+            "SELECT w.id,w.title,w.project_id,w.owner_agent_id,w.bound_agent_id,w.updated_at,w.lifecycle,w.plan_status,
+               w.objective_md,w.done_when_md,r.id,r.outcome,
+               (SELECT s.result_json->>'$.reason' FROM run_steps s WHERE s.run_id=r.id ORDER BY s.rowid DESC LIMIT 1),
+               EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id) AS split
+             FROM work_items w LEFT JOIN runs r ON r.id=
+               (SELECT id FROM runs l WHERE l.task_id=w.id ORDER BY l.admitted_at DESC,l.id DESC LIMIT 1)
+             WHERE w.kind='task' AND w.execution_mode<>'wake_bot' AND (
+               (w.lifecycle='completed' AND w.notify_on_done=1)
+               OR (w.lifecycle='open' AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND (
+                 (w.plan_status='draft' AND w.proposed_in IS NOT NULL)
+                 OR (w.plan_status='ready'
+                   AND NOT EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.work_item_id=w.id)
+                   AND NOT {held}
+                   AND CASE WHEN EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)
+                     THEN NOT EXISTS(SELECT 1 FROM work_items w2 WHERE w2.parent_id=w.id AND {undone})
+                     ELSE coalesce(r.outcome,'') IN ('completed','failed','faulted') END))))",
+            held = HELD.0,
+            undone = graph::UNDONE.replace("w.", "w2."),
+        ))?
+        .query_map([], |r| {
+            Ok(Row {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                project: r.get(2)?,
+                lead: r.get(3)?,
+                session: r.get(4)?,
+                updated_at: r.get(5)?,
+                lifecycle: r.get(6)?,
+                plan: r.get(7)?,
+                objective: r.get(8)?,
+                done_when: r.get(9)?,
+                run: r.get(10)?,
+                outcome: r.get(11)?,
+                reason: r.get(12)?,
+                split: r.get(13)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for row in rows {
+        let cancel = option("cancel", "Cancel the Task", None);
+        let accept = |db| {
+            let why = graph::undeliverable(db, &row.id)?;
+            Ok::<_, StoreError>(option("accept", "Accept what it delivered", why))
+        };
+        let (kind, needs_you, options) = if row.lifecycle == "completed" {
+            ("done", false, vec![option("seen", "Seen", None)])
+        } else if row.plan == "draft" {
+            let start = option("approve", "Approve and start", None);
+            (
+                "proposal",
+                false,
+                vec![start, option("reject", "Reject", None)],
+            )
+        } else if row.split || row.outcome.as_deref() == Some("completed") {
+            ("review", true, vec![accept(db)?, cancel])
+        } else {
+            let retry = option("retry", "Try the same again", None);
+            ("failed", true, vec![retry, cancel])
+        };
+        let blocks = waiting_for(db, Some(&row.id))?;
+        cards.push(versioned(FeedCard {
+            card_id: row.id.clone(),
+            kind: kind.into(),
+            version: String::new(),
+            needs_you,
+            title: row.title,
+            project_id: row.project,
+            work_item_id: Some(row.id),
+            session_id: row.session,
+            lead: row.lead,
+            options,
+            details: json!({ "objective": row.objective, "done_when": row.done_when,
+                "run_id": row.run, "outcome": row.outcome, "reason": row.reason }),
+            blocks,
+            created_at: row.updated_at,
+        })?);
+    }
+    Ok(())
+}
+
+fn sessions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
+    type Row = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+    );
+    let read = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Row> {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        ))
+    };
+    const OF: &str = "coalesce(a.title,a.id),k.project_id,CASE a.kind WHEN 'bot' THEN a.id ELSE a.parent_agent_id END";
+    let paused: Vec<Row> = db
+        .prepare(&format!(
+            "SELECT a.id,{OF},min(q.created_at),json_object('inputs',json_group_array(q.id ORDER BY q.position))
+             FROM agent_queue_items q JOIN agents a ON a.id=q.agent_id LEFT JOIN workspaces k ON k.id=a.workspace_id
+             WHERE q.status='paused' AND a.deleted_at IS NULL GROUP BY a.id"
+        ))?
+        .query_map([], read)?
+        .collect::<rusqlite::Result<_>>()?;
+    let endless: Vec<Row> = db
+        .prepare(&format!(
+            "SELECT a.id,{OF},min(e.occurred_at),json_object('tool_calls',json_group_array({OBSERVED}->>'$.tool_call_id'))
+             FROM agents a JOIN timeline_events e ON e.physical_session_id=a.active_physical_session_id
+             LEFT JOIN workspaces k ON k.id=a.workspace_id
+             WHERE a.deleted_at IS NULL AND e.kind='execution.observed' AND e.codec=0
+               AND {OBSERVED}->>'$.scope'='tool' AND {OBSERVED}->>'$.phase'='progress'
+               AND julianday(e.occurred_at)<julianday('now','-{BACKGROUND_HOURS} hours')
+               AND NOT EXISTS(SELECT 1 FROM timeline_events l WHERE l.physical_session_id=e.physical_session_id
+                 AND l.kind='execution.observed' AND l.codec=0 AND l.seq>e.seq AND {later}->>'$.scope'='tool'
+                 AND {later}->>'$.phase'<>'progress' AND {later}->>'$.tool_call_id'={OBSERVED}->>'$.tool_call_id')
+             GROUP BY a.id",
+            later = OBSERVED.replace("e.", "l."),
+        ))?
+        .query_map([], read)?
+        .collect::<rusqlite::Result<_>>()?;
+    let both = (paused.into_iter().map(|row| (row, true)))
+        .chain(endless.into_iter().map(|row| (row, false)));
+    for ((id, title, project_id, lead, created_at, details), queue) in both {
+        let (kind, options) = if queue {
+            let unseen = dispatch::has_unconfirmed(db, &id)?.then_some(
+                "nobody saw how the last input ended; check it with `sei session queue list`",
+            );
+            ("queue", vec![option("resume", "Send what waits", unseen)])
+        } else {
+            ("background", vec![option("stop", "Stop it", None)])
+        };
+        cards.push(versioned(FeedCard {
+            // A Session can have both.
+            card_id: if queue {
+                id.clone()
+            } else {
+                format!("{id}:background")
+            },
+            kind: kind.into(),
+            version: String::new(),
+            needs_you: true,
+            title,
+            project_id,
+            work_item_id: None,
+            session_id: Some(id),
+            lead,
+            options,
+            details: serde_json::from_str(&details)?,
+            blocks: 0,
+            created_at,
+        })?);
+    }
+    Ok(())
+}
+
+/// What a person has to decide comes first, and of that what holds up the most.
+fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
+    let mut all = Vec::new();
+    questions(db, &mut all)?;
+    tasks(db, &mut all)?;
+    sessions(db, &mut all)?;
+    all.sort_by(|a, b| {
+        let first = |c: &FeedCard| (!c.needs_you, -c.blocks);
+        (first(a), &a.created_at, &a.card_id).cmp(&(first(b), &b.created_at, &b.card_id))
+    });
+    Ok(all)
+}
+
+/// Refuse an answer to a card that is gone, or that asks something else by now.
+pub(super) fn unchanged(db: &Connection, id: &str, seen: &str) -> Result<()> {
+    let card = cards(db)?.into_iter().find(|card| card.card_id == id);
+    let card = card.ok_or_else(|| StoreError::GateClosed("closed".into()))?;
+    match !seen.is_empty() && card.version.starts_with(seen) {
+        true => Ok(()),
+        false => Err(StoreError::CannotRun(
+            "this has changed since you looked at it; look at the card again",
+        )),
+    }
+}
+
+/// A question about two Goals keeps the Tasks it names from acting, and nothing else.
+pub(super) const HELD: (&str, &str) = (
+    "EXISTS(SELECT 1 FROM gates q,json_each(q.payload_json,'$.conflict.holds') h WHERE q.status='pending' AND h.value=w.id)",
+    "it may contradict another Goal, and nobody decided yet; see `sei feed list`",
+);
+
+/// A Bot noticed that two Goals want what does not go together. Which one counts is not its call.
+fn report(
+    tx: &Transaction<'_>,
+    turn: PhysicalSessionId,
+    key: &str,
+    sides: &[ConflictSide; 2],
+) -> Result<GateId> {
+    let turn = turn.to_string();
+    let bot = bots::speaking(tx, &turn)?;
+    estop::refuse_new(tx, None)?;
+    let key = format!("{turn}:{key}");
+    let digest = canonical_content_sha256(&serde_json::to_value(sides)?)?;
+    if let Some(json) = session::prior_receipt(tx, &bot, &key, REPORT, &digest)? {
+        return Ok(serde_json::from_str(&json)?);
+    }
+    if sides[0].goal_id == sides[1].goal_id {
+        return Err(StoreError::CannotRun("name two different Goals"));
+    }
+    let mut sides: Vec<Value> = (sides.iter())
+        .map(|side| {
+            let demand = side.demand.trim();
+            if demand.is_empty()
+                || demand.len() > DEMAND
+                || side.tasks.is_empty()
+                || side.tasks.len() > TASKS
+            {
+                return Err(StoreError::InvalidEvent);
+            }
+            let goal = side.goal_id.to_string();
+            graph::open_goal(tx, &goal)?;
+            let title: String =
+                tx.query_row("SELECT title FROM work_items WHERE id=?", [&goal], |r| {
+                    r.get(0)
+                })?;
+            let mut tasks: Vec<String> = side.tasks.iter().map(ToString::to_string).collect();
+            tasks.sort();
+            tasks.dedup();
+            for task in &tasks {
+                let project: Option<String> = tx
+                    .query_row(
+                        "SELECT project_id FROM work_items WHERE id=? AND goal_id=? AND kind='task'
+                           AND lifecycle='open' AND plan_status='ready' AND cancel_at IS NULL",
+                        [task, &goal],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let seen = project
+                    .map(|project| bots::allows(tx, &bot, &project))
+                    .transpose()?;
+                if seen != Some(true) {
+                    return Err(StoreError::CannotRun(
+                        "name open Tasks of each Goal, in projects this Bot works in",
+                    ));
+                }
+            }
+            Ok(json!({ "goal_id": goal, "title": title, "demand": demand, "tasks": tasks }))
+        })
+        .collect::<Result<_>>()?;
+    sides.sort_by(|a, b| a["goal_id"].as_str().cmp(&b["goal_id"].as_str()));
+    let pair = json!([sides[0]["goal_id"], sides[1]["goal_id"]]);
+    let holds: Vec<Value> = (sides.iter())
+        .flat_map(|side| side["tasks"].as_array().cloned().unwrap_or_default())
+        .collect();
+    let of = canonical_content_sha256(&json!([pair, holds]))?;
+    let before: Option<(String, bool)> = tx
+        .query_row(
+            "SELECT id,status='pending' FROM gates WHERE (status='pending' AND payload_json->'$.conflict.pair'=json(?1))
+               OR (status='approved' AND payload_json->>'$.conflict.of'=?2) ORDER BY status='pending' DESC LIMIT 1",
+            (pair.to_string(), &of),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let id: GateId = match before {
+        // One question for each pair of Goals is enough.
+        Some((id, true)) => id.parse().map_err(|_| StoreError::Reconcile)?,
+        Some((_, false)) => {
+            return Err(StoreError::CannotRun(
+                "somebody decided about exactly this before",
+            ));
+        }
+        None => {
+            let id: GateId = new_id("gat_");
+            let conflict = json!({ "pair": pair, "of": of, "sides": sides, "holds": holds });
+            tx.execute(
+                &format!("INSERT INTO gates(id,agent_id,kind,triggered_by_role,title,payload_json,created_at)
+                 VALUES(?,?,'question','owner','Two Goals contradict each other',?,{NOW})"),
+                (id.to_string(), &bot, json!({ "conflict": conflict }).to_string()),
+            )?;
+            id
+        }
+    };
+    session::receipt(tx, &bot, &key, REPORT, &digest, &id)?;
+    Ok(id)
+}
+
+impl FeedStore for StorePool {
+    async fn cards(&self, device: Option<DeviceId>) -> StoreResult<Vec<FeedCard>> {
+        let pool = self.clone();
+        let read = move |db: &Connection| {
+            let all = cards(db)?;
+            match device {
+                Some(device) => authorization::may_read(db, device, all, FeedCard::target),
+                None => Ok(all),
+            }
+        };
+        blocking::unblock(move || pool.read(read))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn answer_task(
+        &self,
+        device: Option<DeviceId>,
+        key: &str,
+        id: WorkItemId,
+        change: &WorkItemChange,
+        seen: &str,
+    ) -> StoreResult<Vec<MutualWait>> {
+        let (key, change, seen) = (key.to_owned(), change.clone(), seen.to_owned());
+        let by = device.map_or("host".to_owned(), |device| device.to_string());
+        self.queued(move |tx| graph::change(tx, &by, &key, id, &change, Some(&seen)))
+            .await
+    }
+
+    async fn report_conflict(
+        &self,
+        turn: PhysicalSessionId,
+        key: &str,
+        sides: &[ConflictSide; 2],
+    ) -> StoreResult<GateId> {
+        let (key, sides) = (key.to_owned(), sides.clone());
+        self.queued(move |tx| report(tx, turn, &key, &sides)).await
+    }
+}

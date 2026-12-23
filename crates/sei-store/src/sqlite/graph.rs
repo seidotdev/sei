@@ -1,6 +1,6 @@
 //! What waits for what: Tasks, their parts, what they depend on, and the places a Goal has.
 use super::{
-    Result, StoreError, StorePool, duties, effects,
+    Result, StoreError, StorePool, duties, effects, feed,
     project::NOW,
     queue,
     runs::{self, against},
@@ -545,11 +545,12 @@ pub(super) fn open_goal(db: &Connection, goal: &str) -> Result<()> {
 }
 
 /// Somebody has seen what the Task delivered, and accepts it.
-fn complete(tx: &Transaction<'_>, id: &str) -> Result<()> {
+/// Why what the Task delivered cannot be accepted now, if so.
+pub(super) fn undeliverable(db: &Connection, id: &str) -> Result<Option<&'static str>> {
     let (not_ready, given_up, unmet) = (not_ready("w.id"), given_up("w.id"), unmet("w.id"));
     let child = |is: &str| format!("SELECT 1 FROM work_items c WHERE c.parent_id=w.id AND {is}");
-    refuse(against(
-        tx,
+    against(
+        db,
         id,
         &[
             ("w.kind<>'task'", "a Goal is not closed by one delivery"),
@@ -579,8 +580,32 @@ fn complete(tx: &Transaction<'_>, id: &str) -> Result<()> {
             (&unmet, "a Task it depends on is not completed"),
             (effects::UNSETTLED, effects::UNSETTLED_WHY),
         ],
-    )?)?;
+    )
+}
+
+fn complete(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    refuse(undeliverable(tx, id)?)?;
     close(tx, id, "lifecycle='completed'")
+}
+
+/// Close the Task if nobody asked to look at it first and all it was for is done.
+pub(super) fn settle(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    let done: bool = tx.query_row(
+        &format!(
+            "SELECT w.review=0 AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND NOT {}
+               AND NOT EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.work_item_id=w.id)
+               AND (EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id) OR 'completed' IS
+                 (SELECT outcome FROM runs r WHERE r.task_id=w.id ORDER BY r.admitted_at DESC,r.id DESC LIMIT 1))
+             FROM work_items w WHERE w.id=?",
+            feed::HELD.0
+        ),
+        [id],
+        |r| r.get(0),
+    )?;
+    if done && undeliverable(tx, id)?.is_none() {
+        close(tx, id, "lifecycle='completed'")?;
+    }
+    Ok(())
 }
 
 const RUNNING: (&str, &str) = (
@@ -593,7 +618,7 @@ const AT_ONCE: usize = 16;
 
 /// Nobody wants it any more, nor what it was split up into. What they did stays. From now on
 /// nothing in it starts, and it is closed as soon as all that still runs has ended.
-fn cancel(tx: &Transaction<'_>, id: &str) -> Result<()> {
+pub(super) fn cancel(tx: &Transaction<'_>, id: &str) -> Result<()> {
     refuse(against(
         tx,
         id,
@@ -664,33 +689,50 @@ fn close(tx: &Transaction<'_>, id: &str, how: &str) -> Result<()> {
         &format!("UPDATE work_items SET {how},last_progress_at={NOW},updated_at={NOW} WHERE id=?"),
         [id],
     )?;
-    duties::closed(tx, id)
+    duties::closed(tx, id)?;
+    // What it was a part of may be done with it.
+    let parent: Option<String> =
+        tx.query_row("SELECT parent_id FROM work_items WHERE id=?", [id], |r| {
+            r.get(0)
+        })?;
+    parent.map_or(Ok(()), |parent| settle(tx, &parent))
 }
 
-fn change(
+/// `seen` is the version of the card that this answers, if it answers one.
+pub(super) fn change(
     tx: &Transaction<'_>,
-    caller: &StoreCaller,
+    caller: &str,
     key: &str,
     id: WorkItemId,
     change: &WorkItemChange,
+    seen: Option<&str>,
 ) -> Result<Vec<MutualWait>> {
     let method = match change {
         WorkItemChange::Approve => "work_item.approve",
         WorkItemChange::Complete => "work_item.complete",
         WorkItemChange::Cancel => "work_item.cancel",
+        WorkItemChange::Seen => "work_item.seen",
         WorkItemChange::Update { .. } => "work_item.update",
     };
     if key.trim().is_empty() {
         return Err(StoreError::InvalidEvent);
     }
-    let caller = session::caller_key(tx, caller)?;
     let digest = canonical_content_sha256(&json!({ "id": id, "change": change }))?;
-    if session::prior_receipt(tx, &caller, key, method, &digest)?.is_none() {
+    if session::prior_receipt(tx, caller, key, method, &digest)?.is_none() {
         let id = id.to_string();
+        if let Some(seen) = seen {
+            super::feed::unchanged(tx, &id, seen)?;
+        }
         match change {
             WorkItemChange::Approve => approve(tx, &id)?,
             WorkItemChange::Complete => complete(tx, &id)?,
             WorkItemChange::Cancel => cancel(tx, &id)?,
+            WorkItemChange::Seen => {
+                tx.execute(
+                    "UPDATE work_items SET notify_on_done=0 WHERE id=? AND lifecycle='completed'",
+                    [&id],
+                )?;
+            }
             WorkItemChange::Update {
                 depends_on,
                 not_depends_on,
@@ -725,7 +767,7 @@ fn change(
                 }
             }
         }
-        session::receipt(tx, &caller, key, method, &digest, &id)?;
+        session::receipt(tx, caller, key, method, &digest, &id)?;
     }
     Ok(Plan::load(tx)?.stuck())
 }
@@ -779,8 +821,11 @@ impl StorePool {
         to: &WorkItemChange,
     ) -> StoreResult<Vec<MutualWait>> {
         let (caller, key, to) = (caller.clone(), key.to_owned(), to.clone());
-        self.queued(move |tx| change(tx, &caller, &key, id, &to))
-            .await
+        self.queued(move |tx| {
+            let caller = session::caller_key(tx, &caller)?;
+            change(tx, &caller, &key, id, &to, None)
+        })
+        .await
     }
 
     pub(super) async fn task_cancelled(&self, id: WorkItemId) -> StoreResult<CancelProgress> {

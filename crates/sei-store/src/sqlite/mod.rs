@@ -11,6 +11,7 @@ mod dispatch;
 mod duties;
 mod effects;
 mod estop;
+mod feed;
 mod gates;
 pub use diary::DiaryCursor;
 mod checkpoints;

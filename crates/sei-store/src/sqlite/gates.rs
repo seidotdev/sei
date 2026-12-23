@@ -1,7 +1,7 @@
 //! What a run waits for a person to answer. The question, the run's rest and the answer are each
 //! one transaction, so neither a restart nor a second answer can lose or repeat anything.
 use super::{
-    Result, StoreError, StorePool, authorization, branch, duties,
+    Result, StoreError, StorePool, authorization, branch, duties, graph,
     project::{NOW, new_id},
     repos::governance,
     runs, session, steps,
@@ -16,6 +16,7 @@ use sei_types::{
 use serde_json::{Value, json};
 
 const METHOD: &str = "gate.resolve";
+const UNDECIDED: &str = "say which of the two Goals counts, by its ID, or `both`";
 
 /// Ask for all of `asked` at once, for the run whose turn wanted it. What is asked stays out of
 /// the history, where a harness has reported it already.
@@ -34,7 +35,17 @@ pub(super) fn open(
          FROM runs r JOIN work_items w ON w.id=r.task_id JOIN agents a ON a.id=?3 WHERE r.id=?4"),
         (id.to_string(), payload.to_string(), agent, run),
     )?;
-    let place = tx.query_row(
+    let card = json!({ "gate_id": id, "run_id": run, "target_env": place(tx, agent)?, "options": [
+        { "id": "approve", "label": "Approve once", "persistence_scope": "once" },
+        { "id": "deny", "label": "Deny" },
+    ] });
+    say(tx, agent, "gate.opened", card)?;
+    Ok(id)
+}
+
+/// Where the Session works, if it has a place of its own.
+pub(super) fn place(db: &Connection, agent: &str) -> Result<Option<Value>> {
+    db.query_row(
         "SELECT k.host_id,c.kind,c.id FROM agents a JOIN workspaces k ON k.id=a.workspace_id
          JOIN checkouts c ON c.id=k.checkout_id WHERE a.id=?",
         [agent],
@@ -43,13 +54,9 @@ pub(super) fn open(
                 (r.get(0)?, r.get(1)?, r.get(2)?);
             Ok(json!({ "host_id": host, "isolation": kind, "checkout_id": checkout }))
         },
-    )?;
-    let card = json!({ "gate_id": id, "run_id": run, "target_env": place, "options": [
-        { "id": "approve", "label": "Approve once", "persistence_scope": "once" },
-        { "id": "deny", "label": "Deny" },
-    ] });
-    say(tx, agent, "gate.opened", card)?;
-    Ok(id)
+    )
+    .optional()
+    .map_err(Into::into)
 }
 
 fn say(tx: &Transaction<'_>, agent: &str, kind: &str, payload: Value) -> Result<()> {
@@ -132,13 +139,14 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
         Option<String>,
         Option<String>,
         bool,
+        Option<String>,
     );
-    let (status, run, duty, agent, task, action): Row = tx
+    let (status, run, duty, agent, task, action, conflict): Row = tx
         .query_row(
             "SELECT status,payload_json->>'$.run_id',payload_json->>'$.duty_id',agent_id,work_item_id,
-               payload_json->>'$.request_sha256' IS NOT NULL FROM gates WHERE id=?",
+               payload_json->>'$.request_sha256' IS NOT NULL,payload_json->'$.conflict' FROM gates WHERE id=?",
             [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )
         .optional()?
         .ok_or(StoreError::CannotRun("there is no such gate"))?;
@@ -149,8 +157,31 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
     let Some(agent) = agent else {
         return Err(nothing);
     };
-    let waiting = [run.is_some(), duty.is_some(), action];
-    if waiting.into_iter().filter(|w| *w).count() != 1 || (task.is_none() && !action) {
+    let conflict: Option<Value> = conflict
+        .map(|json| serde_json::from_str(&json))
+        .transpose()?;
+    let mut loses = Vec::new();
+    match (&conflict, said.choice.as_deref()) {
+        (None, None) => {}
+        (Some(conflict), Some(choice)) if said.approve => {
+            let sides = conflict["sides"].as_array().ok_or(StoreError::Reconcile)?;
+            if choice != "both" {
+                if !sides.iter().any(|side| side["goal_id"] == choice) {
+                    return Err(StoreError::CannotRun(UNDECIDED));
+                }
+                let others = sides.iter().filter(|side| side["goal_id"] != choice);
+                loses = (others.flat_map(|side| side["tasks"].as_array().into_iter().flatten()))
+                    .filter_map(|task| task.as_str().map(str::to_owned))
+                    .collect();
+            }
+        }
+        (Some(_), _) => return Err(StoreError::CannotRun(UNDECIDED)),
+        (None, Some(_)) => return Err(StoreError::CannotRun("this is approved or denied")),
+    }
+    let waiting = [run.is_some(), duty.is_some(), action, conflict.is_some()];
+    if waiting.into_iter().filter(|w| *w).count() != 1
+        || (task.is_none() && !action && conflict.is_none())
+    {
         return Err(nothing);
     }
     if said.approve
@@ -166,9 +197,12 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
         false => GateStatus::Denied,
     };
     let mut kept = json!({ "device_id": device });
-    // One that goes with an approval is in the prompt that follows.
-    if let Some(note) = said.note.as_ref().filter(|_| !said.approve) {
+    // One that goes with an approval is in the prompt that follows, if one does.
+    if let Some(note) = (said.note.as_ref()).filter(|_| !said.approve || run.is_none()) {
         kept["note"] = json!(note);
+    }
+    if let Some(choice) = &said.choice {
+        kept["choice"] = json!(choice);
     }
     governance::resolve(tx, said.gate_id, GateStatus::Pending, status, kept)?;
     let mut ran = None;
@@ -190,7 +224,19 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
     if let Some(duty) = &duty {
         duties::answered(tx, duty, said.approve)?;
     }
+    let mut cancelled: Vec<WorkItemId> = Vec::new();
+    for task in loses {
+        // It may have been closed since.
+        let open = tx.prepare_cached(
+            "SELECT 1 FROM work_items WHERE id=? AND lifecycle='open' AND plan_status<>'rejected' AND cancel_at IS NULL",
+        )?.exists([&task])?;
+        if open {
+            graph::cancel(tx, &task)?;
+            cancelled.push(task.parse().map_err(|_| StoreError::Reconcile)?);
+        }
+    }
     let done = GateAnswered {
+        cancelled,
         gate_id: said.gate_id,
         status: if said.approve { "approved" } else { "denied" }.into(),
         session_id: agent.parse().map_err(|_| StoreError::Reconcile)?,

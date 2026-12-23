@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         db.execute_batch("PRAGMA fullfsync=ON")?;
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            13
+            14
         );
         db.execute_batch("INSERT INTO segments(segment_uuid,created_at) VALUES('bench','now');
             INSERT INTO segment_paths VALUES(1,1,NULL);

@@ -1,19 +1,19 @@
 //! Bots: where they may work, what they may start without asking, and what a pause stops.
 use futures_lite::future::block_on;
 use sei_store::{
-    BotStore, EffectStore, ProjectStore, QueueStore, SessionStore, StopStore, TaskStore,
+    BotStore, EffectStore, FeedStore, ProjectStore, QueueStore, SessionStore, StopStore, TaskStore,
     WorkspaceStore, sqlite::StorePool,
 };
 use sei_types::{
-    error::SeiError,
+    error::{ErrorCode, SeiError},
     event::Outcome,
     id::{AgentId, ProjectId, QueueItemId, WorkItemId, WorkspaceId},
     schema::{BotRole, CheckoutKind, ProjectKind, WorkItemKind},
     store::{
-        BotChange, BotDraft, BotView, Choice, DelegatedSession, EffectClaim, EffectIntent,
-        InputOrigin, ProjectRegistration, Proposal, Proposed, QueueInput, RunRequest, RunStarted,
-        SessionDelegation, StopScope, StoppedTurn, StoreCaller, TurnSettlement, WorkItemChange,
-        WorkItemDraft, WorkspaceCreate,
+        BotChange, BotDraft, BotView, Choice, ConflictSide, DelegatedSession, EffectClaim,
+        EffectIntent, FeedCard, GateAnswer, GateAnswered, InputOrigin, ProjectRegistration,
+        Proposal, Proposed, QueueInput, RunRequest, RunStarted, SessionDelegation, StopScope,
+        StoppedTurn, StoreCaller, TurnSettlement, WorkItemChange, WorkItemDraft, WorkspaceCreate,
     },
 };
 use serde_json::json;
@@ -207,6 +207,253 @@ impl Space {
             },
         ))
     }
+}
+
+fn task(s: &Space, key: &str) -> WorkItemDraft {
+    WorkItemDraft {
+        idempotency_key: key.into(),
+        kind: WorkItemKind::Task,
+        project_id: s.a,
+        parent_id: None,
+        goal_id: None,
+        title: key.into(),
+        objective: None,
+        done_when: None,
+        verify: None,
+        depends_on: vec![],
+        draft: false,
+        from_task: None,
+        budget: None,
+        no_review: false,
+        notify: false,
+    }
+}
+
+impl Space {
+    fn add(&self, draft: &WorkItemDraft) -> WorkItemId {
+        block_on(self.pool.create_work_item(&StoreCaller::Host, draft)).unwrap()
+    }
+
+    fn cards(&self) -> Vec<FeedCard> {
+        block_on(self.pool.cards(None)).unwrap()
+    }
+
+    /// One whole run of the Task.
+    fn runs(&self, task: WorkItemId, key: &str, outcome: Outcome) {
+        let run = self.run(task, key).unwrap();
+        block_on(self.pool.claim_step(&run.session, "d")).unwrap();
+        let end = TurnSettlement {
+            outcome,
+            reason: "test".into(),
+            native_thread_id: Some("t1".into()),
+            turn_id: Some("v1".into()),
+            model: None,
+            verification: None,
+            usage: None,
+            cause: None,
+        };
+        block_on(self.pool.finish_step(&run.session, end, None)).unwrap();
+    }
+
+    fn set(&self, key: &str, task: WorkItemId, to: WorkItemChange) -> Answer<()> {
+        block_on((self.pool).change_work_item(&StoreCaller::Host, key, task, &to)).map(|_| ())
+    }
+}
+
+#[test]
+fn only_completions_owing_a_human_action_enter_needs_you() {
+    let s = space();
+    for i in 0..10 {
+        let quiet = WorkItemDraft {
+            no_review: true,
+            ..task(&s, &format!("quiet{i}"))
+        };
+        let id = s.add(&quiet);
+        s.runs(id, &format!("q{i}"), Outcome::Succeeded);
+        // It is closed: another run of it is refused.
+        assert!(why(s.run(id, &format!("again{i}"))).contains("closed"));
+    }
+    assert_eq!(s.cards(), []);
+
+    let owing: Vec<_> = (0..3)
+        .map(|i| s.add(&task(&s, &format!("mine{i}"))))
+        .collect();
+    for (i, id) in owing.iter().enumerate() {
+        s.runs(*id, &format!("m{i}"), Outcome::Succeeded);
+    }
+    let shown = |s: &Space| -> Vec<(String, String, bool)> {
+        let all = s.cards().into_iter();
+        all.map(|c| (c.card_id, c.kind, c.needs_you)).collect()
+    };
+    let review: Vec<_> = (owing.iter())
+        .map(|id| (id.to_string(), "review".to_string(), true))
+        .collect();
+    assert_eq!(shown(&s), review);
+
+    // What nobody has to accept still is not done when its run was not.
+    let failed = s.add(&WorkItemDraft {
+        no_review: true,
+        ..task(&s, "broken")
+    });
+    s.runs(failed, "b1", Outcome::Failed);
+    let last = s.cards().pop().unwrap();
+    assert_eq!((last.kind.as_str(), last.needs_you), ("failed", true));
+    assert!(last.options.iter().any(|o| o.id == "retry"));
+    s.runs(failed, "b2", Outcome::Succeeded);
+    assert_eq!(shown(&s), review);
+
+    // Asked for: said once, below everything that waits for a person.
+    let told = s.add(&WorkItemDraft {
+        no_review: true,
+        notify: true,
+        ..task(&s, "told")
+    });
+    s.runs(told, "t1", Outcome::Succeeded);
+    let mut all = review.clone();
+    all.push((told.to_string(), "done".into(), false));
+    assert_eq!(shown(&s), all);
+    s.set("seen", told, WorkItemChange::Seen).unwrap();
+    assert_eq!(shown(&s), review);
+
+    // Accepted is accepted: no second card, and the version of the others stays.
+    let before = s.cards();
+    s.set("ok", owing[0], WorkItemChange::Complete).unwrap();
+    assert_eq!(s.cards(), before[1..]);
+}
+
+#[test]
+fn a_task_in_parts_closes_with_its_last_part_or_asks() {
+    let s = space();
+    for (name, no_review) in [("closes", true), ("asks", false)] {
+        let whole = s.add(&WorkItemDraft {
+            no_review,
+            ..task(&s, name)
+        });
+        let part = |key: &str| {
+            s.add(&WorkItemDraft {
+                no_review: true,
+                parent_id: Some(whole),
+                ..task(&s, key)
+            })
+        };
+        let (one, two) = (part(&format!("{name}1")), part(&format!("{name}2")));
+        s.runs(one, &format!("{name}r1"), Outcome::Succeeded);
+        assert_eq!(s.cards(), []);
+        s.runs(two, &format!("{name}r2"), Outcome::Succeeded);
+        let left: Vec<_> = s.cards().into_iter().map(|c| c.card_id).collect();
+        assert_eq!(
+            left,
+            if no_review {
+                vec![]
+            } else {
+                vec![whole.to_string()]
+            }
+        );
+    }
+}
+
+#[test]
+fn contradicting_goals_pause_only_conflicting_actions_and_raise_one_owner_card() {
+    let s = space();
+    let bot = s.create(&draft("tests", &[s.a])).unwrap().id;
+    let goal = |key: &str| {
+        s.add(&WorkItemDraft {
+            kind: WorkItemKind::Goal,
+            ..task(&s, key)
+        })
+    };
+    let of = |goal, key: &str| {
+        s.add(&WorkItemDraft {
+            goal_id: Some(goal),
+            ..task(&s, key)
+        })
+    };
+    let (fast, small) = (goal("fast"), goal("small"));
+    let (inline, cache) = (of(fast, "inline"), of(fast, "cache"));
+    let (shrink, docs) = (of(small, "shrink"), of(small, "docs"));
+    let side = |goal_id, tasks: &[WorkItemId], demand: &str| ConflictSide {
+        goal_id,
+        tasks: tasks.to_vec(),
+        demand: demand.into(),
+    };
+    let sides = [
+        side(fast, &[inline], "copy the parser everywhere"),
+        side(small, &[shrink], "keep one parser"),
+    ];
+    let turn = s.turn(bot, "look", true);
+    let report = |key: &str, sides: &[ConflictSide; 2]| {
+        block_on((s.pool).report_conflict(turn.physical_session_id, key, sides))
+    };
+    let foreign = [side(fast, &[shrink], "x"), sides[1].clone()];
+    assert!(why(report("c0", &foreign)).contains("open Tasks of each Goal"));
+    let same = [sides[0].clone(), sides[0].clone()];
+    assert!(why(report("c0", &same)).contains("two different Goals"));
+    let gate = report("c1", &sides).unwrap();
+    // Said again, by the same call or by another one, in either order: still one question.
+    assert_eq!(report("c1", &sides).unwrap(), gate);
+    let [a, b] = sides.clone();
+    assert_eq!(report("c2", &[b, a]).unwrap(), gate);
+    let cards = s.cards();
+    assert_eq!(cards.len(), 1);
+    assert_eq!((cards[0].kind.as_str(), cards[0].needs_you), ("gate", true));
+    assert_eq!(cards[0].lead, Some(bot.to_string()));
+    let options: Vec<_> = cards[0].options.iter().map(|o| o.id.clone()).collect();
+    assert_eq!(options.len(), 3);
+    assert!(options.contains(&fast.to_string()) && options.contains(&small.to_string()));
+
+    // Only what was named waits. The Bot itself goes on as well.
+    for (i, held) in [inline, shrink].into_iter().enumerate() {
+        assert!(why(s.run(held, &format!("h{i}"))).contains("contradict another Goal"));
+    }
+    s.runs(cache, "r1", Outcome::Succeeded);
+    s.runs(docs, "r2", Outcome::Succeeded);
+    s.end(&turn, Outcome::Succeeded);
+    let next = s.turn(bot, "still here", true);
+
+    let answer = |key: &str, approve, choice: Option<String>| -> Answer<GateAnswered> {
+        let answer = GateAnswer {
+            idempotency_key: key.into(),
+            gate_id: gate,
+            approve,
+            note: None,
+            choice,
+        };
+        block_on(s.pool.resolve_gate(&StoreCaller::Host, &answer))
+    };
+    for (approve, choice) in [
+        (true, None),
+        (false, None),
+        (false, Some("both".into())),
+        (true, Some(docs.to_string())),
+    ] {
+        assert!(why(answer("bad", approve, choice)).contains("which of the two Goals"));
+    }
+    let done = answer("a1", true, Some(small.to_string())).unwrap();
+    assert_eq!(done.cancelled, [inline]);
+    assert_eq!(answer("a1", true, Some(small.to_string())).unwrap(), done);
+    let late = answer("a2", true, Some("both".into())).unwrap_err();
+    assert_eq!(late.code, ErrorCode::CardClosed);
+    s.run(shrink, "r3").unwrap();
+    assert!(why(s.run(inline, "r4")).contains("is closed"));
+
+    // Once somebody said that they fit together, the same thing is not asked again.
+    let fit = [
+        side(fast, &[cache], "keep a cache"),
+        side(small, &[docs], "keep nothing"),
+    ];
+    let ask = |key: &str| block_on((s.pool).report_conflict(next.physical_session_id, key, &fit));
+    let gate = ask("c3").unwrap();
+    let both = GateAnswer {
+        idempotency_key: "b1".into(),
+        gate_id: gate,
+        approve: true,
+        note: None,
+        choice: Some("both".into()),
+    };
+    let kept = block_on(s.pool.resolve_gate(&StoreCaller::Host, &both)).unwrap();
+    assert_eq!(kept.cancelled, []);
+    assert!(why(ask("c4")).contains("decided about exactly this"));
+    s.run(cache, "r5").unwrap();
 }
 
 #[test]
@@ -592,6 +839,8 @@ fn a_stopped_goal_holds_its_own_work_only() {
                 draft: false,
                 from_task: None,
                 budget: None,
+                no_review: false,
+                notify: false,
             },
         ))
         .unwrap()

@@ -265,13 +265,28 @@ pub(super) async fn start(shared: &Arc<Shared>, task: WorkItemId) -> Value {
     }
 }
 
-async fn try_start(shared: &Arc<Shared>, id: WorkItemId) -> Result<Value, SeiError> {
-    if shared.held.is_some() || shared.life.lock().unwrap().phase != Phase::Serving {
-        return Err(error(
+/// Refuse to start a run that no client waits for, unless this daemon goes on.
+pub(super) fn serving(shared: &Shared) -> Result<(), SeiError> {
+    match shared.held.is_some() || shared.life.lock().unwrap().phase != Phase::Serving {
+        true => Err(error(
             ErrorCode::DaemonShuttingDown,
             "the daemon is stopping; start it with `sei tasks run`",
-        ));
+        )),
+        false => Ok(()),
     }
+}
+
+/// Take the accepted turn, if it is a new one.
+pub(super) fn go(shared: &Arc<Shared>, launch: Option<Launch>) {
+    if let Some(launch) = launch {
+        let session = &launch.session;
+        let turn = crate::live::Turn::new(session.session_id, session.physical_session_id, false);
+        start_turn(shared, launch, turn);
+    }
+}
+
+async fn try_start(shared: &Arc<Shared>, id: WorkItemId) -> Result<Value, SeiError> {
+    serving(shared)?;
     let task = shared.store.work_items(Some(id)).await?.pop();
     let bot = task.and_then(|task| task.bot_id);
     let bot = bot.ok_or_else(|| invalid("no Bot is in charge of this Task"))?;
@@ -284,10 +299,6 @@ async fn try_start(shared: &Arc<Shared>, id: WorkItemId) -> Result<Value, SeiErr
     // Approved twice, or after a crash in between, it is still the same run.
     let key = Some(format!("bot/{id}"));
     let (result, launch) = tasks::accept_run(shared, &asked, key).await?;
-    if let Some(launch) = launch {
-        let session = &launch.session;
-        let turn = crate::live::Turn::new(session.session_id, session.physical_session_id, false);
-        start_turn(shared, launch, turn);
-    }
+    go(shared, launch);
     Ok(result)
 }
