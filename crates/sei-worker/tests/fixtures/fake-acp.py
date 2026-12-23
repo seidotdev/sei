@@ -5,7 +5,8 @@ receives. FAKE_ACP lists, separated by commas, what it is like: `load`, `resume`
 capabilities; `v2`, `auth`, `lost` and `silent` are ways to start wrong. With
 OPENCODE_CONFIG_CONTENT it is OpenCode, which takes another model than one called `unknown`, is too
 old for one called `old`, and `web` makes the requests of fake_web.py."""
-import json, os, socket, sys
+import json, os, queue, socket, sys, threading, time
+import fake_trial
 import fake_web
 
 config = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT", "null"))
@@ -17,8 +18,12 @@ if config:
     if not os.environ.get("OPENCODE_SERVER_PASSWORD") or sys.argv[1] != "acp":
         sys.exit("open to others")
 
-log = os.environ["FAKE_TURNS_LOG"]
-like = os.environ.get("FAKE_ACP", "resume,system").split(",")
+# Sei tries it out. Like the real one it does then what the model says.
+(provider,) = config["enabled_providers"] if config else (None,)
+led = config["provider"][provider]["options"] if config else {"baseURL": ""}
+on_trial = fake_trial.HERE in led["baseURL"]
+log = os.environ.get("FAKE_TURNS_LOG") or os.path.join(os.environ["HOME"], "acp-turns.log")
+like = os.environ.get("FAKE_ACP", "resume,system,image").split(",")
 session, work = "ses-1", os.getcwd()
 count = [0]
 
@@ -142,8 +147,6 @@ def turn(text):
         print("Segmentation fault", flush=True)
         sys.stdin.read()
     elif mode == "web":
-        (provider,) = config["enabled_providers"]
-        led = config["provider"][provider]["options"]
         wanted = text.rsplit("fake:web", 1)[1]
         fake_web.run(wanted, (led["baseURL"], led["apiKey"]), lambda: None)
         say("Done.")
@@ -159,6 +162,34 @@ def turn(text):
     return "end_turn"
 
 
+def tried(text):
+    speaks = "messages" if provider == "anthropic" else "responses"
+    url = led["baseURL"].removesuffix("/v1") if speaks == "messages" else led["baseURL"]
+    trial = fake_trial.Trial(url, led["apiKey"], speaks, {"bash": "shell"}, "acp", None)
+    done = queue.Queue()
+
+    def run():
+        try:
+            done.put(trial.turn(text, session_resumed))
+        except OSError as e:
+            done.put(e)
+
+    def listen():
+        until_cancel()
+        trial.stop()
+
+    threading.Thread(target=listen, daemon=True).start()
+    threading.Thread(target=run, daemon=True).start()
+    said = done.get()
+    if isinstance(said, OSError):
+        return -32603, str(said)
+    if said is None:
+        return "cancelled"
+    say(said)
+    return "end_turn"
+
+
+session_resumed = False
 while True:
     asks = read()
     method, params = asks.get("method"), asks.get("params")
@@ -169,7 +200,8 @@ while True:
                if {"resume": "resume", "systemPrompt": "system"}[name] in like}
         send(id=asks["id"], result={
             "protocolVersion": 2 if "v2" in like else 1,
-            "agentCapabilities": {"loadSession": "load" in like, "sessionCapabilities": can},
+            "agentCapabilities": {"loadSession": "load" in like, "sessionCapabilities": can,
+                                  "promptCapabilities": {"image": "image" in like}},
             "agentInfo": {"name": "fake", "version":
                           "1.2.3" if not config or config["model"].endswith("/old") else "1.19.6"}})
     elif method == "session/new" and "auth" in like:
@@ -179,12 +211,15 @@ while True:
     elif method == "session/new":
         send(id=asks["id"], result={"sessionId": session, **chosen()})
     elif method in ("session/resume", "session/load"):
-        session = params["sessionId"]
+        session, session_resumed = params["sessionId"], True
         if method == "session/load":
             say("An answer from before.")
         send(id=asks["id"], result=chosen())
     elif method == "session/prompt":
-        end = turn(params["prompt"][0]["text"])
+        for one in params["prompt"][1:]:
+            with open(log + ".sent", "a") as f:
+                f.write("%s:data:%s;base64,%s\n" % (one["type"], one["mimeType"], one["data"]))
+        end = (tried if on_trial else turn)(params["prompt"][0]["text"])
         if isinstance(end, str):
             send(id=asks["id"], result={"stopReason": end})
         else:

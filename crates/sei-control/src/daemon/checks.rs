@@ -265,14 +265,13 @@ async fn asked<T: for<'a> Deserialize<'a>>(
     let said = |e: SeiError| e.message;
     let choice = bot.choice.clone().ok_or("the Bot has no harness")?;
     let prepared = prepare(shared, None, &choice.provider, false, &Value::Null).await;
-    let (program, _) = prepared.map_err(said)?;
+    prepared.map_err(said)?;
     let (cwd, limits) = aside::room(shared).map_err(said)?;
     let asked = aside::Asked {
         about: round.lead,
         purpose: "check",
         counts_for: Some(round.check_id),
         choice,
-        program,
         instructions: instructions.into(),
         prompt,
         cwd,

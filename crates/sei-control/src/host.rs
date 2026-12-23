@@ -327,6 +327,10 @@ impl Machine {
             }
             Ask::Room => json!({ "free_bytes": self.free()? }),
             Ask::List => json!(self.held()?),
+            Ask::Print { program } => {
+                let space = self.state.clone();
+                json!(blocking(move || crate::daemon::prints(&space, program.as_ref())).await?)
+            }
             Ask::Offer { pack, size } => json!({ "have": self.have(&pack, size)? }),
             Ask::Put { pack, from } => {
                 self.take(&pack, from, stream).await?;

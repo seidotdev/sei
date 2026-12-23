@@ -105,6 +105,7 @@ fn open(space: &Path) -> (StorePool, DelegatedSession) {
     let session = block_on(pool.delegate_session(
         &StoreCaller::Host,
         &SessionDelegation {
+            attach: Vec::new(),
             idempotency_key: "s".into(),
             workspace_id: workspace.workspace_id,
             title: "t".into(),
@@ -346,6 +347,7 @@ mod queue {
 
     fn input(session: &DelegatedSession, key: &str, text: &str, origin: InputOrigin) -> QueueInput {
         QueueInput {
+            attach: Vec::new(),
             idempotency_key: key.into(),
             session_id: session.session_id,
             content: text.into(),
@@ -445,6 +447,7 @@ mod queue {
             block_on(pool.resume_session(
                 &StoreCaller::Host,
                 &sei_types::store::SessionResumption {
+                    attach: Vec::new(),
                     idempotency_key: "direct".into(),
                     session_id: first.session_id,
                     provider: "codex".into(),
@@ -532,6 +535,7 @@ mod queue {
             block_on(pool.resume_session(
                 &StoreCaller::Host,
                 &sei_types::store::SessionResumption {
+                    attach: Vec::new(),
                     idempotency_key: key.into(),
                     session_id: first.session_id,
                     provider: "codex".into(),
@@ -562,6 +566,7 @@ mod queue {
 
     fn guide(pool: &StorePool, session: &DelegatedSession, key: &str, text: &str) -> QueueItemId {
         let guidance = QueueInput {
+            attach: Vec::new(),
             attended: false,
             steer: true,
             turn: Some(session.physical_session_id),
@@ -646,6 +651,7 @@ mod queue {
         assert_eq!(block_on(pool.queue_item(late)).unwrap().steer, None);
 
         let stale = QueueInput {
+            attach: Vec::new(),
             attended: false,
             steer: true,
             turn: Some(first.physical_session_id),
@@ -803,6 +809,162 @@ mod queue {
         assert!(next(&pool, &first).is_none());
         block_on(pool.resume_queue(first.session_id)).unwrap();
         assert_eq!(next(&pool, &first).unwrap().1, "b");
+    }
+
+    #[test]
+    fn a_file_goes_with_what_its_owner_sends_and_no_more_once_it_was_purged() {
+        use sei_store::{AttachmentStore, BlobStore, BranchStore};
+        use sei_types::store::{Attach, CutPoint};
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, first) = open(&dir.path().join("space"));
+        end(&pool, &first, Outcome::Succeeded, Some("u1"));
+        let put = |text: &str| -> String {
+            let digest = block_on(pool.put(text.as_bytes())).unwrap();
+            digest.iter().map(|b| format!("{b:02x}")).collect()
+        };
+        let blob = put("a picture");
+        let keep = |device: Option<&str>, bytes| {
+            let device = device.map(|id| id.parse().unwrap());
+            block_on(pool.keep_upload(device, "a.png", "image/png", bytes, &blob)).unwrap()
+        };
+        let with = |key: &str, attach: Vec<Attach>| QueueInput {
+            attach,
+            ..input(&first, key, "look", me())
+        };
+        let refused = |key: &str, attach| {
+            let e = block_on(pool.enqueue(&with(key, attach))).unwrap_err();
+            assert_eq!(e.code, ErrorCode::Conflict, "{e:?}");
+            e.message
+        };
+        let mine = Attach::Upload {
+            upload: keep(None, 9),
+        };
+        let theirs = Attach::Upload {
+            upload: keep(Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"), 9),
+        };
+        let large = Attach::Upload {
+            upload: keep(None, 2_000_000),
+        };
+        assert!(refused("other", vec![theirs]).contains("not yours"));
+        assert!(refused("many", vec![mine.clone(); 9]).contains("8 files"));
+        assert!(refused("large", vec![large.clone(), large]).contains("2.5 MB"));
+
+        let sent = block_on(pool.enqueue(&with("a", vec![mine.clone()]))).unwrap();
+        let again = block_on(pool.enqueue(&with("a", vec![mine.clone()]))).unwrap();
+        assert_eq!(sent, again);
+        let changed = block_on(pool.enqueue(&with("a", vec![]))).unwrap_err();
+        assert_eq!(changed.code, ErrorCode::ConflictIdempotency);
+        assert_eq!(sent.attachments[0].name, "a.png");
+        let (turn, _) = next(&pool, &first).unwrap();
+        let event = turn.prompt_event_id.unwrap();
+        let files = block_on(pool.attached(event)).unwrap();
+        assert_eq!((files.len(), files[0].bytes), (1, 9));
+        assert_eq!(files[0].blob_sha256.as_deref(), Some(&*blob));
+        let after = block_on(pool.queue_item(sent.queue_item_id)).unwrap();
+        assert!(after.attachments.is_empty(), "history has it from here on");
+
+        // From there it goes with another message, but not once the one it was in was purged.
+        let from = |n| vec![Attach::Earlier { event, n }];
+        assert!(refused("none", from(1)).contains("not here any more"));
+        let own = block_on(pool.enqueue(&with("own", vec![mine.clone()]))).unwrap();
+        let taken = block_on(pool.enqueue(&with("b", from(0)))).unwrap();
+        assert_eq!(taken.attachments[0].from, Some(event));
+        end(&pool, &turn, Outcome::Succeeded, Some("u2"));
+        let before: i64 = db(&dir)
+            .query_row(
+                "SELECT seq-1 FROM timeline_events WHERE id=?",
+                [event.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let cut = block_on(pool.preview_cut(first.session_id, CutPoint::At(before))).unwrap();
+        let left = &cut.messages[0];
+        assert_eq!((left.event_id, left.attachments.len()), (Some(event), 1));
+        erase(&pool, &dir, first.session_id, event);
+        assert!(refused("late", vec![mine]).contains("not here any more"));
+        let gone = block_on(pool.queue_item(taken.queue_item_id)).unwrap();
+        assert_eq!(gone.attachments[0].blob_sha256, None);
+        let kept = block_on(pool.queue_item(own.queue_item_id)).unwrap();
+        assert_eq!(kept.attachments[0].blob_sha256.as_deref(), Some(&*blob));
+        let (turn, _) = next(&pool, &first).unwrap();
+        assert_eq!(
+            block_on(pool.attached(turn.prompt_event_id.unwrap()))
+                .unwrap()
+                .len(),
+            1
+        );
+        end(&pool, &turn, Outcome::Succeeded, Some("u3"));
+        assert!(next(&pool, &first).is_none());
+        assert_eq!(status(&pool, taken.queue_item_id), Paused);
+
+        // One that no message took goes after a day.
+        block_on(pool.keep_upload(None, "b.png", "image/png", 1, &put("unused"))).unwrap();
+        let count = || -> i64 {
+            let sql = "SELECT count(*) FROM uploads";
+            db(&dir).query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        let day = std::time::Duration::from_secs(24 * 3600);
+        pool.sweep_objects(day).unwrap();
+        assert_eq!(count(), 1);
+        db(&dir)
+            .execute(
+                "UPDATE uploads SET created_at='2026-01-01T00:00:00.000Z'",
+                [],
+            )
+            .unwrap();
+        pool.sweep_objects(day).unwrap();
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn a_file_goes_again_only_for_a_device_that_may_read_where_it_was() {
+        use sei_store::{AttachmentStore, BlobStore, DeviceStore};
+        use sei_types::{schema::PairedDevice, store::Attach};
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, first) = open(&dir.path().join("space"));
+        end(&pool, &first, Outcome::Succeeded, Some("u1"));
+        let digest = block_on(pool.put(b"a picture")).unwrap();
+        let blob: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let upload = block_on(pool.keep_upload(None, "a.png", "image/png", 9, &blob)).unwrap();
+        let with = |key: &str, attach, origin| {
+            block_on(pool.enqueue(&QueueInput {
+                attach: vec![attach],
+                ..input(&first, key, key, origin)
+            }))
+        };
+        with("a", Attach::Upload { upload }, me()).unwrap();
+        let (turn, _) = next(&pool, &first).unwrap();
+        let event = turn.prompt_event_id.unwrap();
+        let space = json!({ "space": block_on(pool.space_id()).unwrap() });
+        let write = json!({ "permission": "workspace.write", "target": space });
+        let both = json!([write, { "permission": "workspace.read", "target": space }]);
+        let device: PairedDevice = serde_json::from_value(json!({
+            "id": "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV", "host_id": block_on(pool.init_space()).unwrap().host_id,
+            "member_id": "owner", "label": "d", "device_kind": "cli", "noise_public_key": "k",
+            "role": "owner", "scopes_json": both, "paired_via": "cli_token", "created_at": "now",
+        }))
+        .unwrap();
+        block_on(pool.pair_device(device.clone())).unwrap();
+        let again = |key: &str| {
+            let old = Attach::Earlier { event, n: 0 };
+            with(key, old, InputOrigin::Device(device.id))
+        };
+        let waits = again("b").unwrap().queue_item_id;
+        db(&dir)
+            .execute(
+                "UPDATE paired_devices SET scopes_json=?",
+                [json!([write]).to_string()],
+            )
+            .unwrap();
+        assert!(
+            again("c")
+                .unwrap_err()
+                .message
+                .contains("not here any more")
+        );
+        end(&pool, &turn, Outcome::Succeeded, Some("u2"));
+        assert!(next(&pool, &first).is_none());
+        assert_eq!(status(&pool, waits), Paused);
     }
 
     #[test]
@@ -1181,6 +1343,7 @@ mod handover {
         block_on(pool.resume_session(
             &StoreCaller::Host,
             &SessionResumption {
+                attach: Vec::new(),
                 idempotency_key: format!("{provider}/{text}"),
                 session_id: turn.session_id,
                 provider: provider.into(),
@@ -1195,6 +1358,7 @@ mod handover {
 
     fn thread(turn: &DelegatedSession, injects: bool) -> Opened {
         Opened {
+            who: None,
             subscription: false,
             rollover: false,
             resumed: turn.resume_thread_id.is_some(),
@@ -1657,6 +1821,7 @@ mod handover {
             let away = resume(&pool, &first, "claude", "two").unwrap();
             given(&pool, &away, false);
             block_on(pool.enqueue(&sei_types::store::QueueInput {
+                attach: Vec::new(),
                 idempotency_key: "q".into(),
                 session_id: first.session_id,
                 content: "written for what is shown now".into(),
@@ -1709,6 +1874,7 @@ mod handover {
             let (pool, first) = open(&dir.path().join("space"));
             end(&pool, &first, Outcome::Succeeded, "t1");
             let input = QueueInput {
+                attach: Vec::new(),
                 idempotency_key: "q".into(),
                 session_id: first.session_id,
                 content: "go on".into(),
@@ -1930,6 +2096,7 @@ mod handover {
             let second = resume(&pool, &first, "codex", "LOST").unwrap();
             end(&pool, &second, Outcome::Unknown, "t1");
             let third = SessionResumption {
+                attach: Vec::new(),
                 idempotency_key: "three".into(),
                 session_id: own,
                 provider: "claude".into(),
@@ -2059,6 +2226,7 @@ mod handover {
             assert_eq!(running.code, ErrorCode::Conflict);
             end(&pool, &away, Outcome::Succeeded, "c1");
             let waits = QueueInput {
+                attach: Vec::new(),
                 idempotency_key: "q".into(),
                 session_id: own,
                 content: "asked before".into(),
@@ -2237,6 +2405,7 @@ mod handover {
             assert_eq!(refused.code, ErrorCode::ResyncRequired);
             // Asking for a new thread says that somebody looked.
             let looked = SessionResumption {
+                attach: Vec::new(),
                 idempotency_key: "looked".into(),
                 session_id: own,
                 provider: "codex".into(),
@@ -2260,6 +2429,7 @@ mod handover {
             let own = first.session_id;
             given(&pool, &first, true);
             let waits = QueueInput {
+                attach: Vec::new(),
                 idempotency_key: "q".into(),
                 session_id: own,
                 content: "may have run".into(),
@@ -2667,6 +2837,7 @@ mod handover {
             end.usage = Some(used(None));
             finish(&pool, &second, end, None).unwrap();
             let opened = Opened {
+                who: None,
                 resumed: false,
                 account_ref: None,
                 model: Some("small".into()),
@@ -2965,6 +3136,7 @@ mod handover {
             );
             // Guidance the run never takes waits for its sender.
             let steer = QueueInput {
+                attach: Vec::new(),
                 idempotency_key: "q".into(),
                 session_id: session,
                 content: "faster".into(),
@@ -3421,6 +3593,7 @@ mod handover {
                     [true, false].map(|yes| answer(&pool, &caller, gate, "k", yes).map(drop));
                 let start = block_on(pool.run_task(&caller, &request(other, "r", Some("codex"))));
                 let input = QueueInput {
+                    attach: Vec::new(),
                     idempotency_key: "i".into(),
                     session_id: run_.session.session_id,
                     content: "go on".into(),
@@ -5073,6 +5246,7 @@ mod handover {
                     assert_eq!(open(), 42);
                     // Something waits behind the turn that runs.
                     let waits = QueueInput {
+                        attach: Vec::new(),
                         idempotency_key: "waits".into(),
                         session_id: runs.session.session_id,
                         content: "and then this".into(),
@@ -5698,6 +5872,7 @@ mod handover {
 
             fn input(turn: &DelegatedSession) -> QueueInput {
                 QueueInput {
+                    attach: Vec::new(),
                     idempotency_key: "q".into(),
                     session_id: turn.session_id,
                     content: "go on".into(),
@@ -6566,6 +6741,7 @@ mod handover {
                     let one = after(&db, id, E1);
                     let early = fork(&pool, id, "early", one).unwrap().session_id;
                     let waits = QueueInput {
+                        attach: Vec::new(),
                         content: "SECRET three".into(),
                         ..input(&first.session)
                     };
@@ -6850,6 +7026,7 @@ mod recovery {
         block_on(pool.resume_session(
             &StoreCaller::Host,
             &SessionResumption {
+                attach: Vec::new(),
                 idempotency_key: text.into(),
                 session_id: turn.session_id,
                 provider: provider.into(),
@@ -6865,6 +7042,7 @@ mod recovery {
 
     fn opened(turn: &DelegatedSession, rollover: bool) -> Opened {
         Opened {
+            who: None,
             resumed: turn.resume_thread_id.is_some() && !rollover,
             account_ref: Some("me".into()),
             model: Some("m".into()),

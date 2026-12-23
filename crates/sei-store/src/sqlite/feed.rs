@@ -20,6 +20,7 @@ use sei_types::{
 use serde_json::{Value, json};
 
 const REPORT: &str = "feed.report_conflict";
+const ANSWER: &str = "feed.respond";
 /// What still runs this long after its turn is no longer expected to end by itself.
 const BACKGROUND_HOURS: i64 = 1;
 /// A question names what it holds up, one by one.
@@ -559,7 +560,27 @@ fn report(
     Ok(id)
 }
 
+/// Apart from what the store keeps under the same key for what the answer did.
+fn answering(by: &str, answer: &Value) -> Result<(String, String)> {
+    Ok((format!("card/{by}"), canonical_content_sha256(answer)?))
+}
+
 impl FeedStore for StorePool {
+    async fn told(&self, by: &str, key: &str, answer: &Value) -> StoreResult<Option<Value>> {
+        let ((by, digest), key) = (answering(by, answer)?, key.to_owned());
+        self.queued(move |tx| {
+            let told = session::prior_receipt(tx, &by, &key, ANSWER, &digest)?;
+            Ok(told.map(|told| serde_json::from_str(&told)).transpose()?)
+        })
+        .await
+    }
+
+    async fn tell(&self, by: &str, key: &str, answer: &Value, told: &Value) -> StoreResult<()> {
+        let ((by, digest), key, told) = (answering(by, answer)?, key.to_owned(), told.clone());
+        self.queued(move |tx| session::receipt(tx, &by, &key, ANSWER, &digest, &told))
+            .await
+    }
+
     async fn cards(&self, device: Option<DeviceId>) -> StoreResult<Vec<FeedCard>> {
         let pool = self.clone();
         let problems = self.problems();

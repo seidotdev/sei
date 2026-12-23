@@ -155,6 +155,122 @@ fn a_client_goes_on_over_a_network_that_fails_and_nothing_happens_twice() {
     assert_eq!(all, history(dir.path(), &session));
 }
 
+#[test]
+fn a_device_compares_a_race_and_decides_until_it_is_revoked() {
+    let (dir, t, up) = race::track("2");
+    let log = t.home.join("turns.log");
+    let _up = configure(&t.home, &log, up, "listen = \"127.0.0.1:0\"\n");
+    let does = [
+        ("good", "echo 3 >answer.txt"),
+        ("bad", "echo 0 >answer.txt"),
+    ];
+    let prompt = t.prompt(&does);
+    let args = [
+        &[
+            "exec",
+            "--project",
+            &t.project,
+            "--race",
+            "codex:good,codex:bad",
+        ][..],
+        &["--verify", "sh tests/strict.sh", "--no-wait"],
+        &PASS,
+        &[&prompt],
+    ];
+    let out = sei(&t.home, "hang", &args.concat());
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let said = text(&out.stdout);
+    let task = said.lines().next().unwrap().strip_prefix("race ").unwrap();
+    wait_for("both to be judged", || {
+        race::verdicts(&t.compare(task)) == ["passed", "failed"]
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let paired = async |more: &[&str]| {
+        let link = remote::invite(dir.path(), more);
+        let device = tempfile::tempdir().unwrap();
+        let app = sei_client::pair(device.path(), &link, "work", "app", DeviceKind::Ios);
+        app.await.unwrap();
+        (Client::new(device.path(), Some("work")), device)
+    };
+    let code = |refused: Result<Value, Error>| match refused {
+        Err(Error::Refused { code, .. }) => code,
+        other => panic!("{other:?}"),
+    };
+    runtime.block_on(async {
+        let (part, _part) = paired(&["--scope", &t.project]).await;
+        let (whole, _whole) = paired(&[]).await;
+        let about = json!({ "work_item_id": task });
+        let seen = whole.call("race.get", about.clone(), None).await.unwrap();
+        assert_eq!(seen, t.compare(task), "the same as on the machine itself");
+        let board = whole
+            .call("work_item.board", json!({}), None)
+            .await
+            .unwrap();
+        assert!(board.to_string().contains(task), "{board}");
+        for (method, params) in [
+            ("work_item.goals", json!({})),
+            ("project.list", json!({})),
+            ("gate.list", json!({})),
+            ("result.list", json!({ "project_id": t.project })),
+            ("review.get", about.clone()),
+        ] {
+            whole.call(method, params.clone(), None).await.unwrap();
+            assert_eq!(
+                code(part.call(method, params, None).await),
+                "SCOPE_FORBIDDEN"
+            );
+        }
+        let winner = race::of(&seen, 0, "workspace_id");
+        let at = json!({ "workspace_id": winner });
+        let made = whole.call("checkpoint.list", at, None).await.unwrap();
+        let ids = made.as_array().unwrap().iter();
+        let ids: Vec<_> = ids.map(|one| one["id"].clone()).collect();
+        let between = json!({ "from": ids[0], "to": ids[ids.len() - 1] });
+        let diff = whole.call("checkpoint.diff", between, None).await.unwrap();
+        assert!(diff.to_string().contains("answer.txt"), "{diff}");
+        assert_eq!(
+            code(part.call("race.get", about.clone(), None).await),
+            "SCOPE_FORBIDDEN"
+        );
+
+        let cards = whole.call("feed.list", json!({}), None).await.unwrap();
+        let mut cards = cards["cards"].as_array().unwrap().iter();
+        let card = cards.find(|card| card["kind"] == "race").unwrap();
+        let answer =
+            json!({ "card_id": card["card_id"], "version": card["version"], "choice": "1" });
+        // It cannot start one, nor choose past the card.
+        for method in ["race.start", "race.pick", "work_item.create"] {
+            let asked = whole.call(method, about.clone(), Some(sei_client::new_key()));
+            assert_eq!(code(asked.await), "SCOPE_FORBIDDEN", "{method}");
+        }
+        let key = sei_client::new_key();
+        for _ in 0..2 {
+            let given = whole.call("feed.respond", answer.clone(), Some(key.clone()));
+            given.await.unwrap();
+        }
+        let race = whole.call("race.get", about.clone(), None).await.unwrap();
+        assert_eq!(race["picked"], race["candidates"][0]["task_id"]);
+        assert_eq!(race["picks"].as_array().unwrap().len(), 1, "{race}");
+
+        // Without any device it would not even listen.
+        let all = remote::devices(&t.home);
+        let mut wholes = all
+            .iter()
+            .filter(|one| !one.to_string().contains(&t.project));
+        let whole_id = wholes.next().unwrap()["id"].as_str().unwrap();
+        assert!(wholes.next().is_none(), "{all:?}");
+        assert_eq!(remote::run(&t.home, &["device", "revoke", whole_id]).0, 0);
+        for (method, params) in [("race.get", about), ("feed.respond", answer)] {
+            let asked = whole.call(method, params, Some(sei_client::new_key()));
+            assert_eq!(code(asked.await), "DEVICE_REVOKED", "{method}");
+        }
+    });
+    assert_eq!(t.compare(task)["picks"].as_array().unwrap().len(), 1);
+}
+
 /// What an application that is not in Rust saw of a Session it stopped. `command` gets the
 /// invitation and the Session.
 fn seen_by(mut command: Command) {
@@ -198,4 +314,18 @@ fn an_application_in_swift_uses_the_package_made_for_it() {
     let mut swift = Command::new(app);
     swift.arg(device.path());
     seen_by(swift);
+}
+
+/// `SEI_KOTLIN_APP` starts `sdk.kt` built with the package for Kotlin; see
+/// `scripts/check-kotlin.sh`.
+#[test]
+fn an_application_in_kotlin_uses_the_package_made_for_it() {
+    let Some(app) = std::env::var_os("SEI_KOTLIN_APP") else {
+        eprintln!("skipped: SEI_KOTLIN_APP is not set");
+        return;
+    };
+    let device = tempfile::tempdir().unwrap();
+    let mut kotlin = Command::new(app);
+    kotlin.arg(device.path());
+    seen_by(kotlin);
 }

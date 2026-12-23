@@ -50,6 +50,9 @@ pub enum Bot {
         /// The same, about its conversation so far.
         #[arg(long)]
         btw: bool,
+        /// A text or an image that goes with it. `evt_…#1` is the second one of an earlier message.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["ephemeral", "btw"])]
+        attach: Vec<String>,
     },
     /// Change what a Bot runs on, or where it may work. Either ends what it may start by itself
     /// there.
@@ -249,12 +252,13 @@ pub async fn run(home: &Path, action: Bot) -> Done {
             message,
             ephemeral,
             btw,
+            attach,
         } => {
             let bot = find(home, &bot).await?;
             let mode = match (ephemeral, btw) {
                 (true, _) => "ephemeral",
                 (_, true) => "btw",
-                _ => return send(home, &bot, message.unwrap_or_default()).await,
+                _ => return send(home, &bot, message.unwrap_or_default(), &attach).await,
             };
             return aside::ask(home, text(&bot, "id"), mode, message, (None, None)).await;
         }
@@ -385,9 +389,10 @@ async fn answer(home: &Path, action: Proposals) -> Done {
     Ok(())
 }
 
-async fn send(home: &Path, bot: &Value, message: String) -> Done {
+async fn send(home: &Path, bot: &Value, message: String, attach: &[String]) -> Done {
     let before = open_tasks(home, bot).await?;
-    let params = json!({ "target": bot["id"], "content": message, "interactive": attended() });
+    let params = json!({ "target": bot["id"], "content": message, "interactive": attended(),
+        "attach": crate::attach::hand_over(home, attach).await? });
     let sent = (call(home, "agent.send", params, Some(new_key())).await).map_err(fail)?;
     if sent["redacted"] == true {
         eprintln!("a secret was removed from this message; the Bot gets it without");

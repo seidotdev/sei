@@ -280,14 +280,13 @@ async fn one(
 ) -> Result<(Verdict, Vec<String>), String> {
     let said = |e: SeiError| e.message;
     let prepared = prepare(shared, None, &choice.provider, false, &Value::Null).await;
-    let (program, _) = prepared.map_err(said)?;
+    prepared.map_err(said)?;
     let (cwd, limits) = aside::room(shared).map_err(said)?;
     let asked = aside::Asked {
         about: of.about,
         purpose: "review",
         counts_for: Some(id),
         choice: choice.clone(),
-        program,
         instructions: REVIEWS.into(),
         prompt: prompt.to_owned(),
         cwd,

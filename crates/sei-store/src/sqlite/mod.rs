@@ -23,6 +23,7 @@ mod lead;
 mod wording;
 pub use census::Census;
 pub use diary::DiaryCursor;
+mod attachments;
 mod checkpoints;
 mod graph;
 mod group_commit;

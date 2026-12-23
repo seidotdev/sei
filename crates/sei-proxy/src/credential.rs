@@ -30,6 +30,8 @@ pub enum Kind {
     Discord,
     /// Feishu as well, which is the same service at another address.
     Lark,
+    /// A mailbox: `url` is where its mail is read, and `auth` its password.
+    Email,
     /// The secret with which GitHub, or any service that follows Standard Webhooks, signs what it
     /// tells. The daemon alone uses these as well.
     Github,
@@ -51,9 +53,12 @@ pub struct Credential {
     /// GitHub, the token that writes comments.
     #[serde(default)]
     pub app: Option<AuthRef>,
-    /// The ID of the app at Lark, which is no secret; `auth` is the app's secret.
+    /// The ID of the app at Lark, or the address of a mailbox, neither of which is a secret.
     #[serde(default)]
     pub id: Option<String>,
+    /// Where a mailbox sends from. Without it, it only takes mail in.
+    #[serde(default)]
+    pub send: Option<Url>,
     /// The harness it is for, one of [`HARNESSES`] or of a plugin.
     #[serde(default)]
     pub harness: Option<String>,
@@ -148,8 +153,28 @@ impl Credential {
         if self.kind != Kind::Mcp && (self.kind == Kind::Webhook) == self.somewhere() {
             return Err("url is set for every kind but webhook");
         }
-        if url.scheme() != "https" && !(test && url.scheme() == "http") {
-            return Err("url starts with https://");
+        let mail = self.kind == Kind::Email;
+        let (safe, plain) = if mail {
+            ("imaps", "imap")
+        } else {
+            ("https", "http")
+        };
+        if url.scheme() != safe && !(test && url.scheme() == plain) {
+            return Err(match mail {
+                true => "the url of a mailbox starts with imaps://",
+                false => "url starts with https://",
+            });
+        }
+        if let Some(send) = &self.send {
+            let known = send.scheme() == "smtps" || (test && send.scheme() == "smtp");
+            let bare = send.host_str().is_some_and(|host| !host.is_empty())
+                && send.username().is_empty()
+                && send.password().is_none()
+                && ["", "/"].contains(&send.path())
+                && send.query().or(send.fragment()).is_none();
+            if !mail || !known || !bare {
+                return Err("send is only for kind = \"email\", and is smtps:// with a host");
+            }
         }
         if !url.username().is_empty()
             || url.password().is_some()
@@ -157,6 +182,9 @@ impl Credential {
             || url.fragment().is_some()
         {
             return Err("url has only a host and a path");
+        }
+        if mail && (url.host_str().is_none_or(str::is_empty) || !["", "/"].contains(&url.path())) {
+            return Err("the url of a mailbox has only a host");
         }
         if self.kind == Kind::Git && url.path() != "/" {
             return Err("the url of a Git host has no path");
@@ -172,7 +200,17 @@ impl Credential {
         let word = |id: &String| {
             !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         };
-        if self.id.as_ref().map(word) != (self.kind == Kind::Lark).then_some(true) {
+        // It becomes a line of a mail, so nothing in it may end one.
+        let address = |id: &String| {
+            let plain = |c: char| c.is_ascii_graphic() && !"<>\"(),:;\\[]".contains(c);
+            id.split_once('@').is_some_and(|(who, at)| {
+                !who.is_empty() && at.contains('.') && !at.contains('@') && id.chars().all(plain)
+            })
+        };
+        if mail && self.id.as_ref().map(address) != Some(true) {
+            return Err("id is set for kind = \"email\": the address of the mailbox");
+        }
+        if !mail && self.id.as_ref().map(word) != (self.kind == Kind::Lark).then_some(true) {
             return Err("id is set for kind = \"lark\", and only there: the ID of your app, cli_…");
         }
         if (self.oauth.is_some() || self.aws.is_some()) && self.kind != Kind::Service {

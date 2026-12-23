@@ -677,7 +677,7 @@ impl PluginStore for StorePool {
             tx.execute(
                 &format!(
                     "INSERT INTO harness_checks(harness,print,missing_json,checked_at) VALUES(?,?,?,{NOW})
-                     ON CONFLICT DO UPDATE SET missing_json=excluded.missing_json,checked_at=excluded.checked_at"
+                     ON CONFLICT DO UPDATE SET missing_json=excluded.missing_json,checked_at=excluded.checked_at,account=NULL"
                 ),
                 (&harness, &print, serde_json::to_string(&missing)?),
             )?;
@@ -691,6 +691,29 @@ impl PluginStore for StorePool {
     async fn harness_checks(&self, harness: &str) -> StoreResult<Vec<HarnessCheck>> {
         let harness = harness.to_owned();
         self.reading(move |db| harness_checks(db, &harness)).await
+    }
+
+    async fn harness_check_holds(
+        &self,
+        harness: &str,
+        print: &str,
+        who: &str,
+    ) -> StoreResult<bool> {
+        let of = [harness, print, who].map(str::to_owned);
+        self.queued(move |tx| {
+            let holds = tx.execute(
+                "UPDATE harness_checks SET account=?3 WHERE harness=?1 AND print=?2 AND coalesce(account,?3)=?3",
+                of.each_ref(),
+            )?;
+            if holds == 0 {
+                tx.execute(
+                    "DELETE FROM harness_checks WHERE harness=?1 AND print=?2 AND ?3<>''",
+                    of.each_ref(),
+                )?;
+            }
+            Ok(holds > 0)
+        })
+        .await
     }
 
     async fn plugin_hooks(&self, project: ProjectId) -> StoreResult<Vec<PluginHook>> {

@@ -14,8 +14,8 @@ pub enum Channel {
     ///
     /// To change a channel, add it again.
     Add {
-        /// The name of the credential. Its kind is telegram, slack, discord, lark, github
-        /// or webhook.
+        /// The name of the credential. Its kind is telegram, slack, discord, lark, email,
+        /// github or webhook.
         credential: String,
         /// The full ID of the project that Tasks made of messages belong to.
         #[arg(long)]
@@ -25,7 +25,8 @@ pub enum Channel {
         bot: Option<String>,
         /// Your own ID there. Messages from anybody else are marked as from outside, and a Task
         /// made of them runs only in a sandbox. For events, everybody whose doing may start a
-        /// Task; the only one that a webhook has is `service`.
+        /// Task; the only one that a webhook has is `service`. Not for mail, which anybody can
+        /// write in your name.
         #[arg(long, value_name = "SENDER", value_delimiter = ',')]
         allow: Vec<String>,
     },

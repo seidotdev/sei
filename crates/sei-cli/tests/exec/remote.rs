@@ -59,7 +59,7 @@ pub fn paired(dir: &Path, label: &str, more: &[&str]) -> (tempfile::TempDir, Str
     (device, id["id"].as_str().unwrap().to_owned())
 }
 
-fn devices(dir: &Path) -> Vec<serde_json::Value> {
+pub fn devices(dir: &Path) -> Vec<serde_json::Value> {
     let (_, list, _) = run(dir, &["device", "list", "--json"]);
     let list: serde_json::Value = serde_json::from_str(&list).unwrap();
     list["devices"].as_array().unwrap().clone()

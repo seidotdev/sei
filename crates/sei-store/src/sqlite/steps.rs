@@ -325,7 +325,14 @@ fn open(tx: &Transaction<'_>, session: AgentId) -> Result<(DelegatedSession, Str
         )?;
         step.name = name;
     }
-    let input = session::prompt(tx, session, physical, &step.state.prompt, ActorKind::System)?;
+    let input = session::prompt(
+        tx,
+        session,
+        physical,
+        &step.state.prompt,
+        &[],
+        ActorKind::System,
+    )?;
     turn.prompt_event_id = Some(input);
     step.state.turn = Some(turn.clone());
     step.store(tx)?;

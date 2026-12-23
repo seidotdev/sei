@@ -19,7 +19,7 @@ use tokio::{net::TcpListener, sync::watch, task::JoinHandle, time::Instant};
 /// How long Telegram holds back its answer while there is nothing new, in seconds.
 const HELD: u64 = 50;
 /// How long any other request may take.
-const ANSWER: Duration = Duration::from_secs(30);
+pub(super) const ANSWER: Duration = Duration::from_secs(30);
 /// Slack sends a ping more often than this, and the others answer ours.
 const SILENCE: Duration = Duration::from_secs(90);
 /// Most pieces of one event, and most events that are in pieces at a time.
@@ -27,7 +27,7 @@ const PIECES: usize = 64;
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(300);
 /// Nothing was sent, so it is tried again after so many seconds.
-const UNREACHED: u32 = 30;
+pub(super) const UNREACHED: u32 = 30;
 
 /// Longest notice, how long one may take to arrive, and how many arrive at a time.
 const NOTICE: usize = 1024 * 1024;
@@ -63,7 +63,7 @@ fn invalid(message: &str) -> SeiError {
     error(ErrorCode::InvalidParams, message)
 }
 
-fn why(refused: Refused) -> String {
+pub(super) fn why(refused: Refused) -> String {
     match refused {
         Refused::Address(why) => why.into(),
         Refused::Elsewhere => proxy::ELSEWHERE.into(),
@@ -343,6 +343,7 @@ async fn serve(
                     "telegram" => telegram(shared, id, &channel, &mut from, &mut up).await,
                     "discord" => discord(shared, id, &channel, &mut seat, &mut up).await,
                     "lark" => lark(shared, id, &channel, &mut up).await,
+                    "email" => mail::receive(shared, id, &channel, &mut from, &mut up).await,
                     _ => slack(shared, id, &channel, &mut up).await,
                 };
                 if up {
@@ -716,22 +717,26 @@ async fn send(
                     }
                     continue;
                 }
-                let (method, params) = said::sending(&channel.kind, &thread, &text);
                 let credential = match channel.kind.as_str() {
                     "github" => format!("{}/app", channel.credential),
                     _ => channel.credential.clone(),
                 };
-                let asked =
-                    (shared.proxy).post(&credential, &method, &params, ANSWER, &shared.ambient);
-                let fact = match asked.await {
-                    _ if shared.proxy.chat(&credential).is_none() => {
-                        PartFact::Refused("its credential in config.toml has no app token".into())
+                let fact = if channel.kind == "email" {
+                    mail::send(shared, &credential, &operation, &thread, &text).await
+                } else {
+                    let (method, params) = said::sending(&channel.kind, &thread, &text);
+                    let asked =
+                        (shared.proxy).post(&credential, &method, &params, ANSWER, &shared.ambient);
+                    match asked.await {
+                        _ if shared.proxy.chat(&credential).is_none() => PartFact::Refused(
+                            "its credential in config.toml has no app token".into(),
+                        ),
+                        Ok((status, later, answer)) => {
+                            said::became(&channel.kind, status, later, &answer)
+                        }
+                        Err(e @ Refused::Lost(_)) => PartFact::Unknown(why(e)),
+                        Err(_) => PartFact::Later(UNREACHED),
                     }
-                    Ok((status, later, answer)) => {
-                        said::became(&channel.kind, status, later, &answer)
-                    }
-                    Err(e @ Refused::Lost(_)) => PartFact::Unknown(why(e)),
-                    Err(_) => PartFact::Later(UNREACHED),
                 };
                 let state = match fact {
                     PartFact::Sent(_) => "sent",
@@ -784,7 +789,7 @@ pub(super) async fn connect(shared: &Arc<Shared>, params: &Value) -> Result<Valu
     let text = |name: &str| params[name].as_str().unwrap_or_default();
     let credential = text("credential");
     let kind = shared.proxy.chat(credential).ok_or_else(|| {
-        invalid("config.toml has no credential of that name with the kind telegram, slack, discord, lark, github or webhook")
+        invalid("config.toml has no credential of that name with the kind telegram, slack, discord, lark, email, github or webhook")
     })?;
     if tells(kind) && shared.webhooks.is_none() {
         return Err(invalid(

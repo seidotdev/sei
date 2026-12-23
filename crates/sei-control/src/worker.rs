@@ -870,11 +870,11 @@ impl Runtime {
             env: record.env,
             harness: record.harness,
             thread: record.thread,
+            print: (record.context["print"].as_str()).map(str::to_owned),
             context: record.context,
             tools: greeted.tools,
             pinned: false,
             leases: Default::default(),
-            print: None,
             running: Some(Running {
                 process,
                 link: greeted.link,
@@ -1132,6 +1132,16 @@ pub(crate) struct TurnHost<'a> {
     pub account: Option<sei_types::store::Account>,
     /// Who pays for an aside, once its thread was open.
     pub opened: Option<sei_types::store::Opened>,
+    /// What its harness was seen to do. Outside of a sandbox that holds for one login.
+    pub tried: Option<Tried>,
+    /// It turned out to be another login, so nothing was sent.
+    pub another: std::sync::atomic::AtomicBool,
+}
+
+/// Which harness was tried out, and what stands for all that it was then.
+pub(crate) struct Tried {
+    pub harness: String,
+    pub print: String,
 }
 
 fn invalid(message: &str) -> SeiError {
@@ -1175,7 +1185,34 @@ impl<'a> TurnHost<'a> {
             derived: None,
             account: None,
             opened: None,
+            tried: None,
+            another: Default::default(),
         }
+    }
+
+    /// Who is signed in is known only once it runs. Nothing was sent yet.
+    async fn untried(
+        &self,
+        opened: &sei_types::store::Opened,
+    ) -> Result<Option<sei_types::store::Refused>, SeiError> {
+        use sei_store::PluginStore;
+        let (Some(tried), Some(who)) = (&self.tried, &opened.who) else {
+            return Ok(None);
+        };
+        let holds = self
+            .store
+            .harness_check_holds(&tried.harness, &tried.print, who);
+        let another = !holds.await?;
+        self.another
+            .store(another, std::sync::atomic::Ordering::Relaxed);
+        Ok(another.then(|| sei_types::store::Refused {
+            why: sei_types::store::Limit::Untried,
+            reason: format!(
+                "somebody else is signed in to {0} now than when it was tried out, so nothing was \
+                 sent. Do it again, and Sei tries {0} out first",
+                tried.harness
+            ),
+        }))
     }
 
     /// The same for an aside: whatever it reports is dropped here.
@@ -1186,7 +1223,10 @@ impl<'a> TurnHost<'a> {
     ) -> Result<Value, SeiError> {
         let opened: sei_types::store::Opened = serde_json::from_value(params)
             .map_err(|_| invalid("an open thread needs to say if it was resumed"))?;
-        let refused = (self.store.may_ask(about, opened.subscription, self.daily)).await?;
+        let refused = match self.untried(&opened).await? {
+            None => (self.store.may_ask(about, opened.subscription, self.daily)).await?,
+            refused => refused,
+        };
         self.opened = Some(opened);
         Ok(json!(sei_types::store::Handover {
             refused,
@@ -1353,10 +1393,15 @@ impl<'a> TurnHost<'a> {
                 let opened: sei_types::store::Opened = serde_json::from_value(params)
                     .map_err(|_| invalid("an open thread needs to say if it was resumed"))?;
                 // Only now is it known who pays. Nothing was sent yet.
-                let refused = (self
-                    .store
-                    .may_send(self.session, opened.subscription, self.daily))
-                .await?;
+                let refused = match self.untried(&opened).await? {
+                    None => {
+                        let may =
+                            self.store
+                                .may_send(self.session, opened.subscription, self.daily);
+                        may.await?
+                    }
+                    refused => refused,
+                };
                 if refused.is_some() {
                     let given = sei_types::store::Handover {
                         refused,
@@ -1699,6 +1744,7 @@ mod tests {
             .await
             .unwrap();
         let delegation = SessionDelegation {
+            attach: Vec::new(),
             idempotency_key: "s".into(),
             workspace_id: workspace.workspace_id,
             title: "t".into(),

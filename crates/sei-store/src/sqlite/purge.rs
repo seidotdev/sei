@@ -657,7 +657,7 @@ fn forget_session(tx: &Transaction<'_>, agent: AgentId) -> Result<()> {
         [&agent],
     )?;
     tx.execute(
-        "UPDATE agent_queue_items SET content=NULL,
+        "UPDATE agent_queue_items SET content=NULL,attachments_json=NULL,
          status=CASE WHEN status IN ('pending','paused') THEN 'cancelled' ELSE status END WHERE agent_id=?",
         [&agent],
     )?;
@@ -820,6 +820,7 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
             invalidate_bindings(tx, readers)?;
         }
     }
+    super::attachments::forget(tx, manifest.scope.blobs())?;
     tx.execute(
         "UPDATE rpc_idempotency_receipts SET response_json=? WHERE kind='purge_outbox' AND idempotency_key=? AND response_json IS NULL",
         (String::from_utf8(manifest.encode()?).map_err(|_| StoreError::Reconcile)?, &manifest.idempotency_key),

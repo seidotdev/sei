@@ -292,10 +292,12 @@ impl Session {
             }
         };
         let who = (&about.email, &about.organization, &about.api_provider);
+        let who = (about.email.is_some())
+            .then(|| account(&json!(["claude", who])))
+            .flatten();
         let opened = Opened {
-            account_ref: (about.email.is_some())
-                .then(|| account(&json!(["claude", who])))
-                .flatten(),
+            account_ref: who.clone(),
+            who,
             // With a key, a plan that is there as well does not pay.
             subscription: about.subscription_type.is_some()
                 && matches!(
@@ -328,10 +330,25 @@ impl Session {
         self.replying
     }
 
-    pub async fn send(&mut self, prompt: &str) -> Result<String, Undelivered> {
+    pub async fn send(
+        &mut self,
+        prompt: &str,
+        images: &[&super::Attached],
+    ) -> Result<String, Undelivered> {
         let id = uuid::Uuid::new_v4().to_string();
+        let content = match images {
+            [] => json!(prompt),
+            images => {
+                let seen = images.iter().map(|image| {
+                    json!({ "type": "image", "source": { "type": "base64",
+                        "media_type": image.media_type, "data": image.data } })
+                });
+                seen.chain([json!({ "type": "text", "text": prompt })])
+                    .collect()
+            }
+        };
         let message = json!({ "type": "user", "uuid": id, "session_id": self.thread,
-            "message": { "role": "user", "content": prompt }, "parent_tool_use_id": null });
+            "message": { "role": "user", "content": content }, "parent_tool_use_id": null });
         self.prompt = Some(id.clone());
         let sent = self
             .client

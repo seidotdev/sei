@@ -15,6 +15,7 @@ path = "src/main.rs"
 jiff = "1.0.3"
 agent-client-protocol = { version = "5.9.0", features = ["stdio"] }
 clap = { version = "4", features = ["derive"] }
+data-encoding = "2"
 nix = { version = "0.31", features = ["feature", "hostname", "process", "term"] }
 rmcp = { version = "3.9.0", default-features = false, features = ["server"] }
 qrcode = { version = "0.14", default-features = false }
@@ -31,7 +32,6 @@ tempfile = "3"
 tokio = { version = "1", features = ["io-std", "rt-multi-thread", "signal", "time"] }
 
 [dev-dependencies]
-data-encoding = "2"
 sei-client = { path = "../sei-client" }
 sei-relay = { path = "../sei-relay" }
 sei-store = { path = "../sei-store" }

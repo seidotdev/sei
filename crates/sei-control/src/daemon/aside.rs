@@ -86,6 +86,16 @@ pub(super) async fn alone(
     host.daily = view.daily;
     host.aside = Some(about);
     let provider = asked.choice.provider.clone();
+    // As it is now, which can be another one than when this was asked for.
+    let ready = harnesses::ready(view, None, &provider, Hold::Bare, &Brought::default()).await;
+    let chain = match ready {
+        Ok(chain) => chain,
+        Err(why) => return Some(Err(error(ErrorCode::ProviderPreflightFailed, &why))),
+    };
+    host.tried = Some(crate::worker::Tried {
+        harness: provider.clone(),
+        print: chain.print,
+    });
     let started = Runtime::start(
         &session,
         None,
@@ -101,7 +111,7 @@ pub(super) async fn alone(
     };
     let activity = json!({ "cwd": asked.cwd, "prompt": asked.prompt, "model": asked.choice.model,
         "engine": provider, "instructions": asked.instructions, "delegates": true, "aside": true,
-        "program": asked.program, "run_marker": session.physical_session_id, "limits": asked.limits,
+        "program": chain.program, "run_marker": session.physical_session_id, "limits": asked.limits,
         "head": { "segment_id": 0, "path_version": 0, "expected_end_seq": 0 },
         "capture": sei_types::event::CapturePolicy::default() });
     let mut given = false;
@@ -176,7 +186,6 @@ pub(super) struct Asked {
     /// The Task whose budget it counts against.
     pub counts_for: Option<sei_types::id::WorkItemId>,
     pub choice: Choice,
-    pub program: std::path::PathBuf,
     pub instructions: String,
     pub prompt: String,
     pub cwd: std::path::PathBuf,
@@ -237,7 +246,7 @@ async fn prepared(view: &View, params: &Value) -> Result<Asked, SeiError> {
         earlier => serde_json::from_value(earlier.clone())
             .map_err(|_| invalid("earlier is a list of questions with their answers"))?,
     };
-    let (program, _) = prepare(view, None, &choice.provider, false, &Value::Null).await?;
+    prepare(view, None, &choice.provider, false, &Value::Null).await?;
     let mut prompt = String::new();
     if let Some(bot) = &bot {
         let board = crate::bots::overview(&view.store, bot).await?;
@@ -274,7 +283,6 @@ async fn prepared(view: &View, params: &Value) -> Result<Asked, SeiError> {
         purpose: "question",
         counts_for: None,
         choice,
-        program,
         instructions,
         prompt,
         cwd,

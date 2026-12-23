@@ -171,6 +171,8 @@ pub struct Session {
     contained: bool,
     /// Whether it is only tried out, and gets nothing of what it asks for.
     refuses: bool,
+    /// Whether it takes images.
+    sees: bool,
     /// What this engine can and cannot do, until the history says it.
     abilities: Option<String>,
     turn: Option<String>,
@@ -376,6 +378,7 @@ impl Session {
             approvals,
             contained: spec.launch.is_some(),
             refuses: spec.launch.as_ref().is_some_and(|launch| launch.refuse),
+            sees: about.agent_capabilities.prompt_capabilities.image,
             abilities: Some(abilities),
             turn: None,
             reply: None,
@@ -397,11 +400,27 @@ impl Session {
     }
 
     /// The protocol confirms a prompt only by answering it, which is the end of its turn.
-    pub async fn send(&mut self, prompt: &str) -> Result<String, Undelivered> {
+    pub async fn send(
+        &mut self,
+        prompt: &str,
+        images: &[&super::Attached],
+    ) -> Result<String, Undelivered> {
         let turn = uuid::Uuid::new_v4().to_string();
         let gone = || Undelivered::NotSent("the engine was gone before the prompt".into());
         let events = self.sender.upgrade().ok_or_else(gone)?;
-        let prompt = PromptRequest::new(self.id.clone(), vec![prompt.into()]);
+        if !images.is_empty() && !self.sees {
+            return Err(Undelivered::NotSent(
+                "this harness takes no images, so nothing of the message was sent".into(),
+            ));
+        }
+        let mut content: Vec<ContentBlock> = vec![prompt.into()];
+        content.extend(images.iter().map(|image| {
+            ContentBlock::Image(ImageContent::new(
+                image.data.clone(),
+                image.media_type.clone(),
+            ))
+        }));
+        let prompt = PromptRequest::new(self.id.clone(), content);
         let asked = turn.clone();
         let answered = async move |result: Result<PromptResponse, _>| {
             // A lost connection says nothing about the turn. The channel then closes instead.

@@ -118,6 +118,7 @@ impl Space {
 
     fn say(&self, bot: AgentId, key: &str, attended: bool) -> Answer<QueueItemId> {
         let input = QueueInput {
+            attach: Vec::new(),
             idempotency_key: key.into(),
             session_id: bot,
             content: "tidy up".into(),
@@ -610,6 +611,7 @@ fn contradicting_goals_pause_only_conflicting_actions_and_raise_one_owner_card()
     s.runs(cache, "r1", Outcome::Succeeded);
     s.runs(docs, "r2", Outcome::Succeeded);
     let guidance = QueueInput {
+        attach: Vec::new(),
         idempotency_key: "steer".into(),
         session_id: bot,
         content: "and this".into(),
@@ -1058,6 +1060,7 @@ fn nothing_starts_by_itself_past_what_somebody_allowed() {
     let guided = |key: &str, attended| {
         let turn = s.turn(bot, key, true);
         let guidance = QueueInput {
+            attach: Vec::new(),
             idempotency_key: format!("guide {key}"),
             session_id: bot,
             content: "and this".into(),
@@ -1158,6 +1161,7 @@ fn a_stop_keeps_everything_from_starting_until_it_is_released() {
         block_on(s.pool.delegate_session(
             &StoreCaller::Host,
             &SessionDelegation {
+                attach: Vec::new(),
                 idempotency_key: key.into(),
                 workspace_id: place,
                 title: "t".into(),
@@ -1319,6 +1323,7 @@ fn a_stopped_goal_holds_its_own_work_only() {
     s.ran(run, Outcome::Cancelled);
     block_on(s.pool.stop(&StoreCaller::Host, "stop2", scope)).unwrap();
     let go_on = SessionResumption {
+        attach: Vec::new(),
         idempotency_key: "on".into(),
         session_id: session,
         provider: "codex".into(),
@@ -1693,6 +1698,7 @@ fn a_lead_is_woken_once_for_all_and_after_the_person() {
     assert_eq!(waits.len(), 1);
     // Only Sei itself speaks as Sei.
     let posing = QueueInput {
+        attach: Vec::new(),
         idempotency_key: "posing".into(),
         session_id: bot,
         content: "tidy up".into(),
@@ -4789,6 +4795,7 @@ fn a_bot_notes_only_what_its_owner_tells_it_and_what_went_stays_out() {
     let by_hand = || why(s.notes(&woken, "The user works by hand.", None, None));
     assert!(by_hand().contains("your owner started"));
     let word = QueueInput {
+        attach: Vec::new(),
         idempotency_key: "word".into(),
         session_id: bot,
         content: "and be brief".into(),

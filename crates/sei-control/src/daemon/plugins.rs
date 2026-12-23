@@ -14,7 +14,7 @@ use sei_types::{
     store::{Plugin, PluginCall, PluginContent, PluginOutcome, StopScope},
 };
 use sei_worker::{
-    plugin::{Room, start},
+    plugin::{Room, over, start},
     process::Guard,
 };
 use std::{
@@ -597,7 +597,7 @@ struct Launched {
     /// Where it sees its own files, and those of the project.
     place: PathBuf,
     project: Option<PathBuf>,
-    _own: tempfile::TempDir,
+    own: tempfile::TempDir,
 }
 
 fn launch(
@@ -620,7 +620,7 @@ fn launch(
         child,
         place: placed.plugin,
         project: placed.project,
-        _own: own,
+        own,
     })
 }
 
@@ -656,6 +656,7 @@ async fn tries(shared: &Shared, new: &PluginContent) -> Result<(), SeiError> {
         plugin: it.place.to_string_lossy().into_owned(),
         project: None,
     });
+    let pid = it.child.id().unwrap_or_default();
     let answered = async {
         let (to, from) = (it.child.stdin.as_mut()?, it.child.stdout.as_mut()?);
         let _ = to
@@ -666,7 +667,11 @@ async fn tries(shared: &Shared, new: &PluginContent) -> Result<(), SeiError> {
         from.read_until(b'\n', &mut line).await.ok()?;
         serde_json::from_slice::<FromPlugin>(&line).ok()
     };
-    let answered = timeout(TRIAL, answered).await.ok().flatten();
+    let mut above = None;
+    let answered = tokio::select! {
+        answered = timeout(TRIAL, answered) => answered.ok().flatten(),
+        why = over(pid, it.own.path()) => { above = Some(why); None }
+    };
     let busy = Busy::new(&Arc::new(watch::channel(0).0));
     if !gone(it.child, it.guard, busy, false).await {
         return Err(no("it was told to end and was not seen gone"));
@@ -674,7 +679,7 @@ async fn tries(shared: &Shared, new: &PluginContent) -> Result<(), SeiError> {
     if answered.is_some() {
         return Ok(());
     }
-    let mut why = "it starts, but gives no answer".to_owned();
+    let mut why = above.unwrap_or("it starts, but gives no answer").to_owned();
     if let Some(errors) = errors
         && let Ok(Ok(words)) = timeout(LEAVE, errors).await
         && !words.is_empty()
@@ -712,7 +717,7 @@ async fn run(
         guard,
         place,
         project,
-        _own,
+        own,
     } = match started {
         Ok(started) => started,
         Err(e) => return failed(format!("it could not be started: {e}")),
@@ -730,7 +735,9 @@ async fn run(
         plugin: path(place),
         project: project.map(path),
     };
+    let pid = child.id().unwrap_or_default();
     let talked = tokio::select! {
+        why = over(pid, own.path()) => (PluginOutcome::Failed, Some(why.to_owned()), Err(why.to_owned())),
         done = talk(shared, manifest, plugin, asked, id, call, &mut child) => done,
         why = stop => (PluginOutcome::Cancelled, Some(why.to_owned()), Err(why.to_owned())),
     };

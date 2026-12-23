@@ -8,6 +8,7 @@ use sei_types::{
     id::{DeviceId, HostId},
     store::{DelegatedSession, HostCopy, HostFacts, HostView},
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// How often what a machine has is compared with what it still needs.
 const TIDY: Duration = Duration::from_secs(600);
@@ -21,10 +22,10 @@ fn invalid(message: &str) -> SeiError {
 /// Work with the machine that connected as `device` until it leaves.
 pub(super) async fn serve(shared: Arc<Shared>, framed: UnixStream, device: DeviceId) {
     let (opener, mut asked) = streams::over(framed, true);
-    let proxy = shared.path.join(proxy::SOCKET);
+    let space = shared.path.clone();
     let requests = tokio::spawn(async move {
         while let Some(stream) = asked.recv().await {
-            tokio::spawn(forward(proxy.clone(), stream));
+            tokio::spawn(forward(space.clone(), stream));
         }
     });
     match meet(&shared, &opener, device).await {
@@ -65,10 +66,27 @@ pub(super) async fn serve(shared: Arc<Shared>, framed: UnixStream, device: Devic
 
 /// The one thing a machine may ask for: to have a Worker's request passed on, which carries a
 /// permission of its own.
-async fn forward(proxy: std::path::PathBuf, mut stream: Stream) {
+async fn forward(space: std::path::PathBuf, mut stream: Stream) {
     let head = tokio::time::timeout(streams::SOON, streams::hear::<Value>(&mut stream)).await;
-    if matches!(head, Ok(Ok(head)) if head["op"] == "proxy")
-        && let Ok(mut near) = UnixStream::connect(proxy).await
+    if !matches!(head, Ok(Ok(head)) if head["op"] == "proxy") {
+        return;
+    }
+    // A harness that is only tried out there asks the model that Sei plays.
+    let trial = format!(" /llm/{}/", harnesses::TRIAL);
+    let mut start = Vec::new();
+    while start.len() < 1024 && !start.contains(&b'\n') {
+        match stream.read_buf(&mut start).await {
+            Ok(1..) => {}
+            _ => return,
+        }
+    }
+    let line = start.split(|b| *b == b'\n').next().unwrap_or_default();
+    let to = match String::from_utf8_lossy(line).contains(&trial) {
+        true => harnesses::SOCKET,
+        false => proxy::SOCKET,
+    };
+    if let Ok(mut near) = UnixStream::connect(space.join(to)).await
+        && near.write_all(&start).await.is_ok()
     {
         let _ = tokio::io::copy_bidirectional(&mut stream, &mut near).await;
     }
@@ -274,6 +292,16 @@ pub(crate) struct Elsewhere {
 }
 
 impl Shared {
+    /// The connected machines that have this harness, and what they are called.
+    pub(super) async fn having(&self, harness: &str) -> Result<Vec<(Remote, String)>, SeiError> {
+        let all = self.store.hosts().await?.into_iter();
+        let there = all.filter_map(|view| {
+            let remote = self.remote(view.host_id?);
+            (remote.program(harness).is_ok()).then_some((remote, view.name))
+        });
+        Ok(there.collect())
+    }
+
     /// How long a machine may be away before its work goes on without it.
     pub(super) fn away(&self) -> Duration {
         self.window * 5

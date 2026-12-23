@@ -32,6 +32,7 @@ fn spec(dir: &Path, like: &str, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         access: Access::Write,
     }];
     let spec = TurnSpec {
+        attached: Vec::new(),
         delegates: false,
         aside: false,
         engine: Engine::OpenCode,
@@ -359,4 +360,24 @@ async fn a_model_to_ask_does_not_replace_the_sandbox() {
     assert!(model_name(&spec).is_some());
     let refused = arguments(&spec).err().unwrap().to_string();
     assert!(refused.contains("only in a sandbox"), "{refused}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_goes_only_to_an_engine_that_takes_pictures() {
+    let dir = tempfile::tempdir().unwrap();
+    for (like, taken) in [("resume,system", false), ("resume,system,image", true)] {
+        let (mut spec, _outs) = spec(dir.path(), like, "hi");
+        spec.attached = vec![super::super::Attached {
+            name: "shot.png".into(),
+            media_type: "image/png".into(),
+            data: "iVBOR".into(),
+        }];
+        let mut runtime = None;
+        let outcome = run_turn(&mut runtime, spec, pending()).await.unwrap();
+        assert_eq!(outcome.not_sent.is_none(), taken, "{like}");
+        assert_eq!(log(dir.path()).contains("session/prompt"), taken, "{like}");
+        if let Some(runtime) = runtime {
+            runtime.stop().await;
+        }
+    }
 }

@@ -790,6 +790,8 @@ pub struct SessionDelegation {
     pub model: Option<String>,
     /// The user's whole input, already redacted. Committed once as the turn's `message.user`.
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attach: Vec<Attach>,
     /// The acceptance check and repair limit asked for, part of what the key stands for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify: Option<serde_json::Value>,
@@ -806,6 +808,8 @@ pub struct SessionResumption {
     pub model: Option<String>,
     /// Redacted. `None` resumes without sending anything.
     pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attach: Vec<Attach>,
     /// The harness or model was asked for with this input: later inputs follow it.
     #[serde(default)]
     pub switch: bool,
@@ -880,6 +884,9 @@ pub struct Opened {
     /// Which account and endpoint the thread belongs to, as a digest. `None` when unknown.
     #[serde(default)]
     pub account_ref: Option<String>,
+    /// Who is signed in to the harness, whoever pays for this thread. `None` when unknown.
+    #[serde(default)]
+    pub who: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     /// It can take history as separate messages, without a turn.
@@ -1030,6 +1037,8 @@ pub enum Limit {
     OverBudget,
     /// The model took too long to answer in the last turns.
     CircuitOpen,
+    /// The harness was not tried out the way it is now.
+    Untried,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1178,6 +1187,7 @@ pub struct QueueInput {
     pub idempotency_key: String,
     pub session_id: AgentId,
     pub content: String,
+    pub attach: Vec<Attach>,
     /// Names of the variables its turn asks for. Their approval is checked when it is sent.
     pub pass_env: Vec<String>,
     pub origin: InputOrigin,
@@ -1253,6 +1263,9 @@ pub struct QueueEntry {
     pub choice: Option<Choice>,
     /// Only while the input can still be recalled.
     pub content: Option<String>,
+    /// The files that go with it, while it waits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     pub pass_env: Vec<String>,
     pub input_event_id: Option<EventId>,
     pub physical_session_id: Option<PhysicalSessionId>,
@@ -1269,6 +1282,49 @@ pub struct QueueEntry {
     pub steer: Option<SteerState>,
     /// The first thing the agent did after it read the guidance. Not a claim that it obeyed.
     pub next: Option<String>,
+}
+
+/// A file that is to go with a message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Attach {
+    /// One handed over for it.
+    Upload { upload: crate::id::UploadId },
+    /// The `n`th one of an earlier message, from 0.
+    Earlier {
+        event: EventId,
+        #[serde(default)]
+        n: usize,
+    },
+}
+
+/// A file that goes with a message, as history keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename = "attachment")]
+pub struct Attachment {
+    pub name: String,
+    /// `text/plain`, or the image format that Sei wrote.
+    pub media_type: String,
+    pub bytes: i64,
+    /// `None` once the message it was taken from was purged.
+    pub blob_sha256: Option<String>,
+    /// The earlier message it was taken from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<EventId>,
+}
+
+pub trait AttachmentStore {
+    /// Note a stored file as handed over by `device`, or at the Space's own machine.
+    async fn keep_upload(
+        &self,
+        device: Option<crate::id::DeviceId>,
+        name: &str,
+        media_type: &str,
+        bytes: i64,
+        blob_sha256: &str,
+    ) -> StoreResult<crate::id::UploadId>;
+    /// The files of the message that this event is.
+    async fn attached(&self, event: EventId) -> StoreResult<Vec<Attachment>>;
 }
 
 /// Inputs waiting for their turn. Each opens its own turn, in order.
@@ -1534,6 +1590,11 @@ pub enum CutPoint {
 pub struct LeftMessage {
     pub seq: i64,
     pub text: String,
+    /// The files that went with it. They can go with another message, by this event.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<EventId>,
 }
 
 /// What going back to a point would do. Looking changes nothing.
@@ -2491,6 +2552,10 @@ pub trait FeedStore {
         change: &WorkItemChange,
         seen: &str,
     ) -> StoreResult<Vec<MutualWait>>;
+    /// What `by` was told when it gave this very answer to a card before.
+    async fn told(&self, by: &str, key: &str, answer: &Value) -> StoreResult<Option<Value>>;
+    /// Keep for a day what it was told, for when that is lost on the way.
+    async fn tell(&self, by: &str, key: &str, answer: &Value, told: &Value) -> StoreResult<()>;
     /// Ask which of two Goals counts, for the Bot that takes this turn.
     async fn report_conflict(
         &self,
@@ -3092,7 +3157,7 @@ pub trait TakeoverStore {
 /// How a configured account of a chat service is used.
 #[derive(Clone, Debug)]
 pub struct ChannelDraft {
-    /// `telegram`, `slack`, `discord` or `lark`, or a service that tells by itself.
+    /// `telegram`, `slack`, `discord`, `lark` or `email`, or a service that tells by itself.
     pub kind: String,
     /// The name of its credential in config.toml.
     pub credential: String,
@@ -3603,6 +3668,11 @@ pub trait PluginStore {
     ) -> StoreResult<HarnessCheck>;
     /// The last one first.
     async fn harness_checks(&self, harness: &str) -> StoreResult<Vec<HarnessCheck>>;
+
+    /// What was seen holds for whoever is signed in when it is first relied on. `false` when that
+    /// is somebody else by now: then nothing was seen yet.
+    async fn harness_check_holds(&self, harness: &str, print: &str, who: &str)
+    -> StoreResult<bool>;
     /// Those of the project, also those that are broken.
     async fn plugin_hooks(&self, project: crate::id::ProjectId) -> StoreResult<Vec<PluginHook>>;
     /// Write down that this is about to be done, if the plugin still is what `call` says. Returns
@@ -3807,6 +3877,8 @@ pub trait ChannelStore {
     async fn threads(&self) -> StoreResult<Vec<ThreadView>>;
     /// Whether the service can be reached now.
     async fn channel_is(&self, id: crate::id::ConnectorId, error: Option<&str>) -> StoreResult<()>;
+    /// How far it was read, for a service that brings no message along that says so.
+    async fn channel_at(&self, id: crate::id::ConnectorId, cursor: &str) -> StoreResult<()>;
     /// Keep a message as a suggested Task, or add it to the one of its thread that still waits.
     /// Nothing starts. A message that was delivered before changes nothing.
     async fn intake(

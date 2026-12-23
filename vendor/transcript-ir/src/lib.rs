@@ -36,10 +36,18 @@ pub enum ContentBlock {
     Image {
         blob_sha256: String,
         mime_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes: Option<i64>,
     },
     Document {
         blob_sha256: String,
         mime_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes: Option<i64>,
     },
     Audio {
         blob_sha256: String,

@@ -18,6 +18,7 @@ def thread():
     return done[0]
 call = json.loads(sys.stdin.readline())["call"]
 plugin, project = call["plugin"], call.get("project")
+tmp = os.environ["TMPDIR"]
 said = {"by": "NAME"}
 for name, what in call["input"].items():
     try:
@@ -129,21 +130,31 @@ impl Plugged {
     }
 }
 
+/// Where a process sees the files that it has open.
+const FILES: &str = match cfg!(target_os = "macos") {
+    true => "/dev/fd",
+    false => "/proc/self/fd",
+};
+
 #[test]
 fn a_plugin_reaches_its_own_files_and_those_it_was_given_and_nothing_else() {
     let p = Plugged::new();
     let one = p.install("ci", &[("ci.check", "read")], &[], true);
     p.s.done(&["plugin", "bind", &one, "ci.check"]);
     let home = p.s.dir.path().display();
+    // There is somebody to reach, on the network of this machine and beside the project.
+    let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = open.local_addr().unwrap().port();
+    let near = std::os::unix::net::UnixListener::bind(p.s.dir.path().join("near")).unwrap();
     let said = p.call(
         "ci.check",
         json!({
             "own": "open(plugin + '/data').read()",
             "project": "open(project + '/a.txt').read()",
             "thread": "thread()",
-            "scratch": "(os.path.exists('/tmp/left'), open('/tmp/left', 'w').write('x'))",
+            "scratch": "(os.path.exists(tmp + '/left'), open(tmp + '/left', 'w').write('x'))",
             "env": "sorted(set(os.environ) - {'PWD', 'LC_CTYPE', 'SHLVL', '_', 'OLDPWD'})",
-            "files": "sorted(os.listdir('/proc/self/fd'))",
+            "files": format!("sorted(os.listdir('{FILES}'))"),
             "others": "len([n for n in os.listdir('/proc') if n.isdigit()])",
             "to project": "open(project + '/a.txt', 'w')",
             "new in project": "open(project + '/b.txt', 'w')",
@@ -153,23 +164,55 @@ fn a_plugin_reaches_its_own_files_and_those_it_was_given_and_nothing_else() {
             "home": format!("os.listdir('{home}')"),
             "etc": "open('/etc/passwd')",
             "bus": "os.listdir('/run')",
-            "network": "__import__('socket').socket()",
-            "local": "__import__('socket').socket(__import__('socket').AF_UNIX)",
+            "network": format!("__import__('socket').create_connection(('127.0.0.1', {port}), 2)"),
+            "local": format!("(lambda s: s.socket(s.AF_UNIX).connect('{home}/near'))(__import__('socket'))"),
             "fork": "os.fork()",
             "spawn": "__import__('subprocess').run(['/bin/true'])",
             "posix": "os.posix_spawn('/bin/true', ['true'], {})",
-            "memory": "len(bytearray(3 << 30))",
-            "disk": "open('/tmp/big', 'wb').write(bytes(300 << 20))",
         }),
     );
+    drop((open, near));
     assert_eq!(said["own"], "of the plugin");
     assert_eq!(said["project"], "of the project");
     assert_eq!(said["thread"], "ran");
     assert_eq!(said["scratch"], json!([false, 1]));
-    assert_eq!(said["env"], json!(["HOME", "LANG", "PATH", "TMPDIR"]));
+    // On macOS the `python3` of Apple adds these by itself.
+    let apple = [
+        "CPATH",
+        "LIBRARY_PATH",
+        "MANPATH",
+        "SDKROOT",
+        "__CF_USER_TEXT_ENCODING",
+    ];
+    let mut env: Vec<String> = serde_json::from_value(said["env"].clone()).unwrap();
+    env.retain(|name| cfg!(target_os = "linux") || !apple.contains(&name.as_str()));
+    assert_eq!(env, ["HOME", "LANG", "PATH", "TMPDIR"]);
     // The last one is what lists them.
     assert_eq!(said["files"], json!(["0", "1", "2", "3"]));
-    assert!(said["others"].as_u64().unwrap() <= 3, "{said}");
+    match cfg!(target_os = "macos") {
+        true => assert_eq!(said["others"], "no: FileNotFoundError"),
+        false => assert!(said["others"].as_u64().unwrap() <= 3, "{said}"),
+    }
+    // Linux refuses it more than it may have. On macOS it is ended for that.
+    for (more, why) in [
+        ("len(b'x' * (3 << 30))", "more than 1 GB of memory"),
+        (
+            "[open(f'{tmp}/{n}', 'wb').write(b'x' * (100 << 20)) for n in range(3)]",
+            "more than 256 MB",
+        ),
+    ] {
+        let more = json!({ "more": format!("({more}, __import__('time').sleep(3))") });
+        match cfg!(target_os = "macos") {
+            true => {
+                let said = p.refused("ci.check", more);
+                assert!(said.contains(why), "{said}");
+            }
+            false => {
+                let said = p.call("ci.check", more);
+                assert!(said["more"].as_str().unwrap().starts_with("no: "), "{said}");
+            }
+        }
+    }
     let said = said.as_object().unwrap();
     for (what, came) in said.iter().filter(|(what, _)| {
         ![
@@ -182,7 +225,10 @@ fn a_plugin_reaches_its_own_files_and_those_it_was_given_and_nothing_else() {
             "{what}: {came}"
         );
     }
-    let next = p.call("ci.check", json!({ "left": "os.path.exists('/tmp/left')" }));
+    let next = p.call(
+        "ci.check",
+        json!({ "left": "os.path.exists(tmp + '/left')" }),
+    );
     assert_eq!(next["left"], false, "nothing is left for the next one");
     let shown = fs::read_to_string(p.s.dir.path().join("demo/a.txt")).unwrap();
     assert_eq!(shown, "of the project");
@@ -200,9 +246,13 @@ fn a_plugin_reaches_its_own_files_and_those_it_was_given_and_nothing_else() {
         "--input",
         &input.to_string(),
     ]);
+    let there = match cfg!(target_os = "macos") {
+        true => "no: PermissionError",
+        false => "no: FileNotFoundError",
+    };
     assert_eq!(
         out,
-        json!({ "by": "bare", "given": null, "there": "no: FileNotFoundError",
+        json!({ "by": "bare", "given": null, "there": there,
             "place": "no: FileNotFoundError" })
     );
 }

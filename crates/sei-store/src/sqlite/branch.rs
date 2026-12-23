@@ -3,7 +3,9 @@
 //! cut, and what came after stays readable and can be returned to. A reset moves nothing: it
 //! sets the point from which on models are given the history.
 use super::{
-    Result, StoreError, StorePool, cold, dispatch, handoff,
+    Result, StoreError, StorePool,
+    attachments::in_message,
+    cold, dispatch, handoff,
     project::{NOW, new_id},
     purge, queue, segment, session,
 };
@@ -273,13 +275,16 @@ fn preview(tx: &Transaction<'_>, agent: AgentId, point: CutPoint) -> Result<Cut>
     let at = (&id, place.segment, place.stream_seq);
     let messages = tx
         .prepare(&format!(
-            "SELECT e.seq,coalesce(json_extract(e.payload_json,'$.text'),'') {LEAVING}
+            "SELECT e.seq,coalesce(json_extract(e.payload_json,'$.text'),''),e.id,e.payload_json->'$.content_blocks' {LEAVING}
                AND e.kind='message.user' AND e.actor_kind='user' ORDER BY e.seq"
         ))?
         .query_map(at, |r| {
             Ok(LeftMessage {
                 seq: r.get(0)?,
                 text: r.get(1)?,
+                event_id: r.get::<_, String>(2)?.parse().ok(),
+                attachments: in_message(&json!({ "content_blocks":
+                    r.get::<_, Option<String>>(3)?.and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok()) })),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

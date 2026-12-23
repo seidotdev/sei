@@ -23,6 +23,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, Receiver<Out>) {
     ]
     .map(|(k, v)| (OsString::from(k), OsString::from(v)));
     let spec = TurnSpec {
+        attached: Vec::new(),
         delegates: false,
         aside: false,
         engine: Engine::Pi,

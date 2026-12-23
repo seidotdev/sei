@@ -144,6 +144,7 @@ pub(super) async fn send(
         return Err(invalid("the input is empty"));
     }
     let input = QueueInput {
+        attach: attachments::asked(params)?,
         idempotency_key: key,
         session_id: session,
         content: stored.clone(),

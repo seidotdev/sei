@@ -2,8 +2,8 @@
 // only tools, and none of them touches a file here: each call goes to the Worker, which alone
 // opens anything. This limits what Pi offers its model; it does not isolate the Pi process.
 // The Worker sets in front of this: `DIARY`, the tools that look up the Session's history, and
-// `SANDBOX`, which is null outside one and says there where the model is asked. Pi's own tools
-// are free in a sandbox, so the file tools are left out.
+// `SANDBOX`, which says if it runs in one, and `MODEL`, which says where the model is asked if that
+// goes through Sei. Pi's own tools are free in a sandbox, so the file tools are left out.
 const path = { type: "string", description: "Path inside the workspace" };
 const FILES = {
 	sei_read: {
@@ -31,8 +31,8 @@ const FILES = {
 const TOOLS = SANDBOX ? DIARY : { ...DIARY, ...FILES };
 
 export default function (pi) {
-	if (SANDBOX) {
-		pi.registerProvider(SANDBOX.provider, { baseUrl: SANDBOX.url, apiKey: "$SEI_LLM_TOKEN" });
+	if (MODEL) {
+		pi.registerProvider(MODEL.provider, { baseUrl: MODEL.url, apiKey: "$SEI_LLM_TOKEN" });
 	}
 	for (const [name, { description, properties, required }] of Object.entries(TOOLS)) {
 		pi.registerTool({

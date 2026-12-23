@@ -237,7 +237,7 @@ fn a_harness_of_a_plugin_gets_work_once_it_was_seen_to_do_all_that_it_must() {
 fn a_harness_that_breaks_a_promise_gets_no_work_and_the_user_reads_why() {
     let e = Engines::new("idle", false);
     e.refuses(&[
-        ("idle", "had not run the command"),
+        ("idle", "had not done it"),
         ("wilful", "was told no, and did it all the same"),
         ("forgets", "without what was said before"),
         ("stubborn", "what it had started went on"),

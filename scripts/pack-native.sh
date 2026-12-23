@@ -25,12 +25,13 @@ for language in swift kotlin; do
 done
 for triple in "$@"; do
     mkdir -p "$work/lib/$triple"
-    # Android loads it. Everybody else links it in.
+    # Android loads it, and so does Kotlin on this machine. Everybody else links it in.
     case $triple in
     *android*) build "$triple" cdylib && cp "$target/$triple/release/libsei_client.so" "$work/lib/$triple" ;;
     *) build "$triple" staticlib && cp "$target/$triple/release/libsei_client.a" "$work/lib/$triple" ;;
     esac
 done
+if [ -d "$work/lib/$host" ]; then cp "$target/$host/release/$shared" "$work/lib/$host"; fi
 cp LICENSE "$work"
 tar -C "$work" -czf "$out/sei-client-$version.tar.gz" LICENSE swift kotlin lib
 echo "$out/sei-client-$version.tar.gz"

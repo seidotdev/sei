@@ -69,6 +69,8 @@ struct Activity {
     lent: Vec<crate::lent::Server>,
     prompt: String,
     #[serde(default)]
+    attached: Vec<harness::Attached>,
+    #[serde(default)]
     resume_thread_id: Option<String>,
     /// Extra variables the Owner allowed this harness to see, by name.
     #[serde(default)]
@@ -581,6 +583,7 @@ async fn work(
         delegates,
         aside: activity.aside,
         prompt: activity.prompt,
+        attached: activity.attached,
         resume_thread_id: activity.resume_thread_id,
         // Nobody answers approvals over this link yet: anything not granted fails closed.
         policy: Policy::default(),

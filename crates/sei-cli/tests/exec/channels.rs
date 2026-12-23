@@ -370,6 +370,7 @@ pub fn with_keys(home: &Path, args: &[&str]) -> Command {
         .env("LARK_KEY", LARK_KEY)
         .env("HOOK_KEY", HOOK_KEY)
         .env("HUB_KEY", HUB_KEY)
+        .env("MAIL_KEY", super::mail::MAIL_KEY)
         .env("MODEL_KEY", "synth-model-key-0d1f55aa")
         .env("SEI_TEST_LOOPBACK", "1");
     command

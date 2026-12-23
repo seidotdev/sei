@@ -98,14 +98,13 @@ async fn guessed(shared: &Arc<Shared>, choice: &Choice, of: Guessable) -> Result
         return Err("the question is too long".into());
     }
     let prepared = prepare(shared, None, &choice.provider, false, &Value::Null).await;
-    let (program, _) = prepared.map_err(said)?;
+    prepared.map_err(said)?;
     let (cwd, limits) = aside::room(shared).map_err(said)?;
     let asked = aside::Asked {
         about: of.session_id,
         purpose: "guess",
         counts_for: Some(of.task_id),
         choice: choice.clone(),
-        program,
         instructions: GUESSES.into(),
         prompt,
         cwd,

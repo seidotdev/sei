@@ -42,6 +42,7 @@ fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, Kept) {
     ]
     .map(|(k, v)| (OsString::from(k), OsString::from(v)));
     let spec = TurnSpec {
+        attached: Vec::new(),
         delegates: false,
         aside: false,
         engine: Engine::Codex,

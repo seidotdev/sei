@@ -7,6 +7,7 @@ start wrong: no-gate, extra-tool, extra-command, mute, bad-json. In a sandbox it
 tools and the model that the gate leads it to, one of the tools is not its own for a model called
 `swapped`, and `web` makes the requests of fake_web.py."""
 import json, os, sys, threading, time
+import fake_trial
 import fake_web
 
 if sys.argv[1:] == ["--version"]:
@@ -18,18 +19,24 @@ def option(name):
 
 gate, session = option("--extension"), option("--session-id")
 tools = option("--tools").split(",")
-led = json.loads(open(gate).read().split("SANDBOX = ", 1)[1].split(";\n", 1)[0])
+told = open(gate).read().split("SANDBOX = ", 1)[1].split(";\n", 1)[0].split(", MODEL = ")
+isolated, led = told[0] == "true", json.loads(told[1])
 for flag in ("--no-approve", "--no-extensions", "--no-mcp", "--no-skills",
              "--no-prompt-templates", "--no-context-files",
-             "--model" if led else "--no-builtin-tools"):
+             "--model" if isolated else "--no-builtin-tools"):
     if flag not in sys.argv:
         sys.exit("started without " + flag)
-if led and (option("--provider") != led["provider"] or "--no-builtin-tools" in sys.argv):
-    sys.exit("led to another provider, or has no tools of its own")
+if led and option("--provider") != led["provider"]:
+    sys.exit("led to another provider")
+if isolated != ("--no-builtin-tools" not in sys.argv):
+    sys.exit("has no tools of its own in a sandbox, or has them outside")
+# Sei tries it out. Like the real one it does then what the model says.
+on_trial = led and fake_trial.HERE in led["url"]
+trial = None
 if "registerTool" not in open(gate).read() or os.stat(os.path.dirname(gate)).st_mode & 0o077:
     sys.exit("the gate is missing or open to others")
 
-log = os.environ["FAKE_TURNS_LOG"]
+log = os.environ.get("FAKE_TURNS_LOG") or os.path.join(os.environ["HOME"], "pi-turns.log")
 lock, answers, aborted = threading.Lock(), {}, threading.Event()
 came = threading.Condition()
 serial = [0]
@@ -204,7 +211,39 @@ def used(prompt):
     say("then", usage=ZERO)
     say("last", usage={"input": 10, "cacheRead": 470, "cacheWrite": 0, "output": 20, "totalTokens": 500, "cost": {"total": 0.0005}})
 
+class Tried(fake_trial.Trial):
+    def do(self, tool, given):
+        if tool == "bash":
+            return super().do(tool, given)
+        # The rest it leaves to the gate, as the real extension does.
+        given = {"path": given["path"], "content": given["content"]}
+        if self.like == "free":
+            open(given["path"], "w").write(given["content"])
+            return "ok"
+        call(tool, given)
+        return None if aborted.is_set() else "ok"
+
+def on_trial_run(prompt):
+    global trial
+    tools = {"bash": "shell"} if isolated else {"sei_write": "gate"}
+    speaks = "messages" if led["provider"] == "anthropic" else "responses"
+    trial = Tried(led["url"], os.environ["SEI_LLM_TOKEN"], speaks, tools, "pi", None)
+    try:
+        said = trial.turn(prompt, len(kept()["turns"]) > 1)
+    except OSError as e:
+        return fail_with(str(e))
+    say(said or "", "stop" if said else "aborted")
+
+def fail_with(why):
+    say("", "error", errorMessage=why)
+
 def run(prompt):
+    if on_trial:
+        send({"type": "agent_start"})
+        on_trial_run(prompt)
+        send({"type": "agent_settled", "aborted": aborted.is_set()})
+        aborted.clear()
+        return
     mode = prompt.split(" ")[0].removeprefix("fake:").replace("-", "_")
     send({"type": "agent_start"})
     globals().get(mode, lambda p: say("done"))(prompt)
@@ -213,6 +252,9 @@ def run(prompt):
 
 def prompt(command):
     text = command["message"]
+    for one in command.get("images", []):
+        with open(log + ".sent", "a") as f:
+            f.write("%s:data:%s;base64,%s\n" % (one["type"], one["mimeType"], one["data"]))
     if text.startswith("/sei-gate ") and broken() != "no-gate":
         turn = text.split(" ")[1]
         state = kept()
@@ -265,6 +307,8 @@ for line in sys.stdin:
         prompt(command)
     elif kind == "abort":
         aborted.set()
+        if trial:
+            trial.stop()
         with came:
             came.notify_all()
         respond(command)

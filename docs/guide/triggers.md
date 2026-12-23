@@ -1,6 +1,6 @@
 # Triggers & Automations
 
-> You can already [run a Task on a schedule](../cli/commands.md#scripting-mcp--acp), [take in messages from Telegram, Slack, Discord, Feishu and Lark](../cli/commands.md#channels), [run a Task for events from GitHub and other services](../cli/commands.md#events), and [keep watch over a Goal](#keep-watch-over-a-goal). Trigger files are a planned feature.
+> You can already [run a Task on a schedule](../cli/commands.md#scripting-mcp--acp), [take in messages from Telegram, Slack, Discord, Feishu, Lark and a mailbox](../cli/commands.md#channels), [run a Task for events from GitHub and other services](../cli/commands.md#events), and [keep watch over a Goal](#keep-watch-over-a-goal). Trigger files are a planned feature.
 
 Automate recurring and event-driven engineering work directly from your repository. All triggered jobs appear in **Tasks** alongside your direct work, with full logs and Feed notifications.
 

@@ -104,7 +104,9 @@ pub(super) fn record(
             provenance: None,
             content: Message {
                 text: content.clone(),
-                content_blocks: vec![],
+                content_blocks: super::attachments::blocks(&super::attachments::of_input(
+                    tx, &queue,
+                )?),
             },
         }),
     };
@@ -138,7 +140,7 @@ pub(super) fn record(
     if inserted != 1 {
         return Err(StoreError::Conflict);
     }
-    let updated = tx.execute("UPDATE agent_queue_items SET status='dispatched',input_event_id=?,content=NULL,updated_at=?
+    let updated = tx.execute("UPDATE agent_queue_items SET status='dispatched',input_event_id=?,content=NULL,attachments_json=NULL,updated_at=?
         WHERE id=? AND status='pending' AND input_event_id IS NULL",(input.id.to_string(), &op.occurred_at, queue))?;
     if updated != 1 {
         return Err(StoreError::Conflict);
@@ -484,7 +486,7 @@ pub(super) fn review_paused(
         PausedQueueAction::Resume => "pending",
         PausedQueueAction::Discard => "cancelled",
     };
-    let changed=tx.execute("UPDATE agent_queue_items SET status=?1,content=CASE WHEN ?1='cancelled' THEN NULL ELSE content END,
+    let changed=tx.execute("UPDATE agent_queue_items SET status=?1,content=CASE WHEN ?1='cancelled' THEN NULL ELSE content END,attachments_json=CASE WHEN ?1='cancelled' THEN NULL ELSE attachments_json END,
         updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
         WHERE id=?2 AND agent_id=?3 AND target_task_id IS ?4 AND status='paused' AND input_event_id IS NULL",
         (status,item.to_string(),agent,task.map(|t|t.to_string())))?;

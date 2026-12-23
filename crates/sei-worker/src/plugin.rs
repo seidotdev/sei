@@ -32,6 +32,46 @@ pub struct Placed {
 const FIRST: &str = "read -r _ || exit 0; unset INVOCATION_ID; \
     ulimit -c 0; ulimit -n 256; ulimit -t 600; ulimit -d 1048576 2>/dev/null;";
 
+/// Wait until `pid`, which started nothing else, has more memory or more in `own` than it may.
+/// Linux holds it to both by itself. macOS does not, so it is looked at there.
+/// shortcut: what macOS compressed is not counted, once a safe crate tells the footprint use that
+pub async fn over(pid: u32, own: &Path) -> &'static str {
+    if cfg!(target_os = "linux") {
+        return std::future::pending().await;
+    }
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let mut ps = Command::new("/bin/ps");
+        ps.args(["-o", "rss=", "-p", &pid.to_string()]);
+        let has = ps.kill_on_drop(true).output().await;
+        let has = has.map(|out| String::from_utf8_lossy(&out.stdout).trim().parse::<u64>());
+        if matches!(has, Ok(Ok(kb)) if kb > 1 << 20) {
+            return "it used more than 1 GB of memory";
+        }
+        let own = own.to_owned();
+        let has = tokio::task::spawn_blocking(move || taken(&own)).await;
+        if has.is_ok_and(|bytes| bytes > 256 << 20) {
+            return "it wrote more than 256 MB";
+        }
+    }
+}
+
+/// What the files under `dir` take on the disk.
+fn taken(dir: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let (mut dirs, mut bytes) = (vec![dir.to_owned()], 0);
+    while let Some(dir) = dirs.pop() {
+        for one in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            match one.metadata() {
+                Ok(about) if about.is_dir() => dirs.push(one.path()),
+                Ok(about) => bytes += about.blocks() * 512,
+                Err(_) => {}
+            }
+        }
+    }
+    bytes
+}
+
 /// It begins with the first line that it is sent. Have a [`crate::process::Guard`] before that.
 pub fn start(room: &Room<'_>) -> io::Result<Placed> {
     let real = room.plugin.join(room.program).canonicalize()?;
@@ -81,6 +121,9 @@ mod system {
         .map(OsString::from)
         .into();
         let mut profile = crate::sandbox::PROFILE.to_owned();
+        // Less than a harness gets, which runs tools that are set up there.
+        profile += "(deny file-read* (subpath \"/private/etc\"))\n\
+                    (allow file-read* (subpath \"/private/etc/ssl\") (literal \"/private/etc/localtime\"))\n";
         let read = read
             .iter()
             .chain([&plugin])

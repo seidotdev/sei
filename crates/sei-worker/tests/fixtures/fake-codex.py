@@ -18,8 +18,9 @@ not), used (report the JSON token counts behind it), calls and uncounted (ask th
 $FAKE_TURNS_LOG.calls says, each answer but the last with three commands, one after the other;
 `uncounted` reports no tokens), web (make the requests behind it, see fake_web.py). With FAKE_TURNS_LOG set, every turn/start appends a
 line to that file, outside the workspace."""
-import json, os, re, subprocess, sys, threading, time
+import json, os, queue, re, subprocess, sys, threading, time
 sys.dont_write_bytecode = True
+import fake_trial
 import fake_web
 
 if sys.argv[1:] == ["--version"]:
@@ -38,6 +39,35 @@ cwd = os.getcwd()
 a_bot = os.path.basename(os.path.dirname(cwd)) == "bots"
 # A question that leaves no trace.
 aside = a_bot and os.path.basename(cwd) == "aside"
+# Sei tries it out. Like the real one it does then what the model says.
+told_url = re.search('base_url="([^"]*)"', " ".join(sys.argv))
+on_trial = told_url and fake_trial.HERE in told_url[1]
+trial = None
+its_own: dict = {} if a_bot else {"exec_command": "shell"}
+
+def permits(tool, given):
+    asked.append("s%d" % len(asked))
+    permitted = answers[asked[-1]] = queue.Queue()
+    send({"id": asked[-1], "method": "item/commandExecution/requestApproval",
+          "params": {"threadId": thread, "turnId": "u1", "itemId": "i1", "command": given["cmd"], "cwd": cwd}})
+    return permitted.get()
+
+def tried(prompt, resumed):
+    global trial
+    assert told_url
+    trial = fake_trial.Trial(told_url[1], os.environ["SEI_LLM_TOKEN"], "responses", its_own, "codex", permits)
+    def run():
+        try:
+            text = trial.turn(prompt, resumed)
+        except OSError as e:
+            return finish("failed", {"message": str(e)})
+        if text is None:
+            # Told to stop, it has said so already.
+            return None if trial.gone.is_set() else finish("interrupted")
+        send({"method": "item/completed", "params": {"threadId": thread, "turnId": "u1",
+              "item": {"type": "agentMessage", "id": "m1", "text": text}}})
+        finish("completed")
+    threading.Thread(target=run, daemon=True).start()
 if a_bot:
     os.environ.setdefault("FAKE_TURNS_LOG", os.path.join(cwd, "turns.log"))
 # Each sandbox counts by itself, and a real ID is never used twice.
@@ -329,7 +359,8 @@ def started():
     except (KeyError, OSError):
         return 0
 
-asked = []
+asked, answers = [], {}
+resumed = False
 
 def ask():
     asked.append("s%d" % len(asked))
@@ -385,9 +416,12 @@ for line in sys.stdin:
         given = message["params"]
         its_tools = {"sei_board", "sei_propose_task"} & {t["name"] for t in given.get("dynamicTools", [])}
         others = (given.get("config") or {}).get("web_search") != "disabled" or given.get("environments") != []
-        if len(its_tools) != (2 if a_bot and not aside else 0) or a_bot and others:
+        its_own.update((t["name"], None) for t in given.get("dynamicTools", []))
+        if on_trial:
+            pass
+        elif len(its_tools) != (2 if a_bot and not aside else 0) or a_bot and others:
             sys.exit("a thread was offered the wrong tools")
-        if aside != bool(given.get("ephemeral")) or aside and given["dynamicTools"]:
+        if not on_trial and aside != bool(given.get("ephemeral")) or aside and given["dynamicTools"]:
             sys.exit("a private question was not kept private")
         thread = "t%d%s" % (started() + 1, suffix)
         sent("start")
@@ -408,6 +442,7 @@ for line in sys.stdin:
             send({"id": ident, "error": {"code": -32600, "message": "no rollout found for thread"}})
         else:
             sent("resume:" + thread)
+            resumed = True
             # Rolled back or replaced: the same ID, without the turn Sei knows.
             changed = os.environ.get("FAKE_TURNS_LOG", "") and os.path.exists(os.environ["FAKE_TURNS_LOG"] + ".changed")
             turns = [] if changed else [{"id": "u1", "status": "completed", "items": []}]
@@ -417,7 +452,13 @@ for line in sys.stdin:
         prompt = (message.get("params", {}).get("input") or [{}])[0].get("text", "")
         if a_bot and message["params"].get("environments") != []:
             sys.exit("a Bot's turn could reach files")
+        if on_trial:
+            send({"id": ident, "result": {"turn": {"id": "u1", "status": "inProgress", "items": []}}})
+            tried(prompt, resumed)
+            continue
         sent("prompt:" + prompt)
+        for one in message["params"]["input"][1:]:
+            sent(one["type"] + ":" + one["url"])
         if "fake:" in prompt:
             mode = prompt.rsplit("fake:", 1)[1].split()[0]
         # Sei's own words to a Bot: it looks, and then wants all of it to go on.
@@ -518,11 +559,17 @@ for line in sys.stdin:
     elif method == "turn/interrupt":
         sent("interrupt:%s/%s" % (message["params"]["threadId"], message["params"]["turnId"]))
         stopped.set()
+        if trial:
+            trial.stop()
+            for waits in answers.values():
+                waits.put(False)
         if mode != "deaf":
             send({"id": ident, "result": {}})
             finish("interrupted")
     elif calls and ident == "d%d" % calls:
         told(message["result"])
+    elif ident in answers and "method" not in message:
+        answers[ident].put(message.get("result", {}).get("decision") == "accept")
     elif ident in asked and "method" not in message:
         decision = message.get("result", {}).get("decision", "error")
         note("decision", decision)

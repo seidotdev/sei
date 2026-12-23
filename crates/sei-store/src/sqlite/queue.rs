@@ -1,7 +1,7 @@
 //! Inputs that wait for their Session. One is sent at a time, and only after the one before it
 //! is known to have ended.
 use super::{
-    Result, StoreError, StorePool, authorization, dispatch, group_commit, handoff,
+    Result, StoreError, StorePool, attachments, authorization, dispatch, group_commit, handoff,
     project::{NOW, new_id},
     session,
 };
@@ -46,6 +46,14 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
     if input.steer {
         request["steer"] = json!({ "turn": input.turn });
     }
+    if !input.attach.is_empty() {
+        if input.steer {
+            return Err(StoreError::CannotRun(
+                "files go with a message of their own, not with guidance for a running turn",
+            ));
+        }
+        request["attach"] = json!(input.attach);
+    }
     let digest = canonical_content_sha256(&request)?;
     if let Some(json) =
         session::prior_receipt(tx, &caller, &input.idempotency_key, METHOD, &digest)?
@@ -70,6 +78,11 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
          WHERE agent_id=?1 AND origin_host=1 AND status='pending'",
         [&agent],
     )?;
+    let from = match input.origin {
+        InputOrigin::Device(id) => Some(id),
+        _ => None,
+    };
+    let files = attachments::chosen(tx, from, &input.attach)?;
     let id: QueueItemId = new_id("que_");
     let (device, uid) = match input.origin {
         InputOrigin::Device(id) => (Some(id.to_string()), None),
@@ -79,15 +92,15 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
     tx.execute(
         &format!(
             "INSERT INTO agent_queue_items(id,agent_id,position,channel,sender_ref,origin_device_id,
-               origin_local_uid,content,pass_env_json,status,urgency,target_task_id,model_config_json,attended,created_at,updated_at)
+               origin_local_uid,content,pass_env_json,status,urgency,target_task_id,model_config_json,attended,attachments_json,created_at,updated_at)
              VALUES(?1,?2,(SELECT coalesce(max(position),0)+1 FROM agent_queue_items WHERE agent_id=?2 AND NOT (origin_host=1 AND status='pending')),
-               'cli',?3,?4,?5,?6,?7,?8,?9,(SELECT id FROM work_items WHERE active_agent_id=?2 AND ?9='steer'),?10,?11,{NOW},{NOW})"
+               'cli',?3,?4,?5,?6,?7,?8,?9,(SELECT id FROM work_items WHERE active_agent_id=?2 AND ?9='steer'),?10,?11,?12,{NOW},{NOW})"
         ),
         (id.to_string(), &agent, sender, device, uid, &input.content, json!(input.pass_env).to_string(),
          if held { "paused" } else { "pending" }, if steer { "steer" } else { "queued" },
          // Fixed now: a later switch is for later inputs.
          serde_json::to_string(&handoff::choice(tx, &agent)?)?,
-         input.attended && uid.is_some()),
+         input.attended && uid.is_some(), attachments::stored(&files)?),
     )?;
     // Only the ID: a copy of the text would outlive a purge.
     session::receipt(
@@ -200,7 +213,7 @@ pub(super) fn wake(tx: &Transaction<'_>, lead: &str) -> Result<Option<String>> {
 fn unwake(tx: &Transaction<'_>, agent: &str, all: bool) -> Result<()> {
     tx.execute(
         &format!(
-            "UPDATE agent_queue_items AS q SET status='cancelled',content=NULL,updated_at={NOW}
+            "UPDATE agent_queue_items AS q SET status='cancelled',content=NULL,attachments_json=NULL,updated_at={NOW}
              WHERE agent_id=?1 AND origin_host=1 AND sender_ref IS NULL AND status='pending' AND (?2 OR NOT EXISTS(
                SELECT 1 FROM coordination_duties d WHERE d.admitted_ref=q.id AND d.lead_agent_id=q.agent_id
                  AND d.status='awaiting_fulfillment' AND d.id NOT IN (SELECT id FROM held_duties)))"
@@ -303,7 +316,7 @@ fn steer(
                AND (model_config_json IS NULL OR EXISTS(SELECT 1 FROM physical_sessions p WHERE p.id=?3
                  AND p.provider=json_extract(model_config_json,'$.provider')
                  AND (json_extract(model_config_json,'$.model') IS NULL OR p.model=json_extract(model_config_json,'$.model'))))
-               AND provider_switch_json IS NULL AND (target_task_id IS NULL
+               AND attachments_json IS NULL AND provider_switch_json IS NULL AND (target_task_id IS NULL
                  OR target_task_id=(SELECT id FROM work_items WHERE active_agent_id=?2))"
         ),
         (item.to_string(), &agent, &running),
@@ -561,6 +574,7 @@ fn entry(tx: &rusqlite::Connection, item: QueueItemId) -> Result<QueueEntry> {
         row.ok_or(StoreError::Conflict)?;
     let status: QueueItemStatus = serde_json::from_value(json!(status))?;
     let mut entry = QueueEntry {
+        attachments: attachments::of_input(tx, &item.to_string())?,
         queue_item_id: item,
         session_id: agent.parse().map_err(|_| StoreError::Reconcile)?,
         position,
@@ -649,7 +663,7 @@ fn recall(tx: &Transaction<'_>, item: QueueItemId) -> Result<QueueEntry> {
     let before = entry(tx, item)?;
     let withdrawn = tx.execute(
         &format!(
-            "UPDATE agent_queue_items SET status='recalled',content=NULL,updated_at={NOW}
+            "UPDATE agent_queue_items SET status='recalled',content=NULL,attachments_json=NULL,updated_at={NOW}
              WHERE id=? AND status IN ('pending','paused') AND input_event_id IS NULL AND (origin_host=0 OR sender_ref IS NOT NULL)"
         ),
         [item.to_string()],
@@ -796,6 +810,14 @@ fn dispatch(tx: &Transaction<'_>, item: QueueItemId) -> Result<Option<(Delegated
         authorization::input_origin(tx, agent, origin)?;
         Ok(origin)
     });
+    let from = match allowed {
+        Ok(InputOrigin::Device(id)) => Some(id),
+        _ => None,
+    };
+    let allowed = match allowed.is_ok() && !attachments::still(tx, from, &item.to_string())? {
+        true => Err(StoreError::Forbidden),
+        false => allowed,
+    };
     let origin = match allowed {
         Ok(origin) => origin,
         Err(StoreError::Forbidden | StoreError::Revoked) => {

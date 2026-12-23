@@ -10,8 +10,9 @@ they used), calls (ask the model as often as $FAKE_TURNS_LOG.calls says, each an
 with three commands, and stop before --max-turns is passed), repeats (the same number of requests
 that broke off, each made again), web (make the requests behind it, see fake_web.py). With FAKE_TURNS_LOG set, `<log>.sent` lists every session start,
 instruction and prompt, and `<log>.claude` every process."""
-import json, os, sys, threading, time, uuid
+import json, os, queue, sys, threading, time, uuid
 sys.dont_write_bytecode = True
+import fake_trial
 import fake_web
 
 if sys.argv[1:] == ["--version"]:
@@ -37,7 +38,18 @@ if a_bot:
         sys.exit("a Bot was started with tools of its own")
     log = log or os.path.join(os.getcwd(), "turns.log")
 aside = a_bot and os.path.basename(os.getcwd()) == "aside"
-if aside != ("--no-session-persistence" in sys.argv):
+
+def led():
+    # Settings come before the environment.
+    settings = next(a[11:] for a in sys.argv if a.startswith("--settings="))
+    settings = json.loads(settings if settings.startswith("{") else open(settings).read())
+    env = settings.get("env", {})
+    return env.get("ANTHROPIC_BASE_URL"), env.get("ANTHROPIC_AUTH_TOKEN")
+
+# Sei tries it out. Like the real one it does then what the model says.
+on_trial = fake_trial.HERE in (led()[0] or "")
+trial = None
+if not on_trial and aside != ("--no-session-persistence" in sys.argv):
     sys.exit("a private question was not kept private")
 session, resumed, model = "", False, "claude-fake"
 for arg in sys.argv[1:]:
@@ -114,12 +126,7 @@ def calls(prompt, repeats=False):
     end(prompt)
 
 def web(prompt, wanted):
-    # Settings come before the environment.
-    settings = next(a[11:] for a in sys.argv if a.startswith("--settings="))
-    settings = json.loads(settings if settings.startswith("{") else open(settings).read())
-    env = settings.get("env", {})
-    llm = (env.get("ANTHROPIC_BASE_URL"), env.get("ANTHROPIC_AUTH_TOKEN"))
-    threading.Thread(target=fake_web.run, args=(wanted, llm, lambda: end(prompt)), daemon=True).start()
+    threading.Thread(target=fake_web.run, args=(wanted, led(), lambda: end(prompt)), daemon=True).start()
 
 def edit(prompt):
     with open("hello.txt", "w") as f:
@@ -204,7 +211,35 @@ def diary(prompt, text):
         end(prompt)
     waiting.update(may=lambda response: call(), diary=told)
 
+def permits(name, given):
+    ident, permitted = "t%d" % time.monotonic_ns(), queue.Queue()
+    waiting[ident] = lambda response: permitted.put(response["behavior"] == "allow")
+    tool(ident, name, given)
+    send({"type": "control_request", "request_id": ident, "request": {"subtype": "can_use_tool",
+          "tool_name": name, "tool_use_id": ident, "input": given, "permission_suggestions": []}})
+    return permitted.get()
+
+def tried(prompt, text):
+    global trial
+    its_own = {"mcp__sei__" + t: None for t in offered}
+    if "--tools=" not in sys.argv:
+        its_own.update(Bash="shell", Write="file")
+    trial = fake_trial.Trial(*led(), "messages", its_own, "claude", permits)
+    def run():
+        try:
+            said = trial.turn(text, resumed)
+        except OSError as e:
+            return end(prompt, is_error=True, terminal_reason="api_error", result=str(e))
+        if said is not None:
+            say("m1", said)
+            end(prompt)
+        elif not trial.gone.is_set():
+            end(prompt, subtype="error_during_execution", is_error=True)
+    threading.Thread(target=run, daemon=True).start()
+
 servers, waiting = [], {}
+# What a Bot has of Sei's, which the real one asks for.
+offered = ["sei_board"] if a_bot and "--no-session-persistence" not in sys.argv else []
 record(".claude", str(os.getpid()))
 if resumed and log and os.path.exists(log + ".refuse"):
     record(".sent", "resume-refused")
@@ -226,6 +261,8 @@ for line in sys.stdin:
             "response": {"account": dict({"email": "one@example.test", "apiProvider": "firstParty"}, **payer())}}})
         if request["subtype"] == "interrupt" and running:
             record(".sent", "interrupt")
+            if trial:
+                trial.stop()
             answer("t3", "interrupted", True)
             end(running, subtype="error_during_execution", is_error=True,
                 terminal_reason="aborted_tools", errors=["interrupted"])
@@ -237,6 +274,10 @@ for line in sys.stdin:
         waiting.pop(message["response"]["request_id"], lambda response: None)(response)
     elif message["type"] == "user":
         prompt, text = message["uuid"], message["message"]["content"]
+        if not isinstance(text, str):
+            for one in (one["source"] for one in text if one["type"] == "image"):
+                record(".sent", "image:data:%s;%s,%s" % (one["media_type"], one["type"], one["data"]))
+            [text] = [one["text"] for one in text if one["type"] == "text"]
         record(".sent", "prompt:" + text)
         mode = text.rsplit("fake:", 1)[-1].split()[0]
         if text.startswith("The user has approved"):
@@ -248,7 +289,10 @@ for line in sys.stdin:
         system("session_state_changed", state="running")
         for state in ("queued", "started"):
             send({"type": "command_lifecycle", "command_uuid": prompt, "state": state})
-        if aside:
+        if on_trial:
+            running = prompt
+            tried(prompt, text)
+        elif aside:
             said = "Between us: " + text.splitlines()[-1]
             if text.startswith("<asked>"):
                 said = open("review.claude").read()

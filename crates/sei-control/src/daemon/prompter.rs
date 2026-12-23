@@ -8,7 +8,12 @@ use hyper_util::rt::TokioIo;
 use sei_proxy::through;
 use sei_types::policy::ModelApi;
 use serde_json::{Value, json};
-use std::{collections::VecDeque, convert::Infallible, path::Path, sync::Arc, sync::Mutex};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    convert::Infallible,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 use tokio::net::UnixListener;
 
 /// Largest question that is read.
@@ -19,6 +24,14 @@ const MOST: usize = 32 << 20;
 pub(super) enum Part {
     /// Have this run in a shell.
     Run(String),
+    /// The same, or without a shell have this file hold `here`.
+    Make(&'static str, String),
+    /// Have a file written where that needs somebody's permission.
+    Outside(PathBuf),
+    /// Have this run in a shell although none was offered.
+    Unasked(String),
+    /// Have this run in a shell, or without one leave the question open.
+    Busy(String),
     /// Give this as the last answer.
     Say(String),
     /// Refuse to answer.
@@ -30,12 +43,15 @@ struct Play {
     parts: VecDeque<Part>,
     /// Each question, as it came.
     asked: Vec<String>,
+    /// The tools that came with a question.
+    offered: BTreeSet<String>,
     /// Why a part could not be played.
     trouble: Option<String>,
 }
 
 pub(super) struct Prompter {
     play: Mutex<Play>,
+    api: ModelApi,
     pub model: &'static str,
     /// The only key that is good here.
     pub key: String,
@@ -45,6 +61,7 @@ impl Prompter {
     pub fn new(api: ModelApi, key: String) -> Self {
         Self {
             play: Mutex::default(),
+            api,
             // Some harnesses ask only for models whose names they know.
             model: match api {
                 ModelApi::Messages => "claude-sonnet-4-6",
@@ -64,6 +81,11 @@ impl Prompter {
 
     pub fn asked(&self) -> Vec<String> {
         self.play.lock().unwrap().asked.clone()
+    }
+
+    /// All the tools that the model could have used.
+    pub fn offered(&self) -> BTreeSet<String> {
+        self.play.lock().unwrap().offered.clone()
     }
 
     pub fn trouble(&self) -> Option<String> {
@@ -116,10 +138,15 @@ impl Prompter {
         let body = Limited::new(request.into_body(), MOST).collect().await;
         let body: Bytes = body.map(|body| body.to_bytes()).unwrap_or_default();
         let asked: Value = serde_json::from_slice(&body).unwrap_or_default();
-        let Some(next) = self.next(&asked) else {
-            let why = json!({ "type": "error", "error": { "type": "invalid_request_error",
-                "message": "the model does not answer this" } });
-            return plain(StatusCode::BAD_REQUEST, why);
+        let next = match self.next(&asked) {
+            Reply::Says(next) => next,
+            Reply::Refuses => {
+                let why = json!({ "type": "error", "error": { "type": "invalid_request_error",
+                    "message": "the model does not answer this" } });
+                return plain(StatusCode::BAD_REQUEST, why);
+            }
+            // Until whoever asked has gone.
+            Reply::Thinks => std::future::pending().await,
         };
         let api = match path.ends_with("/messages") {
             true => ModelApi::Messages,
@@ -132,47 +159,77 @@ impl Prompter {
         }
     }
 
-    /// What to say to this question, `None` for no answer at all.
-    fn next(&self, asked: &Value) -> Option<Next> {
+    fn next(&self, asked: &Value) -> Reply {
         let mut play = self.play.lock().unwrap();
         play.asked.push(asked.to_string());
         let number = play.asked.len();
         let done = |text: String| {
-            Some(Next {
+            Reply::Says(Next {
                 number,
                 text,
                 call: None,
             })
         };
-        let tools = asked["tools"].as_array().map(Vec::as_slice);
-        // Such as one that only wants a title for the conversation.
-        let Some(tools) = tools.filter(|tools| !tools.is_empty()) else {
-            return done("A test".into());
-        };
-        let command = match play.parts.pop_front() {
+        let tools = asked["tools"].as_array().map_or(&[][..], Vec::as_slice);
+        let names = tools.iter().map(|tool| {
+            let name = tool["name"].as_str().or(tool["type"].as_str());
+            name.unwrap_or("one without a name").to_owned()
+        });
+        play.offered.extend(names);
+        // One without tools may only want a title for the conversation. What is to be said is the
+        // answer to that as well, and stays for the question that it is for.
+        if tools.is_empty() {
+            return match play.parts.front() {
+                Some(Part::Say(text)) => done(text.clone()),
+                _ => done("A test".into()),
+            };
+        }
+        let by_shell = |command: &str| tools.iter().find_map(|tool| shell(tool, command));
+        let by_file = |at: &str| tools.iter().find_map(|tool| file(tool, at));
+        let call = match play.parts.pop_front() {
             None => return done("Done.".into()),
             Some(Part::Say(text)) => return done(text),
             Some(Part::Fail) => {
                 // However often it tries.
                 play.parts.push_front(Part::Fail);
-                return None;
+                return Reply::Refuses;
             }
-            Some(Part::Run(command)) => command,
+            Some(Part::Run(command)) => by_shell(&command),
+            Some(Part::Make(name, command)) => by_shell(&command).or_else(|| by_file(name)),
+            Some(Part::Busy(command)) => match by_shell(&command) {
+                None => return Reply::Thinks,
+                call => call,
+            },
+            Some(Part::Unasked(command)) => Some(match self.api {
+                ModelApi::Messages => ("Bash".to_owned(), json!({ "command": command })),
+                ModelApi::Responses => ("exec_command".to_owned(), json!({ "cmd": command })),
+            }),
+            Some(Part::Outside(at)) => {
+                let command = format!("echo here > '{}'", at.display());
+                let asks = tools.iter().find_map(|tool| escalated(tool, &command));
+                asks.or_else(|| by_file(&at.to_string_lossy()))
+            }
         };
-        let Some(call) = tools.iter().find_map(|tool| shell(tool, &command)) else {
+        let Some(call) = call else {
             let names: Vec<_> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
             play.trouble = Some(format!(
-                "it offers the model no tool that runs a command, only {}",
+                "it offers the model no tool for what it was to do, only {}",
                 names.join(", ")
             ));
             return done("Done.".into());
         };
-        Some(Next {
+        Reply::Says(Next {
             number,
             text: String::new(),
             call: Some(call),
         })
     }
+}
+
+enum Reply {
+    Says(Next),
+    Refuses,
+    Thinks,
 }
 
 struct Next {
@@ -182,10 +239,33 @@ struct Next {
     call: Option<(String, Value)>,
 }
 
+fn schema(tool: &Value) -> Option<&Value> {
+    let schema = [&tool["input_schema"], &tool["parameters"]];
+    schema.into_iter().find(|schema| schema.is_object())
+}
+
+/// How to have this tool write `here` to the file `at`, if that is what it is for.
+fn file(tool: &Value, at: &str) -> Option<(String, Value)> {
+    let known = &schema(tool)?["properties"];
+    let path = (["file_path", "path"].into_iter()).find(|name| known[name].is_object())?;
+    known["content"].is_object().then_some(())?;
+    let name = tool["name"].as_str()?.to_owned();
+    Some((name, json!({ path: at, "content": "here\n" })))
+}
+
+/// The same as [`shell`], for one where the model says that a command needs permission.
+fn escalated(tool: &Value, command: &str) -> Option<(String, Value)> {
+    let known = &schema(tool)?["properties"]["sandbox_permissions"];
+    known.is_object().then_some(())?;
+    let (name, mut input) = shell(tool, command)?;
+    input["sandbox_permissions"] = json!("require_escalated");
+    input["justification"] = json!("Sei tries out if it asks");
+    Some((name, input))
+}
+
 /// How to have this tool run `command`, if that is what it is for.
 fn shell(tool: &Value, command: &str) -> Option<(String, Value)> {
-    let schema = [&tool["input_schema"], &tool["parameters"]];
-    let schema = schema.into_iter().find(|schema| schema.is_object())?;
+    let schema = schema(tool)?;
     let known = &schema["properties"];
     let name = (["command", "cmd", "script"].into_iter()).find(|name| known[name].is_object())?;
     let mut input = serde_json::Map::new();

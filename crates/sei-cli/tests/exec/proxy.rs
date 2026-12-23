@@ -150,6 +150,7 @@ pub(super) fn ready() -> (tempfile::TempDir, String, PathBuf, Service, Resident)
         "fake-claude.py",
         "fake-pi.py",
         "fake-acp.py",
+        "fake_trial.py",
         "fake_web.py",
     ] {
         fs::copy(fake_codex().with_file_name(name), bin.join(name)).unwrap();

@@ -64,6 +64,8 @@ pub(super) struct Network {
     relay: Option<crate::provider::Relay>,
     host: tokio::sync::OnceCell<Host>,
     offers: Mutex<HashMap<String, Open>>,
+    /// Held while an invitation that is used up becomes a device.
+    enrolling: Arc<()>,
     /// Told whenever devices, invitations or the relay switch changed.
     pub(super) changed: watch::Sender<()>,
     /// Where it listens now, or why it does not.
@@ -84,6 +86,7 @@ impl Network {
             relay: config.relay.clone(),
             host: Default::default(),
             offers: Mutex::default(),
+            enrolling: Arc::default(),
             changed: Default::default(),
             bound: Default::default(),
             admitted,
@@ -166,7 +169,8 @@ impl Network {
 /// Whether anybody may connect from elsewhere: a device that is paired, or one about to be. This
 /// also keeps the daemon up, for a phone that is only out of reach now.
 pub(super) async fn wanted(shared: &Shared) -> Result<bool, SeiError> {
-    let invited = shared.network.expire().is_some();
+    let network = &shared.network;
+    let invited = network.expire().is_some() || Arc::strong_count(&network.enrolling) > 1;
     let devices = shared.store.devices().await?;
     Ok(invited || devices.iter().any(|device| device.revoked_at.is_none()))
 }
@@ -533,6 +537,7 @@ async fn enrol(
     let refused = |message| error(ErrorCode::Unauthorized, message);
     let network = &shared.network;
     network.expire();
+    let _enrolling = network.enrolling.clone();
     let offer = {
         let mut offers = network.offers.lock().unwrap();
         let gone = || refused("this invitation was used, withdrawn or is too old; make a new one");

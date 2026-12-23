@@ -146,6 +146,7 @@ async fn about(connection: &Connection, thread: &Value) -> Opened {
         account_ref: known
             .then(|| account(&json!(["codex", who, thread["modelProvider"]])))
             .flatten(),
+        who: known.then(|| account(&json!(["codex", who]))).flatten(),
         model: thread["model"].as_str().map(str::to_owned),
         injects: true,
         // Another provider, such as a gateway, is not paid for by the plan.
@@ -326,12 +327,21 @@ impl Session {
         self.thread.thread_id()
     }
 
-    pub async fn send(&mut self, prompt: &str) -> Result<String, Undelivered> {
+    pub async fn send(
+        &mut self,
+        prompt: &str,
+        images: &[&super::Attached],
+    ) -> Result<String, Undelivered> {
         self.before = None;
         self.notices();
         self.asked = Asked::default();
         let mut params = json!({ "threadId": self.thread.thread_id(),
             "input": [{ "type": "text", "text": prompt }] });
+        for image in images {
+            let url = format!("data:{};base64,{}", image.media_type, image.data);
+            let input = params["input"].as_array_mut().expect("just made");
+            input.push(json!({ "type": "image", "url": url }));
+        }
         if self.delegates {
             // Every time, because a resumed thread gets its environment back.
             params["environments"] = json!([]);

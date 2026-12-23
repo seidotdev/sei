@@ -95,9 +95,11 @@ impl Setup {
         });
         let tools = Value::Object(tools.into_iter().collect());
         let isolated = spec.isolated();
-        let model = spec.model_proxy().filter(|_| isolated);
-        let sandbox = json!(model.map(|m| json!({ "provider": provider(m.api), "url": m.url })));
-        let given = format!("const DIARY = {tools}, SANDBOX = {sandbox};\n{GATE}");
+        let model =
+            (spec.model_proxy()).map(|m| json!({ "provider": provider(m.api), "url": m.url }));
+        let model = json!(model);
+        let given =
+            format!("const DIARY = {tools}, SANDBOX = {isolated}, MODEL = {model};\n{GATE}");
         fs::write(setup.gate(), given)?;
         // Pi would follow a link out of the workspace, so it does not look for these itself.
         let mut told = Vec::new();
@@ -154,12 +156,12 @@ impl Setup {
         .into();
         // Its loader would keep a copy of the gate for every folder it was started from.
         let mut env = vec![("JITI_FS_CACHE".into(), "false".into())];
-        match spec.model_proxy().filter(|_| spec.isolated()) {
-            Some(model) => {
-                args.extend(["--provider".into(), provider(model.api).into()]);
-                env.push((super::TOKEN.into(), model.token.into()));
-            }
-            None => args.push("--no-builtin-tools".into()),
+        if let Some(model) = spec.model_proxy() {
+            args.extend(["--provider".into(), provider(model.api).into()]);
+            env.push((super::TOKEN.into(), model.token.into()));
+        }
+        if !spec.isolated() {
+            args.push("--no-builtin-tools".into());
         }
         let model = spec
             .model
@@ -400,7 +402,11 @@ impl Session {
         Err("its file gate did not report".into())
     }
 
-    pub async fn send(&mut self, prompt: &str) -> Result<String, Undelivered> {
+    pub async fn send(
+        &mut self,
+        prompt: &str,
+        images: &[&super::Attached],
+    ) -> Result<String, Undelivered> {
         let turn = uuid::Uuid::new_v4().to_string();
         if let Err(why) = self.gated(&turn).await {
             return Err(Undelivered::NotSent(format!(
@@ -409,7 +415,13 @@ impl Session {
         }
         // Pi may summarize the conversation before it confirms, which takes as long as a model
         // does. So the confirmation is one of the turn's frames, and a cancel need not wait.
-        let prompt = json!({ "type": "prompt", "message": prompt });
+        let mut prompt = json!({ "type": "prompt", "message": prompt });
+        if !images.is_empty() {
+            let seen = images.iter().map(|image| {
+                json!({ "type": "image", "data": image.data, "mimeType": image.media_type })
+            });
+            prompt["images"] = seen.collect();
+        }
         self.sent = self.commands.send(prompt, None);
         self.turn = Some(turn.clone());
         self.end = None;

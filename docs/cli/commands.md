@@ -48,7 +48,7 @@ sei --home ~/.sei-work daemon status
 | `sei space set-relay <url>` | Reach this Space through another relay from now on. Nothing changes if that relay does not answer. The Space also waits at the earlier relay until each paired device has been there once and learned the new one |
 | `sei space link` | Print where this Space is now, signed, for a paired device that lost it. The link gives no access, so it can be sent any way |
 
-A paired device can read and search Sessions, follow them, stop them, take waiting inputs back, take a Task over and hand it back, fork a conversation and rewind. In a [sandbox workspace](#sandboxes), or with access to the whole Space, it can also send inputs, steer, reorder and release the queue, and switch harness. With access to the whole Space it can list and revoke devices, see the daemon's status, and install or update coding CLIs. Everything that uses folders, repository hooks or credentials of the Space's machine is done there: adding projects, creating workspaces, `sei exec`, Tasks and their runs, `--pass-env`, export and import, pairing, and starting or stopping the daemon.
+A paired device can read and search Sessions, follow them, stop them, take waiting inputs back, take a Task over and hand it back, fork a conversation and rewind. In a [sandbox workspace](#sandboxes), or with access to the whole Space, it can also send inputs, steer, reorder and release the queue, and switch harness. With access to the whole Space it can see the projects, the board of Tasks, how the candidates of a race compare, reviews, shared results, open approvals and what a snapshot changed. It can also list and revoke devices, see the daemon's status, and install or update coding CLIs. Everything that uses folders, repository hooks or credentials of the Space's machine is done there: adding projects, creating workspaces, `sei exec`, creating and running Tasks, `--pass-env`, export and import, pairing, and starting or stopping the daemon.
 
 The daemon stays up while a device is paired. By default it listens on this machine only, so devices need `--relay` or a private address in `config.toml`:
 
@@ -309,7 +309,7 @@ A rollback is refused while any session's turn is running in the same checkout, 
 | Command | Description |
 |---|---|
 | `sei provider list [--check-updates]` | Show where Claude Code, Codex, Pi and OpenCode are on this machine, their versions, whether you are signed in, and why Sei cannot use one if it cannot. OpenCode is never started to ask, because it runs only in a [sandbox](#sandboxes). `--check-updates` also asks the public npm registry for the newest versions, and looks up the public list of engines that speak the Agent Client Protocol. Sei keeps that list, shows it offline too, and runs only OpenCode of it by itself. Another one can come [from a plugin](#coding-agents-from-a-plugin). `sei exec --harness` with one of them exits `3`, and the engine is not started |
-| `sei provider check <name> [--project <project-id>] [--json]` | Try out what a coding CLI really does in a [sandbox](#sandboxes): whether it runs what the model wants, stays inside, goes on with a conversation, takes a no, stops, and admits a failure. Sei plays the model, so this costs nothing. Exits `1` if something is missing. That CLI then gets no work in a sandbox until it, or how it is paid for, changes and passes. One [from a plugin](#coding-agents-from-a-plugin) has to pass before its first work |
+| `sei provider check <name> [--project <project-id>] [--json]` | Try out what a coding CLI really does, in each way in which Sei starts it: directly on this machine, as a Bot, in a [sandbox](#sandboxes), and on each of your other machines. See [what it has to show](#what-a-coding-cli-has-to-show-first). Exits `1` if something is missing |
 | `sei provider install <name>...` | Run the vendor's official installer for a CLI that is not here yet; `--top3` does all three. Anything already here is reported and left alone, even if it is broken. The installer decides where the CLI goes and may add that directory to your shell profile |
 | `sei provider update <name>` | Update a CLI with its own update command. One from Homebrew is left to `brew upgrade` |
 | `sei agents [--json]` | List your delegated Sessions with their status and whether a turn is running now. `pending` means the reply came but a command or subagent it started is still running. Read-only; it never wakes anything |
@@ -318,6 +318,15 @@ A rollback is refused while any session's turn is running in the same checkout, 
 | `sei mcp pins [<server>] [--json]` | Show all that a server says of its tools now, word for word, what is odd about it, and which of them you approved. Without a server, list the servers. This starts the server |
 | `sei mcp trust <server> --seen <code> [--tool <name>]...` | Let agents use the tools that `sei mcp pins` just showed. `<code>` is what it ended with, so nothing else is approved. Without `--tool`, that is every tool that nothing serious was found in; the others are refused |
 | `sei mcp remove <server>` | Stop a server and forget what was approved of it. The folder that it ran in stays |
+
+### What a coding CLI has to show first
+
+A coding CLI gets work only after Sei saw it do all that it has to, the way it is now. Sei plays the model for that, so it costs nothing, and none of your files are used. It has to do what the model wants, stay where it works, ask first or take a no, go on with a conversation after it was closed, stop when it is told to, and admit a failure. A Bot must also have no tools but Sei's.
+
+- **Each way counts by itself.** What it does in a [sandbox](#sandboxes) says nothing about what it does without one, as a Bot, or on another machine.
+- **Claude Code, Codex, Pi and OpenCode** are tried by themselves before their first turn of that kind, so that turn starts later. One [from a plugin](#coding-agents-from-a-plugin) waits until you run `sei provider check`.
+- **Only as it was tried:** it is tried again after its program was replaced, also by the same version, and after a change to its settings, its login, how it is paid for, or Sei itself.
+- **If something is missing,** it gets no work that way, and you read what. Your Sessions stay as they were. Once that is repaired, run `sei provider check <name>`.
 
 ### Tools that your agents share
 
@@ -476,7 +485,7 @@ sei exec --workspace <workspace-id> --harness plugin/acme --model <model> "Fix t
 ```
 
 - **Its model:** keep a [credential](#credentials-that-sei-keeps) for it, with `harness = "plugin/acme"` and `api`. It has no other way to a model, and always needs `--model`.
-- **It has to pass first:** `sei provider check` has it work in a sandbox of its own and looks at what it really does. It shows each point with `yes` or `no`. With one `no` it gets no work, and you read why.
+- **It has to pass first:** `sei provider check` shows each point of [what it has to show](#what-a-coding-cli-has-to-show-first) with `yes` or `no`. With one `no` it gets no work, and you read why.
 - **Only as it was tried:** if its program, the plugin, its credential, or Sei's sandbox changes, it gets no work until you try it out again. Your choice with `bind` stays, and so do its Sessions.
 - **Where it works:** only in a [sandbox](#sandboxes) on this machine, not on other machines, and not for a Bot itself.
 
@@ -664,7 +673,7 @@ guess = "claude:haiku"
 
 ## Channels
 
-A channel takes in messages that people write to your bot in Telegram, Slack, Discord, Feishu or Lark, or [events](#events) from GitHub and other services. Sei never answers by itself, and starts nothing because of a message: each thread becomes one suggested Task, a `proposal` in `sei feed`, and what is written there before you decide is added to it. Only text is taken in.
+A channel takes in messages that people write to your bot in Telegram, Slack, Discord, Feishu or Lark or send to a mailbox, or [events](#events) from GitHub and other services. Sei never answers by itself, and starts nothing because of a message: each thread becomes one suggested Task, a `proposal` in `sei feed`, and what is written there before you decide is added to it. Only text is taken in.
 
 Name the bot in `config.toml` in the Space directory. `auth` works as for [other credentials](#credentials-that-sei-keeps):
 
@@ -694,11 +703,20 @@ kind = "lark"
 url = "https://open.feishu.cn"             # for Lark: https://open.larksuite.com
 id = "cli_a1b2c3d4"                        # the App ID
 auth = "op://Work/feishu-app/secret"       # the App Secret
+
+[[credentials]]
+name = "post"
+kind = "email"
+url = "imaps://imap.example.com"           # where the mail is read
+send = "smtps://smtp.example.com"          # where answers go out; without it nothing is sent
+id = "bot@example.com"                     # the address, which is also the user name
+auth = "op://Work/bot-mailbox/password"
 ```
 
 - **Slack:** the app needs Socket Mode and the events `app_mention` and `message.im`.
 - **Discord:** invite the bot with the permissions View Channels and Send Messages. It needs no privileged intent. In a server it takes in only messages that name it. Sei gets what was written during a short break in the connection, but Discord keeps nothing for it while Sei is not running.
 - **Feishu and Lark:** the app needs a bot, the event `im.message.receive_v1` over a long connection, and the permissions to read messages to the bot and to send as the bot. In a group it takes in only messages that name it.
+- **Email:** give Sei a mailbox of its own. It reads the inbox about every 30 seconds, only what arrives after you added it, and leaves the mail there unread. The server needs TLS from the start (ports 993 and 465) and a password; signing in with OAuth is not possible. The same sender and subject are one thread, and an answer goes to that sender and nobody else. Attached files stay in the mailbox, and automatic replies are left out. Anybody can write a mail in your name, so every mail counts as a stranger's and `--allow` is refused.
 
 Sei connects to all of them from here, so your machine needs no public address.
 
@@ -835,6 +853,21 @@ It does not ask the model again, so it cannot tell you what a model would say to
 Only Sessions that completed their Task are used. Work that somebody outside asked for, forks, and Sessions you purged something from are left out. Bots are never used. What the model thought is not in the files.
 
 Sei replaces the secrets it knows and the path of your home folder. **Everything else is as it was said, including names, code and what files contained, so read the files before you give them to anybody.** They are copies: what you purge from Sei later stays in them.
+
+## Files with a message
+
+`--attach <file>` sends a text or an image along with a prompt. Repeat it for up to eight files, which may have 2.5 MB together once they are prepared as below. It works for `sei exec`, `sei -p`, `sei --bg`, `sei -c`, `sei -r`, `sei resume`, `sei session send` and `sei bot send`:
+
+```bash
+sei -c --attach shot.png --attach build.log "The button is cut off, and this is the build"
+```
+
+- **Images** (PNG, JPEG, WebP, GIF) become an upright still picture of at most 2000 pixels a side. Where and when it was taken, and everything else that the file holds besides the picture, is removed.
+- **Text** may have up to 256 KB. Known secrets are removed first, as from a prompt.
+- **Anything else** is refused. Put such a file into the project's folder and name it in the prompt.
+- **Once more:** `--attach 'evt_…#0'` sends the first file of an earlier message again. `sei logs --positions` shows the ID of a message, and `sei session rewind` prints it for the message that it took back. A file whose message was purged is gone, and the new message is refused.
+
+The files are kept with the message, and are purged with it. They cannot go with `--race`, `--btw` or `--ephemeral`, nor into a turn that already runs. OpenCode gets images only if it says that it takes them; otherwise the message is refused.
 
 ## Scripting, MCP & ACP
 

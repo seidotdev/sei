@@ -13,6 +13,8 @@ data-encoding = "2"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+# Exact: the same picture must give the same bytes in every version of Sei.
+image = { version = "=0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jiff = "1.0.3"
 nix = { version = "0.31", features = ["dir", "feature", "fs", "net", "signal", "user"] }
 ring = "0.17"
@@ -34,6 +36,10 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 ulid = { workspace = true, features = ["std"] }
+async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio"] }
+mail-parser = { version = "1.0.6", default-features = false }
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

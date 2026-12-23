@@ -36,6 +36,7 @@ pub(crate) use race::candidates;
 pub(crate) use review::named as reviewer;
 mod accounts;
 mod aside;
+mod attachments;
 mod attention;
 mod bots;
 mod branch;
@@ -48,8 +49,11 @@ mod feed;
 mod flows;
 mod guards;
 mod harnesses;
+pub(crate) use harnesses::prints;
+use harnesses::{Brought, Hold};
 mod hosts;
 mod lent;
+mod mail;
 mod memory;
 mod native;
 mod network;
@@ -230,6 +234,7 @@ struct Shared {
     proxy: proxy::Proxy,
     channels: channels::Channels,
     loans: Arc<lent::Loans>,
+    parts: attachments::Parts,
     tools: tools::Tools,
     plugins: plugins::Plugins,
     flows: flows::Flows,
@@ -314,6 +319,8 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         "account.rotate" | "account.reopen" => (AccessManage, About::Space),
         "feed.respond" | "gate.resolve" => (GateApprove, About::Each),
         "estop.release" => (AccessManage, About::Space),
+        // By itself it does nothing. The message that it goes with is checked.
+        "attachment.put" => (WorkspaceWrite, About::Each),
         "session.attach" | "agent.get" | "agent.queue_list" | "usage.get" | "debug.replay" => {
             (WorkspaceRead, About::Session("target"))
         }
@@ -331,6 +338,10 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         "agent.takeover" | "agent.hand_back" => (WorkspaceWrite, About::Session("target")),
         "plugin.panels" | "plugin.panel" => (WorkspaceRead, About::Space),
         "plugin.press" => (WorkspaceWrite, About::Space),
+        // What became of the work, for whoever may see all of it.
+        "work_item.board" | "work_item.goals" | "race.get" | "review.get" | "result.list"
+        | "gate.list" | "project.list" | "checkpoint.diff" => (WorkspaceRead, About::Space),
+        "checkpoint.list" => (WorkspaceRead, About::Workspace),
         "surface.list" => (WorkspaceRead, About::Each),
         "surface.attach" => (WorkspaceRead, About::Workspace),
         "surface.open" | "surface.resize" | "surface.close" => (WorkspaceWrite, About::Workspace),
@@ -794,6 +805,7 @@ pub async fn run(
         proxy,
         channels: Default::default(),
         loans: Default::default(),
+        parts: Default::default(),
         tools: Default::default(),
         plugins: Default::default(),
         flows: Default::default(),
@@ -1923,6 +1935,14 @@ async fn run_turn(
             Err(e) => return not_sent(&e.message),
         }
     }
+    let attached = match session.prompt_event_id {
+        Some(event) => attachments::of(shared, event).await,
+        None => Ok(Vec::new()),
+    };
+    let attached = match attached {
+        Ok(attached) => attached,
+        Err(e) => return not_sent(&e.message),
+    };
     // A Bot runs on the harness's own login. A project's credentials are for work in it.
     let grants = match place.project {
         Some(project) => shared.store.outbound(project).await?,
@@ -1956,30 +1976,37 @@ async fn run_turn(
     } else if !place.program.is_absolute() {
         return not_sent(&format!("{} is not on this machine", place.choice.provider));
     }
-    let apart = sei_types::sandbox::place(Path::new(&cwd)).is_some();
     let provider = &place.choice.provider;
-    // As it is now, which can be another one than when this was asked for.
-    let chain = match host.there {
-        Some(there) if provider.starts_with(harnesses::PLUGIN) => {
-            return not_sent(&format!(
-                "a harness of a plugin works only on this machine, not on {}",
-                there.name
-            ));
+    let hold = match host.there {
+        Some(there) => Hold::There(there.copy.remote.clone(), there.name.clone()),
+        None => {
+            let apart = sei_types::sandbox::place(Path::new(&cwd)).is_some();
+            Hold::of(place.project, apart)
         }
-        Some(_) => None,
-        None => match harnesses::ready(shared, place.project, provider, apart).await {
-            Ok(chain) => chain,
-            Err(why) => return not_sent(&why),
-        },
     };
-    let print = chain.as_ref().map(|chain| chain.print.clone());
-    let engine = match &chain {
-        Some(chain) => {
-            program = chain.program.to_string_lossy().into_owned();
-            "acp"
-        }
+    // Whoever is signed in counts only where the harness has a login of its own.
+    let signed_in = matches!(hold, Hold::Own | Hold::Bare);
+    let brought = Brought::new(&place.requested, Some(cwd.clone().into()));
+    // As it is now, which can be another one than when this was asked for.
+    let ready = || harnesses::ready(shared, place.project, provider, hold.clone(), &brought);
+    let chain = match ready().await {
+        Ok(chain) => chain,
+        Err(why) => return not_sent(&why),
+    };
+    program = chain.program.to_string_lossy().into_owned();
+    let print = Some(chain.print);
+    host.tried = (print.clone().filter(|_| signed_in)).map(|print| crate::worker::Tried {
+        harness: provider.clone(),
+        print,
+    });
+    let launch = provider
+        .starts_with(harnesses::PLUGIN)
+        .then_some(&chain.launch);
+    let engine = match launch {
+        Some(_) => "acp",
         None => provider.as_str(),
     };
+    let mut again = false;
     loop {
         if let Some(mut loaded) = slot.take() {
             // A loaded process keeps the variables it was started with and its own thread.
@@ -2079,11 +2106,11 @@ async fn run_turn(
         // Names travel over the link; the values only in the Worker's environment, or for a
         // server that an editor lends, in the Worker's memory.
         let activity = json!({
-            "cwd": cwd, "prompt": told, "pass_env": place.requested,
+            "cwd": cwd, "prompt": told, "attached": attached, "pass_env": place.requested,
             "resume_thread_id": session.resume_thread_id,
             "last_turn_id": session.last_turn_id,
             "returning_to": session.returning_to, "rollover": rollover, "model": session.model,
-            "engine": engine, "launch": chain.as_ref().map(|chain| &chain.launch),
+            "engine": engine, "launch": launch,
             "instructions": place.instructions,
             "delegates": place.project.is_none(), "lent": servers,
             "program": program, "allow": place.allow,
@@ -2095,7 +2122,7 @@ async fn run_turn(
         });
         // Before it has the turn: from then on this daemon may go at any time.
         loaded.runtime.context = json!({ "request": host.turn.request,
-            "foreground": host.turn.foreground, "place": place, "gate": gate });
+            "foreground": host.turn.foreground, "place": place, "gate": gate, "print": print });
         loaded.runtime.note(session);
         (host.turn.pinned).store(loaded.runtime.pinned, std::sync::atomic::Ordering::Relaxed);
         // On record before the Worker can have it, so that no other daemon sends it again.
@@ -2108,6 +2135,21 @@ async fn run_turn(
         }
         let mut given = false;
         let ended = loaded.runtime.turn(Some(activity), host, &mut given).await;
+        // Somebody else is signed in than when it was tried out. Try it for them, and begin anew.
+        if host
+            .another
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+            && !again
+        {
+            again = true;
+            if let Some(loaded) = slot.take() {
+                left.extend(shut(shared, loaded).await);
+            }
+            match ready().await {
+                Ok(_) => continue,
+                Err(why) => return not_sent(&why),
+            }
+        }
         // A Worker that had left before it got the turn did nothing; a new one can take it.
         if reused && !given && matches!(ended, Ok(crate::worker::Ended::Gone)) {
             continue;
@@ -2345,6 +2387,7 @@ async fn repair(
     )
     .await?;
     let request = sei_types::store::SessionResumption {
+        attach: Vec::new(),
         idempotency_key: format!("{}/repair-{attempt}", session.physical_session_id),
         session_id: session.session_id,
         provider: place.choice.provider.clone(),
@@ -2552,6 +2595,7 @@ async fn handle(
             Ok(json!(done))
         }
         "agent.send" => queue::send(shared, params, key).await,
+        "attachment.put" => attachments::put(shared, params).await,
         "mcp_temporary.attach" => lent::attach(shared, params),
         "mcp_temporary.renew" => lent::renew(shared, params),
         "mcp_temporary.detach" => Ok(lent::detach(shared, params)),
@@ -3204,37 +3248,35 @@ async fn prepare(
              is a sandbox",
         ));
     }
-    if harness.starts_with(harnesses::PLUGIN) {
-        let project = project.into();
-        let chain = harnesses::ready(shared, project, harness, sandboxed).await;
-        let chain = chain.map_err(|why| error(ErrorCode::ProviderPreflightFailed, &why))?;
-        let chain = chain.ok_or_else(|| internal("it is a harness of a plugin"))?;
-        return Ok((chain.program, instructions(shared, project).await?));
+    if program_name(harness).is_none() && !harness.starts_with(harnesses::PLUGIN) {
+        return Err(match shared.providers.uncontained(harness) {
+            Some(why) => error(ErrorCode::ScopeForbidden, &why),
+            None => error(
+                ErrorCode::InvalidParams,
+                &format!("no turn can run on {harness}; use codex, claude, pi or opencode"),
+            ),
+        });
     }
-    let told = match program_name(harness) {
-        Some(name) => name,
-        None => {
-            return Err(match shared.providers.uncontained(harness) {
-                Some(why) => error(ErrorCode::ScopeForbidden, &why),
-                None => error(
-                    ErrorCode::InvalidParams,
-                    &format!("no turn can run on {harness}; use codex, claude, pi or opencode"),
-                ),
-            });
-        }
+    let project = project.into();
+    let instructions = instructions(shared, project).await?;
+    if sandboxed && shared.hosts.has(harness) {
+        // It may run there, and what is to be known of it is asked once the turn has its place.
+        let told = program_name(harness).and_then(|told| shared.ambient.get(told));
+        let here = match harness {
+            "opencode" => shared.providers.opencode(told),
+            _ => shared.providers.ready(harness, told).await,
+        };
+        return Ok((here.unwrap_or_else(|_| harness.into()), instructions));
+    }
+    let at = match project {
+        Some(project) => Some(shared.store.project(project).await?.root_path.into()),
+        None => None,
     };
-    let instructions = instructions(shared, project.into()).await?;
-    let told = shared.ambient.get(told);
-    let program = match harness {
-        "opencode" => shared.providers.opencode(told),
-        _ => shared.providers.ready(harness, told).await,
-    };
-    let program = match program {
-        // Where it is there is asked once the turn has its place.
-        Err(_) if sandboxed && shared.hosts.has(harness) => harness.into(),
-        program => program?,
-    };
-    Ok((program, instructions))
+    let env: Vec<String> = serde_json::from_value(params["pass_env"].clone()).unwrap_or_default();
+    let (hold, brought) = (Hold::of(project, sandboxed), Brought::new(&env, at));
+    let ready = harnesses::ready(shared, project, harness, hold, &brought).await;
+    let chain = ready.map_err(|why| error(ErrorCode::ProviderPreflightFailed, &why))?;
+    Ok((chain.program, instructions))
 }
 
 async fn instructions(
@@ -3341,6 +3383,7 @@ async fn accept_exec(
         .delegate_session(
             &StoreCaller::Host,
             &SessionDelegation {
+                attach: attachments::asked(params)?,
                 idempotency_key: key,
                 workspace_id: workspace.workspace_id,
                 title,
@@ -3441,6 +3484,7 @@ async fn accept_resume(
         .resume_session(
             &StoreCaller::Host,
             &sei_types::store::SessionResumption {
+                attach: attachments::asked(params)?,
                 idempotency_key: key,
                 session_id,
                 provider: place.choice.provider.clone(),

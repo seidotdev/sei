@@ -141,7 +141,8 @@ def turn(session, prompt):
 
 
 def begin():
-    conversations[new := uuid.uuid4().hex] = []
+    new = uuid.uuid4().hex
+    conversations[new] = []
     return new
 
 

@@ -432,6 +432,26 @@ fn sandbox_lets_pi_and_opencode_use_their_own_tools_unattended() {
         let (session, _) = inside(home, &at, harness, &json!([edit]));
         assert_eq!(fs::read_to_string(at.1.join("made.txt")).unwrap(), "made\n");
         fs::remove_file(at.1.join("made.txt")).unwrap();
+        // What was tried there first is gone.
+        let left = fs::read_dir(home.join("space/run/tmp")).unwrap().flatten();
+        let left: Vec<_> = left.map(|one| one.file_name()).collect();
+        assert!(
+            !left
+                .iter()
+                .any(|name| name.to_string_lossy().starts_with("check-")),
+            "{left:?}"
+        );
+        // A picture goes there as it does to the others.
+        let shot = home.join("shot.png");
+        fs::write(&shot, crate::attachments::png()).unwrap();
+        let shot = shot.display().to_string();
+        done(
+            home,
+            &["-p", "-r", &session, "--attach", &shot, "fake:web []"],
+        );
+        let sent = at.1.ancestors().nth(2).unwrap().join("home/turns.log.sent");
+        let sent = fs::read_to_string(sent).unwrap();
+        assert!(sent.contains("image:data:image/png;base64,iVBOR"), "{sent}");
         // The next turn is in the same thread of the harness, and has the same rights.
         inside(home, &at, &session, &json!([edit]));
         fs::remove_file(at.1.join("made.txt")).unwrap();

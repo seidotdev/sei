@@ -1,6 +1,7 @@
 //! Sessions a project's coordinator delegates a turn to.
 use super::{
-    Result, StoreError, StorePool, authorization, duties, estop, group_commit, handoff, hosts,
+    Result, StoreError, StorePool, attachments, authorization, duties, estop, group_commit,
+    handoff, hosts,
     project::{NOW, new_id},
     seal, steps,
 };
@@ -13,10 +14,10 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     schema::{ActorKind, DiaryChannel, GrantTarget, Permission, TrustRole},
     store::{
-        Cause, Choice, CommitReceipt, DelegatedSession, ExpectedHead, Handover, HandoverState,
-        NewEvent, NextStep, Opened, RunState, SessionDelegation, SessionResumption, SessionStore,
-        SessionSummary, StorageWrite, StoreCaller, StoreResult, ToolProgress, TurnProgress,
-        TurnSettlement,
+        Attachment, Cause, Choice, CommitReceipt, DelegatedSession, ExpectedHead, Handover,
+        HandoverState, NewEvent, NextStep, Opened, RunState, SessionDelegation, SessionResumption,
+        SessionStore, SessionSummary, StorageWrite, StoreCaller, StoreResult, ToolProgress,
+        TurnProgress, TurnSettlement,
     },
     transcript::Sourced,
 };
@@ -109,6 +110,7 @@ pub(super) fn prompt(
     agent: AgentId,
     physical: PhysicalSessionId,
     text: &str,
+    files: &[Attachment],
     author: ActorKind,
 ) -> Result<EventId> {
     let event = NewEvent {
@@ -127,7 +129,7 @@ pub(super) fn prompt(
             provenance: None,
             content: Message {
                 text: text.to_owned(),
-                content_blocks: vec![],
+                content_blocks: attachments::blocks(files),
             },
         }),
         occurred_at: jiff::Timestamp::now().to_string(),
@@ -158,6 +160,9 @@ fn delegate(
     if let Some(verify) = &req.verify {
         request["verify"] = verify.clone();
     }
+    if !req.attach.is_empty() {
+        request["attach"] = json!(req.attach);
+    }
     if let Some(model) = &req.model {
         request["model"] = json!(model);
     }
@@ -176,6 +181,7 @@ fn delegate(
         delegated.session_id,
         physical,
         &req.prompt,
+        &attachments::chosen(tx, None, &req.attach)?,
         ActorKind::User,
     )?;
     delegated.prompt_event_id = Some(input);
@@ -269,6 +275,9 @@ fn resume(
     if req.rebuild {
         request["rebuild"] = json!(true);
     }
+    if !req.attach.is_empty() {
+        request["attach"] = json!(req.attach);
+    }
     if let Some(model) = &req.model {
         request["model"] = json!(model);
     }
@@ -298,7 +307,15 @@ fn resume(
     }
     if let Some(text) = &req.prompt {
         let physical = resumed.physical_session_id;
-        resumed.prompt_event_id = Some(prompt(tx, req.session_id, physical, text, req.author)?);
+        let files = attachments::chosen(tx, None, &req.attach)?;
+        resumed.prompt_event_id = Some(prompt(
+            tx,
+            req.session_id,
+            physical,
+            text,
+            &files,
+            req.author,
+        )?);
     }
     receipt(
         tx,

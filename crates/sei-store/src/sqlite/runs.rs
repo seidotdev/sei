@@ -692,7 +692,7 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
         &format!("UPDATE work_items SET active_agent_id=?,updated_at={NOW} WHERE id=?"),
         (agent.to_string(), &id),
     )?;
-    let event = session::prompt(tx, agent, physical, &prompt, ActorKind::User)?;
+    let event = session::prompt(tx, agent, physical, &prompt, &[], ActorKind::User)?;
     session.prompt_event_id = Some(event);
     let agent = agent.to_string();
     steps::register(tx, &run_id, &agent, &prompt, &req.launch, Some(&session))?;

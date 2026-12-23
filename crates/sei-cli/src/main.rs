@@ -2,6 +2,7 @@
 mod account;
 mod acp;
 mod aside;
+mod attach;
 mod bot;
 mod channel;
 mod doctor;
@@ -124,7 +125,7 @@ enum Command_ {
         #[command(subcommand)]
         action: plugin::Plugin,
     },
-    /// Take in messages from Telegram, Slack, Discord, Feishu and Lark, and answer them.
+    /// Take in messages from Telegram, Slack, Discord, Feishu, Lark and a mailbox, and answer them.
     Channel {
         #[command(subcommand)]
         action: channel::Channel,
@@ -206,6 +207,9 @@ enum Command_ {
         how: race::RaceRules,
         #[command(flatten)]
         verify: Verify,
+        /// A text or an image that goes with it. `evt_…#1` is the second one of an earlier message.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["race", "ephemeral"])]
+        attach: Vec<String>,
         prompt: String,
     },
     /// Tasks and Goals of a project, and running a Task.
@@ -327,6 +331,9 @@ enum Command_ {
         rebuild: bool,
         #[arg(long = "pass-env", value_name = "NAME")]
         pass_env: Vec<String>,
+        /// A text or an image that goes with it. `evt_…#1` is the second one of an earlier message.
+        #[arg(long, value_name = "FILE")]
+        attach: Vec<String>,
     },
     /// Run one Worker over stdin and stdout. Started by the daemon.
     #[command(hide = true)]
@@ -444,6 +451,9 @@ enum Session {
         turn: Option<String>,
         #[arg(long = "pass-env", value_name = "NAME")]
         pass_env: Vec<String>,
+        /// A text or an image that goes with it. `evt_…#1` is the second one of an earlier message.
+        #[arg(long, value_name = "FILE", conflicts_with = "btw")]
+        attach: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1000,6 +1010,7 @@ fn main() -> ExitCode {
                 no_wait,
                 race,
                 how,
+                attach,
                 verify,
                 prompt,
             } => {
@@ -1023,7 +1034,8 @@ fn main() -> ExitCode {
                 let params = json!({ "project_id": project, "workspace_id": workspace,
                     "harness": harness, "model": model, "prompt": prompt, "pass_env": pass_env,
                     "background": no_wait, "interactive": attended(), "cwd": here().ok(), "verify": verify.command,
-                    "repair_attempts": verify.repair_attempts });
+                    "repair_attempts": verify.repair_attempts,
+                    "attach": attach::hand_over(&home, &attach).await? });
                 if params["project_id"].is_null() == params["workspace_id"].is_null() {
                     return Err((2, "pass exactly one of --project or --workspace".into()));
                 }
@@ -1086,8 +1098,10 @@ fn main() -> ExitCode {
                 model,
                 rebuild,
                 pass_env,
+                attach,
             } => {
                 let request = request::Request {
+                    attach,
                     home: None,
                     host: None,
                     print: true,
@@ -1525,13 +1539,15 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             urgency,
             turn,
             pass_env,
+            attach,
             json,
         } => {
             if btw {
                 return aside::ask(home, &target, "btw", content, (harness, model)).await;
             }
             let params = json!({ "target": target, "content": content, "pass_env": pass_env,
-                "urgency": urgency, "turn": turn, "cwd": here().ok() });
+                "urgency": urgency, "turn": turn, "cwd": here().ok(),
+                "attach": attach::hand_over(home, &attach).await? });
             let sent = (call(home, "agent.send", params, Some(new_key())).await).map_err(fail)?;
             if json {
                 println!("{sent}");
@@ -1888,6 +1904,14 @@ async fn rewind(
                 message["seq"],
                 line(&text)
             );
+            let files = message["attachments"].as_array().into_iter().flatten();
+            for (n, file) in files.enumerate() {
+                eprintln!(
+                    "  its file {} can go with another message: --attach '{}#{n}'",
+                    line(file["name"].as_str().unwrap_or_default()),
+                    message["event_id"].as_str().unwrap_or_default()
+                );
+            }
         }
         eprintln!(
             "{} messages and {} tool calls leave; what the tools did outside stays done. \
@@ -2473,7 +2497,13 @@ async fn provider(home: &Path, action: Provider) -> Result<(), (u8, String)> {
             if json {
                 println!("{tried:#}");
             } else {
+                let mut how = "";
                 for found in tried["found"].as_array().into_iter().flatten() {
+                    let now = found["how"].as_str().unwrap_or_default();
+                    if now != how {
+                        how = now;
+                        println!("{how}:");
+                    }
                     let what = found["what"].as_str().unwrap_or_default();
                     match found["missing"].as_str() {
                         None => println!("yes  {what}"),
@@ -2483,7 +2513,10 @@ async fn provider(home: &Path, action: Provider) -> Result<(), (u8, String)> {
             }
             return match tried["ready"] == true {
                 true => Ok(()),
-                false => Err((1, format!("{name} gets no work in a sandbox as it is now"))),
+                false => Err((
+                    1,
+                    format!("{name} gets no work where it says \"no\", as it is now"),
+                )),
             };
         }
     };

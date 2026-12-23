@@ -66,6 +66,9 @@ pub struct Request {
     pub pass_env: Vec<String>,
     #[command(flatten)]
     pub verify: crate::Verify,
+    /// A text or an image that goes with it. `evt_…#1` is the second one of an earlier message.
+    #[arg(long, value_name = "FILE")]
+    pub attach: Vec<String>,
     pub prompt: Option<String>,
 }
 
@@ -181,6 +184,7 @@ pub async fn run(home: &Path, request: Request) -> Result<(), (u8, String)> {
         }
     };
     params["prompt"] = json!(prompt);
+    params["attach"] = crate::attach::hand_over(home, &request.attach).await?;
     params["harness"] = json!(request.harness);
     params["model"] = json!(request.model);
     params["pass_env"] = json!(request.pass_env);
@@ -394,6 +398,10 @@ impl Printer {
         match event["kind"].as_str() {
             Some("message.user") => {
                 let _ = writeln!(out, "> {text}");
+                let files = &event["payload_json"]["content_blocks"];
+                if let Some(files) = crate::attach::names(files) {
+                    let _ = writeln!(out, "> with {files}");
+                }
             }
             Some("message.assistant") => {
                 let block = event["raw_event_id"].as_str().and_then(block_of);

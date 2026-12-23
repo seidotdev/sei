@@ -20,7 +20,8 @@ impl Machine {
     }
 
     fn joined(space: &Path, name: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        // Its sockets are in there, and a path to one must be short on macOS.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         // The same programs as on the Space's machine, in another place.
         let bin = dir.path().join("vendor/bin");
         fs::create_dir_all(&bin).unwrap();
@@ -491,6 +492,35 @@ fn a_stop_is_not_confirmed_by_a_machine_that_is_away_and_reaches_it_when_it_is_b
 
 /// It does what a machine does as far as the first question.
 #[test]
+fn what_a_harness_does_here_says_nothing_about_the_same_one_on_another_machine() {
+    let (dir, project, _log, _service, _up) = ready();
+    let home = dir.path();
+    let build = Machine::new(home, "build");
+    let like = build.dir.path().join("vendor/bin/trial.like");
+    fs::write(&like, "forgets").unwrap();
+    let (at, _) = on(home, &project, "build");
+    let work = |at| {
+        let on = ["exec", "--workspace", at, "--harness", "codex"];
+        [&on[..], &["--model", "m1", "fake:edit"]].concat()
+    };
+    let new = ["workspace", "new", &project, "--checkout", "sandbox"];
+    let made = done(home, &new);
+    let here = made["workspace"]["workspace_id"].as_str().unwrap();
+    done(home, &work(here));
+    let said = refused(home, &work(&at));
+    for why in [
+        "codex gets no work",
+        "in a sandbox on build",
+        "without what was said before",
+    ] {
+        assert!(said.contains(why), "{said}");
+    }
+    // The same version from another build is another one, there as here.
+    fs::remove_file(&like).unwrap();
+    done(home, &work(&at));
+}
+
+#[test]
 fn a_machine_with_another_version_gets_no_work() {
     let (dir, project, _log, _service, _up) = ready();
     let home = dir.path();
@@ -651,6 +681,8 @@ fn a_machine_is_set_up_over_ssh_and_needs_no_ssh_afterwards() {
     assert_eq!(text(&running.unwrap().stdout), "");
 }
 
+// Its limits are those of Linux, which is what such a machine runs.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_machine_gives_its_work_no_more_than_it_was_told_to() {
     let (dir, project, _log, _service, _up) = ready();

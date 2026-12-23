@@ -38,6 +38,10 @@ pub(crate) enum Ask {
     },
     /// The Workers and the checkouts that are there, as [`Held`].
     List,
+    /// What stands for its Sei and for this program, as they are there now.
+    Print {
+        program: String,
+    },
     /// How much of a pack it has already.
     Offer {
         pack: String,
@@ -394,7 +398,7 @@ pub(crate) enum Wins {
 /// The copy that a machine has of one checkout.
 pub(crate) struct Copy {
     pub remote: Remote,
-    root: PathBuf,
+    pub root: PathBuf,
     rel: String,
     /// How long the machine may be away in the middle of something.
     limit: Duration,

@@ -59,7 +59,7 @@ fn limit(kind: &str) -> usize {
     match kind {
         "telegram" => 4096,
         "discord" => 2000,
-        "github" => 60_000,
+        "github" | "email" => 60_000,
         // Slack cuts a message at 40,000, and asks for no more than this.
         _ => 4000,
     }
@@ -72,6 +72,7 @@ fn name(kind: &str) -> &str {
         "discord" => "Discord",
         "lark" => "Feishu or Lark",
         "github" => "GitHub",
+        "email" => "email",
         other => other,
     }
 }
@@ -124,6 +125,11 @@ fn note(tx: &Transaction<'_>, id: ConnectorId, key: &str, value: &Value) -> Resu
 }
 
 fn connect(tx: &Transaction<'_>, new: &ChannelDraft) -> Result<ChannelView> {
+    if new.kind == "email" && !new.allow.is_empty() {
+        return Err(StoreError::CannotRun(
+            "anybody can write a mail in your name, so none counts as yours; leave out --allow",
+        ));
+    }
     let project = new.project_id.to_string();
     // The coordinator looks after what nobody else was named for.
     let bot = match new.bot_id {
@@ -798,6 +804,11 @@ impl ChannelStore for StorePool {
             Ok(())
         })
         .await
+    }
+
+    async fn channel_at(&self, id: ConnectorId, cursor: &str) -> StoreResult<()> {
+        let cursor = json!(cursor);
+        (self.queued(move |tx| note(tx, id, "cursor", &cursor))).await
     }
 
     async fn intake(&self, id: ConnectorId, new: &Incoming) -> StoreResult<Option<WorkItemId>> {

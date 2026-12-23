@@ -129,17 +129,22 @@ impl Egress {
 
     /// Connect to exactly an address that was looked at. The name is resolved once, so it cannot
     /// mean another one afterwards.
-    async fn reach(&self, url: &Url) -> Result<Box<dyn Stream>, Refused> {
+    pub async fn reach(&self, url: &Url) -> Result<Box<dyn Stream>, Refused> {
         let unreached = |e: &dyn std::fmt::Display| Refused::Unreached(e.to_string());
         // Before the name is looked up, which would already tell somebody.
         if self.offline() {
             return Err(unreached(&"this Space is offline"));
         }
-        let https = matches!(url.scheme(), "https" | "wss");
+        let https = matches!(url.scheme(), "https" | "wss" | "imaps" | "smtps");
         if !https && !self.loopback {
             return Err(Refused::Address("only https is allowed"));
         }
-        let port = url.port_or_known_default().unwrap_or(443);
+        let usual = match url.scheme() {
+            "imaps" => 993,
+            "smtps" => 465,
+            _ => 443,
+        };
+        let port = url.port_or_known_default().unwrap_or(usual);
         let host = url.host().ok_or(Refused::Address("there is no host"))?;
         let at: Vec<SocketAddr> = match &host {
             Host::Ipv4(ip) => vec![(*ip, port).into()],
@@ -203,11 +208,14 @@ impl Socket {
     }
 }
 
-pub(crate) trait Stream:
-    tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin
+pub trait Stream:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + std::fmt::Debug
 {
 }
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Stream for T {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + std::fmt::Debug> Stream
+    for T
+{
+}
 pub(crate) type Io = TokioIo<Box<dyn Stream>>;
 
 /// The IPv4 address that a translated (NAT64) or tunnelled (6to4) one leads to.

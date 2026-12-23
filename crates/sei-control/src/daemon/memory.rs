@@ -219,14 +219,13 @@ async fn tidied(shared: &Arc<Shared>, bot: &BotView) -> Result<Tidied, SeiError>
     let Some(choice) = bot.choice.clone() else {
         return refused("choose what this Bot runs on first, with `sei bot set --harness`");
     };
-    let (program, _) = prepare(shared, None, &choice.provider, false, &Value::Null).await?;
+    prepare(shared, None, &choice.provider, false, &Value::Null).await?;
     let (cwd, limits) = aside::room(shared)?;
     let asked = aside::Asked {
         about: bot.id,
         purpose: "tidy",
         counts_for: None,
         choice,
-        program,
         instructions: TIDY.into(),
         prompt: format!("<notes>\n{notes}</notes>"),
         cwd,

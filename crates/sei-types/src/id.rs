@@ -132,3 +132,4 @@ define_entity_id!(ChannelBindingId, "chn_");
 define_entity_id!(WorkItemId, "wrk_");
 define_entity_id!(WorkspaceSurfaceId, "srf_");
 define_entity_id!(QueueItemId, "que_");
+define_entity_id!(UploadId, "upl_");

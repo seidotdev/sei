@@ -69,6 +69,8 @@ impl StorePool {
             "SELECT refs_json FROM checkpoints WHERE status='ready'",
             "SELECT payload_json FROM effect_receipts WHERE state IN ('pending','sending','unknown')",
             "SELECT content FROM agent_queue_items WHERE status IN ('pending','paused')",
+            "SELECT attachments_json FROM agent_queue_items WHERE status IN ('pending','paused')",
+            "SELECT blob_sha256 FROM uploads",
         ];
         let home = self.path.parent().unwrap();
         let mut live = HashSet::new();
@@ -89,6 +91,7 @@ impl StorePool {
         if self.read(transfer::is_frozen)? {
             return Ok(0);
         }
+        (self.writer).transaction(None, super::attachments::expire)?;
         let mut unnamed = blob_fs::untouched(home, grace)?;
         if unnamed.is_empty() {
             return Ok(0);

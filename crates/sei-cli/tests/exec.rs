@@ -69,8 +69,54 @@ fn add(dir: &Path, path: &Path) -> String {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    seen(dir);
     let project: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     project["project_id"].as_str().unwrap().to_owned()
+}
+
+type Seen = [String; 4];
+
+/// What the stand-ins do when they are really tried out, once for all the tests here. Each Space
+/// would come to the same, and only a few of them are about that.
+fn evidence() -> &'static Vec<Seen> {
+    static ALL: std::sync::OnceLock<Vec<Seen>> = std::sync::OnceLock::new();
+    let one = |harness: &'static str| {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = sei(
+            dir.path(),
+            "edit",
+            &["provider", "check", harness, "--json"],
+        );
+        let all = {
+            let db = rusqlite::Connection::open(dir.path().join("space/sei.db")).unwrap();
+            let mut rows = db
+                .prepare("SELECT harness,print,missing_json,checked_at FROM harness_checks")
+                .unwrap();
+            let of = |r: &rusqlite::Row| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]);
+            rows.query_map([], of)
+                .unwrap()
+                .map(Result::unwrap)
+                .collect::<Vec<Seen>>()
+        };
+        let _ = sei(dir.path(), "edit", &["daemon", "stop"]);
+        wait_for("the daemon to go", || daemon_gone(dir.path()));
+        all
+    };
+    ALL.get_or_init(|| {
+        let all = ["codex", "claude", "pi", "opencode"].map(|h| std::thread::spawn(move || one(h)));
+        all.into_iter()
+            .flat_map(|one| one.join().unwrap())
+            .collect()
+    })
+}
+
+fn seen(dir: &Path) {
+    let db = rusqlite::Connection::open(dir.join("space/sei.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(20)).unwrap();
+    for one in evidence() {
+        let add = "INSERT OR IGNORE INTO harness_checks(harness,print,missing_json,checked_at) VALUES(?,?,?,?)";
+        db.execute(add, rusqlite::params_from_iter(one)).unwrap();
+    }
 }
 
 fn command(dir: &Path, mode: &str, args: &[&str]) -> Command {
@@ -1326,7 +1372,15 @@ fn stream_subscribe_validates_cursor_and_skips_stale_ephemeral_deltas() {
     assert_eq!(same, cursor);
     // After another turn, the cursor yields precisely the new batches, in order.
     run(&["-p", "-r", &session, "fake:edit two"]);
+    let whole = loop {
+        let (whole, _, _) = subscribe(&session, None).unwrap();
+        if whole.len() >= snapshot.len() + 50 {
+            break whole;
+        }
+        run(&["-p", "-r", &session, "fake:edit more"]);
+    };
     let (after, _, newer) = subscribe(&session, Some(&cursor)).unwrap();
+    assert_eq!(after, whole[snapshot.len()..]);
     let last_seen = snapshot.last().unwrap()["stream_seq"].as_i64().unwrap();
     let seqs: Vec<i64> = after
         .iter()
@@ -4569,6 +4623,11 @@ fn mid_stream_failure_reconciles_effects_before_any_continuation() {
 #[path = "exec/acp.rs"]
 mod acp;
 
+#[path = "exec/admission.rs"]
+mod admission;
+
+#[path = "exec/attachments.rs"]
+mod attachments;
 #[path = "exec/attention.rs"]
 mod attention;
 
@@ -4580,6 +4639,9 @@ mod budgets;
 
 #[path = "exec/channels.rs"]
 mod channels;
+
+#[path = "exec/mail.rs"]
+mod mail;
 
 #[path = "exec/checks.rs"]
 mod checks;

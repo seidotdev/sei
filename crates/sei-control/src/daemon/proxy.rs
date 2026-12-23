@@ -108,6 +108,7 @@ fn class(kind: Kind) -> Option<(Class, &'static str)> {
         | Kind::Slack
         | Kind::Discord
         | Kind::Lark
+        | Kind::Email
         | Kind::Github
         | Kind::Webhook
         | Kind::Mcp => None,
@@ -359,6 +360,7 @@ impl Proxy {
             Kind::Slack => Some("slack"),
             Kind::Discord => Some("discord"),
             Kind::Lark => Some("lark"),
+            Kind::Email => Some("email"),
             Kind::Github => Some("github"),
             Kind::Webhook => Some("webhook"),
             _ => None,
@@ -594,6 +596,15 @@ impl Proxy {
         // How far it got is not known.
         let late = |_| Refused::Lost("no answer in time".into());
         tokio::time::timeout(within, asked).await.map_err(late)?
+    }
+
+    /// The mailbox of that name.
+    pub fn mailbox(&self, name: &str) -> Option<&Credential> {
+        (self.credentials.iter()).find(|c| c.kind == Kind::Email && c.name == name)
+    }
+
+    pub async fn reach(&self, url: &url::Url) -> Result<Box<dyn sei_proxy::Stream>, Refused> {
+        self.egress.reach(url).await
     }
 
     pub async fn socket(&self, url: &url::Url) -> Result<sei_proxy::Socket, Refused> {

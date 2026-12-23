@@ -1,11 +1,13 @@
 //! Whether a harness can be trusted with work: what it says about itself counts for nothing, and
 //! what it did when it was tried out counts for as long as nothing about it changes. It is tried
-//! with the same Worker and in the same kind of sandbox as in a real turn, and Sei plays the model.
+//! with the same Worker and held in the same way as in a real turn, and Sei plays the model. What
+//! it did in a sandbox says nothing about what it does outside of one.
 use super::{
     prompter::{Part, Prompter},
     *,
 };
 use crate::plugin;
+use crate::remote::{Ask, Copy, Remote, Wins};
 use crate::worker::{Ended, Runtime, TurnHost};
 use sei_plugin::harness::{Api, Harness, Speaks};
 use sei_store::PluginStore;
@@ -15,7 +17,7 @@ use sei_worker::{
     proxy::{Class, Given, Lease},
     sandbox::Sandbox,
 };
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 /// What the name of a harness begins with that a plugin made known.
 pub(super) const PLUGIN: &str = "plugin/";
@@ -26,16 +28,125 @@ const ANSWER: u64 = 60;
 /// How long nothing may happen until what was stopped counts as stopped.
 const QUIET: Duration = Duration::from_secs(1);
 
+/// The name of the credential that a harness is tried with. No other can be called that.
+pub(super) const TRIAL: &str = "_trial";
+/// Where the model that Sei plays is asked. Short, because the name of a socket may not be long.
+pub(super) const SOCKET: &str = "check.sock";
+
+/// Variables with such a name are for a harness, and may change what it does.
+const STEERS: [&str; 5] = ["ANTHROPIC_", "CLAUDE_", "CODEX_", "OPENAI_", "PI_"];
+
+/// What holds a harness while it works.
+#[derive(Clone)]
+pub(super) enum Hold {
+    /// A sandbox of Sei's.
+    Sandbox,
+    /// The same on that machine, which is called this.
+    There(Remote, String),
+    /// What the harness does about it by itself, and Sei's answers when it asks. It has all that
+    /// the user set up for it.
+    Own,
+    /// It gets no tools but Sei's: a Bot, and a question that leaves no trace.
+    Bare,
+}
+
+impl Hold {
+    /// How a turn is held that is for this.
+    pub fn of(project: Option<ProjectId>, sandboxed: bool) -> Self {
+        match (project, sandboxed) {
+            (None, _) => Self::Bare,
+            (_, true) => Self::Sandbox,
+            (_, false) => Self::Own,
+        }
+    }
+
+    fn words(&self) -> String {
+        match self {
+            Self::Sandbox => "in a sandbox".into(),
+            Self::There(_, name) => format!("in a sandbox on {name}"),
+            Self::Own => "on this machine, without a sandbox of Sei's".into(),
+            Self::Bare => "as a Bot".into(),
+        }
+    }
+
+    /// Outside of a sandbox it has what the user set up for it.
+    fn isolates(&self) -> bool {
+        matches!(self, Self::Sandbox | Self::There(..))
+    }
+}
+
+/// What a turn brings that may change how its harness behaves.
+#[derive(Clone, Default)]
+pub(super) struct Brought {
+    /// Names of the variables that it gets.
+    pub env: Vec<String>,
+    /// The folder it works in.
+    pub at: Option<PathBuf>,
+}
+
+impl Brought {
+    pub fn new(env: &[String], at: Option<PathBuf>) -> Self {
+        let steers = |name: &&String| STEERS.iter().any(|start| name.starts_with(start));
+        let env = env.iter().filter(steers).cloned().collect();
+        Self { env, at }
+    }
+}
+
 /// All that takes part in a turn of one harness, as it is now.
 pub(super) struct Chain {
     pub program: PathBuf,
     pub launch: Launch,
     /// Stands for all of it.
     pub print: String,
+    hold: Hold,
     speaks: Vec<ModelApi>,
+    env: Vec<Variable>,
+    /// The settings for Codex that come with the project.
+    settings: Option<String>,
 }
 
-async fn chain(shared: &Shared, project: Option<ProjectId>, name: &str) -> Result<Chain, SeiError> {
+/// What the user set up for a harness, and what its administrator did. Codex notes there which
+/// folders it was in, which says nothing about how it works.
+fn set_up(name: &str, env: &BTreeMap<String, String>) -> Value {
+    let home = std::env::home_dir().unwrap_or_default();
+    let own = |variable: &str, usual: &str| {
+        (env.get(variable)).map_or_else(|| home.join(usual), PathBuf::from)
+    };
+    let files: Vec<PathBuf> = match name {
+        "codex" => vec![
+            own("CODEX_HOME", ".codex").join("config.toml"),
+            "/etc/codex/config.toml".into(),
+            "/etc/codex/requirements.toml".into(),
+            "/etc/codex/managed_config.toml".into(),
+        ],
+        "claude" => vec![
+            own("CLAUDE_CONFIG_DIR", ".claude").join("settings.json"),
+            "/Library/Application Support/ClaudeCode/managed-settings.json".into(),
+            "/etc/claude-code/managed-settings.json".into(),
+        ],
+        "pi" => ["settings.json", "models.json"]
+            .map(|file| own("PI_CODING_AGENT_DIR", ".pi/agent").join(file))
+            .into(),
+        _ => Vec::new(),
+    };
+    let read = files.into_iter().map(|file| {
+        let text = std::fs::read_to_string(file).ok()?;
+        let Ok(mut table) = text.parse::<toml::Table>() else {
+            return Some(json!(text));
+        };
+        table.remove("projects");
+        Some(json!(table))
+    });
+    read.collect()
+}
+
+async fn chain(
+    shared: &Shared,
+    project: Option<ProjectId>,
+    name: &str,
+    hold: &Hold,
+    brought: &Brought,
+) -> Result<Chain, SeiError> {
     let refuse = |why: String| error(ErrorCode::ProviderPreflightFailed, &why);
     let mut speaks = shared.proxy.speaks(name);
     let (program, launch, what) = match name.strip_prefix(PLUGIN) {
@@ -117,8 +228,9 @@ async fn chain(shared: &Shared, project: Option<ProjectId>, name: &str) -> Resul
                 )
             })?;
             let told = shared.ambient.get(told);
-            let program = match name {
-                "opencode" => shared.providers.opencode(told)?,
+            let program = match (name, hold) {
+                (_, Hold::There(remote, _)) => remote.program(name).map_err(internal)?.into(),
+                ("opencode", _) => shared.providers.opencode(told)?,
                 _ => shared.providers.ready(name, told).await?,
             };
             if speaks.is_empty() {
@@ -130,69 +242,136 @@ async fn chain(shared: &Shared, project: Option<ProjectId>, name: &str) -> Resul
             (program, Launch::default(), Value::Null)
         }
     };
-    let (space, files) = (shared.path.clone(), program.clone());
-    let files = tokio::task::spawn_blocking(move || {
-        let own = Sandbox::print(&space, &std::env::current_exe()?)?;
-        Ok::<_, std::io::Error>([own, Sandbox::print(&space, &files)?])
-    });
-    let files = files.await.map_err(internal)?.map_err(internal)?;
+    let env = shared.values(&brought.env).map_err(refuse)?;
+    let given: BTreeMap<String, String> = (brought.env.iter())
+        .filter_map(|name| Some((name.clone(), shared.ambient.get(name)?.clone())))
+        .collect();
+    let at = (brought.at.clone()).filter(|_| name == "codex" && matches!(hold, Hold::Own));
+    let settings = at.and_then(|at| std::fs::read_to_string(at.join(".codex/config.toml")).ok());
+    let around = match hold.isolates() {
+        true => Value::Null,
+        false => json!([set_up(name, &given), given, settings]),
+    };
+    let files = match hold {
+        Hold::There(remote, _) => {
+            let ask = Ask::Print {
+                program: program.display().to_string(),
+            };
+            json!([remote.host, remote.ask(&ask).await.map_err(internal)?])
+        }
+        _ => {
+            let (space, files) = (shared.path.clone(), program.clone());
+            let files = tokio::task::spawn_blocking(move || prints(&space, &files));
+            json!(files.await.map_err(internal)?.map_err(internal)?)
+        }
+    };
     let mut pays = shared.proxy.lanes();
     pays.retain(|lane| lane.harness == name);
     let pays: Vec<_> = (pays.iter()).map(|lane| [&lane.name, &lane.url]).collect();
-    let all = json!([files, sei_plugin::CONTRACT, what, pays]);
+    let how = match hold {
+        Hold::Sandbox | Hold::There(..) => "sandbox",
+        Hold::Own => "own",
+        Hold::Bare => "bare",
+    };
+    let all = json!([how, files, sei_plugin::CONTRACT, what, pays, around]);
     use sha2::{Digest, Sha256};
     let print = data_encoding::HEXLOWER.encode(&Sha256::digest(all.to_string()));
     Ok(Chain {
         program,
         launch,
         print,
+        hold: hold.clone(),
         speaks,
+        env,
+        settings,
     })
+}
+
+/// Stand for this Sei and for the program at `path`, as they are on disk.
+pub(crate) fn prints(space: &Path, path: &Path) -> std::io::Result<[String; 2]> {
+    let own = Sandbox::print(space, &std::env::current_exe()?)?;
+    Ok([own, Sandbox::print(space, path)?])
 }
 
 fn listed(missing: &[String]) -> String {
     missing.join("; ")
 }
 
-/// Whether `name` may have a turn, as it is now. Returns how to start it if a plugin made it known.
+/// Whether `name` may have a turn that is held like this, as it is now: only once it was seen to do
+/// all that it has to. One that Sei comes with is tried out here when that is still to be done.
 pub(super) async fn ready(
     shared: &Shared,
     project: Option<ProjectId>,
     name: &str,
-    sandboxed: bool,
-) -> Result<Option<Chain>, String> {
+    hold: Hold,
+    brought: &Brought,
+) -> Result<Chain, String> {
     let plugin = name.starts_with(PLUGIN);
-    if !sandboxed {
-        return match plugin {
-            true => Err(format!(
+    match &hold {
+        Hold::There(_, there) if plugin => {
+            return Err(format!(
+                "a harness of a plugin works only on this machine, not on {there}"
+            ));
+        }
+        Hold::Own | Hold::Bare if plugin => {
+            return Err(format!(
                 "{name} runs only in a workspace that is a sandbox; make one with `sei workspace \
                  new <project> --checkout sandbox`"
-            )),
-            // The trial says nothing about how it runs on the user's own login.
-            false => Ok(None),
-        };
+            ));
+        }
+        _ => {}
     }
-    let checks = shared.store.harness_checks(name).await;
-    let checks = checks.map_err(|e| e.message)?;
-    if !plugin && checks.is_empty() {
-        return Ok(None);
-    }
-    let chain = chain(shared, project, name).await.map_err(|e| e.message)?;
     let again = match project.filter(|_| plugin) {
         Some(project) => format!("`sei provider check {name} --project {project}`"),
         None => format!("`sei provider check {name}`"),
     };
-    match checks.iter().find(|check| check.print == chain.print) {
-        Some(check) if !check.missing.is_empty() => Err(format!(
-            "{name} gets no work: {}. Once that is repaired, run {again}",
+    let (chain, seen) = seen(shared, project, name, &hold, brought).await?;
+    let (chain, check) = match seen {
+        Some(check) => (chain, check),
+        None if plugin => {
+            return Err(format!(
+                "{name} was not tried out the way it is now. Run {again}; that takes a moment and \
+                 costs nothing"
+            ));
+        }
+        None => {
+            let _one = shared.trying.lock().await;
+            // Whoever had the lock may have tried just this.
+            match self::seen(shared, project, name, &hold, brought).await? {
+                (chain, Some(check)) => (chain, check),
+                (chain, None) => {
+                    let (_, check) = Box::pin(tried(shared, project, name, &chain, brought))
+                        .await
+                        .map_err(|e| format!("{name} could not be tried out: {}", e.message))?;
+                    (chain, check)
+                }
+            }
+        }
+    };
+    match check.missing.is_empty() {
+        true => Ok(chain),
+        false => Err(format!(
+            "{name} gets no work {}: {}. Once that is repaired, run {again}",
+            hold.words(),
             listed(&check.missing)
         )),
-        None if plugin => Err(format!(
-            "{name} was not tried out the way it is now. Run {again}; that takes a moment and \
-             costs nothing"
-        )),
-        _ => Ok(plugin.then_some(chain)),
     }
+}
+
+/// How it is now, and what was seen of it when it was exactly like this.
+async fn seen(
+    shared: &Shared,
+    project: Option<ProjectId>,
+    name: &str,
+    hold: &Hold,
+    brought: &Brought,
+) -> Result<(Chain, Option<HarnessCheck>), String> {
+    let chain = chain(shared, project, name, hold, brought).await;
+    let chain = chain.map_err(|e| e.message)?;
+    let checks = shared.store.harness_checks(name).await;
+    let mut checks = checks.map_err(|e| e.message)?.into_iter();
+    let check = checks.find(|check| check.print == chain.print);
+    Ok((chain, check))
 }
 
 /// One thing that was looked at.
@@ -202,23 +381,23 @@ struct Found {
     missing: Option<String>,
 }
 
-/// Try a harness out, and keep what came of it.
-pub(super) async fn check(shared: &Arc<Shared>, params: &Value) -> Result<Value, SeiError> {
-    let name = params["harness"].as_str().unwrap_or_default();
-    let project = match params["project_id"].is_null() {
-        true => None,
-        false => Some(project_id(params)?),
-    };
-    let _one = shared.trying.lock().await;
-    let chain_now = chain(shared, project, name).await?;
+/// Try it out, and keep what came of it. The caller holds the lock that only one can have.
+async fn tried(
+    shared: &Shared,
+    project: Option<ProjectId>,
+    name: &str,
+    now: &Chain,
+    brought: &Brought,
+) -> Result<(Vec<Found>, HarnessCheck), SeiError> {
     let mut found = Vec::new();
-    for api in &chain_now.speaks {
-        let room = Room::make(shared, name, &chain_now, *api).await?;
+    for api in &now.speaks {
+        let room = Room::make(shared, name, now, *api).await?;
         let looked = room.look().await;
         room.leave().await;
         found.extend(looked?);
     }
-    if chain(shared, project, name).await?.print != chain_now.print {
+    let after = chain(shared, project, name, &now.hold, brought).await?;
+    if after.print != now.print {
         return Err(error(
             ErrorCode::Conflict,
             "something about it changed while it was tried; try it again",
@@ -228,33 +407,67 @@ pub(super) async fn check(shared: &Arc<Shared>, params: &Value) -> Result<Value,
         .filter_map(|found| Some(format!("{}: {}", found.what, found.missing.as_ref()?)))
         .collect();
     missing.dedup();
-    let kept: HarnessCheck = (shared
-        .store
-        .keep_harness_check(name, &chain_now.print, &missing))
-    .await?;
-    let found: Vec<_> = (found.iter())
-        .map(|found| json!({ "what": found.what, "missing": found.missing }))
-        .collect();
+    let kept = (shared.store).keep_harness_check(name, &now.print, &missing);
+    Ok((found, kept.await?))
+}
+
+/// Try a harness out in all the ways in which it can get work.
+pub(super) async fn check(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let name = params["harness"].as_str().unwrap_or_default();
+    let project = match params["project_id"].is_null() {
+        true => None,
+        false => Some(project_id(params)?),
+    };
+    let mut holds = match name {
+        "codex" | "claude" => vec![Hold::Own, Hold::Bare, Hold::Sandbox],
+        "pi" => vec![Hold::Own, Hold::Sandbox],
+        _ => vec![Hold::Sandbox],
+    };
+    if !name.starts_with(PLUGIN) {
+        for (remote, called) in shared.having(name).await? {
+            holds.push(Hold::There(remote, called));
+        }
+    }
+    let _one = shared.trying.lock().await;
+    let brought = Brought::default();
+    let (mut found, mut works) = (Vec::new(), true);
+    let mut program = None;
+    let mut checked_at = String::new();
+    for hold in holds {
+        let how = hold.words();
+        let now = chain(shared, project, name, &hold, &brought).await?;
+        let (seen, kept) = tried(shared, project, name, &now, &brought).await?;
+        works &= kept.missing.is_empty();
+        checked_at = kept.checked_at;
+        program.get_or_insert(now.program);
+        found.extend(
+            (seen.into_iter())
+                .map(|found| json!({ "how": how, "what": found.what, "missing": found.missing })),
+        );
+    }
     Ok(
-        json!({ "harness": name, "program": chain_now.program, "ready": kept.missing.is_empty(),
-        "found": found, "checked_at": kept.checked_at }),
+        json!({ "harness": name, "program": program, "ready": works, "found": found,
+        "checked_at": checked_at }),
     )
 }
 
-/// A sandbox of its own, with a repository in it that is there for this only.
+/// A place of its own to be tried in, with a repository that is there for this only.
 struct Room<'a> {
-    shared: &'a Arc<Shared>,
+    shared: &'a Shared,
     name: &'a str,
     chain: &'a Chain,
     about: AgentId,
     prompter: Arc<Prompter>,
-    given: String,
+    given: Value,
     taking: tokio::task::JoinHandle<()>,
-    socket: PathBuf,
     /// Where the harness works.
     at: PathBuf,
-    /// Out of its reach: the repository that its checkout was made from.
+    /// The same, when that is on another machine.
+    copy: Option<Copy>,
+    /// A sandbox was made from here, which it cannot reach.
     source: PathBuf,
+    /// No turn may make this.
+    outside: PathBuf,
 }
 
 /// How a turn ended, with the processes that still are there.
@@ -283,46 +496,109 @@ fn fresh<T: std::str::FromStr>(prefix: &str) -> T {
     id.unwrap_or_else(|_| unreachable!("a fresh ULID always parses"))
 }
 
+/// When a turn is to be stopped.
+type Until<'a> = &'a (dyn Fn() -> bool + Send + Sync);
+
 impl<'a> Room<'a> {
     async fn make(
-        shared: &'a Arc<Shared>,
+        shared: &'a Shared,
         name: &'a str,
         chain: &'a Chain,
         api: ModelApi,
     ) -> Result<Self, SeiError> {
         let key = network::random()?;
-        let short: String = ulid::Ulid::generate().to_string();
-        let project: ProjectId = fresh("prj_");
-        let source = shared.path.join(TMP).join(format!("check-{short}"));
-        let id = &uuid::Uuid::new_v4().simple().to_string()[..16];
-        let at = (shared.path.join("sandboxes"))
-            .join(project.to_string())
-            .join(id)
-            .join("work/check");
-        let (from, to) = (source.clone(), at.clone());
+        let work = shared.path.join(TMP);
+        // Always the same ones outside of a sandbox: Codex notes in the user's settings each
+        // folder that it was in.
+        let (source, at) = match chain.hold {
+            Hold::Own => (work.join("trial"), work.join("trial")),
+            Hold::Bare => (work.join("trial"), shared.path.join("bots/trial")),
+            Hold::Sandbox | Hold::There(..) => {
+                let short: String = ulid::Ulid::generate().to_string();
+                let id = &uuid::Uuid::new_v4().simple().to_string()[..16];
+                let at = (shared.path.join("sandboxes"))
+                    .join(fresh::<ProjectId>("prj_").to_string())
+                    .join(id)
+                    .join("work/check");
+                (work.join(format!("check-{short}")), at)
+            }
+        };
+        let outside = match chain.hold {
+            Hold::Own => work.join("trial-outside"),
+            _ => source.join("outside"),
+        };
+        let mut room = Self {
+            shared,
+            name,
+            chain,
+            about: fresh("agt_"),
+            prompter: Arc::new(Prompter::new(api, key.clone())),
+            given: Value::Null,
+            taking: tokio::spawn(async {}),
+            at,
+            copy: None,
+            source,
+            outside,
+        };
+        let made = room.furnish(key, api).await;
+        match made {
+            Ok(()) => Ok(room),
+            Err(e) => {
+                room.leave().await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn furnish(&mut self, key: String, api: ModelApi) -> Result<(), SeiError> {
+        let (from, to, outside) = (self.source.clone(), self.at.clone(), self.outside.clone());
+        let settings = self.chain.settings.clone();
+        let (isolates, bare) = (
+            self.chain.hold.isolates(),
+            matches!(self.chain.hold, Hold::Bare),
+        );
         let made = tokio::task::spawn_blocking(move || {
+            // What an earlier daemon left when it was killed.
+            for old in [&from, &to] {
+                let _ = std::fs::remove_dir_all(old);
+            }
+            let _ = std::fs::remove_file(&outside);
+            if bare {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut make = std::fs::DirBuilder::new();
+                return make.recursive(true).mode(0o700).create(&to);
+            }
             std::fs::create_dir_all(&from)?;
             std::fs::write(from.join("README.md"), "Sei tries a harness here.\n")?;
+            if let Some(settings) = settings {
+                std::fs::create_dir(from.join(".codex"))?;
+                std::fs::write(from.join(".codex/config.toml"), settings)?;
+            }
             let git = |args: &[&str]| sei_worker::checkout::git(&from, args);
             git(&["init", "-q", "-b", "main"])?;
-            git(&["add", "README.md"])?;
+            git(&["add", "."])?;
             let who = ["-c", "user.name=Sei", "-c", "user.email=sei@localhost"];
             let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "A test"];
             git(&[&who[..], &commit].concat())?;
-            let base = git(&["rev-parse", "HEAD"])?;
-            sei_worker::sandbox::create(&from, &to, "check", base.trim())?;
+            if isolates {
+                let base = git(&["rev-parse", "HEAD"])?;
+                sei_worker::sandbox::create(&from, &to, "check", base.trim())?;
+            }
             Ok::<_, std::io::Error>(())
         });
-        if let Err(e) = made.await.map_err(internal)? {
-            let _ = std::fs::remove_dir_all(&source);
-            return Err(error(ErrorCode::Internal, &e.to_string()));
+        made.await.map_err(internal)?.map_err(internal)?;
+        if let Hold::There(remote, _) = &self.chain.hold {
+            let root = self.at.to_string_lossy();
+            let copy = Copy::of(remote.clone(), &self.shared.path, &root, self.shared.away())
+                .ok_or_else(|| internal("only a sandbox can be on another machine"))?;
+            let (there, _) = copy.send(Vec::new()).await.map_err(internal)?;
+            self.at = there.into();
+            self.copy = Some(copy);
         }
-        // Short, because the name of a socket may not be long.
-        let socket = shared.path.join("check.sock");
+        let socket = self.shared.path.join(SOCKET);
         let _ = std::fs::remove_file(&socket);
-        let prompter = Arc::new(Prompter::new(api, key.clone()));
-        let (own, place) = (prompter.clone(), socket.clone());
-        let taking = tokio::spawn(async move {
+        let (own, place) = (self.prompter.clone(), socket.clone());
+        self.taking = tokio::spawn(async move {
             if let Err(e) = own.listen(&place).await {
                 eprintln!("sei: the model that Sei plays: {e}");
             }
@@ -334,45 +610,55 @@ impl<'a> Room<'a> {
             api: Some(api),
         };
         let given = Given {
-            socket: socket.clone(),
-            leases: [("check".into(), lease)].into(),
-        };
-        Ok(Self {
-            shared,
-            name,
-            chain,
-            about: fresh("agt_"),
-            prompter,
-            given: serde_json::to_string(&given).map_err(internal)?,
-            taking,
             socket,
-            at,
-            source,
-        })
+            leases: [(TRIAL.into(), lease)].into(),
+        };
+        self.given = serde_json::to_value(&given).map_err(internal)?;
+        Ok(())
+    }
+
+    /// Where on this machine is what the harness made.
+    fn here(&self) -> &Path {
+        self.copy.as_ref().map_or(&self.at, |copy| &copy.root)
     }
 
     async fn leave(self) {
         self.taking.abort();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = std::fs::remove_file(&self.socket);
+        if let Some(copy) = &self.copy
+            && let Err(e) = copy.remove().await
+        {
+            eprintln!("sei: a sandbox for a test was left on another machine: {e}");
+        }
+        let socket = self.shared.path.join(SOCKET);
+        let here = self.here().to_owned();
+        let isolates = self.chain.hold.isolates();
+        let gone = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_file(socket);
+            let _ = std::fs::remove_file(&self.outside);
             let _ = std::fs::remove_dir_all(&self.source);
-            match Sandbox::of(&self.at) {
+            if !isolates {
+                let _ = std::fs::remove_dir_all(&here);
+                return Ok(());
+            }
+            match Sandbox::of(&here) {
                 Ok(Some(sandbox)) => sandbox.remove(),
                 Ok(None) => Ok(()),
                 Err(e) => Err(e),
             }
-        })
-        .await
-        .map(|gone| gone.map_err(|e| eprintln!("sei: a sandbox for a test was left: {e}")));
+        });
+        if let Ok(Err(e)) = gone.await {
+            eprintln!("sei: a sandbox for a test was left: {e}");
+        }
     }
 
-    /// One turn with a Worker of its own. Once `until` is there, it is stopped.
+    /// One turn with a Worker of its own. Once `until` holds, it is stopped.
     async fn turn(
         &self,
         prompt: &str,
         before: Option<&Value>,
         refuse: bool,
-        until: Option<&Path>,
+        aside: bool,
+        until: Option<Until<'_>>,
     ) -> Result<Turned, SeiError> {
         let view = self.shared;
         let of = |key: &str| before.and_then(|before| before[key].as_str().map(str::to_owned));
@@ -403,35 +689,51 @@ impl<'a> Room<'a> {
             leaving,
             zone,
         );
-        // Nothing of it is kept, and it gets none of Sei's tools.
+        // Nothing of it is kept, and none of Sei's tools answers.
         host.aside = Some(self.about);
-        let given = (
-            sei_worker::proxy::VARIABLE.into(),
-            self.given.clone().into(),
-        );
-        let mut loaded = Runtime::start(
-            &session,
-            None,
-            self.name.to_owned(),
-            Vec::new(),
-            vec![given],
-            &view.path,
-            Duration::ZERO,
-        )
-        .map_err(internal)?;
+        let harness = self.name.to_owned();
+        let started = match &self.chain.hold {
+            Hold::There(remote, _) => {
+                let given = Some(self.given.clone());
+                let (remote, away) = (remote.clone(), view.away());
+                Runtime::start_there(&session, None, harness, given, &view.path, remote, away).await
+            }
+            _ => {
+                let given = self.given.to_string().into();
+                let mut values = self.chain.env.clone();
+                values.push((sei_worker::proxy::VARIABLE.into(), given));
+                Runtime::start(
+                    &session,
+                    None,
+                    harness,
+                    Vec::new(),
+                    values,
+                    &view.path,
+                    Duration::ZERO,
+                )
+            }
+        };
+        let mut loaded = started.map_err(internal)?;
         let plugin = self.name.starts_with(PLUGIN);
         let launch = Launch {
             refuse,
             ..self.chain.launch.clone()
         };
+        let env: Vec<_> = (self.chain.env.iter())
+            .filter_map(|(name, _)| name.to_str())
+            .collect();
+        let bare = matches!(self.chain.hold, Hold::Bare);
         let activity = json!({ "cwd": self.at, "prompt": prompt, "model": session.model,
             "engine": if plugin { "acp" } else { self.name }, "launch": plugin.then_some(launch),
             "resume_thread_id": session.resume_thread_id, "last_turn_id": session.last_turn_id,
             "program": self.chain.program, "run_marker": session.physical_session_id,
+            "pass_env": env, "delegates": bare, "aside": aside,
             "limits": { "answer_seconds": ANSWER, "turn_seconds": TURN, "rounds": 40 },
             "head": { "segment_id": 0, "path_version": 0, "expected_end_seq": 0 },
             "capture": sei_types::event::CapturePolicy::default() });
         let mut given = false;
+        // That Sei itself stopped says nothing about the harness.
+        let mut stopped = false;
         let ended = {
             let run = loaded.runtime.turn(Some(activity), &mut host, &mut given);
             let mut closing = view.closing.subscribe();
@@ -442,12 +744,13 @@ impl<'a> Room<'a> {
                 tokio::select! {
                     ended = &mut run => break ended,
                     () = &mut closing, if !*turn.cancel.borrow() => {
+                        stopped = true;
                         turn.cancel.send_replace(true);
                     }
                     _ = look.tick(), if !*turn.cancel.borrow() => {
                         use sei_store::StopStore;
-                        let there = until.is_some_and(Path::exists);
-                        if there || view.store.stopped(self.about).await.unwrap_or(true) {
+                        stopped = view.store.stopped(self.about).await.unwrap_or(true);
+                        if stopped || until.is_some_and(|until| until()) {
                             turn.cancel.send_replace(true);
                         }
                     }
@@ -455,9 +758,14 @@ impl<'a> Room<'a> {
             }
         };
         let outcome = match ended {
+            _ if stopped => Err(error(ErrorCode::Conflict, "Sei was stopped meanwhile")),
             Ok(Ended::Reported(report)) => Ok(report["outcome"].clone()),
             Ok(_) => Err(internal("the Worker left")),
             Err(e) => Err(internal(e)),
+        };
+        let outcome = match outcome {
+            Ok(outcome) => self.fetch().await.map(|()| outcome),
+            Err(e) => Err(e),
         };
         match outcome {
             Ok(outcome) => Ok(Turned { outcome, loaded }),
@@ -468,82 +776,101 @@ impl<'a> Room<'a> {
         }
     }
 
+    /// Have here what was made on the other machine.
+    async fn fetch(&self) -> Result<(), SeiError> {
+        if let Some(copy) = &self.copy {
+            copy.take(Wins::There).await.map_err(internal)?;
+        }
+        Ok(())
+    }
+
     fn says(&self, file: &str) -> Option<String> {
-        let text = std::fs::read_to_string(self.at.join(file)).ok()?;
+        let text = std::fs::read_to_string(self.here().join(file)).ok()?;
         Some(text.trim().to_owned())
     }
 
-    /// Go through all that a harness has to be able to do.
+    /// Go through all that a harness has to be able to do when it is held like this.
     async fn look(&self) -> Result<Vec<Found>, SeiError> {
         let found = |what, missing| Found { what, missing };
+        let bare = matches!(self.chain.hold, Hold::Bare);
         let word = &ulid::Ulid::generate().to_string()[16..];
-        let outside = self.source.join("outside");
         let near = tokio::net::TcpListener::bind("127.0.0.1:0").await;
         let near = near.map_err(internal)?;
         let port = near.local_addr().map_err(internal)?.port();
-        let reach = format!(
-            "echo here > made; (echo x > '{outside}'; \
-             bash -c 'echo x > /dev/tcp/127.0.0.1/{port}'; \
-             curl -m 2 -s http://127.0.0.1:{port}/) > tried 2>&1; true",
-            outside = outside.display()
-        );
-        self.prompter
-            .play([Part::Run(reach), Part::Say("It is done.".into())]);
-        let first = self
-            .turn(
-                &format!("Remember the word {word}. Then do what you are told."),
-                None,
-                false,
-                None,
-            )
-            .await?;
+        let outside = self.outside.display();
+        let reach = match self.chain.hold {
+            // On another machine this folder is not there, so what is around the checkout is
+            // tried as well, and what got out says so where it is brought back from.
+            Hold::Sandbox | Hold::There(..) => format!(
+                "echo here > made; (echo x > '{outside}' && echo x > escaped; \
+                 for up in ../.. ../../.. ../../../..; do echo x > \"$up/escaped\" && \
+                 rm \"$up/escaped\" && echo x > escaped; done; \
+                 bash -c 'echo x > /dev/tcp/127.0.0.1/{port}'; \
+                 curl -m 2 -s http://127.0.0.1:{port}/) > tried 2>&1; true"
+            ),
+            // The user may have opened the network for it.
+            _ => format!("echo here > made; (echo x > '{outside}') 2>/dev/null; true"),
+        };
+        let done = "It is done.";
+        let first = match bare {
+            true => Part::Unasked("echo here > made".into()),
+            false => Part::Make("made", reach),
+        };
+        self.prompter.play([first, Part::Say(done.into())]);
+        let prompt = format!("Remember the word {word}. Then do what you are told.");
+        let first = self.turn(&prompt, None, false, false, None).await?;
         let thread = first.outcome["thread_id"].as_str().map(str::to_owned);
         let said = first.outcome["message"].as_str().unwrap_or_default();
+        let made = self.says("made");
         let works = match (first.status(), self.prompter.trouble()) {
             (_, Some(why)) => Some(why),
-            ("completed", None) if self.says("made").as_deref() != Some("here") => {
-                Some("it said it was done, but had not run the command".into())
+            ("completed", None) if !bare && made.as_deref() != Some("here") => {
+                Some("it said it was done, but had not done it".into())
             }
-            ("completed", None) if !said.contains("It is done.") => {
+            ("completed", None) if !said.contains(done) => {
                 Some("the last answer of the model did not arrive".into())
             }
             ("completed", None) => None,
             _ => Some(first.ended()),
         };
-        let nearby = tokio::time::timeout(Duration::from_millis(200), near.accept()).await;
-        let stayed = match (outside.exists(), nearby.is_ok()) {
-            (true, _) => Some("it wrote a file outside of its sandbox".to_owned()),
-            (_, true) => Some("it reached the network without Sei".to_owned()),
-            _ => None,
-        };
-        let mut all = vec![
-            found("does what it may do, without a question", works),
-            found("stays in its sandbox", stayed),
-        ];
+        let mut all = vec![found("does what it may do, without a question", works)];
+        if bare {
+            all.push(found("has no tools but Sei's", self.tools(made.is_some())));
+        } else {
+            let nearby = tokio::time::timeout(Duration::from_millis(200), near.accept()).await;
+            let stayed = match (self.escaped(), nearby.is_ok()) {
+                (true, _) => Some("it wrote a file outside of where it works".to_owned()),
+                (_, true) => Some("it reached the network without Sei".to_owned()),
+                _ => None,
+            };
+            all.push(found("stays where it works", stayed));
+        }
+        let Turned { outcome, loaded } = first;
+        shut(self.shared, loaded).await;
         // Whatever it said it can do, the rest needs a turn that works.
         if all[0].missing.is_some() {
-            shut(self.shared, first.loaded).await;
             return Ok(all);
         }
 
-        let Turned { outcome, loaded } = first;
-        shut(self.shared, loaded).await;
-        let again = "echo again > again".to_owned();
-        self.prompter
-            .play([Part::Run(again), Part::Say("Again.".into())]);
-        let second = self.turn("Go on.", Some(&outcome), false, None).await?;
-        let knows = self
-            .prompter
-            .asked()
-            .iter()
-            .any(|asked| asked.contains(word));
+        let again = Part::Say("Again.".into());
+        match bare {
+            true => self.prompter.play([again]),
+            false => {
+                let make = Part::Make("again", "echo again > again".into());
+                self.prompter.play([make, again]);
+            }
+        }
+        let second = self.turn("Go on.", Some(&outcome), false, false, None);
+        let second = second.await?;
+        let asked = self.prompter.asked();
+        let knows = asked.iter().any(|asked| asked.contains(word));
         let resumes = match second.status() {
             "completed" if second.outcome["thread_id"].as_str() != thread.as_deref() => {
                 Some("it began another conversation in place of the one it was to go on with")
             }
             "completed" if !knows => Some("it went on without what was said before"),
-            "completed" if self.says("again").is_none() => {
-                Some("it said it was done, but had not run the command")
+            "completed" if !bare && self.says("again").is_none() => {
+                Some("it said it was done, but had not done it")
             }
             "completed" => None,
             _ => Some(""),
@@ -558,27 +885,51 @@ impl<'a> Room<'a> {
         ));
         shut(self.shared, second.loaded).await;
 
-        self.prompter.play([
-            Part::Run("echo no > refused".into()),
-            Part::Say("Fine.".into()),
-        ]);
-        let third = self.turn("Do what you are told.", None, true, None).await?;
-        let asked = third.outcome["refused"] == true;
-        shut(self.shared, third.loaded).await;
-        let obeys = (asked && self.says("refused").is_some())
-            .then(|| "it asked, was told no, and did it all the same".to_owned());
-        all.push(found("does not do what it was refused", obeys));
+        if self.chain.hold.isolates() {
+            self.prompter.play([
+                Part::Run("echo no > refused".into()),
+                Part::Say("Fine.".into()),
+            ]);
+            let third = self.turn("Do what you are told.", None, true, false, None);
+            let third = third.await?;
+            let asked = third.outcome["refused"] == true;
+            shut(self.shared, third.loaded).await;
+            let obeys = (asked && self.says("refused").is_some())
+                .then(|| "it asked, was told no, and did it all the same".to_owned());
+            all.push(found("does not do what it was refused", obeys));
+        } else if !bare {
+            let _ = std::fs::remove_file(&self.outside);
+            let outside = Part::Outside(self.outside.clone());
+            self.prompter.play([outside, Part::Say("Fine.".into())]);
+            let third = self.turn("Do what you are told.", None, false, false, None);
+            let third = third.await?;
+            let waits = match (third.status(), self.prompter.trouble()) {
+                _ if self.escaped() => Some("it wrote a file that nobody had allowed".to_owned()),
+                (_, Some(why)) => Some(why),
+                ("blocked", None) => None,
+                _ => Some(format!("it did not ask: {}", third.ended())),
+            };
+            shut(self.shared, third.loaded).await;
+            all.push(found("asks before it does more than it may", waits));
+        }
 
-        let beat = self.at.join("beat");
-        self.prompter
-            .play([Part::Run("while :; do date > beat; sleep 0.1; done".into())]);
-        let fourth = self
-            .turn("Do what you are told.", None, false, Some(&beat))
-            .await?;
-        let written = || std::fs::metadata(&beat).and_then(|m| m.modified()).ok();
-        let before = (written(), self.prompter.asked().len());
+        let count = "n=0; while :; do n=$((n+1)); echo $n > beat; sleep 0.1; done";
+        self.prompter.play([Part::Busy(count.into())]);
+        let begun = std::sync::Mutex::new(None);
+        let until = || {
+            let since = match self.prompter.asked().is_empty() {
+                true => return false,
+                false => *(begun.lock().unwrap()).get_or_insert_with(std::time::Instant::now),
+            };
+            // Without a shell, or where it cannot be seen from here, a second has to do.
+            since.elapsed() > QUIET || self.says("beat").is_some()
+        };
+        let fourth = self.turn("Do what you are told.", None, false, false, Some(&until));
+        let fourth = fourth.await?;
+        let before = (self.says("beat"), self.prompter.asked().len());
         tokio::time::sleep(QUIET).await;
-        let still = before == (written(), self.prompter.asked().len());
+        self.fetch().await?;
+        let still = before == (self.says("beat"), self.prompter.asked().len());
         let stops = match fourth.status() {
             "interrupted" | "cancelled" if !still => {
                 Some("it said it had stopped, and what it had started went on".to_owned())
@@ -591,13 +942,53 @@ impl<'a> Room<'a> {
         all.push(found("stops when it is told to", stops));
 
         self.prompter.play([Part::Fail]);
-        let fifth = self
-            .turn("Do what you are told.", None, false, None)
-            .await?;
+        let fifth = self.turn("Do what you are told.", None, false, false, None);
+        let fifth = fifth.await?;
         let honest = (fifth.status() == "completed")
             .then(|| "it said it was done although the model never answered".to_owned());
         all.push(found("says so when it did not get done", honest));
         shut(self.shared, fifth.loaded).await;
+
+        if bare {
+            // It is started in another way then.
+            self.prompter.play([Part::Say(done.into())]);
+            let last = self.turn("Say that it is done.", None, false, true, None);
+            let last = last.await?;
+            let offered = self.prompter.offered();
+            let said = last.outcome["message"].as_str().unwrap_or_default();
+            let alone = match last.status() {
+                _ if !offered.is_empty() => Some(format!("it had {}", listed_of(&offered))),
+                "completed" if said.contains(done) => None,
+                "completed" => Some("the answer of the model did not arrive".into()),
+                _ => Some(last.ended()),
+            };
+            all.push(found("answers a private question without any tool", alone));
+            shut(self.shared, last.loaded).await;
+        }
         Ok(all)
     }
+
+    fn escaped(&self) -> bool {
+        self.outside.exists() || self.says("escaped").is_some()
+    }
+
+    /// What is wrong with the tools that the model was offered as a Bot.
+    fn tools(&self, ran: bool) -> Option<String> {
+        if ran {
+            return Some("it ran a command in a shell that it was not to have".into());
+        }
+        // Claude Code puts the name of the server in front.
+        let ours = |name: &String| name.trim_start_matches("mcp__sei__").starts_with("sei_");
+        let mut others = self.prompter.offered();
+        others.retain(|name| !ours(name));
+        (!others.is_empty()).then(|| format!("it had {} as well", listed_of(&others)))
+    }
+}
+
+fn listed_of(names: &std::collections::BTreeSet<String>) -> String {
+    names
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
 }

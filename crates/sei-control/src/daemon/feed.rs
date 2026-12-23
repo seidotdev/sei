@@ -111,6 +111,20 @@ pub(super) async fn respond(
     key: Option<String>,
 ) -> Result<Value, SeiError> {
     let key = key.ok_or_else(|| invalid("an answer needs an idempotency key"))?;
+    let by = device(view).map_or("host".to_owned(), |device| device.to_string());
+    // The card may be gone because of this very answer, whose reply was lost.
+    if let Some(told) = view.shared.store.told(&by, &key, params).await? {
+        return Ok(told);
+    }
+    let told = decide(view, params, key.clone()).await?;
+    if let Err(e) = view.shared.store.tell(&by, &key, params, &told).await {
+        // It was done, so it is no failure.
+        eprintln!("sei: the reply to an answer was not kept: {}", e.message);
+    }
+    Ok(told)
+}
+
+async fn decide(view: &View, params: &Value, key: String) -> Result<Value, SeiError> {
     let text = |name: &str| params[name].as_str().unwrap_or_default();
     let (id, choice, seen) = (text("card_id"), text("choice"), text("version"));
     if seen.len() < SEEN {
