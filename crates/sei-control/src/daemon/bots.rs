@@ -243,12 +243,11 @@ pub(super) async fn ready(
 /// Decide what the turn's suggestions come to, and start the one that needs no answer.
 pub(super) async fn settled(shared: &Arc<Shared>, session: &DelegatedSession) {
     match decide(shared, session).await {
-        Ok(Proposed {
-            ready: Some(task), ..
-        }) => {
-            start(shared, task).await;
+        Ok(Proposed { ready, granted, .. }) => {
+            for task in ready.into_iter().chain(granted) {
+                start(shared, task).await;
+            }
         }
-        Ok(_) => {}
         // They wait for an answer, which is what happens to a suggestion anyway.
         Err(e) => eprintln!(
             "sei: suggestions of {} wait: {}",

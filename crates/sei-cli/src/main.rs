@@ -1,6 +1,7 @@
 //! The `sei` command.
 mod aside;
 mod bot;
+mod channel;
 mod estop;
 mod feed;
 mod purge;
@@ -70,6 +71,11 @@ enum Command_ {
     Bot {
         #[command(subcommand)]
         action: bot::Bot,
+    },
+    /// Take in messages from Telegram and Slack, and answer them.
+    Channel {
+        #[command(subcommand)]
+        action: channel::Channel,
     },
     /// Stop everything at once. Nothing new starts until a person releases it.
     Estop(estop::Estop),
@@ -895,6 +901,7 @@ fn main() -> ExitCode {
                 return request::run(&home, request).await;
             }
             Command_::Bot { action } => return bot::run(&home, action).await,
+            Command_::Channel { action } => return channel::run(&home, action).await,
             Command_::Estop(asked) => return estop::run(&home, asked).await,
             Command_::Feed { action } => return feed::run(&home, action).await,
             Command_::NeedsYou { json } => {

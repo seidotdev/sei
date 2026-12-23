@@ -95,6 +95,12 @@ pub async fn run(home: &Path, action: Feed) -> Result<(), (u8, String)> {
     Ok(())
 }
 
+fn quote(text: &str) {
+    for said in text.lines() {
+        println!("    > {}", line(said));
+    }
+}
+
 fn show(found: &Value) {
     let text = |of: &Value, key: &str| line(of[key].as_str().unwrap_or_default());
     let cards = found["cards"].as_array().map_or(&[][..], Vec::as_slice);
@@ -113,9 +119,16 @@ fn show(found: &Value) {
         let details = &card["details"];
         for asked in details["requests"].as_array().into_iter().flatten() {
             println!("    {}", text(asked, "what"));
+            // Approved word for word, so every word is shown.
+            if let Some(said) = asked["params"]["payload"]["text"].as_str() {
+                quote(said);
+            }
         }
         for side in details["sides"].as_array().into_iter().flatten() {
             println!("    {}: {}", text(side, "title"), text(side, "demand"));
+        }
+        if card["kind"] == "proposal" {
+            quote(details["objective"].as_str().unwrap_or_default());
         }
         if let Some(why) = details["reason"].as_str() {
             println!("    {}", line(why));

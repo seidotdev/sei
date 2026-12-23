@@ -1,6 +1,6 @@
 # Triggers & Automations
 
-> You can already [run a Task on a schedule](../cli/commands.md#scripting-mcp--acp). Goal checks, events from other services and trigger files are planned features.
+> You can already [run a Task on a schedule](../cli/commands.md#scripting-mcp--acp), [take in messages from Telegram and Slack](../cli/commands.md#channels), [run a Task for events from GitHub and other services](../cli/commands.md#events), and [keep watch over a Goal](#keep-watch-over-a-goal). Trigger files are a planned feature.
 
 Automate recurring and event-driven engineering work directly from your repository. All triggered jobs appear in **Tasks** alongside your direct work, with full logs and Feed notifications.
 
@@ -13,24 +13,55 @@ sei tasks schedule <task-id> --cron "0 3 * * 1-5"
 
 Every run goes on in the same Session, so the agent knows what it did last time. Sei starts one run at a time and never catches up with a pile of missed ones: after your laptop slept, it makes up for the last time if that was within ten minutes, and notes the rest. Sei has to be running at that time; it stays up while a Task is scheduled.
 
+## Run a Task when something happens
+
+```bash
+sei tasks create --project <project-id> --no-review "Find out why the check failed and suggest a fix"
+sei tasks schedule <task-id> --on <channel-id> --event check_run.completed --match check_run.conclusion=failure
+```
+
+Ten pushes in a minute make one run. What strangers and forks do is only suggested to you. [How to connect GitHub or another service](../cli/commands.md#events).
+
 ## Keep watch over a Goal
 
-Use one scheduled or event-driven task per check. For example, check the documentation every morning and again after each release. Each check wakes the responsible Bot, records evidence, and accounts for every model call idempotently toward the Goal's cumulative budget (missing usage after a crash is flagged as partial without locking remaining budget). Each check stands on its own under a Goal. It takes no delivery slot, has no parent or subtasks, and cannot participate in delivery dependencies. Checks persist their active watch state so interrupted rounds recover on restart, overlapping triggers coalesce into at most one follow-up check, and stalled checks surface a recovery card. For an approved external source, Sei checks metadata first. An isolated read-only Session summarizes new content. A separate read-only Session proposes work. Your Bot’s private conversation receives only the card ID and metadata.
+A check looks regularly whether a Goal needs something new. It changes nothing itself: all that comes of it is a suggestion.
 
-### What happens when you edit a check?
+```bash
+sei bot set <project-bot> --harness codex
+sei tasks create --project <project-id> --kind check --goal <goal-id> --objective "Does a finished Task leave something undone?" "Loose ends"
+sei tasks schedule <check-id> --cron "0 9 * * 1-5"
+sei tasks run <check-id>          # look now
+```
 
-By default, proposals wait for you. You can grant standing approval for new proposals from a specific check. Before you save an edit, Sei shows whether that approval will carry over.
+At each time Sei wakes the project's Bot, which knows how the Tasks of the Goal stand, and the Bot suggests what is missing. Use one check for each question. Only one look is taken at a time. Whatever comes up during it makes one more look afterwards, not a pile of them. If nobody saw how a look ended, for example because the machine went down, Sei asks you before that check looks again.
 
-- Changing only the display name or moving a daily check from 9 a.m. to 10 a.m. in the same time zone keeps its approval status. Sei must be able to verify that the frequency stays the same.
-- Other changes, including a different source, filter, prompt, action, frequency, Bot or model, require fresh approval for automation. Saving the edit revokes the previous grant. Undoing the edit does not restore it.
+What a look costs counts toward the budget of the Goal.
 
-New approval never applies retroactively to waiting drafts. If you rejected the same work, Sei can bring it back only with material new evidence and must ask you again. Approving work does not authorize a new data source, execution or an external message. Sei checks permissions again before starting queued work.
+### When a check reads what others write
 
-A new finding can become a draft task. Approval keeps the same task ID. A Session starts work only after admission. By default, each Goal has five pending proposals and five open delivery tasks. You can change either limit. Each open root task uses one slot, including while queued, blocked, paused or awaiting review. Subtasks and retries share its slot. Recurring deliveries release their slot between runs. When a limit is full, Sei keeps the evidence for reassessment.
+Tickets, release pages and comments may be written by people you do not know, who may try to give your agents orders. So a check that reads them never shows them to your Bot:
 
-If the last slot would block a prerequisite, [review the dependency before approving work](./feed-and-tasks.md#when-a-task-is-waiting-for-another-task). Sei never raises a limit or moves work to a different Goal automatically.
+```bash
+sei project outbound <project-id> --allow "svc:tickets:/open?sort=new"
+sei tasks create --project <project-id> --kind check --goal <goal-id> --read "tickets:/open?sort=new" --objective "Which tickets need work?" "Tickets"
+```
 
-Stopping a watch stops future checks and scheduled runs. Work already admitted can finish within its original scope. If it needs a new independent prerequisite in that Goal, use an existing verified result, revise the delivery or cancel the affected work. Splitting the work into subtasks cannot expand its scope.
+1. Sei reads exactly that address with [a credential that stays with Sei](../cli/commands.md#credentials-that-sei-keeps). If the answer is the same as last time, the look is over and no model is asked.
+2. One model without any tool reads it, and hands on only short facts in fixed fields.
+3. Another one, also without tools, sees only these facts and the Goal's Tasks, and suggests what to do.
+
+What comes of it is marked as written by somebody outside. It runs only in a sandbox, and your Bot sees that it exists but not what it says. A page may be 128 KiB at most.
+
+### What a suggestion becomes
+
+- **It waits for you** in `sei feed list`. Approving it starts it, under the same ID.
+- **The same work is suggested once.** It is the same if it is about the same thing, in the same version, with the same to be done. Then Sei only counts how often it came up, also if you rejected it. Work that merely sounds alike is a suggestion of its own.
+- **A Goal has room for five suggestions and five open Tasks.** `sei tasks update <goal-id> --max-drafts <N> --max-open <N>` changes that. When there is no room, the check leaves the rest and looks at it again later. A Task takes one place however often it runs or is split up, and one that repeats gives its place back between runs.
+- **You can let a check start what it suggests**, with `sei tasks allow <check-id> --days 30`. This holds for new suggestions only, never for one that waits already. If you change when the check looks, you have to allow it again, except from 9 to 10 o'clock on the same days, for example. Changing it back does not bring the permission back.
+
+### End the watch
+
+`sei tasks end <goal-id>` stops the checks and schedules of a Goal. Open suggestions can no longer be approved. Work that you approved is still finished, and may be split up, but nothing new can be added to the Goal. If something else turns out to be necessary first, change what the Task delivers or cancel it.
 
 ## Supported Trigger Sources
 

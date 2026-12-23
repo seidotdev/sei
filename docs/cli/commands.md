@@ -298,12 +298,86 @@ Only you can create a Bot, change it, resume it, ask it in private or answer its
 | `queue` | Inputs wait in a Session that was paused | `resume` |
 | `held` | You took a Task over, and nothing happened in it for 30 minutes | `hand_back` |
 | `background` | A command that a turn left behind still runs an hour later | `stop` |
-| `proposal` | A Bot suggests a Task. It does not need you | `approve`, `reject` |
+| `proposal` | A Bot suggests a Task, or somebody wrote in a [channel](#channels). It does not need you | `approve`, `reject` |
+| `undelivered` | An answer in a channel did not arrive completely, or nobody knows whether it did | `seen` |
 | `done` | A Task that you wanted to hear about was completed. It does not need you | `seen` |
 
 - **Contradicting Goals:** a Bot can report that Tasks of two Goals cannot both be done as asked, and it cannot decide that. Only the Tasks it names wait for your answer. Keeping one side cancels the named Tasks of the other.
 - **From a device:** it sees cards of the projects and Sessions it has access to. Whatever makes something run needs the same access as [a prompt](../guide/security.md) does. Trying a run again is only possible on this machine.
 - **From an agent:** a command that an agent runs cannot answer a card.
+
+## Channels
+
+A channel takes in messages that people write to your bot in Telegram or Slack, or [events](#events) from GitHub and other services. Sei never answers by itself, and starts nothing because of a message: each thread becomes one suggested Task, a `proposal` in `sei feed`, and what is written there before you decide is added to it. Only text is taken in.
+
+Name the bot in `config.toml` in the Space directory. `auth` works as for [other credentials](#credentials-that-sei-keeps):
+
+```toml
+[[credentials]]
+name = "team"
+kind = "telegram"
+url = "https://api.telegram.org"
+auth = "op://Work/telegram-bot/token"
+
+[[credentials]]
+name = "work"
+kind = "slack"
+url = "https://slack.com/api"
+auth = "op://Work/slack-bot/token"         # the bot token, xoxb-…, with chat:write
+app = "op://Work/slack-app/token"          # the app-level token, xapp-…, with connections:write
+```
+
+A Slack app needs Socket Mode and the events `app_mention` and `message.im`. Both services are asked from here, so your machine needs no public address.
+
+| Command | Description |
+|---|---|
+| `sei channel add <credential> --project <project-id> [--bot <bot>] [--allow <sender-id>,<sender-id>]` | Take in messages from now on. Tasks made of them belong to the project, and its coordinator or the Bot you name is in charge of them. `--allow` names your own IDs there. Add it again to change it, or after you replaced the key |
+| `sei channel list [--json]` | Show each channel with its state, the address where it takes events, and the threads that somebody wrote in |
+| `sei channel reply <thread-id> "<text>"` | Answer in a thread. Exits `1` unless every part of it is known to have arrived |
+| `sei channel messages [<thread-id>] [--json]` | Show the answers, and what became of each part |
+| `sei channel cancel <message-id>` | Keep back the parts that were not sent yet |
+| `sei channel remove <channel-id>` | Take in nothing more, and keep back what was not sent yet. Threads and Tasks stay |
+
+- **Who wrote it:** a message from anybody that `--allow` does not name counts as written by a stranger, in a shared thread too. The Task made of it says so to the agent, and runs only in a [sandbox](#sandboxes). At most 50 Tasks of one channel wait for you; the list tells how many more messages were left out.
+- **Answers of an agent:** the agent of such a Task can suggest an answer. You see all of it in a `gate`, and it goes out word for word once you approve it, to that thread only. What is written in a channel is never an approval.
+- **Long answers** go out in parts, one after the other. If the service asks Sei to slow down, the part waits and is sent then.
+- **A lost answer:** Sei sends no part twice. If nobody knows whether one arrived, the rest is kept back and a card tells you.
+- **A stop:** during an [emergency stop](#emergency-stop) messages are still taken in, and nothing goes out.
+
+Sei stays up while a channel is added. Only you can add, answer or remove one: an agent that runs these commands is refused, and a paired device cannot.
+
+### Events
+
+GitHub, and every service that signs as [Standard Webhooks](https://www.standardwebhooks.com) describes, can tell Sei what happened. A Task that you name runs for it:
+
+```toml
+webhooks = "127.0.0.1:4802"                # where events arrive; only private addresses
+
+[[credentials]]
+name = "repo"
+kind = "github"
+url = "https://api.github.com"
+auth = "op://Work/github-webhook/secret"   # the secret of the webhook
+app = "op://Work/github-comments/token"    # only to answer: a token that may write comments
+
+[[credentials]]
+name = "alerts"
+kind = "webhook"
+auth = "op://Work/alerts-webhook/secret"   # whsec_… or plain text
+```
+
+```bash
+sei channel add repo --project <project-id> --allow <your-github-login>
+sei channel list                           # shows http://127.0.0.1:4802/hook/con_…
+sei tasks schedule <task-id> --on <channel-id> --event pull_request.synchronize,check_run.completed --match repository.name=api
+```
+
+Sei takes events over plain HTTP at that address and offers nothing else there. Put your own tunnel or web server with a public HTTPS address in front of it, and enter `https://<your-address>/hook/con_…` at the service, with the content type `application/json`.
+
+- **What counts:** Sei checks the signature before it reads anything. It refuses an event with a wrong one, a Standard Webhooks event that is more than five minutes old, and one over 1 MiB. An event that comes again within seven days does nothing, also when two webhooks tell of the same one.
+- **When it runs:** 15 seconds after the last event, and 90 seconds after the first at the latest. All events until then make one run, and the agent is told about the last five of them. What happens during a run waits for its end and then makes one more. Every other rule of [a schedule](#scripting-mcp--acp) holds.
+- **Whose doing starts a run:** only that of the people `--allow` names, by their GitHub login. For a `webhook` the only name is `service`. Everything else that fits becomes a suggested Task, which runs only in a sandbox once you approve it: events of other people, code from a fork, and titles or comments that somebody without write access wrote. A comment in the conversation of a pull request does not say whose code it is about, so it is always only suggested; review comments do say so. Bots that `--allow` does not name are left out.
+- **Answers:** the agent can suggest one comment for the pull request or issue if all events of the run are about the same one. It goes out once you approve it. Neither that comment nor a push that Sei made for the Task runs the Task again. A push that an agent makes with your own Git login looks like yours, so give such a Task a budget.
 
 ## Emergency stop
 
@@ -348,12 +422,15 @@ When you release a stop, nothing starts again by itself. A turn that was suspend
 | `sei exec --verify "<command>" [--repair-attempts <N>] ...` | After the turn completes, run your check in the workspace and exit `0` only if it passes. The result lists each run with its status: `passed`, `failed`, `timed_out` (after 10 minutes), `cancelled` or `unverified`. By default a failure is only reported. With `--repair-attempts` (at most 3), Sei gives the redacted output of a failed check back to the same Session and runs the same check again; it stops at the limit, when you cancel, or when an approval the turn needs was withdrawn. Sei freezes the check before the turn: if the agent changes or deletes a script the command runs, a Makefile, justfile or `package.json` script it uses, or a test file that already existed, the check is not run and the result is `unverified`. New test files are fine. Tests written inside source files and test-runner configuration are not frozen, so review changes to those yourself. If work the turn started is still running, the check is not run and the result is `unverified`. The check gets a minimal environment without the variables passed with `--pass-env`. Also works with `sei -p` and `sei --bg`; `--bg` and `--no-wait` still return on acceptance, and the check's result is in the Session's history |
 | `sei exec --no-wait ...` | Same as `sei exec`, but return once the turn is durably accepted, printing its Session. The turn goes on after the command exits and keeps the daemon running until it settles |
 | `sei tasks create --project <project-id> [--objective "<text>"] [--done-when "<text>"] [--verify "<command>" [--repair-attempts <N>]] [--parent <task-id>] [--goal <goal-id>] [--depends-on <task-id>] [--budget-usd <USD>] [--budget-tokens <N>] [--no-review] [--notify] [--draft] "<title>"` | Add a Task. Nothing runs yet. The model gets the title, the objective and when it is done; the check works as for `sei exec --verify`. Known secrets are replaced before the text is stored. `--parent` makes it a part of another Task, which from then on only groups its parts; a part has the Goal of its parent. `--draft` only proposes the Task: it cannot run until you approve it. `--no-review` lets the Task close by itself once a run, with its check, is completed; `--notify` then shows a card about it. A budget holds for all turns of the Task together. `--kind goal` adds a Goal, which groups Tasks and never runs itself; its budget is for all of its Tasks |
-| `sei tasks board [--kind all\|task\|goal] [--json]` | List Tasks and Goals, newest first, with how the last run of each ended, when it runs next by itself and what counts against its budget |
+| `sei tasks create --project <project-id> --kind check --goal <goal-id> [--objective "<what to look for>"] [--read <credential>:/<path>]... "<title>"` | Add a check to a Goal. It delivers nothing and takes no place among the open Tasks. `sei tasks schedule` sets its times, or the events that it follows, and `sei tasks run <check-id>` has somebody look now. Without `--read` the project's Bot looks at the Goal's Tasks and suggests what is missing. With `--read` Sei reads exactly these addresses, which the project must be allowed with `sei project outbound --allow svc:<credential>:/<path>`; [others may write there](../guide/triggers.md#when-a-check-reads-what-others-write). One look is taken at a time, and all that comes up during it makes one more |
+| `sei tasks allow <check-id> (--days <N> \| --off)` | Let what a check suggests from now on start without asking you, for 90 days at most and always in a sandbox. What waits for you already still does. Changing when the check looks ends this, except from one time of day to another on the same days. Only a person can do this |
+| `sei tasks end <goal-id>` | Begin nothing new for a Goal: no check, no suggestion, and no next time of a schedule. What you approved is still carried out, also in parts |
+| `sei tasks board [--kind all\|task\|goal] [--json]` | List Tasks and Goals, newest first, with how the last run of each ended, when it runs next by itself and what counts against its budget; for a check, what its last look came to. `check` in `--json` holds the details |
 | `sei tasks run <task-id> [--workspace <id>] [--harness <name>] [--model <model>] [--pass-env <NAME>] [--no-wait]` | Run a Task once and wait for it, as `sei exec` does. The first run creates the Task's Session, in the project's own checkout unless `--workspace` names another; every later run uses that Session and workspace, also on another harness, which is told what the Session knows. A Task has one run at a time. Sei refuses, and says why, while the Task is split up, closed, taken over by somebody, waiting for an answer or for another Task, or while it is not known what an action towards the outside did. While a run is under way the Session takes no other prompt; `sei session send --urgency steer` still guides it. Exits `0` only when the run is `completed`, which includes its check. When the account's usage limit stops it and the harness said when that is over, the run rests until then and goes on by itself in the same thread; the command exits `1` and says until when. It gives up after three such tries in a row that got nothing done. A resting run keeps the daemon up and survives its restart, and `sei stop <session-id>` ends it. In a CI job, which has to leave nothing behind, it is ended at once. When Codex or Claude Code asks for something you have not authorized, the run stops there and waits for your answer: the command exits `3` and names the gate. Nothing has to stay up for that, and it also waits across restarts. The run fails instead when what was asked for cannot be shown to you in full, as with a file change in Codex, or holds a known secret |
 | `sei gate list [--pending] [--json]`, `sei gate inspect <gate-id>` | List what waited for your answer, newest first, or show one with everything that would be allowed |
 | `sei gate approve <gate-id> [--note "<text>"]` | Allow exactly what was asked for, once, and let the same run go on in the background, in the same thread. It is the harness that acts, and only if it asks for the very same thing again in its next turn; anything else opens another gate. Sei first checks again that the run may go on, for example that the Task was not changed or closed; if not, it says why and the gate stays open. The model gets the note |
 | `sei gate deny <gate-id> [--reason "<text>"]` | Refuse it, which ends the run as `failed`. A gate is answered once: a later answer is refused, and `sei stop <session-id>` closes it too |
-| `sei tasks schedule <task-id> (--cron "<expression>" \| --every <time> \| --at <time>) [--timezone <zone>] [--workspace <id>] [--harness <name>] [--model <model>] [--pass-env <NAME>]`, `sei tasks schedule <task-id> --off` | Have a Task run by itself: at the times of a five-field crontab, again and again after some time such as `30m` or `12h`, or once, such as `2026-12-24T21:00`. Times are in the time zone of the Space unless you name another, and follow its daylight saving time. All runs use the Task's one Session, as with `sei tasks run`, and nothing is approved beforehand: a run that needs an answer waits for it. A Task that repeats stays open and does not ask you to accept each run; its place in the Goal is free between runs. When the machine slept or Sei was not running, one run makes up for all that was missed, if the last time was no more than ten minutes ago. Otherwise nothing runs, and `sei feed` and `sei tasks board` say what was missed. The same holds while the Task still runs, is taken over, stopped or out of budget: that time is left out, never queued. Only a person can do this, not an agent |
+| `sei tasks schedule <task-id> (--cron "<expression>" \| --every <time> \| --at <time> \| --on <channel-id> [--event <kind>,...] [--match <path>=<value>]...) [--timezone <zone>] [--workspace <id>] [--harness <name>] [--model <model>] [--pass-env <NAME>]`, `sei tasks schedule <task-id> --off` | Have a Task run by itself: at the times of a five-field crontab, again and again after some time such as `30m` or `12h`, once, such as `2026-12-24T21:00`, or whenever something [happened outside](#events). `--event` and `--match` say what counts; without them everything does. Times are in the time zone of the Space unless you name another, and follow its daylight saving time. All runs use the Task's one Session, as with `sei tasks run`, and nothing is approved beforehand: a run that needs an answer waits for it. A Task that repeats stays open and does not ask you to accept each run; its place in the Goal is free between runs. When the machine slept or Sei was not running, one run makes up for all that was missed, if the last time was no more than ten minutes ago. Otherwise nothing runs, and `sei feed` and `sei tasks board` say what was missed. The same holds while the Task still runs, is taken over, stopped or out of budget: that time is left out, never queued. Only a person can do this, not an agent |
 | `sei tasks run <task-id> --fresh-context "<why>"` | Run it again with a model that starts over: it gets the Task and nothing from earlier runs, in a new thread, and cannot look earlier turns up. Files stay as they are, and `sei logs` still shows everything |
 | `sei tasks run <task-id> --reviewed` | Needed once when nobody saw how the last run ended (`faulted`), for example because the machine went down. Check what it left behind first: Sei does not repeat anything by itself |
 | `sei run retry <run-id> [--pass-env <NAME>] [--no-wait]` | Try the last run of a Task again if it `failed`, as the next attempt of that same run: with the Task, the check and the harness as they were when it started, in the same Session. What it spent still counts. Changes to the Task since then are left out; use `sei tasks run` for a new run with the Task as it is now. Refused for a run that was `completed`, `cancelled` or `faulted`, once a later run was started, after its input was purged, and for every reason that `sei tasks run` is refused |

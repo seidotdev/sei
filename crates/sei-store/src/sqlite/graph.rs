@@ -1,6 +1,6 @@
 //! What waits for what: Tasks, their parts, what they depend on, and the places a Goal has.
 use super::{
-    Result, StoreError, StorePool, duties, effects, feed,
+    Result, StoreError, StorePool, duties, effects, feed, patrols,
     project::NOW,
     queue,
     runs::{self, against},
@@ -23,7 +23,7 @@ const TRIES: u32 = 256;
 pub(super) const UNDONE: &str = "w.kind='task' AND w.execution_mode<>'wake_bot' AND w.lifecycle NOT IN ('completed','archived') AND w.plan_status<>'rejected'";
 
 /// A Task that repeats and waits for its next time. It takes no place until then.
-const RESTS: &str = "w.next_run_at IS NOT NULL AND w.trigger_kind<>'once' AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL)";
+const RESTS: &str = "(w.next_run_at IS NOT NULL OR w.trigger_kind='webhook') AND w.trigger_kind<>'once' AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL)";
 
 /// Whether its next run finds no place in its Goal.
 pub(super) fn no_place() -> String {
@@ -360,7 +360,7 @@ pub(super) fn approve(tx: &Transaction<'_>, id: &str) -> Result<()> {
             ),
             (
                 "g.id IS NOT NULL AND g.lifecycle<>'open'",
-                "the Task's Goal is closed",
+                "the Task's Goal has ended, so nothing new is begun for it",
             ),
             (
                 "g.estop_at IS NOT NULL OR (SELECT estop_at FROM space_state WHERE singleton=1) IS NOT NULL",
@@ -558,7 +558,9 @@ pub(super) fn open_goal(db: &Connection, goal: &str) -> Result<()> {
         .exists([goal])?;
     match open {
         true => Ok(()),
-        false => Err(StoreError::CannotRun("there is no such open Goal")),
+        false => Err(StoreError::CannotRun(
+            "there is no such open Goal; one that was ended takes nothing new",
+        )),
     }
 }
 
@@ -610,11 +612,12 @@ fn complete(tx: &Transaction<'_>, id: &str) -> Result<()> {
 pub(super) fn settle(tx: &Transaction<'_>, id: &str) -> Result<()> {
     let done: bool = tx.query_row(
         &format!(
-            "SELECT w.review=0 AND w.next_run_at IS NULL AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND NOT {}
+            "SELECT w.review=0 AND NOT {} AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND NOT {}
                AND NOT EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.work_item_id=w.id)
                AND (EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id) OR 'completed' IS
                  (SELECT outcome FROM runs r WHERE r.task_id=w.id ORDER BY r.admitted_at DESC,r.id DESC LIMIT 1))
              FROM work_items w WHERE w.id=?",
+            super::schedule::GOES_ON,
             feed::HELD.0
         ),
         [id],
@@ -637,11 +640,17 @@ const AT_ONCE: usize = 16;
 /// Nobody wants it any more, nor what it was split up into. What they did stays. From now on
 /// nothing in it starts, and it is closed as soon as all that still runs has ended.
 pub(super) fn cancel(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    if patrols::cancel(tx, id)? {
+        return Ok(());
+    }
     refuse(against(
         tx,
         id,
         &[
-            ("w.kind<>'task'", "a Goal is not closed this way"),
+            (
+                "w.kind<>'task'",
+                "a Goal is not cancelled; `sei tasks end` begins nothing new for it",
+            ),
             (&format!("NOT ({UNDONE})"), "the Task is closed"),
         ],
     )?)?;
@@ -731,6 +740,9 @@ pub(super) fn change(
         WorkItemChange::Cancel => "work_item.cancel",
         WorkItemChange::Seen => "work_item.seen",
         WorkItemChange::Schedule(_) => "work_item.schedule",
+        WorkItemChange::Look => "work_item.look",
+        WorkItemChange::Allow { .. } => "work_item.allow",
+        WorkItemChange::End => "work_item.end",
         WorkItemChange::Update { .. } => "work_item.update",
     };
     if key.trim().is_empty() {
@@ -754,12 +766,20 @@ pub(super) fn change(
                     tx,
                     &id,
                     &[(
-                        &format!("NOT ({UNDONE}) AND w.kind='task'"),
+                        &format!(
+                            "NOT ({UNDONE}) AND w.kind='task' AND NOT (w.execution_mode='wake_bot' AND w.lifecycle='open')"
+                        ),
                         "the Task is closed",
                     )],
                 )?)?;
                 super::schedule::set(tx, &id, to.as_ref())?;
                 duties::changed(tx, &id, "when it runs")?;
+            }
+            WorkItemChange::Look => patrols::begin(tx, &id, "the user asked for it")?,
+            WorkItemChange::Allow { days } => patrols::allow(tx, &id, *days)?,
+            WorkItemChange::End => {
+                patrols::end(tx, &id)?;
+                duties::changed(tx, &id, "it has ended, so nothing new is begun for it")?;
             }
             WorkItemChange::Seen => {
                 tx.execute(
@@ -848,6 +868,12 @@ fn goals(db: &Connection) -> Result<Vec<GoalView>> {
 
 /// Why nothing goes on with an open Task now, if so.
 pub(super) fn held_back(db: &Connection, id: &str) -> Result<Option<&'static str>> {
+    let check = db
+        .prepare_cached("SELECT 1 FROM work_items WHERE id=? AND execution_mode='wake_bot'")?
+        .exists([id])?;
+    if check {
+        return patrols::hinders(db, id);
+    }
     let running = db
         .prepare_cached("SELECT 1 FROM runs WHERE task_id=? AND outcome IS NULL")?
         .exists([id])?;

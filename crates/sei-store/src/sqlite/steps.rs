@@ -436,7 +436,7 @@ fn due(tx: &Transaction<'_>, left: bool) -> Result<Vec<DueStep>> {
     let ready: Vec<(String, String, Option<&'static str>)> = {
         let mut query = tx.prepare(&format!(
             "SELECT s.agent_id,s.phase,w.held_by_member_id IS NOT NULL,
-               w.lifecycle<>'open' OR EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND g.lifecycle<>'open'),
+               w.lifecycle<>'open' OR EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND g.lifecycle NOT IN ('open','completing')),
                w.estop_at IS NOT NULL OR EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND g.estop_at IS NOT NULL)
                  OR EXISTS(SELECT 1 FROM space_state WHERE estop_at IS NOT NULL)
              FROM run_steps s JOIN runs r ON r.id=s.run_id AND r.outcome IS NULL JOIN work_items w ON w.id=r.task_id

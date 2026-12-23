@@ -241,10 +241,8 @@ fn holding(dir: &Path, words: &str) -> Vec<PathBuf> {
 
 #[test]
 fn a_private_question_is_answered_with_no_tools_and_kept_nowhere() {
-    let (dir, _repo, project) = space();
+    let (dir, project, _log, _up) = super::tasks::ready();
     let home = dir.path();
-    let log = home.join("turns.log");
-    let _up = resident(home, &log);
     let run = |args: &[&str]| {
         let out = sei(home, "hang", args);
         let code = out.status.code().unwrap();
@@ -296,14 +294,18 @@ fn a_private_question_is_answered_with_no_tools_and_kept_nowhere() {
     ask("--btw");
     let asked = sent(&seen).join("\n");
     assert!(asked.contains("User: KEPTWORD"), "{asked}");
+    let known = format!("Is it {SECRET}?");
+    good(&["bot", "send", "reader", &known, "--ephemeral"]);
+    let asked = sent(&seen).join("\n");
+    assert!(asked.contains("Is it [REDACTED]?"), "{asked}");
     let said = good(&["exec", "--ephemeral", "SECRETWORD again"]);
     assert_eq!(said, "Between us: SECRETWORD again\n");
 
     // What it used is counted, and that is all that is left of it.
-    assert_eq!((rows(), used()), (before, turns + 2));
+    assert_eq!((rows(), used()), (before, turns + 3));
     assert_eq!(
         count("SELECT count(*) FROM usage_attempts WHERE input_tokens=40"),
-        2
+        3
     );
     fs::remove_dir_all(home.join("space/bots/aside")).unwrap();
     let left = holding(&home.join("space"), "SECRETWORD");
@@ -338,6 +340,11 @@ fn a_private_question_is_answered_with_no_tools_and_kept_nowhere() {
     }
     let (code, _, why) = run(&["bot", "send", "reader", "Why?", "--ephemeral"]);
     assert!(code != 0 && why.contains("emergency stop"), "{why}");
+
+    // Nor can an agent have two Sessions talk to each other.
+    let link = ["session", "link", "agt_one", "agt_other"];
+    let out = command(home, "hang", &link).env("CLAUDECODE", "1").output();
+    assert!(text(&out.unwrap().stderr).contains("run the command yourself"));
 
     // An agent is not told in private what nobody could see it ask.
     let out = command(home, "hang", &hang)

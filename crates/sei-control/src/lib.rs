@@ -1,11 +1,13 @@
 //! The `sei daemon` control plane.
 mod bots;
 pub mod cancel;
+mod channels;
 pub mod checkpoint;
 pub mod daemon;
 mod derived;
 mod diary;
 pub mod effects;
+mod hooks;
 mod links;
 pub(crate) mod live;
 pub mod project;

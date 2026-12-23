@@ -6,7 +6,7 @@ use super::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
-    id::{AgentId, PhysicalSessionId},
+    id::{AgentId, PhysicalSessionId, WorkItemId},
     store::{ContextUse, DelegatedSession, Opened, StoreResult, Usage, UsageTotal},
 };
 
@@ -60,6 +60,7 @@ impl StorePool {
     pub async fn record_aside(
         &self,
         agent: AgentId,
+        work_item: Option<WorkItemId>,
         provider: String,
         model: Option<String>,
         opened: Opened,
@@ -68,13 +69,14 @@ impl StorePool {
         self.queued(move |tx| {
             tx.execute(
                 &format!(
-                    "INSERT INTO usage_attempts(attempt_id,agent_id,provider,model,account_fingerprint,input_tokens,output_tokens,
+                    "INSERT INTO usage_attempts(attempt_id,agent_id,work_item_id,provider,model,account_fingerprint,input_tokens,output_tokens,
                        cached_tokens,cost_microusd,usage_status,occurred_at,model_ms,subscription)
-                     VALUES(?,?,?,coalesce(?,'unknown'),?,?,?,?,?,?,{NOW},?,?)"
+                     VALUES(?,?,?,?,coalesce(?,'unknown'),?,?,?,?,?,?,{NOW},?,?)"
                 ),
                 (
                     new_id::<PhysicalSessionId>("psn_").to_string(),
                     agent.to_string(),
+                    work_item.map(|id| id.to_string()),
                     provider,
                     model.or(opened.model),
                     opened.account_ref,

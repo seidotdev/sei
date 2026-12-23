@@ -34,6 +34,8 @@ use tokio::{
 mod aside;
 mod bots;
 mod branch;
+mod channels;
+mod checks;
 mod estop;
 mod feed;
 mod native;
@@ -114,6 +116,8 @@ struct Life {
     turns: usize,
     /// Devices may connect from elsewhere at any time.
     remote: bool,
+    /// Somebody may write in a connected channel at any time.
+    channels: bool,
     /// A run rests until a time that is set.
     resting: bool,
     /// Requests being carried out, and those that only watch.
@@ -132,6 +136,7 @@ impl Life {
             && !self.resting
             && !self.resident
             && !self.remote
+            && !self.channels
         {
             self.phase = Phase::Stopping;
         }
@@ -178,6 +183,8 @@ struct Shared {
     turns: Mutex<tokio::task::JoinSet<()>>,
     /// The same turns, by Session, for subscribers and `session.stop`.
     live: crate::live::Registry,
+    /// The looks of checks that this daemon takes right now, by their duty.
+    looks: Mutex<std::collections::HashSet<String>>,
     /// Told whenever another run may rest, or fewer do.
     alarm: Notify,
     /// Told whenever a queued input may have changed.
@@ -187,6 +194,9 @@ struct Shared {
     recent: Mutex<()>,
     network: network::Network,
     proxy: proxy::Proxy,
+    channels: channels::Channels,
+    /// Where services tell what happened.
+    webhooks: Option<std::net::SocketAddr>,
     /// Why nothing here goes on, if so. It can be read all the same.
     held: Option<Held>,
     /// History copied from other Spaces. Only somebody on this machine reads it.
@@ -294,6 +304,8 @@ fn harmless(method: &str) -> bool {
             | "work_item.board"
             | "gate.list"
             | "feed.list"
+            | "channel.list"
+            | "channel.messages"
     ) || of_a_copy(method).is_some()
 }
 
@@ -623,10 +635,14 @@ pub async fn run(
         None => tasks::left(&store).await.map_err(DaemonError::Init)?,
         Some(_) => Default::default(),
     };
+    let looks = match held {
+        None => checks::left(&store).await.map_err(DaemonError::Init)?,
+        Some(_) => false,
+    };
     let shared = Arc::new(Shared {
         life: Mutex::new(Life {
             resident: explicit,
-            resting: !left.is_empty() || next.is_some(),
+            resting: !left.is_empty() || next.is_some() || looks,
             ..Life::default()
         }),
         changed: Notify::new(),
@@ -661,17 +677,21 @@ pub async fn run(
         window,
         turns: Mutex::default(),
         live: crate::live::Registry::default(),
+        looks: Mutex::default(),
         alarm: Notify::new(),
         queues: Default::default(),
         ambient,
         recent: Mutex::default(),
         network,
         proxy,
+        channels: Default::default(),
+        webhooks: config.webhooks,
         held,
         copied: crate::transfer::histories(&home),
     });
     let remote = network::wanted(&shared).await.map_err(DaemonError::Init)?;
-    shared.update(|life| life.remote = remote);
+    let channels = channels::wanted(&shared).await.map_err(DaemonError::Init)?;
+    shared.update(|life| (life.remote, life.channels) = (remote, channels));
     // Nobody can create a workspace yet, so every directory without a record was left behind.
     if let Err(e) = shared.workspaces.quarantine_orphans().await {
         eprintln!("sei: leftover worktrees were not listed: {}", e.message);
@@ -770,6 +790,7 @@ pub async fn run(
     let told = async { while connections.join_next().await.is_some() {} };
     let _ = tokio::time::timeout(Duration::from_secs(1), told).await;
     connections.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), channels::stop_all(&shared)).await;
     // What devices were told last still has to get out.
     if tokio::time::timeout(Duration::from_secs(1), &mut reachable)
         .await
@@ -2252,11 +2273,18 @@ async fn handle(
         "work_item.board" => tasks::board(shared, params).await,
         "work_item.goals" => tasks::goals(shared).await,
         "work_item.schedule" => tasks::schedule(shared, params, key).await,
-        "work_item.approve" | "work_item.complete" | "work_item.cancel" | "work_item.update" => {
+        "work_item.approve" | "work_item.complete" | "work_item.cancel" | "work_item.update"
+        | "work_item.look" | "work_item.allow" | "work_item.end" => {
             tasks::change(shared, method, params, key).await
         }
         "feed.list" => feed::list(shared, params).await,
         "feed.respond" => feed::respond(shared, params, key).await,
+        "channel.connect" => channels::connect(shared, params).await,
+        "channel.remove" => channels::remove(shared, params).await,
+        "channel.list" => channels::list(shared).await,
+        "channel.messages" => channels::messages(shared, params).await,
+        "channel.reply" => channels::reply(shared, params, key).await,
+        "channel.cancel" => channels::cancel(shared, params).await,
         "gate.list" => tasks::gates(shared, params).await,
         "gate.resolve" => tasks::answer(shared, params, key).await,
         "diary.erase_event" | "agent.purge" => purge::ask(shared, method, params).await,

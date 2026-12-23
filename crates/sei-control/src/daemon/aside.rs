@@ -44,6 +44,16 @@ async fn answer(
         Ok(asked) => asked,
         Err(e) => return Some(Err(e)),
     };
+    let said = alone(view, asked, gone).await?;
+    Some(said.map(|answer| json!({ "answer": answer })))
+}
+
+/// Ask a model that has no tools and sees nothing but this. `None` when whoever asked is `gone`.
+pub(super) async fn alone(
+    view: &Arc<Shared>,
+    asked: Asked,
+    gone: impl Future<Output = ()>,
+) -> Option<Result<String, SeiError>> {
     let about = asked.about;
     let session = DelegatedSession {
         session_id: fresh("agt_"),
@@ -130,12 +140,10 @@ async fn answer(
         let usage: Usage = serde_json::from_value(report["usage"].clone()).unwrap_or_default();
         let model = report["model"].as_str().map(str::to_owned);
         let model = model.or(asked.choice.model);
-        let kept = (view.store).record_aside(about, provider, model, opened, usage);
+        let kept =
+            (view.store).record_aside(about, asked.counts_for, provider, model, opened, usage);
         if let Err(e) = kept.await {
-            eprintln!(
-                "sei: what a side question used was not recorded: {}",
-                e.message
-            );
+            eprintln!("sei: what a question used was not recorded: {}", e.message);
         }
     }
     if left {
@@ -143,7 +151,8 @@ async fn answer(
     }
     let end = &report["end"];
     if end["status"] == "completed" {
-        return Some(Ok(json!({ "answer": report["message"] })));
+        let said = report["message"].as_str().unwrap_or_default();
+        return Some(Ok(said.to_owned()));
     }
     let why = end["reason"].as_str();
     let why = why.unwrap_or("it was stopped before it answered");
@@ -153,15 +162,36 @@ async fn answer(
     )))
 }
 
-struct Asked {
+pub(super) struct Asked {
     /// The Bot or Session that it is about.
-    about: AgentId,
-    choice: Choice,
-    program: std::path::PathBuf,
-    instructions: String,
-    prompt: String,
-    cwd: std::path::PathBuf,
-    limits: sei_worker::harness::TurnLimits,
+    pub about: AgentId,
+    /// The Task whose budget it counts against.
+    pub counts_for: Option<sei_types::id::WorkItemId>,
+    pub choice: Choice,
+    pub program: std::path::PathBuf,
+    pub instructions: String,
+    pub prompt: String,
+    pub cwd: std::path::PathBuf,
+    pub limits: sei_worker::harness::TurnLimits,
+}
+
+/// An empty folder to be in, and one short turn.
+pub(super) fn room(
+    shared: &Shared,
+) -> Result<(std::path::PathBuf, sei_worker::harness::TurnLimits), SeiError> {
+    let cwd = shared.path.join("bots/aside");
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&cwd)
+        .map_err(internal)?;
+    let mut limits = shared.turn_limits;
+    limits.rounds = NonZeroU32::MIN;
+    limits.turn_seconds = limits
+        .turn_seconds
+        .min(const { NonZeroU64::new(300).unwrap() });
+    Ok((cwd, limits))
 }
 
 async fn prepared(view: &View, params: &Value) -> Result<Asked, SeiError> {
@@ -226,20 +256,10 @@ async fn prepared(view: &View, params: &Value) -> Result<Asked, SeiError> {
         ));
     }
     prompt.push_str(&question);
-    let cwd = view.path.join("bots/aside");
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&cwd)
-        .map_err(internal)?;
-    let mut limits = view.turn_limits;
-    limits.rounds = NonZeroU32::MIN;
-    limits.turn_seconds = limits
-        .turn_seconds
-        .min(const { NonZeroU64::new(300).unwrap() });
+    let (cwd, limits) = room(view)?;
     Ok(Asked {
         about,
+        counts_for: None,
         choice,
         program,
         instructions: told(bot.as_ref(), &target, beside),

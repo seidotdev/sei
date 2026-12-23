@@ -42,6 +42,9 @@ pub struct Config {
     pub listen: Option<std::net::SocketAddr>,
     /// Names, besides plain addresses, by which devices may reach this machine.
     pub host_names: Vec<String>,
+    /// Where services tell what happened, apart from everything else. It speaks plain HTTP, so
+    /// something in front of it has to have the public address and its certificate.
+    pub webhooks: Option<std::net::SocketAddr>,
     pub relay: Option<Relay>,
     /// Credentials that only the daemon ever has. Harnesses ask it to make their requests.
     pub credentials: Vec<sei_proxy::Credential>,
@@ -82,12 +85,17 @@ impl Config {
         {
             return Err(invalid(&format!("time_zone: {zone} is not an IANA zone")));
         }
-        if let Some(listen) = &config.listen
-            && !listen.ip().is_unspecified()
-            && !sei_link::remote::private(listen.ip())
-        {
+        let public = |at: Option<std::net::SocketAddr>| {
+            at.is_some_and(|at| !at.ip().is_unspecified() && !sei_link::remote::private(at.ip()))
+        };
+        if public(config.listen) {
             return Err(invalid(
                 "listen: that address is public; use a private one, and a relay for the rest",
+            ));
+        }
+        if public(config.webhooks) || config.webhooks.is_some_and(|at| at.ip().is_unspecified()) {
+            return Err(invalid(
+                "webhooks: use a private address, and something in front of it that speaks HTTPS",
             ));
         }
         for url in (config.relay.iter())

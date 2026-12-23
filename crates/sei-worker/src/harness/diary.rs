@@ -70,6 +70,16 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                 &[],
             ),
         });
+        tools.push(Tool {
+            name: "sei_reply",
+            description: "Suggest an answer to the person outside whose message this Task was made \
+                of. The user sees it first, and only then does it go out, word for word. Do not \
+                wait for that. It works only in such a Task.",
+            schema: schema(
+                json!({ "text": text("The whole answer, as plain text") }),
+                &["text"],
+            ),
+        });
     }
     if delegates {
         for tool in &mut tools {
@@ -93,7 +103,9 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                 description: "The projects you may suggest work in, and the Tasks you are in \
                     charge of: their state, why one waits, and what its last run reported. \
                     `waiting` is what Sei woke you for, with what was said in a Task's Session \
-                    while the user had taken it over.",
+                    while the user had taken it over. One with `look_for` is a check: find out \
+                    from this board whether its Goal needs something new, suggest only that, and \
+                    say in one sentence what you found.",
                 schema: schema(json!({}), &[]),
             },
             Tool {
@@ -109,6 +121,13 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                         "objective": text("All that the agent needs to know. It sees nothing of \
                             this conversation"),
                         "done_when": text("How to tell that it is done"),
+                        "check": text("Only if sei_board named several checks in `waiting`: the \
+                            ID of the one that this came of"),
+                        "object": text("Only for what a check found, together with `version` and \
+                            `action`: the one thing that it is about, by its exact name. Sei then \
+                            sees that it was suggested before"),
+                        "version": text("The release, commit, date or number that it is about"),
+                        "action": text("What is to be done with it, in two or three plain words"),
                     }),
                     &["project", "title", "objective"],
                 ),

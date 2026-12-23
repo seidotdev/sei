@@ -1,7 +1,7 @@
 //! Tasks, and the runs that carry them out one at a time in the Task's own Session.
 use super::{
     Result, StoreError, StorePool, bots, branch, budget, dispatch, duties, effects, feed, graph,
-    handoff,
+    handoff, patrols,
     project::{NOW, new_id},
     schedule, seal, session, steps,
 };
@@ -86,17 +86,34 @@ fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &WorkItemDraft) -> Re
         goal_id = of;
     }
     if let Some(id) = &goal_id {
-        graph::open_goal(tx, id)?;
+        // What was approved before its Goal ended can still be split up.
+        if new.parent_id.is_none() {
+            graph::open_goal(tx, id)?;
+        }
         if new.draft {
             graph::has_place(tx, id, true)?;
         }
     }
     let id: WorkItemId = new_id("wrk_");
     // Only a Task that is no part of another takes a place.
-    let stands = !goal && new.parent_id.is_none();
+    let stands = !goal && new.parent_id.is_none() && new.check.is_none();
+    if new.check.is_some()
+        && (goal
+            || goal_id.is_none()
+            || new.parent_id.is_some()
+            || !new.depends_on.is_empty()
+            || new.draft
+            || new.verify.is_some()
+            || new.notify
+            || new.budget.is_some())
+    {
+        return Err(StoreError::CannotRun(
+            "a check belongs to a Goal and stands alone: it is no part of a Task, waits for none and delivers nothing",
+        ));
+    }
     tx.execute(
-        &format!("INSERT INTO work_items(id,kind,parent_id,goal_id,origin_role,owner_agent_id,project_id,title,objective_md,done_when_md,verifier_json,plan_status,review,notify_on_done,created_at,updated_at)
-         VALUES(?,?,?,?,'owner',?,?,?,?,?,?,?,?,?,{NOW},{NOW})"),
+        &format!("INSERT INTO work_items(id,kind,parent_id,goal_id,origin_role,owner_agent_id,project_id,title,objective_md,done_when_md,verifier_json,plan_status,review,notify_on_done,execution_mode,created_at,updated_at)
+         VALUES(?,?,?,?,'owner',?,?,?,?,?,?,?,?,?,?,{NOW},{NOW})"),
         rusqlite::params![
             id.to_string(),
             if goal { "goal" } else { "task" },
@@ -111,9 +128,13 @@ fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &WorkItemDraft) -> Re
             if stands { "draft" } else { "ready" },
             !new.no_review,
             new.notify,
+            new.check.as_ref().map_or("deliver", |_| "wake_bot"),
         ],
     )?;
     let own = id.to_string();
+    if let Some(read) = &new.check {
+        patrols::create(tx, &own, read)?;
+    }
     for on in &new.depends_on {
         graph::depend(tx, &own, &on.to_string())?;
     }
@@ -151,6 +172,7 @@ impl Runnable {
         for part in [
             self.objective.clone(),
             (self.done_when.as_ref()).map(|done| format!("It is done when:\n{done}")),
+            schedule::tell(&self.definition["events"]),
         ]
         .into_iter()
         .flatten()
@@ -221,7 +243,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
         (
             Start,
             "w.execution_mode='wake_bot'",
-            "this Task only wakes its Bot, so it has no runs",
+            "a check has no runs; `sei tasks run` lets somebody look now",
         ),
         (
             Start,
@@ -230,7 +252,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
         ),
         (
             Act,
-            "w.lifecycle<>'open' OR (g.id IS NOT NULL AND g.lifecycle<>'open')",
+            "w.lifecycle<>'open' OR (g.id IS NOT NULL AND g.lifecycle NOT IN ('open','completing'))",
             "the Task or its Goal is closed",
         ),
         (Act, &cancelling, graph::CANCELLING),
@@ -423,6 +445,13 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
         return Ok(original);
     }
     let mut task = runnable(tx, req.task_id)?;
+    if req.retry.is_none() {
+        let over = "g.lifecycle='completing' AND w.trigger_config_json IS NOT NULL";
+        let why = "this Task ran at set times, and its Goal has ended, so it gets no other run";
+        if let Some(why) = against(tx, &req.task_id.to_string(), &[(over, why)])? {
+            return Err(StoreError::CannotRun(why));
+        }
+    }
     let id = req.task_id.to_string();
     if let Some(run) = &req.retry {
         retried(tx, &id, run, &mut task)?;
@@ -438,6 +467,15 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
         duties::expects(tx, batch, &id)?;
     }
     let run_id = (req.retry.clone()).unwrap_or_else(|| format!("run_{}", ulid::Ulid::generate()));
+    let missed = match &req.scheduled_at {
+        Some(at) => schedule::went(tx, &id, at)?,
+        None => None,
+    };
+    if req.retry.is_none()
+        && let Some(events) = schedule::take_events(tx, &id)?
+    {
+        task.definition["events"] = events;
+    }
     let prompt = task.prompt();
     let member = match caller {
         StoreCaller::Host | StoreCaller::Local { .. } => handoff::LOCAL_OWNER,
@@ -458,7 +496,7 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
         definition["pass_env"] = req.request["pass_env"].clone();
         let trigger = match &req.scheduled_at {
             Some(at) => {
-                if let Some(missed) = schedule::went(tx, &id, at)? {
+                if let Some(missed) = &missed {
                     definition["missed"] = json!(missed);
                 }
                 format!("schedule:{at}")
@@ -661,12 +699,12 @@ fn runs(db: &rusqlite::Connection, task: &str) -> Result<Vec<RunView>> {
 fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<WorkItemView>> {
     let mut query = db.prepare(
         "SELECT id,kind,project_id,parent_id,goal_id,revision,lifecycle,title,objective_md,done_when_md,verifier_json,
-           workspace_id,bound_agent_id,plan_status,owner_agent_id,proposed_in IS NOT NULL,trigger_config_json,next_run_at FROM work_items WHERE ?1 IS NULL OR id=?1 ORDER BY created_at DESC,id DESC",
+           workspace_id,bound_agent_id,plan_status,owner_agent_id,proposed_in IS NOT NULL,trigger_config_json,next_run_at,origin_role<>'owner',execution_mode='wake_bot' FROM work_items WHERE ?1 IS NULL OR id=?1 ORDER BY created_at DESC,id DESC",
     )?;
     let rows = query.query_map([only.map(|id| id.to_string())], |r| {
         let text = |i: usize| r.get::<_, Option<String>>(i);
         let verify = text(10)?.and_then(|v| serde_json::from_str(&v).ok());
-        Ok(WorkItemView {
+        let view = WorkItemView {
             id: r.get(0)?,
             kind: r.get(1)?,
             project_id: text(2)?.and_then(|v| v.parse().ok()),
@@ -688,13 +726,20 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             bot_id: text(14)?.and_then(|v| v.parse().ok()),
             proposed: r.get(15)?,
             schedule: schedule::view(r.get(16)?, r.get(17)?),
-        })
+            outside: r.get(18)?,
+            check: None,
+            noticed: None,
+        };
+        Ok((view, r.get::<_, bool>(19)?))
     })?;
     let mut needs = db.prepare(
         "SELECT depends_on_id FROM work_item_edges WHERE task_id=? ORDER BY depends_on_id",
     )?;
     rows.map(|row| {
-        let mut view = row?;
+        let (mut view, check) = row?;
+        if check {
+            view.check = Some(patrols::view(db, &view.id)?);
+        }
         view.runs = runs(db, &view.id)?;
         view.budget = budget::of(db, &view.id)?;
         view.depends_on = needs
@@ -702,6 +747,9 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             .collect::<rusqlite::Result<_>>()?;
         if view.kind == "task" && view.lifecycle == "open" {
             view.held_back = graph::held_back(db, &view.id)?.map(str::to_owned);
+        }
+        if view.goal_id.is_some() {
+            view.noticed = patrols::noticed(db, &view.id)?;
         }
         Ok(view)
     })

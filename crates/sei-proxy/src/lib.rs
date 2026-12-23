@@ -7,4 +7,4 @@ pub mod git;
 pub mod through;
 
 pub use credential::{Credential, Kind, Secret};
-pub use egress::{Egress, Refused};
+pub use egress::{Egress, Refused, Socket};

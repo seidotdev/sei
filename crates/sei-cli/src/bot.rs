@@ -148,7 +148,7 @@ fn all(from: &Value) -> impl Iterator<Item = &Value> {
     from.as_array().into_iter().flatten()
 }
 
-async fn find(home: &Path, bot: &str) -> Result<Value, (u8, String)> {
+pub async fn find(home: &Path, bot: &str) -> Result<Value, (u8, String)> {
     let name = bot.trim_start_matches('@');
     let mut found = (call(home, "bot.list", json!({ "bot": name }), None).await).map_err(fail)?;
     match found.get_mut(0).map(Value::take) {

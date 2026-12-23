@@ -36,6 +36,10 @@ const PUSH: &str = "/git-receive-pack";
 const SOCKET: &str = "proxy.sock";
 /// More than a full context window with pictures.
 const MAX_REQUEST: usize = 32 * 1024 * 1024;
+/// A hundred of the longest messages.
+const MAX_ANSWER: usize = 8 * 1024 * 1024;
+/// How long the daemon itself waits for what it reads.
+const READ: Duration = Duration::from_secs(30);
 /// How soon a request under way ends once it is no longer allowed.
 const RECHECK: Duration = Duration::from_millis(500);
 /// How long whoever was refused may go on sending what nobody reads.
@@ -84,16 +88,20 @@ fn class(kind: Kind) -> Option<(Class, &'static str)> {
         Kind::Llm => Some((Class::Llm, "llm")),
         Kind::Service => Some((Class::Svc, "svc")),
         Kind::Git => Some((Class::Git, "git")),
+        // No Worker gets these.
+        Kind::Telegram | Kind::Slack | Kind::Github | Kind::Webhook => None,
     }
 }
 
 impl Proxy {
     pub fn new(
-        credentials: Vec<Credential>,
+        mut credentials: Vec<Credential>,
         ambient: &HashMap<String, String>,
     ) -> io::Result<Self> {
         // Tests have their services on this machine. A release has no such door.
         let loopback = cfg!(debug_assertions) && ambient.contains_key("SEI_TEST_LOOPBACK");
+        let second: Vec<_> = credentials.iter().filter_map(Credential::second).collect();
+        credentials.extend(second);
         Ok(Self {
             credentials,
             egress: Egress::new(loopback)?,
@@ -237,6 +245,167 @@ impl Proxy {
         }
     }
 
+    /// The secret that a service signs with.
+    pub async fn signs(
+        &self,
+        name: &str,
+        ambient: &HashMap<String, String>,
+    ) -> Result<String, String> {
+        let credential = self.credentials.iter().find(|c| c.name == name);
+        let credential = credential.ok_or("it has no credential")?;
+        Ok(self.secret(credential, ambient).await?.text().to_owned())
+    }
+
+    /// What kind of outside service a credential is for.
+    pub fn chat(&self, name: &str) -> Option<&'static str> {
+        match self.credentials.iter().find(|c| c.name == name)?.kind {
+            Kind::Telegram => Some("telegram"),
+            Kind::Slack => Some("slack"),
+            Kind::Github => Some("github"),
+            Kind::Webhook => Some("webhook"),
+            _ => None,
+        }
+    }
+
+    /// The credentials of a chat service, one or two.
+    fn both(&self, name: &str) -> Vec<Credential> {
+        let app = format!("{name}/app");
+        let its = self.credentials.iter();
+        its.filter(|c| c.name == name || c.name == app)
+            .cloned()
+            .collect()
+    }
+
+    /// Fetch what a chat service needs, or say why that does not work.
+    pub async fn unlock(
+        &self,
+        name: &str,
+        ambient: &HashMap<String, String>,
+    ) -> Result<(), String> {
+        let all = self.both(name);
+        if all.is_empty() {
+            return Err(format!("config.toml has no credential {name:?} now"));
+        }
+        for credential in all {
+            self.secret(&credential, ambient).await?;
+        }
+        Ok(())
+    }
+
+    /// Fetch it again the next time it is needed.
+    pub async fn forget(&self, name: &str) {
+        let app = format!("{name}/app");
+        let mut secrets = self.secrets.lock().await;
+        secrets.retain(|kept, _| kept != name && *kept != app);
+    }
+
+    /// Call a method of a chat service once. Returns the status, how many seconds it wants to be
+    /// left alone, and the answer, which is nothing if it was no JSON.
+    pub async fn post(
+        &self,
+        name: &str,
+        method: &str,
+        params: &serde_json::Value,
+        within: Duration,
+        ambient: &HashMap<String, String>,
+    ) -> Result<(u16, Option<u32>, serde_json::Value), Refused> {
+        let unreached = |why: String| Refused::Unreached(why);
+        let credential = self.credentials.iter().find(|c| c.name == name);
+        let credential = credential.ok_or_else(|| unreached("it has no credential".into()))?;
+        let secret = self.secret(credential, ambient).await.map_err(unreached)?;
+        let base = credential.url.as_str().trim_end_matches('/');
+        let url = match credential.kind {
+            Kind::Telegram => format!("{base}/bot{}/{method}", secret.text()),
+            _ => format!("{base}/{method}"),
+        };
+        let url = url
+            .parse()
+            .map_err(|_| Refused::Address("the key is not one"))?;
+        let request = Request::post("/")
+            .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+            .header(header::USER_AGENT, "sei")
+            .body(whole(params.to_string()))
+            .map_err(|_| Refused::Address("the request is not valid"))?;
+        let (status, later, body) = self.whole_answer(&url, &secret, request, within).await?;
+        Ok((
+            status,
+            later,
+            serde_json::from_slice(&body).unwrap_or_default(),
+        ))
+    }
+
+    /// Read exactly what a permission `svc:<credential>:/<path>` names, for the daemon itself.
+    pub async fn read(
+        &self,
+        grant: &OutboundGrant,
+        ambient: &HashMap<String, String>,
+    ) -> Result<Vec<u8>, String> {
+        let mut parts = grant.as_str().splitn(3, ':');
+        let named = (parts.next(), parts.next(), parts.next());
+        let (Some("svc"), Some(name), Some(path)) = named else {
+            return Err("only `svc:<credential>:/<path>` can be read".into());
+        };
+        let credential = (self.credentials.iter()).find(|c| c.name == name);
+        let credential = credential.filter(|c| c.kind == Kind::Service && plain_path(path));
+        let credential = credential.ok_or("config.toml has no such service now")?;
+        let secret = self.secret(credential, ambient).await?;
+        let base = credential.url.as_str().trim_end_matches('/');
+        let url = (format!("{base}{path}").parse()).map_err(|_| "the address is not valid")?;
+        let request = Request::get("/")
+            .header(header::USER_AGENT, "sei")
+            .body(whole(Bytes::new()))
+            .map_err(|_| "the request is not valid")?;
+        let answer = self.whole_answer(&url, &secret, request, READ).await;
+        let (status, _, body) = answer.map_err(|refused| match refused {
+            Refused::Address(why) => why.to_owned(),
+            Refused::Unreached(why) | Refused::Lost(why) => why,
+        })?;
+        match status {
+            200 => Ok(body),
+            _ => {
+                if status == 401 {
+                    // It may have been replaced where it is kept.
+                    self.forget(name).await;
+                }
+                Err(format!("the service answered {status}"))
+            }
+        }
+    }
+
+    /// Send it once. Returns the status, how many seconds the service wants to be left alone, and
+    /// all of the answer.
+    async fn whole_answer(
+        &self,
+        url: &url::Url,
+        secret: &Secret,
+        request: Request<through::Body>,
+        within: Duration,
+    ) -> Result<(u16, Option<u32>, Vec<u8>), Refused> {
+        let asked = async {
+            let answer = through::send(&self.egress, url, secret, request).await?;
+            let later = answer.headers().get(header::RETRY_AFTER);
+            let later = later.and_then(|n| n.to_str().ok()?.parse().ok());
+            let status = answer.status().as_u16();
+            // `Limited` would keep this from moving between threads.
+            let (mut rest, mut body) = (answer.into_body(), Vec::new());
+            while let Some(frame) = rest.frame().await {
+                let frame = frame.map_err(|e| Refused::Lost(e.to_string()))?;
+                body.extend_from_slice(frame.data_ref().map_or(&[], |data| &data[..]));
+                if body.len() > MAX_ANSWER {
+                    return Err(Refused::Lost("the answer is too long".into()));
+                }
+            }
+            Ok((status, later, body))
+        };
+        // How far it got is not known.
+        let late = |_| Refused::Lost("no answer in time".into());
+        tokio::time::timeout(within, asked).await.map_err(late)?
+    }
+
+    pub async fn socket(&self, url: &url::Url) -> Result<sei_proxy::Socket, Refused> {
+        self.egress.socket(url).await
+    }
+
     async fn send(
         &self,
         credential: &Credential,
@@ -311,6 +480,7 @@ pub(super) async fn run(shared: Arc<Shared>, listener: Option<UnixListener>) {
     // Before anything new is sent, so that only what an earlier daemon left is looked up.
     if shared.held.is_none() {
         git::look_up_left(&shared).await;
+        super::channels::start_all(&shared).await;
     }
     let Some(listener) = listener else { return };
     loop {

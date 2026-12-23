@@ -1,7 +1,7 @@
 //! What a Bot has to know again once its vendor replaced its conversation by a summary. Nobody can
 //! tell what the summary left out, so what is still open is read anew and given with the next input.
 use super::{Result, bots, branch::fact, feed, handoff, session};
-use rusqlite::Transaction;
+use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{id::PhysicalSessionId, schema::ActorKind};
 use serde_json::json;
 
@@ -59,17 +59,28 @@ pub(super) fn remind(
                    have left things out. This is what is open now. It asks for nothing by itself."
             .to_owned();
     let cards = feed::cards(tx)?;
-    let waits = (cards.iter())
-        .filter(|card| card.lead.as_ref() == Some(&bot) && card.kind != "done")
-        .map(|card| format!("{}: {} ({})", card.kind, card.title, card.card_id));
-    section(&mut all, "Waits for a person", waits.collect());
+    let mut title = tx.prepare(&format!(
+        "SELECT {} FROM work_items w WHERE id=? AND origin_role<>'owner'",
+        bots::TITLE_FOR_BOT
+    ))?;
+    let mut waits = Vec::new();
+    for card in cards {
+        if card.lead.as_ref() == Some(&bot) && card.kind != "done" {
+            let outside: Option<String> =
+                (title.query_row([&card.work_item_id], |r| r.get(0))).optional()?;
+            let title = outside.unwrap_or(card.title);
+            waits.push(format!("{}: {title} ({})", card.kind, card.card_id));
+        }
+    }
+    section(&mut all, "Waits for a person", waits);
     section(
         &mut all,
         "At work",
-        list(
-            "SELECT w.title||' ('||w.id||')' FROM runs r JOIN work_items w ON w.id=r.task_id
+        list(&format!(
+            "SELECT {}||' ('||w.id||')' FROM runs r JOIN work_items w ON w.id=r.task_id
              WHERE w.owner_agent_id=? AND r.outcome IS NULL ORDER BY r.admitted_at DESC,r.id DESC",
-        )?,
+            bots::TITLE_FOR_BOT
+        ))?,
     );
     section(
         &mut all,

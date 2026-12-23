@@ -4572,6 +4572,12 @@ mod bots;
 #[path = "exec/budgets.rs"]
 mod budgets;
 
+#[path = "exec/channels.rs"]
+mod channels;
+
+#[path = "exec/checks.rs"]
+mod checks;
+
 #[path = "exec/estop.rs"]
 mod estop;
 

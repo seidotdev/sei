@@ -21,6 +21,13 @@ pub enum Kind {
     Git,
     /// Any other HTTP service, for reading.
     Service,
+    /// A bot of a chat service. The daemon alone uses it.
+    Telegram,
+    Slack,
+    /// The secret with which GitHub, or any service that follows Standard Webhooks, signs what it
+    /// tells. The daemon alone uses these as well.
+    Github,
+    Webhook,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -28,8 +35,14 @@ pub enum Kind {
 pub struct Credential {
     pub name: String,
     pub kind: Kind,
+    /// All but a webhook have one.
+    #[serde(default = "nowhere")]
     pub url: Url,
     pub auth: AuthRef,
+    /// The app-level token with which Slack hands over messages; `auth` is the bot's. For
+    /// GitHub, the token that writes comments.
+    #[serde(default)]
+    pub app: Option<AuthRef>,
     /// The harness it is for, one of [`HARNESSES`].
     #[serde(default)]
     pub harness: Option<String>,
@@ -41,7 +54,21 @@ pub struct Credential {
     pub header: Option<String>,
 }
 
+fn nowhere() -> Url {
+    "https://none.invalid".parse().expect("an address")
+}
+
 impl Credential {
+    /// The second one that belongs to it, under a name that nobody can choose.
+    pub fn second(&self) -> Option<Self> {
+        Some(Self {
+            name: format!("{}/app", self.name),
+            auth: self.app.clone()?,
+            app: None,
+            ..self.clone()
+        })
+    }
+
     /// What its address speaks, if it is a model provider's.
     pub fn api(&self) -> Option<ModelApi> {
         match self.harness.as_deref()? {
@@ -58,6 +85,9 @@ impl Credential {
             return Err("name has 1 to 32 lower-case letters, digits and hyphens");
         }
         let url = &self.url;
+        if (self.kind == Kind::Webhook) != (*url == nowhere()) {
+            return Err("url is set for every kind but webhook");
+        }
         if url.scheme() != "https" && !(test && url.scheme() == "http") {
             return Err("url starts with https://");
         }
@@ -70,6 +100,11 @@ impl Credential {
         }
         if self.kind == Kind::Git && url.path() != "/" {
             return Err("the url of a Git host has no path");
+        }
+        if (self.kind == Kind::Slack) != self.app.is_some() && self.kind != Kind::Github {
+            return Err(
+                "app is set for kind = \"slack\" and may be for \"github\", and only there",
+            );
         }
         if (self.kind == Kind::Llm) != self.harness.is_some() {
             return Err("harness is set for kind = \"llm\", and only there");
@@ -86,7 +121,8 @@ impl Credential {
             return Err("api is set only for the harness pi or opencode");
         }
         if let Some(header) = &self.header
-            && (self.kind == Kind::Git || header.parse::<HeaderName>().is_err())
+            && (!matches!(self.kind, Kind::Llm | Kind::Service)
+                || header.parse::<HeaderName>().is_err())
         {
             return Err("header names the HTTP header of a model provider or service");
         }

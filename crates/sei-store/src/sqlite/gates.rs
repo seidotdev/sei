@@ -1,7 +1,7 @@
 //! What a run waits for a person to answer. The question, the run's rest and the answer are each
 //! one transaction, so neither a restart nor a second answer can lose or repeat anything.
 use super::{
-    Result, StoreError, StorePool, authorization, branch, duties, graph,
+    Result, StoreError, StorePool, authorization, branch, channels, duties, graph,
     project::{NOW, new_id},
     repos::governance,
     runs, session, steps,
@@ -205,6 +205,9 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
         kept["choice"] = json!(choice);
     }
     governance::resolve(tx, said.gate_id, GateStatus::Pending, status, kept)?;
+    if said.approve && action {
+        channels::approved(tx, &id)?;
+    }
     let mut ran = None;
     if let Some(run) = &run {
         ran = Some(steps::answered(

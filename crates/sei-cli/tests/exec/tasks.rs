@@ -327,6 +327,8 @@ fn a_run_waits_for_an_approval_without_a_daemon_and_then_does_exactly_that_once(
         let (code, _, said) = gate(dir, &log, &["deny", &id]);
         assert_eq!(code, 1);
         assert!(said.contains("closed already"), "{said}");
+        // Not while the folder is deleted, or it stays.
+        wait_for("the daemon to go", || daemon_gone(dir));
     }
 }
 
@@ -792,6 +794,14 @@ fn a_task_runs_by_itself_at_its_time_once_and_not_for_a_time_long_past() {
     slept(40);
     let passed = "1 of its times passed without a run";
     wait_for("the note", || board().contains(passed));
+    assert_eq!((ended(home, &task).len(), sent(&log).len()), (2, turns));
+
+    // It is refused at its time like a run that somebody asks for, and that is noted as well.
+    let session = run["session_id"].as_str().unwrap();
+    let out = sei(home, "hang", &["session", "takeover", session]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    slept(1);
+    wait_for("the refusal", || board().contains("2 of its times passed"));
     assert_eq!((ended(home, &task).len(), sent(&log).len()), (2, turns));
 
     assert_eq!(schedule(&["--off"]).0, 0);

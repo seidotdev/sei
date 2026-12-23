@@ -2419,6 +2419,7 @@ dependencies = [
  "clap",
  "nix 0.31.4",
  "qrcode",
+ "ring",
  "rusqlite",
  "rustix 1.1.6",
  "sei-control",
@@ -2431,6 +2432,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
@@ -2462,6 +2464,7 @@ dependencies = [
  "hyper-util",
  "jiff 1.1.1",
  "nix 0.31.4",
+ "ring",
  "rusqlite",
  "sei-crypto",
  "sei-link",
@@ -2517,6 +2520,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "data-encoding",
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -2528,6 +2532,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "url",
 ]
 

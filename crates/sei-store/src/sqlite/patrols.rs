@@ -1,0 +1,638 @@
+//! Checks that belong to a Goal. A check delivers nothing and has no runs. At its times somebody
+//! looks whether there is something to do: the Bot that leads the Goal, or, where the user named
+//! what to read, models without any tool, since others write there. All that comes of it is
+//! suggested. One round at a time, which is a duty of the lead.
+use super::{
+    Result, StoreError, StorePool, bots, duties, estop, graph, handoff,
+    project::{NOW, new_id},
+    runs::against,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction};
+use sei_types::{
+    id::WorkItemId,
+    policy::OutboundGrant,
+    sanitize::canonical_content_sha256,
+    store::{
+        CheckStore, CheckView, Finding, LastRound, Noticed, Round, RoundEnd, StoreResult, Subject,
+        Timing,
+    },
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+/// Most places that one check reads.
+const READS: usize = 8;
+/// Longest a check may have its suggestions start without being asked.
+const MOST_DAYS: u32 = 90;
+/// Most Tasks of the Goal that a round is told of, the latest ones.
+const KNOWN: usize = 50;
+const OPEN: &str =
+    "duty_kind='patrol' AND status IN ('watching_batch','awaiting_fulfillment','escalated')";
+
+/// As `work_refs_json` keeps it.
+#[derive(Default, Serialize, Deserialize)]
+struct Sources {
+    read: Vec<OutboundGrant>,
+    /// The digest of what was there when a round last dealt with it.
+    #[serde(default)]
+    seen: BTreeMap<String, String>,
+}
+
+fn sources(db: &Connection, check: &str) -> Result<Sources> {
+    let kept: Option<String> = db.query_row(
+        "SELECT work_refs_json FROM work_items WHERE id=?",
+        [check],
+        |r| r.get(0),
+    )?;
+    Ok(match kept {
+        Some(kept) => serde_json::from_str(&kept)?,
+        None => Sources::default(),
+    })
+}
+
+/// Make the new Task `id` a check.
+pub(super) fn create(tx: &Transaction<'_>, id: &str, read: &[OutboundGrant]) -> Result<()> {
+    if read.len() > READS {
+        return Err(StoreError::CannotRun("a check reads from 8 places at most"));
+    }
+    let kept = Sources {
+        read: read.to_vec(),
+        ..Sources::default()
+    };
+    tx.execute(
+        "UPDATE work_items SET work_refs_json=? WHERE id=?",
+        (serde_json::to_string(&kept)?, id),
+    )?;
+    Ok(())
+}
+
+/// Why nobody looks now, if so.
+pub(super) fn hinders(db: &Connection, check: &str) -> Result<Option<&'static str>> {
+    against(
+        db,
+        check,
+        &[
+            ("w.execution_mode<>'wake_bot'", "this Task is no check"),
+            (
+                "w.lifecycle<>'open' OR g.lifecycle IS NOT 'open'",
+                "the check or its Goal has ended",
+            ),
+            (
+                "NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=w.project_id AND p.deleted_at IS NULL)",
+                "the project of the check was removed",
+            ),
+            (
+                "g.estop_at IS NOT NULL OR w.estop_at IS NOT NULL OR (SELECT estop_at FROM space_state WHERE singleton=1) IS NOT NULL",
+                "an emergency stop is in force",
+            ),
+            (bots::PAUSED.0, bots::PAUSED.1),
+            (bots::UNBOUND.0, bots::UNBOUND.1),
+            (
+                "NOT EXISTS(SELECT 1 FROM agents a WHERE a.id=w.owner_agent_id AND a.deleted_at IS NULL AND a.model_config_json<>'{}')",
+                "the check has no Bot that can look; `sei bot set --harness` gives it one",
+            ),
+            (
+                "EXISTS(SELECT 1 FROM budget_ledgers b WHERE b.scope_kind='work_item' AND b.scope_id IN (w.id,g.id) AND b.spent_microusd>=b.limit_microusd)",
+                "the budget of the Goal is used up",
+            ),
+        ],
+    )
+}
+
+/// Somebody looks now. While they still do, they look once more after that.
+pub(super) fn begin(tx: &Transaction<'_>, check: &str, why: &str) -> Result<()> {
+    if let Some(why) = hinders(tx, check)? {
+        return Err(StoreError::CannotRun(why));
+    }
+    let busy = tx.execute(
+        &format!(
+            "UPDATE coordination_duties SET pending_recheck=1 WHERE work_item_id=? AND {OPEN}"
+        ),
+        [check],
+    )?;
+    if busy > 0 {
+        return Ok(());
+    }
+    let duty = format!("dty_{}", ulid::Ulid::generate());
+    tx.execute(
+        &format!("INSERT INTO coordination_duties(id,work_item_id,batch_id,duty_kind,trigger_item_id,trigger_key,lead_agent_id,status,created_at,updated_at)
+         SELECT ?1,id,?1,'patrol',id,'patrol/'||?1,owner_agent_id,'watching_batch',{NOW},{NOW} FROM work_items WHERE id=?2"),
+        (&duty, check),
+    )?;
+    match sources(tx, check)?.read.is_empty() {
+        true => duties::wake(tx, &duty, why),
+        // The daemon reads.
+        false => Ok(()),
+    }
+}
+
+/// A round is over. What came up during it is looked at once, all together.
+pub(super) fn over(tx: &Transaction<'_>, duty: &str) -> Result<()> {
+    let check: Option<String> = tx
+        .query_row(
+            "UPDATE coordination_duties SET pending_recheck=0 WHERE id=? AND duty_kind='patrol' AND pending_recheck=1 RETURNING work_item_id",
+            [duty],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match check.map(|check| begin(tx, &check, "more came up during the last look")) {
+        // Then its next time comes.
+        None | Some(Err(StoreError::CannotRun(_))) => Ok(()),
+        Some(done) => done,
+    }
+}
+
+/// What a check is there for, and who looks.
+struct Check {
+    id: String,
+    goal: String,
+    project: String,
+    lead: String,
+}
+
+fn of(tx: &Connection, id: &str) -> Result<Check> {
+    Ok(tx.query_row(
+        "SELECT id,goal_id,project_id,owner_agent_id FROM work_items WHERE id=? AND execution_mode='wake_bot'",
+        [id],
+        |r| {
+            Ok(Check {
+                id: r.get(0)?,
+                goal: r.get(1)?,
+                project: r.get(2)?,
+                lead: r.get(3)?,
+            })
+        },
+    )?)
+}
+
+/// The check that a Bot's turn is for. If it is for several, `named` says which.
+pub(super) fn of_turn(
+    tx: &Transaction<'_>,
+    lead: &str,
+    turn: &str,
+    named: Option<WorkItemId>,
+) -> Result<Option<(String, String)>> {
+    let mut all: Vec<(String, String)> = tx
+        .prepare_cached(&format!(
+            "SELECT d.id,d.work_item_id FROM coordination_duties d WHERE {} AND d.duty_kind='patrol'",
+            duties::OF_TURN
+        ))?
+        .query_map((lead, turn), |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if let Some(named) = named {
+        let named = named.to_string();
+        all.retain(|(_, check)| *check == named);
+        if all.is_empty() {
+            return Err(StoreError::CannotRun("you were not woken for that check"));
+        }
+    }
+    match all.len() {
+        0 | 1 => Ok(all.pop()),
+        _ => Err(StoreError::CannotRun(
+            "you were woken for several checks; say with `check` which one this is for",
+        )),
+    }
+}
+
+/// Only what names the same thing, in the same version, with the same to be done, is one piece of
+/// work. Anything less may be another one, however alike they sound.
+fn fingerprint(check: &Check, subject: &Subject) -> Result<Option<String>> {
+    let plain = |text: &str| {
+        let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+        words.join(" ")
+    };
+    let all = [&subject.object, &subject.version, &subject.action].map(|text| plain(text));
+    match all.iter().any(String::is_empty) {
+        true => Ok(None),
+        false => Ok(Some(canonical_content_sha256(&json!([
+            "check",
+            check.goal,
+            check.project,
+            all
+        ]))?)),
+    }
+}
+
+pub(super) enum Suggested {
+    New(String),
+    /// It was suggested before, whatever became of it.
+    Known(String),
+}
+
+/// Suggest work for the Goal of the check `of_check`, which found it in the round `duty`.
+pub(super) fn suggest(
+    tx: &Transaction<'_>,
+    (duty, of_check): (&str, &str),
+    turn: Option<&str>,
+    found: &Finding,
+) -> Result<Suggested> {
+    let check = of(tx, of_check)?;
+    graph::open_goal(tx, &check.goal)?;
+    let same = match &found.subject {
+        Some(subject) => fingerprint(&check, subject)?,
+        None => None,
+    };
+    let known: Option<String> = match &same {
+        None => None,
+        Some(same) => tx
+            .query_row(
+                "SELECT id FROM work_items WHERE goal_id=? AND work_fingerprint=? ORDER BY created_at DESC,id DESC LIMIT 1",
+                (&check.goal, same),
+                |r| r.get(0),
+            )
+            .optional()?,
+    };
+    let suggested = match known {
+        Some(known) => Suggested::Known(known),
+        None => {
+            graph::has_place(tx, &check.goal, true)?;
+            let id: WorkItemId = new_id("wrk_");
+            // A Bot's own turn has only what its user and Sei told it.
+            let origin = turn.map_or("unknown", |_| "owner");
+            tx.execute(
+                &format!("INSERT INTO work_items(id,kind,origin_role,owner_agent_id,goal_id,project_id,title,objective_md,done_when_md,plan_status,proposed_in,work_fingerprint,created_at,updated_at)
+                 VALUES(?,'task',?,?,?,?,?,?,?,'draft',?,?,{NOW},{NOW})"),
+                (id.to_string(), origin, &check.lead, &check.goal, &check.project, &found.title,
+                 &found.objective, &found.done_when, turn, same),
+            )?;
+            Suggested::New(id.to_string())
+        }
+    };
+    let (Suggested::New(id) | Suggested::Known(id)) = &suggested;
+    tx.execute(
+        "UPDATE coordination_duties SET members_json=json_insert(coalesce(members_json,'[]'),'$[#]',?1)
+         WHERE id=?2 AND NOT EXISTS(SELECT 1 FROM json_each(members_json) WHERE value=?1)",
+        (id, duty),
+    )?;
+    Ok(suggested)
+}
+
+/// Whether the user lets what this check suggests start without being asked, as it is now.
+fn allowed(db: &Connection, check: &Check) -> Result<Option<String>> {
+    let Some(choice) = bots::choice(db, &check.lead)? else {
+        return Ok(None);
+    };
+    Ok(db
+        .query_row(
+            &format!(
+                "SELECT expires_at FROM standing_grants WHERE scope=? AND bot_id=? AND project_id=? AND model=?
+                   AND grant_kind='auto_dispatch' AND revoked_at IS NULL AND suspended_at IS NULL AND expires_at>{NOW}
+                 ORDER BY rowid DESC LIMIT 1"
+            ),
+            (&check.id, &check.lead, &check.project, bots::runs_on(&choice)),
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Approve the new suggestion `id` if that was allowed before it was made. An older one, or one
+/// that the user said no to, is never asked about here.
+pub(super) fn approve_new(tx: &Transaction<'_>, check: &str, id: &str) -> Result<bool> {
+    if allowed(tx, &of(tx, check)?)?.is_none() {
+        return Ok(false);
+    }
+    match graph::approve(tx, id) {
+        Ok(()) => Ok(true),
+        // It waits for the user, as any other does.
+        Err(StoreError::CannotRun(_) | StoreError::Seals(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn allow(tx: &Transaction<'_>, id: &str, days: Option<u32>) -> Result<()> {
+    let refused = against(
+        tx,
+        id,
+        &[("w.execution_mode<>'wake_bot'", "this Task is no check")],
+    )?;
+    if let Some(why) = refused {
+        return Err(StoreError::CannotRun(why));
+    }
+    revoke(tx, id, "replaced")?;
+    let Some(days) = days else { return Ok(()) };
+    if let Some(why) = hinders(tx, id)? {
+        return Err(StoreError::CannotRun(why));
+    }
+    estop::refuse_new(tx, None)?;
+    if days == 0 || days > MOST_DAYS {
+        return Err(StoreError::CannotRun("it holds for 1 to 90 days"));
+    }
+    let check = of(tx, id)?;
+    let choice = bots::choice(tx, &check.lead)?.ok_or(StoreError::Conflict)?;
+    tx.execute(
+        &format!("INSERT INTO standing_grants(id,bot_id,project_id,scope,model,grant_kind,policy_json,granted_by_member,expires_at,created_at)
+         VALUES(?,?,?,?,?,'auto_dispatch','{{}}',?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||?||' days'),{NOW})"),
+        (format!("grt_{}", ulid::Ulid::generate()), &check.lead, &check.project, id,
+         bots::runs_on(&choice), handoff::LOCAL_OWNER, days),
+    )?;
+    Ok(())
+}
+
+fn revoke(tx: &Transaction<'_>, check: &str, why: &str) -> Result<()> {
+    tx.execute(
+        &format!("UPDATE standing_grants SET revoked_at={NOW},revoked_reason=? WHERE scope=? AND revoked_at IS NULL"),
+        (why, check),
+    )?;
+    Ok(())
+}
+
+/// Whether a crontab only moved to another time of the same days, as often as before.
+fn only_moved(from: &Timing, to: &Timing) -> bool {
+    let (Timing::Cron { expr: a, zone: x }, Timing::Cron { expr: b, zone: y }) = (from, to) else {
+        return from == to;
+    };
+    let (a, b): (Vec<_>, Vec<_>) = (
+        a.split_whitespace().collect(),
+        b.split_whitespace().collect(),
+    );
+    let once = |field: &str| field.bytes().all(|c| c.is_ascii_digit());
+    x == y
+        && a.len() == 5
+        && b.len() == 5
+        && a[2..] == b[2..]
+        && (0..2).all(|i| a[i] == b[i] || (once(a[i]) && once(b[i])))
+}
+
+/// The times of a check were changed. What it may do by itself was allowed for how it was.
+pub(super) fn rescheduled(
+    tx: &Transaction<'_>,
+    check: &str,
+    from: Option<&Timing>,
+    to: Option<&Timing>,
+) -> Result<()> {
+    match (from, to) {
+        (Some(from), Some(to)) if only_moved(from, to) => Ok(()),
+        _ => revoke(tx, check, "the check was changed"),
+    }
+}
+
+/// Nobody begins to look any more in the checks `which`. A turn that already does ends as it does.
+fn stop(tx: &Transaction<'_>, which: &str, id: &str) -> Result<()> {
+    tx.execute(
+        &format!("UPDATE coordination_duties SET pending_recheck=0 WHERE {OPEN} AND work_item_id IN (SELECT id FROM work_items WHERE {which})"),
+        [id],
+    )?;
+    tx.execute(
+        &format!("UPDATE coordination_duties SET status='cancelled',updated_at={NOW} WHERE {OPEN}
+         AND NOT (status='awaiting_fulfillment' AND admitted_ref IS NOT NULL) AND work_item_id IN (SELECT id FROM work_items WHERE {which})"),
+        [id],
+    )?;
+    tx.execute(
+        &format!("UPDATE work_items SET lifecycle='archived',trigger_kind='none',next_run_at=NULL,event_match_key=NULL,updated_at={NOW}
+         WHERE execution_mode='wake_bot' AND lifecycle='open' AND {which}"),
+        [id],
+    )?;
+    Ok(())
+}
+
+/// Give up a check. Returns whether it was one.
+pub(super) fn cancel(tx: &Transaction<'_>, id: &str) -> Result<bool> {
+    let is = tx
+        .prepare("SELECT 1 FROM work_items WHERE id=? AND execution_mode='wake_bot' AND lifecycle='open'")?
+        .exists([id])?;
+    if is {
+        revoke(tx, id, "the check was cancelled")?;
+        stop(tx, "id=?", id)?;
+    }
+    Ok(is)
+}
+
+/// Nothing new is begun for the Goal: no check, no suggestion, no next time. What was approved is
+/// still carried out.
+pub(super) fn end(tx: &Transaction<'_>, goal: &str) -> Result<()> {
+    graph::open_goal(tx, goal)?;
+    tx.execute(
+        &format!("UPDATE work_items SET lifecycle='completing',updated_at={NOW} WHERE id=?"),
+        [goal],
+    )?;
+    let checks: Vec<String> = ids(tx, "goal_id=? AND execution_mode='wake_bot'", goal)?;
+    for check in checks {
+        revoke(tx, &check, "the Goal was ended")?;
+    }
+    stop(tx, "goal_id=?", goal)?;
+    let scheduled = "goal_id=? AND trigger_kind<>'none' AND lifecycle='open'";
+    // What was set stays on record, and by it the Task is known as one that gets no other run.
+    for task in ids(tx, scheduled, goal)? {
+        tx.execute(
+            &format!("UPDATE work_items SET trigger_kind='none',next_run_at=NULL,updated_at={NOW},
+               event_match_key=CASE WHEN event_match_key LIKE 'con_%' THEN NULL ELSE event_match_key END WHERE id=?"),
+            [&task],
+        )?;
+        graph::settle(tx, &task)?;
+    }
+    Ok(())
+}
+
+fn ids(tx: &Transaction<'_>, which: &str, id: &str) -> Result<Vec<String>> {
+    let mut query = tx.prepare(&format!(
+        "SELECT id FROM work_items WHERE {which} ORDER BY id"
+    ))?;
+    let ids = query.query_map([id], |r| r.get(0))?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The rounds in which something has to be read.
+fn rounds(db: &Connection) -> Result<Vec<Round>> {
+    let duties: Vec<(String, String)> = db
+        .prepare_cached("SELECT id,work_item_id FROM coordination_duties WHERE duty_kind='patrol' AND status='watching_batch' ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut all = Vec::new();
+    for (duty_id, id) in duties {
+        let check = of(db, &id)?;
+        let kept = sources(db, &id)?;
+        let (title, objective): (String, Option<String>) = db.query_row(
+            "SELECT title,objective_md FROM work_items WHERE id=?",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let known = db
+            .prepare_cached(
+                "SELECT id,title,CASE WHEN plan_status='ready' THEN lifecycle ELSE plan_status END FROM work_items
+                 WHERE goal_id=? AND execution_mode<>'wake_bot' AND parent_id IS NULL ORDER BY created_at DESC,id DESC LIMIT ?",
+            )?
+            .query_map((&check.goal, KNOWN as i64), |r| {
+                Ok([r.get(0)?, r.get(1)?, r.get(2)?])
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let parse = || StoreError::Reconcile;
+        all.push(Round {
+            duty_id,
+            check_id: id.parse().map_err(|_| parse())?,
+            project_id: check.project.parse().map_err(|_| parse())?,
+            lead: check.lead.parse().map_err(|_| parse())?,
+            title,
+            objective,
+            read: kept.read,
+            seen: kept.seen,
+            known,
+            full: match graph::has_place(db, &check.goal, true) {
+                Ok(()) => false,
+                Err(StoreError::CannotRun(_)) => true,
+                Err(e) => return Err(e),
+            },
+        });
+    }
+    Ok(all)
+}
+
+/// How a round ended whose `duty` the daemon had. Returns what may start now.
+fn round_over(
+    tx: &Transaction<'_>,
+    duty: &str,
+    seen: BTreeMap<String, String>,
+    end: &RoundEnd,
+) -> Result<Vec<WorkItemId>> {
+    let check: Option<String> = tx
+        .query_row(
+            "SELECT work_item_id FROM coordination_duties WHERE id=? AND duty_kind='patrol' AND status='watching_batch'",
+            [duty],
+            |r| r.get(0),
+        )
+        .optional()?;
+    // It was given up meanwhile.
+    let Some(check) = check else {
+        return Ok(Vec::new());
+    };
+    let (mut start, mut left_out, mut failed) = (Vec::new(), 0, None);
+    // All of it is looked at once more: the user may have changed their mind since.
+    match (hinders(tx, &check)?, end) {
+        (Some(why), _) => failed = Some(why.to_owned()),
+        (None, RoundEnd::Failed(why)) => failed = Some(why.clone()),
+        (None, RoundEnd::Full) => left_out = 1,
+        (None, RoundEnd::Found(found)) => {
+            for finding in found {
+                match suggest(tx, (duty, &check), None, finding) {
+                    Ok(Suggested::New(id)) => {
+                        if approve_new(tx, &check, &id)? {
+                            start.push(id.parse().map_err(|_| StoreError::Reconcile)?);
+                        }
+                    }
+                    Ok(Suggested::Known(_)) => {}
+                    Err(StoreError::CannotRun(_)) => left_out += 1,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    if failed.is_none() && left_out == 0 {
+        // Else the next round looks at the same again.
+        let mut kept = sources(tx, &check)?;
+        kept.seen = seen;
+        tx.execute(
+            "UPDATE work_items SET work_refs_json=? WHERE id=?",
+            (serde_json::to_string(&kept)?, &check),
+        )?;
+    }
+    tx.execute(
+        &format!("UPDATE coordination_duties SET status='fulfilled',fulfillment_kind='summary',fulfillment_ref=?,updated_at={NOW} WHERE id=?"),
+        (json!({ "left_out": left_out, "failed": failed }).to_string(), duty),
+    )?;
+    over(tx, duty)?;
+    Ok(start)
+}
+
+pub(super) fn view(db: &Connection, id: &str) -> Result<CheckView> {
+    type Row = (String, Option<String>, Option<String>, String, bool);
+    let last: Option<Row> = db
+        .prepare_cached(
+            "SELECT status,members_json,fulfillment_ref,updated_at,pending_recheck FROM coordination_duties
+             WHERE work_item_id=? AND duty_kind='patrol' ORDER BY created_at DESC,id DESC LIMIT 1",
+        )?
+        .query_row([id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .optional()?;
+    let last = last.map(|(status, tasks, how, at, again)| {
+        let tasks = tasks.and_then(|t| serde_json::from_str(&t).ok());
+        let how: serde_json::Value =
+            (how.and_then(|how| serde_json::from_str(&how).ok())).unwrap_or_default();
+        LastRound {
+            state: match status.as_str() {
+                "fulfilled" if how["failed"].is_string() => "failed",
+                "fulfilled" => "done",
+                "escalated" => "unknown",
+                "cancelled" => "given up",
+                _ => "looking",
+            }
+            .into(),
+            at,
+            tasks: tasks.unwrap_or_default(),
+            left_out: how["left_out"].as_u64().unwrap_or_default() as u32,
+            failed: how["failed"].as_str().map(str::to_owned),
+            again,
+        }
+    });
+    let led: bool = db.query_row(
+        "SELECT owner_agent_id IS NOT NULL FROM work_items WHERE id=?",
+        [id],
+        |r| r.get(0),
+    )?;
+    Ok(CheckView {
+        read: sources(db, id)?.read,
+        last,
+        starts_until: if led {
+            allowed(db, &of(db, id)?)?
+        } else {
+            None
+        },
+    })
+}
+
+/// How often checks came upon the work that `task` is for.
+pub(super) fn noticed(db: &Connection, task: &str) -> Result<Option<Noticed>> {
+    let (times, last): (u32, Option<String>) = db
+        .prepare_cached(
+            "SELECT count(*),max(d.updated_at) FROM work_items w JOIN work_items c ON c.goal_id=w.goal_id AND c.execution_mode='wake_bot'
+             JOIN coordination_duties d ON d.work_item_id=c.id AND d.duty_kind='patrol'
+             WHERE w.id=? AND EXISTS(SELECT 1 FROM json_each(d.members_json) m WHERE m.value=w.id)",
+        )?
+        .query_row([task], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(last.map(|last| Noticed { times, last }))
+}
+
+impl CheckStore for StorePool {
+    async fn rounds(&self) -> StoreResult<Vec<Round>> {
+        self.reading(rounds).await
+    }
+
+    async fn round_over(
+        &self,
+        duty: &str,
+        seen: BTreeMap<String, String>,
+        end: RoundEnd,
+    ) -> StoreResult<Vec<WorkItemId>> {
+        let duty = duty.to_owned();
+        self.queued(move |tx| round_over(tx, &duty, seen, &end))
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_another_time_of_the_same_days_leaves_a_permission_in_force() {
+        let cron = |expr: &str, zone: &str| Timing::Cron {
+            expr: expr.into(),
+            zone: zone.into(),
+        };
+        let daily = cron("0 9 * * 1-5", "Europe/Paris");
+        for (to, kept) in [
+            (cron("30 10 * * 1-5", "Europe/Paris"), true),
+            (cron("0 9 * * 1-5", "Asia/Tokyo"), false),
+            (cron("0 9 * * *", "Europe/Paris"), false),
+            (cron("0 9,17 * * 1-5", "Europe/Paris"), false),
+            (cron("* 9 * * 1-5", "Europe/Paris"), false),
+            (Timing::Every { seconds: 86400 }, false),
+        ] {
+            assert_eq!(only_moved(&daily, &to), kept, "{to:?}");
+        }
+        assert!(!only_moved(
+            &Timing::Every { seconds: 3600 },
+            &Timing::Every { seconds: 7200 }
+        ));
+    }
+}

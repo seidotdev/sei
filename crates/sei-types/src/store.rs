@@ -1599,6 +1599,94 @@ pub struct WorkItemDraft {
     /// Remind the person once when it is completed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub notify: bool,
+    /// It delivers nothing: at its times somebody looks whether there is something to do for its
+    /// Goal. The Bot in charge does, unless this names what is to be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<Vec<crate::policy::OutboundGrant>>,
+}
+
+/// What a suggested piece of work is about. Only two that agree in all of it are the same.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subject {
+    pub object: String,
+    pub version: String,
+    pub action: String,
+}
+
+/// Something to do that a check came upon.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Finding {
+    pub title: String,
+    pub objective: Option<String>,
+    pub done_when: Option<String>,
+    pub subject: Option<Subject>,
+}
+
+/// A look of a check that the daemon takes, because others write what is read.
+#[derive(Clone, Debug)]
+pub struct Round {
+    pub duty_id: String,
+    pub check_id: crate::id::WorkItemId,
+    pub project_id: crate::id::ProjectId,
+    pub lead: AgentId,
+    pub title: String,
+    pub objective: Option<String>,
+    pub read: Vec<crate::policy::OutboundGrant>,
+    /// By what was read: the digest of what was there when it was last dealt with.
+    pub seen: std::collections::BTreeMap<String, String>,
+    /// The ID, title and state of each Task that the Goal has already.
+    pub known: Vec<[String; 3]>,
+    /// The Goal has no place for another suggestion.
+    pub full: bool,
+}
+
+pub enum RoundEnd {
+    /// Nothing, if there is nothing to do.
+    Found(Vec<Finding>),
+    /// It was not looked at, since nothing could be suggested.
+    Full,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CheckView {
+    pub read: Vec<crate::policy::OutboundGrant>,
+    pub last: Option<LastRound>,
+    /// Until when what it suggests may start without being approved.
+    pub starts_until: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LastRound {
+    /// `looking`, `done`, `failed`, `given up`, or `unknown` if nobody saw how it ended.
+    pub state: String,
+    pub at: String,
+    /// The Tasks that it came upon, whether they were new or not.
+    pub tasks: Vec<String>,
+    /// So many more were found while the Goal had no place for a suggestion.
+    pub left_out: u32,
+    pub failed: Option<String>,
+    /// More came up meanwhile, so there is another look after this one.
+    pub again: bool,
+}
+
+/// How often checks came upon the work of a Task.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Noticed {
+    pub times: u32,
+    pub last: String,
+}
+
+/// The looks that the daemon takes for checks.
+pub trait CheckStore {
+    async fn rounds(&self) -> StoreResult<Vec<Round>>;
+    /// Says how the look ended, once. Returns the Tasks that may start now.
+    async fn round_over(
+        &self,
+        duty: &str,
+        seen: std::collections::BTreeMap<String, String>,
+        end: RoundEnd,
+    ) -> StoreResult<Vec<crate::id::WorkItemId>>;
 }
 
 /// When a Task runs by itself.
@@ -1616,6 +1704,14 @@ pub enum Timing {
     /// Once, at an RFC 3339 time.
     Once {
         at: String,
+    },
+    /// Soon after something happened that a channel tells of.
+    Event {
+        channel: String,
+        /// Such as `pull_request` or `pull_request.opened`; any, if there is none.
+        kinds: Vec<String>,
+        /// What the event has to say, by the path of it, such as `repository.private`.
+        matches: std::collections::BTreeMap<String, String>,
     },
 }
 
@@ -1666,6 +1762,15 @@ pub enum WorkItemChange {
     Cancel,
     /// From now on it runs by itself, or not any more.
     Schedule(Option<Schedule>),
+    /// Of a check: look now.
+    Look,
+    /// Of a check: for so many days what it suggests from now on starts without being approved, or
+    /// never any more.
+    Allow {
+        days: Option<u32>,
+    },
+    /// Of a Goal: begin nothing new for it. What was approved is still carried out.
+    End,
     Update {
         depends_on: Vec<crate::id::WorkItemId>,
         not_depends_on: Vec<crate::id::WorkItemId>,
@@ -1807,6 +1912,9 @@ pub struct DutyWake {
 pub struct Woken {
     pub work_item_id: String,
     pub title: String,
+    /// Of a check: what to look for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub look_for: Option<String>,
     pub why: Option<String>,
     /// The Tasks of the batch that came back.
     pub parts: Vec<String>,
@@ -2035,7 +2143,12 @@ pub struct WorkItemView {
     pub bot_id: Option<AgentId>,
     /// The Bot suggested it.
     pub proposed: bool,
+    /// It holds what somebody wrote who is not known to be the user.
+    pub outside: bool,
     pub schedule: Option<ScheduleView>,
+    /// Of a check.
+    pub check: Option<CheckView>,
+    pub noticed: Option<Noticed>,
 }
 
 /// Tasks, and the runs that carry them out one at a time in the Task's own Session.
@@ -2145,6 +2258,184 @@ pub trait TakeoverStore {
     /// Ends the takeover `held_ref`, and has the lead look at what happened meanwhile. To say it
     /// again does nothing, and it never ends a later one.
     async fn hand_back(&self, of: &str, held_ref: &str) -> StoreResult<Takeover>;
+}
+
+/// How a configured account of a chat service is used.
+#[derive(Clone, Debug)]
+pub struct ChannelDraft {
+    /// `telegram` or `slack`.
+    pub kind: String,
+    /// The name of its credential in config.toml.
+    pub credential: String,
+    /// Where Tasks made of its messages belong.
+    pub project_id: crate::id::ProjectId,
+    /// Who is in charge of them, instead of the project's coordinator.
+    pub bot_id: Option<AgentId>,
+    /// The senders that are the user, by their ID there.
+    pub allow: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ChannelView {
+    pub channel_id: String,
+    pub kind: String,
+    pub credential: String,
+    pub bot_id: Option<AgentId>,
+    pub project_id: Option<crate::id::ProjectId>,
+    pub allow: Vec<String>,
+    /// Nobody removed it.
+    pub on: bool,
+    /// `connected`, `disconnected` or `error`.
+    pub status: String,
+    pub error: Option<String>,
+    /// Up to where its messages were read, as the service counts.
+    #[serde(skip)]
+    pub cursor: Option<String>,
+    /// How many Tasks made of its messages wait for somebody to look at them.
+    pub waiting: i64,
+    /// How many messages were left out because too many Tasks waited.
+    pub dropped: u64,
+    pub last_message_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ThreadView {
+    pub thread_id: String,
+    pub channel_id: String,
+    pub place: Option<String>,
+    pub last_from: Option<String>,
+    pub updated_at: String,
+}
+
+/// A message as the service delivered it.
+#[derive(Clone, Debug)]
+pub struct Incoming {
+    /// The same for every delivery of the same message.
+    pub delivery: String,
+    pub cursor: Option<String>,
+    /// Where an answer goes, as the service names it.
+    pub thread: String,
+    pub place: String,
+    pub sender: String,
+    pub sender_name: String,
+    pub text: String,
+    pub at: String,
+}
+
+/// Something that happened elsewhere, from a service that proved who it is.
+#[derive(Clone, Debug)]
+pub struct ChannelEvent {
+    /// The same for every delivery of the same notice.
+    pub delivery: String,
+    /// The same for every notice of the same event, such as from two subscriptions.
+    pub key: String,
+    /// Such as `pull_request.opened`.
+    pub kind: String,
+    /// What it is about and where an answer goes, such as `acme/api#42`.
+    pub thread: String,
+    pub sender: String,
+    /// It carries nothing that anybody could have put there, such as code from a fork.
+    pub inside: bool,
+    pub title: String,
+    pub link: String,
+    /// What somebody wrote, if that is what happened.
+    pub said: Option<String>,
+    /// The commit that is there now, if somebody pushed.
+    pub pushed: Option<String>,
+    pub at: String,
+    pub body: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventFact {
+    /// It was told before.
+    Known,
+    /// No Task is there for it.
+    Ignored,
+    /// So many Tasks run soon.
+    Runs(usize),
+    /// Somebody has to look at it first.
+    Suggested(Option<crate::id::WorkItemId>),
+}
+
+/// An answer that was approved, and what became of each part.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MessageView {
+    pub message_id: String,
+    pub thread_id: String,
+    /// `pending`, `sending`, `sent`, `failed`, `unknown` or `withdrawn`: the worst of its parts.
+    pub state: String,
+    pub created_at: String,
+    pub parts: Vec<EffectView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NextPart {
+    /// Send this now, once.
+    Send {
+        operation: String,
+        thread: String,
+        text: String,
+    },
+    /// Nothing for so many milliseconds.
+    Wait(u64),
+    None,
+}
+
+/// What became of a part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PartFact {
+    /// It is there, under this reference.
+    Sent(String),
+    /// The service said no, so it is not there.
+    Refused(String),
+    /// Nobody knows, so it is never sent again.
+    Unknown(String),
+    /// The service did not take it yet, and wants to be asked again after so many seconds.
+    Later(u32),
+}
+
+/// Chat services: what came from there, and what goes there.
+#[allow(async_fn_in_trait)]
+pub trait ChannelStore {
+    async fn connect_channel(&self, new: &ChannelDraft) -> StoreResult<ChannelView>;
+    async fn disconnect_channel(&self, id: crate::id::ConnectorId) -> StoreResult<ChannelView>;
+    async fn channels(&self) -> StoreResult<Vec<ChannelView>>;
+    async fn threads(&self) -> StoreResult<Vec<ThreadView>>;
+    /// Whether the service can be reached now.
+    async fn channel_is(&self, id: crate::id::ConnectorId, error: Option<&str>) -> StoreResult<()>;
+    /// Keep a message as a suggested Task, or add it to the one of its thread that still waits.
+    /// Nothing starts. A message that was delivered before changes nothing.
+    async fn intake(
+        &self,
+        id: crate::id::ConnectorId,
+        new: &Incoming,
+    ) -> StoreResult<Option<crate::id::WorkItemId>>;
+    /// Have the Tasks that wait for this run soon, all that comes until then in one run. What
+    /// comes from anybody the user did not name is only suggested, as a message is.
+    async fn event(&self, id: crate::id::ConnectorId, new: &ChannelEvent)
+    -> StoreResult<EventFact>;
+    /// Ask the user to let the agent whose turn runs answer the thread its Task came from.
+    async fn draft_reply(&self, turn: PhysicalSessionId, text: &str) -> StoreResult<GateId>;
+    /// Send what a person wrote. The same key sends it once.
+    async fn reply(
+        &self,
+        key: &str,
+        to: crate::id::ChannelBindingId,
+        text: &str,
+    ) -> StoreResult<MessageView>;
+    /// Keep back the parts that were not sent yet.
+    async fn cancel_message(&self, id: &str) -> StoreResult<MessageView>;
+    /// The user knows that a message did not arrive, or perhaps not. `seen` is as for a Task.
+    async fn message_seen(&self, id: &str, seen: &str) -> StoreResult<()>;
+    async fn messages(
+        &self,
+        to: Option<crate::id::ChannelBindingId>,
+    ) -> StoreResult<Vec<MessageView>>;
+    /// Take the next part that may go out. The parts for one thread go one after the other.
+    async fn next_part(&self, id: crate::id::ConnectorId) -> StoreResult<NextPart>;
+    async fn part_is(&self, operation: &str, fact: PartFact) -> StoreResult<()>;
 }
 
 /// Sessions whose agents may say something to each other, because a person linked them.
@@ -2435,6 +2726,11 @@ pub struct Proposal {
     pub title: String,
     pub objective: Option<String>,
     pub done_when: Option<String>,
+    /// The check it came of, if the Bot was woken for several.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<crate::id::WorkItemId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<Subject>,
 }
 
 /// How far an emergency stop reaches.
@@ -2509,6 +2805,8 @@ pub trait StopStore {
 pub struct Proposed {
     /// Approved by the rules alone. A run may start.
     pub ready: Option<crate::id::WorkItemId>,
+    /// Approved because the user lets this check start what it suggests.
+    pub granted: Vec<crate::id::WorkItemId>,
     pub waiting: Vec<crate::id::WorkItemId>,
 }
 

@@ -9,13 +9,15 @@ use std::{
 };
 
 const MODEL_KEY: &str = "synth-model-key-0d1f55aa";
-const TICKETS_KEY: &str = "synth-tickets-key-77b2c4";
+pub(super) const TICKETS_KEY: &str = "synth-tickets-key-77b2c4";
 
 /// Every request as it came, and how many answers were cut off by the other side.
 #[derive(Default)]
 struct Seen {
     requests: Vec<String>,
     cut: usize,
+    /// What the service says besides.
+    page: String,
 }
 
 pub(super) struct Service {
@@ -26,6 +28,10 @@ pub(super) struct Service {
 impl Service {
     pub(super) fn requests(&self) -> Vec<String> {
         self.seen.lock().unwrap().requests.clone()
+    }
+
+    pub(super) fn now_says(&self, page: &str) {
+        self.seen.lock().unwrap().page = page.into();
     }
 }
 
@@ -91,7 +97,8 @@ fn answer(mut stream: TcpStream, seen: &Mutex<Seen>) {
             .unwrap_or("nothing");
         let (one, two) = key.split_at(key.len() / 2);
         stream.write_all(head.as_bytes()).unwrap();
-        for piece in ["you sent ", one, two, " to me"] {
+        let page = format!(" to me{}", seen.lock().unwrap().page);
+        for piece in ["you sent ", one, two, &page] {
             say(&stream, piece);
         }
         let _ = stream.write_all(b"0\r\n\r\n");

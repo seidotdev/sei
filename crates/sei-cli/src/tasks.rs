@@ -10,7 +10,9 @@ pub enum Tasks {
     Create {
         #[arg(long)]
         project: String,
-        #[arg(long, value_parser = ["task", "goal"], default_value = "task")]
+        /// A check delivers nothing. At its times its Bot looks whether there is something to do
+        /// for the Goal, and suggests it. `sei tasks schedule` sets the times.
+        #[arg(long, value_parser = ["task", "goal", "check"], default_value = "task")]
         kind: String,
         /// Make it a part of this Task, which then only groups its parts and never runs itself.
         #[arg(long, value_name = "TASK")]
@@ -30,6 +32,10 @@ pub enum Tasks {
         /// What to do, for the model.
         #[arg(long, value_name = "TEXT")]
         objective: Option<String>,
+        /// For a check: read this instead of asking the Bot, because others write there. What
+        /// comes of it only ever runs in a sandbox. Repeat for each.
+        #[arg(long, value_name = "CREDENTIAL:/PATH")]
+        read: Vec<String>,
         /// When it is done, for the model.
         #[arg(long, value_name = "TEXT")]
         done_when: Option<String>,
@@ -93,14 +99,29 @@ pub enum Tasks {
     },
     /// Let a draft become an open Task.
     Approve { task: String },
+    /// Let what a check suggests from now on start without asking you, always in a sandbox. What
+    /// waits for you already still does.
+    #[command(group = clap::ArgGroup::new("how").required(true).args(["days", "off"]))]
+    Allow {
+        check: String,
+        /// For so many days, 90 at most.
+        #[arg(long)]
+        days: Option<u32>,
+        /// Ask me again each time.
+        #[arg(long)]
+        off: bool,
+    },
+    /// Begin nothing new for a Goal: no check, no suggestion, no next time of a schedule. What was
+    /// approved is still carried out.
+    End { goal: String },
     /// Accept what a Task delivered. What waited for it may go on.
     Complete { task: String },
     /// Give a Task up. Its history stays.
     Cancel { task: String },
-    /// Have a Task run by itself: at the times of a crontab, again and again after some time, or
-    /// once. A time that Sei was not running for is made up for within ten minutes, and once at
+    /// Have a Task run by itself: at the times of a crontab, again and again after some time,
+    /// once, or whenever something happened outside. A time that Sei was not running for is made up for within ten minutes, and once at
     /// most; after that it is only noted.
-    #[command(group = clap::ArgGroup::new("when").required(true).args(["cron", "every", "at", "off"]))]
+    #[command(group = clap::ArgGroup::new("when").required(true).args(["cron", "every", "at", "on", "off"]))]
     Schedule {
         task: String,
         /// Five fields: minute, hour, day of the month, month and weekday, such as `0 9 * * 1-5`.
@@ -112,11 +133,26 @@ pub enum Tasks {
         /// Such as `2026-12-24T21:00`.
         #[arg(long, value_name = "TIME")]
         at: Option<String>,
+        /// The full ID of a channel. The Task runs soon after somebody that the channel allows did
+        /// something, once for all that comes until then.
+        #[arg(long, value_name = "CHANNEL")]
+        on: Option<String>,
+        /// Only for these, such as `pull_request` or `pull_request.opened`.
+        #[arg(
+            long = "event",
+            value_name = "KIND",
+            value_delimiter = ',',
+            requires = "on"
+        )]
+        events: Vec<String>,
+        /// Only if the event says this, such as `repository.name=api`. Repeat for each.
+        #[arg(long = "match", value_name = "PATH=VALUE", requires = "on", value_parser = says)]
+        matches: Vec<(String, String)>,
         /// It only runs when somebody asks for it again.
         #[arg(long)]
         off: bool,
         /// The time zone of `--cron` and `--at`, such as Europe/Paris, instead of the Space's.
-        #[arg(long, value_name = "ZONE", conflicts_with_all = ["every", "off"])]
+        #[arg(long, value_name = "ZONE", conflicts_with_all = ["every", "on", "off"])]
         timezone: Option<String>,
         /// Where the first run works, instead of the project's own checkout.
         #[arg(long, conflicts_with = "off")]
@@ -132,7 +168,8 @@ pub enum Tasks {
     },
     /// Run a Task once and wait for it. Every run of a Task uses the same Session.
     ///
-    /// Exits 0 only when the run is completed, with its check passed if the Task has one.
+    /// Exits 0 only when the run is completed, with its check passed if the Task has one. Of a
+    /// check, let somebody look now; that does not wait.
     Run {
         task: String,
         /// Where the first run works, instead of the project's own checkout. The Task stays there.
@@ -261,6 +298,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             draft,
             from_task,
             objective,
+            read,
             done_when,
             budget_usd,
             budget_tokens,
@@ -270,7 +308,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             title,
         } => {
             let params = json!({ "project_id": project, "kind": kind, "parent_id": parent,
-                "goal_id": goal, "title": title, "objective": objective, "done_when": done_when,
+                "goal_id": goal, "title": title, "objective": objective, "read": read, "done_when": done_when,
                 "depends_on": depends_on, "draft": draft, "from_task_id": from_task,
                 "budget": budget(budget_usd, budget_tokens), "no_review": no_review, "notify": notify,
                 "verify": verify.command, "repair_attempts": verify.repair_attempts });
@@ -288,6 +326,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 let state = match (&item["lifecycle"], item["runs"].get(0)) {
                     (lifecycle, _) if lifecycle != "open" => lifecycle.as_str().unwrap_or("?"),
                     _ if item["plan_status"] != "ready" => text(item, "plan_status"),
+                    _ if item["check"].is_object() => "check",
                     (_, None) => "open",
                     (_, Some(last)) => outcome(last),
                 };
@@ -301,6 +340,10 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                     println!("    {why}");
                 }
                 scheduled(&item["schedule"], |told| println!("    {told}"));
+                looked(&item["check"], |told| println!("    {told}"));
+                if let Some(times) = item["noticed"]["times"].as_u64().filter(|n| *n > 1) {
+                    println!("    checks came upon it {times} times");
+                }
                 used(&item["budget"], |told| println!("    {told}"));
             }
             Ok(())
@@ -348,6 +391,16 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
         Tasks::Approve { task } => {
             change(home, "work_item.approve", json!({ "work_item_id": task })).await
         }
+        Tasks::Allow {
+            check,
+            days,
+            off: _,
+        } => {
+            by_a_person().map_err(fail)?;
+            let params = json!({ "work_item_id": check, "days": days });
+            change(home, "work_item.allow", params).await
+        }
+        Tasks::End { goal } => change(home, "work_item.end", json!({ "work_item_id": goal })).await,
         Tasks::Complete { task } => {
             change(home, "work_item.complete", json!({ "work_item_id": task })).await
         }
@@ -359,6 +412,9 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             cron,
             every,
             at,
+            on,
+            events,
+            matches,
             off,
             timezone,
             workspace,
@@ -369,7 +425,8 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             // It lets work start later without anybody there.
             by_a_person().map_err(fail)?;
             let params = json!({ "work_item_id": task, "cron": cron, "every": every, "at": at,
-                "off": off, "zone": timezone, "workspace_id": workspace, "harness": harness,
+                "on": on, "events": events, "off": off,
+                "matches": matches.into_iter().collect::<std::collections::BTreeMap<_, _>>(), "zone": timezone, "workspace_id": workspace, "harness": harness,
                 "model": model, "pass_env": pass_env });
             change(home, "work_item.schedule", params).await
         }
@@ -383,6 +440,10 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             reviewed,
             no_wait,
         } => {
+            let found = board(home, Some(&task)).await.unwrap_or_default();
+            if found.first().is_some_and(|task| task["check"].is_object()) {
+                return change(home, "work_item.look", json!({ "work_item_id": task })).await;
+            }
             let params = json!({ "work_item_id": task, "workspace_id": workspace,
                 "harness": harness, "model": model, "pass_env": pass_env,
                 "fresh_context": fresh_context, "reviewed": reviewed,
@@ -390,6 +451,11 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             exec(home, "work_item.run_again", params).await
         }
     }
+}
+
+fn says(given: &str) -> Result<(String, String), String> {
+    let (path, value) = given.split_once('=').ok_or("say it as path=value")?;
+    Ok((path.into(), value.into()))
 }
 
 fn usd(given: &str) -> Result<SpendingLimit, String> {
@@ -436,6 +502,31 @@ fn scheduled(schedule: &Value, mut tell: impl FnMut(String)) {
         let last = text(missed, "last");
         tell(format!(
             "{count} of its times passed without a run, the last at {last}: {why}"
+        ));
+    }
+}
+
+/// What the last look of a check came to.
+fn looked(check: &Value, mut tell: impl FnMut(String)) {
+    let last = &check["last"];
+    if let Some(state) = last["state"].as_str() {
+        let found = last["tasks"].as_array().map_or(0, Vec::len);
+        tell(format!(
+            "last look: {state}, {found} found ({})",
+            text(last, "at")
+        ));
+    }
+    if let Some(why) = last["failed"].as_str() {
+        tell(line(why));
+    }
+    if let Some(n) = last["left_out"].as_u64().filter(|n| *n > 0) {
+        tell(format!(
+            "at least {n} more was left for later: the Goal has no place for another suggestion"
+        ));
+    }
+    if let Some(until) = check["starts_until"].as_str() {
+        tell(format!(
+            "what it suggests starts without asking until {until}"
         ));
     }
 }

@@ -488,11 +488,11 @@ fn sandbox_lets_pi_and_opencode_use_their_own_tools_unattended() {
             status == "failed",
             "{said}"
         );
-        // Each turn counts for itself.
+        // Each turn counts for itself, also in the same process.
         if status == "completed" {
             let made: Value = serde_json::from_slice(&out.stdout).unwrap();
             let session = made["session"]["session_id"].as_str().unwrap();
-            inside(home, &at, session, &json!([ask, ask]));
+            inside(home, &at, session, &json!(vec![ask.clone(); 39]));
         }
     }
 }
@@ -660,8 +660,10 @@ fn a_bot_starts_only_the_one_task_you_named_and_the_rest_when_you_approve() {
     said(&["session", "takeover", &session]);
     assert!(refused(home, &["tasks", "run", &id("two")]).contains("took"));
     said(&["session", "send", &session, "fake:edit I did the hard part"]);
-    wait_for("the turn of the person", || !live(home, &session));
-    said(&["session", "hand-back", &session]);
+    wait_for("the turn of the person to be over", || {
+        let given = sei(home, "hang", &["session", "hand-back", &session]);
+        given.status.success()
+    });
     wait_for("the Bot to have it go on", || {
         let runs = of("two")["runs"].clone();
         runs.as_array().unwrap().len() == 2 && !runs[0]["outcome"].is_null()

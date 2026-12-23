@@ -98,7 +98,7 @@ fn allowed(tx: &Transaction<'_>, id: &str) -> Result<()> {
 }
 
 /// What an approval of this action holds for.
-fn digest(action: &str, destination: &str, payload: &Value) -> Result<String> {
+pub(super) fn digest(action: &str, destination: &str, payload: &Value) -> Result<String> {
     Ok(canonical_content_sha256(
         &json!({ "action": action, "destination": destination, "payload": payload }),
     )?)
@@ -278,7 +278,7 @@ fn unsettled(tx: &Transaction<'_>) -> Result<Vec<EffectView>> {
 
 fn open(db: &Connection) -> Result<Vec<EffectView>> {
     let mut query = db.prepare(&format!(
-        "SELECT {OF} FROM effect_receipts WHERE state IN ('pending','sending','unknown') ORDER BY rowid"
+        "SELECT {OF} FROM effect_receipts WHERE state IN ('pending','sending','unknown') AND connector_id IS NULL ORDER BY rowid"
     ))?;
     Ok(query
         .query_map([], view)?

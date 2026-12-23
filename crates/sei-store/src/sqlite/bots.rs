@@ -1,7 +1,7 @@
 //! Bots: who they are, where they may work, and the Tasks they suggest. A Bot starts nothing by
 //! itself unless rules that the model has no say in allow exactly that.
 use super::{
-    Result, StoreError, StorePool, diary, duties, estop, graph, handoff,
+    Result, StoreError, StorePool, diary, duties, estop, graph, handoff, patrols,
     project::{NOW, new_id, root_segment},
     session,
 };
@@ -11,7 +11,7 @@ use sei_types::{
     policy::DiaryReadGrant,
     sanitize::canonical_content_sha256,
     store::{
-        BotChange, BotDraft, BotStore, BotView, Choice, DispatchGrant, Proposal, Proposed,
+        BotChange, BotDraft, BotStore, BotView, Choice, DispatchGrant, Finding, Proposal, Proposed,
         StoreCaller, StoreResult,
     },
 };
@@ -24,6 +24,10 @@ const PROPOSE: &str = "bot.propose";
 const WAITING: i64 = 20;
 /// Longest a Bot may start work by itself before somebody has to say so again.
 const MOST_DAYS: u32 = 90;
+/// The title of the Task `w` as a Bot gets it: what strangers wrote never enters its conversation.
+pub(super) const TITLE_FOR_BOT: &str =
+    "iif(w.origin_role<>'owner','(written by somebody outside)',w.title)";
+
 /// Longest title and longest text of a suggestion, in bytes.
 const TITLE: usize = 300;
 const TEXT: usize = 32 * 1024;
@@ -65,12 +69,12 @@ fn scope(db: &Connection, bot: &str) -> Result<Vec<ProjectId>> {
 }
 
 /// What a grant holds for. Another harness or model is another Bot as far as trust goes.
-fn runs_on(choice: &Choice) -> String {
+pub(super) fn runs_on(choice: &Choice) -> String {
     let model = choice.model.as_deref().unwrap_or("default");
     format!("{}/{model}", choice.provider)
 }
 
-fn choice(db: &Connection, bot: &str) -> Result<Option<Choice>> {
+pub(super) fn choice(db: &Connection, bot: &str) -> Result<Option<Choice>> {
     let config: String = db.query_row(
         "SELECT model_config_json FROM agents WHERE id=?",
         [bot],
@@ -140,8 +144,8 @@ fn grants(db: &Connection, bot: &str) -> Result<Vec<DispatchGrant>> {
     let mut query = db.prepare_cached(&format!(
         "SELECT id,project_id,model,policy_json->>'$.max_open',expires_at,
            coalesce(revoked_reason,CASE WHEN expires_at<={NOW} THEN 'expired' WHEN suspended_at IS NOT NULL THEN 'suspended' END)
-         FROM standing_grants g WHERE bot_id=? AND grant_kind='auto_dispatch' AND rowid=(SELECT max(rowid)
-           FROM standing_grants o WHERE o.bot_id=g.bot_id AND o.project_id=g.project_id AND o.grant_kind='auto_dispatch')
+         FROM standing_grants g WHERE bot_id=? AND grant_kind='auto_dispatch' AND scope='leaf_task' AND rowid=(SELECT max(rowid)
+           FROM standing_grants o WHERE o.bot_id=g.bot_id AND o.project_id=g.project_id AND o.grant_kind='auto_dispatch' AND o.scope='leaf_task')
          ORDER BY project_id"
     ))?;
     type Row = (String, String, String, u32, String, Option<String>);
@@ -271,7 +275,7 @@ fn revoke(tx: &Transaction<'_>, bot: &str, project: &str, why: &str) -> Result<(
     tx.execute(
         &format!(
             "UPDATE standing_grants SET revoked_at={NOW},revoked_reason=?
-             WHERE bot_id=? AND project_id=? AND grant_kind='auto_dispatch' AND revoked_at IS NULL"
+             WHERE bot_id=? AND project_id=? AND grant_kind='auto_dispatch' AND scope='leaf_task' AND revoked_at IS NULL"
         ),
         (why, bot, project),
     )?;
@@ -502,6 +506,34 @@ fn propose(
         return Ok(serde_json::from_str(&json)?);
     }
     let project = asked.project_id.to_string();
+    if let Some((duty, check)) = patrols::of_turn(tx, &bot, &turn, asked.check)? {
+        let found = Finding {
+            title: title.into(),
+            objective: asked.objective.clone(),
+            done_when: asked.done_when.clone(),
+            subject: asked.subject.clone(),
+        };
+        let its: String = tx.query_row(
+            "SELECT project_id FROM work_items WHERE id=?",
+            [&check],
+            |r| r.get(0),
+        )?;
+        if its != project {
+            return Err(StoreError::CannotRun(
+                "the check is about another project; suggest something else once you are asked for it",
+            ));
+        }
+        let id = match patrols::suggest(tx, (&duty, &check), Some(&turn), &found)? {
+            patrols::Suggested::Known(id) => id,
+            patrols::Suggested::New(id) => {
+                patrols::approve_new(tx, &check, &id)?;
+                id
+            }
+        };
+        let id: WorkItemId = id.parse().map_err(|_| StoreError::Reconcile)?;
+        session::receipt(tx, &bot, &key, PROPOSE, &digest, &id)?;
+        return Ok(id);
+    }
     if !allows(tx, &bot, &project)? {
         return Err(StoreError::CannotRun(
             "this Bot does not work in that project",
@@ -600,14 +632,23 @@ fn direct(tx: &Transaction<'_>, turn: &str, named: &[ProjectId]) -> Result<Optio
 fn settle(tx: &Transaction<'_>, turn: PhysicalSessionId, named: &[ProjectId]) -> Result<Proposed> {
     let turn = turn.to_string();
     let ready = direct(tx, &turn, named)?;
-    let mut query = tx.prepare(
-        "SELECT id FROM work_items WHERE proposed_in=? AND plan_status='draft' AND lifecycle='open' ORDER BY id",
+    let its = |which: &str| -> Result<Vec<WorkItemId>> {
+        let mut query = tx.prepare(&format!(
+            "SELECT id FROM work_items w WHERE proposed_in=? AND lifecycle='open' AND {which} ORDER BY id"
+        ))?;
+        let ids = query.query_map([&turn], |r| r.get::<_, String>(0))?;
+        ids.map(|id| id?.parse().map_err(|_| StoreError::Reconcile))
+            .collect()
+    };
+    let granted = its(
+        "plan_status='ready' AND goal_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id)",
     )?;
-    let waiting = query
-        .query_map([turn], |r| r.get::<_, String>(0))?
-        .map(|id| id?.parse().map_err(|_| StoreError::Reconcile))
-        .collect::<Result<_>>()?;
-    Ok(Proposed { ready, waiting })
+    let waiting = its("plan_status='draft'")?;
+    Ok(Proposed {
+        ready,
+        granted,
+        waiting,
+    })
 }
 
 impl BotStore for StorePool {
@@ -695,7 +736,7 @@ impl BotStore for StorePool {
                  FROM work_items w JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=w.id
                     AND outcome IS NOT NULL ORDER BY admitted_at DESC,id DESC LIMIT 1)
                  JOIN run_attempts t ON t.run_id=r.id AND t.attempt_no=r.attempt_no
-                 WHERE w.owner_agent_id=?",
+                 WHERE w.owner_agent_id=? AND w.origin_role='owner'",
             )?;
             let rows = query.query_map([bot.to_string()], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))

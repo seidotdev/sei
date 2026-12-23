@@ -256,7 +256,7 @@ def diary(prompt):
     name, arguments = prompt.rsplit("fake:diary ", 1)[1].split(" ", 1)
     if name not in state("tools").split():
         return finish("failed")
-    given = json.loads(arguments)
+    given = json.JSONDecoder().raw_decode(arguments)[0]
     asks[:] = [(name, one) for one in (given if isinstance(given, list) else [given])]
     ask_host()
 
@@ -424,7 +424,14 @@ for line in sys.stdin:
         sys.stderr.flush()
         if aside and not prompt.endswith("fake:hang"):
             used({"total": [40, 0, 5], "last": [40, 0, 5]})
-            item = {"type": "agentMessage", "id": "m1", "text": "Between us: " + prompt.splitlines()[-1]}
+            kept = {"<pages>": "facts", "<facts>": "tasks"}.get(prompt.splitlines()[0])
+            answer = "Between us: " + prompt.splitlines()[-1]
+            if kept:
+                # It gets no variables, so what a test wrote down is in its folder.
+                answer = open(kept).read()
+                with open("asked", "a") as f:
+                    f.write(json.dumps(prompt) + "\n")
+            item = {"type": "agentMessage", "id": "m1", "text": answer}
             send({"method": "item/completed", "params": {"threadId": thread, "turnId": "u1", "item": item}})
             finish("completed")
         elif mode == "env":

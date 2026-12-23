@@ -1,4 +1,5 @@
 //! Which addresses a request that carries a credential may go to.
+use futures_util::{SinkExt, StreamExt};
 use hyper::{body::Body, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use ipnet::IpNet;
@@ -13,6 +14,7 @@ use tokio_rustls::{
     TlsConnector,
     rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
 };
+use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 use url::{Host, Url};
 
 const CONNECT: Duration = Duration::from_secs(10);
@@ -87,8 +89,6 @@ impl Egress {
         at.iter().all(|at| self.open(at.ip()))
     }
 
-    /// Connect to exactly an address that was looked at. The name is resolved once, so it cannot
-    /// mean another one afterwards.
     pub(crate) async fn connect<B>(
         &self,
         url: &Url,
@@ -98,8 +98,27 @@ impl Egress {
         B::Data: Send,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
+        let io = TokioIo::new(self.reach(url).await?);
+        (http1::handshake(io).await).map_err(|e| Refused::Unreached(e.to_string()))
+    }
+
+    /// Open a WebSocket. What its address says besides the host is a secret for whoever made it.
+    pub async fn socket(&self, url: &Url) -> Result<Socket, Refused> {
+        let stream = self.reach(url).await?;
+        let made = tokio_tungstenite::client_async(url.as_str(), stream);
+        let made = tokio::time::timeout(CONNECT, made).await;
+        match made {
+            Ok(Ok((socket, _))) => Ok(Socket(socket)),
+            Ok(Err(_)) => Err(Refused::Unreached("it opened no WebSocket".into())),
+            Err(_) => Err(Refused::Unreached("no WebSocket in time".into())),
+        }
+    }
+
+    /// Connect to exactly an address that was looked at. The name is resolved once, so it cannot
+    /// mean another one afterwards.
+    async fn reach(&self, url: &Url) -> Result<Box<dyn Stream>, Refused> {
         let unreached = |e: &dyn std::fmt::Display| Refused::Unreached(e.to_string());
-        let https = url.scheme() == "https";
+        let https = matches!(url.scheme(), "https" | "wss");
         if !https && !self.loopback {
             return Err(Refused::Address("only https is allowed"));
         }
@@ -123,7 +142,7 @@ impl Egress {
         let tcp = tcp.await.map_err(|_| unreached(&"no connection in time"))?;
         let tcp = tcp.map_err(|e| unreached(&e))?;
         let _ = tcp.set_nodelay(true);
-        let io: Io = if https {
+        Ok(if https {
             let name = match &host {
                 Host::Domain(name) => ServerName::try_from((*name).to_owned())
                     .map_err(|_| Refused::Address("the host has no valid name"))?,
@@ -132,11 +151,33 @@ impl Egress {
             };
             let tls = tokio::time::timeout(CONNECT, self.tls.connect(name, tcp));
             let tls = tls.await.map_err(|_| unreached(&"no TLS in time"))?;
-            TokioIo::new(Box::new(tls.map_err(|e| unreached(&e))?))
+            Box::new(tls.map_err(|e| unreached(&e))?)
         } else {
-            TokioIo::new(Box::new(tcp))
-        };
-        http1::handshake(io).await.map_err(|e| unreached(&e))
+            Box::new(tcp)
+        })
+    }
+}
+
+/// Text both ways, for as long as the other side is heard from.
+pub struct Socket(WebSocketStream<Box<dyn Stream>>);
+
+impl Socket {
+    /// The next message, or why there is none. Services send a ping at least every `silence`.
+    pub async fn next(&mut self, silence: Duration) -> Result<String, &'static str> {
+        loop {
+            match tokio::time::timeout(silence, self.0.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => return Ok(text.as_str().to_owned()),
+                Ok(Some(Ok(Message::Close(_))) | None) => return Err("it was closed"),
+                Ok(Some(Ok(_))) => {}
+                Ok(Some(Err(_))) => return Err("it broke off"),
+                Err(_) => return Err("nothing came any more"),
+            }
+        }
+    }
+
+    pub async fn say(&mut self, text: String) -> Result<(), &'static str> {
+        let said = tokio::time::timeout(CONNECT, self.0.send(Message::text(text)));
+        (said.await.is_ok_and(|said| said.is_ok()).then_some(())).ok_or("it broke off")
     }
 }
 

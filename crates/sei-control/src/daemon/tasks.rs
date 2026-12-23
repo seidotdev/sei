@@ -46,11 +46,15 @@ pub(super) async fn create(
 ) -> Result<Value, SeiError> {
     let key = key.ok_or_else(|| invalid("work_item.create needs an idempotency key"))?;
     let kind = match params["kind"].as_str() {
-        None | Some("task") => WorkItemKind::Task,
+        None | Some("task" | "check") => WorkItemKind::Task,
         Some("goal") => WorkItemKind::Goal,
-        Some(_) => return Err(invalid("kind is task or goal")),
+        Some(_) => return Err(invalid("kind is task, goal or check")),
     };
     let project = project_id(params)?;
+    let check = match params["kind"] == "check" {
+        true => Some(checks::reads(shared, project, &params["read"]).await?),
+        false => None,
+    };
     let (_, redactor) = approved_env(shared, project, &json!({})).await?;
     // Stored as a prompt is: without the secrets known here.
     let text = |name: &str| {
@@ -77,6 +81,7 @@ pub(super) async fn create(
         budget: budget(params)?,
         no_review: params["no_review"] == true,
         notify: params["notify"] == true,
+        check,
     };
     let id = (shared.store.create_work_item(&StoreCaller::Host, &draft)).await?;
     Ok(json!({ "work_item_id": id }))
@@ -95,12 +100,17 @@ pub(super) async fn change(
         Value::Null => Ok(None),
         given => (given.as_u64().and_then(|n| u32::try_from(n).ok()))
             .map(Some)
-            .ok_or_else(|| invalid(&format!("{name} is a number of Tasks"))),
+            .ok_or_else(|| invalid(&format!("{name} is a whole number"))),
     };
     let change = match method {
         "work_item.approve" => WorkItemChange::Approve,
         "work_item.complete" => WorkItemChange::Complete,
         "work_item.cancel" => WorkItemChange::Cancel,
+        "work_item.look" => WorkItemChange::Look,
+        "work_item.end" => WorkItemChange::End,
+        "work_item.allow" => WorkItemChange::Allow {
+            days: limit("days")?,
+        },
         _ => WorkItemChange::Update {
             depends_on: items(params, "depends_on")?,
             not_depends_on: items(params, "not_depends_on")?,
@@ -250,6 +260,12 @@ async fn accept(
             };
             let sandbox = params["sandbox"] == true;
             let sandboxed = existing.as_ref().map_or(sandbox, sandboxed);
+            if task.outside && !sandboxed {
+                return Err(invalid(
+                    "somebody outside wrote a part of this Task, so it runs only in a sandbox: \
+                     approve it with `sei feed answer`, or name one with `--workspace`",
+                ));
+            }
             let (program, instructions) =
                 prepare(shared, project, &choice.provider, sandboxed, params).await?;
             let workspace = match existing {
@@ -564,6 +580,7 @@ async fn due(shared: &Arc<Shared>, left: Vec<DueStep>) -> Result<Option<Duration
     due?;
     scheduled(shared).await?;
     leads(shared).await?;
+    checks::look(shared).await?;
     let next = shared.store.next_wake().await?;
     Ok(next.map(|ms| Duration::from_millis(ms.max(0) as u64)))
 }
@@ -602,6 +619,15 @@ pub(super) async fn schedule(
     let given = |name: &str| params[name].as_str().map(str::trim);
     let when = match (given("cron"), given("every"), given("at")) {
         (None, None, None) if params["off"] == true => None,
+        (None, None, None) if given("on").is_some() => {
+            let list = |name: &str| serde_json::from_value(params[name].clone());
+            let matches = serde_json::from_value(params["matches"].clone());
+            Some(Timing::Event {
+                channel: given("on").unwrap_or_default().into(),
+                kinds: list("events").map_err(|_| invalid("events lists kinds of events"))?,
+                matches: matches.map_err(|_| invalid("matches has a text for each path"))?,
+            })
+        }
         (Some(expr), None, None) => Some(Timing::Cron {
             expr: expr.into(),
             zone: zone.into(),
@@ -620,7 +646,7 @@ pub(super) async fn schedule(
                 .ok_or_else(|| invalid("say when as `2026-12-24T21:00`"))?;
             Some(Timing::Once { at: at.to_string() })
         }
-        _ => return Err(invalid("say one of cron, every, at or off")),
+        _ => return Err(invalid("say one of cron, every, at, on or off")),
     };
     let to = match when {
         None => None,
@@ -632,7 +658,7 @@ pub(super) async fn schedule(
                 .ok_or_else(|| invalid("a Goal does not run itself"))?;
             // What would refuse every run is said now. It is all checked again for each of them.
             approved_env(shared, project, &run).await?;
-            if task.session_id.is_none() {
+            if task.session_id.is_none() && task.check.is_none() {
                 let existing = match params["workspace_id"].as_str() {
                     Some(_) => Some(shared.store.workspace(workspace_id(params)?).await?),
                     None => None,

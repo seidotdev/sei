@@ -5,7 +5,9 @@ use sei_store::{BotStore, DutyStore, FeedStore, ProjectStore, TaskStore, sqlite:
 use sei_types::{
     error::{ErrorCode, SeiError},
     id::{AgentId, PhysicalSessionId, ProjectId},
-    store::{BotView, ConflictSide, DelegatedSession, Proposal, RegisteredProject, SliceReader},
+    store::{
+        BotView, ConflictSide, DelegatedSession, Proposal, RegisteredProject, SliceReader, Subject,
+    },
 };
 use sei_worker::stream::Redactor;
 use serde_json::{Value, json};
@@ -16,6 +18,8 @@ use std::sync::Arc;
 const MOST_TASKS: usize = 50;
 /// Most text of a run's report on the board, in bytes.
 const REPORT: usize = 2000;
+
+const FROM_OUTSIDE: &str = "(written by somebody outside, so only the user sees it)";
 
 type Project = (RegisteredProject, String);
 
@@ -103,7 +107,12 @@ async fn board(store: &StorePool, bot: &BotView, projects: &[Project]) -> Result
             text.truncate(text.floor_char_boundary(REPORT));
             text
         });
-        json!({ "id": task.id, "title": task.title, "project": task.project_id, "goal": task.goal_id,
+        // What strangers wrote never gets into a Bot's own conversation.
+        let title = match task.outside {
+            true => FROM_OUTSIDE,
+            false => &task.title,
+        };
+        json!({ "id": task.id, "title": title, "project": task.project_id, "goal": task.goal_id,
             "state": task.lifecycle, "plan": task.plan_status, "waits_for": task.held_back,
             "last_run": last.map(|run| json!({ "running": run.outcome.is_none(),
                 "outcome": run.outcome, "ended_at": run.ended_at })),
@@ -144,6 +153,21 @@ async fn propose(
         title: text("title").ok_or_else(|| invalid("a title is required"))?,
         objective: Some(text("objective").ok_or_else(|| invalid("an objective is required"))?),
         done_when: text("done_when"),
+        check: match asked["check"].as_str().map(str::trim) {
+            None | Some("") => None,
+            Some(id) => Some(
+                id.parse()
+                    .map_err(|_| invalid("check is the ID in `waiting`"))?,
+            ),
+        },
+        subject: match (text("object"), text("version"), text("action")) {
+            (Some(object), Some(version), Some(action)) => Some(Subject {
+                object,
+                version,
+                action,
+            }),
+            _ => None,
+        },
     };
     // The same suggestion twice in one turn is one: a harness may ask again after a lost answer.
     let same = serde_json::to_vec(&proposal).map_err(|e| invalid(&e.to_string()))?;

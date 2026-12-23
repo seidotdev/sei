@@ -918,6 +918,18 @@ impl<'a> TurnHost<'a> {
                             let who = (self.session.session_id, turn);
                             crate::links::message(self.store, who, &self.clean, asked).await
                         }
+                        None if tool == Some("sei_reply") => {
+                            use sei_store::ChannelStore;
+                            let clean =
+                                self.clean.as_ref().ok_or_else(|| invalid("no such tool"))?;
+                            let text = clean.all(asked["text"].as_str().unwrap_or_default()).text;
+                            self.store.draft_reply(turn, &text).await?;
+                            self.told();
+                            Ok(
+                                json!({ "suggested": true, "note": "It goes out once the user has \
+                                approved it. Do not wait for that, and do not say it was sent." }),
+                            )
+                        }
                         None => Err(invalid("no such tool")),
                     },
                 }

@@ -27,7 +27,9 @@ tokio = { version = "1", features = ["io-std", "rt-multi-thread", "signal", "tim
 sei-relay = { path = "../sei-relay" }
 sei-store = { path = "../sei-store" }
 nix = { version = "0.31", features = ["process", "signal"] }
+ring = "0.17"
 rusqlite = "0.41.1"
 sha2.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros", "net", "io-util"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

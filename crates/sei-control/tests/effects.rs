@@ -154,6 +154,7 @@ async fn fixture(space: &Path) -> (StorePool, AgentId, EffectIntent) {
     let task = WorkItemDraft {
         no_review: false,
         notify: false,
+        check: None,
         idempotency_key: "t".into(),
         kind: WorkItemKind::Task,
         project_id,

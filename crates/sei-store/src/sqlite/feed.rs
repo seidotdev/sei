@@ -1,7 +1,7 @@
 //! What waits for a person. A card is read from what is there and never stored, so it can neither
 //! outlive what it stands for nor miss it.
 use super::{
-    Result, StoreError, StorePool, authorization, bots, dispatch, estop, gates, graph,
+    Result, StoreError, StorePool, authorization, bots, channels, dispatch, estop, gates, graph,
     project::{NOW, new_id},
     session::{self, OBSERVED},
 };
@@ -24,7 +24,7 @@ const DEMAND: usize = 2000;
 /// Whoever took a Task over is reminded of it after this long. Nothing else comes of it.
 const HELD_MINUTES: i64 = 30;
 
-fn option(id: &str, label: &str, refused: Option<&str>) -> CardOption {
+pub(super) fn option(id: &str, label: &str, refused: Option<&str>) -> CardOption {
     CardOption {
         id: id.into(),
         label: label.into(),
@@ -35,7 +35,7 @@ fn option(id: &str, label: &str, refused: Option<&str>) -> CardOption {
 /// A time that a Task was to run at passed, and nothing ran since. One that repeats only mentions it,
 /// and not over a run that needs somebody.
 const MISSED: &str = "(w.trigger_config_json->>'$.missed.last'>coalesce(r.admitted_at,'')
-  AND (w.next_run_at IS NULL OR r.id IS NULL OR r.outcome NOT IN ('failed','faulted')))";
+  AND (w.next_run_at IS NULL AND w.trigger_kind<>'webhook' OR r.id IS NULL OR r.outcome NOT IN ('failed','faulted')))";
 
 /// Fills in the version: a change of what is asked makes an earlier answer worthless. Who is in
 /// charge is not a part of it, because the answer goes to whoever that is by then.
@@ -154,21 +154,24 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                w.objective_md,w.done_when_md,r.id,r.outcome,
                (SELECT s.result_json->>'$.reason' FROM run_steps s WHERE s.run_id=r.id ORDER BY s.rowid DESC LIMIT 1),
                EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id) AS split,
-               CASE WHEN {missed} THEN w.trigger_config_json->>'$.missed.why' END,w.next_run_at IS NOT NULL
+               CASE WHEN {missed} THEN w.trigger_config_json->>'$.missed.why' END,{goes_on}
              FROM work_items w LEFT JOIN runs r ON r.id=
                (SELECT id FROM runs l WHERE l.task_id=w.id ORDER BY l.admitted_at DESC,l.id DESC LIMIT 1)
              WHERE w.kind='task' AND w.execution_mode<>'wake_bot' AND (
                (w.lifecycle='completed' AND w.notify_on_done=1)
                OR (w.lifecycle='open' AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND (
-                 (w.plan_status='draft' AND w.proposed_in IS NOT NULL)
+                 (w.plan_status='draft' AND (w.proposed_in IS NOT NULL OR w.origin_role='unknown' OR {from})
+                   AND NOT EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND g.lifecycle<>'open'))
                  OR (w.plan_status='ready'
                    AND NOT EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.work_item_id=w.id)
                    AND NOT {held}
                    AND CASE WHEN EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)
                      THEN NOT EXISTS(SELECT 1 FROM work_items w2 WHERE w2.parent_id=w.id AND {undone})
-                     ELSE coalesce(r.outcome,'') IN ('failed','faulted') OR (r.outcome='completed' AND w.next_run_at IS NULL) OR {missed} END))))",
+                     ELSE coalesce(r.outcome,'') IN ('failed','faulted') OR (r.outcome='completed' AND NOT {goes_on}) OR {missed} END))))",
             held = HELD.0,
             missed = MISSED,
+            goes_on = super::schedule::GOES_ON,
+            from = channels::FROM,
             undone = graph::UNDONE.replace("w.", "w2."),
         ))?
         .query_map([], |r| {
@@ -356,6 +359,9 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     tasks(db, &mut all)?;
     sessions(db, &mut all)?;
     held(db, &mut all)?;
+    for card in channels::undelivered(db)? {
+        all.push(versioned(card)?);
+    }
     all.sort_by(|a, b| {
         let first = |c: &FeedCard| (!c.needs_you, -c.blocks);
         (first(a), &a.created_at, &a.card_id).cmp(&(first(b), &b.created_at, &b.card_id))

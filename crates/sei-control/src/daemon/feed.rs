@@ -102,6 +102,12 @@ pub(super) async fn respond(
         return about_task(view, task, card, choice, seen, key).await;
     }
     let card = card.ok_or_else(closed)?;
+    if card.kind == "undelivered" {
+        use sei_store::ChannelStore;
+        let store = acting(view, &card, false).await?.store;
+        store.message_seen(id, seen).await?;
+        return Ok(json!({ "message_id": id, "seen": true }));
+    }
     let session = card.session_id.clone();
     let (method, params) = match choice {
         "resume" => (

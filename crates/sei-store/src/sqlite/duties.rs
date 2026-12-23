@@ -2,7 +2,7 @@
 //! was split up, never on a run of its own. Its row is also what wakes the lead, so neither a
 //! restart nor a late result can lose it or do it twice.
 use super::{
-    Result, StoreError, StorePool, authorization, bots, graph, handoff,
+    Result, StoreError, StorePool, authorization, bots, graph, handoff, patrols,
     project::{NOW, new_id},
     queue,
     runs::{self, Check},
@@ -85,7 +85,7 @@ pub(super) fn expects(tx: &Transaction<'_>, batch: &str, task: &str) -> Result<(
 }
 
 /// Wake the lead, whose time starts now unless its clock stands still.
-fn wake(tx: &Transaction<'_>, duty: &str, why: &str) -> Result<()> {
+pub(super) fn wake(tx: &Transaction<'_>, duty: &str, why: &str) -> Result<()> {
     tx.execute(
         &format!("UPDATE coordination_duties SET status='awaiting_fulfillment',wake_reason=?,deliveries=0,woken_at={NOW},next_delivery_at={NOW},
            admitted_ref=NULL,read_at=NULL,go_at=NULL,deadline_at=NULL,left_ms=?,updated_at={NOW} WHERE id=?"),
@@ -279,7 +279,7 @@ fn tell(tx: &Transaction<'_>, lead: &str, item: &str) -> Result<Vec<DutyWake>> {
 }
 
 /// What the turn `?2` of the lead `?1` was woken for.
-const OF_TURN: &str =
+pub(super) const OF_TURN: &str =
     "d.status='awaiting_fulfillment' AND d.lead_agent_id=?1 AND d.admitted_ref IN (
     SELECT q.id FROM agent_queue_items q JOIN timeline_events e ON e.id=q.input_event_id
     WHERE q.agent_id=?1 AND q.origin_host=1 AND e.physical_session_id=?2)";
@@ -313,6 +313,14 @@ pub(super) fn turn_ended(
             }
         }
     }
+    if outcome == Outcome::Unknown {
+        // Nobody saw whether it still looks, so nobody looks again before a person says so.
+        let looks: Vec<(String, String, String)> = tx
+            .prepare_cached(&format!("SELECT d.id,d.work_item_id,d.lead_agent_id FROM coordination_duties d WHERE {OF_TURN} AND d.duty_kind='patrol'"))?
+            .query_map((&of.0, &of.1), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        escalate(tx, looks, "Nobody saw how a check ended")?;
+    }
     tx.execute(
         &format!(
             "UPDATE coordination_duties SET admitted_ref=NULL,go_at=NULL WHERE id IN (
@@ -333,14 +341,17 @@ fn woken_for(tx: &Transaction<'_>, turn: &str) -> Result<Vec<Woken>> {
     let of = (lead.as_str(), turn);
     let mut all: Vec<(Woken, Option<String>, Option<i64>)> = tx
         .prepare_cached(&format!(
-            "SELECT w.id,w.title,d.wake_reason,d.members_json,w.bound_agent_id,max(d.since_seq,w.context_reset_seq)
-             FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id WHERE {OF_TURN} ORDER BY d.woken_at,d.id"
+            "SELECT w.id,{},d.wake_reason,iif(d.duty_kind='patrol',NULL,d.members_json),iif(w.origin_role<>'owner',NULL,w.bound_agent_id),max(d.since_seq,w.context_reset_seq),
+               iif(d.duty_kind='patrol',w.objective_md,NULL)
+             FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id WHERE {OF_TURN} ORDER BY d.woken_at,d.id",
+            bots::TITLE_FOR_BOT
         ))?
         .query_map(of, |r| {
             let parts: Option<String> = r.get(3)?;
             let woken = Woken {
                 work_item_id: r.get(0)?,
                 title: r.get(1)?,
+                look_for: r.get(6)?,
                 why: r.get(2)?,
                 parts: parts.and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default(),
                 since: Vec::new(),
@@ -513,7 +524,7 @@ fn follow(tx: &Transaction<'_>, duty: &str, lead: &str, how: &FollowUp) -> Resul
                 &format!("UPDATE coordination_duties SET status='fulfilled',fulfillment_kind=?,fulfillment_ref=?,deadline_at=NULL,left_ms=NULL,updated_at={NOW} WHERE id=?"),
                 (kind, &at, duty),
             )?;
-            Ok(())
+            patrols::over(tx, duty)
         }
         "awaiting_fulfillment" | "escalated" => Err(StoreError::CannotRun(
             "nothing shows that the Bot followed up",
@@ -532,7 +543,16 @@ pub(super) fn overdue(tx: &Transaction<'_>) -> Result<()> {
         ))?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    for (duty, item, lead) in late {
+    escalate(tx, late, "A Bot did not follow up on work that came back")
+}
+
+/// Ask a person about each of these duties.
+fn escalate(
+    tx: &Transaction<'_>,
+    duties: Vec<(String, String, String)>,
+    title: &str,
+) -> Result<()> {
+    for (duty, item, lead) in duties {
         tx.execute(
             &format!("UPDATE coordination_duties SET status='escalated',deadline_at=NULL,left_ms=NULL,updated_at={NOW} WHERE id=?"),
             [&duty],
@@ -540,8 +560,8 @@ pub(super) fn overdue(tx: &Transaction<'_>) -> Result<()> {
         let id: GateId = new_id("gat_");
         tx.execute(
             &format!("INSERT INTO gates(id,work_item_id,agent_id,kind,triggered_by_role,title,payload_json,created_at)
-             VALUES(?,?,?,'question','owner','A Bot did not follow up on work that came back',?,{NOW})"),
-            (id.to_string(), item, lead, json!({ "duty_id": duty }).to_string()),
+             VALUES(?,?,?,'question','owner',?,?,{NOW})"),
+            (id.to_string(), item, lead, title, json!({ "duty_id": duty }).to_string()),
         )?;
     }
     Ok(())
@@ -574,7 +594,7 @@ pub(super) fn answered(tx: &Transaction<'_>, duty: &str, again: bool) -> Result<
                 ),
                 [duty],
             )?;
-            Ok(())
+            patrols::over(tx, duty)
         }
     }
 }
