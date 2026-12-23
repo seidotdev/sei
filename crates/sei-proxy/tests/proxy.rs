@@ -445,3 +445,98 @@ fn a_push_is_one_plain_change_of_one_ref_and_its_result_is_read_not_guessed() {
         "it may come later"
     );
 }
+
+#[test]
+fn a_login_and_a_signature_are_only_for_a_service_and_only_as_the_standards_have_them() {
+    let with = |more: serde_json::Value| {
+        let mut value = serde_json::json!({ "name": "ci", "kind": "service",
+            "url": "https://example.amazonaws.com", "auth": "env://KEY" });
+        let all = value.as_object_mut().unwrap();
+        all.extend(more.as_object().unwrap().clone());
+        serde_json::from_value::<Credential>(value).unwrap()
+    };
+    let oauth =
+        |url: &str, grant: &str| serde_json::json!({ "url": url, "client": "sei", "grant": grant });
+    let aws = |service: &str| serde_json::json!({ "key": "AKIDEXAMPLE", "region": "us-east-1", "service": service });
+    let good = "https://login.example.test/token";
+    for (more, why) in [
+        (
+            serde_json::json!({ "oauth": oauth("http://login.example.test", "refresh_token") }),
+            "https",
+        ),
+        (
+            serde_json::json!({ "oauth": oauth("https://a:b@login.example.test", "refresh_token") }),
+            "only a host",
+        ),
+        (
+            serde_json::json!({ "oauth": oauth(good, "client_credentials"), "app": "env://APP" }),
+            "beside a refresh",
+        ),
+        (
+            serde_json::json!({ "oauth": oauth(good, "refresh_token"), "aws": aws("codebuild") }),
+            "no oauth",
+        ),
+        (
+            serde_json::json!({ "aws": aws("codebuild"), "header": "x-key" }),
+            "no header",
+        ),
+        (serde_json::json!({ "aws": aws("s3") }), "s3"),
+        (serde_json::json!({ "aws": aws("a/b") }), "a service"),
+        (
+            serde_json::json!({ "aws": aws("codebuild"), "kind": "git" }),
+            "only for kind",
+        ),
+    ] {
+        assert!(with(more).check(false).unwrap_err().contains(why), "{why}");
+    }
+    with(serde_json::json!({ "oauth": oauth(good, "refresh_token"), "app": "env://APP" }))
+        .check(false)
+        .unwrap();
+
+    // `get-vanilla` of the examples that AWS publishes for its signature.
+    let signs = with(serde_json::json!({ "aws": aws("service") }));
+    signs.check(false).unwrap();
+    let key = signs
+        .carried("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY")
+        .unwrap();
+    assert_eq!(key.value, "unsigned", "the key itself is never sent");
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_440_938_160);
+    let (made, more) = key
+        .signs(signs.aws.as_ref().unwrap(), "GET", &signs.url, &[], b"", at)
+        .unwrap();
+    assert_eq!(
+        more,
+        [("x-amz-date".to_owned(), "20150830T123600Z".to_owned())]
+    );
+    let said = made.value.to_str().unwrap();
+    let signature = "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31";
+    assert!(
+        said.ends_with(&format!(
+            "SignedHeaders=host;x-amz-date, Signature={signature}"
+        )),
+        "{said}"
+    );
+    assert!(
+        made.forms()
+            .iter()
+            .any(|form| &form[..] == signature.as_bytes())
+    );
+
+    // A client that has nothing but its secret.
+    let client = with(serde_json::json!({ "oauth": oauth(good, "client_credentials") }));
+    let secret = client.carried("a secret").unwrap();
+    let (asks, form) = secret.asks(client.oauth.as_ref().unwrap(), None).unwrap();
+    assert_eq!(
+        (asks.value.to_str().unwrap(), &form[..]),
+        ("Basic c2VpOmErc2VjcmV0", "grant_type=client_credentials")
+    );
+    let refresh = with(serde_json::json!({ "oauth": oauth(good, "refresh_token") }));
+    let (asks, form) = secret.asks(refresh.oauth.as_ref().unwrap(), None).unwrap();
+    assert_eq!(
+        (asks.header.as_str(), &form[..]),
+        (
+            "accept",
+            "grant_type=refresh_token&refresh_token=a+secret&client_id=sei"
+        )
+    );
+}

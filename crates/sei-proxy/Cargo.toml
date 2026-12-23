@@ -8,6 +8,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+aws-credential-types = "1.4.0"
+aws-sigv4 = { version = "1.7.1", default-features = false, features = ["http1", "sign-http"] }
 bytes = "1"
 data-encoding = "2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

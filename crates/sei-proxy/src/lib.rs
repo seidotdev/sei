@@ -6,5 +6,5 @@ pub mod egress;
 pub mod git;
 pub mod through;
 
-pub use credential::{Credential, Kind, Secret};
+pub use credential::{Aws, Credential, Kind, Oauth, Secret};
 pub use egress::{Egress, Refused, Socket};

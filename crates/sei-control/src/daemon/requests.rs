@@ -198,6 +198,7 @@ pub(super) async fn settle(
 pub(super) struct Way {
     credential: String,
     secret: sei_proxy::Secret,
+    aws: Option<sei_proxy::Aws>,
     url: url::Url,
     look: Option<url::Url>,
 }
@@ -230,6 +231,9 @@ impl proxy::Proxy {
         Ok(Way {
             secret: self.unlocked(&of.credential, ambient).await?,
             credential: of.credential.clone(),
+            aws: self
+                .service(&of.credential)
+                .and_then(|kept| kept.aws.clone()),
             url,
             look: look.transpose()?,
         })
@@ -237,21 +241,22 @@ impl proxy::Proxy {
 
     /// Send it once.
     async fn act(&self, way: &Way, what: &Filled) -> Answer {
-        let mut request = hyper::Request::builder().method(what.method.name());
-        for (name, value) in &what.headers {
-            request = request.header(name, value);
-        }
+        let mut headers: Vec<_> = what.headers.clone().into_iter().collect();
         let body = what.body.as_ref().map(Value::to_string);
         if body.is_some() && !what.headers.contains_key("content-type") {
-            request = request.header("content-type", "application/json");
+            headers.push(("content-type".into(), "application/json".into()));
         }
-        let request = request
-            .header("user-agent", "sei")
-            .body(proxy::whole(body.unwrap_or_default()));
-        let Ok(request) = request else {
-            return (never("it cannot be sent like this"), None);
+        let made = way.made(
+            what.method.name(),
+            &way.url,
+            headers,
+            body.unwrap_or_default(),
+        );
+        let (secret, request) = match made {
+            Ok(made) => made,
+            Err(why) => return (never(why), None),
         };
-        let asked = self.whole_answer(&way.url, &way.secret, request, WORKING);
+        let asked = self.whole_answer(&way.url, &secret, request, WORKING);
         let (status, _, body) = match asked.await {
             Ok(answer) => answer,
             Err(Refused::Unreached(why)) => return (never(why), None),
@@ -281,14 +286,12 @@ impl proxy::Proxy {
         let (Some(url), Some(look)) = (&way.look, &of.filled.look) else {
             return (unknown("the service offers no way to look it up"), None);
         };
-        let request = hyper::Request::get("/")
-            .header("user-agent", "sei")
-            .header("accept", "application/json")
-            .body(proxy::whole(bytes::Bytes::new()));
-        let Ok(request) = request else {
-            return (unknown("it cannot be looked up"), None);
+        let headers = vec![("accept".into(), "application/json".into())];
+        let (secret, request) = match way.made("GET", url, headers, String::new()) {
+            Ok(made) => made,
+            Err(why) => return (unknown(why), None),
         };
-        let why = match (self.whole_answer(url, &way.secret, request, LOOKING)).await {
+        let why = match (self.whole_answer(url, &secret, request, LOOKING)).await {
             Ok((200, _, body)) => {
                 let said: Value = serde_json::from_slice(&body).unwrap_or_default();
                 if let Some(it) = look.found(&said, operation) {
@@ -303,6 +306,32 @@ impl proxy::Proxy {
             Err(Refused::Unreached(why) | Refused::Lost(why)) => why,
         };
         (unknown(why), None)
+    }
+}
+
+impl Way {
+    /// The request as it leaves, signed over all of it if the service wants that.
+    fn made(
+        &self,
+        method: &str,
+        url: &url::Url,
+        mut headers: Vec<(String, String)>,
+        body: String,
+    ) -> Result<(sei_proxy::Secret, hyper::Request<sei_proxy::through::Body>), String> {
+        let mut secret = self.secret.clone();
+        if let Some(aws) = &self.aws {
+            let now = std::time::SystemTime::now();
+            let (signed, more) =
+                (self.secret).signs(aws, method, url, &headers, body.as_bytes(), now)?;
+            secret = signed;
+            headers.extend(more);
+        }
+        let mut request = hyper::Request::builder().method(method);
+        for (name, value) in &headers {
+            request = request.header(name, value);
+        }
+        let request = request.header("user-agent", "sei").body(proxy::whole(body));
+        Ok((secret, request.map_err(|_| "it cannot be sent like this")?))
     }
 }
 

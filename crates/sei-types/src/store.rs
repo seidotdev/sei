@@ -3207,6 +3207,8 @@ pub struct Plugin {
     pub content: PluginContent,
     pub generation: i64,
     pub installed_at: String,
+    /// Whether later versions take its place by themselves.
+    pub follows: bool,
 }
 
 /// Exactly one version of a plugin, as its author made it.
@@ -3440,6 +3442,31 @@ pub trait PluginStore {
         project: crate::id::ProjectId,
         content: &PluginContent,
     ) -> StoreResult<()>;
+    /// The same for what is known by its digest from before. What it still carried on stops.
+    async fn refuse_version(&self, project: crate::id::ProjectId, digest: &str) -> StoreResult<()>;
+    /// What the user said last about this content.
+    async fn approved_version(
+        &self,
+        project: crate::id::ProjectId,
+        digest: &str,
+    ) -> StoreResult<Option<bool>>;
+    /// Whether later versions may take the place of this one by themselves.
+    async fn follow_plugin(&self, plugin: crate::id::PluginId, on: bool) -> StoreResult<()>;
+    /// Put a later version in place that nobody looked at, if that changes nothing of what the
+    /// user decided.
+    async fn update_plugin(
+        &self,
+        project: crate::id::ProjectId,
+        content: &PluginContent,
+    ) -> StoreResult<Plugin>;
+    /// Whether that could be done now.
+    async fn may_update_plugin(
+        &self,
+        project: crate::id::ProjectId,
+        content: &PluginContent,
+    ) -> StoreResult<()>;
+    /// The content that is still needed: what is installed, and what an earlier one carries on.
+    async fn plugin_versions(&self) -> StoreResult<Vec<String>>;
     async fn remove_plugin(&self, plugin: crate::id::PluginId) -> StoreResult<()>;
     /// The user has the project get this from `plugin`. `instead` allows it to take the place of
     /// another one.
@@ -3518,6 +3545,8 @@ pub struct RuleView {
     #[serde(flatten)]
     pub rule: Rule,
     pub created_at: String,
+    /// Why nothing new begins from it.
+    pub broken: Option<String>,
 }
 
 /// One piece of work that a plugin carries on.
@@ -3548,6 +3577,8 @@ pub struct DueFlow {
     pub plugin: crate::id::PluginId,
     pub workflow: String,
     pub version: u32,
+    /// The earlier version that goes on with it.
+    pub digest: Option<String>,
     pub asked: Value,
     /// Where its Task is at work, if it has one.
     pub session: Option<AgentId>,

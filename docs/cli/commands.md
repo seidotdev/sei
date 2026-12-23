@@ -142,6 +142,38 @@ The harness asks its model through Sei, with a permission that works only while 
 - The same limit holds for the Git address below.
 - Harnesses run as your user. This keeps a key out of their environment, files and history. It does not stop a program that can read your other files or talk to your keyring.
 
+A `service` can also need a token that lasts only for a while, or a signature on each request:
+
+```toml
+[[credentials]]
+name = "builds"
+kind = "service"
+url = "https://builds.example.com/api"
+auth = "op://Work/builds/refresh-token"
+app = "op://Work/builds/client-secret"     # only if the client has one beside the refresh token
+
+[credentials.oauth]
+url = "https://login.example.com/token"    # Sei gets tokens here, and nowhere else
+client = "my-client-id"
+grant = "refresh_token"                    # or "client_credentials": then auth is the client secret
+scope = "builds:write"
+
+[[credentials]]
+name = "codebuild"
+kind = "service"
+url = "https://codebuild.eu-west-1.amazonaws.com"
+auth = "op://Work/aws/secret-access-key"   # signs each request, and is never sent
+
+[credentials.aws]
+key = "AKIA…"                              # the ID of the access key
+region = "eu-west-1"
+service = "codebuild"
+```
+
+- **Tokens:** Sei gets a new one shortly before the old one ends. If the login service refuses, or gives a token that is good for more than `scope` says, nothing is sent to the service itself. Sei names itself with HTTP Basic, as OAuth 2.0 wants it.
+- **A refresh token that works only once** cannot be used, because Sei does not store the next one. Use `client_credentials` there.
+- **AWS:** only [requests of plugins](#requests-of-plugins-to-a-service) are signed, each as it leaves. S3 and temporary keys do not work.
+
 #### When an account is at its limit
 
 A rate limit is over soon. A plan or a balance that is used up is not, and to ask again does not help. Sei tells the two apart, also when a gateway packs the answer into an error of its own.
@@ -340,8 +372,22 @@ sei plugin bind <plugin-id> ci.check                           # the project get
 
 - **What it can reach:** each call starts its program anew in a [sandbox](#sandboxes) of its own, and the program is gone when the call ends. It sees its own files, and the files of the project only if you approved that, both read-only. It has no network, no login, none of your variables, and it cannot start other programs. It gets what other plugins offer only through Sei, and only if its package says so.
 - **Who can use it:** agents in Sessions of the project find what you chose in the same tool as [the tools they share](#tools-that-your-agents-share), as `plugin/<capability>`. An agent that may only read cannot reach a capability that changes something, not even through another plugin.
-- **A new version** is a new package, so it shows what is different and asks again. A signed one also shows whether it comes from the same author.
 - **When it ends early:** a call takes 5 minutes at the longest. It ends at once when nobody waits for the answer any more, when you stop the Session, remove the plugin or use the [emergency stop](#emergency-stop). If the daemon goes down during a call, the call is noted as `unknown` and is not made again.
+
+#### New versions of a plugin
+
+A new version is a new package, so `sei plugin install` shows what is different and asks you again. For a signed plugin you can leave that to Sei:
+
+```sh
+sei plugin trust <plugin-id>                                       # its later versions may take its place; --end takes this back
+sei plugin install example-ci-1.1.0.sei-plugin --project <project-id> --update
+sei plugin refuse <plugin-id> <digest>                             # this version never runs again
+```
+
+- **What `--update` puts in place:** a later version by the same author from the same source, that asks for nothing more than you approved and still has all that you chose from it. Anything else is refused, and you look at it as before. A version that you already decided about is never put in place this way. An older one neither.
+- **Tried first:** Sei starts the new version alone before it takes the place of the old one. If it gives no answer, the old one stays.
+- **What goes on right now** ends with the version that it began with.
+- **Work that waits** goes on with the new version. If that says that it cannot read what the old one kept, the old one brings this work to its end, and you turn the workflow on again for new work.
 
 #### Work that a plugin carries on
 

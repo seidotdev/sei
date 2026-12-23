@@ -8,6 +8,9 @@ use crate::request::Send;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// What Sei asks for before a version takes the place of another one. Any answer will do, also that
+/// it failed; none means that it cannot run.
+pub const CHECK: &str = "sei.check";
 /// Most bytes of one line, either way.
 pub const LINE: usize = 4 << 20;
 

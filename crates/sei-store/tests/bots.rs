@@ -5230,6 +5230,156 @@ fn a_hook_that_is_another_one_now_cannot_agree_until_the_user_looked_at_it() {
 }
 
 #[test]
+fn a_later_version_goes_on_only_with_what_it_can_read_and_changes_nothing_of_what_the_user_chose() {
+    use sei_plugin::workflow::Next;
+    let s = space();
+    let made = |n: &str, reads: u32| {
+        packed(
+            n,
+            json!({ "workflows": { "ci": { "version": reads, "about": "a", "once_for": "sha" } } }),
+        )
+    };
+    let install = |n: &str, reads| block_on(s.pool.install_plugin(s.a, &made(n, reads))).unwrap();
+    let update = |content: &PluginContent| {
+        let can = block_on(s.pool.may_update_plugin(s.a, content)).map_err(|e| e.message);
+        let done = block_on(s.pool.update_plugin(s.a, content)).map_err(|e| e.message);
+        assert_eq!(can.err(), done.as_ref().err().cloned());
+        done
+    };
+    let one = install("3", 1);
+    let new = ChannelDraft {
+        kind: "github".into(),
+        credential: "own".into(),
+        project_id: s.a,
+        bot_id: None,
+        allow: vec!["ann".into()],
+    };
+    let channel = block_on(s.pool.connect_channel(&new)).unwrap().channel_id;
+    let channel: ConnectorId = channel.parse().unwrap();
+    let rule = Rule {
+        plugin: one.id,
+        workflow: "ci".into(),
+        version: 1,
+        channel,
+        kinds: vec!["push".into()],
+        says: Default::default(),
+        starts: false,
+    };
+    block_on(s.pool.add_rule(&rule)).unwrap();
+    let tell = |key: &str| {
+        let mut event = happens(key, key, "push");
+        event.body = json!({ "sha": key });
+        block_on(s.pool.event(channel, &event)).unwrap();
+    };
+    let due = || block_on(s.pool.due_flows(10)).unwrap();
+    let step = |due: &DueFlow, generation: i64, said: Value| {
+        let came = Stepped::Next(generation, Box::new(Next::read(&said).unwrap()));
+        block_on(s.pool.step_flow(due.id, due.revision, &came)).unwrap()
+    };
+    let wait = || json!({ "wait": { "on": ["push"], "hours": 1 }, "state": "kept" });
+
+    // Only one that the user would have nothing to say about takes its place by itself.
+    assert!(update(&made("4", 1)).unwrap_err().contains("did not say"));
+    block_on(s.pool.follow_plugin(one.id, true)).unwrap();
+    block_on(s.pool.refuse_plugin(s.a, &made("5", 1))).unwrap();
+    let mut elsewhere = made("4", 1);
+    elsewhere.source = "https://example.org/ci".into();
+    let mut unsigned = made("4", 1);
+    unsigned.publisher = None;
+    let mut more = made("4", 1);
+    more.asks = ["offer x 1, which can change things".to_owned()].into();
+    let mut odd = made("4", 1);
+    odd.version = "4-beta".into();
+    for (new, why) in [
+        (elsewhere, "same source"),
+        (unsigned, "same author"),
+        (more, "wants more"),
+        (odd, "not known to be later"),
+        (made("2", 1), "not known to be later"),
+        (made("5", 1), "before"),
+        (made("4", 2), "no longer has ci"),
+    ] {
+        let said = update(&new).unwrap_err();
+        assert!(said.contains(why), "{said}");
+    }
+    assert_eq!(
+        block_on(s.pool.plugins(Some(s.a))).unwrap()[0].generation,
+        1
+    );
+
+    // It takes the next step, and nothing that the one before still says counts.
+    tell("a");
+    let first = due().remove(0);
+    let two = update(&made("4", 1)).unwrap();
+    assert_eq!((two.id, two.follows), (one.id, true));
+    assert!(!step(&first, one.generation, wait()), "the one before");
+    assert_eq!(due()[0].digest, None);
+    assert!(step(&first, two.generation, wait()));
+
+    // This one cannot read what was kept, so the one before ends what it began.
+    let three = install("6", 2);
+    let versions = || block_on(s.pool.plugin_versions()).unwrap();
+    assert_eq!(versions(), ["4".repeat(64), "6".repeat(64)]);
+    assert!(block_on(s.pool.rules(s.a)).unwrap()[0].broken.is_some());
+    tell("b");
+    let all = due();
+    assert_eq!(all.len(), 1, "nothing new begins");
+    assert_eq!(
+        (&all[0].digest, &all[0].asked["state"]),
+        (&Some("4".repeat(64)), &json!("kept"))
+    );
+    assert!(step(&all[0], three.generation, wait()));
+
+    // Until the user does not want it any more.
+    assert!(
+        block_on(s.pool.refuse_version(s.a, &"6".repeat(64))).is_err(),
+        "it is installed"
+    );
+    assert!(
+        block_on(s.pool.refuse_version(s.a, &"8".repeat(64))).is_err(),
+        "nobody knows it"
+    );
+    tell("c");
+    let late = due().remove(0);
+    block_on(s.pool.refuse_version(s.a, &"4".repeat(64))).unwrap();
+    assert_eq!(
+        block_on(s.pool.approved_version(s.a, &"4".repeat(64))).unwrap(),
+        Some(false)
+    );
+    assert!(due().is_empty() && !step(&late, three.generation, wait()));
+    let card = || {
+        s.cards()
+            .into_iter()
+            .find(|card| card.kind == "workflow")
+            .unwrap()
+    };
+    let again = || {
+        let (id, seen) = (card().card_id.parse().unwrap(), card().version);
+        block_on(s.pool.resolve_flow(id, &seen, true))
+    };
+    assert!(again().is_err(), "the refused one does not go on");
+    // One that can read it again takes it over.
+    install("7", 1);
+    again().unwrap();
+    assert_eq!((due().len(), due()[0].digest.clone()), (1, None));
+    assert_eq!(versions(), ["7".repeat(64)]);
+
+    // The same for one that waits: it hears of what came meanwhile, once.
+    let seven = || block_on(s.pool.plugins(Some(s.a))).unwrap()[0].generation;
+    assert!(step(&due()[0], seven(), wait()));
+    install("8", 2);
+    block_on(s.pool.refuse_version(s.a, &"7".repeat(64))).unwrap();
+    tell("d");
+    assert!(due().is_empty());
+    install("9", 1);
+    again().unwrap();
+    let woken = due().remove(0);
+    assert_eq!(woken.asked["why"]["event"]["body"], json!({ "sha": "d" }));
+    assert!(step(&woken, seven(), wait()));
+    assert!(due().iter().all(|one| one.id != woken.id), "only once");
+}
+
+#[test]
 fn a_request_of_a_plugin_is_kept_before_it_is_sent_and_never_repeated_while_nobody_knows() {
     use sei_plugin::{
         request::{Send, State},
@@ -5403,6 +5553,25 @@ fn a_request_of_a_plugin_is_kept_before_it_is_sent_and_never_repeated_while_nobo
     let told = due().into_iter().find(|due| due.id == one.id).unwrap();
     assert_eq!(told.asked["state"], "sent");
     assert_eq!(told.asked["why"]["request"]["state"], "failed");
+    // It stays here if the version that wanted it is refused, and the next one is told.
+    assert!(step(&told, send(json!("main"))));
+    let last = block_on(s.pool.unsent_requests()).unwrap().remove(0);
+    let mut other = packed("5", made("builds"));
+    other.manifest["workflows"]["ci"]["version"] = json!(2);
+    block_on(s.pool.install_plugin(s.a, &other)).unwrap();
+    block_on(s.pool.refuse_version(s.a, &"4".repeat(64))).unwrap();
+    assert!(matches!(claim(&last), EffectClaim::Withdrawn(_)));
+    let back = install("6", "builds");
+    for card in s.cards().into_iter().filter(|card| card.kind == "workflow") {
+        let id = card.card_id.parse().unwrap();
+        block_on(s.pool.resolve_flow(id, &card.version, true)).unwrap();
+    }
+    let told = due().into_iter().find(|due| due.id == one.id).unwrap();
+    assert_eq!(told.asked["why"]["request"]["state"], "refused");
+    let step = |due: &DueFlow, said: Value| {
+        let came = Stepped::Next(back.generation, Box::new(Next::read(&said).unwrap()));
+        block_on(s.pool.step_flow(due.id, due.revision, &came)).unwrap()
+    };
     // Whoever ends the rule before it is sent keeps it from that.
     assert!(step(&told, send(json!("main"))));
     let last = block_on(s.pool.unsent_requests()).unwrap().remove(0);

@@ -16,6 +16,7 @@ const PROGRAM: &str = r#"#!/usr/bin/env python3
 import json, sys
 call = json.loads(sys.stdin.readline())["call"]
 given = call["input"]
+WAITS = False
 def done(output):
     print(json.dumps({"done": {"output": output}}))
 if "act" in given:
@@ -24,7 +25,12 @@ if "act" in given:
 elif "why" in given:
     why = given["why"]
     if "began" in why:
-        done({"request": {"name": "build", "input": {"branch": "main"}}, "state": 1})
+        sha = why["began"]["body"]["after"]
+        done({"request": {"name": "build", "input": {"branch": "main"}}, "state": sha})
+    elif WAITS and "request" in why:
+        done({"wait": {"on": ["check_run"], "match": {"check_run.head_sha": given["state"]}, "hours": 1}, "state": given["state"]})
+    elif WAITS:
+        done({"done": "ended by VERSION", "state": None})
     else:
         done({"done": json.dumps(why["request"]), "state": 2})
 else:
@@ -39,6 +45,9 @@ struct Builds {
     /// The keys of those that it shows.
     known: Vec<String>,
     looked: usize,
+    /// How often somebody asked for a token, and how the next one is answered.
+    logins: usize,
+    login: &'static str,
     /// How the next one ends, if not with a yes.
     next: &'static str,
 }
@@ -81,7 +90,15 @@ fn answer(mut stream: TcpStream, builds: &Mutex<Builds>) {
         return;
     };
     let (head, body) = said.split_once("\r\n\r\n").unwrap();
+    let (method, path) = head.split_once(' ').unwrap();
     let mut all = builds.lock().unwrap();
+    if path.starts_with("/login") {
+        all.logins += 1;
+        let how = std::mem::take(&mut all.login);
+        let token = format!("synth-access-{}", all.logins);
+        drop(all);
+        return login(stream, head, body, how, &token);
+    }
     let mut say = |status: &str, answer: Value| {
         let answer = answer.to_string();
         let length = answer.len();
@@ -91,10 +108,16 @@ fn answer(mut stream: TcpStream, builds: &Mutex<Builds>) {
             "HTTP/1.1 {status}\r\n{to}content-length: {length}\r\n\r\n{answer}"
         );
     };
-    if !head.contains(&format!("Bearer {KEY}")) {
+    let good = match path.split('/').nth(1) {
+        Some("ci") => head.contains(&format!("Bearer {KEY}")),
+        Some("cloud") => head.contains(&format!("Bearer synth-access-{}\r\n", all.logins)),
+        _ => signed(head, body),
+    };
+    if !good {
         return say("401 Unauthorized", json!({}));
     }
-    if head.starts_with("GET /ci/builds?key=") {
+    if method == "GET" {
+        assert!(path.contains("/builds?key="), "{head}");
         all.looked += 1;
         let known = all.known.iter();
         let known: Vec<_> = known
@@ -102,7 +125,7 @@ fn answer(mut stream: TcpStream, builds: &Mutex<Builds>) {
             .collect();
         return say("200 OK", json!({ "builds": known }));
     }
-    assert!(head.starts_with("POST /ci/builds "), "{head}");
+    assert!(method == "POST" && path.contains("/builds "), "{head}");
     all.asked.push(said.clone());
     let how = std::mem::take(&mut all.next);
     let key: Value = serde_json::from_str(body).unwrap();
@@ -114,6 +137,10 @@ fn answer(mut stream: TcpStream, builds: &Mutex<Builds>) {
             "201 Created",
             json!({ "build": { "id": all.asked.len() }, "login": KEY }),
         ),
+        "expired" => {
+            all.logins += 1;
+            say("401 Unauthorized", json!({}));
+        }
         "no" => say("422 Unprocessable Content", json!({ "error": KEY })),
         "moved" => say("307 Temporary Redirect", json!({})),
         "hang" => {
@@ -123,6 +150,103 @@ fn answer(mut stream: TcpStream, builds: &Mutex<Builds>) {
         // The connection ends without a word.
         _ => {}
     }
+}
+
+/// Gives a token for the key, to the client that it belongs to.
+fn login(mut stream: TcpStream, head: &str, body: &str, how: &str, token: &str) {
+    use data_encoding::BASE64;
+    let client = BASE64.encode(format!("sei:{KEY}").as_bytes());
+    assert!(head.contains(&format!("Basic {client}")), "{head}");
+    let form = format!("grant_type=refresh_token&refresh_token={KEY}&scope=builds%3Awrite");
+    assert_eq!(body, form);
+    if how == "slow" {
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    let scope = match how {
+        "wide" => "builds:write admin",
+        _ => "builds:write",
+    };
+    let lasts = if how == "short" { 30 } else { 3600 };
+    let (status, answer) = match how {
+        "no" => (
+            "400 Bad Request",
+            json!({ "error": "invalid_grant", "error_description": KEY }),
+        ),
+        "moved" => ("302 Found", json!({})),
+        _ => (
+            "200 OK",
+            json!({ "access_token": token, "token_type": "Bearer",
+            "expires_in": lasts, "scope": scope, "refresh_token": "another-one" }),
+        ),
+    };
+    let answer = answer.to_string();
+    let length = answer.len();
+    let to = "location: /ci/elsewhere\r\n";
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\n{to}content-length: {length}\r\n\r\n{answer}"
+    );
+}
+
+/// Whether AWS would take this request, by its documentation.
+fn signed(head: &str, body: &str) -> bool {
+    use data_encoding::HEXLOWER;
+    use ring::{digest, hmac};
+    let mut lines = head.lines();
+    let mut first = lines.next().unwrap().split(' ');
+    let (method, at) = (first.next().unwrap(), first.next().unwrap());
+    let (path, query) = at.split_once('?').unwrap_or((at, ""));
+    let header = |name: &str| {
+        let mut all = lines.clone().filter_map(|line| line.split_once(": "));
+        all.find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+            .unwrap_or_default()
+    };
+    let said = header("authorization")
+        .strip_prefix("AWS4-HMAC-SHA256 ")
+        .unwrap_or_default();
+    let of = |name: &str| {
+        said.split(", ")
+            .find_map(|part| part.strip_prefix(name))
+            .unwrap_or_default()
+    };
+    let scope = of("Credential=AKIDEXAMPLE/");
+    let names = of("SignedHeaders=");
+    for needed in ["host", "x-amz-date"]
+        .into_iter()
+        .chain((method == "POST").then_some("x-target"))
+    {
+        assert!(names.split(';').any(|name| name == needed), "{names}");
+    }
+    let hash = |of: &str| HEXLOWER.encode(digest::digest(&digest::SHA256, of.as_bytes()).as_ref());
+    let headers: String = names
+        .split(';')
+        .map(|name| format!("{name}:{}\n", header(name)))
+        .collect();
+    let request = format!(
+        "{method}\n{path}\n{query}\n{headers}\n{names}\n{}",
+        hash(body)
+    );
+    let text = format!(
+        "AWS4-HMAC-SHA256\n{}\n{scope}\n{}",
+        header("x-amz-date"),
+        hash(&request)
+    );
+    let sign = |key: &[u8], of: &str| {
+        hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), of.as_bytes())
+            .as_ref()
+            .to_vec()
+    };
+    let key = scope
+        .split('/')
+        .fold(format!("AWS4{KEY}").into_bytes(), |key, part| {
+            sign(&key, part)
+        });
+    assert!(
+        scope.ends_with("/eu-west-1/codebuild/aws4_request"),
+        "{said}"
+    );
+    of("Signature=") == HEXLOWER.encode(&sign(&key, &text))
 }
 
 /// The daemon ends before its folder goes.
@@ -154,6 +278,26 @@ name = "repo"
 kind = "github"
 url = "http://127.0.0.1:{port}/hub"
 auth = "env://TRACKER_KEY"
+[[credentials]]
+name = "cloud"
+kind = "service"
+url = "http://127.0.0.1:{port}/cloud"
+auth = "env://TRACKER_KEY"
+app = "env://TRACKER_KEY"
+[credentials.oauth]
+url = "http://127.0.0.1:{port}/login"
+client = "sei"
+grant = "refresh_token"
+scope = "builds:write"
+[[credentials]]
+name = "aws"
+kind = "service"
+url = "http://127.0.0.1:{port}/aws"
+auth = "env://TRACKER_KEY"
+[credentials.aws]
+key = "AKIDEXAMPLE"
+region = "eu-west-1"
+service = "codebuild"
 "#
         );
         let (s, _up) = Space::new(&config);
@@ -166,19 +310,30 @@ auth = "env://TRACKER_KEY"
         }
     }
 
-    fn install(&self) -> String {
+    /// One whose request goes to where this credential is for.
+    fn install_for(&self, credential: &str) -> String {
+        let made = self.package(credential, "1", None, |_, _| ());
+        self.approve(&made)
+    }
+
+    /// The file and the digest of a version that is different in this from the first.
+    fn package(
+        &self,
+        credential: &str,
+        version: &str,
+        key: Option<&str>,
+        change: impl FnOnce(&mut Value, &mut String),
+    ) -> (String, String) {
         let place = self.author.0.path().join("ci");
         fs::create_dir_all(&place).unwrap();
-        fs::write(place.join("run"), PROGRAM).unwrap();
-        fs::set_permissions(place.join("run"), PermissionsExt::from_mode(0o755)).unwrap();
         let offer = |effect: &str| {
             json!({ "version": 1, "about": "Builds", "effect": effect,
                 "input": { "type": "object" }, "output": { "type": "object" } })
         };
-        let at = format!("http://127.0.0.1:{}/ci/builds", self.service.port);
+        let at = format!("http://127.0.0.1:{}/{credential}/builds", self.service.port);
         let branch = json!({ "type": "object", "additionalProperties": false, "required": ["branch"],
             "properties": { "branch": { "type": "string" } } });
-        let manifest = json!({ "sei_plugin": "1.0", "id": "example/ci", "version": "1",
+        let mut manifest = json!({ "sei_plugin": "1.0", "id": "example/ci", "version": version,
             "source": "https://example.com/c", "about": "Starts builds",
             "run": { "any": "run" }, "files": ["run"],
             "provides": { "ci.build": offer("write"), "ci.show": offer("read") },
@@ -189,15 +344,35 @@ auth = "env://TRACKER_KEY"
                 "body": { "ref": "refs/heads/{branch}", "key": "{operation}" },
                 "answer": { "id": "build.id" },
                 "look": { "url": format!("{at}?key={{operation}}"), "list": "builds", "key": "key" } } } });
+        let mut program = PROGRAM.replace("VERSION", version);
+        change(&mut manifest, &mut program);
+        fs::write(place.join("run"), program).unwrap();
+        fs::set_permissions(place.join("run"), PermissionsExt::from_mode(0o755)).unwrap();
         fs::write(place.join("plugin.json"), manifest.to_string()).unwrap();
-        let made = self.author.sei(&["plugin", "pack", "ci"]);
+        let key = key.map(|key| ["--key", key]);
+        let pack = ["plugin", "pack", "ci"];
+        let made = [&pack[..], key.as_ref().map_or(&[], |key| &key[..])].concat();
+        let made = self.author.sei(&made);
         assert!(made.status.success(), "{}", text(&made.stderr));
         let made = text(&made.stdout);
         let (file, digest) = made.trim().split_once("\ndigest ").unwrap();
         let file = self.author.0.path().join(file);
-        let install = ["plugin", "install", file.to_str().unwrap(), "--project"];
-        let more = [&self.s.project, "--approve", digest];
-        self.s.done(&[&install[..], &more].concat());
+        (file.to_str().unwrap().to_owned(), digest.to_owned())
+    }
+
+    fn install(&self, file: &str, more: &[&str]) -> Output {
+        let install = ["plugin", "install", file, "--project", &self.s.project];
+        // An agent can do what needs nobody.
+        let mut command = self.s.command(&[&install[..], more].concat());
+        if more == ["--update"] {
+            command.env("CLAUDECODE", "1");
+        }
+        command.output().unwrap()
+    }
+
+    fn approve(&self, (file, digest): &(String, String)) -> String {
+        let done = self.install(file, &["--approve", digest]);
+        assert!(done.status.success(), "{}", text(&done.stderr));
         let list = ["plugin", "list", "--project", &self.s.project, "--json"];
         let plugin = self.s.json(&list)["plugins"][0]["id"].take();
         let plugin = plugin.as_str().unwrap().to_owned();
@@ -208,9 +383,32 @@ auth = "env://TRACKER_KEY"
     }
 
     fn allow(&self, plugin: &str, more: &[&str]) -> String {
-        let allow = ["plugin", "allow", plugin, "build", "--credential", "ci"];
+        self.allow_with(plugin, "ci", more)
+    }
+
+    fn allow_with(&self, plugin: &str, credential: &str, more: &[&str]) -> String {
+        let allow = [
+            "plugin",
+            "allow",
+            plugin,
+            "build",
+            "--credential",
+            credential,
+        ];
         let said = self.s.done(&[&allow[..], more].concat());
         said.split_whitespace().next().unwrap().to_owned()
+    }
+
+    /// Have its workflow begin with each push, and return where those are told.
+    fn listens(&self, plugin: &str) -> String {
+        let add = ["channel", "add", "repo", "--project", &self.s.project];
+        self.s.done(&[&add[..], &["--allow", "ann"]].concat());
+        let channel = || self.s.json(&["channel", "list", "--json"])["channels"][0].take();
+        wait_for("the address", || channel()["address"].is_string());
+        let id = channel()["channel_id"].as_str().unwrap().to_owned();
+        let on = ["plugin", "on", plugin, "ci.again", "--channel", &id];
+        self.s.done(&[&on[..], &["--event", "push"]].concat());
+        channel()["address"].as_str().unwrap().to_owned()
     }
 
     fn call(&self, capability: &str, branch: &str) -> Command {
@@ -238,6 +436,16 @@ auth = "env://TRACKER_KEY"
         all.find(|card| card["kind"] == "request").cloned()
     }
 
+    /// Whether one of these is anywhere in the folder of the Space.
+    fn keeps(&self, texts: &[&str]) -> String {
+        let mut look = Command::new("grep");
+        look.arg("-rlaF");
+        for one in texts {
+            look.args(["-e", one]);
+        }
+        text(&look.arg(self.s.dir.path()).output().unwrap().stdout)
+    }
+
     fn die(&self) {
         let home = self.s.dir.path();
         signal(daemon_pid(home), nix::sys::signal::Signal::SIGKILL);
@@ -249,7 +457,7 @@ auth = "env://TRACKER_KEY"
 #[test]
 fn a_plugin_has_only_what_the_user_allowed_sent_and_never_sees_with_what() {
     let r = Requested::new();
-    let plugin = r.install();
+    let plugin = r.install_for("ci");
     let refused = |branch: &str| {
         let before = r.service.asked();
         let told = r.build(branch);
@@ -297,18 +505,13 @@ fn a_plugin_has_only_what_the_user_allowed_sent_and_never_sees_with_what() {
     assert!(refused("main").contains("did not allow"));
 
     // The service repeats the key each time. Nothing of that is kept, or told to anybody.
-    let found = Command::new("grep")
-        .args(["-rlaF", KEY])
-        .arg(r.s.dir.path())
-        .output()
-        .unwrap();
-    assert_eq!(text(&found.stdout), "");
+    assert_eq!(r.keeps(&[KEY]), "");
 }
 
 #[test]
 fn a_request_without_an_answer_is_looked_for_and_never_sent_again() {
     let r = Requested::new();
-    let plugin = r.install();
+    let plugin = r.install_for("ci");
     r.allow(&plugin, &[]);
     r.s.done(&["plugin", "hook", &plugin, "ci.held"]);
     let held = r.build("held");
@@ -366,15 +569,9 @@ fn a_request_without_an_answer_is_looked_for_and_never_sent_again() {
 #[test]
 fn a_step_of_a_workflow_has_a_request_sent_and_goes_on_with_what_became_of_it() {
     let r = Requested::new();
-    let plugin = r.install();
+    let plugin = r.install_for("ci");
     r.allow(&plugin, &[]);
-    let add = ["channel", "add", "repo", "--project", &r.s.project];
-    r.s.done(&[&add[..], &["--allow", "ann"]].concat());
-    let channel = || r.s.json(&["channel", "list", "--json"])["channels"][0].take();
-    wait_for("the address", || channel()["address"].is_string());
-    let id = channel()["channel_id"].as_str().unwrap().to_owned();
-    let on = ["plugin", "on", &plugin, "ci.again", "--channel", &id];
-    r.s.done(&[&on[..], &["--event", "push"]].concat());
+    let address = r.listens(&plugin);
     let event = json!({ "ref": "refs/heads/main", "after": "c1", "before": "c0", "sender": { "login": "ann" },
         "repository": { "full_name": "acme/api" } });
     let flow = || {
@@ -383,7 +580,6 @@ fn a_step_of_a_workflow_has_a_request_sent_and_goes_on_with_what_became_of_it() 
     };
     // The daemon dies after the step, before anybody knows how the request ended.
     r.service.next("hang");
-    let address = channel()["address"].as_str().unwrap().to_owned();
     let told = channels::post(&address, "push", "1", &event.to_string(), KEY);
     assert_eq!(told, 202);
     wait_for("it to be asked", || r.service.asked() == 1);
@@ -406,4 +602,198 @@ fn a_step_of_a_workflow_has_a_request_sent_and_goes_on_with_what_became_of_it() 
         "{note}"
     );
     assert_eq!(r.service.asked(), 1);
+}
+
+#[test]
+fn a_token_comes_only_from_the_login_service_and_only_as_wide_as_it_was_written_down() {
+    let r = Requested::new();
+    let plugin = r.install_for("cloud");
+    let allowed = r.allow_with(&plugin, "cloud", &[]);
+    let login = |how: &'static str| r.service.builds.lock().unwrap().login = how;
+    let logins = || r.service.builds.lock().unwrap().logins;
+    // The secret of the client is not for anybody else.
+    let allow = [
+        "plugin",
+        "allow",
+        &plugin,
+        "build",
+        "--credential",
+        "cloud/app",
+    ];
+    r.s.refused(&allow);
+
+    for (how, why) in [
+        ("no", "400 invalid_grant"),
+        ("wide", "more than the scope"),
+        ("moved", "elsewhere"),
+    ] {
+        login(how);
+        let told = r.build("a");
+        let said = told["refused"]["why"].as_str().unwrap();
+        assert!(said.contains(why) && !said.contains(KEY), "{said}");
+    }
+    // Whatever is taken back while the token is on its way counts.
+    login("slow");
+    let before = logins();
+    let client = r
+        .call("ci.build", "a")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for("the login", || logins() > before);
+    r.s.done(&["plugin", "disallow", &allowed]);
+    let told = text(&client.wait_with_output().unwrap().stdout);
+    assert!(told.contains("nothing allows it any more"), "{told}");
+    assert_eq!(r.service.asked(), 0, "nothing went out so far");
+
+    r.allow_with(&plugin, "cloud", &[]);
+    let before = logins();
+    let state = || r.build("a")["answer"]["output"]["state"].take();
+    assert_eq!((state(), state()), (json!("done"), json!("done")));
+    assert_eq!(
+        logins(),
+        before,
+        "the same token, for as long as it is good"
+    );
+    // The service no longer takes it. A new one is for the next request, not for this one again.
+    r.service.next("expired");
+    assert_eq!((state(), r.service.asked()), (json!("failed"), 3));
+    login("short");
+    let before = logins();
+    assert_eq!((state(), state()), (json!("done"), json!("done")));
+    assert_eq!((logins(), r.service.asked()), (before + 2, 5));
+    assert_eq!(r.keeps(&[KEY, "synth-access", "another-one"]), "");
+}
+
+#[test]
+fn a_request_to_aws_is_signed_as_it_leaves_and_the_key_stays_here() {
+    let r = Requested::new();
+    let plugin = r.install_for("aws");
+    r.allow_with(&plugin, "aws", &[]);
+    let told = r.build("a b/ü")["answer"]["output"].take();
+    assert_eq!(told["state"], "done", "{told}");
+    // Looking for one is signed as well.
+    r.service.next("lost");
+    assert_eq!(r.build("b")["answer"]["output"]["state"], "unknown");
+    wait_for("it to be found", || r.sent()[0]["state"] == "sent");
+    assert_eq!(r.service.asked(), 2);
+    // Nothing else can have anything signed, or gets the key.
+    let agents = [
+        "project",
+        "outbound",
+        &r.s.project,
+        "--allow",
+        "svc:aws:/builds",
+    ];
+    assert!(r.s.refused(&agents).contains("only signs"));
+    let asked = r.service.builds.lock().unwrap().asked.join("\n");
+    assert!(!asked.contains(KEY));
+    let signature = asked.split("Signature=").nth(1).unwrap();
+    assert_eq!(r.keeps(&[KEY, &signature[..64]]), "");
+}
+
+#[test]
+fn work_that_waits_goes_on_in_another_version_and_what_it_sent_is_not_sent_again() {
+    let r = Requested::new();
+    assert!(r.author.sei(&["plugin", "key", "mine"]).status.success());
+    let pack = |version: &str, reads: u32, dies: bool| {
+        r.package("ci", version, Some("mine"), |manifest, program| {
+            manifest["workflows"]["ci.again"]["version"] = json!(reads);
+            manifest["workflows"]["ci.again"]["once_for"] = json!("after");
+            *program = match dies {
+                true => "#!/bin/sh\nexit 3\n".into(),
+                false => program.replace("WAITS = False", "WAITS = True"),
+            };
+        })
+    };
+    let plugin = r.approve(&pack("1", 1, false));
+    r.allow(&plugin, &[]);
+    let address = r.listens(&plugin);
+    let told = std::cell::Cell::new(0);
+    let tell = |kind: &str, mut event: Value| {
+        told.set(told.get() + 1);
+        event["sender"] = json!({ "login": "ann" });
+        event["repository"] = json!({ "full_name": "acme/api" });
+        let got = channels::post(
+            &address,
+            kind,
+            &told.get().to_string(),
+            &event.to_string(),
+            KEY,
+        );
+        assert_eq!(got, 202);
+    };
+    let push = |sha: &str| {
+        let event = json!({ "ref": "refs/heads/main", "after": sha, "before": "c0" });
+        tell("push", event);
+    };
+    let checked = |sha: &str| {
+        let run = json!({ "id": told.get(), "name": "build", "head_sha": sha,
+            "check_suite": { "head_branch": "main" } });
+        tell(
+            "check_run",
+            json!({ "action": "completed", "check_run": run }),
+        );
+    };
+    let flows = || {
+        let all = ["plugin", "flows", "--project", &r.s.project, "--json"];
+        r.s.json(&all)["flows"].as_array().unwrap().clone()
+    };
+    // The last one first.
+    let waits = |nth: usize| {
+        let all = flows();
+        all.len() > nth && all[nth]["waits_for"]["on"].is_array()
+    };
+    let update = |of: &(String, String)| {
+        let out = r.install(&of.0, &["--update"]);
+        match out.status.success() {
+            true => Ok(()),
+            false => Err(text(&out.stderr)),
+        }
+    };
+    let version = || {
+        let list = ["plugin", "list", "--project", &r.s.project, "--json"];
+        r.s.json(&list)["plugins"][0]["version"].take()
+    };
+    push("c1");
+    wait_for("it to wait", || waits(0));
+    assert_eq!(r.service.asked(), 1);
+
+    let three = pack("3", 1, false);
+    assert!(update(&three).unwrap_err().contains("did not say"));
+    r.s.done(&["plugin", "trust", &plugin]);
+    let said = update(&pack("2", 1, true)).unwrap_err();
+    assert!(said.contains("the one from before stays"), "{said}");
+    assert_eq!(version(), "1");
+    update(&three).unwrap();
+    assert_eq!(version(), "3");
+    checked("c1");
+    wait_for("the first to end", || flows()[0]["phase"] == "done");
+    assert_eq!(flows()[0]["note"], "ended by 3");
+    assert_eq!((r.service.asked(), flows().len()), (1, 1));
+
+    // The next one cannot read what this one kept.
+    push("c2");
+    wait_for("it to wait", || waits(0));
+    push("c3");
+    wait_for("it to wait", || waits(0) && waits(1));
+    let four = pack("4", 2, false);
+    assert!(
+        update(&four)
+            .unwrap_err()
+            .contains("wants more than before")
+    );
+    assert_eq!(r.approve(&four), plugin);
+    checked("c2");
+    wait_for("the second to end", || flows()[1]["phase"] == "done");
+    assert_eq!(flows()[1]["note"], "ended by 3");
+    r.s.done(&["plugin", "refuse", &three.1, "--project", &r.s.project]);
+    checked("c3");
+    push("c4");
+    assert_eq!(flows()[0]["phase"], "paused");
+    assert_eq!(
+        (r.service.asked(), flows().len()),
+        (3, 3),
+        "nothing began anew"
+    );
 }

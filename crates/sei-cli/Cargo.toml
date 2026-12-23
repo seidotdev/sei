@@ -31,6 +31,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["io-std", "rt-multi-thread", "signal", "time"] }
 
 [dev-dependencies]
+data-encoding = "2"
 sei-client = { path = "../sei-client" }
 sei-relay = { path = "../sei-relay" }
 sei-store = { path = "../sei-store" }

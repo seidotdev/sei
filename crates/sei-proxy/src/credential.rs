@@ -4,7 +4,10 @@ use data_encoding::BASE64;
 use hyper::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use sei_types::policy::{AuthRef, ModelApi};
 use serde::Deserialize;
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant, SystemTime},
+};
 use url::Url;
 
 /// How long another program may take to hand over a secret, which may mean asking the user.
@@ -57,6 +60,41 @@ pub struct Credential {
     /// For a model: only pay with it while the harness's own login is at its limit.
     #[serde(default)]
     pub fallback: bool,
+    /// For a service that wants a token of its own for a while, which `auth` gets there.
+    #[serde(default)]
+    pub oauth: Option<Oauth>,
+    /// For a service of AWS: `auth` signs each request and is never sent.
+    #[serde(default)]
+    pub aws: Option<Aws>,
+}
+
+/// Where a login service hands out tokens, and who asks.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Oauth {
+    pub url: Url,
+    pub client: String,
+    /// What `auth` is: a refresh token, or the secret of the client.
+    pub grant: OauthGrant,
+    /// All that a token may be good for. One that is good for more is not used.
+    #[serde(default)]
+    pub scope: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OauthGrant {
+    RefreshToken,
+    ClientCredentials,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Aws {
+    /// The ID of the access key, which is no secret.
+    pub key: String,
+    pub region: String,
+    pub service: String,
 }
 
 fn nowhere() -> Url {
@@ -70,6 +108,12 @@ impl Credential {
             name: format!("{}/app", self.name),
             auth: self.app.clone()?,
             app: None,
+            // The secret of a client is only for its login service, so nobody can ask for it.
+            kind: match self.oauth {
+                Some(_) => Kind::Webhook,
+                None => self.kind,
+            },
+            oauth: None,
             ..self.clone()
         })
     }
@@ -111,10 +155,46 @@ impl Credential {
         if self.kind == Kind::Git && url.path() != "/" {
             return Err("the url of a Git host has no path");
         }
-        if (self.kind == Kind::Slack) != self.app.is_some() && self.kind != Kind::Github {
+        // Beside a refresh token, a client may have a secret as well.
+        let refreshes = |o: &Oauth| o.grant == OauthGrant::RefreshToken;
+        let may = self.kind == Kind::Github || self.oauth.as_ref().is_some_and(refreshes);
+        if (self.kind == Kind::Slack) != self.app.is_some() && !may {
             return Err(
-                "app is set for kind = \"slack\" and may be for \"github\", and only there",
+                "app is set for kind = \"slack\", and may be for \"github\" and beside a refresh token",
             );
+        }
+        if (self.oauth.is_some() || self.aws.is_some()) && self.kind != Kind::Service {
+            return Err("oauth and aws are set only for kind = \"service\"");
+        }
+        if self.aws.is_some() && (self.oauth.is_some() || self.header.is_some()) {
+            return Err("aws needs no oauth and no header");
+        }
+        if let Some(Oauth { url, client, .. }) = &self.oauth {
+            if url.scheme() != "https" && !(test && url.scheme() == "http") {
+                return Err("the url of oauth starts with https://");
+            }
+            if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+                return Err("the url of oauth has only a host, a path and a query");
+            }
+            if client.is_empty() {
+                return Err("the client of oauth is not empty");
+            }
+        }
+        if let Some(Aws {
+            key,
+            region,
+            service,
+        }) = &self.aws
+        {
+            let word = |of: &String| {
+                !of.is_empty() && of.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            };
+            if ![key, region, service].into_iter().all(word) {
+                return Err("aws has the ID of an access key, a region and a service");
+            }
+            if service == "s3" {
+                return Err("aws does not cover s3, which signs in another way");
+            }
         }
         if (self.kind == Kind::Llm) != self.harness.is_some() {
             return Err("harness is set for kind = \"llm\", and only there");
@@ -170,27 +250,36 @@ impl Credential {
         if kept.len() < 8 || kept.len() > MAX_SECRET {
             return Err(format!("the credential {} is empty or no key", self.name));
         }
+        self.carried(kept)
+    }
+
+    /// What goes into a request so that it carries `kept`.
+    pub fn carried(&self, kept: &str) -> Result<Secret, String> {
         let (name, value) = match (&self.header, self.kind) {
+            // What signs is never sent, and unsigned a request is good for nothing.
+            _ if self.aws.is_some() => (Some(AUTHORIZATION), "unsigned".into()),
             (Some(header), _) => (header.parse().ok(), kept.to_owned()),
             (None, Kind::Git) => {
                 // Every Git host takes a token under this name or ignores the name.
-                let pair = format!("x-access-token:{kept}");
-                (
-                    Some(AUTHORIZATION),
-                    format!("Basic {}", BASE64.encode(pair.as_bytes())),
-                )
+                (Some(AUTHORIZATION), basic("x-access-token", kept))
             }
             (None, _) => (Some(AUTHORIZATION), format!("Bearer {kept}")),
         };
-        let mut value = HeaderValue::from_str(&value)
+        let value = HeaderValue::from_str(&value)
             .map_err(|_| format!("the credential {} is no key", self.name))?;
-        value.set_sensitive(true);
-        Ok(Secret {
-            header: name.ok_or("the header is not one")?,
+        Ok(Secret::new(
+            name.ok_or("the header is not one")?,
             value,
-            shown: kept.to_owned(),
-        })
+            kept,
+        ))
     }
+}
+
+fn basic(name: &str, secret: &str) -> String {
+    format!(
+        "Basic {}",
+        BASE64.encode(format!("{name}:{secret}").as_bytes())
+    )
 }
 
 /// A credential in memory. It has no `Debug`, so that it cannot end up in a log.
@@ -199,15 +288,123 @@ pub struct Secret {
     pub header: HeaderName,
     pub value: HeaderValue,
     shown: String,
+    /// What it was made from.
+    from: Vec<String>,
+    until: Option<Instant>,
 }
 
 impl Secret {
+    fn new(header: HeaderName, mut value: HeaderValue, shown: &str) -> Self {
+        value.set_sensitive(true);
+        Self {
+            header,
+            value,
+            shown: shown.to_owned(),
+            from: Vec::new(),
+            until: None,
+        }
+    }
+
+    /// A token that a login service gave for `from`, for as long as it is good.
+    pub fn lasting(mut self, from: &[&Secret], until: Option<Instant>) -> Self {
+        self.from = from.iter().map(|one| one.shown.clone()).collect();
+        self.until = until;
+        self
+    }
+
+    pub fn fresh(&self) -> bool {
+        self.until.is_none_or(|until| until > Instant::now())
+    }
+
+    /// With this and the text of a form, a client asks its login service for a token.
+    pub fn asks(&self, of: &Oauth, client: Option<&Secret>) -> Result<(Self, String), String> {
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        let secret = match of.grant {
+            OauthGrant::RefreshToken => {
+                form.append_pair("grant_type", "refresh_token");
+                form.append_pair("refresh_token", &self.shown);
+                client
+            }
+            OauthGrant::ClientCredentials => {
+                form.append_pair("grant_type", "client_credentials");
+                Some(self)
+            }
+        };
+        if !of.scope.is_empty() {
+            form.append_pair("scope", &of.scope);
+        }
+        let plain = |text: &str| url::form_urlencoded::byte_serialize(text.as_bytes()).collect();
+        let (header, value) = match secret {
+            Some(secret) => {
+                let (name, secret): (String, String) = (plain(&of.client), plain(&secret.shown));
+                (AUTHORIZATION, basic(&name, &secret))
+            }
+            // Without a secret, a client only says who it is.
+            None => {
+                form.append_pair("client_id", &of.client);
+                (hyper::header::ACCEPT, "application/json".into())
+            }
+        };
+        let value = HeaderValue::from_str(&value).map_err(|_| "the client is not one")?;
+        let with = Self::new(header, value, &self.shown);
+        Ok((
+            with.lasting(&client.into_iter().collect::<Vec<_>>(), None),
+            form.finish(),
+        ))
+    }
+
+    /// The signature of exactly this request, and the headers that belong to it.
+    pub fn signs(
+        &self,
+        aws: &Aws,
+        method: &str,
+        url: &Url,
+        headers: &[(String, String)],
+        body: &[u8],
+        now: SystemTime,
+    ) -> Result<(Self, Vec<(String, String)>), String> {
+        use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
+        let no = |e: &dyn std::fmt::Display| format!("it cannot be signed: {e}");
+        let identity = aws_credential_types::Credentials::builder()
+            .access_key_id(&aws.key)
+            .secret_access_key(&self.shown)
+            .provider_name("sei")
+            .build()
+            .into();
+        let with = aws_sigv4::sign::v4::SigningParams::builder()
+            .identity(&identity)
+            .region(&aws.region)
+            .name(&aws.service)
+            .time(now)
+            .settings(SigningSettings::default())
+            .build()
+            .map_err(|e| no(&e))?
+            .into();
+        let named = headers.iter().map(|(n, v)| (n.as_str(), v.as_str()));
+        let what = SignableRequest::new(method, url.as_str(), named, SignableBody::Bytes(body));
+        let signed = sign(what.map_err(|e| no(&e))?, &with).map_err(|e| no(&e))?;
+        let (made, signature) = signed.into_parts();
+        let (made, _) = made.into_parts();
+        let made = made.into_iter();
+        let (own, also): (Vec<_>, Vec<_>) = made
+            .map(|one| (one.name().to_owned(), one.value().to_owned()))
+            .partition(|(name, _)| name == "authorization");
+        let [(_, value)] = &own[..] else {
+            return Err("it cannot be signed".into());
+        };
+        let value = HeaderValue::from_str(value).map_err(|e| no(&e))?;
+        // Whoever has the signature can send the same once more, for a while.
+        let own = Self::new(AUTHORIZATION, value, &signature);
+        Ok((own.lasting(&[self], None), also))
+    }
+
     /// Every form in which an answer could repeat it.
     pub fn forms(&self) -> Vec<Bytes> {
         let value = self.value.as_bytes();
         let sent = value.strip_prefix(b"Basic ").unwrap_or_default();
-        [self.shown.as_bytes(), sent]
-            .into_iter()
+        self.texts()
+            .map(str::as_bytes)
+            .chain([sent])
             .filter(|form| !form.is_empty())
             .map(Bytes::copy_from_slice)
             .collect()
@@ -216,6 +413,13 @@ impl Secret {
     /// The credential as it is kept, for whoever removes it from text.
     pub fn text(&self) -> &str {
         &self.shown
+    }
+
+    /// The same, and what it was made from.
+    pub fn texts(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.shown)
+            .chain(&self.from)
+            .map(String::as_str)
     }
 }
 

@@ -119,7 +119,7 @@ const OPERATION: &str = "operation";
 const BODY: usize = 256 << 10;
 const KEPT: usize = 1000;
 /// Headers that Sei sets, that are about the connection, or that would say who asks.
-const OWN: [&str; 16] = [
+const OWN: [&str; 19] = [
     "accept-encoding",
     "authorization",
     "connection",
@@ -135,6 +135,9 @@ const OWN: [&str; 16] = [
     "transfer-encoding",
     "upgrade",
     "user-agent",
+    "x-amz-content-sha256",
+    "x-amz-date",
+    "x-amz-security-token",
     "x-api-key",
 ];
 

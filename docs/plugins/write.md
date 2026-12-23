@@ -117,6 +117,8 @@ Its `output` has the new `state`, at most 64 KB, and exactly one of these:
 
 A step can be asked for twice, and only one answer counts. So only decide in it, and do nothing.
 
+Raise the `version` of a workflow when it can no longer read the `state` that an earlier package kept. Work that is under way then stays with the earlier package.
+
 ## Look at what leaves
 
 A hook is asked before something leaves the project, or told after it did.
@@ -171,7 +173,7 @@ Your program has no network. Instead, `plugin.json` says what Sei can send for i
 Ask for one as a [step of a workflow](#work-that-goes-on), or with `send` during a call whose `effect` is `write`. You then get:
 
 - `operation`: the ID.
-- `state`: `done`, `failed` if the service refused it, or `unknown` if nobody can say. For `send` that includes an answer that did not come. A workflow goes on only when it is known.
+- `state`: `done`, `failed` if the service said no, `refused` if Sei did not send it after all, or `unknown` if nobody can say. For `send` that includes an answer that did not come. A workflow goes on only when it is known.
 - `answer`, and `why` if it is not `done`.
 
 What Sei does not send at all, it refuses with the reason. It sends each request once and never again, so do not ask for another one because of `unknown`. Until that is settled, Sei refuses more of the same kind anyway.
@@ -242,3 +244,9 @@ Pass on what the agent says, and nothing that it did not say. Sei tries it out i
 ## Sign it
 
 `sei plugin key <file>` makes a key, and `sei plugin pack <folder> --key <file>` signs with it. Your users then see that the next version is from you too. Keep the file: who has it can publish as you.
+
+## Publish a new version
+
+Raise the `version` of the package, with numbers and dots only, such as `1.10.0`. If your users trust your later versions, this one takes the place of the old one without a question, as long as it asks for nothing more.
+
+Before that, Sei starts it once with a `call` for `sei.check`. Any answer in 10 seconds will do, also `failed`. `sei_plugin::serve` gives one.

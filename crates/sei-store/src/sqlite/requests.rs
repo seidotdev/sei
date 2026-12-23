@@ -39,7 +39,7 @@ fn parse<T: std::str::FromStr>(text: String) -> Result<T> {
     text.parse().map_err(|_| StoreError::Reconcile)
 }
 
-fn some(db: &Connection, also: &str, of: &str) -> Result<Vec<PluginRequest>> {
+pub(super) fn some(db: &Connection, also: &str, of: &str) -> Result<Vec<PluginRequest>> {
     let mut query = db.prepare_cached(&format!(
         "SELECT q.id,q.plugin_id,p.package,q.request,q.credential,q.said_json,q.only_json,q.created_at,
                 p.removed_at IS NULL,{HOLDS}

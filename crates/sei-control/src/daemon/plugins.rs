@@ -37,6 +37,8 @@ const LEAVE: Duration = Duration::from_millis(500);
 const GONE: Duration = Duration::from_secs(5);
 /// How long one that is asked before something is done may take. Somebody waits for that.
 const VETO: Duration = Duration::from_secs(60);
+/// How long a version has to show that it can run, before it takes the place of another one.
+const TRIAL: Duration = Duration::from_secs(10);
 /// How long one stays ready that nobody uses. Its files are checked again after that.
 const IDLE: Duration = Duration::from_secs(600);
 /// How many plugins may wait for one another.
@@ -121,7 +123,7 @@ pub(super) async fn look(shared: &Shared, params: &Value) -> Result<Value, SeiEr
 
 /// The user approves or refuses exactly what was looked at.
 pub(super) async fn decide(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
-    let (path, project, new, _, _) = looked(shared, params).await?;
+    let (path, project, new, _, there) = looked(shared, params).await?;
     if params["digest"].as_str() != Some(&new.digest) {
         return Err(error(
             ErrorCode::Conflict,
@@ -129,22 +131,82 @@ pub(super) async fn decide(shared: &Shared, params: &Value) -> Result<Value, Sei
         ));
     }
     if params["approve"] != true {
+        let _one = shared.plugins.changing.lock().await;
         shared.store.refuse_plugin(project, &new).await?;
+        drop_version(shared, &new.digest).await?;
         return Ok(json!({ "refused": new.digest }));
     }
+    place(shared, path, project, &new, there, false).await
+}
+
+/// Put a later version in place that nobody looked at, if the user allowed that before.
+pub(super) async fn update(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let (path, project, new, _, there) = looked(shared, params).await?;
+    place(shared, path, project, &new, there, true).await
+}
+
+async fn place(
+    shared: &Shared,
+    path: PathBuf,
+    project: ProjectId,
+    new: &PluginContent,
+    there: Option<Plugin>,
+    by_itself: bool,
+) -> Result<Value, SeiError> {
     let _one = shared.plugins.changing.lock().await;
-    let _asked = shared.plugins.asked.write().await;
+    if by_itself {
+        // Nothing of it runs before that is clear, not even alone.
+        shared.store.may_update_plugin(project, new).await?;
+    }
     let (space, digest) = (shared.path.clone(), new.digest.clone());
     blocking(move || plugin::unpack(&path, &digest, &space)).await?;
-    let done = (shared.store).install_plugin(project, &new).await;
+    let done = async {
+        // Whatever cannot even start does not take the place of what works.
+        if there.is_some_and(|there| there.content.digest != new.digest) {
+            tries(shared, new).await?;
+        }
+        let _asked = shared.plugins.asked.write().await;
+        match by_itself {
+            true => shared.store.update_plugin(project, new).await,
+            false => shared.store.install_plugin(project, new).await,
+        }
+    };
+    let done: Result<Plugin, SeiError> = done.await;
     tidy(shared).await?;
+    // Its work was waiting for this, or goes on with it.
+    shared.alarm.notify_one();
     Ok(json!(done?))
 }
 
-/// Delete what no project has any more.
+/// The user never wants a version of before again.
+pub(super) async fn refuse(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let digest = params["digest"].as_str().unwrap_or_default();
+    let _one = shared.plugins.changing.lock().await;
+    (shared.store.refuse_version(project_of(params)?, digest)).await?;
+    drop_version(shared, digest).await?;
+    Ok(json!({ "refused": digest }))
+}
+
+pub(super) async fn follow(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let on = params["on"] == true;
+    shared.store.follow_plugin(plugin_of(params)?, on).await?;
+    Ok(json!({}))
+}
+
+/// End what this version does right now, and delete it if nothing needs it.
+async fn drop_version(shared: &Shared, digest: &str) -> Result<(), SeiError> {
+    let mut up = shared.plugins.up.lock().await;
+    for (_, one) in up.iter().filter(|((_, of), _)| of == digest) {
+        end(&one.fiber).await.map_err(|why| invalid(&why))?;
+    }
+    up.retain(|(_, of), _| of != digest);
+    drop(up);
+    tidy(shared).await
+}
+
+/// Delete what nothing needs any more.
 async fn tidy(shared: &Shared) -> Result<(), SeiError> {
-    let all = shared.store.plugins(None).await?;
-    let used: Vec<_> = all.into_iter().map(|one| one.content.digest).collect();
+    let used = shared.store.plugin_versions().await?;
     let space = shared.path.clone();
     blocking(move || {
         plugin::tidy(&space, &used);
@@ -183,15 +245,7 @@ pub(super) async fn remove(shared: &Shared, params: &Value) -> Result<Value, Sei
     let _asked = shared.plugins.asked.write().await;
     shared.store.remove_plugin(plugin).await?;
     // From here on it can begin nothing. What it does now ends with it.
-    let mut up = shared.plugins.up.lock().await;
-    let ended = match up.get(&plugin) {
-        Some(one) => end(&one.fiber).await,
-        None => Ok(()),
-    };
-    if ended.is_ok() {
-        up.remove(&plugin);
-    }
-    drop(up);
+    let ended = end_all(&mut *shared.plugins.up.lock().await, plugin, None).await;
     tidy(shared).await?;
     Ok(json!({ "not_seen_gone": ended.err() }))
 }
@@ -204,7 +258,7 @@ pub(super) struct Plugins {
     changing: tokio::sync::Mutex<()>,
     /// What each installed plugin is as long as it is in use.
     root: OnceLock<rutis::Ctx>,
-    up: tokio::sync::Mutex<HashMap<PluginId, Up>>,
+    up: tokio::sync::Mutex<HashMap<(PluginId, String), Up>>,
 }
 
 /// One approved version of a plugin, found intact. Its calls end before it does.
@@ -278,16 +332,28 @@ async fn end(fiber: &FiberView) -> Result<(), String> {
     }
 }
 
+/// End what is up of this plugin, but not what is of `but`.
+async fn end_all(
+    up: &mut HashMap<(PluginId, String), Up>,
+    plugin: PluginId,
+    but: Option<i64>,
+) -> Result<(), String> {
+    let old = |(id, _): &(PluginId, String), one: &Up| *id == plugin && Some(one.generation) != but;
+    for (_, one) in up.iter().filter(|(id, one)| old(id, one)) {
+        end(&one.fiber).await?;
+    }
+    up.retain(|id, one| !old(id, one));
+    Ok(())
+}
+
 /// Make the plugin ready as it is approved now.
 async fn ready(shared: &Shared, plugin: &Plugin) -> Result<Ready, String> {
     let mut up = shared.plugins.up.lock().await;
-    if let Some(there) = up.get_mut(&plugin.id) {
-        if there.generation == plugin.generation {
-            there.used = Instant::now();
-            return Ok(there.ready.clone());
-        }
-        end(&there.fiber).await?;
-        up.remove(&plugin.id);
+    end_all(&mut up, plugin.id, Some(plugin.generation)).await?;
+    let id = (plugin.id, plugin.content.digest.clone());
+    if let Some(there) = up.get_mut(&id) {
+        there.used = Instant::now();
+        return Ok(there.ready.clone());
     }
     let root = shared
         .plugins
@@ -310,7 +376,7 @@ async fn ready(shared: &Shared, plugin: &Plugin) -> Result<Ready, String> {
         fiber,
         used: Instant::now(),
     };
-    up.insert(plugin.id, one);
+    up.insert(id, one);
     Ok(ready)
 }
 
@@ -329,13 +395,13 @@ pub(super) async fn stop_all(shared: &Shared) {
     let mut up = shared.plugins.up.lock().await;
     let mut ends = tokio::task::JoinSet::new();
     for (id, one) in up.iter() {
-        let (id, fiber) = (*id, one.fiber.clone());
+        let (id, fiber) = (id.clone(), one.fiber.clone());
         ends.spawn(async move { (id, end(&fiber).await) });
     }
     while let Some(ended) = ends.join_next().await {
         match ended {
             Ok((id, Ok(()))) => drop(up.remove(&id)),
-            Ok((id, Err(why))) => eprintln!("sei: {id}: {why}"),
+            Ok((id, Err(why))) => eprintln!("sei: {}: {why}", id.0),
             Err(e) => eprintln!("sei: {e}"),
         }
     }
@@ -358,6 +424,8 @@ struct Asked {
     limit: Duration,
     /// This plugin, whatever the project gets it from.
     only: Option<PluginId>,
+    /// This version of it, and not the one that is installed.
+    digest: Option<String>,
 }
 
 impl Asked {
@@ -464,9 +532,22 @@ async fn find(
         }
     };
     let there = shared.store.plugins(Some(asked.project)).await;
-    let plugin = (there.map_err(|e| none(e.message))?.into_iter())
+    let mut plugin = (there.map_err(|e| none(e.message))?.into_iter())
         .find(|plugin| plugin.id == id)
         .ok_or_else(|| none("there is no such plugin in this project".into()))?;
+    if let Some(digest) = &asked.digest {
+        let still = shared.store.approved_version(asked.project, digest).await;
+        if still.map_err(|e| none(e.message))? != Some(true) {
+            return Err(none("you refused the version that carries this on".into()));
+        }
+        let (space, digest) = (shared.path.clone(), digest.clone());
+        let old = blocking(move || {
+            let manifest = plugin::intact(&space, &digest)?;
+            std::io::Result::Ok((digest, json!(manifest)))
+        });
+        (plugin.content.digest, plugin.content.manifest) =
+            old.await.map_err(|e| none(e.message))?;
+    }
     let no = |why: String| (Some(Box::new(plugin.clone())), why);
     let manifest: Manifest =
         serde_json::from_value(plugin.content.manifest.clone()).map_err(|e| no(e.to_string()))?;
@@ -492,6 +573,101 @@ async fn find(
 
 type Ended = (PluginOutcome, Option<String>, Result<Value, String>);
 
+/// A program in a room of its own. It begins once it gets an empty line.
+struct Launched {
+    child: tokio::process::Child,
+    guard: Guard,
+    /// Where it sees its own files, and those of the project.
+    place: PathBuf,
+    project: Option<PathBuf>,
+    _own: tempfile::TempDir,
+}
+
+fn launch(
+    shared: &Shared,
+    digest: &str,
+    program: &str,
+    project: Option<&std::path::Path>,
+) -> std::io::Result<Launched> {
+    let own = tempfile::tempdir()?;
+    let mut placed = start(&Room {
+        space: &shared.path,
+        plugin: &plugin::place(&shared.path, digest),
+        program,
+        project,
+        own: own.path(),
+    })?;
+    let child = placed.command.spawn()?;
+    Ok(Launched {
+        guard: Guard::new(&child)?,
+        child,
+        place: placed.plugin,
+        project: placed.project,
+        _own: own,
+    })
+}
+
+/// Start a version that is to take the place of another one, alone and with nothing to do. Any
+/// answer shows that it can run here.
+async fn tries(shared: &Shared, new: &PluginContent) -> Result<(), SeiError> {
+    use sei_store::StopStore;
+    let no = |why: &str| {
+        let version = &new.version;
+        invalid(&format!(
+            "{version} is not put in place, and the one from before stays: {why}"
+        ))
+    };
+    let manifest: Manifest =
+        serde_json::from_value(new.manifest.clone()).map_err(|e| no(&e.to_string()))?;
+    if manifest.provides.is_empty() && manifest.workflows.is_empty() && manifest.hooks.is_empty() {
+        return Ok(());
+    }
+    let stops = shared.store.stops().await?;
+    if stops.iter().any(|stop| stop.scope == StopScope::Space) {
+        return Err(no("an emergency stop holds"));
+    }
+    let system = sei_plugin::manifest::system();
+    let program = manifest.program(&system);
+    let program = program.ok_or_else(|| no("it has no program for this machine"))?;
+    let started = launch(shared, &new.digest, program, None);
+    let mut it = started.map_err(|e| no(&format!("it could not be started: {e}")))?;
+    let errors = it.child.stderr.take();
+    let errors = errors.map(|from| tokio::spawn(last_words(from)));
+    let call = ToPlugin::Call(Call {
+        capability: sei_plugin::wire::CHECK.into(),
+        version: 1,
+        input: json!({}),
+        plugin: it.place.to_string_lossy().into_owned(),
+        project: None,
+    });
+    let answered = async {
+        let (to, from) = (it.child.stdin.as_mut()?, it.child.stdout.as_mut()?);
+        let _ = to
+            .write_all(format!("\n{}\n", json!(call)).as_bytes())
+            .await;
+        let mut line = Vec::new();
+        let mut from = BufReader::new(from).take(LINE as u64);
+        from.read_until(b'\n', &mut line).await.ok()?;
+        serde_json::from_slice::<FromPlugin>(&line).ok()
+    };
+    let answered = timeout(TRIAL, answered).await.ok().flatten();
+    let busy = Busy::new(&Arc::new(watch::channel(0).0));
+    if !gone(it.child, it.guard, busy, false).await {
+        return Err(no("it was told to end and was not seen gone"));
+    }
+    if answered.is_some() {
+        return Ok(());
+    }
+    let mut why = "it starts, but gives no answer".to_owned();
+    if let Some(errors) = errors
+        && let Ok(Ok(words)) = timeout(LEAVE, errors).await
+        && !words.is_empty()
+    {
+        why = format!("{why}: {words}");
+    }
+    Err(no(&why))
+}
+
 /// Start its program, talk with it, and see it gone.
 async fn run(
     shared: &Arc<Shared>,
@@ -514,24 +690,15 @@ async fn run(
             Err(e) => return failed(e.message),
         },
     };
-    let started = (|| {
-        let own = tempfile::tempdir()?;
-        let files = plugin::place(&shared.path, &plugin.content.digest);
-        let mut placed = start(&Room {
-            space: &shared.path,
-            plugin: &files,
-            program,
-            project: project.as_deref(),
-            own: own.path(),
-        })?;
-        std::io::Result::Ok((placed.command.spawn()?, placed.plugin, placed.project, own))
-    })();
-    let (mut child, place, project, _own) = match started {
+    let started = launch(shared, &plugin.content.digest, program, project.as_deref());
+    let Launched {
+        mut child,
+        guard,
+        place,
+        project,
+        _own,
+    } = match started {
         Ok(started) => started,
-        Err(e) => return failed(format!("it could not be started: {e}")),
-    };
-    let guard = match Guard::new(&child) {
-        Ok(guard) => guard,
         Err(e) => return failed(format!("it could not be started: {e}")),
     };
     let busy = Busy::new(&ready.busy);
@@ -690,6 +857,7 @@ async fn talk(
                     input,
                     limit: CALL,
                     only: None,
+                    digest: None,
                 };
                 let answer = match known {
                     true => ask(shared, next).await,
@@ -767,6 +935,7 @@ pub(super) async fn step(
         input: due.asked.clone(),
         limit: CALL,
         only: Some(due.plugin),
+        digest: due.digest.clone(),
     };
     ask(shared, asked).await
 }
@@ -789,6 +958,7 @@ pub(super) async fn told(
         input,
         limit: VETO,
         only: Some(hook.plugin),
+        digest: None,
     };
     ask(shared, asked).await
 }
@@ -825,6 +995,7 @@ pub(super) async fn call(
             input: params["input"].clone(),
             limit: CALL,
             only,
+            digest: None,
         };
         let done = ask(shared, asked).await;
         let output = done.map_err(|why| error(ErrorCode::Conflict, &why))?;
@@ -939,6 +1110,7 @@ pub(super) async fn used(
         input: input.clone(),
         limit: CALL,
         only: None,
+        digest: None,
     };
     ask(shared, asked).await.map(|output| output.to_string())
 }

@@ -39,8 +39,27 @@ pub enum Plugin {
         /// Remember that you do not want the package with this digest.
         #[arg(long, value_name = "DIGEST")]
         refuse: Option<String>,
+        /// Put it in place without asking, if `sei plugin trust` allows that.
+        #[arg(long, conflicts_with_all = ["approve", "refuse"])]
+        update: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Let later versions of a signed plugin take its place by themselves, as long as they are by
+    /// the same author, want nothing more and take nothing away that you chose.
+    Trust {
+        /// The full ID of the plugin.
+        plugin: String,
+        /// Look at each version yourself again.
+        #[arg(long)]
+        end: bool,
+    },
+    /// Never run an earlier version again. What it still carried on stops until you end it.
+    Refuse {
+        /// The digest of the version, as `sei plugin list` shows it.
+        digest: String,
+        #[arg(long)]
+        project: String,
     },
     /// List the plugins of a project with what each may do, and all that you decided about them.
     /// Without a project, the plugins of all.
@@ -283,10 +302,19 @@ pub async fn run(home: PathBuf, action: Plugin) -> Result<(), (u8, String)> {
             project,
             approve,
             refuse,
+            update,
             json,
         } => {
             let path = whole(&package)?;
             let params = json!({ "path": path, "project_id": project });
+            if update {
+                let done = ask("plugin.update", params).await?;
+                match json {
+                    true => println!("{done}"),
+                    false => println!("installed {} {}", text(&done, "id"), text(&done, "version")),
+                }
+                return Ok(());
+            }
             if approve.is_none() && refuse.is_none() {
                 let found = ask("plugin.look", params).await?;
                 if json {
@@ -306,6 +334,20 @@ pub async fn run(home: PathBuf, action: Plugin) -> Result<(), (u8, String)> {
                 (false, Some(_)) => println!("refused; nothing was installed"),
                 (false, None) => println!("installed {}", text(&done, "id")),
             }
+        }
+        Plugin::Trust { plugin, end } => {
+            by_a_person().map_err(fail)?;
+            ask("plugin.follow", json!({ "plugin_id": plugin, "on": !end })).await?;
+            match end {
+                true => println!("you look at each version of {plugin} yourself"),
+                false => println!("later versions of {plugin} can take its place"),
+            }
+        }
+        Plugin::Refuse { digest, project } => {
+            by_a_person().map_err(fail)?;
+            let params = json!({ "digest": digest, "project_id": project });
+            ask("plugin.refuse", params).await?;
+            println!("refused; {digest} never runs in this project again");
         }
         Plugin::List { project, json } => {
             let found = ask("plugin.list", json!({ "project_id": project })).await?;

@@ -12,8 +12,9 @@ use sei_types::{
     id::{FlowId, ProjectId, RuleId, WorkItemId},
     schema::WorkItemKind,
     store::{
-        ChannelEvent, Choice, DueFlow, FeedCard, FlowStore, FlowView, RequestBy, RequestDraft,
-        Rule, RuleView, Schedule, Stepped, StoreCaller, StoreResult, Timing, WorkItemDraft,
+        ChannelEvent, Choice, DueFlow, FeedCard, FlowStore, FlowView, Plugin, RequestBy,
+        RequestDraft, Rule, RuleView, Schedule, Stepped, StoreCaller, StoreResult, Timing,
+        WorkItemDraft,
     },
 };
 use serde_json::{Value, json};
@@ -32,7 +33,10 @@ const BYTES: usize = 1 << 20;
 /// A rule `r` whose plugin `p` is still there, and whose channel still is one of its project.
 const HOLDS: &str = "r.ended_at IS NULL AND p.removed_at IS NULL AND EXISTS(SELECT 1 FROM connectors c \
     WHERE c.id=r.connector_id AND c.filter_config_json->>'$.project'=p.project_id)";
-const LIVE: &str = "f.phase IN ('ready','waiting','task','paused')";
+pub(super) const LIVE: &str = "f.phase IN ('ready','waiting','task','paused')";
+/// Whether the plugin `p` has the workflow of the rule `r` in the version that the user turned on.
+const SAME: &str =
+    "coalesce(p.manifest_json->('$.workflows.'||json_quote(r.workflow))->>'$.version'=r.version,0)";
 const FROM: &str =
     "plugin_flows f JOIN plugin_rules r ON r.id=f.rule_id JOIN plugins p ON p.id=r.plugin_id";
 
@@ -53,12 +57,17 @@ fn rule(r: &Row<'_>) -> Result<RuleView> {
             starts: r.get(7)?,
         },
         created_at: r.get(8)?,
+        broken: match r.get(9)? {
+            true => None,
+            false => Some("the plugin no longer has this workflow as you turned it on".into()),
+        },
     })
 }
 
-fn rules(db: &Connection, also: &str, of: &str) -> Result<Vec<RuleView>> {
+pub(super) fn rules(db: &Connection, also: &str, of: &str) -> Result<Vec<RuleView>> {
     let mut query = db.prepare_cached(&format!(
-        "SELECT r.id,r.plugin_id,r.workflow,r.version,r.connector_id,r.kinds_json,r.says_json,r.starts,r.created_at
+        "SELECT r.id,r.plugin_id,r.workflow,r.version,r.connector_id,r.kinds_json,r.says_json,r.starts,r.created_at,
+           {SAME}
          FROM plugin_rules r JOIN plugins p ON p.id=r.plugin_id WHERE {HOLDS} AND {also}=? ORDER BY r.id"
     ))?;
     let mut rows = query.query([of])?;
@@ -132,6 +141,39 @@ fn close(tx: &Transaction<'_>, flow: &str, phase: &str, note: &str) -> Result<()
     Ok(())
 }
 
+/// Another version of the plugin takes over. It gets on with what it can read, and with the rest
+/// goes the one from before, to its end.
+pub(super) fn handed_on(tx: &Transaction<'_>, from: &Plugin) -> Result<()> {
+    let own = format!(
+        "rule_id IN (SELECT r.id FROM plugin_rules r JOIN plugins p ON p.id=r.plugin_id WHERE p.id=?1 AND {SAME}"
+    );
+    let id = from.id.to_string();
+    tx.execute(
+        &format!("UPDATE plugin_flows AS f SET digest=NULL WHERE digest IS NOT NULL AND {LIVE} AND {own})"),
+        [&id],
+    )?;
+    tx.execute(
+        &format!(
+            "UPDATE plugin_flows AS f SET digest=?2 WHERE digest IS NULL AND {LIVE} AND {own}=0)"
+        ),
+        (&id, &from.content.digest),
+    )?;
+    Ok(())
+}
+
+/// Nothing goes on with this version any more.
+pub(super) fn unwanted(tx: &Transaction<'_>, project: ProjectId, digest: &str) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE plugin_flows AS f SET phase='paused',due_at=NULL,revision=revision+1,updated_at={NOW},
+               note='you refused the version that carried it on' WHERE digest=? AND {LIVE}
+               AND rule_id IN (SELECT r.id FROM plugin_rules r JOIN plugins p ON p.id=r.plugin_id WHERE p.project_id=?)"
+        ),
+        (digest, project.to_string()),
+    )?;
+    Ok(())
+}
+
 /// The plugin went away, and nothing takes over what it did not finish.
 pub(super) fn orphaned(tx: &Transaction<'_>, plugin: &str) -> Result<()> {
     tx.execute(
@@ -154,7 +196,8 @@ pub(super) fn hears(tx: &Transaction<'_>, channel: &str) -> Result<bool> {
 pub(super) fn begins(tx: &Transaction<'_>, channel: &str, new: &ChannelEvent) -> Result<bool> {
     let what = (new.kind.as_str(), &new.body);
     let all = rules(tx, "r.connector_id", channel)?;
-    Ok((all.iter()).any(|one| schedule::wanted(&one.rule.kinds, &one.rule.says, what)))
+    Ok((all.iter())
+        .any(|one| one.broken.is_none() && schedule::wanted(&one.rule.kinds, &one.rule.says, what)))
 }
 
 /// Wake what waited for this, keep it for what does not wait now, and begin what is new. Says how
@@ -203,7 +246,7 @@ pub(super) fn happened(tx: &Transaction<'_>, channel: &str, new: &ChannelEvent) 
                 }
             }
         }
-        if schedule::wanted(&one.rule.kinds, &one.rule.says, what) {
+        if one.broken.is_none() && schedule::wanted(&one.rule.kinds, &one.rule.says, what) {
             let about = about(tx, &one, new)?;
             if live.len() as i64 >= AT_ONCE {
                 continue;
@@ -244,6 +287,13 @@ fn about(tx: &Transaction<'_>, one: &RuleView, new: &ChannelEvent) -> Result<Str
         }
         _ => format!("event:{}", new.key),
     })
+}
+
+/// What it waits for, if that is among what it heard before.
+fn came(wait: &Wait, heard: &str) -> Result<Option<Event>> {
+    let heard: Vec<Event> = serde_json::from_str(heard)?;
+    Ok((heard.into_iter())
+        .find(|one| schedule::wanted(&wait.on, &wait.says, (&one.kind, &one.body))))
 }
 
 /// Its next step is due, for this reason.
@@ -330,7 +380,7 @@ fn due(tx: &Transaction<'_>, most: u32) -> Result<Vec<DueFlow>> {
     }
     let mut query = tx.prepare_cached(&format!(
         "SELECT f.id,f.revision,p.project_id,p.id,r.workflow,r.version,f.why_json,f.state_json,
-           (SELECT bound_agent_id FROM work_items WHERE id=f.work_item_id)
+           (SELECT bound_agent_id FROM work_items WHERE id=f.work_item_id),f.digest
          FROM {FROM} WHERE f.phase='ready' AND f.due_at<={NOW} AND {HOLDS} ORDER BY f.due_at,f.id LIMIT ?"
     ))?;
     let mut rows = query.query([most])?;
@@ -348,6 +398,7 @@ fn due(tx: &Transaction<'_>, most: u32) -> Result<Vec<DueFlow>> {
             plugin: parse(r.get(3)?)?,
             workflow: r.get(4)?,
             version: r.get(5)?,
+            digest: r.get(9)?,
             asked: json!(asked),
             session: r.get::<_, Option<String>>(8)?.map(parse).transpose()?,
         });
@@ -492,10 +543,7 @@ fn go(tx: &Transaction<'_>, project: ProjectId, flow: &Flow, next: &Next) -> Res
         }
         (Some(wait), _, _) => {
             // It may have come while the plugin was thinking.
-            let heard: Vec<Event> = serde_json::from_str(&flow.heard)?;
-            let came = (heard.into_iter())
-                .find(|one| schedule::wanted(&wait.on, &wait.says, (&one.kind, &one.body)));
-            if let Some(event) = came {
+            if let Some(event) = came(wait, &flow.heard)? {
                 wake(tx, &flow.id, &Why::Event(event))?;
                 ("ready", None, None)
             } else {
@@ -711,18 +759,39 @@ fn resolve(tx: &Transaction<'_>, flow: &str, go_on: bool) -> Result<()> {
     }
     let again = tx.execute(
         &format!(
-            "UPDATE plugin_flows SET phase='ready',due_at={NOW},failures=0,revision=revision+1,updated_at={NOW}
-             WHERE id=? AND why_json IS NOT NULL AND rule_id IN
+            "UPDATE plugin_flows SET failures=0,note=NULL,revision=revision+1,updated_at={NOW},
+               phase=CASE WHEN why_json IS NOT NULL THEN 'ready' WHEN wait_json IS NOT NULL THEN 'waiting' ELSE 'task' END,
+               due_at=CASE WHEN why_json IS NOT NULL THEN {NOW}
+                 ELSE strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||(wait_json->>'$.hours')||' hours') END
+             WHERE id=? AND phase='paused' AND coalesce((SELECT d.approved FROM plugin_decisions d
+                 WHERE d.digest=plugin_flows.digest AND d.project_id=
+                   (SELECT p.project_id FROM plugin_rules r JOIN plugins p ON p.id=r.plugin_id WHERE r.id=rule_id)
+                 ORDER BY d.id DESC LIMIT 1),1)=1 AND rule_id IN
                (SELECT r.id FROM plugin_rules r JOIN plugins p ON p.id=r.plugin_id WHERE {HOLDS})"
         ),
         [flow],
     )?;
-    match again {
-        1 => Ok(()),
-        _ => Err(StoreError::CannotRun(
-            "nothing is there to carry it on; the plugin or its rule is gone",
-        )),
+    if again == 0 {
+        return Err(StoreError::CannotRun(
+            "nothing is there to carry it on: the plugin or its rule is gone, or you refused the version",
+        ));
     }
+    // What it waits for may have come while it was paused.
+    let waits: Option<(String, String)> = tx
+        .query_row(
+            "SELECT wait_json,heard_json FROM plugin_flows WHERE id=? AND phase='waiting' AND wait_json->>'$.request' IS NULL",
+            [flow],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((wait, heard)) = waits {
+        let came = came(&serde_json::from_str(&wait)?, &heard)?;
+        tx.execute("UPDATE plugin_flows SET heard_json='[]' WHERE id=?", [flow])?;
+        if let Some(event) = came {
+            wake(tx, flow, &Why::Event(event))?;
+        }
+    }
+    Ok(())
 }
 
 impl FlowStore for StorePool {

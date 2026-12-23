@@ -14,11 +14,15 @@ impl Author {
         author
     }
 
-    /// The next version, whose program would leave a file if anything started it.
+    /// The next version, whose program would leave a file if anything started it outside a sandbox.
     fn write(&self, version: &str, change: impl FnOnce(&mut Value)) {
         let program = self.0.path().join("ci/run");
         let ran = self.0.path().join("ran");
-        fs::write(&program, format!("#!/bin/sh\ntouch {}\n", ran.display())).unwrap();
+        let text = format!(
+            "#!/bin/sh\necho > {}\nread call\necho '{{\"done\":{{\"output\":0}}}}'\n",
+            ran.display()
+        );
+        fs::write(&program, text).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
         let mut manifest = json!({
             "sei_plugin": "1.0", "id": "example/ci", "version": version,
@@ -103,13 +107,18 @@ fn a_plugin_gets_what_was_approved_of_exactly_its_content_and_nothing_of_it_ran(
     assert!(author.sei(&["plugin", "key", "mine"]).status.success());
     assert!(author.sei(&["plugin", "key", "other"]).status.success());
     let mut before = one["id"].clone();
+    // Each takes the place of another one, so it is started first, in a sandbox.
+    let started = cfg!(target_os = "linux");
     for (version, key, source, goes_on) in [
         ("2", None, "https://example.com/ci", false),
         ("3", Some("mine"), "https://example.com/ci", false),
         ("4", Some("mine"), "https://example.com/ci", true),
         ("5", Some("other"), "https://example.com/ci", false),
         ("6", Some("other"), "https://example.org/ci", false),
-    ] {
+    ]
+    .into_iter()
+    .filter(|_| started)
+    {
         author.write(version, |m| m["source"] = json!(source));
         let (file, digest) = author.pack(key);
         let found = look(&file);
@@ -117,26 +126,29 @@ fn a_plugin_gets_what_was_approved_of_exactly_its_content_and_nothing_of_it_ran(
         let all = found["plugin"]["asks"].as_array().unwrap().len();
         let adds = found["adds"].as_array().unwrap().len();
         assert_eq!(adds, if goes_on { 0 } else { all }, "{version}");
-        assert!(install(&file, &["--approve", &digest]).status.success());
+        let done = install(&file, &["--approve", &digest]);
+        assert!(done.status.success(), "{}", text(&done.stderr));
         let now = list()["plugins"].clone();
         assert_eq!(now.as_array().unwrap().len(), 1);
         assert_eq!(now[0]["id"] == before, goes_on, "{version}");
         before = now[0]["id"].clone();
     }
-    author.write("7", |m| {
-        m["source"] = json!("https://example.org/ci");
-        m["provides"]["ci.check"]["effect"] = json!("write");
-    });
-    let (more, _) = author.pack(Some("other"));
-    let found = look(&more);
-    assert_eq!(
-        found["adds"],
-        json!(["offer ci.check 1, which can change things"])
-    );
-    assert_eq!(
-        found["drops"],
-        json!(["offer ci.check 1, which changes nothing"])
-    );
+    if started {
+        author.write("7", |m| {
+            m["source"] = json!("https://example.org/ci");
+            m["provides"]["ci.check"]["effect"] = json!("write");
+        });
+        let (more, _) = author.pack(Some("other"));
+        let found = look(&more);
+        assert_eq!(
+            found["adds"],
+            json!(["offer ci.check 1, which can change things"])
+        );
+        assert_eq!(
+            found["drops"],
+            json!(["offer ci.check 1, which changes nothing"])
+        );
+    }
 
     // All of this is still known after a restart, and what was changed on disk is noticed.
     wait_for("the daemon to go", || daemon_gone(dir.path()));
@@ -144,7 +156,8 @@ fn a_plugin_gets_what_was_approved_of_exactly_its_content_and_nothing_of_it_ran(
     let decided: Vec<_> = (decisions.as_array().unwrap().iter())
         .map(|one| one["approved"].as_bool().unwrap())
         .collect();
-    assert_eq!(decided, [false, true, true, true, true, true, true]);
+    let all = [false, true, true, true, true, true, true];
+    assert_eq!(decided, all[..if started { 7 } else { 2 }]);
     let kept: Vec<_> = fs::read_dir(dir.path().join("space/plugins"))
         .unwrap()
         .collect();
@@ -162,6 +175,6 @@ fn a_plugin_gets_what_was_approved_of_exactly_its_content_and_nothing_of_it_ran(
     assert_eq!(list()["plugins"], json!([]));
     assert!(
         !author.0.path().join("ran").exists(),
-        "nothing of it may run"
+        "nothing of it may run here"
     );
 }

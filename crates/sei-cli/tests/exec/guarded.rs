@@ -8,6 +8,9 @@ const PROGRAM: &str = r#"#!/usr/bin/env python3
 import json, sys, time
 call = json.loads(sys.stdin.readline())["call"]
 asked = call["input"]
+if call["capability"] == "sei.check":
+    print(json.dumps({"done": {"output": {}}}))
+    sys.exit()
 if call["capability"].endswith(".slow"):
     time.sleep(1000)
 if call["capability"].endswith(".log"):

@@ -3,7 +3,7 @@ use super::{
     Result, StoreError, StorePool,
     project::{NOW, new_id},
 };
-use rusqlite::{Connection, Row, Transaction};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 use sei_types::{
     id::{HookId, PluginId, ProjectId},
     store::{
@@ -11,7 +11,7 @@ use sei_types::{
         PluginDecision, PluginHook, PluginOutcome, PluginStore, StoreResult,
     },
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn read(row: &Row<'_>) -> Result<Plugin> {
     let id = |n| row.get::<_, String>(n);
@@ -30,6 +30,7 @@ fn read(row: &Row<'_>) -> Result<Plugin> {
         content,
         generation: row.get(9)?,
         installed_at: row.get(10)?,
+        follows: row.get(11)?,
     })
 }
 
@@ -38,7 +39,7 @@ fn some(db: &Connection, also: &str, of: &str) -> Result<Vec<Plugin>> {
     let mut query = db.prepare_cached(&format!(
         "SELECT p.id,p.project_id,p.package,p.source,p.publisher,p.version,p.digest,p.manifest_json,
                 (SELECT d.asks_json FROM plugin_decisions d WHERE d.plugin_id=p.id AND d.digest=p.digest
-                 ORDER BY d.id DESC LIMIT 1),p.generation,p.installed_at
+                 ORDER BY d.id DESC LIMIT 1),p.generation,p.installed_at,p.follows
          FROM plugins p WHERE p.removed_at IS NULL AND {also} ORDER BY p.project_id,p.package"
     ))?;
     let mut rows = query.query([of])?;
@@ -112,6 +113,7 @@ fn install(tx: &Transaction<'_>, project: ProjectId, new: &PluginContent) -> Res
                     there.id.to_string(),
                 ),
             )?;
+            super::flows::handed_on(tx, &there)?;
             there.id
         }
         // Somebody else's with the same name, for all that is known. It inherits nothing.
@@ -143,6 +145,100 @@ fn install(tx: &Transaction<'_>, project: ProjectId, new: &PluginContent) -> Res
     no_circle(tx, project)?;
     let mut now = some(tx, "p.id=?", &id.to_string())?;
     now.pop().ok_or(StoreError::Reconcile)
+}
+
+/// The numbers of a version such as 1.12.0.
+fn numbers(version: &str) -> Option<Vec<u64>> {
+    version.split('.').map(|part| part.parse().ok()).collect()
+}
+
+/// Everything of `plugin` that the user decided and that does not hold right now.
+fn broken(tx: &Transaction<'_>, project: ProjectId, plugin: PluginId) -> Result<BTreeSet<String>> {
+    let id = plugin.to_string();
+    let bound = bindings(tx, Some(project))?.into_iter();
+    let bound = bound.filter(|one| one.plugin == plugin && one.broken.is_some());
+    let mut all: BTreeSet<String> = bound.map(|one| one.capability).collect();
+    let hooks = hooks(tx, "h.plugin_id", &id)?.into_iter();
+    all.extend(hooks.filter(|one| one.broken.is_some()).map(|one| one.hook));
+    let rules = super::flows::rules(tx, "r.plugin_id", &id)?.into_iter();
+    all.extend(
+        rules
+            .filter(|one| one.broken.is_some())
+            .map(|one| one.rule.workflow),
+    );
+    let requests = super::requests::some(tx, "q.plugin_id", &id)?.into_iter();
+    all.extend(
+        requests
+            .filter(|one| one.broken.is_some())
+            .map(|one| one.request),
+    );
+    Ok(all)
+}
+
+fn update(tx: &Transaction<'_>, project: ProjectId, new: &PluginContent) -> Result<Plugin> {
+    let ask =
+        |why: String| StoreError::Refused(format!("{why}, so look at it and approve it yourself"));
+    let here = some(tx, "p.project_id=?", &project.to_string())?;
+    let there = (here.into_iter())
+        .find(|p| p.content.package == new.package)
+        .ok_or_else(|| ask("the project does not have this plugin".into()))?;
+    if there.content.digest == new.digest {
+        return Ok(there);
+    }
+    if !there.follows {
+        return Err(ask(
+            "you did not say that later versions may take its place".into(),
+        ));
+    }
+    if !new.continues(&there.content) {
+        return Err(ask(
+            "it is not signed by the same author for the same source".into(),
+        ));
+    }
+    // An earlier one can have a fault that was repaired since.
+    let later = match (numbers(&new.version), numbers(&there.content.version)) {
+        (Some(new), Some(old)) => new > old,
+        _ => false,
+    };
+    if !later {
+        return Err(ask(format!(
+            "{} is not known to be later than {}",
+            new.version, there.content.version
+        )));
+    }
+    if approved(tx, project, &new.digest)?.is_some() {
+        return Err(ask("you decided about exactly this package before".into()));
+    }
+    if let Some(more) = new.asks.difference(&there.content.asks).next() {
+        return Err(ask(format!("it wants more than before: {more}")));
+    }
+    let before = broken(tx, project, there.id)?;
+    let now = install(tx, project, new)?;
+    if let Some(gone) = broken(tx, project, there.id)?.difference(&before).next() {
+        return Err(ask(format!("it no longer has {gone} as you chose it")));
+    }
+    Ok(now)
+}
+
+fn approved(db: &Connection, project: ProjectId, digest: &str) -> Result<Option<bool>> {
+    Ok(db
+        .query_row(
+            "SELECT approved FROM plugin_decisions WHERE project_id=? AND digest=? ORDER BY id DESC LIMIT 1",
+            (project.to_string(), digest),
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// The user does not want this any more. What is installed can only be removed.
+fn unwanted(tx: &Transaction<'_>, project: ProjectId, digest: &str) -> Result<()> {
+    let here = some(tx, "p.project_id=?", &project.to_string())?;
+    if here.iter().any(|one| one.content.digest == digest) {
+        return Err(StoreError::CannotRun(
+            "this version is installed; put another one in its place first, or remove the plugin",
+        ));
+    }
+    super::flows::unwanted(tx, project, digest)
 }
 
 fn bindings(db: &Connection, project: Option<ProjectId>) -> Result<Vec<PluginBinding>> {
@@ -419,7 +515,91 @@ impl PluginStore for StorePool {
         let content = content.clone();
         self.queued(move |tx| {
             known(tx, project)?;
+            unwanted(tx, project, &content.digest)?;
             decided(tx, project, &content, None)
+        })
+        .await
+    }
+
+    async fn refuse_version(&self, project: ProjectId, digest: &str) -> StoreResult<()> {
+        let digest = digest.to_owned();
+        self.queued(move |tx| {
+            unwanted(tx, project, &digest)?;
+            let noted = tx.execute(
+                &format!(
+                    "INSERT INTO plugin_decisions(project_id,plugin_id,package,version,source,publisher,digest,approved,asks_json,decided_at)
+                     SELECT project_id,NULL,package,version,source,publisher,digest,0,asks_json,{NOW} FROM plugin_decisions
+                     WHERE project_id=? AND digest=? ORDER BY id DESC LIMIT 1"
+                ),
+                (project.to_string(), &digest),
+            )?;
+            match noted {
+                0 => Err(StoreError::CannotRun("this project never had that version")),
+                _ => Ok(()),
+            }
+        })
+        .await
+    }
+
+    async fn approved_version(
+        &self,
+        project: ProjectId,
+        digest: &str,
+    ) -> StoreResult<Option<bool>> {
+        let digest = digest.to_owned();
+        self.reading(move |db| approved(db, project, &digest)).await
+    }
+
+    async fn follow_plugin(&self, plugin: PluginId, on: bool) -> StoreResult<()> {
+        self.queued(move |tx| {
+            let there = some(tx, "p.id=?", &plugin.to_string())?.pop();
+            let there = there.ok_or(StoreError::CannotRun("there is no such plugin"))?;
+            if on && there.content.publisher.is_none() {
+                return Err(StoreError::CannotRun(
+                    "it is not signed, so nobody could tell who made a later version",
+                ));
+            }
+            let set = "UPDATE plugins SET follows=? WHERE id=?";
+            tx.execute(set, (on, plugin.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn update_plugin(
+        &self,
+        project: ProjectId,
+        content: &PluginContent,
+    ) -> StoreResult<Plugin> {
+        let content = content.clone();
+        self.queued(move |tx| update(tx, project, &content)).await
+    }
+
+    async fn may_update_plugin(
+        &self,
+        project: ProjectId,
+        content: &PluginContent,
+    ) -> StoreResult<()> {
+        let content = content.clone();
+        self.queued(move |tx| {
+            tx.execute_batch("SAVEPOINT trial")?;
+            let can = update(tx, project, &content);
+            tx.execute_batch("ROLLBACK TO trial; RELEASE trial")?;
+            can.map(drop)
+        })
+        .await
+    }
+
+    async fn plugin_versions(&self) -> StoreResult<Vec<String>> {
+        self.reading(|db| {
+            let mut query = db.prepare(&format!(
+                "SELECT digest FROM plugins WHERE removed_at IS NULL
+                 UNION SELECT f.digest FROM plugin_flows f WHERE f.digest IS NOT NULL AND {}",
+                super::flows::LIVE
+            ))?;
+            Ok(query
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
         })
         .await
     }

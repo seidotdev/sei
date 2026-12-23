@@ -144,6 +144,12 @@ impl Proxy {
                     ),
                 ));
             }
+            if kept.is_some_and(|kept| kept.aws.is_some()) {
+                return Err(error(
+                    ErrorCode::InvalidParams,
+                    "a credential of AWS only signs the requests of plugins; allow those with `sei plugin allow`",
+                ));
+            }
             let fits = match kind {
                 "svc" => plain_path(what),
                 "git" => {
@@ -168,7 +174,9 @@ impl Proxy {
     /// Every credential known by now, to be removed from text.
     pub async fn known(&self, ambient: &HashMap<String, String>) -> Vec<String> {
         let fetched = self.secrets.lock().await;
-        let fetched = fetched.values().map(|secret| secret.text().to_owned());
+        let fetched = fetched
+            .values()
+            .flat_map(|secret| secret.texts().map(str::to_owned));
         let named = self.credentials.iter().filter_map(|c| match &c.auth {
             AuthRef::Env(name) => ambient.get(name).cloned(),
             _ => None,
@@ -548,16 +556,84 @@ impl Proxy {
         ambient: &HashMap<String, String>,
     ) -> Result<Secret, String> {
         let mut secrets = self.secrets.lock().await;
-        if let Some(secret) = secrets.get(&credential.name) {
+        if let Some(secret) = secrets.get(&credential.name).filter(|one| one.fresh()) {
             return Ok(secret.clone());
         }
         // 1Password may ask its own service for it.
         if self.egress.offline() && matches!(credential.auth, AuthRef::OnePassword(_)) {
             return Err("this Space is offline, so 1Password is not asked".into());
         }
-        let secret = credential.secret(ambient).await?;
+        let kept = credential.secret(ambient).await?;
+        let secret = match &credential.oauth {
+            Some(of) => self.token(credential, of, &kept, ambient).await?,
+            None => kept,
+        };
         secrets.insert(credential.name.clone(), secret.clone());
         Ok(secret)
+    }
+
+    /// Get a token for `kept` from the login service that the configuration names, and from no
+    /// other. What it gives is used only if it is good for no more than the user wrote there.
+    async fn token(
+        &self,
+        credential: &Credential,
+        of: &sei_proxy::Oauth,
+        kept: &Secret,
+        ambient: &HashMap<String, String>,
+    ) -> Result<Secret, String> {
+        let why = |why: &str| {
+            let name = &credential.name;
+            format!("the login service of {name} gave no token: {why}")
+        };
+        let client = match credential.second() {
+            Some(client) => Some(client.secret(ambient).await?),
+            None => None,
+        };
+        let (with, form) = kept.asks(of, client.as_ref())?;
+        let request = Request::post("/")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::ACCEPT, "application/json")
+            .header(header::USER_AGENT, "sei")
+            .body(whole(form))
+            .map_err(|_| "the request is not valid")?;
+        let asked = std::time::Instant::now();
+        let answer = self.whole_answer(&of.url, &with, request, READ).await;
+        let (status, _, body) = answer.map_err(|refused| match refused {
+            Refused::Address(is) => why(is),
+            Refused::Elsewhere => why(ELSEWHERE),
+            Refused::Unreached(is) | Refused::Lost(is) => why(&is),
+        })?;
+        let said: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        if status != 200 {
+            // Only the word that the standard has for it. The rest can be anything.
+            let word = said["error"].as_str().unwrap_or_default();
+            let known = |c: char| c.is_ascii_lowercase() || c == '_';
+            let word = Some(word).filter(|w| w.len() <= 40 && w.chars().all(known));
+            return Err(why(&format!("{status} {}", word.unwrap_or_default())));
+        }
+        let bearer = said["token_type"].as_str().unwrap_or_default();
+        let token = said["access_token"].as_str().unwrap_or_default();
+        if !bearer.eq_ignore_ascii_case("bearer") || token.len() < 8 {
+            return Err(why("its answer has none that Sei can use"));
+        }
+        let given = said["scope"].as_str().unwrap_or_default();
+        let mine = |one: &str| of.scope.split(' ').any(|own| own == one);
+        if !given
+            .split([' ', ','])
+            .filter(|one| !one.is_empty())
+            .all(mine)
+        {
+            return Err(why(
+                "it is good for more than the scope in config.toml, so it is not used",
+            ));
+        }
+        // One that is about to end could end on the way.
+        let lasts = said["expires_in"]
+            .as_u64()
+            .map(|n| n.saturating_sub(60).min(86_400));
+        let until = lasts.map(|n| asked + Duration::from_secs(n));
+        let from: Vec<&Secret> = std::iter::once(kept).chain(&client).collect();
+        Ok(credential.carried(token)?.lasting(&from, until))
     }
 }
 
