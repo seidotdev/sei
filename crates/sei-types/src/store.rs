@@ -3168,6 +3168,18 @@ pub enum EventFact {
     Suggested(Option<crate::id::WorkItemId>),
 }
 
+/// One that came in the last seven days. What it said is not kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventView {
+    pub at: String,
+    pub kind: String,
+    pub thread: String,
+    pub sender: String,
+    /// `started` or `suggested`, or why nothing came of it: `no_rule`, `no_match`, `own`, `bot`,
+    /// `told_before` or `too_many`.
+    pub became: String,
+}
+
 /// An answer that was approved, and what became of each part.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MessageView {
@@ -3786,6 +3798,8 @@ pub trait ChannelStore {
     /// comes from anybody the user did not name is only suggested, as a message is.
     async fn event(&self, id: crate::id::ConnectorId, new: &ChannelEvent)
     -> StoreResult<EventFact>;
+    /// The last ones, the newest first.
+    async fn events(&self, id: crate::id::ConnectorId, most: u32) -> StoreResult<Vec<EventView>>;
     /// Ask the user to let the agent whose turn runs answer the thread its Task came from.
     async fn draft_reply(&self, turn: PhysicalSessionId, text: &str) -> StoreResult<GateId>;
     /// Send what a person wrote. The same key sends it once.

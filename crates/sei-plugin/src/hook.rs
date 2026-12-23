@@ -76,7 +76,7 @@ impl Verdict {
     /// Anything that is not clearly one of the two is neither.
     pub fn read(output: &Value) -> Result<Self, Invalid> {
         #[derive(Deserialize)]
-        #[serde(rename_all = "snake_case", deny_unknown_fields)]
+        #[serde(rename_all = "snake_case")]
         enum Said {
             Ok(bool),
             Refuse(String),

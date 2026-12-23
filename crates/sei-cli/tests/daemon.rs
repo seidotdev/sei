@@ -191,6 +191,17 @@ fn uds_socket_enforces_0600_permissions_hello_first_and_frame_cap() {
         frame::write(&mut stream, &hello).await.unwrap();
         let ready = serde_json::to_value(frame::read(&mut stream).await.unwrap()).unwrap();
         assert_eq!(ready["ok"], true, "{ready}");
+        // The daemon does not know where the client is.
+        let backup = Envelope::Request {
+            id: "2".into(),
+            method: "daemon.db_backup".into(),
+            idempotency_key: None,
+            traceparent: None,
+            params: json!({ "path": "copy.db" }),
+        };
+        frame::write(&mut stream, &backup).await.unwrap();
+        let said = serde_json::to_value(frame::read(&mut stream).await.unwrap()).unwrap();
+        assert_eq!(said["error"]["code"], "INVALID_PARAMS", "{said}");
         assert!(
             sei(Some(&home), &home, &["daemon", "stop"])
                 .status

@@ -705,6 +705,7 @@ Sei connects to all of them from here, so your machine needs no public address.
 | `sei channel list [--json]` | Show each channel with its state, the address where it takes events, and the threads that somebody wrote in |
 | `sei channel reply <thread-id> "<text>"` | Answer in a thread. Exits `1` unless every part of it is known to have arrived |
 | `sei channel messages [<thread-id>] [--json]` | Show the answers, and what became of each part |
+| `sei channel events <channel-id> [--json]` | Show the last 50 [events](#events) of the last seven days, and why nothing came of one. What an event said is not kept |
 | `sei channel cancel <message-id>` | Keep back the parts that were not sent yet |
 | `sei channel remove <channel-id>` | Take in nothing more, and keep back what was not sent yet. Threads and Tasks stay |
 

@@ -216,14 +216,14 @@ async fn connect(machine: &Arc<Machine>) -> io::Error {
 
 /// Let nothing here go on while the disk is nearly full, whether the Space is there or not.
 async fn brake(machine: &Machine) {
+    let floor = std::env::var(crate::daemon::FLOOR).ok();
     let mut low = false;
     loop {
         tokio::time::sleep(crate::daemon::BRAKE).await;
         let was = low;
-        low = matches!(
-            sei_store::sqlite::short_of_space(&machine.state, sei_store::sqlite::FLOOR, was),
-            Ok(Some(_))
-        );
+        let floor = sei_store::sqlite::floor(floor.as_deref());
+        let free = sei_store::sqlite::short_of_space(&machine.state, floor, was);
+        low = matches!(free, Ok(Some(_)));
         if !low && !was {
             continue;
         }

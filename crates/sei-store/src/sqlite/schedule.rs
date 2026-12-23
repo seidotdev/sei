@@ -482,12 +482,12 @@ pub(super) fn wanted(
     (kinds.is_empty() || kinds.iter().any(kind)) && matches.iter().all(says)
 }
 
-/// The Tasks that are there for this event.
+/// The Tasks that are there for this event, and whether any is there for one of its kind.
 pub(super) fn waiting(
     tx: &Transaction<'_>,
     channel: &str,
     new: &ChannelEvent,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, bool)> {
     let rows: Vec<(String, String)> = tx
         .prepare_cached(
             "SELECT id,trigger_config_json FROM work_items WHERE event_match_key=? AND trigger_kind='webhook'
@@ -495,16 +495,18 @@ pub(super) fn waiting(
         )?
         .query_map([channel], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut all = Vec::new();
+    let what = (new.kind.as_str(), &new.body);
+    let (mut all, mut kind) = (Vec::new(), false);
     for (task, kept) in rows {
         let kept: Kept = serde_json::from_str(&kept)?;
-        if let Timing::Event { kinds, matches, .. } = &kept.schedule.when
-            && wanted(kinds, matches, (&new.kind, &new.body))
-        {
-            all.push(task);
+        if let Timing::Event { kinds, matches, .. } = &kept.schedule.when {
+            kind |= wanted(kinds, &Default::default(), what);
+            if wanted(kinds, matches, what) {
+                all.push(task);
+            }
         }
     }
-    Ok(all)
+    Ok((all, kind))
 }
 
 /// It happened, and `task` runs for it soon. `thread` is where an answer to it goes.

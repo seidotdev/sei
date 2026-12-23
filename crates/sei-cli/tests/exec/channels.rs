@@ -944,6 +944,11 @@ fn webhook_rejects_invalid_hmac_and_filters_irrelevant_payloads_before_waking_mo
     wait_for("the answer", || service.sent().len() == 1);
     assert_eq!(service.sent()[0], json!({ "body": "Looks good" }));
     assert_eq!((runs(), waits()), (1, false));
+    let events = done(home, &["channel", "events", id]);
+    let lines: Vec<&str> = events.lines().collect();
+    assert_eq!(lines.len(), 7, "one for each notice: {events}");
+    assert!(lines[6].contains("acme/api#43  ann: nothing, because it does not have the values"));
+    assert!(lines[5].ends_with(": runs a Task") && lines[4].contains("told of it before"));
 }
 
 #[test]

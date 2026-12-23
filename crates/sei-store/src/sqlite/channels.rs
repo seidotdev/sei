@@ -11,8 +11,8 @@ use sei_types::{
     id::{ChannelBindingId, ConnectorId, GateId, PhysicalSessionId, WorkItemId},
     sanitize::canonical_content_sha256,
     store::{
-        Asked, ChannelDraft, ChannelEvent, ChannelStore, ChannelView, EventFact, FeedCard,
-        Incoming, MessageView, NextPart, PartFact, StoreResult, ThreadView,
+        Asked, ChannelDraft, ChannelEvent, ChannelStore, ChannelView, EventFact, EventView,
+        FeedCard, Incoming, MessageView, NextPart, PartFact, StoreResult, ThreadView,
     },
 };
 use serde_json::{Value, json};
@@ -226,14 +226,39 @@ fn heard(
 }
 
 fn event(tx: &Transaction<'_>, id: ConnectorId, new: &ChannelEvent) -> Result<EventFact> {
+    let (fact, became) = taken(tx, id, new)?;
+    if let Some(became) = became {
+        let text = |text: &str| short(text, 200).to_owned();
+        let view = EventView {
+            at: new.at.clone(),
+            kind: text(&new.kind),
+            thread: text(&new.thread),
+            sender: text(&new.sender),
+            became: became.into(),
+        };
+        tx.execute(
+            "UPDATE rpc_idempotency_receipts SET response_json=? WHERE kind='webhook_replay' AND caller_key=? AND idempotency_key=?",
+            (serde_json::to_string(&view)?, id.to_string(), &new.delivery),
+        )?;
+    }
+    Ok(fact)
+}
+
+/// What becomes of it, and what the user reads about that.
+fn taken(
+    tx: &Transaction<'_>,
+    id: ConnectorId,
+    new: &ChannelEvent,
+) -> Result<(EventFact, Option<&'static str>)> {
     let channel = one(tx, id)?;
     if !channel.on {
-        return Ok(EventFact::Ignored);
+        return Ok((EventFact::Ignored, None));
     }
     if !first(tx, id, &new.delivery, &canonical_content_sha256(&new.body)?)? {
-        return Ok(EventFact::Known);
+        return Ok((EventFact::Known, None));
     }
-    let mut tasks = schedule::waiting(tx, &channel.channel_id, new)?;
+    let (mut tasks, mut kind) = schedule::waiting(tx, &channel.channel_id, new)?;
+    let fitting = tasks.len();
     if let Some(commit) = &new.pushed {
         // A Task that pushed this itself would never come to an end.
         let own = "SELECT 1 FROM effect_receipts WHERE work_item_id=? AND payload_json->>'$.new'=?";
@@ -261,12 +286,24 @@ fn event(tx: &Transaction<'_>, id: ConnectorId, new: &ChannelEvent) -> Result<Ev
             true => super::flows::hears(tx, &channel.channel_id)?,
             false => super::flows::begins(tx, &channel.channel_id, new)?,
         };
-    if (tasks.is_empty() && !flows) || own || (!known && new.sender.ends_with("[bot]")) {
-        return Ok(EventFact::Ignored);
+    kind = kind || super::flows::names(tx, &channel.channel_id, new)?;
+    let unwanted = match () {
+        () if tasks.len() < fitting => "own",
+        () if kind => "no_match",
+        () => "no_rule",
+    };
+    let why = match () {
+        () if own => Some("own"),
+        () if tasks.is_empty() && !flows => Some(unwanted),
+        () if !known && new.sender.ends_with("[bot]") => Some("bot"),
+        () => None,
+    };
+    if why.is_some() {
+        return Ok((EventFact::Ignored, why));
     }
     let key = format!("event:{}", new.key);
     if !first(tx, id, &key, "")? {
-        return Ok(EventFact::Known);
+        return Ok((EventFact::Known, Some("told_before")));
     }
     if !trusted {
         let said = new.said.as_deref().unwrap_or_default();
@@ -282,7 +319,9 @@ fn event(tx: &Transaction<'_>, id: ConnectorId, new: &ChannelEvent) -> Result<Ev
             text,
             at: new.at.clone(),
         };
-        return Ok(EventFact::Suggested(intake(tx, id, &message)?));
+        let made = intake(tx, id, &message)?;
+        let became = made.map_or("too_many", |_| "suggested");
+        return Ok((EventFact::Suggested(made), Some(became)));
     }
     let bot = channel
         .bot_id
@@ -308,8 +347,8 @@ fn event(tx: &Transaction<'_>, id: ConnectorId, new: &ChannelEvent) -> Result<Ev
     }
     let flows = super::flows::happened(tx, &channel.channel_id, new)?;
     match tasks.len() + flows {
-        0 => Ok(EventFact::Ignored),
-        n => Ok(EventFact::Runs(n)),
+        0 => Ok((EventFact::Ignored, Some(unwanted))),
+        n => Ok((EventFact::Runs(n), Some("started"))),
     }
 }
 
@@ -769,6 +808,19 @@ impl ChannelStore for StorePool {
     async fn event(&self, id: ConnectorId, new: &ChannelEvent) -> StoreResult<EventFact> {
         let new = new.clone();
         self.queued(move |tx| event(tx, id, &new)).await
+    }
+
+    async fn events(&self, id: ConnectorId, most: u32) -> StoreResult<Vec<EventView>> {
+        self.reading(move |db| {
+            one(db, id)?;
+            let mut query = db.prepare(
+                "SELECT response_json FROM rpc_idempotency_receipts WHERE kind='webhook_replay' AND caller_key=?
+                   AND json_type(response_json)='object' ORDER BY seq DESC LIMIT ?",
+            )?;
+            let rows = query.query_map((id.to_string(), most), |r| r.get::<_, String>(0))?;
+            rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+        })
+        .await
     }
 
     async fn draft_reply(&self, turn: PhysicalSessionId, text: &str) -> StoreResult<GateId> {

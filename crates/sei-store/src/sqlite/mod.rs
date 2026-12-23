@@ -65,7 +65,7 @@ mod settlement;
 mod timeline;
 mod tools;
 mod transfer;
-pub use maintenance::{FLOOR, Problem, WalStatus, short_of_space};
+pub use maintenance::{Problem, WalStatus, floor, short_of_space};
 pub use transfer::SpaceFacts;
 mod flows;
 mod objects;

@@ -386,6 +386,7 @@ fn harmless(method: &str) -> bool {
             | "plugin.kept"
             | "plugin.panels"
             | "channel.messages"
+            | "channel.events"
     ) || of_a_copy(method).is_some()
 }
 
@@ -648,10 +649,7 @@ pub async fn run(
         (ambient.get(name).and_then(|s| s.parse().ok())).map_or(usual, Duration::from_secs)
     };
     let window = secs("SEI_ORPHAN_SECS", sei_worker::link::WINDOW);
-    let floor = ambient.get("SEI_DISK_FLOOR_MB");
-    if let Some(mb) = floor.and_then(|mb| mb.parse::<u64>().ok()) {
-        store.set_floor(mb << 20);
-    }
+    let floor = ambient.get(FLOOR).cloned();
     let hosts = Arc::<crate::remote::Hosts>::default();
     for (mut loaded, leases) in crate::worker::rejoin(&home, &hosts, window * 5).await {
         let of = loaded.runtime.session.session_id;
@@ -837,7 +835,7 @@ pub async fn run(
     let grace = tokio::time::sleep(FIRST_CLIENT);
     tokio::pin!(grace);
     let sweeping = tokio::spawn(sweep(shared.clone()));
-    let braking = tokio::spawn(brake(shared.clone()));
+    let braking = tokio::spawn(brake(shared.clone(), floor));
     let observing = tokio::spawn(observe::run(shared.clone()));
     let waking = tokio::spawn(tasks::wake(shared.clone(), left));
     let mut reachable = tokio::spawn(network::run(shared.clone()));
@@ -2208,16 +2206,19 @@ async fn archive(shared: &Shared) -> tokio::time::Instant {
 
 /// How often the room on the disk is looked at.
 pub(crate) const BRAKE: Duration = Duration::from_secs(2);
+/// Names a file that says how much has to be free there.
+pub(crate) const FLOOR: &str = "SEI_DISK_FLOOR_FILE";
 
 /// Have all that agents run stand still while the disk is nearly full: one command that writes
 /// without an end would otherwise take the room that Sei needs to store what happened.
-async fn brake(shared: Arc<Shared>) {
+async fn brake(shared: Arc<Shared>, floor: Option<String>) {
     let mut low = false;
     // Held as long as the work in them stands still, so that no turn begins there.
     let mut left = Vec::new();
     loop {
         tokio::time::sleep(BRAKE).await;
         let was = low;
+        (shared.store).set_floor(sei_store::sqlite::floor(floor.as_deref()));
         low = matches!(shared.store.short_of_space(was), Ok(Some(_)));
         shared
             .brake
@@ -2783,6 +2784,7 @@ async fn handle(
         "channel.remove" => channels::remove(shared, params).await,
         "channel.list" => channels::list(shared).await,
         "channel.messages" => channels::messages(shared, params).await,
+        "channel.events" => channels::events(shared, params).await,
         "channel.reply" => channels::reply(shared, params, key).await,
         "channel.cancel" => channels::cancel(shared, params).await,
         "gate.list" => tasks::gates(shared, params).await,

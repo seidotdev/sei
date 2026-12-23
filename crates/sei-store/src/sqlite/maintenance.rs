@@ -68,7 +68,14 @@ pub(super) fn prune_expired_receipts(
 }
 
 /// Below this, nothing more may be written by those that Sei runs.
-pub const FLOOR: u64 = 512 << 20;
+const FLOOR: u64 = 512 << 20;
+
+/// How many bytes have to be free. A file that says otherwise, in MiB, is for trying this out.
+pub fn floor(file: Option<&str>) -> u64 {
+    let told = file.and_then(|file| std::fs::read_to_string(file).ok());
+    let told = told.and_then(|mb| mb.trim().parse::<u64>().ok());
+    told.map_or(FLOOR, |mb| mb << 20)
+}
 
 /// How much is free where `dir` is, when that is less than `floor`. `was` is whether it was so
 /// before: then it takes twice as much to go on.

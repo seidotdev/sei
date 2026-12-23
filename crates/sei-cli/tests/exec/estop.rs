@@ -105,23 +105,27 @@ fn what_agents_run_stands_still_while_the_disk_is_nearly_full() {
     let _up = resident(home, &log);
     let (mut client, pids) = hanging_exec(home, &project, &log);
     let still = || ["tool", "codex"].map(|name| stopped(pids[name].as_i64().unwrap()));
-    // The next daemon finds less room than it wants, and the one after that enough.
-    let next = |floor: &str| {
+    let floor = home.join("floor");
+    let needs = |mb: &str| fs::write(&floor, mb).unwrap();
+    let next = || {
         let mut next = command(home, "hang", &["daemon", "upgrade", "--wait", "0"]);
         next.env("FAKE_TURNS_LOG", &log)
-            .env("SEI_DISK_FLOOR_MB", floor);
+            .env("SEI_DISK_FLOOR_FILE", &floor);
         let out = next.output().unwrap();
         assert!(out.status.success(), "{}", text(&out.stderr));
     };
     let storage = || text(&sei(home, "hang", &["daemon", "status"]).stdout);
-    next("999999999");
+    needs("1");
+    next();
+    needs("999999999");
     wait_for("the work to stand still", || still() == [true, true]);
     assert!(storage().contains("stand still"), "{}", storage());
-    next("1");
+    needs("1");
     wait_for("the work to go on", || still() == [false, false]);
     assert!(!storage().contains("stand still"), "{}", storage());
     // It can be stopped while it stands still, too.
-    next("999999999");
+    needs("999999999");
+    next();
     wait_for("the work to stand still again", || still() == [true, true]);
     client.kill().unwrap();
     client.wait().unwrap();

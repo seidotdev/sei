@@ -192,6 +192,13 @@ pub(super) fn hears(tx: &Transaction<'_>, channel: &str) -> Result<bool> {
     Ok(!rules(tx, "r.connector_id", channel)?.is_empty())
 }
 
+/// Whether one of this kind could begin something.
+pub(super) fn names(tx: &Transaction<'_>, channel: &str, new: &ChannelEvent) -> Result<bool> {
+    let what = (new.kind.as_str(), &new.body);
+    let all = rules(tx, "r.connector_id", channel)?;
+    Ok((all.iter()).any(|one| schedule::wanted(&one.rule.kinds, &Default::default(), what)))
+}
+
 /// Whether this would begin something if it came from a trusted one.
 pub(super) fn begins(tx: &Transaction<'_>, channel: &str, new: &ChannelEvent) -> Result<bool> {
     let what = (new.kind.as_str(), &new.body);

@@ -840,11 +840,9 @@ fn a_standing_permission_holds_for_one_project_and_one_model_until_either_change
     change("no early", early, WorkItemChange::Cancel);
     assert_eq!(ended(bot), None);
     let run = s.run(late, "late").unwrap();
-    change(
-        "no other",
-        s.add(&task(&s, "own one")),
-        WorkItemChange::Cancel,
-    );
+    let own = s.add(&task(&s, "own one"));
+    s.runs(own, "own", Outcome::Succeeded);
+    change("no other", own, WorkItemChange::Cancel);
     s.ran(run, Outcome::Succeeded);
     assert_eq!(ended(bot), None);
     change("no late", late, WorkItemChange::Cancel);
@@ -2833,6 +2831,32 @@ fn webhook_10_burst_events_dedupe_and_debounce_into_single_wake() {
     let draft = view_of(&s, draft);
     assert!(draft.outside && draft.plan_status == "draft" && draft.runs.is_empty());
     assert!(wakes().is_none() && view_of(&s, reviews).runs.len() == before);
+
+    // The user sees what came of each, and nothing of what somebody wrote.
+    let mut closed = happens("c", "other", "pull_request.synchronize");
+    closed.body["repository"]["private"] = json!(null);
+    assert_eq!(tell(&closed), EventFact::Ignored);
+    let events = block_on(s.pool.events(id, 9)).unwrap();
+    let became: Vec<&str> = events.iter().map(|one| one.became.as_str()).collect();
+    assert_eq!(
+        became,
+        [
+            "no_match",
+            "bot",
+            "suggested",
+            "suggested",
+            "no_rule",
+            "started",
+            "started",
+            "own",
+            "own"
+        ]
+    );
+    assert_eq!(
+        (events[2].sender.as_str(), events[2].kind.as_str()),
+        ("ann", "pull_request.opened")
+    );
+    assert!(!format!("{events:?}").contains("Fix it"));
 }
 
 fn view_of(s: &Space, id: WorkItemId) -> sei_types::store::WorkItemView {
@@ -4550,17 +4574,18 @@ fn every_version_of_what_a_bot_knows_can_be_seen_and_come_back() {
     let first = s.adds_note(bot, "Short words.");
     let wrong = s.adds_note(bot, "Ship on Fridays.");
     let change = MemoryChange::Specialty("Keeps the docs honest.".into());
-    s.writes(bot, "for", change.clone()).unwrap();
+    s.writes(bot, "for", change).unwrap();
     assert_eq!(s.view(bot).specialty.unwrap(), "Keeps the docs honest.");
     let before = block_on(s.pool.memory(bot, None)).unwrap();
-    assert_eq!(s.writes(bot, "for", change).unwrap(), before, "once only");
 
     let correct = MemoryChange::Correct {
         note: wrong,
         text: "Never ship on Fridays.".into(),
     };
     s.writes(bot, "correct", correct).unwrap();
-    let after = (s.writes(bot, "forget", MemoryChange::Forget { note: first })).unwrap();
+    let forget = || s.writes(bot, "forget", MemoryChange::Forget { note: first });
+    let after = forget().unwrap();
+    assert_eq!(forget().unwrap(), after, "once only");
     assert_eq!(s.knows(bot), ["Never ship on Fridays."]);
     assert_eq!(
         after.notes[0].source["line"], 3,
@@ -5001,7 +5026,8 @@ fn a_piece_of_work_of_a_plugin_goes_one_step_on_for_each_reason_and_never_twice(
         starts,
     };
     let add = |rule: &Rule| block_on(s.pool.add_rule(rule));
-    assert!(add(&rule(theirs, false)).is_err(), "another project's");
+    let refused = why(add(&rule(theirs, false)));
+    assert!(refused.contains("of the same project"), "{refused}");
     assert!(
         add(&Rule {
             version: 2,

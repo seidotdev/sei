@@ -1,6 +1,6 @@
 # Bots & Delegated Sessions
 
-> You can already talk to `@sei`, to project coordinators and to specialist Bots [from the command line](../cli/commands.md#bots). Handover between Bots is planned. What a Bot [keeps between conversations](../cli/commands.md#what-a-bot-keeps) you can read, correct and take back at any time.
+> You can already talk to `@sei`, to project coordinators and to specialist Bots [from the command line](../cli/commands.md#bots). [`sei tasks lead`](#hand-work-to-another-bot) hands a Task or Goal to another Bot. What a Bot [keeps between conversations](../cli/commands.md#what-a-bot-keeps) you can read, correct and take back at any time.
 
 Sei is **Bot-only** at the conversation layer: you always talk to a named **Bot** with clear responsibilities, while every investigation, code edit, or deliverable runs inside an isolated **delegated Session** managed by that Bot.
 

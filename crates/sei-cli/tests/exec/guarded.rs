@@ -123,6 +123,7 @@ fn a_hook_that_says_no_or_cannot_be_asked_keeps_work_from_being_delivered() {
         ("release.tests", "veto", "deliver"),
         ("release.freeze", "veto", "deliver"),
         ("release.log", "observe", "deliver"),
+        ("release.names", "veto", "push"),
     ];
     let plugin = g.install("1", &all);
     let verdict = |said: &str| fs::write(demo.join("verdict"), said).unwrap();
@@ -148,6 +149,7 @@ fn a_hook_that_says_no_or_cannot_be_asked_keeps_work_from_being_delivered() {
     g.hook(&plugin, "release.tests");
     let freeze = g.hook(&plugin, "release.freeze");
     g.hook(&plugin, "release.log");
+    g.hook(&plugin, "release.names");
 
     verdict(r#"{"refuse": "it is Friday"}"#);
     let said = g.refused(&deliver);
@@ -169,9 +171,10 @@ fn a_hook_that_says_no_or_cannot_be_asked_keeps_work_from_being_delivered() {
     assert_eq!(g.json(&deliver)["state"], "sent");
     assert!(!nowhere());
     wait_for("the log", || g.calls("release.log") == ["done"]);
+    assert!(g.calls("release.names").is_empty(), "this is no push");
 
     // A later version cannot take back what the user decided.
-    assert_eq!(g.install("2", &[all[0], all[2]]), plugin);
+    assert_eq!(g.install("2", &[all[0], all[2], all[3]]), plugin);
     let more = w.completed("Add more", "echo x >more", None);
     let deliver = ["tasks", "deliver", &more, "--json"];
     let said = g.refused(&deliver);

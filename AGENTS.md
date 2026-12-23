@@ -14,7 +14,7 @@ Sei is an Agent Development Environment for running and steering coding agents a
 - **One primary binary (`sei`), two runtime roles.** The control plane (`sei daemon`) owns database reads, writes, authorization, and scheduling. The execution plane (`sei worker`) owns vendor CLI processes, Git worktrees, and sandboxes, and never depends on `sei-store`. The edge relay (`sei-relay`) is a standalone ~3 MB stateless binary with zero store, control, or worker dependencies.
 - **Storage behind async traits.** Control logic accesses persistence only through `sei-store` async domain traits; keep SQL, PRAGMAs, and full-text search internals inside the storage adapter crate.
 - **Single-source clients.** Keep `sei-client-core` sans-I/O and `wasm32`-clean. All SDKs and native shells build on `sei-client-core` and `sei-client` rather than re-implementing framing or cryptography.
-- **Standard open extensions.** Keep built-in services as regular modules in `sei-control` and `sei-worker`; expose third-party extensibility through standard MCP, `SKILL.md`, CLI, webhooks, and `sei acp` rather than an embedded plugin runtime.
+- **Standard open extensions.** Keep built-in services as regular modules in `sei-control` and `sei-worker`; expose third-party extensibility through standard MCP, `SKILL.md`, CLI, webhooks, `sei acp`, and plugins. A plugin never runs inside the daemon: each call is a sandboxed process that gets only what the user approved.
 
 ## Runtime & Security Invariants
 

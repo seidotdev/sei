@@ -849,6 +849,12 @@ pub(super) async fn list(shared: &Shared) -> Result<Value, SeiError> {
     Ok(json!({ "channels": channels, "threads": shared.store.threads().await? }))
 }
 
+pub(super) async fn events(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let id = params["channel_id"].as_str().and_then(|id| id.parse().ok());
+    let id = id.ok_or_else(|| invalid("a full channel ID is required"))?;
+    Ok(json!(shared.store.events(id, 50).await?))
+}
+
 pub(super) async fn messages(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
     Ok(json!(shared.store.messages(thread_id(params)?).await?))
 }

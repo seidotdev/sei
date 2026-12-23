@@ -46,6 +46,7 @@ impl Machine {
         let log = fs::File::create(self.dir.path().join("run.log")).unwrap();
         let args = ["worker", "run", "--turns", "2"];
         let run = command(self.dir.path(), "hang", &[&args[..], more].concat())
+            .env("SEI_DISK_FLOOR_FILE", self.dir.path().join("floor"))
             .stderr(log)
             .spawn();
         self.run = Some(run.unwrap());
@@ -687,4 +688,24 @@ fn a_machine_gives_its_work_no_more_than_it_was_told_to() {
         seen.join().unwrap()
     });
     assert!(seen, "it ran outside of the slice with the limits");
+
+    // What runs there stands still while that machine has less room than it needs.
+    let script = "until [ -e go ]; do date +%N >t; mv t tick; sleep 0.05; done; rm go tick";
+    let objective = format!("fake:web {}", json!([sh(script)]));
+    let (mut run, _) = task(home, &project, &at.0, &objective, &[]);
+    let tick = at.1.join("tick");
+    let still = || {
+        let before = fs::read(&tick).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        fs::read(&tick).unwrap() == before
+    };
+    wait_for("it to begin", || tick.exists());
+    assert!(!still());
+    let needs = |mb: &str| fs::write(build.dir.path().join("floor"), mb).unwrap();
+    needs("999999999");
+    wait_for("it to stand still", still);
+    needs("1");
+    wait_for("it to go on", || !still());
+    fs::write(at.1.join("go"), "").unwrap();
+    assert!(run.wait().unwrap().success());
 }

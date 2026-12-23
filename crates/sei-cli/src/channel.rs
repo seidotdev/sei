@@ -44,6 +44,12 @@ pub enum Channel {
         #[arg(long)]
         json: bool,
     },
+    /// The last 50 events that came in the last seven days, and what became of each.
+    Events {
+        channel: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Keep back the parts of an answer that were not sent yet.
     Cancel { message: String },
 }
@@ -71,6 +77,22 @@ fn show(message: &Value) {
             text(part, "state"),
             text(part, "reason")
         );
+    }
+}
+
+fn became(what: &str) -> &str {
+    match what {
+        "started" => "runs a Task",
+        "suggested" => {
+            "suggested as a Task, because --allow does not name the sender or it is from outside"
+        }
+        "no_rule" => "nothing, because no Task is there for events of this kind",
+        "no_match" => "nothing, because it does not have the values that --match asks for",
+        "own" => "nothing, because Sei did this itself",
+        "bot" => "nothing, because a bot did this that --allow does not name",
+        "told_before" => "nothing, because Sei was told of it before",
+        "too_many" => "left out, because too many suggested Tasks wait for you",
+        other => other,
     }
 }
 
@@ -170,6 +192,23 @@ pub async fn run(home: &Path, action: Channel) -> Result<(), (u8, String)> {
             match json {
                 true => println!("{found}"),
                 false => all(&found).iter().for_each(show),
+            }
+        }
+        Channel::Events { channel, json } => {
+            let found = ask("channel.events", json!({ "channel_id": channel })).await?;
+            if json {
+                println!("{found}");
+                return Ok(());
+            }
+            for event in all(&found) {
+                println!(
+                    "{}  {}  {}  {}: {}",
+                    text(event, "at"),
+                    text(event, "kind"),
+                    text(event, "thread"),
+                    text(event, "sender"),
+                    became(event["became"].as_str().unwrap_or_default())
+                );
             }
         }
         Channel::Cancel { message } => {
