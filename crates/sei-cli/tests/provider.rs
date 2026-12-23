@@ -29,7 +29,7 @@ impl Machine {
 echo "$url" >> "$HOME/curl.log"
 case "$url" in
 */latest) echo '{"version":"9.9.9"}' ;;
-*/registry.json) echo '{"agents":[{"id":"opencode","name":"OpenCode","version":"1.4.0"}]}' ;;
+*/registry.json) echo '{"agents":[{"id":"opencode","name":"OpenCode","version":"1.4.0"},{"id":"goose","name":"Goose","version":"1.0.0"}]}' ;;
 *claude*) echo 'not found'; exit 0 ;;
 *) cat <<'EOF'
 #!/bin/sh
@@ -160,12 +160,18 @@ fn harness_installer_and_version_check_fail_closed_in_offline_mode() {
     fs::write(&config, "offline = true\n").unwrap();
     all();
     assert_eq!(fs::read_to_string(&config).unwrap(), "offline = true\n");
-    // A misspelled restriction is not quietly dropped.
-    fs::write(&config, "ofline = true\n").unwrap();
-    let out = m.sei(&["provider", "list"]);
-    assert!(!out.status.success());
-    let said = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(said.contains("ofline"), "{said}");
+    // A misspelled restriction is not quietly dropped, and no sandbox is shown a login.
+    fs::create_dir(m.at(".ssh")).unwrap();
+    for (wrong, why) in [
+        ("ofline = true\n", "ofline"),
+        ("[sandbox]\nread = [\"~/.ssh\"]\n", "can hold a login"),
+    ] {
+        fs::write(&config, wrong).unwrap();
+        let out = m.sei(&["provider", "list"]);
+        assert!(!out.status.success());
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(said.contains(why), "{said}");
+    }
 }
 
 #[test]
@@ -200,14 +206,19 @@ fn a_missing_or_unsuitable_cli_is_refused_before_a_session_changes() {
 fn an_acp_engine_is_listed_from_the_kept_registry_but_never_started() {
     let m = Machine::new();
     script(&m.at("bin/opencode"), "touch \"$HOME/ran\"");
-    assert!(m.json(&["provider", "list"])["acp_engines"].is_null());
+    let listed = m.json(&["provider", "list"]);
+    assert!(listed["acp_engines"].is_null());
+    let engine = &listed["providers"][3];
+    assert_eq!(engine["name"], "opencode");
+    assert_eq!(engine["runs_only_in"], "sandbox");
     assert_eq!(m.fetched(), "", "nothing is looked up unasked");
     m.json(&["provider", "list", "--check-updates"]);
     assert!(m.sei(&["daemon", "stop"]).status.success());
     assert!(m.sei(&["daemon", "start", "--offline"]).status.success());
     let looked_up = m.fetched();
     let known = &m.json(&["provider", "list"])["acp_engines"];
-    assert_eq!(known["engines"][0]["name"], "opencode");
+    assert_eq!(known["engines"].as_array().unwrap().len(), 1);
+    assert_eq!(known["engines"][0]["name"], "goose");
     assert!(known["unusable"].as_str().unwrap().contains("sandbox"));
     assert_eq!(m.fetched(), looked_up);
 
@@ -227,6 +238,9 @@ fn an_acp_engine_is_listed_from_the_kept_registry_but_never_started() {
         said.contains("OpenCode") && said.contains("sandbox"),
         "{said}"
     );
+    let (code, said) = exec("goose");
+    assert_eq!(code, Some(3), "{said}");
+    assert!(said.contains("Goose"), "{said}");
     assert_eq!(exec("acp").0, Some(2));
     assert!(!m.sei(&["provider", "install", "opencode"]).status.success());
     assert!(!m.at("ran").exists());

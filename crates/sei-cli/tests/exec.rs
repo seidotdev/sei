@@ -86,6 +86,7 @@ fn command(dir: &Path, mode: &str, args: &[&str]) -> Command {
         .env("SEI_CODEX_BIN", &codex)
         .env("SEI_CLAUDE_BIN", codex.with_file_name("fake-claude.py"))
         .env("SEI_PI_BIN", codex.with_file_name("fake-pi.py"))
+        .env("SEI_OPENCODE_BIN", codex.with_file_name("fake-acp.py"))
         .env("FAKE_CODEX", mode)
         // Session files are written there, and never where the real CLIs keep theirs.
         .env("CODEX_HOME", dir.join("codex"))

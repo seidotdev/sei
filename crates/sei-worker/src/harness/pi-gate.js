@@ -1,10 +1,11 @@
-// The only tools Pi gets from Sei. Pi has no sandbox, so none of them touches a file here: each
-// call goes to the Worker, which alone opens anything. This limits what Pi offers its model; it
-// does not isolate the Pi process. `DIARY`, set in front of this by the Worker, has the tools that
-// look up the Session's history.
+// The tools Pi gets from Sei. Pi has no sandbox of its own, so outside one of Sei's these are its
+// only tools, and none of them touches a file here: each call goes to the Worker, which alone
+// opens anything. This limits what Pi offers its model; it does not isolate the Pi process.
+// The Worker sets in front of this: `DIARY`, the tools that look up the Session's history, and
+// `SANDBOX`, which is null outside one and says there where the model is asked. Pi's own tools
+// are free in a sandbox, so the file tools are left out.
 const path = { type: "string", description: "Path inside the workspace" };
-const TOOLS = {
-	...DIARY,
+const FILES = {
 	sei_read: {
 		description: "Read a UTF-8 text file in the workspace. Long files come in parts; pass `offset` to go on.",
 		properties: { path, offset: { type: "integer", description: "First line, from 1" } },
@@ -27,7 +28,12 @@ const TOOLS = {
 	},
 };
 
+const TOOLS = SANDBOX ? DIARY : { ...DIARY, ...FILES };
+
 export default function (pi) {
+	if (SANDBOX) {
+		pi.registerProvider(SANDBOX.provider, { baseUrl: SANDBOX.url, apiKey: "$SEI_LLM_TOKEN" });
+	}
 	for (const [name, { description, properties, required }] of Object.entries(TOOLS)) {
 		pi.registerTool({
 			name,
@@ -46,7 +52,7 @@ export default function (pi) {
 		});
 	}
 	pi.on("tool_call", (event) => {
-		if (!Object.hasOwn(TOOLS, event.toolName)) return { block: true, reason: "not authorized" };
+		if (!SANDBOX && !Object.hasOwn(TOOLS, event.toolName)) return { block: true, reason: "not authorized" };
 	});
 	// Asked before every prompt. The entry marks the turn in Pi's own session file.
 	pi.registerCommand("sei-gate", {

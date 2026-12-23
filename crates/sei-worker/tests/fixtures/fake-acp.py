@@ -2,8 +2,20 @@
 """A stand-in for an engine that speaks the Agent Client Protocol, version 1. The prompt picks the
 behavior with `fake:<mode>`; see `turn` below. `<log>` (FAKE_TURNS_LOG) gets every line it
 receives. FAKE_ACP lists, separated by commas, what it is like: `load`, `resume` and `system` are
-capabilities; `v2`, `auth`, `lost` and `silent` are ways to start wrong."""
-import json, os, sys
+capabilities; `v2`, `auth`, `lost` and `silent` are ways to start wrong. With
+OPENCODE_CONFIG_CONTENT it is OpenCode, which takes another model than one called `unknown`, and
+`web` makes the requests of fake_web.py."""
+import json, os, socket, sys
+import fake_web
+
+config = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT", "null"))
+if config:
+    # Its own server, for its own parts.
+    flags = dict(zip(sys.argv[2::2], sys.argv[3::2]))
+    own = socket.create_server((flags["--hostname"], int(flags["--port"])))
+    socket.create_connection(own.getsockname(), 5).close()
+    if not os.environ.get("OPENCODE_SERVER_PASSWORD") or sys.argv[1] != "acp":
+        sys.exit("open to others")
 
 log = os.environ["FAKE_TURNS_LOG"]
 like = os.environ.get("FAKE_ACP", "resume,system").split(",")
@@ -36,6 +48,15 @@ def read():
         sys.exit()
     record(line.strip())
     return json.loads(line)
+
+
+def chosen():
+    if not config:
+        return {}
+    model = config["model"].replace("unknown", "another")
+    return {"configOptions": [{"id": "model", "name": "Model", "category": "model",
+                               "type": "select", "currentValue": model,
+                               "options": [{"value": model, "name": model}]}]}
 
 
 def until_cancel():
@@ -114,6 +135,16 @@ def turn(text):
         say("Half an ans")
         print("Segmentation fault", flush=True)
         sys.stdin.read()
+    elif mode == "web":
+        (provider,) = config["enabled_providers"]
+        led = config["provider"][provider]["options"]
+        wanted = text.rsplit("fake:web", 1)[1]
+        fake_web.run(wanted, (led["baseURL"], led["apiKey"]), lambda: None)
+        say("Done.")
+        if len(json.loads(wanted)) > 40:
+            until_cancel()
+            return "cancelled"
+        update("usage_update", used=10, size=100, cost={"amount": 0.25, "currency": "USD"})
     elif mode == "gone":
         say("Half an ans")
         sys.exit()
@@ -133,18 +164,18 @@ while True:
         send(id=asks["id"], result={
             "protocolVersion": 2 if "v2" in like else 1,
             "agentCapabilities": {"loadSession": "load" in like, "sessionCapabilities": can},
-            "agentInfo": {"name": "fake", "version": "1.2.3"}})
+            "agentInfo": {"name": "fake", "version": "1.19.6" if config else "1.2.3"}})
     elif method == "session/new" and "auth" in like:
         send(id=asks["id"], error={"code": -32000, "message": "Authentication required"})
     elif method in ("session/resume", "session/load") and "lost" in like:
         send(id=asks["id"], error={"code": -32002, "message": "Resource not found"})
     elif method == "session/new":
-        send(id=asks["id"], result={"sessionId": session})
+        send(id=asks["id"], result={"sessionId": session, **chosen()})
     elif method in ("session/resume", "session/load"):
         session = params["sessionId"]
         if method == "session/load":
             say("An answer from before.")
-        send(id=asks["id"], result={})
+        send(id=asks["id"], result=chosen())
     elif method == "session/prompt":
         end = turn(params["prompt"][0]["text"])
         if isinstance(end, str):

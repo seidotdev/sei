@@ -61,6 +61,14 @@ pub const NATIVE: [Harness; 3] = [
     },
 ];
 
+/// Where OpenCode is, without running it. It is not run outside a sandbox for anything, so its
+/// version shows only there.
+pub fn opencode() -> Option<PathBuf> {
+    locate("opencode")
+        .filter(|(_, runs)| *runs)
+        .map(|(path, _)| path)
+}
+
 pub fn named(name: &str) -> Result<&'static Harness, SeiError> {
     NATIVE.iter().find(|h| h.name == name).ok_or_else(|| {
         let known: Vec<_> = NATIVE.iter().map(|h| h.name).collect();
@@ -129,7 +137,7 @@ fn version_in(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn numbers(version: &str) -> Option<[u64; 3]> {
+pub(super) fn numbers(version: &str) -> Option<[u64; 3]> {
     let core = version.split(['-', '+']).next()?;
     let parts: Vec<u64> = core
         .split('.')

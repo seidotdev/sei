@@ -8,7 +8,7 @@
 
 - **[Install Sei](./getting-started/install.md)** — Install the `sei` CLI and native apps for macOS, Windows, Linux, iOS, and Android.
 - **[Quickstart](./getting-started/quickstart.md)** — Message your project Bot, run your first delegated coding session, and pair your phone in under 3 minutes.
-- **[Supported Coding Agents](./getting-started/agents.md)** — Connect Claude Code, Codex, Pi, and any ACP-compatible coding CLI.
+- **[Supported Coding Agents](./getting-started/agents.md)** — Connect Claude Code, Codex, Pi, and OpenCode.
 
 ---
 

@@ -122,15 +122,24 @@ pub(super) fn ready() -> (tempfile::TempDir, String, PathBuf, Service, Resident)
         "fake-codex.py",
         "fake-claude.py",
         "fake-pi.py",
+        "fake-acp.py",
         "fake_web.py",
     ] {
         fs::copy(fake_codex().with_file_name(name), bin.join(name)).unwrap();
     }
+    // What a user has for all their projects, such as a compiler.
+    let tool = home.join("shared/bin/from-config");
+    fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    fs::write(&tool, "#!/bin/sh\necho made\n").unwrap();
+    fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let shared = home.join("shared").display().to_string();
     let service = service();
     let at = format!("http://127.0.0.1:{}", service.port);
     let config = format!(
         r#"
 listen = "127.0.0.1:0"
+[sandbox]
+read = ["{shared}"]
 [[credentials]]
 name = "work"
 kind = "llm"
@@ -143,6 +152,20 @@ kind = "llm"
 harness = "claude"
 header = "x-api-key"
 url = "{at}"
+auth = "env://MODEL_KEY"
+[[credentials]]
+name = "pi-work"
+kind = "llm"
+harness = "pi"
+api = "messages"
+url = "{at}"
+auth = "env://MODEL_KEY"
+[[credentials]]
+name = "open-work"
+kind = "llm"
+harness = "opencode"
+api = "responses"
+url = "{at}/v1"
 auth = "env://MODEL_KEY"
 [[credentials]]
 name = "tickets"
@@ -159,10 +182,13 @@ auth = "env://TICKETS_KEY"
     (dir, project, log, service, up)
 }
 
-const ALLOWED: [&str; 5] = [
+const ALLOWED: [&str; 8] = [
     "llm:work:m1",
     "llm:work:slow",
     "llm:claude-work:m1",
+    "llm:pi-work:m1",
+    "llm:open-work:m1",
+    "llm:open-work:unknown",
     "svc:tickets:/open?page=1",
     "svc:tickets:/moved",
 ];

@@ -2,7 +2,7 @@
 use bytes::Bytes;
 use data_encoding::BASE64;
 use hyper::header::{AUTHORIZATION, HeaderName, HeaderValue};
-use sei_types::policy::AuthRef;
+use sei_types::policy::{AuthRef, ModelApi};
 use serde::Deserialize;
 use std::{collections::HashMap, time::Duration};
 use url::Url;
@@ -10,6 +10,7 @@ use url::Url;
 /// How long another program may take to hand over a secret, which may mean asking the user.
 const ASKING: Duration = Duration::from_secs(60);
 const MAX_SECRET: usize = 16 * 1024;
+const HARNESSES: [&str; 4] = ["claude", "codex", "pi", "opencode"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -29,15 +30,27 @@ pub struct Credential {
     pub kind: Kind,
     pub url: Url,
     pub auth: AuthRef,
-    /// The harness it is for, `claude` or `codex`.
+    /// The harness it is for, one of [`HARNESSES`].
     #[serde(default)]
     pub harness: Option<String>,
+    /// What a model provider speaks. Only for a harness that can speak more than one.
+    #[serde(default)]
+    pub api: Option<ModelApi>,
     /// The header that carries it as it is, such as `x-api-key`; a bearer token by default.
     #[serde(default)]
     pub header: Option<String>,
 }
 
 impl Credential {
+    /// What its address speaks, if it is a model provider's.
+    pub fn api(&self) -> Option<ModelApi> {
+        match self.harness.as_deref()? {
+            "claude" => Some(ModelApi::Messages),
+            "codex" => Some(ModelApi::Responses),
+            _ => self.api,
+        }
+    }
+
     /// What is wrong with it, for the person who wrote it. `test` allows plain HTTP.
     pub fn check(&self, test: bool) -> Result<(), &'static str> {
         let named = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
@@ -61,8 +74,16 @@ impl Credential {
         if (self.kind == Kind::Llm) != self.harness.is_some() {
             return Err("harness is set for kind = \"llm\", and only there");
         }
-        if !matches!(self.harness.as_deref(), None | Some("claude" | "codex")) {
-            return Err("harness is claude or codex");
+        if let Some(harness) = self.harness.as_deref() {
+            if !HARNESSES.contains(&harness) {
+                return Err("harness is claude, codex, pi or opencode");
+            }
+            if self.api().is_none() {
+                return Err("api is messages or responses for the harness pi or opencode");
+            }
+        }
+        if self.api.is_some() && self.api != self.api() {
+            return Err("api is set only for the harness pi or opencode");
         }
         if let Some(header) = &self.header
             && (self.kind == Kind::Git || header.parse::<HeaderName>().is_err())

@@ -11,7 +11,7 @@ use sei_store::ProjectStore;
 use sei_types::{
     error::{ErrorCode, SeiError},
     id::{AgentId, ProjectId},
-    policy::{AuthRef, OutboundGrant},
+    policy::{AuthRef, ModelApi, OutboundGrant},
 };
 use sei_worker::proxy::{Class, Given, Lease};
 use sha2::{Digest, Sha256};
@@ -195,7 +195,15 @@ impl Proxy {
             hashes.insert(credential.name.clone(), hash(&token));
             let host = (class == Class::Git)
                 .then(|| credential.url[Position::BeforeHost..Position::AfterPort].to_owned());
-            leases.insert(credential.name.clone(), Lease { class, token, host });
+            leases.insert(
+                credential.name.clone(),
+                Lease {
+                    class,
+                    token,
+                    host,
+                    api: credential.api(),
+                },
+            );
         }
         let given = Given {
             socket: home.join(SOCKET),
@@ -420,10 +428,11 @@ async fn allowed(shared: &Shared, lease: &str, what: &str) -> Result<Held, Denie
 }
 
 /// Requests to a model that a harness makes; everything else at a provider is out of reach.
-fn asks_model(harness: Option<&str>, path: &str) -> bool {
-    match harness {
-        Some("claude") => matches!(path, "/v1/messages" | "/v1/messages/count_tokens"),
-        _ => matches!(path, "/responses" | "/responses/compact"),
+fn asks_model(api: Option<ModelApi>, path: &str) -> bool {
+    match api {
+        Some(ModelApi::Messages) => matches!(path, "/v1/messages" | "/v1/messages/count_tokens"),
+        Some(ModelApi::Responses) => matches!(path, "/responses" | "/responses/compact"),
+        None => false,
     }
 }
 
@@ -476,7 +485,7 @@ async fn pass(
                 model: String,
             }
             let path = rest.split('?').next().unwrap_or_default();
-            if head.method != Method::POST || !asks_model(credential.harness.as_deref(), path) {
+            if head.method != Method::POST || !asks_model(credential.api(), path) {
                 return Err(Denied::scope("only a model can be asked here"));
             }
             // A second `model` is an error, so the service cannot read another one than this.

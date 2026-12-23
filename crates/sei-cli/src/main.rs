@@ -954,6 +954,7 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
     let vendor = match result["harness"].as_str() {
         Some("claude") => "Claude Code",
         Some("pi") => "Pi",
+        Some("opencode") => "OpenCode",
         _ => "Codex",
     };
     let not_sent = result["outcome"]["not_sent"].as_str().unwrap_or_default();

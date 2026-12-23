@@ -58,6 +58,16 @@ pub enum AuthRef {
     Keychain { service: String, account: String },
 }
 
+/// The API that a model provider's address speaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelApi {
+    /// Anthropic's Messages API.
+    Messages,
+    /// OpenAI's Responses API.
+    Responses,
+}
+
 impl TryFrom<String> for AuthRef {
     type Error = &'static str;
     fn try_from(said: String) -> Result<Self, Self::Error> {

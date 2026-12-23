@@ -28,7 +28,10 @@ fn sandbox(dir: &Path, project: &str) -> (String, PathBuf) {
 /// Have `harness` run these inside, and return what came of each, and what it was given.
 fn inside(dir: &Path, at: &(String, PathBuf), harness: &str, wanted: &Value) -> (String, Value) {
     let prompt = format!("fake:web {wanted}");
-    let new = ["exec", "--workspace", &at.0, "--harness", harness, &prompt];
+    let mut new = vec!["exec", "--workspace", &at.0, "--harness", harness, &prompt];
+    if ["pi", "opencode"].contains(&harness) {
+        new.extend(["--model", "m1"]);
+    }
     // Another turn of a Session, when that is given in place of a harness.
     let more = ["-p", "-r", harness, &prompt];
     let args = if harness.starts_with("agt_") {
@@ -106,6 +109,8 @@ fn sandbox_member_and_unknown_never_mount_host_cli_oauth_dirs_and_route_via_prox
     for (harness, path, sent) in [
         ("codex", "/responses", "/v1/responses"),
         ("claude", "/v1/messages", "/v1/messages"),
+        ("pi", "/v1/messages", "/v1/messages"),
+        ("opencode", "/responses", "/v1/responses"),
     ] {
         let at = sandbox(home, &project);
         let space = home.join("space");
@@ -365,6 +370,83 @@ fn sandbox_runs_checks_and_takes_code_back_inside_and_leaves_nothing_behind() {
         std::thread::sleep(Duration::from_millis(1500));
         size() == before
     });
+}
+
+/// These two run what they like without asking, which is why they are here and nowhere else.
+#[test]
+fn sandbox_lets_pi_and_opencode_use_their_own_tools_unattended() {
+    let (dir, project, _log, service, _up) = ready();
+    let home = dir.path();
+    let at = sandbox(home, &project);
+    let ask = json!({ "at": "llm", "path": "/responses", "model": "m1" });
+    // With what the user shares, which it cannot change.
+    let shared = home.join("shared").display().to_string();
+    let edit = sh(format!("from-config > made.txt; : > {shared}/more"));
+    for harness in ["pi", "opencode"] {
+        let refuse = |more: &[&str]| {
+            let args = [&["exec", "--harness", harness][..], more, &["fake:web []"]].concat();
+            refused(home, &args)
+        };
+        let said = refuse(&["--project", &project, "--model", "m1"]);
+        assert!(said.contains("sandbox"), "{said}");
+        let said = refuse(&["--workspace", &at.0]);
+        assert!(said.contains("--model"), "{said}");
+
+        let (session, _) = inside(home, &at, harness, &json!([edit]));
+        assert_eq!(fs::read_to_string(at.1.join("made.txt")).unwrap(), "made\n");
+        fs::remove_file(at.1.join("made.txt")).unwrap();
+        // The next turn is in the same thread of the harness, and has the same rights.
+        inside(home, &at, &session, &json!([edit]));
+        fs::remove_file(at.1.join("made.txt")).unwrap();
+        let bg = [
+            "--bg",
+            "--workspace",
+            &at.0,
+            "--harness",
+            harness,
+            "--model",
+            "m1",
+        ];
+        done(
+            home,
+            &[&bg[..], &[&format!("fake:web {}", json!([edit]))]].concat(),
+        );
+        wait_for("the turn in the background", || {
+            at.1.join("made.txt").exists()
+        });
+        fs::remove_file(at.1.join("made.txt")).unwrap();
+    }
+    assert_eq!(service.requests(), [""; 0]);
+    assert!(!home.join("shared/more").exists());
+
+    // OpenCode takes a model of its own choice without a word.
+    let open = [
+        "exec",
+        "--workspace",
+        &at.0,
+        "--harness",
+        "opencode",
+        "--model",
+    ];
+    let said = refused(home, &[&open[..], &["unknown", "fake:web []"]].concat());
+    assert!(said.contains("does not take the model"), "{said}");
+
+    // Every request for the model counts, whatever it says about them itself.
+    for (requests, status) in [(40, "completed"), (41, "failed")] {
+        let prompt = format!("fake:web {}", json!(vec![ask.clone(); requests]));
+        let out = sei(home, "hang", &[&open[..], &["m1", &prompt]].concat());
+        let said = text(&out.stdout) + &text(&out.stderr);
+        assert_eq!(
+            out.status.success(),
+            status == "completed",
+            "{requests}: {said}"
+        );
+        assert_eq!(
+            said.contains("more than 40 times"),
+            status == "failed",
+            "{said}"
+        );
+    }
 }
 
 #[test]

@@ -1,10 +1,20 @@
 //! This Worker's way to the credentials the daemon keeps. Its harness talks to an address on
 //! this machine, and everything said there is passed on to the daemon as it is. Neither this
 //! process nor anything it starts ever has a credential, only permissions that Sei made up.
+use sei_types::policy::ModelApi;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, UnixStream},
 };
 
@@ -13,6 +23,17 @@ pub const VARIABLE: &str = "SEI_PROXY";
 
 /// How long a new daemon may take to listen where the last one did.
 const CHANGE: Duration = Duration::from_secs(15);
+
+/// Longest first line of a request that is looked at.
+const MAX_LINE: usize = 1024;
+
+/// How often a model was asked through this process.
+static ASKED: AtomicU32 = AtomicU32::new(0);
+
+/// How often a model was asked through this process so far.
+pub fn asked() -> u32 {
+    ASKED.load(Ordering::Relaxed)
+}
 
 const NO_SSH: &str =
     "sh -c 'echo \"Sei: Git cannot use SSH here; use the https:// address\" >&2; exit 1'";
@@ -36,6 +57,16 @@ pub struct Lease {
     /// The name of a Git host, which its addresses are recognized by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// What a model provider's address speaks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<ModelApi>,
+}
+
+/// Where a harness asks its model.
+pub struct Model<'a> {
+    pub url: String,
+    pub token: &'a str,
+    pub api: ModelApi,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -81,10 +112,14 @@ impl Local {
     }
 
     /// The address and permission for the model, if Sei keeps that credential.
-    pub fn model(&self) -> Option<(String, &str)> {
+    pub fn model(&self) -> Option<Model<'_>> {
         let mut leases = self.leases.iter();
         let (name, lease) = leases.find(|(_, lease)| lease.class == Class::Llm)?;
-        Some((self.url("llm", name), &lease.token))
+        Some(Model {
+            url: self.url("llm", name),
+            token: &lease.token,
+            api: lease.api?,
+        })
     }
 
     /// What tells commands about the other services.
@@ -179,7 +214,53 @@ async fn pass(mut near: impl AsyncRead + AsyncWrite + Unpin, socket: Arc<PathBuf
             }
         }
     });
-    if let Ok(mut far) = connected.await {
+    let Ok(mut far) = connected.await else { return };
+    // The daemon takes one request on each connection, so its first line is all there is to count.
+    let mut start = Vec::new();
+    while start.len() < MAX_LINE && !start.contains(&b'\n') {
+        match near.read_buf(&mut start).await {
+            Ok(1..) => {}
+            _ => break,
+        }
+    }
+    if asks_model(&start) {
+        ASKED.fetch_add(1, Ordering::Relaxed);
+    }
+    if far.write_all(&start).await.is_ok() {
         let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+    }
+}
+
+/// Whether a request that starts like this has a model work.
+fn asks_model(start: &[u8]) -> bool {
+    let line = start.split(|b| *b == b'\n').next().unwrap_or_default();
+    let line = String::from_utf8_lossy(line);
+    let path = line.strip_prefix("POST /llm/");
+    let path = path.and_then(|rest| rest.split([' ', '?']).next());
+    path.is_some_and(|path| !path.ends_with("/count_tokens"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asks_model;
+
+    #[test]
+    fn only_a_request_that_has_a_model_work_is_counted() {
+        for (line, counts) in [
+            (
+                "POST /llm/main/v1/messages?beta=true HTTP/1.1\r\nhost: x",
+                true,
+            ),
+            ("POST /llm/main/responses HTTP/1.1\r\n", true),
+            (
+                "POST /llm/main/v1/messages/count_tokens?beta=true HTTP/1.1\r\n",
+                false,
+            ),
+            ("GET /llm/main/v1/models HTTP/1.1\r\n", false),
+            ("POST /git/host/a/git-upload-pack HTTP/1.1\r\n", false),
+            ("", false),
+        ] {
+            assert_eq!(asks_model(line.as_bytes()), counts, "{line}");
+        }
     }
 }

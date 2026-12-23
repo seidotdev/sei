@@ -1,5 +1,5 @@
 //! What an installed Sei does with an engine it cannot confine: it never starts it.
-use sei_worker::harness::{Engine, NotSent, TurnLimits, TurnSpec, UNCONTAINED, registry, run_turn};
+use sei_worker::harness::{Engine, NotSent, TurnLimits, TurnSpec, registry, run_turn};
 use std::{fs, future::pending, os::unix::fs::PermissionsExt};
 
 #[tokio::test]
@@ -11,7 +11,7 @@ async fn an_engine_without_a_sandbox_is_refused_before_anything_starts() {
     let spec = |resume: Option<&str>| {
         let (out, outs) = tokio::sync::mpsc::channel(16);
         let spec = TurnSpec {
-            engine: Engine::Acp,
+            engine: Engine::OpenCode,
             program: program.clone(),
             cwd: dir.path().to_owned(),
             prompt: "hi".into(),
@@ -35,7 +35,10 @@ async fn an_engine_without_a_sandbox_is_refused_before_anything_starts() {
     };
     let (new, mut outs) = spec(None);
     let refused = run_turn(&mut None, new, pending()).await.unwrap_err();
-    assert!(refused.to_string().contains(UNCONTAINED), "{refused}");
+    assert!(
+        refused.to_string().contains("only in a sandbox"),
+        "{refused}"
+    );
     assert!(outs.try_recv().is_err(), "a process was reported");
     let (old, _outs) = spec(Some("ses-1"));
     let outcome = run_turn(&mut None, old, pending()).await.unwrap();

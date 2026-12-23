@@ -44,6 +44,81 @@ pub fn reach(port: u16, files: PathBuf) -> io::Result<()> {
     Ok(())
 }
 
+/// In the Space, out of reach of every sandbox: the directories that `config.toml` lets all of
+/// them read. A file, because each process that starts something in one has to know them.
+const READ: &str = "sandbox-read.json";
+
+/// What in a person's home is or holds a login, or is their own.
+const PRIVATE: [&str; 19] = [
+    ".aws",
+    ".azure",
+    ".cargo/credentials.toml",
+    ".claude",
+    ".claude.json",
+    ".codex",
+    ".config",
+    ".docker",
+    ".gitconfig",
+    ".git-credentials",
+    ".gnupg",
+    ".kube",
+    ".local/share/keyrings",
+    ".local/share/opencode",
+    ".netrc",
+    ".npmrc",
+    ".pi",
+    ".ssh",
+    "Library/Keychains",
+];
+
+/// The real place of `dir`, which every sandbox of `space` may read too, such as a compiler in
+/// the home of the user.
+pub fn readable(user: Option<&Path>, space: &Path, dir: &Path) -> io::Result<PathBuf> {
+    let no = |why: &str| refuse(format!("{}: {why}", dir.display()));
+    let user = user.and_then(|user| user.canonicalize().ok());
+    let real = match (dir.strip_prefix("~"), &user) {
+        (Ok(rest), Some(user)) => user.join(rest),
+        _ => dir.to_owned(),
+    };
+    if !real.is_absolute() {
+        return Err(no("give the whole path"));
+    }
+    let real = real.canonicalize().map_err(|e| no(&e.to_string()))?;
+    if !real.is_dir() {
+        return Err(no("it is not a folder"));
+    }
+    let crosses = |other: &Path| real.starts_with(other) || other.starts_with(&real);
+    if crosses(&space.canonicalize()?) {
+        return Err(no("it would show this Space"));
+    }
+    if let Some(user) = &user {
+        if user.starts_with(&real) {
+            return Err(no("it holds your home folder"));
+        }
+        if let Some(name) = PRIVATE.iter().find(|name| crosses(&user.join(name))) {
+            return Err(no(&format!("~/{name} can hold a login")));
+        }
+    }
+    Ok(real)
+}
+
+/// Have all sandboxes of `space` read these from now on, and no others.
+pub fn share(space: &Path, dirs: &[PathBuf]) -> io::Result<()> {
+    let staged = space.join(format!("{READ}.{}", std::process::id()));
+    fs::write(&staged, json!(dirs).to_string())?;
+    fs::rename(staged, space.join(READ))
+}
+
+static OWN: OnceLock<u16> = OnceLock::new();
+
+/// A port that one program in a sandbox may listen on, for itself.
+pub fn own_port() -> io::Result<u16> {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    Ok(*OWN.get_or_init(|| port))
+}
+
 fn refuse(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message.into())
 }
@@ -96,12 +171,25 @@ impl Sandbox {
         self.dir.join("tmp")
     }
 
+    fn space(&self) -> &Path {
+        self.dir.ancestors().nth(3).unwrap_or(&self.dir)
+    }
+
     /// `<space>/mirrors/<project>.git`.
     fn mirror(&self) -> PathBuf {
         let project = self.dir.parent().unwrap_or(&self.dir);
         let name = project.file_name().unwrap_or_default().to_string_lossy();
-        let space = project.ancestors().nth(2).unwrap_or(project);
-        space.join("mirrors").join(format!("{name}.git"))
+        self.space().join("mirrors").join(format!("{name}.git"))
+    }
+
+    /// What the user lets all sandboxes read, as far as it is still there.
+    fn shared(&self) -> io::Result<Vec<PathBuf>> {
+        let mut dirs: Vec<PathBuf> = match fs::read(self.space().join(READ)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            list => serde_json::from_slice(&list?)?,
+        };
+        dirs.retain(|dir| dir.canonicalize().is_ok_and(|real| real == *dir));
+        Ok(dirs)
     }
 
     fn key(&self) -> String {
@@ -143,6 +231,9 @@ impl Sandbox {
         if let Some(reach) = REACH.get() {
             needs.read.push(reach.files.clone());
         }
+        let shared = self.shared()?;
+        (needs.path).extend(shared.iter().map(|d| d.join("bin")).filter(|d| d.is_dir()));
+        needs.read.extend(shared);
         if !program.as_encoded_bytes().contains(&b'/') {
             return Ok(needs);
         }
@@ -230,6 +321,7 @@ impl Sandbox {
         json!({
             "writes": [self.repo, self.home(), self.tmp()],
             "reads": ["the programs and libraries of this system", self.mirror().join("objects")],
+            "reads_from_config": self.shared().unwrap_or_default(),
             "network": "only the credentials in `sei project outbound`, through Sei, during a turn",
             "hidden": ["your files, keychain and settings", "this Space", "other processes",
                 "variables from `sei project env`"],
@@ -495,6 +587,12 @@ mod system {
                 reach.port
             );
         }
+        if let Some(port) = super::OWN.get() {
+            profile += &format!(
+                "(allow network-bind network-inbound (local tcp4 \"localhost:{port}\"))\n\
+                 (allow network-outbound (remote tcp4 \"localhost:{port}\"))\n"
+            );
+        }
         line.extend(["-p".into(), format!("{PROFILE}{profile}").into()]);
         Ok(line)
     }
@@ -648,6 +746,56 @@ mod tests {
         assert_eq!(code(Some(system::PROFILE)), Some(0));
         assert_eq!(code(Some(&open)), Some(126));
         assert_eq!(code(None), Some(126));
+    }
+
+    #[test]
+    fn only_folders_without_the_users_own_are_shared_with_sandboxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (space, user) = (root.join("space"), root.join("users/me"));
+        let tools = user.join(".rustup/toolchains/one");
+        let repo = space.join("sandboxes/prj_01ARZ3NDEKTSV4RRFFQ69G5FAV/0123456789abcdef/work/x");
+        for dir in [&repo, &tools.join("bin"), &user.join(".cargo/registry")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::create_dir_all(user.join(".ssh/keys")).unwrap();
+        fs::write(root.join("file"), "").unwrap();
+        symlink(&tools, root.join("link")).unwrap();
+        symlink(user.join(".ssh"), root.join("innocent")).unwrap();
+        let ask = |dir: &Path| readable(Some(&user), &space, dir);
+        for (dir, real) in [
+            (root.join("link"), &tools),
+            ("~/.rustup/toolchains/one".into(), &tools),
+            ("~/.cargo/registry".into(), &user.join(".cargo/registry")),
+        ] {
+            assert_eq!(ask(&dir).unwrap(), *real);
+        }
+        for (dir, why) in [
+            ("tools".into(), "whole path"),
+            (root.join("nowhere"), "No such file"),
+            (root.join("file"), "not a folder"),
+            (root.clone(), "this Space"),
+            (space.join("sandboxes"), "this Space"),
+            ("/".into(), "this Space"),
+            ("~".into(), "home folder"),
+            (root.join("users"), "home folder"),
+            ("~/.ssh/keys".into(), "~/.ssh can hold a login"),
+            (root.join("innocent"), "~/.ssh can hold a login"),
+            ("~/.cargo".into(), "~/.cargo/credentials.toml can hold"),
+        ] {
+            let said = ask(&dir).unwrap_err().to_string();
+            assert!(said.contains(why), "{dir:?}: {said}");
+        }
+
+        let sandbox = Sandbox::of(&repo).unwrap().unwrap();
+        assert!(sandbox.shared().unwrap().is_empty());
+        share(&space, std::slice::from_ref(&tools)).unwrap();
+        let needs = sandbox.needs("sh".as_ref()).unwrap();
+        assert!(needs.read.contains(&tools) && needs.path == [tools.join("bin")]);
+        // What has moved away is left out, not followed.
+        fs::rename(&tools, root.join("moved")).unwrap();
+        symlink(&user, &tools).unwrap();
+        assert!(sandbox.shared().unwrap().is_empty());
     }
 
     #[test]

@@ -202,10 +202,15 @@ async fn accept(
                 model: model(params)?,
             };
             let (requested, redactor) = approved_env(shared, project, params).await?;
+            let existing = match wanted.or(task.workspace_id) {
+                Some(id) => Some(shared.store.workspace(id).await?),
+                None => None,
+            };
+            let sandboxed = existing.as_ref().is_some_and(sandboxed);
             let (program, instructions) =
-                prepare(shared, project, &choice.provider, params).await?;
-            let workspace = match wanted.or(task.workspace_id) {
-                Some(id) => shared.store.workspace(id).await?,
+                prepare(shared, project, &choice.provider, sandboxed, params).await?;
+            let workspace = match existing {
+                Some(workspace) => workspace,
                 None => own_checkout(shared, project, &task.title, &key).await?,
             };
             if workspace.project_id != project {

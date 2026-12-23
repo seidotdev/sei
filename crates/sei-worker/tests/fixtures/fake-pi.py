@@ -3,8 +3,10 @@
 itself, as the real extension does. The prompt picks the behavior with `fake:<mode>`; see the
 functions below. With FAKE_TURNS_LOG set, `<log>.sent` lists every session start and prompt and
 every answer the gate got, `<log>.session` keeps the session, and `<log>.break` names a way to
-start wrong: no-gate, extra-tool, extra-command, mute, bad-json."""
+start wrong: no-gate, extra-tool, extra-command, mute, bad-json. In a sandbox it has its own
+tools and the model that the gate leads it to, and `web` makes the requests of fake_web.py."""
 import json, os, sys, threading, time
+import fake_web
 
 if sys.argv[1:] == ["--version"]:
     print("1.5.0")
@@ -13,12 +15,16 @@ if sys.argv[1:] == ["--version"]:
 def option(name):
     return sys.argv[sys.argv.index(name) + 1]
 
-for flag in ("--no-approve", "--no-extensions", "--no-mcp", "--no-skills", "--no-builtin-tools",
-             "--no-prompt-templates", "--no-context-files"):
-    if flag not in sys.argv:
-        sys.exit("started without " + flag)
 gate, session = option("--extension"), option("--session-id")
 tools = option("--tools").split(",")
+led = json.loads(open(gate).read().split("SANDBOX = ", 1)[1].split(";\n", 1)[0])
+for flag in ("--no-approve", "--no-extensions", "--no-mcp", "--no-skills",
+             "--no-prompt-templates", "--no-context-files",
+             "--model" if led else "--no-builtin-tools"):
+    if flag not in sys.argv:
+        sys.exit("started without " + flag)
+if led and (option("--provider") != led["provider"] or "--no-builtin-tools" in sys.argv):
+    sys.exit("led to another provider, or has no tools of its own")
 if "registerTool" not in open(gate).read() or os.stat(os.path.dirname(gate)).st_mode & 0o077:
     sys.exit("the gate is missing or open to others")
 
@@ -137,6 +143,15 @@ def calls(prompt):
     send({"type": "message_end", "message": dict(who, role="assistant", stopReason="stop",
                                                  content=[{"type": "text", "text": "done"}])})
 
+def web(prompt):
+    ran = {"toolCallId": "own-1", "toolName": "bash"}
+    send({"type": "tool_execution_start", "args": {"command": "true"}, **ran})
+    llm = (led["url"], os.environ.get("SEI_LLM_TOKEN"))
+    fake_web.run(prompt.rsplit("fake:web", 1)[1], llm, lambda: None)
+    send({"type": "tool_execution_end", "isError": False,
+          "result": {"content": [{"type": "text", "text": "ok"}]}, **ran})
+    say("done")
+
 def hang(prompt):
     say("thinking about it")
     aborted.wait(60)
@@ -199,7 +214,7 @@ def prompt(command):
         state = kept()
         state["turns"].append(turn)
         json.dump(state, open(log + ".session", "w"))
-        names = [{"name": t, "path": gate} for t in tools]
+        names = [{"name": t, "path": gate if t.startswith("sei_") else "builtin:" + t} for t in tools]
         if broken() == "extra-tool":
             names.append({"name": "codemode", "path": "<builtin:codemode>"})
         if broken() != "mute":

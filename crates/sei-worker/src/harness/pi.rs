@@ -1,6 +1,7 @@
 //! Pi over its JSONL RPC. Pi runs tools with the full rights of its process and asks nobody, so
-//! here it gets no tool of its own: [`GATE`] is the only extension loaded, and the tools it adds
-//! hand every call to this Worker. Whether that is so is checked before each prompt.
+//! outside a sandbox it gets no tool of its own: [`GATE`] is the only extension loaded, and the
+//! tools it adds hand every call to this Worker. In a sandbox its own tools are free, and the gate
+//! leads it to its model. Whether the tools are the expected ones is checked before each prompt.
 use super::{
     Approvals, Boxed, NotSent, TurnEnd, TurnOutcome, TurnSpec, Undelivered,
     capture::{Capture, Done},
@@ -9,7 +10,10 @@ use super::{
     unavailable,
 };
 use crate::files::{self, Refused, Workspace};
-use sei_types::store::{Cause, Opened, Usage};
+use sei_types::{
+    policy::ModelApi,
+    store::{Cause, Opened, Usage},
+};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -36,6 +40,33 @@ const TOOLS: [&str; 6] = [
     "sei_diary_read",
     "sei_diary_event_payload",
 ];
+const SANDBOXED: [&str; 9] = [
+    "read",
+    "bash",
+    "edit",
+    "write",
+    "grep",
+    "find",
+    "ls",
+    "sei_diary_read",
+    "sei_diary_event_payload",
+];
+
+/// All the tools a turn like this has.
+fn tools(spec: &TurnSpec) -> &'static [&'static str] {
+    match spec.isolated() {
+        true => &SANDBOXED,
+        false => &TOOLS,
+    }
+}
+
+/// Pi's name for a provider that speaks this. Its models stay the ones Pi knows of.
+fn provider(api: ModelApi) -> &'static str {
+    match api {
+        ModelApi::Messages => "anthropic",
+        ModelApi::Responses => "openai",
+    }
+}
 /// Longest Pi may take to answer a question that needs no model.
 const ANSWER: Duration = Duration::from_secs(60);
 
@@ -55,10 +86,14 @@ impl Setup {
             (tool.name.to_owned(), made)
         });
         let tools = Value::Object(tools.into_iter().collect());
-        fs::write(setup.gate(), format!("const DIARY = {tools};\n{GATE}"))?;
+        let isolated = spec.isolated();
+        let model = spec.model_proxy().filter(|_| isolated);
+        let sandbox = json!(model.map(|m| json!({ "provider": provider(m.api), "url": m.url })));
+        let given = format!("const DIARY = {tools}, SANDBOX = {sandbox};\n{GATE}");
+        fs::write(setup.gate(), given)?;
         // Pi would follow a link out of the workspace, so it does not look for these itself.
         let mut told = Vec::new();
-        if let Some(home) = of("HOME") {
+        if let Some(home) = of("HOME").filter(|_| !isolated) {
             told.extend(fs::read_to_string(home.join(".pi/agent/AGENTS.md")).ok());
         }
         let workspace = Workspace::open(&spec.cwd)?;
@@ -68,11 +103,13 @@ impl Setup {
         };
         told.extend(project("AGENTS.md").or_else(|| project("CLAUDE.md")));
         told.extend(spec.instructions.clone());
-        told.push(
-            "There is no shell here: commands, builds and tests cannot be run. Say so when the \
-             work needs one."
-                .into(),
-        );
+        if !isolated {
+            told.push(
+                "There is no shell here: commands, builds and tests cannot be run. Say so when \
+                 the work needs one."
+                    .into(),
+            );
+        }
         fs::write(setup.0.join("instructions.md"), told.join("\n\n"))?;
         Ok(setup)
     }
@@ -83,7 +120,7 @@ impl Setup {
 
     /// Nothing the user or the repository has set up for Pi is loaded, except the user's
     /// providers and models.
-    pub fn arguments(&self, thread: &str, model: Option<&str>) -> Vec<String> {
+    pub fn arguments(&self, thread: &str, spec: &TurnSpec) -> super::Program {
         let mut args: Vec<String> = [
             "--mode",
             "rpc",
@@ -95,9 +132,8 @@ impl Setup {
             "--no-prompt-templates",
             "--no-themes",
             "--no-context-files",
-            "--no-builtin-tools",
             "--tools",
-            &TOOLS.join(","),
+            &tools(spec).join(","),
             "--extension",
             &self.gate().display().to_string(),
             "--append-system-prompt",
@@ -108,12 +144,21 @@ impl Setup {
         ]
         .map(String::from)
         .into();
-        args.extend(
-            model
-                .into_iter()
-                .flat_map(|model| ["--model".into(), model.into()]),
-        );
-        args
+        // Its loader would keep a copy of the gate for every folder it was started from.
+        let mut env = vec![("JITI_FS_CACHE".into(), "false".into())];
+        match spec.model_proxy().filter(|_| spec.isolated()) {
+            Some(model) => {
+                args.extend(["--provider".into(), provider(model.api).into()]);
+                env.push((super::TOKEN.into(), model.token.into()));
+            }
+            None => args.push("--no-builtin-tools".into()),
+        }
+        let model = spec
+            .model
+            .iter()
+            .flat_map(|m| ["--model".into(), m.clone()]);
+        args.extend(model);
+        (args, env)
     }
 }
 
@@ -199,6 +244,7 @@ pub struct Session {
     setup: Setup,
     workspace: Workspace,
     approvals: Arc<Approvals>,
+    tools: &'static [&'static str],
     /// The turn being answered.
     turn: Option<String>,
     /// The command that carried its prompt.
@@ -250,6 +296,7 @@ impl Session {
             setup,
             workspace: Workspace::open(&spec.cwd).map_err(unavailable)?,
             approvals,
+            tools: tools(spec),
             turn: None,
             sent: String::new(),
             end: None,
@@ -326,14 +373,20 @@ impl Session {
                 list.iter().filter_map(name).collect()
             };
             let active = report["active"].as_array().map_or(&[][..], Vec::as_slice);
-            let expected: HashSet<String> = TOOLS.map(String::from).into();
+            let expected: HashSet<String> = self.tools.iter().map(|t| t.to_string()).collect();
+            let its_own = |tool: &Value| {
+                let name = tool["name"]
+                    .as_str()
+                    .filter(|name| !name.starts_with("sei_"));
+                name.is_some_and(|name| tool["path"] == format!("builtin:{name}"))
+            };
             let exact = names(all, Some("name")) == expected
                 && names(active, None) == expected
-                && all.len() == TOOLS.len()
-                && all.iter().all(ours);
+                && all.len() == self.tools.len()
+                && all.iter().all(|tool| ours(tool) || its_own(tool));
             return match exact {
                 true => Ok(()),
-                false => Err("it offers tools that do not go through the file gate".into()),
+                false => Err("its file gate found other tools than the ones it was given".into()),
             };
         }
         Err("its file gate did not report".into())
@@ -406,7 +459,7 @@ impl Session {
                 let name = frame["toolName"].as_str().unwrap_or("an unnamed tool");
                 let id = frame["toolCallId"].as_str().unwrap_or_default();
                 capture.tool(id, name, &frame["args"]);
-                if !TOOLS.contains(&name) {
+                if !self.tools.contains(&name) {
                     let what = frame["args"]["command"].as_str();
                     self.refuse(what.map_or(format!("use {name}"), |c| format!("run `{c}`")));
                 }
@@ -414,6 +467,12 @@ impl Session {
             // Of a call that reached this Worker, the result is known already.
             "tool_execution_end" => {
                 let id = frame["toolCallId"].as_str().unwrap_or_default();
+                let its_own = |name: &&str| !name.starts_with("sei_") && self.tools.contains(name);
+                if let (Some(name), Some(outcome)) =
+                    (frame["toolName"].as_str().filter(its_own), outcome)
+                {
+                    outcome.observed_tools.push(name.to_owned());
+                }
                 let parts = frame["result"]["content"].as_array().into_iter().flatten();
                 let output: Vec<_> = parts.filter_map(|p| p["text"].as_str()).collect();
                 capture.tool_done(
@@ -584,7 +643,9 @@ impl Session {
         outcome: Option<&mut TurnOutcome>,
     ) -> Option<Value> {
         let id = asked["id"].as_str()?;
-        let tool = asked["tool"].as_str().filter(|t| TOOLS.contains(t))?;
+        let tool = asked["tool"]
+            .as_str()
+            .filter(|t| t.starts_with("sei_") && self.tools.contains(t))?;
         // Only a call of the running turn that Pi announced, and each only once.
         if self.turn.is_none() || !self.approvals.running() || !capture.knows(id) {
             return None;

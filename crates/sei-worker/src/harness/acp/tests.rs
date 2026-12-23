@@ -32,7 +32,7 @@ fn spec(dir: &Path, like: &str, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         access: Access::Write,
     }];
     let spec = TurnSpec {
-        engine: Engine::Acp,
+        engine: Engine::OpenCode,
         program: fixture(),
         cwd: work,
         prompt: prompt.into(),

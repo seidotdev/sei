@@ -23,23 +23,23 @@ use tokio::{
     process::ChildStdin,
 };
 
-/// The name under which Codex knows Sei as its model provider, and the variable it reads.
+/// The name under which Codex knows Sei as its model provider.
 const PROVIDER: &str = "sei";
-const TOKEN: &str = "SEI_LLM_TOKEN";
 
 pub fn arguments(spec: &TurnSpec) -> super::Program {
     let mut args = ["app-server", "--listen", "stdio://"]
         .map(String::from)
         .to_vec();
-    let Some((url, token)) = spec.model_proxy() else {
+    let Some(crate::proxy::Model { url, token, .. }) = spec.model_proxy() else {
         return (args, Vec::new());
     };
     let provider = format!(
-        "model_providers.{PROVIDER}={{name=\"{PROVIDER}\",base_url=\"{url}\",env_key=\"{TOKEN}\",wire_api=\"responses\"}}"
+        "model_providers.{PROVIDER}={{name=\"{PROVIDER}\",base_url=\"{url}\",env_key=\"{}\",wire_api=\"responses\"}}",
+        super::TOKEN
     );
     let default = format!("model_provider=\"{PROVIDER}\"");
     args.extend(["-c".into(), provider, "-c".into(), default]);
-    (args, vec![(TOKEN.into(), token.into())])
+    (args, vec![(super::TOKEN.into(), token.into())])
 }
 
 /// Offer our own tools with `thread/start`, whose pinned schema has no field for them. Codex

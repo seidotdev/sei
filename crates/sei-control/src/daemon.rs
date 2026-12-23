@@ -522,6 +522,7 @@ pub async fn run(
     // Every Space has its `@sei` from the start.
     let space = store.init_space().await.map_err(DaemonError::Init)?;
     let home = home.canonicalize().map_err(DaemonError::Io)?;
+    sei_worker::sandbox::share(&home, &config.sandbox.read).map_err(DaemonError::Io)?;
     let held = crate::transfer::held(&home, &store).map_err(DaemonError::Init)?;
     // Turns that their Workers still have go on. Every other one that the previous daemon left
     // running is settled as lost, before anyone can connect.
@@ -2485,13 +2486,21 @@ async fn prepare(
     shared: &Shared,
     project: ProjectId,
     harness: &str,
+    sandboxed: bool,
     params: &Value,
 ) -> Result<(std::path::PathBuf, Option<String>), SeiError> {
-    if harness == "pi" && !attended(params) {
+    if harness == "pi" && !sandboxed && !attended(params) {
         return Err(error(
             ErrorCode::ScopeForbidden,
-            "Pi has no sandbox of its own, so it runs only while you wait for it at a terminal, \
-             not in the background, from a script or for another agent",
+            "Pi has no sandbox of its own, so outside one of Sei's it runs only while you wait for \
+             it at a terminal, not in the background, from a script or for another agent",
+        ));
+    }
+    if harness == "opencode" && !sandboxed {
+        return Err(error(
+            ErrorCode::ScopeForbidden,
+            "OpenCode runs its own tools without asking Sei, so it runs only in a workspace that \
+             is a sandbox",
         ));
     }
     let told = match program_name(harness) {
@@ -2501,7 +2510,7 @@ async fn prepare(
                 Some(why) => error(ErrorCode::ScopeForbidden, &why),
                 None => error(
                     ErrorCode::InvalidParams,
-                    &format!("no turn can run on {harness}; use codex, claude or pi"),
+                    &format!("no turn can run on {harness}; use codex, claude, pi or opencode"),
                 ),
             });
         }
@@ -2509,10 +2518,11 @@ async fn prepare(
     let root = shared.store.project(project).await?.root_path;
     let instructions = crate::project::local_instructions(Path::new(&root))
         .map_err(|e| error(ErrorCode::InvalidParams, &format!("AGENTS.local.md: {e}")))?;
-    let program = shared
-        .providers
-        .ready(harness, shared.ambient.get(told))
-        .await?;
+    let told = shared.ambient.get(told);
+    let program = match harness {
+        "opencode" => shared.providers.opencode(told)?,
+        _ => shared.providers.ready(harness, told).await?,
+    };
     Ok((program, instructions))
 }
 
@@ -2537,12 +2547,17 @@ impl Shared {
 /// An environment variable and its value.
 type Variable = (std::ffi::OsString, std::ffi::OsString);
 
+fn sandboxed(workspace: &sei_types::store::WorkspaceView) -> bool {
+    sei_types::sandbox::place(Path::new(&workspace.root_path)).is_some()
+}
+
 /// The variable that names another program for this harness.
 fn program_name(harness: &str) -> Option<&'static str> {
     Some(match harness {
         "codex" => "SEI_CODEX_BIN",
         "claude" => "SEI_CLAUDE_BIN",
         "pi" => "SEI_PI_BIN",
+        "opencode" => "SEI_OPENCODE_BIN",
         _ => return None,
     })
 }
@@ -2582,7 +2597,9 @@ async fn accept_exec(
         provider: params["harness"].as_str().unwrap_or("codex").to_owned(),
         model: model(params)?,
     };
-    let (program, instructions) = prepare(shared, project, &choice.provider, params).await?;
+    let sandboxed = existing.as_ref().is_some_and(sandboxed);
+    let (program, instructions) =
+        prepare(shared, project, &choice.provider, sandboxed, params).await?;
     let workspace = match existing {
         Some(workspace) => workspace,
         None => own_checkout(shared, project, &title, &key).await?,
@@ -2792,7 +2809,9 @@ async fn continuation(
     let workspace = shared.store.workspace(workspace).await?;
     let (requested, redactor) = approved_env(shared, project, params).await?;
     let choice = choice.unwrap_or(summary.next);
-    let (program, instructions) = prepare(shared, project, &choice.provider, params).await?;
+    let sandboxed = sandboxed(&workspace);
+    let (program, instructions) =
+        prepare(shared, project, &choice.provider, sandboxed, params).await?;
     Ok(Ready {
         place: Place {
             project,

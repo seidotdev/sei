@@ -1,10 +1,11 @@
-//! Any engine that speaks the Agent Client Protocol, version 1. Such an engine runs its own tools
+//! An engine that speaks the Agent Client Protocol, version 1. Such an engine runs its own tools
 //! with the full rights of its process and asks only when it wants to, so answering its requests
-//! does not confine it. Until Sei can put a process in a sandbox, [`contained`] refuses to start
-//! one at all.
+//! does not confine it. [`arguments`] refuses to start one outside a sandbox. OpenCode is the one
+//! that is known to work in there, with a model that it asks through Sei.
 use super::{
     Approvals, Boxed, NotSent, TurnEnd, TurnOutcome, TurnSpec, Undelivered,
     capture::{Capture, Done},
+    installer::numbers,
     lines, unavailable,
 };
 use crate::policy::Access;
@@ -14,6 +15,7 @@ use agent_client_protocol::{
     v1::{ConnectionTo, Responder, schema::*},
 };
 use futures_util::{sink, stream};
+use sei_types::{policy::ModelApi, store::Opened};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -29,23 +31,78 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
-/// Why no engine of this kind runs yet.
-pub const UNCONTAINED: &str = "it runs its own tools without asking Sei, and Sei cannot yet put it \
-     in a sandbox, so it is not started";
+/// Why no other engine of this kind runs yet.
+pub const UNCONTAINED: &str = "it runs its own tools without asking Sei, and it is not known to \
+     work in a sandbox, so it is not started";
+/// The oldest OpenCode whose frames were checked.
+const MINIMUM: &str = "1.19.6";
 /// Longest an engine may take to answer something that needs no model.
 const ANSWER: Duration = Duration::from_secs(60);
 
-/// Whether `program` may be started, in any way and for any purpose.
-pub fn contained(program: &Path) -> io::Result<()> {
+/// How OpenCode is started, if it may be. It has a server of its own for its parts to talk to.
+pub fn arguments(spec: &TurnSpec) -> io::Result<super::Program> {
     // The unit tests' stand-in runs no tool. No build that can be installed has this line.
     #[cfg(test)]
-    if program == tests::fixture() {
-        return Ok(());
+    if spec.program == tests::fixture() {
+        return Ok(Default::default());
     }
-    Err(io::Error::other(format!(
-        "{}: {UNCONTAINED}",
-        program.display()
-    )))
+    let (true, Some(model), Some(name)) = (spec.isolated(), spec.model_proxy(), model_name(spec))
+    else {
+        return Err(io::Error::other(
+            "OpenCode runs its own tools without asking Sei, so it is started only in a sandbox",
+        ));
+    };
+    let port = crate::sandbox::own_port()?.to_string();
+    let args = ["acp", "--hostname", "127.0.0.1", "--port", &port];
+    let (provider, path) = provider(model.api);
+    let options = json!({ "baseURL": format!("{}{path}", model.url), "apiKey": model.token });
+    let known = json!({ spec.model.as_deref().unwrap_or_default(): {} });
+    // Nothing is left to ask for in there, and nothing but the model can be reached.
+    let config = json!({
+        "provider": { provider: { "options": options, "models": known } },
+        "enabled_providers": [provider],
+        "model": name,
+        "small_model": name,
+        "agent": { "title": { "disable": true } },
+        "permission": "allow",
+        "share": "disabled",
+        "autoupdate": false,
+    });
+    let env = [
+        ("OPENCODE_CONFIG_CONTENT", config.to_string()),
+        ("OPENCODE_DISABLE_MODELS_FETCH", "1".into()),
+        // Other programs of this machine can reach its port.
+        ("OPENCODE_SERVER_PASSWORD", uuid::Uuid::new_v4().to_string()),
+    ];
+    let env = env.map(|(name, value)| (name.into(), value.into()));
+    Ok((args.map(String::from).into(), env.into()))
+}
+
+/// OpenCode's name for a provider that speaks this, and what its addresses begin with.
+fn provider(api: ModelApi) -> (&'static str, &'static str) {
+    match api {
+        ModelApi::Messages => ("anthropic", "/v1"),
+        ModelApi::Responses => ("openai", ""),
+    }
+}
+
+/// The turn's model as OpenCode names it, when Sei decides which one that is.
+fn model_name(spec: &TurnSpec) -> Option<String> {
+    let (provider, _) = provider(spec.model_proxy()?.api);
+    Some(format!("{provider}/{}", spec.model.as_ref()?))
+}
+
+/// OpenCode takes another model without a word when it does not take the one it was told.
+fn uses(wanted: &str, options: &impl serde::Serialize) -> Result<(), (NotSent, io::Error)> {
+    let options = json!(options);
+    let mut options = options.as_array().into_iter().flatten();
+    let chosen = options.find(|option| option["id"] == "model");
+    match chosen.map(|option| &option["currentValue"]) {
+        Some(chosen) if chosen == wanted => Ok(()),
+        _ => Err(unavailable(format!(
+            "OpenCode does not take the model {wanted}"
+        ))),
+    }
 }
 
 /// What the engine sends, in the order it was sent.
@@ -88,6 +145,10 @@ pub struct Session {
     over: HashSet<ToolCallId>,
     /// The cost the engine last reported, for the whole session.
     cost: Option<Cost>,
+    /// That cost when the turn began, in dollars, unless it is not known.
+    before: Option<f64>,
+    /// How often a model had been asked when the turn began.
+    asked: u32,
     /// Dropped with this: the connection then closes, and the engine's stdin with it.
     _open: oneshot::Sender<()>,
     child: Option<Child>,
@@ -134,7 +195,7 @@ impl Session {
         mut child: Child,
         spec: &TurnSpec,
         approvals: Arc<Approvals>,
-    ) -> Result<Self, (NotSent, io::Error)> {
+    ) -> Result<(Self, Opened), (NotSent, io::Error)> {
         let (Some(stdin), Some(stdout), Some(mut stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -197,6 +258,16 @@ impl Session {
         if about.protocol_version != ProtocolVersion::V1 {
             return Err(unavailable("the engine does not speak version 1"));
         }
+        let name = about.agent_info.as_ref();
+        let wanted = model_name(spec);
+        if wanted.is_some() {
+            let version = name.map_or("of an unknown version", |i| i.version.as_str());
+            if numbers(version) < numbers(MINIMUM) {
+                return Err(unavailable(format!(
+                    "OpenCode {version} is older than {MINIMUM}, the oldest version Sei works with"
+                )));
+            }
+        }
         let can = &about.agent_capabilities;
         let told = &spec.instructions;
         let prompt = (told.as_ref())
@@ -207,17 +278,27 @@ impl Session {
         let id = match &spec.resume_thread_id {
             None => {
                 let new = NewSessionRequest::new(cwd.clone()).system_prompt(prompt);
-                ask(engine.send_request(new).block_task()).await?.session_id
+                let new = ask(engine.send_request(new).block_task()).await?;
+                if let Some(wanted) = &wanted {
+                    uses(wanted, &new.config_options)?;
+                }
+                new.session_id
             }
             Some(id) if resumes => {
                 let old = ResumeSessionRequest::new(id.clone(), cwd.clone()).system_prompt(prompt);
-                ask(engine.send_request(old).block_task()).await?;
+                let old = ask(engine.send_request(old).block_task()).await?;
+                if let Some(wanted) = &wanted {
+                    uses(wanted, &old.config_options)?;
+                }
                 SessionId::new(id.clone())
             }
             // It plays the whole history back, which is not part of any turn here.
             Some(id) if can.load_session => {
                 let old = LoadSessionRequest::new(id.clone(), cwd.clone()).system_prompt(prompt);
-                ask(engine.send_request(old).block_task()).await?;
+                let old = ask(engine.send_request(old).block_task()).await?;
+                if let Some(wanted) = &wanted {
+                    uses(wanted, &old.config_options)?;
+                }
                 SessionId::new(id.clone())
             }
             Some(_) => {
@@ -227,7 +308,6 @@ impl Session {
         };
         // Handled in order, so all it played back is here by now.
         while events.try_recv().is_ok() {}
-        let name = about.agent_info.as_ref();
         let mut abilities = format!(
             "{} can take a prompt and cancel it{}. It cannot be steered during a turn; going back \
              uses Sei's own checkpoints; its quota is unknown, and so is its cost until it \
@@ -241,7 +321,11 @@ impl Session {
         if told.is_some() && can.session_capabilities.system_prompt.is_none() {
             abilities.push_str(". It takes no instructions, so AGENTS.local.md was not given");
         }
-        Ok(Self {
+        let opened = Opened {
+            model: spec.model.clone().filter(|_| wanted.is_some()),
+            ..Opened::default()
+        };
+        let session = Self {
             engine,
             events,
             sender,
@@ -255,9 +339,13 @@ impl Session {
             tools: HashMap::new(),
             over: HashSet::new(),
             cost: None,
+            // What an earlier process spent on this session is not known here.
+            before: spec.resume_thread_id.is_none().then_some(0.0),
+            asked: 0,
             _open: open,
             child: Some(child),
-        })
+        };
+        Ok((session, opened))
     }
 
     pub fn thread_id(&self) -> &str {
@@ -282,6 +370,7 @@ impl Session {
             }
             Ok(())
         };
+        self.asked = crate::proxy::asked();
         let sent = self.engine.send_request(prompt);
         if let Err(e) = sent.on_receiving_result(answered) {
             return Err(Undelivered::Unknown(refusal(&e)));
@@ -301,6 +390,7 @@ impl Session {
         outcome: Option<&mut TurnOutcome>,
     ) -> Option<TurnEnd> {
         capture.turn_id.clone_from(&self.turn);
+        capture.rounds = crate::proxy::asked() - self.asked;
         if self.turn.is_some()
             && let Some(abilities) = self.abilities.take()
         {
@@ -338,6 +428,13 @@ impl Session {
             let Cost {
                 amount, currency, ..
             } = cost;
+            let so_far = (currency == "USD").then_some(*amount);
+            // Zero is also what an engine says that has no price for the model.
+            let turn = so_far.zip(self.before).map(|(now, before)| now - before);
+            capture.usage.cost_microusd = turn
+                .filter(|usd| *usd > 0.0)
+                .map(|usd| (usd * 1e6).round() as u64);
+            self.before = so_far;
             capture.progress(&format!(
                 "the engine reports a cost of {amount} {currency} for its session so far"
             ));
@@ -418,8 +515,6 @@ impl Session {
                 call.update(update.fields);
                 self.tool(call, capture, outcome);
             }
-            // shortcut: the cost is the whole session's, so the turn's own stays unknown; count
-            // it once an engine may run.
             SessionUpdate::UsageUpdate(usage) => {
                 capture.usage.context_tokens = Some(usage.used);
                 capture.usage.context_window = Some(usage.size);
@@ -457,11 +552,6 @@ impl Session {
                 exit_code: None,
             },
         );
-        // shortcut: ACP names no requests, so tools of one answer that run one by one count as
-        // several; settle this per engine when the first one may start.
-        if !capture.unfinished() {
-            capture.rounds = capture.rounds.max(1) + 1;
-        }
         if let Some(outcome) = outcome {
             outcome.observed_tools.push(name);
             if done && access(call.kind) == Some(Access::Write) {

@@ -45,6 +45,14 @@ pub struct Config {
     pub relay: Option<Relay>,
     /// Credentials that only the daemon ever has. Harnesses ask it to make their requests.
     pub credentials: Vec<sei_proxy::Credential>,
+    pub sandbox: Sandboxes,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Sandboxes {
+    /// Folders that all sandboxes can read as well. Commands in their `bin` are found by name.
+    pub read: Vec<PathBuf>,
 }
 
 /// The relay that `sei device pair --relay` uses instead of the public one.
@@ -68,7 +76,7 @@ impl Config {
             let message = format!("{}: {what}", path.display());
             io::Error::new(io::ErrorKind::InvalidData, message)
         };
-        let config: Self = toml::from_str(&text).map_err(|e| invalid(e.message()))?;
+        let mut config: Self = toml::from_str(&text).map_err(|e| invalid(e.message()))?;
         if let Some(zone) = &config.time_zone
             && jiff::tz::TimeZone::get(zone).is_err()
         {
@@ -101,6 +109,10 @@ impl Config {
             {
                 return Err(named("its harness has another one already"));
             }
+        }
+        for dir in &mut config.sandbox.read {
+            let real = sei_worker::sandbox::readable(std::env::home_dir().as_deref(), home, dir);
+            *dir = real.map_err(|e| invalid(&format!("sandbox: read: {e}")))?;
         }
         // What a harness puts in front of every conversation would fill less than this.
         if config
@@ -239,6 +251,13 @@ impl Providers {
             }
             views.push(view);
         }
+        if let Some(path) = installer::opencode() {
+            views.push(
+                json!({ "name": "opencode", "installed": true, "installed_by": "user",
+                "path": path, "installed_version": null, "signed_in": null, "unusable": null,
+                "runs_only_in": "sandbox" }),
+            );
+        }
         let mut listed = json!({ "offline": self.offline(), "providers": views });
         if latest {
             let looked_up = registry::fetch().await.and_then(|engines| {
@@ -249,7 +268,8 @@ impl Providers {
                 listed["acp_engines_error"] = json!(e.message);
             }
         }
-        let engines = self.engines();
+        let mut engines = self.engines();
+        engines.retain(|engine| engine.name != "opencode");
         if !engines.is_empty() {
             listed["acp_engines"] = json!({ "unusable": UNCONTAINED, "engines": engines });
         }
@@ -294,6 +314,16 @@ impl Providers {
         view["changed"] = json!(view["installed_version"] != json!(before));
         view["previous_version"] = json!(before);
         Ok(view)
+    }
+
+    /// The OpenCode to start in a sandbox, which is where its version is checked.
+    pub fn opencode(&self, told: Option<&String>) -> Result<PathBuf, SeiError> {
+        (told.map(PathBuf::from).or_else(installer::opencode)).ok_or_else(|| {
+            refuse(
+                ErrorCode::ProviderPreflightFailed,
+                "opencode is not installed; Sei does not install it",
+            )
+        })
     }
 
     /// The CLI to run `name`'s work with, or why there is none. Asked before a request changes

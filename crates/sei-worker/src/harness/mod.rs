@@ -13,6 +13,7 @@ pub mod registry;
 use crate::{
     policy::{Access, Decision, Policy},
     process::{self, Guard},
+    proxy::Model,
     sandbox::Sandbox,
     stream::Redactor,
 };
@@ -33,6 +34,9 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
+
+/// The variable in which a harness finds the permission to use its model.
+const TOKEN: &str = "SEI_LLM_TOKEN";
 
 /// The arguments of a program, and the variables only it gets.
 pub type Program = (Vec<String>, Vec<(std::ffi::OsString, std::ffi::OsString)>);
@@ -234,8 +238,9 @@ pub enum Engine {
     Codex,
     Claude,
     Pi,
-    /// An engine reached over the Agent Client Protocol.
-    Acp,
+    /// Reached over the Agent Client Protocol.
+    #[serde(rename = "opencode")]
+    OpenCode,
 }
 
 pub struct TurnSpec {
@@ -278,7 +283,7 @@ pub struct TurnSpec {
 }
 
 impl TurnSpec {
-    fn model_proxy(&self) -> Option<(String, &str)> {
+    fn model_proxy(&self) -> Option<Model<'_>> {
         self.proxy.as_ref()?.model()
     }
 
@@ -292,10 +297,7 @@ impl TurnSpec {
         let own = |(name, _): &(OsString, OsString)| {
             (name.to_str()).is_some_and(|n| n == "SEI_CLI_RUN" || process::BASE_ENV.contains(&n))
         };
-        if !matches!(self.engine, Engine::Codex | Engine::Claude) {
-            // Pi's files are written by this process, and ACP engines have not been tried.
-            Some("only codex and claude run in a sandbox yet")
-        } else if !self.env.iter().all(own) {
+        if !self.env.iter().all(own) {
             Some("a sandbox gets no variables of yours; leave out --pass-env")
         } else if self.model_proxy().is_none() {
             Some(
@@ -303,6 +305,9 @@ impl TurnSpec {
                  config.toml and allow it with `sei project outbound <project> --allow \
                  llm:<credential>:<model>`",
             )
+        } else if matches!(self.engine, Engine::Pi | Engine::OpenCode) && self.model.is_none() {
+            // Their own choice would be one that may not be allowed.
+            Some("in a sandbox this harness has to be told its model; name one with --model")
         } else {
             None
         }
@@ -466,14 +471,9 @@ impl Runtime {
             Engine::Claude => claude::arguments(spec, &thread).map_err(unavailable)?,
             Engine::Pi => {
                 let setup = setup.insert(pi::Setup::new(spec).map_err(unavailable)?);
-                // Its loader would keep a copy of the gate for every folder it was started from.
-                let env = vec![("JITI_FS_CACHE".into(), "false".into())];
-                (setup.arguments(&thread, spec.model.as_deref()), env)
+                setup.arguments(&thread, spec)
             }
-            Engine::Acp => {
-                acp::contained(&spec.program).map_err(unavailable)?;
-                (Vec::new(), Vec::new())
-            }
+            Engine::OpenCode => acp::arguments(spec).map_err(unavailable)?,
         };
         env.extend(spec.env.iter().cloned());
         let services = (spec.proxy.iter()).flat_map(|p| p.services().chain(p.git()));
@@ -499,9 +499,9 @@ impl Runtime {
                     .await
                     .map(|(s, opened)| (Session::Pi(s), "Pi", opened))
             }
-            Engine::Acp => acp::Session::open(child, spec, approvals.clone())
+            Engine::OpenCode => acp::Session::open(child, spec, approvals.clone())
                 .await
-                .map(|s| (Session::Acp(s), "the engine", Opened::default())),
+                .map(|(s, opened)| (Session::Acp(s), "OpenCode", opened)),
         };
         match opened {
             Ok((session, vendor, mut opened)) => Ok(Self {

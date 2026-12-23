@@ -45,7 +45,7 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> io::Result<super::Program> {
     // hold a permission then, so they do not go where every process can read them.
     let settings = match spec.model_proxy() {
         None => settings.to_string(),
-        Some((url, token)) => {
+        Some(crate::proxy::Model { url, token, .. }) => {
             settings["env"] = json!({ "ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": token });
             let path = std::env::temp_dir().join("claude-settings.json");
             let mut file = std::fs::OpenOptions::new();
