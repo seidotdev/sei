@@ -1,5 +1,6 @@
 //! Workspaces that nothing gets out of, held by what this system has for that.
 use super::proxy::{outbound, ready};
+use super::remote::{paired, there};
 use super::terminal::{Used, open};
 use super::*;
 use serde_json::{Value, json};
@@ -264,6 +265,45 @@ fn sandbox_starts_nothing_that_would_need_what_is_outside() {
     assert!(!whole.exists());
     assert!(!home.join(format!("space/mirrors/{project}.git")).exists());
     assert!(home.join("demo/.git/HEAD").exists());
+}
+
+/// What a device may prompt cannot reach further than the device itself.
+#[test]
+fn sandbox_lets_a_device_of_one_project_have_something_run_and_nothing_else_does() {
+    let (dir, project, _log, _service, _up) = ready();
+    let home = dir.path();
+    let at = sandbox(home, &project);
+    let (session, _) = inside(home, &at, "claude", &json!([sh("true")]));
+    let exec = [
+        "exec",
+        "--project",
+        &project,
+        "--harness",
+        "claude",
+        "fake:edit",
+    ];
+    let open = done(home, &exec)["session"]["session_id"].clone();
+    let open = open.as_str().unwrap();
+    fs::remove_file(home.join("demo/hello.txt")).unwrap();
+    let (device, id) = paired(home, "limited", &["--scope", &project]);
+    let send = |to: &str| there(device.path(), &["session", "send", to, "fake:edit far"]);
+
+    let (code, _, said) = send(open);
+    assert!(code == 3 && said.contains("confined"), "{code} {said}");
+    let (code, _, said) = send(&session);
+    assert_eq!(code, 0, "{said}");
+    wait_for("the prompt from there to run", || {
+        at.1.join("hello.txt").exists()
+    });
+    assert!(!home.join("demo/hello.txt").exists());
+    // What the harness runs in is confined. A shell of its own is still for the whole Space.
+    let shell = ["terminal", "open", &at.0, "--detach"];
+    assert_eq!(there(device.path(), &shell).0, 3);
+
+    wait_for("that turn to end", || !live(home, &session));
+    done(home, &["device", "revoke", &id]);
+    assert_ne!(send(&session).0, 0);
+    assert!(waiting(home, &session).is_empty());
 }
 
 #[test]

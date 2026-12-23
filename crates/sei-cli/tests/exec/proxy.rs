@@ -130,6 +130,7 @@ pub(super) fn ready() -> (tempfile::TempDir, String, PathBuf, Service, Resident)
     let at = format!("http://127.0.0.1:{}", service.port);
     let config = format!(
         r#"
+listen = "127.0.0.1:0"
 [[credentials]]
 name = "work"
 kind = "llm"

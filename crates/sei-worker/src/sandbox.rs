@@ -12,7 +12,7 @@ use std::{
     fs,
     io::{self, BufRead, Read},
     os::unix::fs::DirBuilderExt,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
 
@@ -78,24 +78,9 @@ impl Sandbox {
         }
     }
 
-    /// By the names alone, and by the first that fit: what is inside can use the same ones.
     fn named(path: &Path) -> Option<Self> {
-        let parts: Vec<_> = path.components().collect();
-        let at = parts.windows(5).position(|part| {
-            let name = |n: usize| part[n].as_os_str().to_str().unwrap_or_default();
-            name(0) == "sandboxes"
-                && name(1)
-                    .strip_prefix("prj_")
-                    .is_some_and(|id| id.len() == 26)
-                && name(2).len() == 16
-                && name(2).bytes().all(|b| b.is_ascii_hexdigit())
-                && name(3) == "work"
-                && matches!(part[4], Component::Normal(_))
-        })?;
-        Some(Self {
-            dir: parts[..at + 3].iter().collect(),
-            repo: parts[..at + 5].iter().collect(),
-        })
+        let sei_types::sandbox::Place { dir, repo } = sei_types::sandbox::place(path)?;
+        Some(Self { dir, repo })
     }
 
     pub fn repo(&self) -> &Path {
@@ -451,16 +436,20 @@ mod system {
 
     /// Start the program with a second process beside it, in a group of its own. When the
     /// program is gone, that ends all that was started here, also what left the program's group:
-    /// macOS lets a process signal exactly those in its own sandbox.
+    /// macOS lets a process signal exactly those in its own sandbox. Without that limit it would
+    /// end every process of the user, so nothing starts where the starter, which is outside,
+    /// can be signalled or is already gone.
     pub const START: [&str; 4] = [
         "/bin/sh",
         "-c",
-        "p=$$; (set -m; (trap '' HUP INT TERM; while kill -0 $p; do /bin/sleep 1; done; \
+        "if [ \"$PPID\" -le 1 ] || kill -0 \"$PPID\" 2>/dev/null; then \
+         echo 'this sandbox does not hold: a program in it can reach others' >&2; exit 126; fi; \
+         p=$$; (set -m; (trap '' HUP INT TERM; while kill -0 $p; do /bin/sleep 1; done; \
          kill -KILL -1) </dev/null >/dev/null 2>&1 &); exec \"$@\"",
         "sh",
     ];
 
-    const PROFILE: &str = include_str!("sandbox.sb");
+    pub const PROFILE: &str = include_str!("sandbox.sb");
 
     pub fn given(program: &Path) -> bool {
         ["/usr", "/bin", "/sbin", "/System", "/opt/homebrew"]
@@ -636,6 +625,29 @@ mod tests {
         let made = one.join("sandboxes/prj_01ARZ3NDEKTSV4RRFFQ69G5FAV/0000000000000000/work/x");
         fs::create_dir_all(&made).unwrap();
         assert_eq!(of(&made).unwrap(), Some(one));
+    }
+
+    /// Only ever with the signal taken out: where the limit is missing, it would reach everything.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nothing_starts_where_signals_reach_out_of_the_sandbox() {
+        let script = system::START[2].replace("kill -KILL -1", ":");
+        assert_ne!(script, system::START[2]);
+        assert!(!script.contains("KILL"), "{script}");
+        let code = |profile: Option<&str>| {
+            let mut line = vec!["/bin/sh", "-c", &script, "sh", "/usr/bin/true"];
+            if let Some(profile) = profile {
+                line.splice(0..0, ["/usr/bin/sandbox-exec", "-p", profile]);
+            }
+            let mut start = std::process::Command::new(line[0]);
+            start.args(&line[1..]).status().unwrap().code()
+        };
+        let open =
+            system::PROFILE.replace("(allow signal (target same-sandbox))", "(allow signal)");
+        assert_ne!(open, system::PROFILE);
+        assert_eq!(code(Some(system::PROFILE)), Some(0));
+        assert_eq!(code(Some(&open)), Some(126));
+        assert_eq!(code(None), Some(126));
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod event;
 pub mod gate;
 pub mod id;
 pub mod policy;
+pub mod sandbox;
 pub mod sanitize;
 pub mod schema;
 pub mod store;

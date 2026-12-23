@@ -47,12 +47,30 @@ impl Authority<'_> {
         }
     }
 
-    /// Check that something may be run in `target`. Nothing confines what runs in a Session
-    /// yet, so it can do all that this machine's user can, far outside of one project. That takes
-    /// access to the whole Space.
+    /// Check that something may be run in `target`. Only a sandbox confines what runs in a
+    /// Session. In any other, it can do all that this machine's user can, far outside of one
+    /// project, so that takes access to the whole Space.
     pub(super) fn may_run(&self, target: GrantTarget) -> Result<()> {
         self.require(Permission::WorkspaceWrite, target)?;
-        self.require(Permission::WorkspaceWrite, GrantTarget::Space(self.space))
+        match target {
+            GrantTarget::Agent(id) if self.confined(id)? => Ok(()),
+            _ => self.require(Permission::WorkspaceWrite, GrantTarget::Space(self.space)),
+        }
+    }
+
+    /// Whether all that runs for this Session is in a sandbox. The Worker goes by the same place,
+    /// and runs nothing there that it cannot confine.
+    fn confined(&self, id: AgentId) -> Result<bool> {
+        let root: Option<String> = (self.db)
+            .query_row(
+                "SELECT c.root_path FROM agents a JOIN workspaces w ON w.id=a.workspace_id
+                 JOIN checkouts c ON c.id=w.checkout_id
+                 WHERE a.id=? AND a.kind='session' AND c.is_sei_managed=1 AND c.cleaned_at IS NULL",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(root.is_some_and(|root| sei_types::sandbox::place(root.as_ref()).is_some()))
     }
 
     // A Space manager or a direct Agent manager can remove a stale grant even after deletion.
