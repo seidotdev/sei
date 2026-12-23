@@ -74,6 +74,7 @@ sei mcp trust <server> --seen <code>  # Approve what you just read
 `sei daemon status` shows the same as the card in `sei feed`, and `sei daemon db verify` checks what is stored. The card goes away by itself when the cause is gone.
 
 - **The disk is full.** Sei keeps some space free and starts nothing new until there is more. Free some space; nothing that is stored is lost.
+- **The disk is nearly full.** With less than 512 MB free, everything that agents run on this machine stands still, so that a command that writes without an end cannot take the rest. It goes on by itself once 1 GB is free. You can still stop a Session meanwhile. Sei looks at the disk that its own directory is on.
 - **Storing takes long, or the log of the database grows.** Mostly another program is busy with the disk, or a program has `sei.db` open and does not let go. Close it.
 - **No automatic backup could be made.** The card says why. Work goes on, but there is no fresh copy.
 - **Sei stopped storing.** It could not tell whether its last write was kept, so it writes nothing more. Restart the daemon: it reads what is there and goes on from that.

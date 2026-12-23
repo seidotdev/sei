@@ -1,5 +1,5 @@
-//! Messages from outside and the answers to them, against a Telegram, a Slack and a GitHub on this
-//! machine.
+//! Messages from outside and the answers to them, against a Telegram, a Slack, a Discord, a Lark and
+//! a GitHub on this machine.
 use super::*;
 use serde_json::{Value, json};
 use std::{
@@ -17,12 +17,20 @@ const SLACK_KEY: &str = "xoxb-synth-slack-bot-key";
 const APP_KEY: &str = "xapp-synth-slack-app-key";
 pub const HOOK_KEY: &str = "synth-hook-secret";
 const HUB_KEY: &str = "ghp-synth-comment-key";
+const DISCORD_KEY: &str = "synth-discord-bot-key";
+const LARK_KEY: &str = "synth-lark-app-secret";
 
 #[derive(Default)]
 struct Chat {
     /// What Telegram has for the bot, and what Slack hands over next.
     updates: Vec<Value>,
     envelopes: Vec<Value>,
+    /// What happened in Discord and in Lark, the same way.
+    gate: Vec<Value>,
+    lark: Vec<Value>,
+    /// How each connection to Discord began, and how many tokens Lark gave.
+    began: Vec<Value>,
+    tokens: usize,
     asked_from: Vec<Value>,
     acknowledged: Vec<String>,
     /// Every request to send something, and how the next ones are answered, if not with a yes.
@@ -85,6 +93,12 @@ fn serve(mut stream: TcpStream, port: u16, chat: &Mutex<Chat>) {
     if &start == b"GET /link" {
         return hand_over(stream, chat);
     }
+    if &start == b"GET /gate" {
+        return gate(stream, port, chat);
+    }
+    if &start == b"GET /fram" {
+        return lark_link(stream, chat);
+    }
     let mut got = Vec::new();
     let mut piece = [0; 4096];
     let (head, body) = loop {
@@ -96,11 +110,16 @@ fn serve(mut stream: TcpStream, port: u16, chat: &Mutex<Chat>) {
         let Some((head, body)) = said.split_once("\r\n\r\n") else {
             continue;
         };
+        if head.starts_with("GET ") {
+            break (head.to_owned(), Value::Null);
+        }
         if let Ok(body) = serde_json::from_str::<Value>(body) {
             break (head.to_owned(), body);
         }
     };
     let carries = |key: &str| head.contains(&format!("Bearer {key}"));
+    let token = format!("lark-token-{}", chat.lock().unwrap().tokens);
+    let app = |id: &str, key: &str| body[id] == "cli_synth" && body[key] == LARK_KEY;
     let path = head.split(' ').nth(1).unwrap();
     let answer = if path == format!("/bot{BOT_KEY}/getUpdates") {
         let from = body["offset"].as_i64().unwrap_or(0);
@@ -118,7 +137,28 @@ fn serve(mut stream: TcpStream, port: u16, chat: &Mutex<Chat>) {
         json!({ "ok": true, "result": new() }).to_string()
     } else if path == "/api/apps.connections.open" && carries(APP_KEY) {
         json!({ "ok": true, "url": format!("ws://127.0.0.1:{port}/link?ticket=t") }).to_string()
+    } else if path == "/discord/gateway/bot" && head.contains(&format!("Bot {DISCORD_KEY}")) {
+        json!({ "url": format!("ws://127.0.0.1:{port}/gate") }).to_string()
+    } else if path == "/lark/open-apis/auth/v3/tenant_access_token/internal"
+        && app("app_id", "app_secret")
+    {
+        assert!(
+            !head.contains(LARK_KEY),
+            "it is in the body, and nowhere else"
+        );
+        let mut chat = chat.lock().unwrap();
+        chat.tokens += 1;
+        json!({ "code": 0, "expire": 7200, "tenant_access_token": format!("lark-token-{}", chat.tokens) })
+            .to_string()
+    } else if path == "/lark/open-apis/bot/v3/info" && carries(&token) {
+        json!({ "code": 0, "bot": { "open_id": "ou_me" } }).to_string()
+    } else if path == "/lark/callback/ws/endpoint" && app("AppID", "AppSecret") {
+        json!({ "code": 0, "data": { "URL": format!("ws://127.0.0.1:{port}/frames?service_id=7"),
+            "ClientConfig": { "PingInterval": 1 } } })
+        .to_string()
     } else if path == format!("/bot{BOT_KEY}/sendMessage")
+        || (path == "/discord/channels/7/messages" && head.contains(DISCORD_KEY))
+        || (path == "/lark/open-apis/im/v1/messages?receive_id_type=chat_id" && carries(&token))
         || (path == "/api/chat.postMessage" && carries(SLACK_KEY))
         || (path == "/hub/repos/acme/api/issues/42/comments" && carries(HUB_KEY))
     {
@@ -126,6 +166,10 @@ fn serve(mut stream: TcpStream, port: u16, chat: &Mutex<Chat>) {
         chat.sent.push(body);
         match chat.answers.is_empty() {
             false => chat.answers.remove(0).to_owned(),
+            true if path.starts_with("/discord/") => json!({ "id": "99" }).to_string(),
+            true if path.starts_with("/lark/") => {
+                json!({ "code": 0, "data": { "message_id": "om_9" } }).to_string()
+            }
             true => json!({ "ok": true, "id": 5, "ts": "9.9", "result": { "message_id": chat.sent.len() } })
                 .to_string(),
         }
@@ -136,6 +180,7 @@ fn serve(mut stream: TcpStream, port: u16, chat: &Mutex<Chat>) {
         () if path.starts_with("/hub/") => "201 Created",
         () if answer.is_empty() => return,
         () if answer.contains("retry_after") => "429 Too Many Requests",
+        () if answer.contains("99991663") => "400 Bad Request",
         () => "200 OK",
     };
     let _ = write!(
@@ -172,6 +217,105 @@ fn hand_over(stream: TcpStream, chat: &Mutex<Chat>) {
     }
 }
 
+/// Everything that happened is numbered, and a connection gets what its beginning did not name. It
+/// ends once all of that was dealt with.
+fn gate(stream: TcpStream, port: u16, chat: &Mutex<Chat>) {
+    let mut socket = accept(stream).unwrap();
+    let mut say = |value: Value| socket.send(Message::text(value.to_string()));
+    say(json!({ "op": 10, "d": { "heartbeat_interval": 200 } })).unwrap();
+    let mut from = 1;
+    while let Ok(Message::Text(told)) = socket.read() {
+        let told: Value = serde_json::from_str(&told).unwrap();
+        let mut say = |value: Value| socket.send(Message::text(value.to_string()));
+        match told["op"].as_u64().unwrap() {
+            1 if told["d"].as_u64() == Some(from) => {
+                let _ = say(json!({ "op": 7, "d": null }));
+                return;
+            }
+            1 => say(json!({ "op": 11 })).unwrap(),
+            op => {
+                assert_eq!(told["d"]["token"], DISCORD_KEY);
+                chat.lock().unwrap().began.push(told.clone());
+                let (kind, about) = match op {
+                    2 => (
+                        "READY",
+                        json!({ "session_id": "s1", "user": { "id": "9" },
+                        "resume_gateway_url": format!("ws://127.0.0.1:{port}/gate") }),
+                    ),
+                    _ => ("RESUMED", json!({})),
+                };
+                let seen = told["d"]["seq"].as_u64().unwrap_or(1);
+                say(json!({ "op": 0, "t": kind, "s": seen, "d": about })).unwrap();
+                from = seen;
+                // One at a time, so that there is something to go on after.
+                let next = chat.lock().unwrap().gate.get(from as usize - 1).cloned();
+                if let Some(next) = next {
+                    from += 1;
+                    say(json!({ "op": 0, "t": "MESSAGE_CREATE", "s": from, "d": next })).unwrap();
+                } else {
+                    from = u64::MAX;
+                }
+            }
+        }
+    }
+}
+
+/// A message of Protocol Buffers with these fields, each of them bytes.
+fn packed(fields: &[(u8, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (field, bytes) in fields {
+        out.extend([
+            field << 3 | 2,
+            bytes.len() as u8 & 0x7f | 0x80,
+            (bytes.len() >> 7) as u8,
+        ]);
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
+/// Each event comes in two pieces, again and again until it is acknowledged.
+fn lark_link(stream: TcpStream, chat: &Mutex<Chat>) {
+    let mut socket = accept(stream).unwrap();
+    let frame = |method: u8, headers: &[(&str, &str)], payload: &[u8]| {
+        let headers: Vec<_> = headers
+            .iter()
+            .map(|(key, value)| packed(&[(1, key.as_bytes()), (2, value.as_bytes())]))
+            .collect();
+        let mut fields: Vec<_> = headers.iter().map(|h| (5, &h[..])).collect();
+        fields.push((8, payload));
+        let numbers = [8, 3, 16, 4, 24, 7, 32, method];
+        Message::binary([&numbers[..], &packed(&fields)].concat())
+    };
+    let has = |bytes: &[u8], what: &str| bytes.windows(what.len()).any(|w| w == what.as_bytes());
+    while let Ok(told) = socket.read() {
+        let Message::Binary(told) = told else { return };
+        if has(&told, r#"{"code":200}"#) {
+            assert!(has(&told, "e1") || has(&told, "e2"));
+            let mut chat = chat.lock().unwrap();
+            chat.acknowledged.push("lark".into());
+            chat.lark.remove(0);
+            // The next one comes with the next connection.
+            return;
+        }
+        assert!(has(&told, "ping"));
+        socket.send(frame(0, &[("type", "pong")], b"")).unwrap();
+        let next = chat.lock().unwrap().lark.first().map(Value::to_string);
+        let Some(next) = next else { continue };
+        let (one, two) = next.as_bytes().split_at(next.len() / 2);
+        let name = if next.contains("om_1") { "e1" } else { "e2" };
+        for (nth, piece) in [("1", two), ("0", one)] {
+            let headers = [
+                ("type", "event"),
+                ("message_id", name),
+                ("sum", "2"),
+                ("seq", nth),
+            ];
+            socket.send(frame(1, &headers, piece)).unwrap();
+        }
+    }
+}
+
 fn configured(home: &Path, service: &Service) {
     let port = service.port;
     let config = format!(
@@ -196,6 +340,19 @@ kind = "slack"
 url = "http://127.0.0.1:{port}/api"
 auth = "env://SLACK_KEY"
 app = "env://SLACK_APP"
+
+[[credentials]]
+name = "guild"
+kind = "discord"
+url = "http://127.0.0.1:{port}/discord"
+auth = "env://DISCORD_KEY"
+
+[[credentials]]
+name = "office"
+kind = "lark"
+url = "http://127.0.0.1:{port}/lark"
+id = "cli_synth"
+auth = "env://LARK_KEY"
 "#
     );
     fs::write(home.join("space/config.toml"), config).unwrap();
@@ -209,6 +366,8 @@ pub fn with_keys(home: &Path, args: &[&str]) -> Command {
         .env("TELEGRAM_KEY", BOT_KEY)
         .env("SLACK_KEY", SLACK_KEY)
         .env("SLACK_APP", APP_KEY)
+        .env("DISCORD_KEY", DISCORD_KEY)
+        .env("LARK_KEY", LARK_KEY)
         .env("HOOK_KEY", HOOK_KEY)
         .env("HUB_KEY", HUB_KEY)
         .env("MODEL_KEY", "synth-model-key-0d1f55aa")
@@ -521,6 +680,127 @@ fn slack_hands_over_each_message_once_and_keeps_the_daemon_up_until_it_is_remove
     let channel = list["channels"][0]["channel_id"].as_str().unwrap();
     done(home, &["channel", "remove", channel]);
     wait_for("the daemon to go", || daemon_gone(home));
+}
+
+#[test]
+fn discord_and_lark_hand_over_what_was_said_while_there_was_no_connection() {
+    let (dir, project, service) = ready();
+    let home = dir.path();
+    let said = |id: &str, more: Value| {
+        let mut said = json!({ "id": id, "channel_id": "7", "guild_id": "5", "type": 0,
+            "content": format!("<@9> number {id}"), "timestamp": "2027-01-15T08:00:00+00:00",
+            "author": { "id": "42", "username": "ann" }, "mentions": [{ "id": "9" }] });
+        said.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        said
+    };
+    service.chat.lock().unwrap().gate = vec![
+        said("11", json!({})),
+        said(
+            "12",
+            json!({ "content": "not for the bot", "mentions": [] }),
+        ),
+        said("13", json!({})),
+    ];
+    done(home, &["daemon", "start"]);
+    let _up = Resident(home.to_owned());
+    done(home, &["channel", "add", "guild", "--project", &project]);
+    let objective = || {
+        let card = cards(home).into_iter().next()?;
+        Some(card["details"]["objective"].as_str()?.to_owned())
+    };
+    wait_for("both messages", || {
+        objective().is_some_and(|text| text.contains("number 13"))
+    });
+    let first = objective().unwrap();
+    assert!(
+        first.contains("number 11") && !first.contains("not for the bot"),
+        "{first}"
+    );
+    assert_eq!(cards(home).len(), 1);
+    let began = service.chat.lock().unwrap().began.clone();
+    assert_eq!(
+        (&began[0]["op"], &began[0]["d"]["intents"]),
+        (&json!(2), &json!(4609))
+    );
+    let went_on: Vec<_> = began[1..3]
+        .iter()
+        .map(|b| (b["op"].as_u64(), b["d"]["seq"].as_u64()))
+        .collect();
+    assert_eq!(went_on, [(Some(6), Some(2)), (Some(6), Some(3))]);
+    let list = parsed(home, &["channel", "list", "--json"]);
+    let thread = list["threads"][0]["thread_id"].as_str().unwrap();
+    let long = "a".repeat(2000);
+    let answer = format!("Hi @everyone {long}");
+    done(home, &["channel", "reply", thread, &answer]);
+    assert_eq!(
+        service.sent()[1]["content"],
+        long,
+        "that is all that one message takes"
+    );
+    assert_eq!(
+        service.sent().remove(0),
+        json!({ "content": "Hi @everyone", "allowed_mentions": { "parse": [] } })
+    );
+    done(
+        home,
+        &[
+            "channel",
+            "remove",
+            list["channels"][0]["channel_id"].as_str().unwrap(),
+        ],
+    );
+
+    let told = |id: &str| {
+        json!({ "header": { "event_type": "im.message.receive_v1" }, "event": {
+            "sender": { "sender_type": "user", "sender_id": { "open_id": "ou_1" } },
+            "message": { "message_id": id, "chat_id": "oc_1", "chat_type": "p2p", "message_type": "text",
+                "create_time": "1800000000000", "content": json!({ "text": format!("for {id}") }).to_string() } } })
+    };
+    service.chat.lock().unwrap().lark = vec![told("om_1"), told("om_2")];
+    done(home, &["channel", "add", "office", "--project", &project]);
+    wait_for("both to be acknowledged", || {
+        service.chat.lock().unwrap().acknowledged.len() == 2
+    });
+    let card = cards(home)
+        .into_iter()
+        .find(|card| card["title"].to_string().contains("Lark"))
+        .unwrap();
+    let objective = card["details"]["objective"].as_str().unwrap();
+    assert!(
+        objective.contains("for om_1") && objective.contains("for om_2"),
+        "{objective}"
+    );
+    // Its token ended before the answer went out, so there has to be another one.
+    let before = service.chat.lock().unwrap().tokens;
+    service.next_answers(&[r#"{"code":99991663,"msg":"Invalid access token"}"#]);
+    let list = parsed(home, &["channel", "list", "--json"]);
+    let mut threads = list["threads"].as_array().unwrap().iter();
+    let thread = threads
+        .find(|t| t.to_string().contains("oc_1") || t["place"] == "a private chat")
+        .unwrap();
+    done(
+        home,
+        &[
+            "channel",
+            "reply",
+            thread["thread_id"].as_str().unwrap(),
+            "Done",
+        ],
+    );
+    assert_eq!(service.sent().len(), 4);
+    assert_eq!(service.sent()[3]["content"], r#"{"text":"Done"}"#);
+    assert_eq!(service.chat.lock().unwrap().tokens, before + 1);
+    for file in walk(&home.join("space")) {
+        let kept = text(&fs::read(&file).unwrap_or_default());
+        let secrets = [LARK_KEY, DISCORD_KEY, "lark-token"];
+        assert!(
+            !secrets.iter().any(|one| kept.contains(one)),
+            "{}",
+            file.display()
+        );
+    }
 }
 
 const PR: &str = "pull_request";

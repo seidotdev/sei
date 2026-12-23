@@ -16,6 +16,7 @@ use sei_types::{
     store::{Account, Calls, Lane, LimitStore},
 };
 use sei_worker::proxy::{Class, Given, Lease};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -103,7 +104,13 @@ fn class(kind: Kind) -> Option<(Class, &'static str)> {
         Kind::Service => Some((Class::Svc, "svc")),
         Kind::Git => Some((Class::Git, "git")),
         // No Worker gets these.
-        Kind::Telegram | Kind::Slack | Kind::Github | Kind::Webhook | Kind::Mcp => None,
+        Kind::Telegram
+        | Kind::Slack
+        | Kind::Discord
+        | Kind::Lark
+        | Kind::Github
+        | Kind::Webhook
+        | Kind::Mcp => None,
     }
 }
 
@@ -350,6 +357,8 @@ impl Proxy {
         match self.credentials.iter().find(|c| c.name == name)?.kind {
             Kind::Telegram => Some("telegram"),
             Kind::Slack => Some("slack"),
+            Kind::Discord => Some("discord"),
+            Kind::Lark => Some("lark"),
             Kind::Github => Some("github"),
             Kind::Webhook => Some("webhook"),
             _ => None,
@@ -427,7 +436,7 @@ impl Proxy {
         secrets.retain(|kept, _| kept != name && *kept != app);
     }
 
-    /// Call a method of a chat service once. Returns the status, how many seconds it wants to be
+    /// Call a method of a chat service once, or only read it without `params`. Returns the status, how many seconds it wants to be
     /// left alone, and the answer, which is nothing if it was no JSON.
     pub async fn post(
         &self,
@@ -449,17 +458,81 @@ impl Proxy {
         let url = url
             .parse()
             .map_err(|_| Refused::Address("the key is not one"))?;
-        let request = Request::post("/")
-            .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-            .header(header::USER_AGENT, "sei")
-            .body(whole(params.to_string()))
-            .map_err(|_| Refused::Address("the request is not valid"))?;
+        let request = match params.is_null() {
+            true => Request::get("/").body(whole(Bytes::new())),
+            false => Request::post("/")
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .body(whole(params.to_string())),
+        };
+        let mut request = request.map_err(|_| Refused::Address("the request is not valid"))?;
+        // Discord wants the program, its address and its version.
+        let agent = match credential.kind {
+            Kind::Discord => concat!(
+                "DiscordBot (https://sei.dev, ",
+                env!("CARGO_PKG_VERSION"),
+                ")"
+            ),
+            _ => "sei",
+        };
+        let agent = header::HeaderValue::from_static(agent);
+        request.headers_mut().insert(header::USER_AGENT, agent);
         let (status, later, body) = self.whole_answer(&url, &secret, request, within).await?;
         Ok((
             status,
             later,
             serde_json::from_slice(&body).unwrap_or_default(),
         ))
+    }
+
+    /// Ask Lark something for which it wants the secret of the app itself.
+    async fn lark(
+        &self,
+        credential: &Credential,
+        kept: &Secret,
+        path: &str,
+        names: [&str; 2],
+    ) -> Result<serde_json::Value, String> {
+        let why = |why: &str| format!("{}: {why}", credential.name);
+        let base = credential.url.as_str().trim_end_matches('/');
+        let url = (format!("{base}/{path}").parse()).map_err(|_| "the address is not valid")?;
+        let body = json!({ (names[0]): credential.id, (names[1]): kept.text() });
+        let request = Request::post("/")
+            .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+            .header(header::USER_AGENT, "sei")
+            .body(whole(body.to_string()))
+            .map_err(|_| "the request is not valid")?;
+        let answer = self.whole_answer(&url, &kept.quiet(), request, READ).await;
+        let (status, _, body) = answer.map_err(|refused| match refused {
+            Refused::Address(is) => why(is),
+            Refused::Elsewhere => why(ELSEWHERE),
+            Refused::Unreached(is) | Refused::Lost(is) => why(&is),
+        })?;
+        let said: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        match said["code"].as_i64() {
+            Some(0) if status == 200 => Ok(said),
+            Some(code) => Err(why(&format!(
+                "the service refused the app, with code {code}"
+            ))),
+            None => Err(why(&format!("the service answered {status}"))),
+        }
+    }
+
+    /// Where Lark hands over what happens, for as long as one connection lasts.
+    pub async fn lark_link(
+        &self,
+        name: &str,
+        ambient: &HashMap<String, String>,
+    ) -> Result<serde_json::Value, String> {
+        let credential = self.credentials.iter().find(|c| c.name == name);
+        let credential = credential.ok_or("it has no credential")?;
+        let kept = credential.secret(ambient).await?;
+        let said = self.lark(
+            credential,
+            &kept,
+            "callback/ws/endpoint",
+            ["AppID", "AppSecret"],
+        );
+        Ok(said.await?["data"].take())
     }
 
     /// Read exactly what a permission `svc:<credential>:/<path>` names, for the daemon itself.
@@ -566,6 +639,20 @@ impl Proxy {
         let kept = credential.secret(ambient).await?;
         let secret = match &credential.oauth {
             Some(of) => self.token(credential, of, &kept, ambient).await?,
+            None if credential.kind == Kind::Lark => {
+                let asked = std::time::Instant::now();
+                let path = "open-apis/auth/v3/tenant_access_token/internal";
+                let said = self.lark(credential, &kept, path, ["app_id", "app_secret"]);
+                let said = said.await?;
+                let token = said["tenant_access_token"].as_str().unwrap_or_default();
+                if token.len() < 8 {
+                    return Err(format!("{}: the service gave no token", credential.name));
+                }
+                // One that is about to end could end on the way.
+                let lasts = said["expire"].as_u64().unwrap_or(0).saturating_sub(60);
+                let until = asked + Duration::from_secs(lasts.min(86_400));
+                credential.carried(token)?.lasting(&[&kept], Some(until))
+            }
             None => kept,
         };
         secrets.insert(credential.name.clone(), secret.clone());

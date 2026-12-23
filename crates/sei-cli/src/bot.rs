@@ -502,6 +502,10 @@ fn dispatch(bot: &Value) {
         let of = |g: &&Value| g["project_id"] == *project && g["revoked_reason"] == "suspended";
         (all(&bot["dispatch"]).find(of)).map(|g| text(g, "id").to_owned())
     };
+    let turned_down = |project: &Value| {
+        let mut last = all(&bot["dispatch"]).filter(|g| g["project_id"] == *project);
+        last.any(|g| g["revoked_reason"] == "rejected")
+    };
     for project in all(&bot["projects"]) {
         let grant = all(&bot["dispatch"])
             .find(|g| g["project_id"] == *project && g["revoked_reason"].is_null());
@@ -514,6 +518,9 @@ fn dispatch(bot: &Value) {
             ),
             None => match suspended(project) {
                 Some(id) => format!("asks first; an emergency stop suspended {id}"),
+                None if turned_down(project) => {
+                    "asks first, because you turned down what came of one of its Tasks".into()
+                }
                 None => "asks first".into(),
             },
         };

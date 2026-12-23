@@ -74,13 +74,52 @@ struct Worker {
     open: AtomicBool,
     /// Whether it ended well, once it did.
     ended: watch::Receiver<Option<bool>>,
+    /// Whether the Space suspended it.
+    held: AtomicBool,
 }
 
 type Stdio = (tokio::process::ChildStdout, tokio::process::ChildStdin);
 
+/// The part of the machine that work for the Space may use; all of it by default.
+#[derive(Clone, Debug, Default)]
+pub struct Share {
+    pub cpus: Option<u32>,
+    pub ram_bytes: Option<u64>,
+    /// NVIDIA cards by number. Without any, a sandbox sees none.
+    pub gpus: Vec<u32>,
+}
+
+impl Share {
+    /// Have the sandboxes of `state` get this, and nothing beyond it.
+    fn hold(&self, state: &Path) -> io::Result<()> {
+        let mut limits = sandbox::Limits::default();
+        if self.cpus.is_some() || self.ram_bytes.is_some() {
+            use sha2::Digest;
+            let id = sha2::Sha256::digest(state.as_os_str().as_encoded_bytes());
+            let id = data_encoding::HEXLOWER.encode(&id[..6]);
+            let slice = format!("seiworker{id}.slice");
+            sei_worker::process::limit(&slice, self.cpus, self.ram_bytes)?;
+            limits.slice = Some(slice);
+        }
+        for card in &self.gpus {
+            let device = PathBuf::from(format!("/dev/nvidia{card}"));
+            if !device.exists() {
+                return Err(no(format!("this machine has no {}", device.display())));
+            }
+            limits.devices.push(device);
+        }
+        if !self.gpus.is_empty() {
+            let shared = ["nvidiactl", "nvidia-uvm", "nvidia-uvm-tools"];
+            (limits.devices).extend(shared.map(|name| Path::new("/dev").join(name)));
+        }
+        sandbox::limit(state, &limits)
+    }
+}
+
 struct Machine {
     state: PathBuf,
     turns: u32,
+    share: Share,
     workers: Mutex<HashMap<String, Arc<Worker>>>,
     /// One change to a checkout at a time, and to the history that those of a project share.
     changing: tokio::sync::Mutex<()>,
@@ -104,6 +143,7 @@ fn private(dir: &Path) -> io::Result<()> {
 pub async fn run(
     state: &Path,
     turns: Option<u32>,
+    share: Share,
     stop: impl Future<Output = ()>,
 ) -> io::Result<()> {
     private(state)?;
@@ -113,6 +153,7 @@ pub async fn run(
         .map_err(|_| no("another `sei worker run` uses this directory"))?;
     let config = crate::Config::read(&state)?;
     sandbox::share(&state, &config.sandbox.read)?;
+    share.hold(&state)?;
     if Post::at(&state, "0123456789").socket().as_os_str().len() > crate::worker::MAX_SOCKET_PATH {
         return Err(no(
             "the path of that directory is too long; choose a shorter one",
@@ -122,8 +163,10 @@ pub async fn run(
     let _ = fs::remove_dir_all(state.join(PACKS));
     private(&state.join(PACKS))?;
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let cpus = (share.cpus).map_or(cpus, |most| cpus.min(most as usize));
     let machine = Arc::new(Machine {
         turns: turns.unwrap_or(u32::try_from(cpus / 2).unwrap_or(1).max(1)),
+        share,
         workers: Mutex::default(),
         changing: Default::default(),
         hooks: Default::default(),
@@ -136,6 +179,7 @@ pub async fn run(
     tokio::select! {
         () = stop => {}
         why = connect(&machine) => return Err(why),
+        () = brake(&machine) => {}
     }
     serving.abort();
     machine.hooks.stop_all().await;
@@ -167,6 +211,33 @@ async fn connect(machine: &Arc<Machine>) -> io::Error {
         let jitter = sei_crypto::random::<1>().map_or(0, |[byte]| u32::from(byte));
         tokio::time::sleep(wait + wait * jitter / 512).await;
         wait = (wait * 2).min(Duration::from_secs(15));
+    }
+}
+
+/// Let nothing here go on while the disk is nearly full, whether the Space is there or not.
+async fn brake(machine: &Machine) {
+    let mut low = false;
+    loop {
+        tokio::time::sleep(crate::daemon::BRAKE).await;
+        let was = low;
+        low = matches!(
+            sei_store::sqlite::short_of_space(&machine.state, sei_store::sqlite::FLOOR, was),
+            Ok(Some(_))
+        );
+        if !low && !was {
+            continue;
+        }
+        if low != was {
+            let now = if low { "stands still" } else { "goes on" };
+            eprintln!("sei: work {now}, for the room that the disk has");
+        }
+        let workers: Vec<_> = machine.workers.lock().unwrap().values().cloned().collect();
+        for worker in workers {
+            let own = worker.open.load(Ordering::Relaxed) && worker.ended.borrow().is_none();
+            if own && !worker.held.load(Ordering::Relaxed) {
+                let _ = sei_worker::process::suspend(worker.pid, low).await;
+            }
+        }
     }
 }
 
@@ -254,6 +325,7 @@ impl Machine {
                 spaces::learn(&self.state, SPACE, &space)?;
                 json!(self.look().await?)
             }
+            Ask::Room => json!({ "free_bytes": self.free()? }),
             Ask::List => json!(self.held()?),
             Ask::Offer { pack, size } => json!({ "have": self.have(&pack, size)? }),
             Ask::Put { pack, from } => {
@@ -336,7 +408,10 @@ impl Machine {
             }
             Ask::Suspend { id, on } => {
                 let still = match self.at_work(&id) {
-                    Some(worker) => sei_worker::process::suspend(worker.pid, on).await?,
+                    Some(worker) => {
+                        worker.held.store(on, Ordering::Relaxed);
+                        sei_worker::process::suspend(worker.pid, on).await?
+                    }
                     None => return Err(no("no such Worker is connected")),
                 };
                 json!({ "still": still })
@@ -359,6 +434,12 @@ impl Machine {
         sure.then(|| worker.clone())
     }
 
+    fn free(&self) -> io::Result<u64> {
+        let space = nix::sys::statvfs::statvfs(&self.state)?;
+        #[allow(clippy::unnecessary_cast)] // it is narrower on macOS
+        Ok(space.blocks_available() as u64 * space.fragment_size() as u64)
+    }
+
     async fn look(&self) -> io::Result<HostFacts> {
         let mut harnesses = std::collections::BTreeMap::new();
         let providers = Providers::new(self.state.clone(), Arc::default());
@@ -372,9 +453,6 @@ impl Machine {
                 harnesses.insert(name.to_owned(), path.to_string_lossy().into_owned());
             }
         }
-        let space = nix::sys::statvfs::statvfs(&self.state)?;
-        #[allow(clippy::unnecessary_cast)] // it is narrower on macOS
-        let free_bytes = space.blocks_available() as u64 * space.fragment_size() as u64;
         let state = self.state.clone();
         let holds = blocking(move || sandbox::works(&state)).await;
         let memory = fs::read_to_string("/proc/meminfo").unwrap_or_default();
@@ -382,14 +460,17 @@ impl Machine {
             .split_whitespace()
             .nth(1)
             .and_then(|kib| kib.parse::<u64>().ok());
+        let memory = memory.unwrap_or(0) * 1024;
+        let cpus =
+            std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1));
         Ok(HostFacts {
             version: env!("CARGO_PKG_VERSION").into(),
             os: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),
-            cpus: std::thread::available_parallelism()
-                .map_or(1, |n| u32::try_from(n.get()).unwrap_or(1)),
-            ram_bytes: memory.unwrap_or(0) * 1024,
-            free_bytes,
+            cpus: self.share.cpus.map_or(cpus, |most| most.min(cpus)),
+            ram_bytes: self.share.ram_bytes.map_or(memory, |most| most.min(memory)),
+            free_bytes: self.free()?,
+            gpus: u32::try_from(self.share.gpus.len()).unwrap_or(0),
             harnesses,
             turns: self.turns,
             window_secs: 0,
@@ -599,6 +680,7 @@ impl Machine {
             stdio: Mutex::new(stdio),
             open: AtomicBool::new(true),
             ended,
+            held: AtomicBool::new(false),
         });
         (self.workers.lock().unwrap()).insert(id.to_owned(), worker.clone());
         tokio::spawn(clean_up(child, post, tmp, tell));
@@ -636,6 +718,7 @@ impl Machine {
                     stdio: Mutex::default(),
                     open: AtomicBool::new(true),
                     ended,
+                    held: AtomicBool::new(false),
                 });
                 (self.workers.lock().unwrap()).insert(id.to_owned(), worker.clone());
                 worker
@@ -739,6 +822,7 @@ async fn a_file_goes_on_from_where_it_was_and_counts_only_when_it_is_right() {
     private(&dir.path().join(PACKS)).unwrap();
     let machine = Arc::new(Machine {
         turns: 1,
+        share: Share::default(),
         workers: Mutex::default(),
         changing: Default::default(),
         hooks: Default::default(),

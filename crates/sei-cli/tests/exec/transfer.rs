@@ -471,6 +471,13 @@ fn recovery_needs_the_code_and_the_last_state_and_ends_every_pairing() {
     assert_ne!(fs::read(home.join("host-identity.json")).unwrap(), before);
     assert_ne!(there(device.path(), &["agents"]).0, 0);
     done(there(second.path(), &["logs", &session]));
+    // Nothing goes on by itself until a person has looked.
+    let edit = ["exec", "--project", &project, "fake:edit after"];
+    refused(run(dir.path(), &edit), "sei estop --status");
+    let stops = done(run(dir.path(), &["estop", "--status", "--json"]));
+    let stops: serde_json::Value = serde_json::from_str(&stops).unwrap();
+    let at = stops["stops"][0]["at"].as_str().unwrap();
+    done(run(dir.path(), &["estop", "--release", "--at", at]));
     // The turn that starts the daemon does not wait for it: the new device keeps it up.
     stop(dir.path());
     turn(

@@ -67,9 +67,21 @@ pub(super) fn prune_expired_receipts(
     })
 }
 
+/// Below this, nothing more may be written by those that Sei runs.
+pub const FLOOR: u64 = 512 << 20;
+
+/// How much is free where `dir` is, when that is less than `floor`. `was` is whether it was so
+/// before: then it takes twice as much to go on.
+/// shortcut: this looks at the disk of Sei's own files; a project on another disk is not seen.
+pub fn short_of_space(dir: &std::path::Path, floor: u64, was: bool) -> Result<Option<u64>> {
+    let free = fs2::available_space(dir)?;
+    Ok((free < floor * (1 + u64::from(was))).then_some(free))
+}
+
 pub(super) struct Maintenance {
     path: PathBuf,
     reserve: u64,
+    pub floor: AtomicU64,
     pending: AtomicU64,
     next_reader: AtomicU64,
     readers: Mutex<BTreeMap<u64, Instant>>,
@@ -89,6 +101,7 @@ impl Maintenance {
         Self {
             path,
             reserve,
+            floor: FLOOR.into(),
             pending: 0.into(),
             next_reader: 0.into(),
             readers: Default::default(),
@@ -129,6 +142,10 @@ impl Maintenance {
         status.free_bytes < self.reserve.max(status.wal_bytes)
     }
 
+    pub fn short(&self, was: bool) -> Result<Option<u64>> {
+        short_of_space(&self.path, self.floor.load(Ordering::Relaxed), was)
+    }
+
     /// What somebody has to know about, each with what to do about it.
     pub fn problems(&self) -> Vec<Problem> {
         let status = match self.status() {
@@ -147,6 +164,12 @@ impl Maintenance {
             problems.push(Problem::new("space", format!(
                 "The disk is full: {free} MB are free. Nothing new is stored until there is more room. \
                  Free some; Sei then goes on by itself."
+            )));
+        } else if let Ok(Some(free)) = self.short(false) {
+            let free = mb(free);
+            problems.push(Problem::new("space", format!(
+                "The disk is nearly full: {free} MB are free. The agents that work on this machine \
+                 stand still until there is more room. Free some; they then go on by themselves."
             )));
         }
         if status.wal_bytes > LOG {

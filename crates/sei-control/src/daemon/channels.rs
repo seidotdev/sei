@@ -2,7 +2,7 @@
 //! suggestions, and gets the answers that a person approved. Others tell by themselves what
 //! happened, at an address that has nothing else, and the Tasks that are there for it run.
 use super::*;
-use crate::{channels as said, hooks};
+use crate::{channels as said, frame::Frame, hooks};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, header, server::conn::http1};
 use hyper_util::rt::TokioIo;
@@ -20,8 +20,10 @@ use tokio::{net::TcpListener, sync::watch, task::JoinHandle, time::Instant};
 const HELD: u64 = 50;
 /// How long any other request may take.
 const ANSWER: Duration = Duration::from_secs(30);
-/// Slack sends a ping more often than this.
+/// Slack sends a ping more often than this, and the others answer ours.
 const SILENCE: Duration = Duration::from_secs(90);
+/// Most pieces of one event, and most events that are in pieces at a time.
+const PIECES: usize = 64;
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(300);
 /// Nothing was sent, so it is tried again after so many seconds.
@@ -329,6 +331,7 @@ async fn serve(
     let receive = async {
         let mut stopped = stopped.clone();
         let mut from = channel.cursor.clone();
+        let mut seat = None;
         let mut wait = FIRST_WAIT;
         let all = async {
             if tells(&channel.kind) {
@@ -338,6 +341,8 @@ async fn serve(
                 let mut up = false;
                 let ended = match channel.kind.as_str() {
                     "telegram" => telegram(shared, id, &channel, &mut from, &mut up).await,
+                    "discord" => discord(shared, id, &channel, &mut seat, &mut up).await,
+                    "lark" => lark(shared, id, &channel, &mut up).await,
                     _ => slack(shared, id, &channel, &mut up).await,
                 };
                 if up {
@@ -371,10 +376,17 @@ async fn ask(
         .proxy
         .post(credential, method, params, within, &shared.ambient);
     let (status, _, mut answer) = asked.await.map_err(why)?;
-    if answer["ok"] == true {
+    // Telegram and Slack say so, Lark has a code for it, and Discord only the status.
+    let fine = match (&answer["ok"], &answer["code"]) {
+        (Value::Bool(ok), _) => *ok,
+        (_, Value::Number(code)) => code.as_i64() == Some(0),
+        _ => status == 200,
+    };
+    if fine {
         return Ok(answer.take());
     }
-    let said = answer["description"].as_str().or(answer["error"].as_str());
+    let said = ["description", "error", "message", "msg"];
+    let said = said.iter().find_map(|name| answer[name].as_str());
     Err(match said {
         Some(said) => format!("it refused: {said}"),
         None => format!("it answered {status}"),
@@ -426,7 +438,7 @@ async fn slack(
     let mut socket: Socket = shared.proxy.socket(&at).await.map_err(why)?;
     loop {
         let message = socket.next(SILENCE).await?;
-        let message: Value = serde_json::from_str(&message).unwrap_or_default();
+        let message: Value = serde_json::from_slice(&message).unwrap_or_default();
         match message["type"].as_str() {
             Some("hello") => {
                 *up = true;
@@ -449,6 +461,225 @@ async fn slack(
                 }
             }
         }
+    }
+}
+
+/// What a connection to Discord needs to go on where the one before it ended.
+struct Seat {
+    url: String,
+    session: String,
+    /// The last event that was dealt with.
+    last: Option<i64>,
+    me: String,
+}
+
+/// Until Discord wants another connection. What was said between two of them comes with the next.
+async fn discord(
+    shared: &Shared,
+    id: ConnectorId,
+    channel: &ChannelView,
+    seat: &mut Option<Seat>,
+    up: &mut bool,
+) -> Result<(), String> {
+    let at = match seat {
+        Some(seat) => seat.url.clone(),
+        None => {
+            let open = ask(
+                shared,
+                &channel.credential,
+                "gateway/bot",
+                &Value::Null,
+                ANSWER,
+            );
+            open.await?["url"].as_str().unwrap_or_default().to_owned()
+        }
+    };
+    let at = format!("{}/?v=10&encoding=json", at.trim_end_matches('/')).parse();
+    let at = at.map_err(|_| "it named no address to connect to")?;
+    let mut socket: Socket = shared.proxy.socket(&at).await.map_err(why)?;
+    let key = shared
+        .proxy
+        .signs(&channel.credential, &shared.ambient)
+        .await?;
+    let hello = match seat {
+        Some(Seat { session, last, .. }) => {
+            json!({ "op": 6, "d": { "token": key, "session_id": session, "seq": last } })
+        }
+        // Servers, what is said in them, and direct messages.
+        None => json!({ "op": 2, "d": { "token": key, "intents": 1 | 1 << 9 | 1 << 12,
+            "properties": { "os": std::env::consts::OS, "browser": "sei", "device": "sei" } } }),
+    };
+    let (mut every, mut heard) = (SILENCE, true);
+    let mut beat = Instant::now() + SILENCE;
+    let resumes = seat.is_some();
+    let ended = loop {
+        let message = tokio::select! {
+            message = socket.next(SILENCE) => message,
+            () = tokio::time::sleep_until(beat) => {
+                if !heard {
+                    break Err("it answers no more".into());
+                }
+                let last = seat.as_ref().and_then(|seat| seat.last);
+                (heard, beat) = (false, Instant::now() + every);
+                socket.say(json!({ "op": 1, "d": last }).to_string()).await?;
+                continue;
+            }
+        };
+        let message: Value = match message {
+            Ok(message) => serde_json::from_slice(&message).unwrap_or_default(),
+            Err(e) => break Err(e),
+        };
+        let about = &message["d"];
+        match message["op"].as_u64() {
+            Some(10) => {
+                let ms = about["heartbeat_interval"].as_u64().unwrap_or_default();
+                every = Duration::from_millis(ms).clamp(Duration::from_secs(1), SILENCE / 2);
+                beat = Instant::now() + every / 2;
+                socket.say(hello.to_string()).await?;
+            }
+            Some(11) => heard = true,
+            Some(1) => beat = Instant::now(),
+            Some(7) => break Ok(()),
+            Some(9) => {
+                if about != true {
+                    *seat = None;
+                }
+                break Err("it wants to begin anew".into());
+            }
+            Some(0) => {
+                let kept = |e: SeiError| e.message;
+                match message["t"].as_str() {
+                    Some("READY") => {
+                        let text = |of: &Value| of.as_str().unwrap_or_default().to_owned();
+                        *seat = Some(Seat {
+                            url: text(&about["resume_gateway_url"]),
+                            session: text(&about["session_id"]),
+                            last: None,
+                            me: text(&about["user"]["id"]),
+                        });
+                        *up = true;
+                        shared.store.channel_is(id, None).await.map_err(kept)?;
+                    }
+                    Some("RESUMED") => {
+                        *up = true;
+                        shared.store.channel_is(id, None).await.map_err(kept)?;
+                    }
+                    Some("MESSAGE_CREATE") => {
+                        let me = seat.as_ref().map_or("", |seat| &seat.me);
+                        if let Some(new) = said::discord(about, me) {
+                            shared.store.intake(id, &new).await.map_err(kept)?;
+                        }
+                    }
+                    _ => {}
+                }
+                // Only now is it Sei's. The next connection goes on after it.
+                if let (Some(seat), Some(this)) = (seat.as_mut(), message["s"].as_i64()) {
+                    seat.last = Some(this);
+                }
+            }
+            _ => {}
+        }
+    };
+    if resumes && !*up {
+        // It did not take that, and says so in many ways.
+        *seat = None;
+    }
+    ended
+}
+
+/// Until the connection to Lark ends. What was not acknowledged by then comes again.
+async fn lark(
+    shared: &Shared,
+    id: ConnectorId,
+    channel: &ChannelView,
+    up: &mut bool,
+) -> Result<(), String> {
+    let bot = ask(
+        shared,
+        &channel.credential,
+        "open-apis/bot/v3/info",
+        &Value::Null,
+        ANSWER,
+    );
+    let me = bot.await?["bot"]["open_id"].take();
+    let me = me.as_str().ok_or("the app has no bot")?;
+    let open = shared
+        .proxy
+        .lark_link(&channel.credential, &shared.ambient)
+        .await?;
+    let at: Option<url::Url> = open["URL"].as_str().and_then(|url| url.parse().ok());
+    let at = at.ok_or("it named no address to connect to")?;
+    let service = at.query_pairs().find(|(name, _)| name == "service_id");
+    let service = service
+        .and_then(|(_, n)| n.parse().ok())
+        .unwrap_or_default();
+    let mut socket: Socket = shared.proxy.socket(&at).await.map_err(why)?;
+    *up = true;
+    let kept = |e: SeiError| e.message;
+    shared.store.channel_is(id, None).await.map_err(kept)?;
+
+    let pause = |config: &Value| {
+        let seconds = config["PingInterval"].as_u64().unwrap_or(120);
+        Duration::from_secs(seconds.clamp(1, 600))
+    };
+    let mut every = pause(&open["ClientConfig"]);
+    let (mut beat, mut heard, mut count) = (Instant::now(), true, 0);
+    let mut pieces: HashMap<String, Vec<Option<Vec<u8>>>> = HashMap::new();
+    loop {
+        let message = tokio::select! {
+            message = socket.next(every * 2) => message?,
+            () = tokio::time::sleep_until(beat) => {
+                if !heard {
+                    return Err("it answers no more".into());
+                }
+                count += 1;
+                let ping = Frame { sequence: count, service, headers: vec![("type".into(), "ping".into())], ..Frame::default() };
+                (heard, beat) = (false, Instant::now() + every);
+                socket.say(ping.write()).await?;
+                continue;
+            }
+        };
+        let Some(mut frame) = Frame::read(&message) else {
+            continue;
+        };
+        if frame.method == 0 {
+            heard |= frame.header("type") == "pong";
+            if let Ok(config) = serde_json::from_slice(&frame.payload) {
+                every = pause(&config);
+            }
+            continue;
+        }
+        let part = |name: &str| frame.header(name).parse::<usize>().ok();
+        let (parts, nth) = (part("sum").unwrap_or(1), part("seq").unwrap_or(0));
+        let mut told = std::mem::take(&mut frame.payload);
+        if parts > 1 {
+            let name = frame.header("message_id").to_owned();
+            if parts > PIECES || nth >= parts || pieces.len() > PIECES {
+                return Err("it sent something in too many pieces".into());
+            }
+            let all = pieces.entry(name.clone()).or_default();
+            all.resize(parts, None);
+            all[nth] = Some(told);
+            if all.iter().any(Option::is_none) {
+                continue;
+            }
+            told = pieces
+                .remove(&name)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .flatten()
+                .collect();
+        }
+        if frame.header("type") == "event"
+            && let Ok(told) = serde_json::from_slice(&told)
+            && let Some(new) = said::lark(&told, me)
+        {
+            shared.store.intake(id, &new).await.map_err(kept)?;
+        }
+        // Only now is it Sei's. Without this, Lark delivers it again.
+        frame.payload = json!({ "code": 200 }).to_string().into();
+        socket.say(frame.write()).await?;
     }
 }
 
@@ -508,6 +739,10 @@ async fn send(
                     PartFact::Refused(_) => "failed",
                     PartFact::Later(_) => "",
                 };
+                if channel.kind == "lark" && state.is_empty() {
+                    // It may be the token that ended.
+                    shared.proxy.forget(&credential).await;
+                }
                 if let Err(e) = shared.store.part_is(&operation, fact).await {
                     eprintln!("sei: what became of a message was not kept: {}", e.message);
                 }
@@ -549,7 +784,7 @@ pub(super) async fn connect(shared: &Arc<Shared>, params: &Value) -> Result<Valu
     let text = |name: &str| params[name].as_str().unwrap_or_default();
     let credential = text("credential");
     let kind = shared.proxy.chat(credential).ok_or_else(|| {
-        invalid("config.toml has no credential of that name with the kind telegram, slack, github or webhook")
+        invalid("config.toml has no credential of that name with the kind telegram, slack, discord, lark, github or webhook")
     })?;
     if tells(kind) && shared.webhooks.is_none() {
         return Err(invalid(

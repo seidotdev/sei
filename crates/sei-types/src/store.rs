@@ -1339,6 +1339,9 @@ pub struct HostFacts {
     pub harnesses: std::collections::BTreeMap<String, String>,
     /// How many turns it takes at once.
     pub turns: u32,
+    /// How many graphics cards those can use.
+    #[serde(default)]
+    pub gpus: u32,
     /// For how long it may be away before its work goes on elsewhere.
     #[serde(default)]
     pub window_secs: u32,
@@ -1380,6 +1383,8 @@ pub trait HostStore {
     async fn hosts(&self) -> StoreResult<Vec<HostView>>;
     async fn host_named(&self, name: &str) -> StoreResult<crate::id::HostId>;
     /// The machine that connects as `device` is there and says this of itself.
+    /// Note how much is free there. `true` when it can take work again since.
+    async fn host_room(&self, host: crate::id::HostId, free_bytes: u64) -> StoreResult<bool>;
     async fn host_up(
         &self,
         device: crate::id::DeviceId,
@@ -3067,7 +3072,7 @@ pub trait TakeoverStore {
 /// How a configured account of a chat service is used.
 #[derive(Clone, Debug)]
 pub struct ChannelDraft {
-    /// `telegram` or `slack`.
+    /// `telegram`, `slack`, `discord` or `lark`, or a service that tells by itself.
     pub kind: String,
     /// The name of its credential in config.toml.
     pub credential: String,

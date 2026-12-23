@@ -284,6 +284,9 @@ async fn connector_rejects_plaintext_secret_and_requires_auth_ref() {
         (r#","api":"responses""#, "not set for the harness"),
         (r#","kind":"service""#, "harness is set"),
         (r#","header":"no header""#, "header"),
+        (r#","id":"cli_1""#, "id is set"),
+        (r#","kind":"lark","harness":null"#, "id is set"),
+        (r#","kind":"lark","harness":null,"id":"a/b""#, "id is set"),
     ] {
         let mut value: serde_json::Value = serde_json::from_str(
             r#"{"name":"model","kind":"llm","url":"https://api.example.test","harness":"claude","auth":"env://KEY"}"#,

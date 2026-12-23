@@ -1,4 +1,5 @@
 //! Which addresses a request that carries a credential may go to.
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use hyper::{body::Body, client::conn::http1};
 use hyper_util::rt::TokioIo;
@@ -174,25 +175,30 @@ impl Egress {
     }
 }
 
-/// Text both ways, for as long as the other side is heard from.
+/// Messages both ways, for as long as the other side is heard from.
 pub struct Socket(WebSocketStream<Box<dyn Stream>>);
 
 impl Socket {
     /// The next message, or why there is none. Services send a ping at least every `silence`.
-    pub async fn next(&mut self, silence: Duration) -> Result<String, &'static str> {
+    pub async fn next(&mut self, silence: Duration) -> Result<Bytes, String> {
         loop {
             match tokio::time::timeout(silence, self.0.next()).await {
-                Ok(Some(Ok(Message::Text(text)))) => return Ok(text.as_str().to_owned()),
-                Ok(Some(Ok(Message::Close(_))) | None) => return Err("it was closed"),
+                Ok(Some(Ok(Message::Text(text)))) => return Ok(text.into()),
+                Ok(Some(Ok(Message::Binary(bytes)))) => return Ok(bytes),
+                Ok(Some(Ok(Message::Close(Some(why))))) => {
+                    return Err(format!("it was closed ({})", u16::from(why.code)));
+                }
+                Ok(Some(Ok(Message::Close(None))) | None) => return Err("it was closed".into()),
                 Ok(Some(Ok(_))) => {}
-                Ok(Some(Err(_))) => return Err("it broke off"),
-                Err(_) => return Err("nothing came any more"),
+                Ok(Some(Err(_))) => return Err("it broke off".into()),
+                Err(_) => return Err("nothing came any more".into()),
             }
         }
     }
 
-    pub async fn say(&mut self, text: String) -> Result<(), &'static str> {
-        let said = tokio::time::timeout(CONNECT, self.0.send(Message::text(text)));
+    /// A text, or bytes.
+    pub async fn say(&mut self, what: impl Into<Message>) -> Result<(), &'static str> {
+        let said = tokio::time::timeout(CONNECT, self.0.send(what.into()));
         (said.await.is_ok_and(|said| said.is_ok()).then_some(())).ok_or("it broke off")
     }
 }

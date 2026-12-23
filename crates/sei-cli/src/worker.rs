@@ -40,6 +40,15 @@ pub enum Worker {
         /// How many turns it takes at once; half of its processors by default.
         #[arg(long)]
         turns: Option<std::num::NonZeroU32>,
+        /// How many processors all of its work may use together.
+        #[arg(long, value_name = "N")]
+        max_cpus: Option<std::num::NonZeroU32>,
+        /// How much memory all of its work may use together, in GiB.
+        #[arg(long, value_name = "GIB")]
+        max_ram: Option<std::num::NonZeroU32>,
+        /// NVIDIA cards that its work may use, such as `0,1`; none by default.
+        #[arg(long, value_name = "N", value_delimiter = ',')]
+        gpus: Vec<u32>,
     },
     /// Install this version of Sei on a machine over SSH, and have it join and run.
     ///
@@ -133,7 +142,13 @@ pub async fn run(home: &Path, action: Worker) -> Result<(), LinkError> {
             spaces::pair(&dir, &offer, name, &label, DeviceKind::Worker).await?;
             println!("Joined. `sei worker run` runs Sessions for that Space.");
         }
-        Worker::Run { at, turns } => {
+        Worker::Run {
+            at,
+            turns,
+            max_cpus,
+            max_ram,
+            gpus,
+        } => {
             let mut terminate =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             let stop = async move {
@@ -143,7 +158,12 @@ pub async fn run(home: &Path, action: Worker) -> Result<(), LinkError> {
                 }
             };
             let turns = turns.map(std::num::NonZeroU32::get);
-            sei_control::host::run(&at.dir(home), turns, stop).await?;
+            let share = sei_control::host::Share {
+                cpus: max_cpus.map(std::num::NonZeroU32::get),
+                ram_bytes: max_ram.map(|gib| u64::from(gib.get()) << 30),
+                gpus,
+            };
+            sei_control::host::run(&at.dir(home), turns, share, stop).await?;
         }
         Worker::Bootstrap {
             target,
@@ -212,6 +232,9 @@ fn line(worker: &Value) -> String {
             gib("ram_bytes"),
             gib("free_bytes"),
         );
+        if facts["gpus"].as_u64().is_some_and(|cards| cards > 0) {
+            line += &format!("  {} graphics cards", facts["gpus"]);
+        }
         if let Some(why) = facts["refused"].as_str() {
             line += &format!("\n    {why}");
         }

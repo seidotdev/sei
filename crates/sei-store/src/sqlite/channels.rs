@@ -58,6 +58,7 @@ pub(super) fn parts(text: &str, limit: usize) -> Vec<&str> {
 fn limit(kind: &str) -> usize {
     match kind {
         "telegram" => 4096,
+        "discord" => 2000,
         "github" => 60_000,
         // Slack cuts a message at 40,000, and asks for no more than this.
         _ => 4000,
@@ -68,6 +69,8 @@ fn name(kind: &str) -> &str {
     match kind {
         "telegram" => "Telegram",
         "slack" => "Slack",
+        "discord" => "Discord",
+        "lark" => "Feishu or Lark",
         "github" => "GitHub",
         other => other,
     }

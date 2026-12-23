@@ -27,6 +27,9 @@ pub enum Kind {
     /// A bot of a chat service. The daemon alone uses it.
     Telegram,
     Slack,
+    Discord,
+    /// Feishu as well, which is the same service at another address.
+    Lark,
     /// The secret with which GitHub, or any service that follows Standard Webhooks, signs what it
     /// tells. The daemon alone uses these as well.
     Github,
@@ -48,6 +51,9 @@ pub struct Credential {
     /// GitHub, the token that writes comments.
     #[serde(default)]
     pub app: Option<AuthRef>,
+    /// The ID of the app at Lark, which is no secret; `auth` is the app's secret.
+    #[serde(default)]
+    pub id: Option<String>,
     /// The harness it is for, one of [`HARNESSES`] or of a plugin.
     #[serde(default)]
     pub harness: Option<String>,
@@ -163,6 +169,12 @@ impl Credential {
                 "app is set for kind = \"slack\", and may be for \"github\" and beside a refresh token",
             );
         }
+        let word = |id: &String| {
+            !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        };
+        if self.id.as_ref().map(word) != (self.kind == Kind::Lark).then_some(true) {
+            return Err("id is set for kind = \"lark\", and only there: the ID of your app, cli_…");
+        }
         if (self.oauth.is_some() || self.aws.is_some()) && self.kind != Kind::Service {
             return Err("oauth and aws are set only for kind = \"service\"");
         }
@@ -263,6 +275,7 @@ impl Credential {
                 // Every Git host takes a token under this name or ignores the name.
                 (Some(AUTHORIZATION), basic("x-access-token", kept))
             }
+            (None, Kind::Discord) => (Some(AUTHORIZATION), format!("Bot {kept}")),
             (None, _) => (Some(AUTHORIZATION), format!("Bearer {kept}")),
         };
         let value = HeaderValue::from_str(&value)
@@ -310,6 +323,12 @@ impl Secret {
         self.from = from.iter().map(|one| one.shown.clone()).collect();
         self.until = until;
         self
+    }
+
+    /// The same for a request that has it in its body, and not in a header as well.
+    pub fn quiet(&self) -> Self {
+        let plain = HeaderValue::from_static("application/json");
+        Self::new(hyper::header::ACCEPT, plain, &self.shown)
     }
 
     pub fn fresh(&self) -> bool {

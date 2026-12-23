@@ -56,6 +56,8 @@ Restart=on-failure
 WantedBy=default.target
 ```
 
+If the machine has other work to do, say how much of it Sei may use: `sei worker run --max-cpus 8 --max-ram 32 --gpus 0`. That holds for everything it runs for the Space, taken together.
+
 ### Running work there
 
 Only [sandboxes](../cli/commands.md#sandboxes) go to other machines. Name one when you make the workspace:
@@ -84,6 +86,8 @@ To keep the Space's machine free of Sessions, start it with `sei daemon start --
 - **After that** a Task's run goes on on another machine, as its next attempt, from the last files that came back. What the lost machine still did is not used. If it returns, those files are kept in the workspace's repository, under `refs/sei/aside/`.
 - **An emergency stop** does not count a machine as stopped because it is silent. `sei estop --status` shows its turns as not confirmed until it is back and has stopped them.
 - **`sei worker drain <name>`** gives a machine no more turns. What runs there ends first, and the next attempt is somewhere else.
+
+A machine with less than 5 GiB free gets no new turns until it has more room. If it drops below 512 MB, what runs there stands still until 1 GB is free.
 
 A machine that has no copy it needs any more removes it by itself. It never touches anything outside its own directory.
 

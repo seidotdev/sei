@@ -11,6 +11,8 @@ use sei_types::{
 
 /// How often what a machine has is compared with what it still needs.
 const TIDY: Duration = Duration::from_secs(600);
+/// How often it is asked for the room it has.
+const ROOM: Duration = Duration::from_secs(60);
 
 fn invalid(message: &str) -> SeiError {
     error(ErrorCode::InvalidParams, message)
@@ -29,12 +31,24 @@ pub(super) async fn serve(shared: Arc<Shared>, framed: UnixStream, device: Devic
         Err(e) => eprintln!("sei: a Worker that connected cannot be used: {e}"),
         Ok((host, name)) => {
             let mut moved = shared.hosts.moved.subscribe();
+            let mut tidied = tokio::time::Instant::now();
             loop {
                 tokio::select! {
                     () = opener.closed() => break,
                     _ = moved.changed() => {}
-                    () = tokio::time::sleep(TIDY) => {}
+                    () = tokio::time::sleep(ROOM) => {
+                        if let Ok((said, _)) = ask_over(&opener, &Ask::Room).await
+                            && let Some(free) = said["free_bytes"].as_u64()
+                            && matches!(shared.store.host_room(host, free).await, Ok(true))
+                        {
+                            look_again(&shared).await;
+                        }
+                        if tidied.elapsed() < TIDY {
+                            continue;
+                        }
+                    }
                 }
+                tidied = tokio::time::Instant::now();
                 if let Err(e) = tidy(&shared, host, &name).await {
                     eprintln!("sei: what {name} has was not looked through: {e}");
                 }

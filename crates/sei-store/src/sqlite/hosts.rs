@@ -20,6 +20,9 @@ const AWAY: &str = "the machine this workspace is on is not connected. If it doe
      minutes, its work can go on elsewhere";
 const NOWHERE: &str = "no connected machine can take this now; see `sei worker list`";
 
+/// What a machine has to have free to get another turn.
+const ROOM: u64 = 5 << 30;
+
 struct Remote {
     id: String,
     online: bool,
@@ -35,7 +38,9 @@ struct Remote {
 
 impl Remote {
     fn fits(&self, harness: &str) -> bool {
-        self.online && !self.drained && self.facts.harnesses.contains_key(harness)
+        let facts = &self.facts;
+        let able = facts.harnesses.contains_key(harness) && facts.free_bytes >= ROOM;
+        self.online && !self.drained && able
     }
 }
 
@@ -219,6 +224,26 @@ fn up(tx: &Transaction<'_>, device: DeviceId, facts: &HostFacts) -> Result<HostI
     id.parse().map_err(|_| StoreError::Reconcile)
 }
 
+fn room(tx: &Transaction<'_>, host: HostId, free: u64) -> Result<bool> {
+    let id = host.to_string();
+    let known = tx.query_row("SELECT platform_json FROM hosts WHERE id=?", [&id], |r| {
+        r.get(0)
+    })?;
+    let Some(mut known) = facts(known) else {
+        return Ok(false);
+    };
+    let had = std::mem::replace(&mut known.free_bytes, free) >= ROOM;
+    let has = free >= ROOM;
+    // Nothing is written as long as it makes no difference.
+    if had != has {
+        tx.execute(
+            "UPDATE hosts SET platform_json=? WHERE id=?",
+            (serde_json::to_string(&known)?, &id),
+        )?;
+    }
+    Ok(has && !had)
+}
+
 /// The machine that `name` is, by its ID or its name. `local` is the Space's own.
 fn named(tx: &Connection, name: &str) -> Result<HostId> {
     let all: Vec<HostId> = (hosts(tx)?.into_iter())
@@ -252,6 +277,10 @@ impl HostStore for StorePool {
     async fn host_up(&self, device: DeviceId, facts: &HostFacts) -> StoreResult<HostId> {
         let facts = facts.clone();
         self.queued(move |tx| up(tx, device, &facts)).await
+    }
+
+    async fn host_room(&self, host: HostId, free_bytes: u64) -> StoreResult<bool> {
+        self.queued(move |tx| room(tx, host, free_bytes)).await
     }
 
     async fn host_down(&self, host: Option<HostId>) -> StoreResult<()> {

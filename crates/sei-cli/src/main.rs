@@ -124,7 +124,7 @@ enum Command_ {
         #[command(subcommand)]
         action: plugin::Plugin,
     },
-    /// Take in messages from Telegram and Slack, and answer them.
+    /// Take in messages from Telegram, Slack, Discord, Feishu and Lark, and answer them.
     Channel {
         #[command(subcommand)]
         action: channel::Channel,

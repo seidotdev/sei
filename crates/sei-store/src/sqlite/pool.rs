@@ -299,6 +299,16 @@ impl StorePool {
         self.writer.maintenance.status()
     }
 
+    pub fn set_floor(&self, bytes: u64) {
+        let floor = &self.writer.maintenance.floor;
+        floor.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the disk is so full that what agents run has to stand still.
+    pub fn short_of_space(&self, was: bool) -> Result<Option<u64>> {
+        self.writer.maintenance.short(was)
+    }
+
     /// What is wrong with the storage, also when the database itself says nothing any more.
     pub fn problems(&self) -> Vec<super::Problem> {
         let health = &self.writer.health;

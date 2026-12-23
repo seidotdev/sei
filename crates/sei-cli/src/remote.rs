@@ -360,7 +360,8 @@ pub async fn space(home: &Path, action: Space) -> Result<(), LinkError> {
             done.map_err(LinkError::Refused)?;
             println!(
                 "The Space goes on here under new keys. Pair every device again, and make a new \
-                 recovery code. Inputs that waited are paused."
+                 recovery code. Inputs that waited are paused, and everything is stopped: look \
+                 through `sei estop --status`, then release it."
             );
         }
     }

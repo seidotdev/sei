@@ -8,6 +8,7 @@ mod derived;
 mod diary;
 pub mod doctor;
 pub mod effects;
+mod frame;
 mod hooks;
 pub mod host;
 mod links;

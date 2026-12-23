@@ -77,13 +77,39 @@ pub fn granted() -> impl Iterator<Item = (String, String)> {
 /// out. Where there is no systemd user manager, only the second holds. macOS has neither.
 /// It becomes `program` under the same process ID.
 pub fn scoped(program: impl AsRef<OsStr>) -> Command {
+    scoped_in(None, program)
+}
+
+fn scoped_in(slice: Option<String>, program: impl AsRef<OsStr>) -> Command {
     #[cfg(target_os = "linux")]
     {
         static SCOPE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-        linux::command(SCOPE.get_or_init(linux::scope), program.as_ref())
+        let scope = SCOPE.get_or_init(linux::scope);
+        match (slice, scope.split_last()) {
+            (Some(slice), Some((end, scope))) => {
+                let slice = [format!("--slice={slice}"), end.clone()];
+                linux::command(&[scope, &slice].concat(), program.as_ref())
+            }
+            _ => linux::command(scope, program.as_ref()),
+        }
     }
     #[cfg(not(target_os = "linux"))]
-    Command::new(program)
+    {
+        let _ = slice;
+        Command::new(program)
+    }
+}
+
+/// Keep all that runs in `slice` together below these limits. It is an error when that does not
+/// hold here.
+pub fn limit(slice: &str, cpus: Option<u32>, memory: Option<u64>) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return linux::limit(slice, cpus, memory);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (slice, cpus, memory);
+        Err(io::Error::other("only Linux can limit what a Worker uses"))
+    }
 }
 
 /// What `program` is started through in `cwd`: as [`scoped`], and inside the sandbox when `cwd`
@@ -93,7 +119,7 @@ pub fn confined(program: impl AsRef<OsStr>, cwd: &Path) -> io::Result<Command> {
         None => scoped(program),
         Some(sandbox) => {
             let line = sandbox.prefix(program.as_ref(), &cwd.canonicalize()?)?;
-            let mut command = scoped(&line[0]);
+            let mut command = scoped_in(sandbox.limits()?.slice, &line[0]);
             command.args(&line[1..]);
             command
         }
@@ -181,6 +207,45 @@ mod linux {
         }
         scope.push("--".into());
         Some(scope)
+    }
+
+    pub fn limit(slice: &str, cpus: Option<u32>, memory: Option<u64>) -> std::io::Result<()> {
+        let no = |why: String| std::io::Error::other(format!("cannot limit this Worker: {why}"));
+        let user = std::fs::metadata("/proc/self")?.uid();
+        let run = |line: &[&str]| {
+            let out = std::process::Command::new(line[0])
+                .args(&line[1..])
+                .env("XDG_RUNTIME_DIR", format!("/run/user/{user}"))
+                .stdin(Stdio::null())
+                .output()?;
+            match out.status.success() {
+                true => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+                false => Err(no(String::from_utf8_lossy(&out.stderr).trim().into())),
+            }
+        };
+        let share = cpus.map_or("CPUQuota=".into(), |n| {
+            format!("CPUQuota={}%", u64::from(n) * 100)
+        });
+        let most = memory.map_or("infinity".into(), |bytes| bytes.to_string());
+        let most = format!("MemoryMax={most}");
+        let swap = memory.map_or("MemorySwapMax=infinity", |_| "MemorySwapMax=0");
+        let set = ["systemctl", "--user", "--runtime", "set-property", slice];
+        run(&[&set[..], &[&share, &most, swap]].concat())?;
+        // A user manager may take a limit that it has no say in.
+        let of = "d=/sys/fs/cgroup$(dirname \"$(sed -n 's/^0:://p' /proc/self/cgroup)\"); \
+                  for f in cpu memory; do cat \"$d/$f.max\" 2>/dev/null || echo max; done";
+        let slice = format!("--slice={slice}");
+        let look = ["systemd-run", "--user", "--scope", "--quiet", "--collect"];
+        let shell = ["--expand-environment=no", &slice, "--", "sh", "-c", of];
+        let held = run(&[&look[..], &shell].concat())?;
+        let held: Vec<bool> = held.lines().map(|line| !line.starts_with("max")).collect();
+        let asked = [("processors", cpus.is_some()), ("memory", memory.is_some())];
+        for (at, (what, asked)) in asked.into_iter().enumerate() {
+            if asked && held.get(at) != Some(&true) {
+                return Err(no(format!("systemd has no say over {what} here")));
+            }
+        }
+        Ok(())
     }
 
     pub fn works(scope: &[String]) -> bool {
@@ -528,6 +593,18 @@ mod tests {
         assert!(beside.status.success());
         let mine = std::fs::read_to_string("/proc/self/cgroup").unwrap();
         assert!(text(&beside).contains(".scope") && text(&beside) != mine);
+
+        // Together they may use no more than their slice, however much each one may.
+        let slice = format!("seitest{}.slice", std::process::id());
+        super::limit(&slice, Some(1), Some(128 << 20)).unwrap();
+        let of = |slice: &str| scoped_in(Some(slice.to_owned()), "sh");
+        let hog = "python3 -c 'x = bytearray(256 << 20)' && echo survived";
+        assert!(!text(&run(of(&slice), hog).await).contains("survived"));
+        assert!(text(&run(scoped("sh"), hog).await).contains("survived"));
+        assert!(text(&run(of(&slice), "cat /proc/self/cgroup").await).contains(&slice));
+        // What it was given before does not stay.
+        super::limit(&slice, None, None).unwrap();
+        assert!(text(&run(of(&slice), hog).await).contains("survived"));
     }
 
     #[tokio::test]

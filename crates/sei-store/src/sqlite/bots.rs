@@ -285,6 +285,25 @@ fn revoke(tx: &Transaction<'_>, bot: &str, project: &str, why: &str) -> Result<(
     Ok(())
 }
 
+/// The user turns down what came of `task`. If a Bot thought of it, nothing of the kind starts
+/// without the user again: neither what that Bot suggests in this project, nor what the check that
+/// this came from does. Before there is a result, it only is a change of mind.
+pub(super) fn turned_down(tx: &Transaction<'_>, task: &str) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE standing_grants AS g SET revoked_at={NOW},revoked_reason='rejected'
+             WHERE g.revoked_at IS NULL AND g.grant_kind='auto_dispatch'
+               AND EXISTS(SELECT 1 FROM work_items w WHERE w.id=?1 AND w.proposed_in IS NOT NULL
+                 AND w.owner_agent_id=g.bot_id AND w.project_id=g.project_id AND w.lifecycle='open'
+                 AND (SELECT r.outcome FROM runs r WHERE r.task_id=w.id ORDER BY r.rowid DESC LIMIT 1)='completed')
+               AND (g.scope='leaf_task' OR g.scope IN (SELECT d.work_item_id FROM coordination_duties d
+                 JOIN json_each(d.members_json) m ON m.value=?1 WHERE d.duty_kind='patrol'))"
+        ),
+        [task],
+    )?;
+    Ok(())
+}
+
 fn change(
     tx: &Transaction<'_>,
     by: &StoreCaller,

@@ -9,12 +9,13 @@ use sei_link::{
     notice::{Handoff, Keys, Kind, Receipt, Request, Signed, decode, encode},
 };
 use sei_store::{
-    DeviceStore, SessionStore,
+    DeviceStore, SessionStore, StopStore,
     sqlite::{StoreError, StorePool},
 };
 use sei_types::{
     error::{ErrorCode, SeiError},
     schema::RevocationReason,
+    store::{StopScope, StoreCaller},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -776,6 +777,9 @@ pub async fn recover(home: &Path, code: &str) -> Result<(), SeiError> {
         }
     }
     pool.take_over()?;
+    // What may go on by itself is for a person to say again, one by one.
+    let key = format!("recovered {}", jiff::Timestamp::now());
+    (pool.stop(&StoreCaller::Host, &key, StopScope::Space)).await?;
     forget(home, MOVES)?;
     // They are made anew with the next invitation.
     forget(home, identity::FILE)?;

@@ -48,6 +48,7 @@ pub fn reach(port: u16, files: PathBuf) -> io::Result<()> {
 /// In the Space, out of reach of every sandbox: the directories that `config.toml` lets all of
 /// them read. A file, because each process that starts something in one has to know them.
 const READ: &str = "sandbox-read.json";
+const LIMITS: &str = "sandbox-limits.json";
 
 /// What in a person's home is or holds a login, or is their own.
 const PRIVATE: [&str; 19] = [
@@ -105,9 +106,27 @@ pub fn readable(user: Option<&Path>, space: &Path, dir: &Path) -> io::Result<Pat
 
 /// Have all sandboxes of `space` read these from now on, and no others.
 pub fn share(space: &Path, dirs: &[PathBuf]) -> io::Result<()> {
-    let staged = space.join(format!("{READ}.{}", std::process::id()));
-    fs::write(&staged, json!(dirs).to_string())?;
-    fs::rename(staged, space.join(READ))
+    keep(space, READ, &json!(dirs))
+}
+
+/// What all sandboxes of a machine get of it together.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct Limits {
+    /// Such as those of a graphics card. A sandbox has no others.
+    pub devices: Vec<PathBuf>,
+    /// The systemd slice they run in, which holds the limits.
+    pub slice: Option<String>,
+}
+
+/// Have all sandboxes of `space` get this from now on.
+pub fn limit(space: &Path, limits: &Limits) -> io::Result<()> {
+    keep(space, LIMITS, &json!(limits))
+}
+
+fn keep(space: &Path, name: &str, what: &serde_json::Value) -> io::Result<()> {
+    let staged = space.join(format!("{name}.{}", std::process::id()));
+    fs::write(&staged, what.to_string())?;
+    fs::rename(staged, space.join(name))
 }
 
 static OWN: OnceLock<u16> = OnceLock::new();
@@ -191,6 +210,13 @@ impl Sandbox {
         };
         dirs.retain(|dir| dir.canonicalize().is_ok_and(|real| real == *dir));
         Ok(dirs)
+    }
+
+    pub(crate) fn limits(&self) -> io::Result<Limits> {
+        match fs::read(self.space().join(LIMITS)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Limits::default()),
+            limits => Ok(serde_json::from_slice(&limits?)?),
+        }
     }
 
     fn key(&self) -> String {
@@ -731,6 +757,9 @@ mod system {
         };
         let this = std::env::current_exe()?;
         let reach = REACH.get();
+        for device in sandbox.limits()?.devices {
+            bind("--dev-bind-try", &device);
+        }
         for path in &needs.read {
             bind("--ro-bind", path);
         }

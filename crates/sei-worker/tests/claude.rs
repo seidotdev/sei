@@ -187,7 +187,8 @@ async fn a_cancelled_turn_leaves_the_session_usable_and_a_refused_request_ends_i
     assert!(runtime.is_none());
     let said = sent(dir.path());
     assert_eq!(said.iter().filter(|s| *s == "start").count(), 1);
-    assert!(said.contains(&"answer:deny".into()), "{said:?}");
+    // Whether the "no" or the interrupt got there first.
+    assert!(!dir.path().join("work/ran.txt").exists(), "{said:?}");
 
     // Once somebody approved exactly that, it is done.
     let [asked] = &outcome.approvable[..] else {

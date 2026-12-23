@@ -19,7 +19,7 @@ You rarely start the daemon yourself. The first local command that needs it star
 | `sei daemon install-service` | Install `sei daemon` as an OS background service |
 | `sei worker invite [--name <name>] [--relay] [--json]` | Invite a machine to run Sessions for this Space: prints a link that works once, for 5 minutes. The machine gets no access to the Space's history, settings or credentials, and can use no other command on it. How it works is in [Multi-Machine Setup](../multi-machine/overview.md) |
 | `sei worker join <link>\|- [--state-dir <dir>]` | On that machine: accept the invitation. `-` reads the link from stdin. All its files go in `<dir>`, by default `worker` in Sei's directory |
-| `sei worker run [--state-dir <dir>] [--turns <n>]` | On that machine: run Sessions until it is stopped, at most `<n>` turns at once. Exits with an error once the Space has removed it |
+| `sei worker run [--state-dir <dir>] [--turns <n>] [--max-cpus <n>] [--max-ram <gib>] [--gpus <n,n>]` | On that machine: run Sessions until it is stopped, at most `<n>` turns at once. All of them together use no more processors and memory than you say, which needs a systemd user manager; without one it does not start. They see no graphics card except the NVIDIA cards you number. Exits with an error once the Space has removed it |
 | `sei worker bootstrap ssh://<user>@<host> [--name <name>] [--relay] [--binary <file> [--sha256 <sum>]]` | Do all three over SSH. Without `--binary` it copies this Sei, if both machines are of the same kind |
 | `sei worker list [--json]` | List the machines: whether each is connected, what it runs, what it has, and why it is not used, if so |
 | `sei worker drain <name>\|local [--undo]` | Give a machine no more turns, or some again. `local` is the Space's own machine |
@@ -73,7 +73,7 @@ Run these on the machine itself, with the Space stopped (`sei daemon stop`). Pai
 | `sei space import <file> [--records <dir>]` | Open the file. It is checked as a whole before anything in it can be seen. After a move it prints a text for the machine the Space came from; run it again to see that text again. A backup also needs `--records` |
 | `sei space complete <text>` | On the machine the Space left: end the move with the text from the other one |
 | `sei space recovery-code` | Print a new recovery code, once. Earlier ones end. Keep it away from this machine |
-| `sei space recover --old-host-is-off` | Go on under new keys, with the recovery code. Every device has to be paired again |
+| `sei space recover --old-host-is-off` | Go on under new keys, with the recovery code. Every device has to be paired again. Everything is [stopped](#emergency-stop) until you release it |
 | `sei agents --copied [--json]` | List the Sessions in copied history. `sei logs` and `sei diary read` read them by their full IDs |
 
 `export`, `import` and `recover` ask for the passphrase or code, or read it from the first line of stdin. A Space that left, and a copy, can still be read, and devices can still be revoked there. Everything else exits with `5`.
@@ -500,7 +500,7 @@ Most of what a Bot suggests waits for you as a draft. It starts at once only if 
 | `sei bot memory import <bot> <file> [--project <project-id>]` | Take over a Markdown file, such as an existing `MEMORY.md`: one note for each heading, paragraph and list item, with the file, its digest and the line. The file is not changed, and Sei does not read it again |
 | `sei bot memory tidy <bot>` | Have the Bot's model name the notes that are double, over or only needed for one topic, and act on that |
 | `sei bot proposals list\|approve\|withdraw <bot> [<task-id>]` | List what waits for you, start one, or turn it down. What you turned down once is never started by the Bot itself later |
-| `sei bot policy get <bot>`, `sei bot policy set <bot> --project <project-id> --allow-dispatch [--max-open <N>] [--days <N>]` | Show or set what a Bot may start without asking: single Tasks of one project, on the model it has now, while no more than `--max-open` of them are open, 1 at first, for 30 days unless you say otherwise. `--propose-first` ends it |
+| `sei bot policy get <bot>`, `sei bot policy set <bot> --project <project-id> --allow-dispatch [--max-open <N>] [--days <N>]` | Show or set what a Bot may start without asking: single Tasks of one project, on the model it has now, while no more than `--max-open` of them are open, 1 at first, for 30 days unless you say otherwise. `--propose-first` ends it, and so does cancelling a Task that the Bot suggested after its work was done |
 | `sei bot pause <bot>`, `sei bot resume <bot>` | Stop a Bot and the Tasks that run for it. Each is listed as stopped or unconfirmed, and the command exits `1` if one is unconfirmed. Nothing starts for it until you resume it. Its Tasks stay, and `sei tasks run` goes on with one |
 
 A Task that ends as it should wakes no model: it shows on the board and in `sei feed`. When you change or cancel a Task or a Goal, each Bot that leads it, waits for it or works towards it is told once that something changed. If a harness replaced a Bot's conversation by a summary, its next message comes with what is still open: approvals, running Tasks, actions whose result is unknown, and your last messages.
@@ -609,7 +609,7 @@ Tasks of one project that failed for the same reason are listed together and cou
 | `race` | A [race](#races) has a candidate to go on with, or none of them is good. It only needs you once all of them ended. After you picked one, it stays until the others have stopped | the number of a candidate, such as `1`; `1-stop` stops the others too; `cancel` |
 | `delivery` | What a Task left was not delivered to its branch, or nobody knows whether it was. As long as that is not known, nothing else is delivered there | `seen` |
 | `undelivered` | An answer in a channel did not arrive completely, or nobody knows whether it did | `seen` |
-| `storage` | The disk is full, storing takes long, no automatic backup can be made, or Sei stopped storing because it cannot tell whether its last write was kept. The card says what to do | none: it goes when that is over |
+| `storage` | The disk is full, or so nearly full that agents stand still, storing takes long, no automatic backup can be made, or Sei stopped storing because it cannot tell whether its last write was kept. The card says what to do | none: it goes when that is over |
 | `done` | A Task that you wanted to hear about was completed. It does not need you | `seen` |
 
 - **Contradicting Goals:** a Bot can report that Tasks of two Goals cannot both be done as asked, and it cannot decide that. Only the Tasks it names wait for your answer. Keeping one side cancels the named Tasks of the other.
@@ -661,7 +661,7 @@ guess = "claude:haiku"
 
 ## Channels
 
-A channel takes in messages that people write to your bot in Telegram or Slack, or [events](#events) from GitHub and other services. Sei never answers by itself, and starts nothing because of a message: each thread becomes one suggested Task, a `proposal` in `sei feed`, and what is written there before you decide is added to it. Only text is taken in.
+A channel takes in messages that people write to your bot in Telegram, Slack, Discord, Feishu or Lark, or [events](#events) from GitHub and other services. Sei never answers by itself, and starts nothing because of a message: each thread becomes one suggested Task, a `proposal` in `sei feed`, and what is written there before you decide is added to it. Only text is taken in.
 
 Name the bot in `config.toml` in the Space directory. `auth` works as for [other credentials](#credentials-that-sei-keeps):
 
@@ -678,9 +678,26 @@ kind = "slack"
 url = "https://slack.com/api"
 auth = "op://Work/slack-bot/token"         # the bot token, xoxb-…, with chat:write
 app = "op://Work/slack-app/token"          # the app-level token, xapp-…, with connections:write
+
+[[credentials]]
+name = "guild"
+kind = "discord"
+url = "https://discord.com/api/v10"
+auth = "op://Work/discord-bot/token"
+
+[[credentials]]
+name = "office"
+kind = "lark"
+url = "https://open.feishu.cn"             # for Lark: https://open.larksuite.com
+id = "cli_a1b2c3d4"                        # the App ID
+auth = "op://Work/feishu-app/secret"       # the App Secret
 ```
 
-A Slack app needs Socket Mode and the events `app_mention` and `message.im`. Both services are asked from here, so your machine needs no public address.
+- **Slack:** the app needs Socket Mode and the events `app_mention` and `message.im`.
+- **Discord:** invite the bot with the permissions View Channels and Send Messages. It needs no privileged intent. In a server it takes in only messages that name it. Sei gets what was written during a short break in the connection, but Discord keeps nothing for it while Sei is not running.
+- **Feishu and Lark:** the app needs a bot, the event `im.message.receive_v1` over a long connection, and the permissions to read messages to the bot and to send as the bot. In a group it takes in only messages that name it.
+
+Sei connects to all of them from here, so your machine needs no public address.
 
 | Command | Description |
 |---|---|

@@ -173,6 +173,8 @@ struct Shared {
     changed: Notify,
     /// Set when a successor takes over: turns are left to it.
     leaving: tokio::sync::watch::Sender<bool>,
+    /// Set while the disk is nearly full: then what works on this machine stands still.
+    brake: tokio::sync::watch::Sender<bool>,
     /// Set at the end: connections read no further request.
     closing: tokio::sync::watch::Sender<bool>,
     /// The file this daemon's endpoint is, and a new listener when that had to be put back.
@@ -646,6 +648,10 @@ pub async fn run(
         (ambient.get(name).and_then(|s| s.parse().ok())).map_or(usual, Duration::from_secs)
     };
     let window = secs("SEI_ORPHAN_SECS", sei_worker::link::WINDOW);
+    let floor = ambient.get("SEI_DISK_FLOOR_MB");
+    if let Some(mb) = floor.and_then(|mb| mb.parse::<u64>().ok()) {
+        store.set_floor(mb << 20);
+    }
     let hosts = Arc::<crate::remote::Hosts>::default();
     for (mut loaded, leases) in crate::worker::rejoin(&home, &hosts, window * 5).await {
         let of = loaded.runtime.session.session_id;
@@ -746,6 +752,7 @@ pub async fn run(
         }),
         changed: Notify::new(),
         leaving: Default::default(),
+        brake: Default::default(),
         closing: Default::default(),
         endpoint: Mutex::new(endpoint),
         relisten: Mutex::default(),
@@ -830,6 +837,7 @@ pub async fn run(
     let grace = tokio::time::sleep(FIRST_CLIENT);
     tokio::pin!(grace);
     let sweeping = tokio::spawn(sweep(shared.clone()));
+    let braking = tokio::spawn(brake(shared.clone()));
     let observing = tokio::spawn(observe::run(shared.clone()));
     let waking = tokio::spawn(tasks::wake(shared.clone(), left));
     let mut reachable = tokio::spawn(network::run(shared.clone()));
@@ -876,6 +884,7 @@ pub async fn run(
     // never do. A cancelled turn keeps what it streamed, stops its harness and settles before the
     // store closes. A turn left to the successor is only let go of, between two of its requests.
     sweeping.abort();
+    braking.abort();
     observing.abort();
     waking.abort();
     let settled = tokio::time::timeout(crate::worker::STOP_GRACE * 2, async {
@@ -1683,6 +1692,7 @@ async fn one_turn(
         shared.leaving.subscribe(),
         &shared.derived.zone,
     );
+    host.brake = Some(shared.brake.subscribe());
     host.daily = shared.daily;
     host.derived = Some(&shared.derived);
     host.desk = place
@@ -2194,6 +2204,59 @@ async fn archive(shared: &Shared) -> tokio::time::Instant {
         }
     }
     tokio::time::Instant::now()
+}
+
+/// How often the room on the disk is looked at.
+pub(crate) const BRAKE: Duration = Duration::from_secs(2);
+
+/// Have all that agents run stand still while the disk is nearly full: one command that writes
+/// without an end would otherwise take the room that Sei needs to store what happened.
+async fn brake(shared: Arc<Shared>) {
+    let mut low = false;
+    // Held as long as the work in them stands still, so that no turn begins there.
+    let mut left = Vec::new();
+    loop {
+        tokio::time::sleep(BRAKE).await;
+        let was = low;
+        low = matches!(shared.store.short_of_space(was), Ok(Some(_)));
+        shared
+            .brake
+            .send_if_modified(|on| std::mem::replace(on, low) != low);
+        if low {
+            for session in shared.slots.keys() {
+                if let Some(mut lease) = shared.slots.try_acquire(&session)
+                    && let Some(loaded) = lease.loaded()
+                    && loaded.hold.count() > 0
+                {
+                    loaded.runtime.pause(true).await;
+                    left.push((session, lease));
+                }
+            }
+        }
+        for (session, mut lease) in if low {
+            Vec::new()
+        } else {
+            std::mem::take(&mut left)
+        } {
+            // A stop that came meanwhile could not reach it.
+            match sei_store::StopStore::stopped(&shared.store, session).await {
+                Ok(false) => {
+                    if let Some(loaded) = lease.loaded() {
+                        loaded.runtime.pause(false).await;
+                    }
+                }
+                _ => {
+                    if let Some(loaded) = lease.loaded().take() {
+                        unload(&shared, loaded).await;
+                    }
+                }
+            }
+        }
+        if low != was {
+            let now = if low { "stands still" } else { "goes on" };
+            eprintln!("sei: what agents run here {now}, for the room that the disk has");
+        }
+    }
 }
 
 /// Release Sessions that have been idle for long enough, for as long as the daemon runs.

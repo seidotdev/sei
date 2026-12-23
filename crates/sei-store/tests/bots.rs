@@ -819,7 +819,8 @@ fn a_standing_permission_holds_for_one_project_and_one_model_until_either_change
         change(&format!("no{i}"), *task, WorkItemChange::Cancel);
     }
     assert_eq!(alone("again", s.a, " four "), None);
-    assert!(alone("new", s.a, "Six").is_some());
+    let six = alone("new", s.a, "Six").unwrap();
+    change("done six", six, WorkItemChange::Complete);
 
     let model = Choice {
         provider: "claude".into(),
@@ -831,7 +832,25 @@ fn a_standing_permission_holds_for_one_project_and_one_model_until_either_change
     s.change("withdraw", bot, BotChange::ProposeFirst { project_id: s.a })
         .unwrap();
     assert_eq!(ended(bot).as_deref(), Some("withdrawn"));
+    // Turning down what came of a Task ends it, also for what is suggested later. A change of mind
+    // before that says nothing about the Bot.
     allow("g3");
+    let (early, late) = (s.view(bot).proposals[0], alone("early", s.a, "Eight"));
+    let late = late.expect("it is allowed");
+    change("no early", early, WorkItemChange::Cancel);
+    assert_eq!(ended(bot), None);
+    let run = s.run(late, "late").unwrap();
+    change(
+        "no other",
+        s.add(&task(&s, "own one")),
+        WorkItemChange::Cancel,
+    );
+    s.ran(run, Outcome::Succeeded);
+    assert_eq!(ended(bot), None);
+    change("no late", late, WorkItemChange::Cancel);
+    assert_eq!(ended(bot).as_deref(), Some("rejected"));
+    assert_eq!(alone("after", s.a, "Nine"), None);
+    allow("g4");
     let ready = s.view(bot).proposals[0];
     s.approve(ready).unwrap();
     let unbind = BotChange::Projects {
@@ -4272,6 +4291,7 @@ fn machine(
     let facts = sei_types::store::HostFacts {
         harnesses: [("codex".to_owned(), "/usr/bin/codex".to_owned())].into(),
         turns,
+        free_bytes: 10 << 30,
         window_secs: 300,
         ..Default::default()
     };
@@ -4452,6 +4472,13 @@ fn a_machine_gets_only_what_can_leave_and_what_it_can_run() {
     assert_eq!(block_on(s.pool.host_up(a, &odd)).unwrap(), id);
     assert!(why(s.run_in(one, "bare", s.sandbox())).contains("no connected machine"));
     block_on(s.pool.host_up(a, &facts)).unwrap();
+    let room = |gib: u64| block_on(s.pool.host_room(id, gib << 30)).unwrap();
+    assert!(!room(9) && !room(4));
+    assert!(why(s.run_in(one, "small", s.sandbox())).contains("no connected machine"));
+    assert!(
+        !room(4) && room(5) && !room(5),
+        "said once, when it has room again"
+    );
     let run = s.run_in(one, "good", s.sandbox()).unwrap();
     assert_eq!(
         block_on(s.pool.elsewhere(run.session.physical_session_id)).unwrap(),
@@ -5764,9 +5791,11 @@ fn another_bot_leads_all_of_a_task_or_goal_and_no_permission_goes_along() {
     });
     let closed = s.add(&WorkItemDraft {
         parent_id: Some(work),
+        no_review: true,
         ..task(&s, "over")
     });
-    s.set("closed", closed, WorkItemChange::Cancel).unwrap();
+    s.runs(closed, "over", Outcome::Succeeded);
+    assert_eq!(view_of(&s, closed).lifecycle, "completed");
 
     assert!(why(plan(work, far)).contains("every project"));
     assert!(why(plan(work, session)).contains("no such Bot"));
@@ -5849,6 +5878,14 @@ fn another_bot_leads_all_of_a_task_or_goal_and_no_permission_goes_along() {
     );
     assert_eq!([work, part].map(leads), [(); 2].map(|()| two.to_string()));
     assert_eq!(starts(), None);
+    let sql = "SELECT count(*) FROM coordination_duties WHERE lead_agent_id=? AND wake_reason=?";
+    let why_woken = format!("a person changed the goal {goal}: which Bot leads it");
+    let told = |bot: AgentId| -> i64 {
+        (s.db()
+            .query_row(sql, [&bot.to_string(), &why_woken], |r| r.get(0)))
+        .unwrap()
+    };
+    assert_eq!((told(one), told(coordinator)), (1, 0));
     let back = plan(goal, coordinator).unwrap();
     lead("back", goal, coordinator, &back.seen).unwrap();
     assert_eq!(starts(), None, "that was over");
@@ -5870,12 +5907,16 @@ fn a_task_can_say_something_else_and_every_run_keeps_what_it_began_with() {
     });
     s.set("first", one, edit(says("the old way"))).unwrap();
     let run = s.run(one, "r1").unwrap();
+    let (task_id, allow) = (one, true);
+    s.change("read", bot, BotChange::ReadTask { task_id, allow })
+        .unwrap();
     // A run under way goes on as it began, and does not close a Task that asks for more now.
     let new = Wording {
         done_when: Some(String::new()),
         ..says("the new way")
     };
     s.set("again", one, edit(new.clone())).unwrap();
+    assert_eq!(s.view(bot).reads.len(), 1, "that is about its history");
     s.ran(run, Outcome::Succeeded);
     let now = view_of(&s, one);
     assert_eq!((now.lifecycle.as_str(), now.revision), ("open", 3));

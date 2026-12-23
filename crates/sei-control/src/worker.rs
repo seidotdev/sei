@@ -936,6 +936,15 @@ impl Runtime {
         self.running.as_ref().map(|r| r.tmp.as_path())
     }
 
+    /// Have what still works after a turn stand still, or go on.
+    pub(crate) async fn pause(&mut self, on: bool) {
+        if let Some(running) = &self.running
+            && matches!(running.process, Process::Here { .. })
+        {
+            running.process.suspend(on).await;
+        }
+    }
+
     /// Let the Worker go on with its work without this daemon.
     pub(crate) fn leave(mut self) {
         drop(self.running.take());
@@ -957,6 +966,7 @@ impl Runtime {
         };
         let turn = host.turn.clone();
         let mut leaving = host.leaving.clone();
+        let mut brake = host.brake.clone();
         let mut activity = activity;
         let ended = loop {
             let mut cancel = turn.cancel.subscribe();
@@ -976,9 +986,25 @@ impl Runtime {
                 process.kill().await;
                 std::future::pending::<()>().await;
             };
+            // Another machine looks after its own disk.
+            let mut brake = (brake.as_mut()).filter(|_| matches!(process, Process::Here { .. }));
+            let braked = async {
+                while let Some(brake) = &mut brake
+                    && brake.wait_for(|low| *low).await.is_ok()
+                {
+                    process.suspend(true).await;
+                    let _ = brake.wait_for(|low| !*low).await;
+                    // An emergency stop may hold it for longer.
+                    if !*turn.hold.borrow() {
+                        process.suspend(false).await;
+                    }
+                }
+                std::future::pending::<()>().await;
+            };
             let ended = tokio::select! {
                 ended = running.link.serve(activity.take(), host, given) => ended,
                 () = stuck => unreachable!(),
+                () = braked => unreachable!(),
             };
             (turn.frozen).store(false, std::sync::atomic::Ordering::Relaxed);
             let Process::There { remote, id, window } = &running.process else {
@@ -1086,6 +1112,8 @@ pub(crate) struct TurnHost<'a> {
     pub candidate: Option<sei_types::id::CheckpointId>,
     /// Set when the turn is to go on under the next daemon.
     leaving: watch::Receiver<bool>,
+    /// Set while the disk is nearly full: then what works on this machine stands still.
+    pub brake: Option<watch::Receiver<bool>>,
     /// The user's IANA zone, which decides where a day ends.
     zone: &'a str,
     /// What turns that no plan pays for may cost in a day.
@@ -1137,6 +1165,7 @@ impl<'a> TurnHost<'a> {
             there: None,
             candidate: None,
             leaving,
+            brake: None,
             zone,
             daily: None,
             bot: None,

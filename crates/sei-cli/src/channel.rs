@@ -1,4 +1,4 @@
-//! `sei channel`: messages from Telegram and Slack become suggested Tasks, Tasks run for what
+//! `sei channel`: messages from chat services become suggested Tasks, Tasks run for what
 //! happened on GitHub and elsewhere, and answers that you wrote or approved go back.
 use crate::{by_a_person, call, fail, line, new_key};
 use serde_json::{Value, json};
@@ -14,7 +14,8 @@ pub enum Channel {
     ///
     /// To change a channel, add it again.
     Add {
-        /// The name of the credential. Its kind is telegram, slack, github or webhook.
+        /// The name of the credential. Its kind is telegram, slack, discord, lark, github
+        /// or webhook.
         credential: String,
         /// The full ID of the project that Tasks made of messages belong to.
         #[arg(long)]

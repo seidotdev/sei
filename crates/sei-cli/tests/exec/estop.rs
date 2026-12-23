@@ -95,3 +95,36 @@ fn estop_commits_marker_before_ack_blocks_admission_holds_outbound_and_freezes_s
     assert_eq!(new("fake:edit").0, 0);
     drop(up);
 }
+
+#[test]
+fn what_agents_run_stands_still_while_the_disk_is_nearly_full() {
+    let (dir, _repo, project) = space();
+    let home = dir.path();
+    allow(home, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = home.join("turns.log");
+    let _up = resident(home, &log);
+    let (mut client, pids) = hanging_exec(home, &project, &log);
+    let still = || ["tool", "codex"].map(|name| stopped(pids[name].as_i64().unwrap()));
+    // The next daemon finds less room than it wants, and the one after that enough.
+    let next = |floor: &str| {
+        let mut next = command(home, "hang", &["daemon", "upgrade", "--wait", "0"]);
+        next.env("FAKE_TURNS_LOG", &log)
+            .env("SEI_DISK_FLOOR_MB", floor);
+        let out = next.output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    };
+    let storage = || text(&sei(home, "hang", &["daemon", "status"]).stdout);
+    next("999999999");
+    wait_for("the work to stand still", || still() == [true, true]);
+    assert!(storage().contains("stand still"), "{}", storage());
+    next("1");
+    wait_for("the work to go on", || still() == [false, false]);
+    assert!(!storage().contains("stand still"), "{}", storage());
+    // It can be stopped while it stands still, too.
+    next("999999999");
+    wait_for("the work to stand still again", || still() == [true, true]);
+    client.kill().unwrap();
+    client.wait().unwrap();
+    let tool = pids["tool"].as_i64().unwrap();
+    wait_for("the turn to end", || !alive(tool));
+}

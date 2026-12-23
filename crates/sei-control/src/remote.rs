@@ -29,6 +29,8 @@ use tokio::{
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum Ask {
+    /// How much is free where its copies go.
+    Room,
     /// What kind of machine it is, answered with `HostFacts`. `space` says where the Space can be
     /// reached from now on.
     Look {

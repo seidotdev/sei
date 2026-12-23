@@ -781,6 +781,7 @@ pub(super) fn change(
             WorkItemChange::Approve => approve(tx, &id)?,
             WorkItemChange::Complete => complete(tx, &id)?,
             WorkItemChange::Cancel => {
+                super::bots::turned_down(tx, &id)?;
                 cancel(tx, &id)?;
                 duties::changed(tx, &id, "it is cancelled")?;
             }

@@ -39,8 +39,13 @@ impl Machine {
     }
 
     fn start(&mut self) {
+        self.start_with(&[]);
+    }
+
+    fn start_with(&mut self, more: &[&str]) {
         let log = fs::File::create(self.dir.path().join("run.log")).unwrap();
-        let run = command(self.dir.path(), "hang", &["worker", "run", "--turns", "2"])
+        let args = ["worker", "run", "--turns", "2"];
+        let run = command(self.dir.path(), "hang", &[&args[..], more].concat())
             .stderr(log)
             .spawn();
         self.run = Some(run.unwrap());
@@ -499,7 +504,7 @@ fn a_machine_with_another_version_gets_no_work() {
         let look: Value = streams::hear(&mut stream).await.unwrap();
         assert_eq!(look["op"], "look");
         let facts = json!({ "version": "0.0.1", "os": "linux", "arch": "x86_64", "cpus": 1,
-            "ram_bytes": 1, "free_bytes": 1, "harnesses": { "codex": "/bin/true" }, "turns": 9,
+            "ram_bytes": 1, "free_bytes": 1u64 << 40, "harnesses": { "codex": "/bin/true" }, "turns": 9,
             "window_secs": 0, "refused": null });
         streams::say(&mut stream, &json!({ "ok": facts }))
             .await
@@ -643,4 +648,43 @@ fn a_machine_is_set_up_over_ssh_and_needs_no_ssh_afterwards() {
         .arg(bin.join("ssh"))
         .output();
     assert_eq!(text(&running.unwrap().stdout), "");
+}
+
+#[test]
+fn a_machine_gives_its_work_no_more_than_it_was_told_to() {
+    let (dir, project, _log, _service, _up) = ready();
+    let home = dir.path();
+    let mut build = Machine::joined(home, "build");
+    let refused = sei(build.dir.path(), "hang", &["worker", "run", "--gpus", "97"]);
+    let why = text(&refused.stderr);
+    assert!(
+        !refused.status.success() && why.contains("no /dev/nvidia97"),
+        "{why}"
+    );
+    build.start_with(&["--max-cpus", "1", "--max-ram", "2"]);
+    wait_for("it to connect", || worker(home, "build")["online"] == true);
+    let facts = worker(home, "build")["facts"].take();
+    assert_eq!(facts["cpus"], 1, "{facts}");
+    assert_eq!(facts["ram_bytes"], 2_u64 << 30, "{facts}");
+    let at = on(home, &project, "build");
+    let at = (at.0.clone(), build.copy(home, &at.1));
+    let over = std::sync::atomic::AtomicBool::new(false);
+    let seen = std::thread::scope(|scope| {
+        let seen = scope.spawn(|| {
+            let mut seen = false;
+            while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                let ps = Command::new("ps")
+                    .args(["-axo", "cgroup:200,args"])
+                    .output();
+                let ps = text(&ps.unwrap().stdout);
+                seen |= (ps.lines())
+                    .any(|line| line.contains("seiworker") && line.contains("sleep 2.917"));
+            }
+            seen
+        });
+        inside(home, &at, "codex", &json!([sh("sleep 2.917")]));
+        over.store(true, std::sync::atomic::Ordering::Relaxed);
+        seen.join().unwrap()
+    });
+    assert!(seen, "it ran outside of the slice with the limits");
 }
