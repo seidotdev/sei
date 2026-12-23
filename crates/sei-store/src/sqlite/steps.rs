@@ -589,6 +589,7 @@ impl StorePool {
                 let Some(first) = (first.into_iter())
                     .chain(duties::next(db)?)
                     .chain(super::schedule::next(db)?)
+                    .chain(super::flows::next(db)?)
                     .min() else {
                     return Ok(None);
                 };

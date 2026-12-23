@@ -4602,6 +4602,9 @@ mod mcp;
 #[path = "exec/offline.rs"]
 mod offline;
 
+#[path = "exec/plugins.rs"]
+mod plugins;
+
 #[path = "exec/proxy.rs"]
 mod proxy;
 

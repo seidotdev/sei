@@ -20,7 +20,9 @@ rmcp = { version = "3.9.0", default-features = false, features = ["server"] }
 qrcode = { version = "0.14", default-features = false }
 rustix = { version = "1", features = ["termios"] }
 sei-control = { path = "../sei-control" }
+sei-crypto = { path = "../sei-crypto" }
 sei-link = { path = "../sei-link" }
+sei-plugin = { path = "../sei-plugin" }
 sei-types = { path = "../sei-types" }
 sei-worker = { path = "../sei-worker" }
 serde_json.workspace = true

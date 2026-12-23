@@ -16,9 +16,11 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 jiff = "1.0.3"
 nix = { version = "0.31", features = ["dir", "feature", "fs", "net", "signal", "user"] }
 ring = "0.17"
+rutis = "0.25.2"
 rmcp = { version = "3.9.0", default-features = false, features = ["client", "transport-async-rw"] }
 sei-crypto = { path = "../sei-crypto" }
 sei-link = { path = "../sei-link" }
+sei-plugin = { path = "../sei-plugin" }
 sei-proxy = { path = "../sei-proxy" }
 sei-store = { path = "../sei-store" }
 sei-types = { path = "../sei-types" }

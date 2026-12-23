@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/sei-types", "crates/sei-crypto", "crates/sei-store", "crates/sei-client-core", "crates/sei-client", "crates/sei-link", "crates/sei-proxy", "crates/sei-relay", "crates/sei-worker", "crates/sei-control", "crates/sei-cli"]
+members = ["crates/sei-types", "crates/sei-plugin", "crates/sei-crypto", "crates/sei-store", "crates/sei-client-core", "crates/sei-client", "crates/sei-link", "crates/sei-proxy", "crates/sei-relay", "crates/sei-worker", "crates/sei-control", "crates/sei-cli"]
 exclude = ["vendor/transcript-ir"]
 resolver = "3"
 

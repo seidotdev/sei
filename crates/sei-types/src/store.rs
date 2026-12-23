@@ -3196,6 +3196,258 @@ pub trait ToolStore {
     ) -> StoreResult<Option<crate::id::ProjectId>>;
 }
 
+/// A plugin as one project has it, or would have it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plugin {
+    pub id: crate::id::PluginId,
+    pub project: crate::id::ProjectId,
+    #[serde(flatten)]
+    pub content: PluginContent,
+    pub generation: i64,
+    pub installed_at: String,
+}
+
+/// Exactly one version of a plugin, as its author made it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginContent {
+    pub package: String,
+    pub source: String,
+    /// The key that signed it.
+    pub publisher: Option<String>,
+    pub version: String,
+    pub digest: String,
+    pub manifest: serde_json::Value,
+    /// All that it gets, one in each line.
+    pub asks: std::collections::BTreeSet<String>,
+}
+
+impl PluginContent {
+    /// Whether the same author made both, and published them in the same place. Nobody knows that
+    /// of what is not signed.
+    pub fn continues(&self, other: &Self) -> bool {
+        self.publisher.is_some()
+            && (&self.package, &self.source, &self.publisher)
+                == (&other.package, &other.source, &other.publisher)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginDecision {
+    pub package: String,
+    pub version: String,
+    pub source: String,
+    pub publisher: Option<String>,
+    pub digest: String,
+    pub approved: bool,
+    pub asks: std::collections::BTreeSet<String>,
+    pub decided_at: String,
+}
+
+/// Which plugin a project gets something from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginBinding {
+    pub project: crate::id::ProjectId,
+    pub capability: String,
+    pub version: u32,
+    pub plugin: crate::id::PluginId,
+    pub bound_at: String,
+    /// Why it cannot be used now.
+    pub broken: Option<String>,
+}
+
+/// One time that somebody asked for something of a plugin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginCall {
+    pub project: crate::id::ProjectId,
+    /// The call that led to this one.
+    pub parent: Option<i64>,
+    /// None if there is none to ask.
+    pub plugin: Option<(crate::id::PluginId, i64)>,
+    pub capability: String,
+    pub version: u32,
+    pub session: Option<AgentId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginCallView {
+    pub id: i64,
+    #[serde(flatten)]
+    pub call: PluginCall,
+    pub began_at: String,
+    pub ended_at: Option<String>,
+    pub outcome: Option<PluginOutcome>,
+    pub why: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginOutcome {
+    Done,
+    Failed,
+    /// Nothing was started.
+    Refused,
+    Cancelled,
+    /// Nobody saw how it ended.
+    Unknown,
+}
+
+#[allow(async_fn_in_trait)]
+pub trait PluginStore {
+    /// Those that `project` has now, or all.
+    async fn plugins(&self, project: Option<crate::id::ProjectId>) -> StoreResult<Vec<Plugin>>;
+    /// Every decision about plugins in `project`, the oldest first.
+    async fn plugin_decisions(
+        &self,
+        project: crate::id::ProjectId,
+    ) -> StoreResult<Vec<PluginDecision>>;
+    /// The user approves exactly this for `project`, and it takes the place of what is there with
+    /// the same name.
+    async fn install_plugin(
+        &self,
+        project: crate::id::ProjectId,
+        content: &PluginContent,
+    ) -> StoreResult<Plugin>;
+    /// The user refuses exactly this. What is there stays.
+    async fn refuse_plugin(
+        &self,
+        project: crate::id::ProjectId,
+        content: &PluginContent,
+    ) -> StoreResult<()>;
+    async fn remove_plugin(&self, plugin: crate::id::PluginId) -> StoreResult<()>;
+    /// The user has the project get this from `plugin`. `instead` allows it to take the place of
+    /// another one.
+    async fn bind_plugin(
+        &self,
+        plugin: crate::id::PluginId,
+        capability: &str,
+        version: u32,
+        instead: bool,
+    ) -> StoreResult<()>;
+    async fn unbind_plugin(
+        &self,
+        project: crate::id::ProjectId,
+        capability: &str,
+        version: u32,
+    ) -> StoreResult<()>;
+    async fn plugin_bindings(
+        &self,
+        project: Option<crate::id::ProjectId>,
+    ) -> StoreResult<Vec<PluginBinding>>;
+    /// Write down that this is about to be done, if the plugin still is what `call` says. Returns
+    /// its number.
+    async fn begin_plugin_call(&self, call: &PluginCall) -> StoreResult<i64>;
+    /// Write down that this was refused.
+    async fn refuse_plugin_call(&self, call: &PluginCall, why: &str) -> StoreResult<()>;
+    async fn end_plugin_call(
+        &self,
+        id: i64,
+        outcome: PluginOutcome,
+        why: Option<&str>,
+    ) -> StoreResult<()>;
+    /// Those whose daemon is gone: nobody saw how they ended.
+    async fn lose_plugin_calls(&self) -> StoreResult<()>;
+    /// The last of them, the newest first.
+    async fn plugin_calls(
+        &self,
+        project: crate::id::ProjectId,
+        most: u32,
+    ) -> StoreResult<Vec<PluginCallView>>;
+}
+
+/// Which events of a channel a plugin may carry work on for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rule {
+    pub plugin: crate::id::PluginId,
+    pub workflow: String,
+    pub version: u32,
+    pub channel: crate::id::ConnectorId,
+    /// Kinds of events that begin a new piece of work, and what each has to say at some places.
+    pub kinds: Vec<String>,
+    pub says: std::collections::BTreeMap<String, String>,
+    /// Its Tasks start without anybody looking at them first.
+    pub starts: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleView {
+    pub id: crate::id::RuleId,
+    #[serde(flatten)]
+    pub rule: Rule,
+    pub created_at: String,
+}
+
+/// One piece of work that a plugin carries on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowView {
+    pub id: crate::id::FlowId,
+    pub rule: crate::id::RuleId,
+    pub workflow: String,
+    /// The event that began it.
+    pub began_by: String,
+    /// `ready`: a step is due. `waiting`: for an event. `task`: for its Task. `paused`: for the
+    /// user. `done`, or `ended` by the user.
+    pub phase: String,
+    /// What it waits for.
+    pub waits_for: Option<Value>,
+    pub due_at: Option<String>,
+    pub task_id: Option<crate::id::WorkItemId>,
+    pub note: Option<String>,
+    pub updated_at: String,
+}
+
+/// A step that is due.
+#[derive(Clone, Debug)]
+pub struct DueFlow {
+    pub id: crate::id::FlowId,
+    pub revision: i64,
+    pub project: crate::id::ProjectId,
+    pub plugin: crate::id::PluginId,
+    pub workflow: String,
+    pub version: u32,
+    pub asked: Value,
+    /// Where its Task is at work, if it has one.
+    pub session: Option<AgentId>,
+}
+
+/// What came of a step.
+#[derive(Clone, Debug)]
+pub enum Stepped {
+    /// The plugin of this version said this.
+    Next(i64, Box<sei_plugin::workflow::Next>),
+    /// What it said cannot be done, and it is told so.
+    Refused(String),
+    /// It said nothing that counts, and is asked the same again later.
+    Failed(String),
+}
+
+#[allow(async_fn_in_trait)]
+pub trait FlowStore {
+    /// The user has a plugin carry on work after these events.
+    async fn add_rule(&self, rule: &Rule) -> StoreResult<RuleView>;
+    /// Nothing new begins, and what goes on ends where it is. Its Tasks stay.
+    async fn end_rule(&self, rule: crate::id::RuleId) -> StoreResult<()>;
+    async fn rules(&self, project: crate::id::ProjectId) -> StoreResult<Vec<RuleView>>;
+    /// The last of them, the newest first.
+    async fn flows(&self, project: crate::id::ProjectId, most: u32) -> StoreResult<Vec<FlowView>>;
+    /// The steps that are due now. Each stays due until something came of it.
+    async fn due_flows(&self, most: u32) -> StoreResult<Vec<DueFlow>>;
+    /// Says whether it counted: the same step counts once, and only while the plugin and the flow
+    /// are what they were.
+    async fn step_flow(
+        &self,
+        flow: crate::id::FlowId,
+        revision: i64,
+        came: &Stepped,
+    ) -> StoreResult<bool>;
+    /// The user has a paused one go on, or ends it.
+    async fn resolve_flow(
+        &self,
+        flow: crate::id::FlowId,
+        seen: &str,
+        go_on: bool,
+    ) -> StoreResult<()>;
+}
+
 /// Chat services: what came from there, and what goes there.
 #[allow(async_fn_in_trait)]
 pub trait ChannelStore {

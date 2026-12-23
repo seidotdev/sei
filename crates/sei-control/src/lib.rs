@@ -12,6 +12,7 @@ mod hooks;
 pub mod host;
 mod links;
 pub(crate) mod live;
+pub mod plugin;
 pub mod project;
 mod provider;
 mod remote;

@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+sei-plugin = { path = "../sei-plugin" }
 blocking = "1.6"
 sha2.workspace = true
 fs2 = "0.4.3"

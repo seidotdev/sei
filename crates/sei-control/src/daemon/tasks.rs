@@ -713,6 +713,7 @@ async fn due(shared: &Arc<Shared>, left: Vec<DueStep>) -> Result<Option<Duration
     checks::look(shared).await?;
     race::look(shared).await?;
     review::look(shared).await?;
+    flows::look(shared).await?;
     attention::guess(shared).await?;
     memory::look(shared).await?;
     let next = shared.store.next_wake().await?;

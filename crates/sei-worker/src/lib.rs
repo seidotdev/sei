@@ -11,6 +11,7 @@ pub mod lent;
 pub mod link;
 pub mod loss;
 pub mod native;
+pub mod plugin;
 pub mod policy;
 pub mod process;
 pub mod proxy;

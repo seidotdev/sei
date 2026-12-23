@@ -18,7 +18,7 @@ use std::{
 
 /// Written last, so a directory with it is complete, and never readable from inside.
 const OUTSIDE: &str = "outside";
-const PROGRAMS: [&str; 6] = [
+pub(crate) const PROGRAMS: [&str; 6] = [
     "/opt/homebrew/bin",
     "/usr/local/bin",
     "/usr/bin",
@@ -239,10 +239,27 @@ impl Sandbox {
         }
         let real = Path::new(program).canonicalize()?;
         needs.program = real.clone().into_os_string();
-        self.with(&real, &mut needs);
+        Self::program(&self.dir, &real, &mut needs)?;
+        Ok(needs)
+    }
+
+    /// What has to be readable for the program at `real` to run, besides what every sandbox can
+    /// read, and where else to look for programs.
+    pub(crate) fn needed(space: &Path, real: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        let mut needs = Needs {
+            program: real.as_os_str().to_owned(),
+            read: Vec::new(),
+            path: Vec::new(),
+        };
+        Self::program(space, real, &mut needs)?;
+        Ok((needs.read, needs.path))
+    }
+
+    fn program(own: &Path, real: &Path, needs: &mut Needs) -> io::Result<()> {
+        Self::with(own, real, needs);
         // A script needs what it is written for.
         let mut first = Vec::new();
-        let start = fs::File::open(&real)?.take(512);
+        let start = fs::File::open(real)?.take(512);
         io::BufReader::new(start).read_until(b'\n', &mut first)?;
         let first = String::from_utf8_lossy(&first).into_owned();
         let mut words = (first.strip_prefix("#!").unwrap_or_default()).split_whitespace();
@@ -261,20 +278,20 @@ impl Sandbox {
             }));
         }
         if let Some(runs) = runs.and_then(|runs| runs.canonicalize().ok()) {
-            self.with(&runs, &mut needs);
+            Self::with(own, &runs, needs);
         }
-        Ok(needs)
+        Ok(())
     }
 
     /// Have a program outside the system's directories readable, with what was installed with it.
-    fn with(&self, program: &Path, needs: &mut Needs) {
+    fn with(own: &Path, program: &Path, needs: &mut Needs) {
         if system::given(program) {
             return;
         }
         let owner = std::env::home_dir().and_then(|home| home.canonicalize().ok());
         // Never a directory that also holds the user's files or this Space.
-        let own = |dir: &&Path| {
-            !self.dir.starts_with(dir) && !owner.as_ref().is_some_and(|home| home.starts_with(dir))
+        let apart = |dir: &&Path| {
+            !own.starts_with(dir) && !owner.as_ref().is_some_and(|home| home.starts_with(dir))
         };
         let packages = program
             .ancestors()
@@ -285,7 +302,7 @@ impl Sandbox {
             .or_else(|| parent.filter(|dir| dir.ends_with("bin"))?.parent());
         needs
             .read
-            .push(installed.filter(own).unwrap_or(program).to_owned());
+            .push(installed.filter(apart).unwrap_or(program).to_owned());
     }
 
     /// Try whether this machine really keeps what runs here inside.
@@ -382,6 +399,9 @@ impl Sandbox {
         gone(fs::remove_dir_all(&self.dir))
     }
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) use system::PROFILE;
 
 struct Needs {
     program: OsString,

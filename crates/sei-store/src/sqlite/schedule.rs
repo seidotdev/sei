@@ -66,8 +66,11 @@ fn stamp(at: Timestamp) -> String {
     at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
+/// As precise as what is kept, or a time would seem to come again right after itself.
 fn time(text: &str) -> Result<Timestamp> {
-    text.parse().map_err(|_| StoreError::Reconcile)
+    (text.parse::<Timestamp>())
+        .and_then(|at| Timestamp::from_millisecond(at.as_millisecond()))
+        .map_err(|_| StoreError::Reconcile)
 }
 
 const NO_ZONE: StoreError =
@@ -455,27 +458,26 @@ pub(super) fn went(tx: &Transaction<'_>, task: &str, at: &str) -> Result<Option<
     Ok(missed)
 }
 
-fn wanted(
+/// What an event says at a path in it, such as `check_run.head_sha`.
+pub(super) fn at<'a>(body: &'a Value, path: &str) -> &'a Value {
+    (path.split('.')).fold(body, |at, name| match name.parse::<usize>() {
+        Ok(n) if at.is_array() => &at[n],
+        _ => &at[name],
+    })
+}
+
+pub(super) fn wanted(
     kinds: &[String],
     matches: &std::collections::BTreeMap<String, String>,
-    new: &ChannelEvent,
+    (of, body): (&str, &Value),
 ) -> bool {
     let kind = |k: &String| {
-        (new.kind.strip_prefix(k.as_str()))
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        (of.strip_prefix(k.as_str())).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
     };
-    let says = |(path, value): (&String, &String)| {
-        let found = path
-            .split('.')
-            .fold(&new.body, |at, name| match name.parse::<usize>() {
-                Ok(n) if at.is_array() => &at[n],
-                _ => &at[name],
-            });
-        match found {
-            Value::String(text) => text == value,
-            Value::Null => false,
-            other => *value == serde_json::to_string(other).unwrap_or_default(),
-        }
+    let says = |(path, value): (&String, &String)| match at(body, path) {
+        Value::String(text) => text == value,
+        Value::Null => false,
+        other => *value == serde_json::to_string(other).unwrap_or_default(),
     };
     (kinds.is_empty() || kinds.iter().any(kind)) && matches.iter().all(says)
 }
@@ -497,7 +499,7 @@ pub(super) fn waiting(
     for (task, kept) in rows {
         let kept: Kept = serde_json::from_str(&kept)?;
         if let Timing::Event { kinds, matches, .. } = &kept.schedule.when
-            && wanted(kinds, matches, new)
+            && wanted(kinds, matches, (&new.kind, &new.body))
         {
             all.push(task);
         }

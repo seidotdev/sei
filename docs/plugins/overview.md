@@ -1,13 +1,14 @@
-# Extensions (MCP, Skills & ACP)
+# Extensions (MCP, Skills, ACP & Plugins)
 
-Extend Sei using open standards — **MCP servers**, **`SKILL.md` skills**, **CLI/webhooks**, and **`sei acp`** — without installing an embedded plugin runtime or shipping custom client JavaScript.
+Extend Sei using open standards — **MCP servers**, **`SKILL.md` skills**, **CLI/webhooks**, and **`sei acp`** — or with **plugins** that run alone in a sandbox. None of them puts code into Sei itself or into its apps.
 
 ## Standard Extension Paths
 
 1. **MCP Servers** — [Connect external tools](../cli/commands.md#tools-that-your-agents-share) over standard stdio or HTTP MCP. Sei pins approved tool definitions by cryptographic hash, and agents never get the server's login.
 2. **Skills (`~/.agents/skills` & Repository Skills)** — Share reusable workflows with `SKILL.md` files across every coding CLI you run in Sei. Personal skills in `~/.agents/skills` load by default; repository-bundled skills stay disabled until you review and approve them.
 3. **Editor & Tool Integration (`sei acp` & `sei --json`)** — Drive Sei from compatible editors over the Agent Client Protocol (`sei acp`, which can lend a Bot its MCP servers for one message at a time) let other programs suggest Tasks over MCP (`sei mcp serve`), or script workflows cleanly via `sei --json` and webhooks.
-4. **Native Deck Cards** — Sei renders built-in native cards (`Gate`, `Form`, `Plan`, `Diff`, `Decision`, `Return Brief`, and `Race Compare`) across macOS, Windows, Linux, iOS, and Android with zero client-side script execution.
+4. **Plugins** — [Install a package](../cli/commands.md#plugins) that offers your agents something new or looks after work between events, or [write one](./write.md) in any language. It gets nothing that you did not approve.
+5. **Native Deck Cards** — Sei renders built-in native cards (`Gate`, `Form`, `Plan`, `Diff`, `Decision`, `Return Brief`, and `Race Compare`) across macOS, Windows, Linux, iOS, and Android with zero client-side script execution.
 
 ## Security Model
 

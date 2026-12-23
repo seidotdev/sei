@@ -1,0 +1,843 @@
+//! Plugins: what each would get, which of them the user approved for which project, and each use
+//! of one. A plugin never meets another one, nor this daemon: all that it asks for comes here,
+//! and is held against what the user approved and against what whoever began it may do.
+use super::*;
+use crate::plugin::{self, Package};
+use rutis::host::{CtxHost, DisposeWaitError, FiberView};
+use sei_plugin::{
+    Effect, Manifest, schema,
+    wire::{Call, FromPlugin, LINE, ToPlugin},
+};
+use sei_store::{PluginStore, ProjectStore, StopStore};
+use sei_types::{
+    id::{PluginId, ProjectId},
+    store::{Plugin, PluginCall, PluginContent, PluginOutcome, StopScope},
+};
+use sei_worker::{
+    plugin::{Room, start},
+    process::Guard,
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    future::Future,
+    path::PathBuf,
+    pin::Pin,
+    sync::OnceLock,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    sync::{oneshot, watch},
+    time::{Instant, timeout},
+};
+
+/// How long one call may take, with all that it asks of others.
+const CALL: Duration = Duration::from_secs(300);
+/// How long a program has to leave by itself once it answered, and to be gone when it is ended.
+const LEAVE: Duration = Duration::from_millis(500);
+const GONE: Duration = Duration::from_secs(5);
+/// How long one stays ready that nobody uses. Its files are checked again after that.
+const IDLE: Duration = Duration::from_secs(600);
+/// How many plugins may wait for one another.
+const DEEPEST: usize = 8;
+
+fn invalid(why: &str) -> SeiError {
+    error(ErrorCode::InvalidParams, why)
+}
+
+/// The package that is asked about, the project it is for, and what that has of the same name.
+async fn looked(
+    shared: &Shared,
+    params: &Value,
+) -> Result<
+    (
+        PathBuf,
+        sei_types::id::ProjectId,
+        PluginContent,
+        Vec<String>,
+        Option<Plugin>,
+    ),
+    SeiError,
+> {
+    let path = PathBuf::from(params["path"].as_str().unwrap_or_default());
+    if !path.is_absolute() {
+        return Err(invalid("give the whole path of the package"));
+    }
+    let project = project_of(params)?;
+    let from = path.clone();
+    let package = blocking(move || plugin::open(&from)).await?;
+    let unknown = package.manifest.unknown.keys().cloned().collect();
+    let content = content(package);
+    let there = (shared.store.plugins(Some(project)).await?.into_iter())
+        .find(|there| there.content.package == content.package);
+    Ok((path, project, content, unknown, there))
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, SeiError> {
+    let done = tokio::task::spawn_blocking(f).await;
+    let done = done.map_err(|e| error(ErrorCode::Internal, &e.to_string()))?;
+    done.map_err(|e| invalid(&e.to_string()))
+}
+
+fn content(package: Package) -> PluginContent {
+    PluginContent {
+        asks: package.manifest.asks(),
+        package: package.manifest.id.clone(),
+        source: package.manifest.source.clone(),
+        version: package.manifest.version.clone(),
+        publisher: package.publisher,
+        digest: package.digest,
+        manifest: json!(package.manifest),
+    }
+}
+
+/// What a package is and would get, next to what the project has now.
+pub(super) async fn look(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let (_, _, new, unknown, there) = looked(shared, params).await?;
+    let system = sei_plugin::manifest::system();
+    let here = ["any", &system]
+        .iter()
+        .any(|one| new.manifest["run"].get(one).is_some());
+    let continues = there
+        .as_ref()
+        .is_some_and(|there| new.continues(&there.content));
+    let had = (there.as_ref().filter(|_| continues)).map(|there| there.content.asks.clone());
+    let had = had.unwrap_or_default();
+    Ok(json!({
+        "plugin": new,
+        "unknown": unknown,
+        "here": here,
+        "adds": new.asks.difference(&had).collect::<Vec<_>>(),
+        "drops": had.difference(&new.asks).collect::<Vec<_>>(),
+        "installed": there.map(|there| json!({
+            "version": there.content.version, "digest": there.content.digest,
+            "source": there.content.source, "publisher": there.content.publisher,
+            "continues": continues })),
+    }))
+}
+
+/// The user approves or refuses exactly what was looked at.
+pub(super) async fn decide(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let (path, project, new, _, _) = looked(shared, params).await?;
+    if params["digest"].as_str() != Some(&new.digest) {
+        return Err(error(
+            ErrorCode::Conflict,
+            "this is not the package that you looked at; look at it again",
+        ));
+    }
+    if params["approve"] != true {
+        shared.store.refuse_plugin(project, &new).await?;
+        return Ok(json!({ "refused": new.digest }));
+    }
+    let _one = shared.plugins.changing.lock().await;
+    let (space, digest) = (shared.path.clone(), new.digest.clone());
+    blocking(move || plugin::unpack(&path, &digest, &space)).await?;
+    let done = (shared.store).install_plugin(project, &new).await;
+    tidy(shared).await?;
+    Ok(json!(done?))
+}
+
+/// Delete what no project has any more.
+async fn tidy(shared: &Shared) -> Result<(), SeiError> {
+    let all = shared.store.plugins(None).await?;
+    let used: Vec<_> = all.into_iter().map(|one| one.content.digest).collect();
+    let space = shared.path.clone();
+    blocking(move || {
+        plugin::tidy(&space, &used);
+        Ok(())
+    })
+    .await
+}
+
+pub(super) async fn list(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let project = match &params["project_id"] {
+        Value::Null => None,
+        id => Some(
+            (id.as_str().and_then(|id| id.parse().ok()))
+                .ok_or_else(|| invalid("a full project ID is required"))?,
+        ),
+    };
+    let mut plugins = Vec::new();
+    for one in shared.store.plugins(project).await? {
+        let (space, digest) = (shared.path.clone(), one.content.digest.clone());
+        let intact = blocking(move || plugin::intact(&space, &digest).map(drop)).await;
+        let mut one = json!(one);
+        one["broken"] = json!(intact.err().map(|e| e.message));
+        plugins.push(one);
+    }
+    let decisions = match project {
+        Some(project) => shared.store.plugin_decisions(project).await?,
+        None => Vec::new(),
+    };
+    let bindings = shared.store.plugin_bindings(project).await?;
+    Ok(json!({ "plugins": plugins, "bindings": bindings, "decisions": decisions }))
+}
+
+pub(super) async fn remove(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let plugin = plugin_of(params)?;
+    let _one = shared.plugins.changing.lock().await;
+    shared.store.remove_plugin(plugin).await?;
+    // From here on it can begin nothing. What it does now ends with it.
+    let mut up = shared.plugins.up.lock().await;
+    let ended = match up.get(&plugin) {
+        Some(one) => end(&one.fiber).await,
+        None => Ok(()),
+    };
+    if ended.is_ok() {
+        up.remove(&plugin);
+    }
+    drop(up);
+    tidy(shared).await?;
+    Ok(json!({ "not_seen_gone": ended.err() }))
+}
+
+#[derive(Default)]
+pub(super) struct Plugins {
+    /// Files and what the store says of them change together.
+    changing: tokio::sync::Mutex<()>,
+    /// What each installed plugin is as long as it is in use.
+    root: OnceLock<rutis::Ctx>,
+    up: tokio::sync::Mutex<HashMap<PluginId, Up>>,
+}
+
+/// One approved version of a plugin, found intact. Its calls end before it does.
+struct Up {
+    generation: i64,
+    ready: Ready,
+    fiber: FiberView,
+    used: Instant,
+}
+
+#[derive(Clone)]
+struct Ready {
+    ctx: rutis::Ctx,
+    /// How many of its programs were not seen gone.
+    busy: Arc<watch::Sender<usize>>,
+}
+
+struct Instance {
+    space: PathBuf,
+    digest: String,
+    ready: Mutex<Option<oneshot::Sender<Ready>>>,
+}
+
+impl rutis::Plugin for Instance {
+    type Deps = ();
+
+    async fn apply(&self, ctx: &rutis::Ctx, (): ()) -> rutis::Result {
+        let (space, digest) = (self.space.clone(), self.digest.clone());
+        let intact = tokio::task::spawn_blocking(move || plugin::intact(&space, &digest));
+        intact.await??;
+        let busy = Arc::new(watch::channel(0).0);
+        let ready = Ready {
+            ctx: ctx.clone(),
+            busy: busy.clone(),
+        };
+        ctx.effect(|| async move {
+            let _ = busy.subscribe().wait_for(|n| *n == 0).await;
+            Ok(())
+        })?;
+        if let Some(told) = self.ready.lock().unwrap().take() {
+            let _ = told.send(ready);
+        }
+        Ok(())
+    }
+}
+
+/// A program that was started, until it was seen gone.
+struct Busy(Arc<watch::Sender<usize>>);
+
+impl Busy {
+    fn new(busy: &Arc<watch::Sender<usize>>) -> Self {
+        busy.send_modify(|n| *n += 1);
+        Self(busy.clone())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+async fn end(fiber: &FiberView) -> Result<(), String> {
+    match fiber.dispose_with_timeout(GONE + LEAVE).await {
+        Err(DisposeWaitError::TimedOut { .. }) => Err(
+            "a program of this plugin was told to end and was not seen gone, so nothing of the \
+             plugin starts until it is"
+                .into(),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Make the plugin ready as it is approved now.
+async fn ready(shared: &Shared, plugin: &Plugin) -> Result<Ready, String> {
+    let mut up = shared.plugins.up.lock().await;
+    if let Some(there) = up.get_mut(&plugin.id) {
+        if there.generation == plugin.generation {
+            there.used = Instant::now();
+            return Ok(there.ready.clone());
+        }
+        end(&there.fiber).await?;
+        up.remove(&plugin.id);
+    }
+    let root = shared
+        .plugins
+        .root
+        .get_or_init(|| rutis::Ctx::root_with(tokio::runtime::Handle::current()));
+    let (told, ready) = oneshot::channel();
+    let fiber = root.plugin(Instance {
+        space: shared.path.clone(),
+        digest: plugin.content.digest.clone(),
+        ready: Mutex::new(Some(told)),
+    });
+    if let Err(e) = (&fiber).await {
+        let _ = end(&fiber).await;
+        return Err(format!("it cannot be used: {e}; install it again"));
+    }
+    let ready = ready.await.map_err(|_| "it did not get ready".to_owned())?;
+    let one = Up {
+        generation: plugin.generation,
+        ready: ready.clone(),
+        fiber,
+        used: Instant::now(),
+    };
+    up.insert(plugin.id, one);
+    Ok(ready)
+}
+
+/// End those that nobody used for a while.
+pub(super) async fn rest(shared: &Shared) {
+    let mut up = shared.plugins.up.lock().await;
+    let still = |one: &Up| *one.ready.busy.borrow() == 0 && one.used.elapsed() > IDLE;
+    for (_, one) in up.extract_if(|_, one| still(one)) {
+        let _ = end(&one.fiber).await;
+    }
+}
+
+/// End all of them with what they do. One that was not seen gone stays known, so it does not start
+/// again beside itself.
+pub(super) async fn stop_all(shared: &Shared) {
+    let mut up = shared.plugins.up.lock().await;
+    let mut ends = tokio::task::JoinSet::new();
+    for (id, one) in up.iter() {
+        let (id, fiber) = (*id, one.fiber.clone());
+        ends.spawn(async move { (id, end(&fiber).await) });
+    }
+    while let Some(ended) = ends.join_next().await {
+        match ended {
+            Ok((id, Ok(()))) => drop(up.remove(&id)),
+            Ok((id, Err(why))) => eprintln!("sei: {id}: {why}"),
+            Err(e) => eprintln!("sei: {e}"),
+        }
+    }
+}
+
+/// What somebody wants of a plugin, and who.
+#[derive(Clone)]
+struct Asked {
+    project: ProjectId,
+    /// Whose agent began it. The user did if there is none.
+    session: Option<AgentId>,
+    /// The most that whoever asks may have done.
+    may: Effect,
+    /// The plugins that wait for this, the first one first.
+    chain: Vec<PluginId>,
+    parent: Option<i64>,
+    capability: String,
+    version: u32,
+    input: Value,
+    /// This plugin, whatever the project gets it from.
+    only: Option<PluginId>,
+}
+
+impl Asked {
+    fn noted(&self, plugin: Option<&Plugin>) -> PluginCall {
+        PluginCall {
+            project: self.project,
+            parent: self.parent,
+            plugin: plugin.map(|plugin| (plugin.id, plugin.generation)),
+            capability: self.capability.clone(),
+            version: self.version,
+            session: self.session,
+        }
+    }
+}
+
+/// Ask, and end everything that comes of it when nobody waits for the answer any more.
+async fn ask(shared: &Arc<Shared>, asked: Asked) -> Result<Value, String> {
+    let (waits, left) = oneshot::channel::<()>();
+    let shared = shared.clone();
+    // Apart, so that how it ended is written down whoever leaves.
+    let work = tokio::spawn(async move { one(&shared, asked, left).await });
+    let done = work.await.map_err(|e| e.to_string());
+    drop(waits);
+    done?
+}
+
+type Answer<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
+
+fn one(shared: &Arc<Shared>, asked: Asked, left: oneshot::Receiver<()>) -> Answer<'_> {
+    Box::pin(async move {
+        let said = |e: SeiError| e.message;
+        let refuse = async |plugin: Option<&Plugin>, why: String| {
+            let noted = asked.noted(plugin);
+            (shared.store.refuse_plugin_call(&noted, &why).await).map_err(said)?;
+            Err(why)
+        };
+        let (plugin, manifest) = match find(shared, &asked).await {
+            Ok(found) => found,
+            Err((plugin, why)) => return refuse(plugin.as_deref(), why).await,
+        };
+        let ready = match ready(shared, &plugin).await {
+            Ok(ready) => ready,
+            Err(why) => return refuse(Some(&plugin), why).await,
+        };
+        // A stop that came before this ended nothing yet. One that comes later finds it.
+        if let Err(why) = not_stopped(shared, &asked).await {
+            return refuse(Some(&plugin), why).await;
+        }
+        let noted = asked.noted(Some(&plugin));
+        let id = (shared.store.begin_plugin_call(&noted).await).map_err(said)?;
+        let stop = async {
+            tokio::select! {
+                () = ready.ctx.cancelled() => "this plugin was stopped or changed",
+                _ = left => "nobody waits for this any more",
+                () = tokio::time::sleep(CALL) => "it took longer than five minutes",
+            }
+        };
+        let (outcome, note, done) = run(shared, &ready, &manifest, &plugin, &asked, id, stop).await;
+        (shared
+            .store
+            .end_plugin_call(id, outcome, note.as_deref())
+            .await)
+            .map_err(said)?;
+        done
+    })
+}
+
+async fn not_stopped(shared: &Shared, asked: &Asked) -> Result<(), String> {
+    let said = |e: SeiError| e.message;
+    let stops = shared.store.stops().await.map_err(said)?;
+    let whole = stops.iter().any(|stop| stop.scope == StopScope::Space);
+    let own = match asked.session {
+        Some(session) => shared.store.stopped(session).await.map_err(said)?,
+        None => false,
+    };
+    match whole || own {
+        true => Err("an emergency stop holds, so no plugin does anything".into()),
+        false => Ok(()),
+    }
+}
+
+/// The plugin that this goes to, if whoever asks may have it.
+async fn find(
+    shared: &Shared,
+    asked: &Asked,
+) -> Result<(Plugin, Arc<Manifest>), (Option<Box<Plugin>>, String)> {
+    let none = |why: String| (None, why);
+    not_stopped(shared, asked).await.map_err(none)?;
+    let (name, version) = (&asked.capability, asked.version);
+    let bound = shared.store.plugin_bindings(Some(asked.project)).await;
+    let bound = (bound.map_err(|e| none(e.message))?.into_iter())
+        .find(|b| b.capability == *name && b.version == version);
+    let id = match (asked.only, bound) {
+        (Some(id), _) => id,
+        (None, Some(bound)) => match bound.broken {
+            None => bound.plugin,
+            Some(why) => return Err(none(why)),
+        },
+        (None, None) => {
+            let why = format!(
+                "the project gets {name} {version} from no plugin; choose one with `sei plugin bind`"
+            );
+            return Err(none(why));
+        }
+    };
+    let there = shared.store.plugins(Some(asked.project)).await;
+    let plugin = (there.map_err(|e| none(e.message))?.into_iter())
+        .find(|plugin| plugin.id == id)
+        .ok_or_else(|| none("there is no such plugin in this project".into()))?;
+    let no = |why: String| (Some(Box::new(plugin.clone())), why);
+    let manifest: Manifest =
+        serde_json::from_value(plugin.content.manifest.clone()).map_err(|e| no(e.to_string()))?;
+    let capability = (manifest.does(name))
+        .filter(|capability| capability.version == version)
+        .ok_or_else(|| no(format!("this plugin does not offer {name} {version}")))?;
+    if asked.chain.contains(&plugin.id) {
+        return Err(no(
+            "this plugin waits for this very answer, so it would wait for itself".into(),
+        ));
+    }
+    if asked.chain.len() >= DEEPEST {
+        return Err(no("too many plugins wait for one another".into()));
+    }
+    if capability.effect > asked.may {
+        let why = format!("{name} can change things, and what asks for it may only read");
+        return Err(no(why));
+    }
+    schema::fits(&capability.input, &asked.input)
+        .map_err(|e| no(format!("{name} does not take this: {e}")))?;
+    Ok((plugin, Arc::new(manifest)))
+}
+
+type Ended = (PluginOutcome, Option<String>, Result<Value, String>);
+
+/// Start its program, talk with it, and see it gone.
+async fn run(
+    shared: &Arc<Shared>,
+    ready: &Ready,
+    manifest: &Manifest,
+    plugin: &Plugin,
+    asked: &Asked,
+    id: i64,
+    stop: impl Future<Output = &'static str>,
+) -> Ended {
+    let failed = |why: String| (PluginOutcome::Failed, Some(why.clone()), Err(why));
+    let system = sei_plugin::manifest::system();
+    let Some(program) = manifest.program(&system) else {
+        return failed(format!("it has no program for this machine ({system})"));
+    };
+    let project = match manifest.access.contains(&sei_plugin::Access::ProjectFiles) {
+        false => None,
+        true => match shared.store.project(asked.project).await {
+            Ok(project) => Some(PathBuf::from(project.root_path)),
+            Err(e) => return failed(e.message),
+        },
+    };
+    let started = (|| {
+        let own = tempfile::tempdir()?;
+        let files = plugin::place(&shared.path, &plugin.content.digest);
+        let mut placed = start(&Room {
+            space: &shared.path,
+            plugin: &files,
+            program,
+            project: project.as_deref(),
+            own: own.path(),
+        })?;
+        std::io::Result::Ok((placed.command.spawn()?, placed.plugin, placed.project, own))
+    })();
+    let (mut child, place, project, _own) = match started {
+        Ok(started) => started,
+        Err(e) => return failed(format!("it could not be started: {e}")),
+    };
+    let guard = match Guard::new(&child) {
+        Ok(guard) => guard,
+        Err(e) => return failed(format!("it could not be started: {e}")),
+    };
+    let busy = Busy::new(&ready.busy);
+    let mut errors = child
+        .stderr
+        .take()
+        .map(|from| tokio::spawn(last_words(from)));
+    let path = |path: PathBuf| path.to_string_lossy().into_owned();
+    let call = Call {
+        capability: asked.capability.clone(),
+        version: asked.version,
+        input: asked.input.clone(),
+        plugin: path(place),
+        project: project.map(path),
+    };
+    let talked = tokio::select! {
+        done = talk(shared, manifest, plugin, asked, id, call, &mut child) => done,
+        why = stop => (PluginOutcome::Cancelled, Some(why.to_owned()), Err(why.to_owned())),
+    };
+    let (outcome, note, mut done) = talked;
+    if !gone(child, guard, busy, outcome == PluginOutcome::Done).await {
+        let why = "it was told to end and was not seen gone";
+        return (
+            PluginOutcome::Unknown,
+            Some(why.into()),
+            done.and(Err(why.into())),
+        );
+    }
+    if let (Err(why), Some(errors)) = (&mut done, &mut errors)
+        && outcome == PluginOutcome::Failed
+        && let Ok(Ok(words)) = timeout(LEAVE, errors).await
+        && !words.is_empty()
+    {
+        why.push_str(&format!("\nIts last words for you:\n{words}"));
+    }
+    (outcome, note, done)
+}
+
+/// The end of what it says to people.
+async fn last_words(mut from: impl AsyncReadExt + Unpin) -> String {
+    const MOST: usize = 2000;
+    let (mut kept, mut more) = (Vec::new(), [0; 4096]);
+    while let Ok(n @ 1..) = from.read(&mut more).await {
+        kept.extend_from_slice(&more[..n]);
+        kept.drain(..kept.len().saturating_sub(MOST));
+    }
+    String::from_utf8_lossy(&kept).trim().to_owned()
+}
+
+/// See it gone. If it is not, it counts until it is.
+async fn gone(mut child: tokio::process::Child, guard: Guard, busy: Busy, answered: bool) -> bool {
+    drop((child.stdin.take(), child.stdout.take()));
+    let mut left = tokio::spawn(async move {
+        let leave = if answered { LEAVE } else { Duration::ZERO };
+        guard.stop(leave, LEAVE).await;
+        let _ = child.wait().await;
+        drop(busy);
+    });
+    timeout(GONE, &mut left)
+        .await
+        .is_ok_and(|ended| ended.is_ok())
+}
+
+async fn talk(
+    shared: &Arc<Shared>,
+    manifest: &Manifest,
+    plugin: &Plugin,
+    asked: &Asked,
+    id: i64,
+    call: Call,
+    child: &mut tokio::process::Child,
+) -> Ended {
+    let failed = |note: &str, why: String| (PluginOutcome::Failed, Some(note.to_owned()), Err(why));
+    let wrong = |why: &str| failed(why, why.to_owned());
+    let (Some(to), Some(from)) = (&mut child.stdin, &mut child.stdout) else {
+        return wrong("it could not be reached");
+    };
+    let Some(does) = manifest.does(&asked.capability) else {
+        return wrong("it does not offer this");
+    };
+    let mut from = BufReader::new(from);
+    // The empty line lets it begin.
+    let _ = to.write_all(b"\n").await;
+    let mut say = Some(ToPlugin::Call(call));
+    loop {
+        if let Some(said) = say.take() {
+            let mut line = json!(said).to_string();
+            line.push('\n');
+            // One that left already said why, or its end does.
+            let _ = to.write_all(line.as_bytes()).await;
+            let _ = to.flush().await;
+        }
+        let mut line = Vec::new();
+        let most = LINE as u64 + 1;
+        match (&mut from).take(most).read_until(b'\n', &mut line).await {
+            Err(e) => return wrong(&e.to_string()),
+            Ok(_) if line.len() > LINE => return wrong("it said more at once than 4 MB"),
+            Ok(_) if !line.ends_with(b"\n") => return wrong("it ended without an answer"),
+            Ok(_) => {}
+        }
+        match serde_json::from_slice(&line) {
+            Err(e) => {
+                let why = format!("it said something that Sei does not understand: {e}");
+                return failed("it said something that Sei does not understand", why);
+            }
+            Ok(FromPlugin::Failed { why }) => return failed("it says that it failed", why),
+            Ok(FromPlugin::Done { output }) => {
+                return match schema::fits(&does.output, &output) {
+                    Ok(()) => (PluginOutcome::Done, None, Ok(output)),
+                    Err(e) => {
+                        let why = format!("its answer is not what it promises: {e}");
+                        failed("its answer is not what it promises", why)
+                    }
+                };
+            }
+            Ok(FromPlugin::Ask {
+                id: ask_id,
+                capability,
+                version,
+                input,
+            }) => {
+                let known = manifest.needs.get(&capability) == Some(&version);
+                let next = Asked {
+                    project: asked.project,
+                    session: asked.session,
+                    may: does.effect.min(asked.may),
+                    chain: asked.chain.iter().copied().chain([plugin.id]).collect(),
+                    parent: Some(id),
+                    capability,
+                    version,
+                    input,
+                    only: None,
+                };
+                let answer = match known {
+                    true => ask(shared, next).await,
+                    false => {
+                        let why = "its plugin.json does not say that it needs this";
+                        let noted = next.noted(None);
+                        match shared.store.refuse_plugin_call(&noted, why).await {
+                            Ok(()) => Err(why.to_owned()),
+                            Err(e) => return wrong(&e.message),
+                        }
+                    }
+                };
+                say = Some(match answer {
+                    Ok(output) => ToPlugin::Answer { id: ask_id, output },
+                    Err(why) => ToPlugin::Refused { id: ask_id, why },
+                });
+            }
+        }
+    }
+}
+
+/// Have it say what comes next in a piece of work. It gets nothing done by itself.
+pub(super) async fn step(
+    shared: &Arc<Shared>,
+    due: &sei_types::store::DueFlow,
+) -> Result<Value, String> {
+    let asked = Asked {
+        project: due.project,
+        session: None,
+        may: Effect::Read,
+        chain: Vec::new(),
+        parent: None,
+        capability: due.workflow.clone(),
+        version: due.version,
+        input: due.asked.clone(),
+        only: Some(due.plugin),
+    };
+    ask(shared, asked).await
+}
+
+/// The user asks a plugin for something.
+pub(super) async fn call(
+    stream: &mut tokio::net::UnixStream,
+    shared: &Arc<Shared>,
+    id: String,
+    params: &Value,
+) -> bool {
+    let (read, mut write) = stream.split();
+    let answer = async {
+        let only = plugin_of(params).ok();
+        let project = match only {
+            None => project_of(params)?,
+            Some(id) => {
+                let all = shared.store.plugins(None).await?;
+                let there = all.into_iter().find(|plugin| plugin.id == id);
+                there
+                    .ok_or_else(|| invalid("there is no such plugin"))?
+                    .project
+            }
+        };
+        let (capability, version) = named(params)?;
+        let asked = Asked {
+            project,
+            session: None,
+            may: Effect::Write,
+            chain: Vec::new(),
+            parent: None,
+            capability,
+            version,
+            input: params["input"].clone(),
+            only,
+        };
+        let done = ask(shared, asked).await;
+        let output = done.map_err(|why| error(ErrorCode::Conflict, &why))?;
+        Ok(json!({ "output": output }))
+    };
+    tokio::select! {
+        answer = answer => reply(&mut write, id, answer).await.is_ok(),
+        () = closed(&read) => false,
+    }
+}
+
+pub(super) fn plugin_of(params: &Value) -> Result<PluginId, SeiError> {
+    (params["plugin_id"].as_str().and_then(|id| id.parse().ok()))
+        .ok_or_else(|| invalid("a full plugin ID is required"))
+}
+
+pub(super) fn project_of(params: &Value) -> Result<ProjectId, SeiError> {
+    (params["project_id"].as_str().and_then(|id| id.parse().ok()))
+        .ok_or_else(|| invalid("a full project ID is required"))
+}
+
+fn named(params: &Value) -> Result<(String, u32), SeiError> {
+    let name = params["capability"].as_str().unwrap_or_default().to_owned();
+    let version = params["version"].as_u64().unwrap_or(1).try_into();
+    let version = version.map_err(|_| invalid("version is a number"))?;
+    Ok((name, version))
+}
+
+pub(super) async fn bind(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let (name, version) = named(params)?;
+    let instead = params["instead"] == true;
+    let plugin = plugin_of(params)?;
+    (shared.store.bind_plugin(plugin, &name, version, instead)).await?;
+    Ok(json!({}))
+}
+
+pub(super) async fn unbind(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let (name, version) = named(params)?;
+    (shared
+        .store
+        .unbind_plugin(project_of(params)?, &name, version))
+    .await?;
+    Ok(json!({}))
+}
+
+pub(super) async fn calls(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let calls = shared.store.plugin_calls(project_of(params)?, 200).await?;
+    Ok(json!({ "calls": calls }))
+}
+
+/// What agents of `project` can ask plugins for, as they read it.
+pub(super) async fn offered(shared: &Shared, project: ProjectId) -> Result<Vec<Value>, String> {
+    let said = |e: SeiError| e.message;
+    let bound = shared
+        .store
+        .plugin_bindings(Some(project))
+        .await
+        .map_err(said)?;
+    let there: BTreeMap<_, _> = (shared.store.plugins(Some(project)).await.map_err(said)?)
+        .into_iter()
+        .map(|plugin| (plugin.id, plugin))
+        .collect();
+    // Of several versions the last one, which is the one that `used` takes.
+    let mut all = BTreeMap::new();
+    for one in bound.iter().filter(|bound| bound.broken.is_none()) {
+        let Some(plugin) = there.get(&one.plugin) else {
+            continue;
+        };
+        let what = &plugin.content.manifest["provides"][&one.capability];
+        let tool = json!({ "name": one.capability, "description": what["about"], "inputSchema": what["input"] });
+        all.insert(&one.capability, (one.version, tool));
+    }
+    let listed = all.into_values().map(|(version, tool)| {
+        let mut tool = sei_worker::served::listed(NAMESPACE, &tool);
+        tool["version"] = json!(version);
+        tool
+    });
+    Ok(listed.collect())
+}
+
+/// Under which name agents find what plugins offer.
+pub(super) const NAMESPACE: &str = "plugin";
+
+/// An agent asks a plugin for something.
+pub(super) async fn used(
+    shared: &Arc<Shared>,
+    (session, project): (AgentId, ProjectId),
+    capability: &str,
+    input: &Value,
+) -> Result<String, String> {
+    let offered = offered(shared, project).await?;
+    let name = format!("{NAMESPACE}/{capability}");
+    let tool = (offered.into_iter().find(|tool| tool["tool"] == name))
+        .ok_or("there is no such tool in the list")?;
+    if input.is_null() {
+        return Ok(tool.to_string());
+    }
+    let asked = Asked {
+        project,
+        session: Some(session),
+        may: Effect::Write,
+        chain: Vec::new(),
+        parent: None,
+        capability: capability.to_owned(),
+        version: tool["version"]
+            .as_u64()
+            .and_then(|v| v.try_into().ok())
+            .unwrap_or(1),
+        input: input.clone(),
+        only: None,
+    };
+    ask(shared, asked).await.map(|output| output.to_string())
+}

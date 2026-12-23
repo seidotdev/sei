@@ -7,6 +7,7 @@ import hashlib
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 # Labels, and places that exist on one machine only.
@@ -66,6 +67,12 @@ def found(text: str):
                 yield number, name
 
 
+def used() -> set[str]:
+    """Packages that a crate here uses directly. Code cannot do that without their names."""
+    crates = [tomllib.loads(path.read_text()) for path in Path("crates").glob("*/Cargo.toml")]
+    return {name for crate in crates for name in crate.get("dependencies", {})}
+
+
 def git(*args: str) -> str:
     return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
 
@@ -78,6 +85,7 @@ def main() -> int:
         assert list(found(sample)), sample
     assert not list(found("a sample of rivals, ticket 7"))
     bad = 0
+    dependencies = used()
     # New files count too, so that it also works before a commit.
     for path in git("ls-files", "--cached", "--others", "--exclude-standard").splitlines():
         if path.startswith(SKIPPED) or not Path(path).is_file():
@@ -86,7 +94,10 @@ def main() -> int:
             text = Path(path).read_text()
         except UnicodeDecodeError:
             continue
+        in_code = path.endswith((".rs", "/Cargo.toml"))
         for number, what in [*found(path), *found(text)]:
+            if in_code and what in dependencies:
+                continue
             print(f"{path}:{number}: {what}")
             bad += 1
     for commit in git("log", "--format=%h%x00%B%x01").split("\x01"):

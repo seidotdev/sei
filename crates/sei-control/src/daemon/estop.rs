@@ -58,6 +58,7 @@ pub(super) async fn enforce(shared: &Shared) -> Result<HashSet<AgentId>, SeiErro
     shared.workspaces.terminals.stop(picked).await;
     if (shared.store.stops().await?.iter()).any(|stop| stop.scope == StopScope::Space) {
         tools::stop_all(shared).await;
+        plugins::stop_all(shared).await;
     }
     channels::open(shared).await?;
     Ok(left)

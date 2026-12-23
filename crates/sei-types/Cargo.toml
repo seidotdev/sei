@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+sei-plugin = { path = "../sei-plugin" }
 transcript-ir = { path = "../../vendor/transcript-ir", version = "=0.1.0" }
 serde.workspace = true
 serde_json.workspace = true

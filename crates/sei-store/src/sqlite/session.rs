@@ -319,6 +319,11 @@ fn choose(tx: &Transaction<'_>, session: AgentId, choice: &Choice) -> Result<()>
         return Ok(());
     }
     handoff::controlled(tx, &id)?;
+    moved(tx, &id, choice)
+}
+
+/// Its next input runs on this. The caller made sure that this is not somebody else's to say.
+pub(super) fn moved(tx: &Transaction<'_>, id: &str, choice: &Choice) -> Result<()> {
     tx.execute(
         &format!("UPDATE agents SET model_config_json=?,updated_at={NOW} WHERE id=?"),
         (serde_json::to_string(choice)?, id),

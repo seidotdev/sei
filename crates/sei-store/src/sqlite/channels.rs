@@ -251,14 +251,21 @@ fn event(tx: &Transaction<'_>, id: ConnectorId, new: &ChannelEvent) -> Result<Ev
         |r| r.get(0),
     )?;
     let known = channel.allow.contains(&new.sender);
-    if tasks.is_empty() || own || (!known && new.sender.ends_with("[bot]")) {
+    let trusted = known && new.inside;
+    // A plugin hears only of what a trusted one did, and of the rest a person decides.
+    let flows = !own
+        && match trusted {
+            true => super::flows::hears(tx, &channel.channel_id)?,
+            false => super::flows::begins(tx, &channel.channel_id, new)?,
+        };
+    if (tasks.is_empty() && !flows) || own || (!known && new.sender.ends_with("[bot]")) {
         return Ok(EventFact::Ignored);
     }
     let key = format!("event:{}", new.key);
     if !first(tx, id, &key, "")? {
         return Ok(EventFact::Known);
     }
-    if !(known && new.inside) {
+    if !trusted {
         let said = new.said.as_deref().unwrap_or_default();
         let text = format!("{}: {}\n{}\n{said}", new.kind, new.title, new.link);
         let message = Incoming {
@@ -296,7 +303,11 @@ fn event(tx: &Transaction<'_>, id: ConnectorId, new: &ChannelEvent) -> Result<Ev
     for task in &tasks {
         schedule::happened(tx, task, &thread, new)?;
     }
-    Ok(EventFact::Runs(tasks.len()))
+    let flows = super::flows::happened(tx, &channel.channel_id, new)?;
+    match tasks.len() + flows {
+        0 => Ok(EventFact::Ignored),
+        n => Ok(EventFact::Runs(n)),
+    }
 }
 
 fn intake(tx: &Transaction<'_>, id: ConnectorId, new: &Incoming) -> Result<Option<WorkItemId>> {

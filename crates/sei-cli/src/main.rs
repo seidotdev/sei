@@ -10,6 +10,7 @@ mod feed;
 mod mcp;
 mod memory;
 mod mode;
+mod plugin;
 mod purge;
 mod race;
 mod remote;
@@ -117,6 +118,11 @@ enum Command_ {
     Mcp {
         #[command(subcommand)]
         action: mcp::Mcp,
+    },
+    /// Look at plugins that others made, and decide what each may do in a project.
+    Plugin {
+        #[command(subcommand)]
+        action: plugin::Plugin,
     },
     /// Take in messages from Telegram and Slack, and answer them.
     Channel {
@@ -1095,6 +1101,7 @@ fn main() -> ExitCode {
             Command_::Bot { action } => return bot::run(&home, action).await,
             Command_::Acp { agent } => return acp::serve(&home, &agent).await,
             Command_::Mcp { action } => return mcp::run(home, action).await,
+            Command_::Plugin { action } => return plugin::run(home, action).await,
             Command_::Channel { action } => return channel::run(&home, action).await,
             Command_::Estop(asked) => return estop::run(&home, asked).await,
             Command_::Mode(asked) => return mode::run(&home, asked).await,

@@ -1,0 +1,108 @@
+//! The plugin's side, for one written in Rust.
+use crate::wire::{Call, FromPlugin, ToPlugin};
+use serde_json::Value;
+use std::io::{self, BufRead, Write};
+
+/// The way to Sei while it waits for this plugin.
+pub struct Host<'a> {
+    from: &'a mut dyn BufRead,
+    to: &'a mut dyn Write,
+    asked: u64,
+}
+
+/// Do what Sei asks for, once. Give this to `main`:
+///
+/// ```no_run
+/// fn main() -> std::io::Result<()> {
+///     sei_plugin::serve(|call, _| Ok(serde_json::json!({ "heard": call.input })))
+/// }
+/// ```
+pub fn serve(work: impl FnOnce(&Call, &mut Host<'_>) -> Result<Value, String>) -> io::Result<()> {
+    serve_on(&mut io::stdin().lock(), &mut io::stdout().lock(), work)
+}
+
+fn serve_on(
+    from: &mut dyn BufRead,
+    to: &mut dyn Write,
+    work: impl FnOnce(&Call, &mut Host<'_>) -> Result<Value, String>,
+) -> io::Result<()> {
+    let call = match hear(from)? {
+        ToPlugin::Call(call) => call,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Sei did not call",
+            ));
+        }
+    };
+    let done = work(&call, &mut Host { from, to, asked: 0 });
+    let last = match done {
+        Ok(output) => FromPlugin::Done { output },
+        Err(why) => FromPlugin::Failed { why },
+    };
+    say(to, &last)
+}
+
+fn hear(from: &mut dyn BufRead) -> io::Result<ToPlugin> {
+    let mut line = String::new();
+    match from.read_line(&mut line)? {
+        0 => Err(io::ErrorKind::UnexpectedEof.into()),
+        _ => Ok(serde_json::from_str(&line)?),
+    }
+}
+
+fn say(to: &mut dyn Write, said: &FromPlugin) -> io::Result<()> {
+    serde_json::to_writer(&mut *to, said)?;
+    to.write_all(b"\n")?;
+    to.flush()
+}
+
+impl Host<'_> {
+    /// Ask for what another plugin of the project offers. This plugin's manifest has to name it in
+    /// `needs`, and the user decides which plugin it comes from.
+    pub fn ask(&mut self, capability: &str, version: u32, input: Value) -> Result<Value, String> {
+        self.asked += 1;
+        let ask = FromPlugin::Ask {
+            id: self.asked,
+            capability: capability.to_owned(),
+            version,
+            input,
+        };
+        say(self.to, &ask).map_err(|e| e.to_string())?;
+        match hear(self.from).map_err(|e| e.to_string())? {
+            ToPlugin::Answer { id, output } if id == self.asked => Ok(output),
+            ToPlugin::Refused { id, why } if id == self.asked => Err(why),
+            _ => Err("Sei answered something else".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_plugin_is_called_asks_and_answers_in_lines_that_other_languages_can_write_too() {
+        let heard = "{\"call\":{\"capability\":\"a\",\"version\":1,\"input\":2,\"plugin\":\"/plugin\",\"later\":0}}\n\
+                     {\"answer\":{\"id\":1,\"output\":3}}\n{\"refused\":{\"id\":2,\"why\":\"no\"}}\n";
+        let mut said = Vec::new();
+        serve_on(&mut heard.as_bytes(), &mut said, |call, host| {
+            assert_eq!((&call.input, &call.project), (&json!(2), &None));
+            assert_eq!(host.ask("b", 1, json!(null)), Ok(json!(3)));
+            host.ask("b", 1, json!({}))
+        })
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(said).unwrap(),
+            "{\"ask\":{\"id\":1,\"capability\":\"b\",\"version\":1,\"input\":null}}\n\
+             {\"ask\":{\"id\":2,\"capability\":\"b\",\"version\":1,\"input\":{}}}\n\
+             {\"failed\":{\"why\":\"no\"}}\n"
+        );
+        // It cannot say for which project it asks, nor as whom.
+        for more in ["project", "caller"] {
+            let ask = json!({ "ask": { "id": 1, "capability": "b", "version": 1, "input": 1, more: "x" } });
+            assert!(serde_json::from_value::<FromPlugin>(ask).is_err(), "{more}");
+        }
+    }
+}

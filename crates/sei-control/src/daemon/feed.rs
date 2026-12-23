@@ -177,6 +177,13 @@ pub(super) async fn respond(
         store.decline_tools(id, seen).await?;
         return Ok(json!({ "card_id": id, "declined": true }));
     }
+    if card.kind == "workflow" {
+        let flow = id.parse().map_err(|_| closed())?;
+        let store = acting(view, &card, false).await?.store;
+        sei_store::FlowStore::resolve_flow(&store, flow, seen, choice == "retry").await?;
+        view.alarm.notify_one();
+        return Ok(json!({ "flow_id": id, "goes_on": choice == "retry" }));
+    }
     if card.kind == "delivery" {
         let view = acting(view, &card, false).await?;
         deliveries::over(&view, id, seen).await?;

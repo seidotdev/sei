@@ -1,0 +1,477 @@
+//! `sei plugin`: programs that others made and that add something to a project. What one is and
+//! wants is read from its package alone. Nothing of it runs before the user approved it.
+use crate::{by_a_person, call, fail, line};
+use sei_control::plugin::{self, Package};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+#[derive(clap::Subcommand)]
+pub enum Plugin {
+    /// Make a package of a folder with a plugin.json in it.
+    Pack {
+        folder: PathBuf,
+        /// Sign it with this key, so its users can tell that the next version is yours too.
+        #[arg(long, value_name = "FILE")]
+        key: Option<PathBuf>,
+        /// Where it goes. Without it, <name>-<version>.sei-plugin in this folder.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Make a key to sign packages with. Who has the file can publish as you.
+    Key { file: PathBuf },
+    /// Say what is in a package and what it asks for. Needs neither a Space nor a network, and
+    /// runs nothing of it.
+    Inspect {
+        package: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Say what a package would get in a project, and what is different from the version there.
+    /// With --approve, install it.
+    Install {
+        package: PathBuf,
+        /// The full ID of the project.
+        #[arg(long)]
+        project: String,
+        /// Install exactly the package with this digest.
+        #[arg(long, value_name = "DIGEST", conflicts_with = "refuse")]
+        approve: Option<String>,
+        /// Remember that you do not want the package with this digest.
+        #[arg(long, value_name = "DIGEST")]
+        refuse: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the plugins of a project with what each may do, and all that you decided about them.
+    /// Without a project, the plugins of all.
+    List {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take a plugin out of its project. What it does right now ends.
+    Remove { plugin: String },
+    /// Have a project get a capability, such as ci.check, from this plugin and no other.
+    Bind {
+        /// The full ID of the plugin.
+        plugin: String,
+        capability: String,
+        #[arg(long, default_value_t = 1)]
+        version: u32,
+        /// Let it take the place of the plugin that the project gets this from now.
+        #[arg(long)]
+        instead: bool,
+    },
+    /// Have a project get a capability from no plugin.
+    Unbind {
+        #[arg(long)]
+        project: String,
+        capability: String,
+        #[arg(long, default_value_t = 1)]
+        version: u32,
+    },
+    /// Ask for a capability and print the answer as JSON.
+    Call {
+        capability: String,
+        /// The full ID of the project, which then gets the answer from the plugin you chose.
+        #[arg(long, required_unless_present = "plugin", conflicts_with = "plugin")]
+        project: Option<String>,
+        /// Ask this plugin, also if the project gets the capability from another one.
+        #[arg(long)]
+        plugin: Option<String>,
+        #[arg(long, default_value_t = 1)]
+        version: u32,
+        /// What it takes, as JSON.
+        #[arg(long, default_value = "{}")]
+        input: String,
+    },
+    /// Let a plugin carry on work after certain events of a channel. It says what comes next, and
+    /// Sei does it: wait for another event, or have an agent do something.
+    On {
+        /// The full ID of the plugin.
+        plugin: String,
+        workflow: String,
+        /// The channel that the events come from, of the kind github or webhook.
+        #[arg(long)]
+        channel: String,
+        /// Begin with these kinds of events, such as check_run.completed.
+        #[arg(
+            long = "event",
+            value_name = "KIND",
+            value_delimiter = ',',
+            required = true
+        )]
+        events: Vec<String>,
+        /// Only if the event says this, such as `check_run.conclusion=failure`. Repeat for each.
+        #[arg(long = "match", value_name = "PATH=VALUE", value_parser = crate::tasks::says)]
+        matches: Vec<(String, String)>,
+        #[arg(long, default_value_t = 1)]
+        version: u32,
+        /// Its Tasks start without your look at them, each in a sandbox. You still decide about
+        /// what they deliver.
+        #[arg(long)]
+        start: bool,
+    },
+    /// End such a rule, and whatever a plugin carries on because of it. Its Tasks stay.
+    Off {
+        /// The ID of the rule, as `sei plugin flows` shows it.
+        rule: String,
+    },
+    /// Show what plugins carry on in a project, and what each waits for.
+    Flows {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show who asked which plugin for what in a project, and how it ended, the last one first.
+    Calls {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn text<'a>(of: &'a Value, name: &str) -> &'a str {
+    of[name].as_str().unwrap_or_default()
+}
+
+fn lines(sign: &str, of: &Value) {
+    for one in of.as_array().into_iter().flatten() {
+        println!("  {sign} {}", line(one.as_str().unwrap_or_default()));
+    }
+}
+
+fn signer(publisher: &Value) -> String {
+    match publisher.as_str() {
+        Some(key) => format!("signed with the key {key}"),
+        None => "not signed, so nobody can tell who made it".to_owned(),
+    }
+}
+
+fn about(plugin: &Value, unknown: &Value, here: bool) {
+    println!(
+        "{} {}: {}",
+        text(plugin, "package"),
+        text(plugin, "version"),
+        line(text(&plugin["manifest"], "about"))
+    );
+    println!("from {}", text(plugin, "source"));
+    println!("{}", signer(&plugin["publisher"]));
+    println!("digest {}", text(plugin, "digest"));
+    let files = plugin["manifest"]["files"].as_object();
+    println!("{} files", files.map_or(0, |files| files.len()));
+    if !here {
+        println!(
+            "it has no program for this machine ({})",
+            sei_plugin::manifest::system()
+        );
+    }
+    for name in unknown.as_array().into_iter().flatten() {
+        println!(
+            "it also says {:?}, which this version of Sei does not know and leaves out",
+            name.as_str().unwrap_or_default()
+        );
+    }
+}
+
+/// As the daemon says it.
+fn described(package: &Package) -> Value {
+    let manifest = &package.manifest;
+    json!({
+        "plugin": { "package": manifest.id, "version": manifest.version, "source": manifest.source,
+            "publisher": package.publisher, "digest": package.digest, "manifest": manifest,
+            "asks": manifest.asks() },
+        "unknown": manifest.unknown.keys().collect::<Vec<_>>(),
+        "here": manifest.program(&sei_plugin::manifest::system()).is_some(),
+    })
+}
+
+pub async fn run(home: PathBuf, action: Plugin) -> Result<(), (u8, String)> {
+    let said = |e: std::io::Error| (1, e.to_string());
+    let ask =
+        async |method: &str, params: Value| call(&home, method, params, None).await.map_err(fail);
+    let whole = |path: &PathBuf| std::path::absolute(path).map_err(said);
+    match action {
+        Plugin::Pack { folder, key, out } => {
+            let key = key
+                .map(|key| plugin::read_key(&key))
+                .transpose()
+                .map_err(said)?;
+            let made = match out {
+                Some(out) => plugin::pack(&folder, key.as_ref(), &out).map(|made| (made, out)),
+                None => {
+                    // Its name is in what is packed.
+                    let held = tempfile::Builder::new().tempfile_in(".").map_err(said)?;
+                    plugin::pack(&folder, key.as_ref(), held.path()).and_then(|made| {
+                        let name = made.manifest.id.replace('/', "-");
+                        let out =
+                            PathBuf::from(format!("{name}-{}.sei-plugin", made.manifest.version));
+                        std::fs::rename(held.path(), &out)?;
+                        Ok((made, out))
+                    })
+                }
+            };
+            let (made, out) = made.map_err(said)?;
+            println!("{}", out.display());
+            println!("digest {}", made.digest);
+        }
+        Plugin::Key { file } => {
+            by_a_person().map_err(fail)?;
+            println!("your key is {}", plugin::new_key(&file).map_err(said)?);
+        }
+        Plugin::Inspect { package, json } => {
+            let found = described(&plugin::open(&package).map_err(said)?);
+            if json {
+                println!("{found}");
+                return Ok(());
+            }
+            about(&found["plugin"], &found["unknown"], found["here"] == true);
+            println!("it asks to:");
+            lines("-", &found["plugin"]["asks"]);
+        }
+        Plugin::Install {
+            package,
+            project,
+            approve,
+            refuse,
+            json,
+        } => {
+            let path = whole(&package)?;
+            let params = json!({ "path": path, "project_id": project });
+            if approve.is_none() && refuse.is_none() {
+                let found = ask("plugin.look", params).await?;
+                if json {
+                    println!("{found}");
+                    return Ok(());
+                }
+                compare(&found);
+                return Ok(());
+            }
+            by_a_person().map_err(fail)?;
+            let mut params = params;
+            params["approve"] = json!(approve.is_some());
+            params["digest"] = json!(approve.or(refuse));
+            let done = ask("plugin.decide", params).await?;
+            match (json, done["refused"].as_str()) {
+                (true, _) => println!("{done}"),
+                (false, Some(_)) => println!("refused; nothing was installed"),
+                (false, None) => println!("installed {}", text(&done, "id")),
+            }
+        }
+        Plugin::List { project, json } => {
+            let found = ask("plugin.list", json!({ "project_id": project })).await?;
+            if json {
+                println!("{found}");
+                return Ok(());
+            }
+            for one in found["plugins"].as_array().into_iter().flatten() {
+                println!(
+                    "{}  {} {}  in {}",
+                    text(one, "id"),
+                    text(one, "package"),
+                    text(one, "version"),
+                    text(one, "project")
+                );
+                if let Some(why) = one["broken"].as_str() {
+                    println!("  cannot be used: {}; install it again", line(why));
+                }
+                lines("may", &one["asks"]);
+            }
+            for one in found["bindings"].as_array().into_iter().flatten() {
+                println!(
+                    "gets {} {} from {}",
+                    text(one, "capability"),
+                    one["version"],
+                    text(one, "plugin")
+                );
+                if let Some(why) = one["broken"].as_str() {
+                    println!("  paused: {}", line(why));
+                }
+            }
+            for one in found["decisions"].as_array().into_iter().flatten() {
+                let what = if one["approved"] == true {
+                    "approved"
+                } else {
+                    "refused"
+                };
+                println!(
+                    "{}  {what} {} {}  digest {}",
+                    text(one, "decided_at"),
+                    text(one, "package"),
+                    text(one, "version"),
+                    text(one, "digest")
+                );
+            }
+        }
+        Plugin::Remove { plugin } => {
+            by_a_person().map_err(fail)?;
+            let done = ask("plugin.remove", json!({ "plugin_id": plugin })).await?;
+            println!("removed {plugin}");
+            if let Some(why) = done["not_seen_gone"].as_str() {
+                return Err((1, format!("but {}", line(why))));
+            }
+        }
+        Plugin::Bind {
+            plugin,
+            capability,
+            version,
+            instead,
+        } => {
+            by_a_person().map_err(fail)?;
+            let params = json!({ "plugin_id": plugin, "capability": capability, "version": version,
+                "instead": instead });
+            ask("plugin.bind", params).await?;
+            println!("the project gets {capability} {version} from {plugin}");
+        }
+        Plugin::Unbind {
+            project,
+            capability,
+            version,
+        } => {
+            by_a_person().map_err(fail)?;
+            let params =
+                json!({ "project_id": project, "capability": capability, "version": version });
+            ask("plugin.unbind", params).await?;
+            println!("the project gets {capability} {version} from no plugin");
+        }
+        Plugin::Call {
+            capability,
+            project,
+            plugin,
+            version,
+            input,
+        } => {
+            by_a_person().map_err(fail)?;
+            let input: Value = serde_json::from_str(&input)
+                .map_err(|e| (64, format!("--input is no JSON: {e}")))?;
+            let params = json!({ "project_id": project, "plugin_id": plugin, "version": version,
+                "capability": capability, "input": input });
+            println!("{:#}", ask("plugin.call", params).await?["output"]);
+        }
+        Plugin::On {
+            plugin,
+            workflow,
+            channel,
+            events,
+            matches,
+            version,
+            start,
+        } => {
+            by_a_person().map_err(fail)?;
+            let matches: std::collections::BTreeMap<_, _> = matches.into_iter().collect();
+            let params = json!({ "plugin_id": plugin, "workflow": workflow, "version": version,
+                "channel_id": channel, "events": events, "matches": matches, "starts": start });
+            let made = ask("plugin.on", params).await?;
+            println!("rule {}", text(&made, "id"));
+        }
+        Plugin::Off { rule } => {
+            by_a_person().map_err(fail)?;
+            ask("plugin.off", json!({ "rule_id": rule })).await?;
+            println!("ended {rule}");
+        }
+        Plugin::Flows { project, json } => {
+            let found = ask("plugin.flows", json!({ "project_id": project })).await?;
+            if json {
+                println!("{found}");
+                return Ok(());
+            }
+            for rule in found["rules"].as_array().into_iter().flatten() {
+                let kinds = rule["kinds"].as_array().into_iter().flatten();
+                let mut when: Vec<_> = kinds.filter_map(|k| k.as_str()).map(line).collect();
+                let says = rule["says"].as_object().into_iter().flatten();
+                when.extend(says.map(|(at, text)| {
+                    line(&format!("{at}={}", text.as_str().unwrap_or_default()))
+                }));
+                let starts = if rule["starts"] == true {
+                    ", and its Tasks start by themselves"
+                } else {
+                    ""
+                };
+                println!(
+                    "{}  {} by {} for {}{starts}",
+                    text(rule, "id"),
+                    text(rule, "workflow"),
+                    text(rule, "plugin"),
+                    when.join(", ")
+                );
+            }
+            for flow in found["flows"].as_array().into_iter().flatten() {
+                let task = flow["task_id"].as_str().map(|id| format!("  {id}"));
+                println!(
+                    "{}  {}  {}{}  {}",
+                    text(flow, "id"),
+                    text(flow, "phase"),
+                    line(text(flow, "began_by")),
+                    task.unwrap_or_default(),
+                    line(text(flow, "note"))
+                );
+                if let Some(on) = flow["waits_for"].as_object() {
+                    println!(
+                        "  waits until {} for {}",
+                        text(flow, "due_at"),
+                        line(&json!(on).to_string())
+                    );
+                }
+            }
+        }
+        Plugin::Calls { project, json } => {
+            let found = ask("plugin.calls", json!({ "project_id": project })).await?;
+            if json {
+                println!("{found}");
+                return Ok(());
+            }
+            for one in found["calls"].as_array().into_iter().flatten() {
+                let by = match (one["parent"].as_i64(), one["session"].as_str()) {
+                    (Some(parent), _) => format!("call {parent}"),
+                    (None, Some(session)) => session.to_owned(),
+                    (None, None) => "you".to_owned(),
+                };
+                println!(
+                    "{}  {}  {} {}  asked by {by}  {}  {}",
+                    one["id"],
+                    text(one, "began_at"),
+                    text(one, "capability"),
+                    one["version"],
+                    one["outcome"].as_str().unwrap_or("at work"),
+                    line(text(one, "why"))
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compare(found: &Value) {
+    let plugin = &found["plugin"];
+    about(plugin, &found["unknown"], found["here"] == true);
+    let there = &found["installed"];
+    match (there["digest"].as_str(), there["continues"] == true) {
+        (None, _) => println!("the project has no plugin with this name"),
+        (Some(digest), _) if digest == text(plugin, "digest") => {
+            println!("exactly this is installed");
+        }
+        (Some(_), true) => println!(
+            "it goes on from {} by the same author",
+            text(there, "version")
+        ),
+        (Some(_), false) => println!(
+            "the project has {} {} from {}, {}. Nothing shows that this is by the same author, so it would take its place and inherit nothing",
+            text(plugin, "package"),
+            text(there, "version"),
+            text(there, "source"),
+            signer(&there["publisher"])
+        ),
+    }
+    println!("it would get:");
+    lines("+", &found["adds"]);
+    let adds = found["adds"].as_array();
+    let old = plugin["asks"].as_array().into_iter().flatten();
+    for one in old.filter(|one| !adds.is_some_and(|adds| adds.contains(one))) {
+        println!("    {}", line(one.as_str().unwrap_or_default()));
+    }
+    lines("-", &found["drops"]);
+    println!("approve it with `--approve {}`", text(plugin, "digest"));
+}

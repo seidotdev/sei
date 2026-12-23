@@ -28,7 +28,10 @@ const SUBMIT: &str = "work_item.submit";
 const WAITING: i64 = 50;
 /// What stands before the name of the program that submitted a Task `w`.
 const TOOL: &str = "mcp:";
-pub(super) const SUBMITTED: &str = "w.event_match_key LIKE 'mcp:%'";
+/// What stands before the name of the plugin that made a Task. As long as the one above.
+pub(super) const PLUGIN: &str = "plg:";
+pub(super) const SUBMITTED: &str =
+    "(w.event_match_key LIKE 'mcp:%' OR w.event_match_key LIKE 'plg:%')";
 
 /// A draft that another program on this machine asks for. What it was told once holds for good, so
 /// it can always ask again: it never makes a second Task.

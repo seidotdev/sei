@@ -4,16 +4,16 @@ use serde_json::{Value, json};
 
 const KEY: &str = "tracker-0123456789abcdef";
 
-struct Space {
-    dir: tempfile::TempDir,
-    project: String,
+pub struct Space {
+    pub dir: tempfile::TempDir,
+    pub project: String,
     log: PathBuf,
     /// Where the server keeps what it does.
     place: PathBuf,
 }
 
 impl Space {
-    fn new(config: &str) -> (Self, Resident) {
+    pub fn new(config: &str) -> (Self, Resident) {
         let (dir, _, project) = space();
         allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
         wait_for("the first daemon to go", || daemon_gone(dir.path()));
@@ -32,7 +32,7 @@ impl Space {
         (space, up)
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub fn command(&self, args: &[&str]) -> Command {
         let mut command = command(self.dir.path(), "hang", args);
         command
             .env("FAKE_TURNS_LOG", &self.log)
@@ -41,30 +41,30 @@ impl Space {
         command
     }
 
-    fn done(&self, args: &[&str]) -> String {
+    pub fn done(&self, args: &[&str]) -> String {
         let out = self.command(args).output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
         text(&out.stdout)
     }
 
-    fn refused(&self, args: &[&str]) -> String {
+    pub fn refused(&self, args: &[&str]) -> String {
         let out = self.command(args).output().unwrap();
         assert!(!out.status.success(), "{args:?}");
         text(&out.stderr)
     }
 
-    fn json(&self, args: &[&str]) -> Value {
+    pub fn json(&self, args: &[&str]) -> Value {
         serde_json::from_str(&self.done(args)).unwrap()
     }
 
-    fn asking(&self, project: &str, given: &Value) -> Command {
+    pub fn asking(&self, project: &str, given: &Value) -> Command {
         let prompt = format!("fake:diary sei_project_tool {given}");
         let pass = ["--pass-env", "FAKE_CODEX", "--pass-env", "FAKE_TURNS_LOG"];
         self.command(&[&["exec", "--project", project], &pass[..], &[&prompt]].concat())
     }
 
     /// What the model was told last.
-    fn told(&self) -> (bool, String) {
+    pub fn told(&self) -> (bool, String) {
         let got = fs::read(self.log.with_extension("log.diary")).unwrap();
         let got: Value = serde_json::from_slice(&got).unwrap();
         let text = got["contentItems"][0]["text"].as_str().unwrap();
@@ -72,7 +72,7 @@ impl Space {
     }
 
     /// A new Session whose model uses the tool like this, and what it is told.
-    fn ask(&self, given: Value) -> (bool, String) {
+    pub fn ask(&self, given: Value) -> (bool, String) {
         let out = self.asking(&self.project, &given).output().unwrap();
         assert!(out.status.success(), "{}", text(&out.stderr));
         self.told()

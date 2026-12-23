@@ -45,6 +45,7 @@ mod corpus;
 mod deliveries;
 mod estop;
 mod feed;
+mod flows;
 mod hosts;
 mod lent;
 mod memory;
@@ -52,6 +53,7 @@ mod native;
 mod network;
 mod notices;
 mod observe;
+mod plugins;
 pub(crate) mod proxy;
 mod purge;
 mod queue;
@@ -222,6 +224,8 @@ struct Shared {
     channels: channels::Channels,
     loans: Arc<lent::Loans>,
     tools: tools::Tools,
+    plugins: plugins::Plugins,
+    flows: flows::Flows,
     /// Where services tell what happened.
     webhooks: Option<std::net::SocketAddr>,
     funnel: Option<u16>,
@@ -361,6 +365,9 @@ fn harmless(method: &str) -> bool {
             | "feed.guesses"
             | "channel.list"
             | "tools.list"
+            | "plugin.list"
+            | "plugin.calls"
+            | "plugin.flows"
             | "channel.messages"
     ) || of_a_copy(method).is_some()
 }
@@ -651,6 +658,9 @@ pub async fn run(
     if !matches!(held, Some(Held::Copy)) {
         use sei_store::TaskStore;
         let broken = (store.recover_steps(&generation, &turns).await).map_err(DaemonError::Init)?;
+        sei_store::PluginStore::lose_plugin_calls(&store)
+            .await
+            .map_err(DaemonError::Init)?;
         for (loaded, _) in joined.extract_if(.., |(loaded, _)| {
             broken.contains(&loaded.runtime.session.physical_session_id)
         }) {
@@ -765,6 +775,8 @@ pub async fn run(
         channels: Default::default(),
         loans: Default::default(),
         tools: Default::default(),
+        plugins: Default::default(),
+        flows: Default::default(),
         webhooks: config.webhooks,
         funnel: config.funnel,
         observe: config.observe,
@@ -881,6 +893,7 @@ pub async fn run(
     connections.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(5), channels::stop_all(&shared)).await;
     tools::stop_all(&shared).await;
+    plugins::stop_all(&shared).await;
     // What devices were told last still has to get out.
     if tokio::time::timeout(Duration::from_secs(1), &mut reachable)
         .await
@@ -1112,6 +1125,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
             ),
             "session.attach" => Some(attach(&mut stream, &view, id.clone(), &params).await),
             "feed.watch" => Some(notices::watch(&mut stream, &view, id.clone()).await),
+            "plugin.call" => Some(plugins::call(&mut stream, &shared, id.clone(), &params).await),
             "agent.ask" => Some(aside::ask(&mut stream, &view, id.clone(), &params).await),
             "diary.event_body" => Some(body(&mut stream, &view, id.clone(), &params).await),
             "surface.attach" => {
@@ -2147,6 +2161,7 @@ async fn sweep(shared: Arc<Shared>) {
         queue::pump_all(&shared).await;
         shared.derived.catch_up().await;
         tools::rest(&shared).await;
+        plugins::rest(&shared).await;
         back_up(&shared.store).await;
         tokio::time::sleep(every).await;
         if shared.life.lock().unwrap().phase == Phase::Serving {
@@ -2630,6 +2645,16 @@ async fn handle(
         "tools.look" => tools::look(shared, params).await,
         "tools.approve" => tools::approve(shared, params).await,
         "tools.remove" => tools::remove(shared, params).await,
+        "plugin.look" => plugins::look(shared, params).await,
+        "plugin.decide" => plugins::decide(shared, params).await,
+        "plugin.list" => plugins::list(shared, params).await,
+        "plugin.remove" => plugins::remove(shared, params).await,
+        "plugin.bind" => plugins::bind(shared, params).await,
+        "plugin.unbind" => plugins::unbind(shared, params).await,
+        "plugin.calls" => plugins::calls(shared, params).await,
+        "plugin.on" => flows::add(shared, params).await,
+        "plugin.off" => flows::end(shared, params).await,
+        "plugin.flows" => flows::list(shared, params).await,
         "channel.connect" => channels::connect(shared, params).await,
         "channel.remove" => channels::remove(shared, params).await,
         "channel.list" => channels::list(shared).await,

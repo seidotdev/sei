@@ -316,6 +316,47 @@ sei mcp trust tracker --seen <code>
 - **What Sei does not do:** it does not sign in to a server for you in a browser, and it does not run the program in a sandbox. The program runs as your user, in `mcp/<name>` in the Space directory, with the variables that you name and none of your others. Connect only programs that you would run yourself.
 - **If an answer is lost,** for example because the daemon was restarted, the agent is told that nobody knows whether the tool did its work. Sei does not ask again.
 
+### Plugins
+
+A plugin is a program that somebody else made for Sei. It comes as one file, and it gets nothing in a project that you did not see and approve first. [How to write one](../plugins/write.md)
+
+```sh
+sei plugin inspect example-ci-1.0.0.sei-plugin                         # what is in it and what it asks for; runs nothing
+sei plugin install example-ci-1.0.0.sei-plugin --project <project-id>  # what it would get here, and what is different from before
+sei plugin install example-ci-1.0.0.sei-plugin --project <project-id> --approve <digest>
+sei plugin bind <plugin-id> ci.check                           # the project gets `ci.check` from this plugin
+```
+
+| Command | Description |
+|---|---|
+| `sei plugin list [--project <project-id>] [--json]` | Show the plugins with what each may do, and all that you decided about them |
+| `sei plugin bind <plugin-id> <capability> [--instead]` | Have the project get a capability from this plugin. Two plugins may offer the same one, and only you choose. `--instead` replaces the choice you made before |
+| `sei plugin unbind <capability> --project <project-id>` | Have the project get it from no plugin |
+| `sei plugin call <capability> --project <project-id> [--input <json>]` | Ask for it yourself and print the answer |
+| `sei plugin calls --project <project-id> [--json]` | Show who asked which plugin for what, and how it ended. What was asked and answered is not kept there |
+| `sei plugin install <file> --project <project-id> --refuse <digest>` | Remember that you do not want this package |
+| `sei plugin remove <plugin-id>` | Take it out of the project. What it does right now ends before this command does |
+
+- **What it can reach:** each call starts its program anew in a [sandbox](#sandboxes) of its own, and the program is gone when the call ends. It sees its own files, and the files of the project only if you approved that, both read-only. It has no network, no login, none of your variables, and it cannot start other programs. It gets what other plugins offer only through Sei, and only if its package says so.
+- **Who can use it:** agents in Sessions of the project find what you chose in the same tool as [the tools they share](#tools-that-your-agents-share), as `plugin/<capability>`. An agent that may only read cannot reach a capability that changes something, not even through another plugin.
+- **A new version** is a new package, so it shows what is different and asks again. A signed one also shows whether it comes from the same author.
+- **When it ends early:** a call takes 5 minutes at the longest. It ends at once when nobody waits for the answer any more, when you stop the Session, remove the plugin or use the [emergency stop](#emergency-stop). If the daemon goes down during a call, the call is noted as `unknown` and is not made again.
+
+#### Work that a plugin carries on
+
+A plugin can also look after something for days, such as a failed check in CI. It is asked for one step at a time, and Sei does what the step says: wait for an event, have an agent do something, or end. Nothing of the plugin runs while it waits, and it goes on after a restart.
+
+```sh
+sei plugin on <plugin-id> ci.triage --channel <channel-id> --event check_run.completed --match check_run.conclusion=failure
+sei plugin flows --project <project-id>                        # what goes on, and what each waits for
+sei plugin off <rule-id>
+```
+
+- **What begins it:** only events of a [channel](#events) of the same project, and only what the people did whom `--allow` names there. For everybody else it stays a suggested Task. However often something is told, there is one piece of work for it.
+- **Its Tasks:** there is at most one for each piece of work. It waits as a suggestion with its whole text until you approve it. With `--start` it starts by itself, always in a sandbox, and you still decide about what it delivers.
+- **Going on:** the plugin can have the same Task go on, also with another harness. Sei first makes sure that this one can take it. If not, the Task stays where it was and the plugin is told why. Pi and OpenCode need a model that you choose, so a plugin cannot change to them.
+- **Limits:** a Task that has run 10 times does not go on by itself. Neither does work that took 200 steps, or whose steps failed again and again. You get a card then, to try again or to end it.
+
 ## Bots
 
 A Bot answers you and suggests work. It has no files, no shell and no network, and does none of the work itself: each Task that it starts runs in a Session of its own, in a new [sandbox](#sandboxes) with a copy of the project. That needs a [model credential that Sei keeps](#credentials-that-sei-keeps); without one the Task is not started, and Sei never runs it outside of a sandbox instead. Every Space has `@sei`, which works in all projects, and one coordinator for each project. Choose what they run on once, such as `sei bot set @sei --harness codex`, before you talk to them. The Bots you create work only in the projects that you name.

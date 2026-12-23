@@ -31,6 +31,7 @@
 ## Reference & Extensibility
 
 - **[CLI Reference](./cli/commands.md)** — Essential `sei` commands for daemons, workers, triggers, and diagnostics.
-- **[Extensions (MCP, Skills & ACP)](./plugins/overview.md)** — Extend Sei with standard MCP servers, `SKILL.md` skills, webhooks, and `sei acp`.
+- **[Extensions (MCP, Skills, ACP & Plugins)](./plugins/overview.md)** — Extend Sei with standard MCP servers, `SKILL.md` skills, webhooks, `sei acp`, and plugins.
+- **[Write a Plugin](./plugins/write.md)** — Make a package that Sei runs in a sandbox, in any language.
 - **[SDK Quickstart](./sdk/quickstart.md)** — Automate and integrate with Sei from Rust, Swift, Kotlin, Web/WASM, or `sei --json`.
 - **[Troubleshooting](./troubleshooting/index.md)** — Diagnose connection issues and understand why a trigger did not run.

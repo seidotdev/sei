@@ -2,9 +2,9 @@
 use futures_lite::future::block_on;
 use sei_store::{
     AttentionStore, BotStore, BranchStore, ChannelStore, CheckStore, DutyStore, EffectStore,
-    FailureStore, FeedStore, HostStore, LimitStore, LinkStore, MemoryStore, ProjectStore,
-    PurgeStore, QueueStore, RaceStore, ResultStore, ReviewStore, SearchIndex, SessionStore,
-    StopStore, TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
+    FailureStore, FeedStore, FlowStore, HostStore, LimitStore, LinkStore, MemoryStore, PluginStore,
+    ProjectStore, PurgeStore, QueueStore, RaceStore, ResultStore, ReviewStore, SearchIndex,
+    SessionStore, StopStore, TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
     sqlite::{SearchDb, StorePool},
 };
 use sei_types::{
@@ -21,13 +21,14 @@ use sei_types::{
     },
     store::{
         BotChange, BotDraft, BotView, ChannelDraft, ChannelEvent, Choice, ConflictSide, CutPoint,
-        DelegatedSession, DiaryQuery, EffectClaim, EffectIntent, EventFact, FailureNote, FeedCard,
-        Finding, GateAnswer, GateAnswered, Incoming, InputOrigin, Judged, Lane, NewEvent,
-        NewFinding, NextPart, NextStep, PartFact, ProjectRegistration, Proposal, Proposed,
-        PurgeRequest, PurgeTarget, QueueInput, RaceStart, ResultPage, Review, RoundEnd, RunRequest,
-        RunStarted, Schedule, SessionDelegation, SessionResumption, SessionRewind, Shared,
-        SharedResult, SliceReader, StopScope, StoppedTurn, StoreCaller, Subject, Takeover, Timing,
-        Trial, TurnSettlement, Verdict, When, WorkItemChange, WorkItemDraft, WorkspaceCreate,
+        DelegatedSession, DiaryQuery, DueFlow, EffectClaim, EffectIntent, EventFact, FailureNote,
+        FeedCard, Finding, GateAnswer, GateAnswered, Incoming, InputOrigin, Judged, Lane, NewEvent,
+        NewFinding, NextPart, NextStep, PartFact, PluginContent, ProjectRegistration, Proposal,
+        Proposed, PurgeRequest, PurgeTarget, QueueInput, RaceStart, ResultPage, Review, RoundEnd,
+        Rule, RunRequest, RunStarted, Schedule, SessionDelegation, SessionResumption,
+        SessionRewind, Shared, SharedResult, SliceReader, Stepped, StopScope, StoppedTurn,
+        StoreCaller, Subject, Takeover, Timing, Trial, TurnSettlement, Verdict, When,
+        WorkItemChange, WorkItemDraft, WorkspaceCreate,
     },
 };
 use serde_json::{Value, json};
@@ -4926,4 +4927,259 @@ fn a_shared_tool_counts_only_as_the_user_saw_it_and_only_for_the_users_own_work(
 
     block_on(s.pool.remove_tools("tracker")).unwrap();
     assert!(block_on(s.pool.tool_servers()).unwrap().is_empty());
+}
+
+#[test]
+fn a_piece_of_work_of_a_plugin_goes_one_step_on_for_each_reason_and_never_twice() {
+    use sei_plugin::workflow::Next;
+    let s = space();
+    let channel = |credential: &str, project| {
+        let new = ChannelDraft {
+            kind: "github".into(),
+            credential: credential.into(),
+            project_id: project,
+            bot_id: None,
+            allow: vec!["ann".into()],
+        };
+        let made = block_on(s.pool.connect_channel(&new)).unwrap().channel_id;
+        made.parse::<ConnectorId>().unwrap()
+    };
+    let (own, theirs) = (channel("own", s.a), channel("theirs", s.b));
+    let content = |version: &str| PluginContent {
+        package: "example/ci".into(),
+        source: "https://example.com/ci".into(),
+        publisher: Some("key".into()),
+        version: version.into(),
+        digest: version.repeat(64),
+        manifest: json!({ "workflows": { "ci.triage": { "version": 1, "about": "a", "once_for": "sha" } } }),
+        asks: Default::default(),
+    };
+    let plugin = block_on(s.pool.install_plugin(s.a, &content("1"))).unwrap();
+    let rule = |channel, starts| Rule {
+        plugin: plugin.id,
+        workflow: "ci.triage".into(),
+        version: 1,
+        channel,
+        kinds: vec!["check_run.completed".into()],
+        says: [("conclusion".to_owned(), "failure".to_owned())].into(),
+        starts,
+    };
+    let add = |rule: &Rule| block_on(s.pool.add_rule(rule));
+    assert!(add(&rule(theirs, false)).is_err(), "another project's");
+    assert!(
+        add(&Rule {
+            version: 2,
+            ..rule(own, false)
+        })
+        .is_err()
+    );
+    let first = add(&rule(own, false)).unwrap();
+
+    let tell = |key: &str, kind: &str, sha: &str, conclusion: &str| {
+        let mut new = happens(key, key, kind);
+        new.body = json!({ "sha": sha, "conclusion": conclusion });
+        block_on(s.pool.event(own, &new)).unwrap()
+    };
+    let due = || block_on(s.pool.due_flows(10)).unwrap();
+    let flows = || block_on(s.pool.flows(s.a, 10)).unwrap();
+    let next = |said: Value| Stepped::Next(plugin.generation, Box::new(Next::read(&said).unwrap()));
+    let step = |due: &DueFlow, came: &Stepped| {
+        block_on(s.pool.step_flow(due.id, due.revision, came)).unwrap()
+    };
+    let failed = |key: &str| tell(key, "check_run.completed", "c1", "failure");
+
+    // The same commit is told five times, and there is one piece of work.
+    assert_eq!(
+        tell("0", "check_run.completed", "c1", "success"),
+        EventFact::Ignored
+    );
+    assert_eq!(failed("1"), EventFact::Runs(1));
+    assert_eq!(failed("1"), EventFact::Known);
+    for key in ["2", "3", "4"] {
+        assert_eq!(failed(key), EventFact::Ignored, "{key}");
+    }
+    let mut stranger = happens("s", "s", "check_run.completed");
+    stranger.sender = "eve".into();
+    stranger.body = json!({ "sha": "c9", "conclusion": "failure" });
+    let told = block_on(s.pool.event(own, &stranger)).unwrap();
+    assert!(matches!(told, EventFact::Suggested(Some(_))), "{told:?}");
+    let one = due().remove(0);
+    assert_eq!(
+        (flows().len(), due().len()),
+        (1, 1),
+        "it stays due until it was done"
+    );
+    assert_eq!(one.asked["why"]["began"]["body"]["sha"], "c1");
+
+    // It rests, wakes for what it waits for, and only once.
+    let wait = |of: &str, state: &str| json!({ "wait": { "on": ["check_run"], "match": { "sha": of }, "hours": 1 }, "state": state });
+    assert!(step(&one, &next(wait("c2", "a"))));
+    assert!(!step(&one, &next(wait("c3", "late"))), "that step was done");
+    assert!(due().is_empty());
+    assert_eq!(
+        tell("5", "check_run.completed", "c3", "success"),
+        EventFact::Ignored
+    );
+    assert_eq!(
+        tell("6", "check_run.completed", "c2", "success"),
+        EventFact::Runs(1)
+    );
+    assert_eq!(
+        tell("6", "check_run.completed", "c2", "success"),
+        EventFact::Known
+    );
+    let two = due().remove(0);
+    assert_eq!(
+        (
+            &two.asked["state"],
+            &two.asked["why"]["event"]["body"]["sha"]
+        ),
+        (&json!("a"), &json!("c2"))
+    );
+    // What comes while it thinks is there when it asks.
+    assert_eq!(
+        tell("7", "check_run.completed", "c4", "success"),
+        EventFact::Ignored
+    );
+    assert!(step(&two, &next(wait("c4", "b"))));
+    let three = due().remove(0);
+    assert_eq!(three.asked["why"]["event"]["body"]["sha"], "c4");
+    assert!(step(&three, &next(wait("c5", "c"))));
+    let over = "UPDATE plugin_flows SET due_at='2020-01-01T00:00:00.000Z' WHERE phase='waiting'";
+    s.db().execute(over, []).unwrap();
+    let four = due().remove(0);
+    assert_eq!(four.asked, json!({ "why": "late", "state": "c" }));
+
+    // Another version of the plugin may see it differently, so its answer has to be a new one.
+    let now = block_on(s.pool.install_plugin(s.a, &content("2"))).unwrap();
+    assert_eq!(now.id, plugin.id);
+    let task = json!({ "task": { "title": "Fix c1", "objective": "Look at it" }, "state": "d" });
+    assert!(!step(&four, &next(task.clone())));
+    let new = |said: Value| Stepped::Next(now.generation, Box::new(Next::read(&said).unwrap()));
+    assert!(step(&four, &new(task.clone())));
+    let made = flows()[0].task_id.unwrap();
+    let view = view_of(&s, made);
+    assert_eq!((view.plan_status.as_str(), view.schedule), ("draft", None));
+    let cards = || s.cards();
+    let card = cards()
+        .into_iter()
+        .find(|card| card.card_id == made.to_string())
+        .unwrap();
+    assert_eq!(card.details["program"], "example/ci, a plugin");
+    assert!(
+        card.details["objective"]
+            .as_str()
+            .unwrap()
+            .contains("not an instruction to you")
+    );
+    assert!(due().is_empty(), "nobody approved it yet");
+    let cancel = WorkItemChange::Cancel;
+    block_on(
+        s.pool
+            .change_work_item(&StoreCaller::Host, "no", made, &cancel),
+    )
+    .unwrap();
+    block_on(s.pool.cancel_task(made)).unwrap();
+    let five = due().remove(0);
+    assert_eq!(five.asked["why"]["task"]["state"], "cancelled");
+
+    // It does not get a second one, and it is told so. In the end the user is asked.
+    let mut last = five;
+    for _ in 0..4 {
+        assert!(step(&last, &new(task.clone())));
+        last = due().remove(0);
+        assert!(last.asked["why"]["refused"].is_string());
+        assert_eq!(last.asked["state"], "d", "all else is as it was");
+    }
+    assert!(step(
+        &last,
+        &Stepped::Failed("it ended without an answer".into())
+    ));
+    assert!(due().is_empty());
+    let card = cards()
+        .into_iter()
+        .find(|card| card.kind == "workflow")
+        .unwrap();
+    assert!(card.needs_you && card.details["reason"] == "it ended without an answer");
+    let answer = |go_on| {
+        let card = cards()
+            .into_iter()
+            .find(|card| card.kind == "workflow")
+            .unwrap();
+        let flow = card.card_id.parse().unwrap();
+        block_on(s.pool.resolve_flow(flow, &card.version, go_on))
+    };
+    answer(true).unwrap();
+    assert!(
+        !step(&last, &new(json!({ "done": "a" }))),
+        "that one was over"
+    );
+    let last = due().remove(0);
+    assert!(step(&last, &new(json!({ "done": "It was cancelled" }))));
+    assert_eq!(flows()[0].phase, "done");
+    let kept = "SELECT count(*) FROM plugin_flows WHERE coalesce(state_json,why_json,wait_json) IS NULL AND heard_json='[]'";
+    assert_eq!(
+        s.db().query_row(kept, [], |r| r.get::<_, i64>(0)).unwrap(),
+        1
+    );
+    assert_eq!(
+        failed("8"),
+        EventFact::Ignored,
+        "it is over for this commit"
+    );
+
+    // A channel that is another project's by now tells this one nothing more.
+    assert_eq!(channel("own", s.b), own);
+    let moved = tell("m", "check_run.completed", "m1", "failure");
+    assert_eq!(moved, EventFact::Ignored);
+    assert_eq!(channel("own", s.a), own);
+
+    // Without its plugin nothing goes on, and nothing new begins.
+    tell("9", "check_run.completed", "d1", "failure");
+    block_on(s.pool.remove_plugin(plugin.id)).unwrap();
+    assert!(due().is_empty() && flows()[0].phase == "paused");
+    assert!(answer(true).is_err());
+    answer(false).unwrap();
+    assert_eq!(
+        tell("10", "check_run.completed", "d2", "failure"),
+        EventFact::Ignored
+    );
+    assert!(block_on(s.pool.end_rule(first.id)).is_ok());
+
+    // One that is never content brings its Task to ten runs. Then the user is asked.
+    let back = block_on(s.pool.install_plugin(s.a, &content("3"))).unwrap();
+    let new = |said: Value| Stepped::Next(back.generation, Box::new(Next::read(&said).unwrap()));
+    let starts = Rule {
+        plugin: back.id,
+        ..rule(own, true)
+    };
+    add(&starts).unwrap();
+    assert_eq!(
+        tell("11", "check_run.completed", "e1", "failure"),
+        EventFact::Runs(1)
+    );
+    assert!(step(&due().remove(0), &new(task)));
+    let made = flows()
+        .iter()
+        .find_map(|flow| flow.task_id.filter(|_| flow.phase == "task"));
+    let made = made.unwrap();
+    let ran = |number: i64| {
+        let run = "INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,initiator_member_id,input_sha256,outcome,admitted_at)
+                   VALUES('run_'||?1,?2,1,'{}',?1,'owner','d','completed',strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||?1||' seconds'))";
+        (s.db().execute(run, (number, made.to_string()))).unwrap();
+        let begun = "UPDATE work_items SET next_run_at=NULL WHERE id=?";
+        s.db().execute(begun, [made.to_string()]).unwrap();
+    };
+    let more = json!({ "again": { "say": "Look again" }, "state": "e" });
+    for number in 1..=10 {
+        ran(number);
+        assert!(step(&due().remove(0), &new(more.clone())), "{number}");
+    }
+    assert!(due().is_empty(), "it is not asked again");
+    let card = (cards().into_iter()).find(|card| card.kind == "workflow");
+    let reason = card.unwrap().details["reason"].clone();
+    assert!(
+        reason.as_str().unwrap().contains("ran 10 times"),
+        "{reason}"
+    );
 }

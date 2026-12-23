@@ -15,7 +15,7 @@ use tokio_tungstenite::tungstenite::{Message, accept};
 const BOT_KEY: &str = "7001:synth-telegram-bot-key";
 const SLACK_KEY: &str = "xoxb-synth-slack-bot-key";
 const APP_KEY: &str = "xapp-synth-slack-app-key";
-const HOOK_KEY: &str = "synth-hook-secret";
+pub const HOOK_KEY: &str = "synth-hook-secret";
 const HUB_KEY: &str = "ghp-synth-comment-key";
 
 #[derive(Default)]
@@ -211,6 +211,7 @@ pub fn with_keys(home: &Path, args: &[&str]) -> Command {
         .env("SLACK_APP", APP_KEY)
         .env("HOOK_KEY", HOOK_KEY)
         .env("HUB_KEY", HUB_KEY)
+        .env("MODEL_KEY", "synth-model-key-0d1f55aa")
         .env("SEI_TEST_LOOPBACK", "1");
     command
 }
@@ -374,6 +375,30 @@ fn a_telegram_message_starts_nothing_and_only_an_approved_answer_goes_out_once()
     }
 }
 
+/// Where events come in and what runs because of them does so in a sandbox: the Space, its
+/// project, the address, and the daemon.
+pub fn hooked() -> (tempfile::TempDir, String, impl Sized, String, Resident) {
+    let (dir, project, _log, models, up) = super::proxy::ready();
+    let home = dir.path();
+    drop(up);
+    let service = Service::start();
+    let config = home.join("space/config.toml");
+    let before = fs::read_to_string(&config).unwrap();
+    configured(home, &service);
+    let chats = fs::read_to_string(&config).unwrap();
+    let github = chats.split("\n\n").find(|part| part.contains("github"));
+    let hooks = "webhooks = \"127.0.0.1:0\"\n";
+    fs::write(&config, format!("{hooks}{before}\n{}", github.unwrap())).unwrap();
+    done(home, &["daemon", "start"]);
+    let up = Resident(home.to_owned());
+    let add = ["channel", "add", "repo", "--project", &project];
+    done(home, &[&add[..], &["--allow", "ann"]].concat());
+    let address = || parsed(home, &["channel", "list", "--json"])["channels"][0]["address"].take();
+    wait_for("the address", || address().is_string());
+    let address = address().as_str().unwrap().to_owned();
+    (dir, project, models, address, up)
+}
+
 /// Only where a sandbox may be tried.
 #[cfg(target_os = "linux")]
 #[test]
@@ -498,8 +523,10 @@ fn slack_hands_over_each_message_once_and_keeps_the_daemon_up_until_it_is_remove
     wait_for("the daemon to go", || daemon_gone(home));
 }
 
+const PR: &str = "pull_request";
+
 /// What GitHub would post, and the status it gets.
-fn post(address: &str, delivery: &str, body: &str, key: &str) -> u16 {
+pub fn post(address: &str, event: &str, delivery: &str, body: &str, key: &str) -> u16 {
     let (host, path) = address
         .strip_prefix("http://")
         .unwrap()
@@ -515,7 +542,7 @@ fn post(address: &str, delivery: &str, body: &str, key: &str) -> u16 {
     let mut stream = TcpStream::connect(host).unwrap();
     write!(
         stream,
-        "POST /{path} HTTP/1.1\r\nhost: x\r\nx-github-event: pull_request\r\nx-github-delivery: {delivery}\r\n\
+        "POST /{path} HTTP/1.1\r\nhost: x\r\nx-github-event: {event}\r\nx-github-delivery: {delivery}\r\n\
          x-hub-signature-256: sha256={hex}\r\ncontent-length: {}\r\n\r\n{body}",
         body.len()
     )
@@ -594,18 +621,22 @@ fn webhook_rejects_invalid_hmac_and_filters_irrelevant_payloads_before_waking_mo
         all.find(|item| item["id"] == task).unwrap().clone()
     };
     let runs = || super::tasks::ended(home, task).len();
-    assert_eq!(post(address, "a", &event(42, "a"), "another secret"), 401);
+    assert_eq!(
+        post(address, PR, "a", &event(42, "a"), "another secret"),
+        401
+    );
     assert_eq!(
         post(
             &address.replace("con_0", "con_7"),
+            PR,
             "a",
             &event(42, "a"),
             HOOK_KEY
         ),
         404
     );
-    assert_eq!(post(address, "b", &event(43, "b"), HOOK_KEY), 202);
-    assert_eq!(post(address, "c", "{", HOOK_KEY), 400);
+    assert_eq!(post(address, PR, "b", &event(43, "b"), HOOK_KEY), 202);
+    assert_eq!(post(address, PR, "c", "{", HOOK_KEY), 400);
     let waits = || item()["schedule"]["next_run_at"].is_string();
     assert!(!waits());
 
@@ -615,6 +646,7 @@ fn webhook_rejects_invalid_hmac_and_filters_irrelevant_payloads_before_waking_mo
             assert_eq!(
                 post(
                     address,
+                    PR,
                     &format!("{hook}{commit}"),
                     &event(42, commit),
                     HOOK_KEY
@@ -623,8 +655,8 @@ fn webhook_rejects_invalid_hmac_and_filters_irrelevant_payloads_before_waking_mo
             );
         }
     }
-    assert_eq!(post(address, "xd", &event(42, "d"), HOOK_KEY), 202);
-    assert_eq!(post(address, "xd", &event(42, "g"), HOOK_KEY), 409);
+    assert_eq!(post(address, PR, "xd", &event(42, "d"), HOOK_KEY), 202);
+    assert_eq!(post(address, PR, "xd", &event(42, "g"), HOOK_KEY), 409);
     assert!(waits() && runs() == 0 && !home.join("turns.log").exists());
     let gate = || cards(home).into_iter().find(|card| card["kind"] == "gate");
     wait_for("the run", || gate().is_some());

@@ -762,7 +762,7 @@ pub(super) fn changes(files: &Value) {
     }
 }
 
-fn says(given: &str) -> Result<(String, String), String> {
+pub fn says(given: &str) -> Result<(String, String), String> {
     let (path, value) = given.split_once('=').ok_or("say it as path=value")?;
     Ok((path.into(), value.into()))
 }
