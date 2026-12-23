@@ -55,7 +55,10 @@ The daemon stays up while a device is paired. By default it listens on this mach
 ```toml
 listen = "0.0.0.0:7345"     # every private address of this machine; public ones are refused
 host_names = ["desk.local"] # names, besides addresses, that devices may use for it
+web_origins = ["https://deck.example"] # web pages that may connect to it; none may otherwise
 ```
+
+An application of your own can be a paired device too, with the [client libraries](../sdk/quickstart.md).
 
 ### Moving, copying and recovering a Space
 
@@ -323,7 +326,7 @@ Most of what a Bot suggests waits for you as a draft. It starts at once only if 
 |---|---|
 | `sei bot create <name> --specialty "<text>" [--projects <id>,<id>] [--title <text>] [--harness codex\|claude] [--model <model>]` | Create a Bot that answers and suggests only what belongs to its specialty. There is one Bot of each name in a Space, whichever project you create it for. Without a project it only answers |
 | `sei bot list [--json]`, `sei bot status <bot> [--json]` | Show Bots with their projects; or one of them, with what it may start by itself there and the suggestions that wait for you |
-| `sei bot send <bot> "<message>"` | Say something to a Bot and wait for its answer. Then each Task that came of it is listed as `started` or `suggested`, with its project, what it runs on and how to take it back. Messages wait in line, and [`sei session queue`](#talking-to-a-running-session) works for Bots too |
+| `sei bot send <bot> "<message>"` | Say something to a Bot and wait for its answer. Then each Task that came of it is listed as `started` or `suggested`, with its project, what it runs on and how to take it back. Messages wait in line, and [`sei session queue`](#scripting-mcp--acp) works for Bots too |
 | `sei bot send <bot> --ephemeral ["<question>"]` | Ask it something in private. Neither your question nor the answer becomes a part of its conversation, and Sei does not store them anywhere: not in the history, the search index or a log. It answers from the state of its Tasks, with no tools, so it can change nothing. If you want something done, ask for it without `--ephemeral`, or add it with `sei tasks create`. Without a question you can ask one after the other until Ctrl+D; what was said before is only in the memory of that command. An answer that did not arrive is lost, and Sei never asks again by itself |
 | `sei bot send <bot> --btw ["<question>"]` | The same, about its conversation so far, and without a trace in it |
 | `sei bot set <bot> [--specialty "<text>"] [--harness <name>] [--model <model>] [--bind <project-id>] [--unbind <project-id>] [--read-diary <task-id>] [--no-read-diary <task-id>]` | Change what a Bot answers and does, what it and its new Tasks run on, or where it may work. A change of model ends everything it may start by itself, and taking a project away ends that for this project. Tasks there start nothing new, and what runs goes on. A Bot sees the state of its Tasks and the last words of each run. `--read-diary` lets it also look up what was said and run in the runs of one Task that it leads, in parts of limited size, until you take that back with `--no-read-diary`. `@sei` never gets this |

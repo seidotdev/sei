@@ -4626,6 +4626,9 @@ mod review;
 #[path = "exec/sandbox.rs"]
 mod sandbox;
 
+#[path = "exec/sdk.rs"]
+mod sdk;
+
 #[path = "exec/tasks.rs"]
 mod tasks;
 

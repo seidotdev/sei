@@ -1,0 +1,138 @@
+//! The same for Swift and Kotlin, where JSON is text.
+use crate::{Client, DeviceKind, Error, Following, Seen};
+use std::{path::PathBuf, sync::Arc};
+
+#[uniffi::remote(Enum)]
+pub enum DeviceKind {
+    Ios,
+    Android,
+    Desktop,
+    Web,
+    Cli,
+    Companion,
+    Worker,
+}
+
+/// What a follower gets to see, in order. An `event` is JSON.
+#[derive(uniffi::Enum)]
+pub enum SeiSeen {
+    /// It is in the history for good. If its text was shown live in `block`, it takes its place.
+    Event {
+        event: String,
+        block: Option<String>,
+        cursor: Option<String>,
+    },
+    /// Live text, at the end of what `block` shows or in place of it.
+    Text {
+        block: String,
+        text: String,
+        replace: bool,
+    },
+    /// Part of the history was purged here.
+    Purged,
+    /// What follows happens now.
+    CaughtUp,
+    /// Forget everything shown so far: the history comes anew.
+    Reset,
+    /// The Session does nothing more for now.
+    Settled {
+        status: String,
+        cursor: Option<String>,
+    },
+}
+
+fn json(text: &str) -> Result<serde_json::Value, Error> {
+    serde_json::from_str(text).map_err(|e| Error::Local {
+        why: format!("this is not JSON: {e}"),
+    })
+}
+
+/// A key for one change. The same change asked for again with it is made once.
+#[uniffi::export]
+fn new_key() -> String {
+    crate::new_key()
+}
+
+/// Answer the invitation `link`, and remember the Space in `dir` as `name`.
+#[uniffi::export(async_runtime = "tokio")]
+async fn pair(
+    dir: String,
+    link: String,
+    name: String,
+    label: String,
+    kind: DeviceKind,
+) -> Result<(), Error> {
+    crate::pair(&PathBuf::from(dir), &link, &name, &label, kind).await
+}
+
+/// The names of the Spaces that are remembered in `dir`.
+#[uniffi::export]
+fn paired(dir: String) -> Result<Vec<String>, Error> {
+    crate::paired(&PathBuf::from(dir))
+}
+
+/// Forget a Space in `dir`. The Space goes on knowing this device until that is revoked there.
+#[uniffi::export]
+fn forget(dir: String, name: String) -> Result<(), Error> {
+    crate::forget(&PathBuf::from(dir), &name)
+}
+
+/// One Space.
+#[derive(uniffi::Object)]
+pub struct SeiClient(Client);
+
+#[uniffi::export(async_runtime = "tokio")]
+impl SeiClient {
+    /// The Space called `space` in `dir`, or else the one that `dir` holds on this machine.
+    #[uniffi::constructor]
+    pub fn new(dir: String, space: Option<String>) -> Self {
+        Self(Client::new(dir, space.as_deref()))
+    }
+
+    /// Ask for something. `params` and the answer are JSON. Give a change a key.
+    pub async fn call(
+        &self,
+        method: String,
+        params: String,
+        key: Option<String>,
+    ) -> Result<String, Error> {
+        let answer = self.0.call(&method, json(&params)?, key).await?;
+        Ok(answer.to_string())
+    }
+
+    /// See what a Session did and does, until it has nothing more to do.
+    pub async fn follow(&self, session: String, cursor: Option<String>) -> Arc<SeiFollowing> {
+        Arc::new(SeiFollowing(self.0.follow(&session, cursor)))
+    }
+}
+
+/// A Session that is followed, also while the connection comes and goes.
+#[derive(uniffi::Object)]
+pub struct SeiFollowing(Following);
+
+#[uniffi::export(async_runtime = "tokio")]
+impl SeiFollowing {
+    /// What comes next, or nothing once there is nothing more to follow.
+    pub async fn next(&self) -> Result<Option<SeiSeen>, Error> {
+        Ok(self.0.next().await?.map(|(seen, cursor)| match seen {
+            Seen::Event { event, block } => SeiSeen::Event {
+                event: event.to_string(),
+                block,
+                cursor,
+            },
+            Seen::Text {
+                block,
+                text,
+                replace,
+            } => SeiSeen::Text {
+                block,
+                text,
+                replace,
+            },
+            Seen::Purged => SeiSeen::Purged,
+            Seen::CaughtUp => SeiSeen::CaughtUp,
+            Seen::Reset => SeiSeen::Reset,
+            Seen::Settled { status } => SeiSeen::Settled { status, cursor },
+        }))
+    }
+}

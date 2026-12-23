@@ -45,6 +45,8 @@ pub struct Config {
     pub listen: Option<std::net::SocketAddr>,
     /// Names, besides plain addresses, by which devices may reach this machine.
     pub host_names: Vec<String>,
+    /// Web pages that may connect, such as `https://deck.example`. None may unless named here.
+    pub web_origins: Vec<String>,
     /// Where services tell what happened, apart from everything else. It speaks plain HTTP, so
     /// something in front of it has to have the public address and its certificate.
     pub webhooks: Option<std::net::SocketAddr>,
@@ -165,6 +167,14 @@ impl Config {
             && jiff::tz::TimeZone::get(zone).is_err()
         {
             return Err(invalid(&format!("time_zone: {zone} is not an IANA zone")));
+        }
+        if let Some(origin) = config.web_origins.iter().find(|origin| {
+            let host = (origin.strip_prefix("https://")).or_else(|| origin.strip_prefix("http://"));
+            !host.is_some_and(|host| !host.is_empty() && !host.contains(['/', '*', ' ']))
+        }) {
+            return Err(invalid(&format!(
+                "web_origins: {origin:?} is not a page's origin, such as https://deck.example"
+            )));
         }
         let public = |at: Option<std::net::SocketAddr>| {
             at.is_some_and(|at| !at.ip().is_unspecified() && !sei_link::remote::private(at.ip()))
@@ -502,6 +512,26 @@ mod tests {
                 let read = read(&format!("{key} = \"{at}\"\n"));
                 assert_eq!(read.is_ok(), fits, "{key} {at}: {read:?}");
             }
+        }
+    }
+
+    #[test]
+    fn only_an_origin_can_be_a_web_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        for (origin, fits) in [
+            ("https://deck.example", true),
+            ("http://127.0.0.1:8080", true),
+            // None of these would ever match, or it would match too much.
+            ("https://deck.example/", false),
+            ("deck.example", false),
+            ("https://*.example", false),
+            ("https://", false),
+            ("null", false),
+            ("*", false),
+        ] {
+            let text = format!("web_origins = [\"{origin}\"]\n");
+            fs::write(dir.path().join("config.toml"), text).unwrap();
+            assert_eq!(Config::read(dir.path()).is_ok(), fits, "{origin}");
         }
     }
 }

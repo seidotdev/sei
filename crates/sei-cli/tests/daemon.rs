@@ -96,6 +96,32 @@ fn cli_help_and_version_never_start_or_probe_daemon() {
 }
 
 #[test]
+fn a_space_of_a_newer_sei_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = dir.path().join(uds::SOCKET);
+    runtime().block_on(async {
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let newer = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let Ok(Some(Envelope::Request { id, .. })) = frame::read(&mut stream).await else {
+                panic!("expected a greeting");
+            };
+            let ready = json!({ "protocol_version": local::PROTOCOL_VERSION + 1, "daemon_version": "99.0" });
+            let answer = json!({ "t": "res", "id": id, "ok": true, "result": ready });
+            let answer: Envelope = serde_json::from_value(answer).unwrap();
+            frame::write(&mut stream, &answer).await.unwrap();
+        };
+        let (said, ()) = tokio::join!(local::connect(dir.path(), false, None), newer);
+        let Err(LinkError::Refused(e)) = said else {
+            panic!("it was used");
+        };
+        assert!(e.message.contains("99.0"), "{}", e.message);
+    });
+}
+
+#[test]
 fn uds_socket_enforces_0600_permissions_hello_first_and_frame_cap() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("space");
@@ -137,6 +163,21 @@ fn uds_socket_enforces_0600_permissions_hello_first_and_frame_cap() {
         assert_eq!(stream.read_to_end(&mut rest).await.unwrap(), 0);
     });
     assert!(running(&home), "bad peers do not take the daemon down");
+    // One from before the versions that are still understood learns what to do.
+    runtime().block_on(async {
+        let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let hello = Envelope::Request {
+            id: "1".into(),
+            method: "session.hello".into(),
+            idempotency_key: None,
+            traceparent: None,
+            params: json!({ "protocol_version": 0 }),
+        };
+        frame::write(&mut stream, &hello).await.unwrap();
+        let said = serde_json::to_value(frame::read(&mut stream).await.unwrap()).unwrap();
+        let why = said["error"]["message"].as_str().unwrap_or_default();
+        assert!(why.contains("Upgrade the client"), "{said}");
+    });
     // A client that waits between two requests is told that the next one will not run.
     runtime().block_on(async {
         let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();

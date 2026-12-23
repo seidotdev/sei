@@ -1,11 +1,13 @@
 //! The end-to-end encrypted channel between a device and a Space, and the package a Space travels in.
 //! Nothing here opens a file or a connection.
 mod noise;
+#[cfg(not(target_arch = "wasm32"))]
 mod package;
 mod record;
 mod sign;
 
 pub use noise::{Identity, Initiator, KEY_LEN, PublicKey, Responder, initiate};
+#[cfg(not(target_arch = "wasm32"))]
 pub use package::{Open, Seal};
 pub use record::{Channel, MAX_FRAME, MAX_MESSAGE, Secure};
 pub use sign::{SIGNATURE_LEN, Signer, verify};

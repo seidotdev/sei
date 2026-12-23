@@ -11,6 +11,7 @@ workspace = true
 data-encoding = "2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 nix = { version = "0.31", features = ["fs", "user"] }
+sei-client-core = { path = "../sei-client-core" }
 sei-crypto = { path = "../sei-crypto" }
 sei-types = { path = "../sei-types" }
 serde.workspace = true

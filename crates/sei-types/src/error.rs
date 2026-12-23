@@ -31,6 +31,9 @@ pub enum ErrorCode {
     DaemonDraining,
     DaemonShuttingDown,
     RateLimited,
+    /// One that a newer version added. It is never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 impl ErrorCode {
@@ -57,7 +60,8 @@ impl ErrorCode {
             | DaemonDraining
             | DaemonShuttingDown
             | RateLimited
-            | StorageOutcomeUnknown => 1,
+            | StorageOutcomeUnknown
+            | Unknown => 1,
         }
     }
 }

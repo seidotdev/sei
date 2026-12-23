@@ -1,7 +1,7 @@
 //! Signed statements about where a Space is. They hold without a connection to it, so they may go
 //! any way, and a device that was away finds its Space again without pairing anew.
 use crate::{
-    identity::{Host, broken, key},
+    keys::{broken, key},
     offer::Paths,
 };
 use data_encoding::{BASE64, BASE64URL_NOPAD};
@@ -43,15 +43,6 @@ impl Signed {
 pub struct Keys {
     pub noise: String,
     pub signing: String,
-}
-
-impl Host {
-    pub fn keys(&self) -> Keys {
-        Keys {
-            noise: BASE64.encode(&self.noise.public()),
-            signing: BASE64.encode(&self.signing.public()),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

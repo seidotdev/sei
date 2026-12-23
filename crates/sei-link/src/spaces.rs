@@ -1,44 +1,19 @@
 //! The Spaces on other machines that this one is paired with, in `$SEI_HOME/spaces.json`. Each
 //! knows this machine by a key of its own, so two of them cannot tell that they share a device.
 use crate::{
-    identity::{self, broken, key, route},
+    identity::{self, broken},
     local::{Connection, LinkError},
-    notice::{Handoff, Kind, Notice, Signed},
-    offer::{Offer, Paths, Relay},
-    remote::{self, Greeting, Pair, Probe, Standing},
+    notice::Notice,
+    offer::{Offer, Paths},
+    remote::{self, Greeting, Probe, Standing},
 };
-use data_encoding::BASE64;
-use sei_crypto::Identity;
+pub use sei_client_core::known::Known;
 use sei_types::schema::DeviceKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fs, io, path::Path};
 
 pub const FILE: &str = "spaces.json";
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Known {
-    pub name: String,
-    /// What the Space must prove to be. Only a statement signed by its host changes it.
-    pub key: String,
-    device_key: String,
-    #[serde(flatten)]
-    pub paths: Paths,
-    /// What the Space said of itself over a connection with its key.
-    #[serde(default, flatten)]
-    is: Option<Itself>,
-}
-
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct Itself {
-    space_id: String,
-    /// The key its host signs with.
-    signing: String,
-    generation: i64,
-    /// When the last signed address was made that was taken over.
-    #[serde(default)]
-    addressed_at: i64,
-}
 
 #[derive(Default, Serialize, Deserialize)]
 struct File {
@@ -129,77 +104,11 @@ pub fn follow(home: &Path, notice: &Notice) -> io::Result<String> {
     })
 }
 
-impl Known {
-    fn keys(&self) -> io::Result<(Identity, sei_crypto::PublicKey)> {
-        Ok((
-            Identity::from_private(&key(&self.device_key)?),
-            key(&self.key)?,
-        ))
-    }
-
-    /// This Space at the host its present one handed it to.
-    fn moved(&self, handoff: &Signed) -> io::Result<Self> {
-        let is = (self.is.as_ref()).ok_or_else(|| broken("that Space was never reached"))?;
-        let handoff = Handoff::open(handoff, &is.signing)?;
-        let to = (handoff.to)
-            .filter(|_| handoff.kind == Kind::Move && handoff.space_id == is.space_id)
-            .filter(|_| handoff.generation >= is.generation)
-            .ok_or_else(|| broken("that does not say where the Space went"))?;
-        let relay = self.paths.relay.as_ref().map(|relay| Relay {
-            url: relay.url.clone(),
-            route: key(&to.keys.signing)
-                .map(|key| route(&key))
-                .unwrap_or_default(),
-        });
-        Ok(Self {
-            key: to.keys.noise,
-            // Until the new host says more, only the relay may know it.
-            paths: Paths {
-                direct: Vec::new(),
-                relay,
-            },
-            is: Some(Itself {
-                space_id: is.space_id.clone(),
-                signing: to.keys.signing,
-                generation: handoff.generation + 1,
-                addressed_at: 0,
-            }),
-            ..self.clone()
-        })
-    }
-
-    fn follow(&self, notice: &Notice) -> io::Result<Self> {
-        let mut found = self.clone();
-        for handoff in &notice.moves {
-            // Those from before the host that is known here say nothing new.
-            if let Ok(moved) = found.moved(handoff) {
-                found = moved;
-            }
-        }
-        let is = (found.is.as_mut()).ok_or_else(|| broken("that Space was never reached"))?;
-        let address = notice.address(&is.signing)?;
-        if address.space_id != is.space_id {
-            return Err(broken("that is another Space"));
-        }
-        if (address.generation, address.at) <= (is.generation, is.addressed_at)
-            || address.generation < is.generation
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "this machine already knows a newer address of that Space",
-            ));
-        }
-        (is.generation, is.addressed_at) = (address.generation, address.at);
-        found.paths = address.paths;
-        Ok(found)
-    }
-
-    /// Try every way to the Space, and say how each one went.
-    async fn dial(&self, greeting: &Greeting) -> Result<Dialled, LinkError> {
-        let (me, host) = self.keys()?;
-        let (made, probes) = remote::dial(&self.paths, &me, &host, greeting).await;
-        Ok(Dialled { made, probes })
-    }
+/// Try every way to the Space, and say how each one went.
+async fn dial(known: &Known, greeting: &Greeting) -> Result<Dialled, LinkError> {
+    let (me, host) = known.keys()?;
+    let (made, probes) = remote::dial(&known.paths, &me, &host, greeting).await;
+    Ok(Dialled { made, probes })
 }
 
 struct Dialled {
@@ -222,15 +131,7 @@ pub async fn pair(
     label: &str,
     kind: DeviceKind,
 ) -> Result<(), LinkError> {
-    let me = Identity::generate().map_err(broken)?;
-    let known = Known {
-        name: name.to_owned(),
-        key: offer.key.clone(),
-        device_key: BASE64.encode(&*me.private()),
-        paths: offer.paths.clone(),
-        is: None,
-    };
-    known.keys()?;
+    let known = Known::new(name, offer)?;
     // Kept before anything is sent: the Space may let this key in although its answer is lost.
     change(home, |file| {
         let taken = || file.spaces.iter().any(|known| known.name == name);
@@ -256,15 +157,8 @@ async fn enrol(
     label: &str,
     kind: DeviceKind,
 ) -> Result<(), LinkError> {
-    let greeting = Greeting {
-        pair: Some(Pair {
-            offer: offer.offer.clone(),
-            token: offer.token.clone(),
-            label: label.to_owned(),
-            kind,
-        }),
-    };
-    let (mut wire, standing, _) = known.dial(&greeting).await?.made?;
+    let greeting = offer.greeting(label, kind);
+    let (mut wire, standing, _) = dial(known, &greeting).await?.made?;
     if standing == Standing::Paired {
         return Ok(());
     }
@@ -274,7 +168,7 @@ async fn enrol(
             Err(_) => Ok(()),
         },
         // Whether this key is let in now tells what the lost answer would have.
-        Err(_) => known.dial(&Greeting::default()).await?.made.map(|_| ()),
+        Err(_) => dial(known, &Greeting::default()).await?.made.map(|_| ()),
     }
 }
 
@@ -298,23 +192,8 @@ pub fn learn(home: &Path, name: &str, is: &Value) -> io::Result<()> {
 
 /// Returns whether it is somewhere else now.
 fn learned(home: &Path, known: &Known, is: &Value) -> io::Result<bool> {
-    let mut now = known.clone();
-    // Only the Space itself says this: it was sealed.
-    if let Ok(paths) = serde_json::from_value(is["paths"].clone()) {
-        now.paths = paths;
-    }
-    if let Ok(itself) = serde_json::from_value::<Itself>(is.clone()) {
-        let addressed_at = known.is.as_ref().map_or(0, |is| is.addressed_at);
-        now.is = Some(Itself {
-            addressed_at,
-            ..itself
-        });
-    }
-    let moved = serde_json::from_value(is["moved"].clone()).ok();
-    if let Some(handoff) = &moved {
-        now = now.moved(handoff)?;
-    }
-    if (&now.key, &now.paths, &now.is) != (&known.key, &known.paths, &known.is) {
+    let (now, moved) = known.learned(is)?;
+    if now != *known {
         change(home, |file| {
             let same = |k: &&mut Known| k.name == known.name && k.key == known.key;
             if let Some(found) = file.spaces.iter_mut().find(same) {
@@ -323,7 +202,7 @@ fn learned(home: &Path, known: &Known, is: &Value) -> io::Result<bool> {
             Ok(())
         })?;
     }
-    Ok(moved.is_some())
+    Ok(moved)
 }
 
 /// Connect to the Space called `name` as a machine that works for it. What comes over that is for
@@ -335,7 +214,7 @@ pub async fn join(home: &Path, name: &str) -> Result<tokio::net::UnixStream, Lin
 async fn carried(
     known: &Known,
 ) -> Result<(tokio::net::UnixStream, sei_types::schema::DeviceTransport), LinkError> {
-    let (wire, standing, path) = known.dial(&Greeting::default()).await?.made?;
+    let (wire, standing, path) = dial(known, &Greeting::default()).await?.made?;
     if standing != Standing::Paired {
         return Err(LinkError::Unreachable("it only offers to pair".into()));
     }
@@ -364,68 +243,9 @@ pub async fn probe(
     name: &str,
 ) -> Result<(Vec<Probe>, Result<Value, LinkError>), LinkError> {
     let known = find(home, name)?;
-    let dialled = known.dial(&Greeting::default()).await?;
+    let dialled = dial(&known, &Greeting::default()).await?;
     let made = dialled
         .made
         .map(|(_, standing, path)| serde_json::json!({ "standing": standing, "path": path }));
     Ok((dialled.probes, made))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{identity::Host, notice::Request};
-
-    #[test]
-    fn only_a_move_of_that_space_by_its_host_leads_elsewhere() {
-        let host = || {
-            let dir = tempfile::tempdir().unwrap();
-            Host::open(dir.path()).unwrap()
-        };
-        let (now, next, other) = (host(), host(), host());
-        let known = Known {
-            name: "work".into(),
-            key: now.keys().noise,
-            device_key: String::new(),
-            paths: Paths {
-                direct: vec!["127.0.0.1:1".into()],
-                relay: None,
-            },
-            is: Some(Itself {
-                space_id: "spc_one".into(),
-                signing: now.keys().signing,
-                generation: 4,
-                addressed_at: 0,
-            }),
-        };
-        let handoff = |kind, space_id: &str, generation| Handoff {
-            kind,
-            space_id: space_id.into(),
-            generation,
-            to: Some(Request {
-                transfer: "one".into(),
-                keys: next.keys(),
-            }),
-            snapshot: String::new(),
-        };
-        let moved = known
-            .moved(
-                &handoff(Kind::Move, "spc_one", 4)
-                    .sign(&now.signing)
-                    .unwrap(),
-            )
-            .unwrap();
-        assert_eq!(moved.key, next.keys().noise);
-        assert!(moved.paths.direct.is_empty());
-        for (wrong, signer) in [
-            // Whoever got a copy is not the Space.
-            (handoff(Kind::Clone, "spc_one", 4), &now),
-            (handoff(Kind::Move, "spc_two", 4), &now),
-            // From before it came back.
-            (handoff(Kind::Move, "spc_one", 3), &now),
-            (handoff(Kind::Move, "spc_one", 4), &other),
-        ] {
-            assert!(known.moved(&wrong.sign(&signer.signing).unwrap()).is_err());
-        }
-    }
 }

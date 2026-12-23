@@ -10,6 +10,14 @@ for features in --no-default-features --all-features; do
     fi
 done
 
+# A web page has neither files, processes, a database nor a socket of its own.
+tree=$(cargo tree --locked -p sei-client-core -e normal --target wasm32-unknown-unknown)
+if grep -Eq '(^|[[:space:]])(rusqlite|tokio|nix|sei-(store|control|worker|proxy|link)) v[0-9]' <<< "$tree"; then
+    echo "sei-client-core must stay usable in a web page" >&2
+    echo "$tree" >&2
+    exit 1
+fi
+
 # Check declared dependencies, including optional and target-specific edges.
 cargo metadata --locked --format-version 1 | python3 -c '
 import json, sys

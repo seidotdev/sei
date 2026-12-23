@@ -3,22 +3,19 @@
 //!
 //! Whoever carries them, a relay above all, may drop, delay, repeat or invent messages. So only
 //! what arrives sealed decides anything that lasts.
-use crate::{
-    blob, frame,
-    local::LinkError,
-    offer::{Paths, Relay},
-    terminal,
-};
+use crate::{blob, frame, local::LinkError, offer::Paths, terminal};
 use futures_util::{
     SinkExt, StreamExt,
     stream::{FuturesUnordered, SplitSink},
 };
-use sei_crypto::{Channel, Identity, Initiator, MAX_MESSAGE, PublicKey, Responder, Secure};
+pub use sei_client_core::hail::{Greeting, NOT_FOR_ME, NOT_KNOWN, NOT_THERE, PATH, Pair, Standing};
+use sei_client_core::hail::{HINT, Hail, READY};
+use sei_crypto::{Channel, Identity, MAX_MESSAGE, PublicKey, Responder, Secure};
 use sei_types::{
     error::{ErrorCode, SeiError},
-    schema::{DeviceKind, DeviceTransport},
+    schema::DeviceTransport,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{io, net::IpAddr, sync::Mutex, time::Duration};
 use tokio::{
@@ -36,7 +33,6 @@ use tokio_tungstenite::{
     },
 };
 
-pub const PATH: &str = "/v1/link";
 /// How long either side may take before the connection is verified.
 pub const HANDSHAKE: Duration = Duration::from_secs(5);
 const RESEND: Duration = Duration::from_secs(1);
@@ -46,40 +42,8 @@ const SILENCE: Duration = Duration::from_secs(80);
 /// How long one message may wait for a side that does not read.
 const STALLED: Duration = Duration::from_secs(5);
 
-/// The only thing ever sent in the clear, five bytes in all. Anybody on the way can send one, so
-/// it is a reason to try again later or elsewhere, and never to forget a pairing.
-const HINT: &[u8; 4] = b"SEI\x01";
-pub const NOT_FOR_ME: u8 = 1;
-pub const NOT_KNOWN: u8 = 2;
-/// From a relay: the Space is not connected to it, or has no room.
-pub const NOT_THERE: u8 = 3;
-
 pub type Outgoing = MaybeTlsStream<TcpStream>;
 pub type Socket<S> = WebSocketStream<S>;
-
-/// What the first message asks for. It can be a replay, so nothing is decided on it alone.
-#[derive(Default, Serialize, Deserialize)]
-pub struct Greeting {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pair: Option<Pair>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct Pair {
-    pub offer: String,
-    pub token: String,
-    pub label: String,
-    pub kind: DeviceKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Standing {
-    Paired,
-    /// Nothing but pairing can be done on this connection.
-    Pairing,
-    Revoked,
-}
 
 fn limits() -> WebSocketConfig {
     WebSocketConfig::default()
@@ -111,11 +75,12 @@ fn late() -> LinkError {
     LinkError::Unreachable("it did not answer in time".into())
 }
 
-/// Take a network connection as a WebSocket. Only a client of Sei's can make one: a web page
-/// always names its origin, and one that had its own name point here names that as the host.
+/// Take a network connection as a WebSocket. A web page always names its origin, so only the pages
+/// in `origins` can make one, and one that had its own name point here names that as the host.
 pub async fn accept(
     stream: TcpStream,
     names: &[String],
+    origins: &[String],
 ) -> Result<WebSocketStream<TcpStream>, LinkError> {
     let _ = stream.set_nodelay(true);
     #[allow(clippy::result_large_err)] // The library's own signature.
@@ -130,10 +95,11 @@ pub async fn accept(
         if request.uri().path() != PATH {
             return refuse(StatusCode::NOT_FOUND);
         }
-        if headers.contains_key("origin")
-            || headers.contains_key("cookie")
-            || !host.is_some_and(|host| named(host, names))
-        {
+        let page = match headers.get("origin") {
+            Some(origin) => origins.iter().any(|known| origin == known.as_str()),
+            None => !headers.contains_key("cookie"),
+        };
+        if !page || !host.is_some_and(|host| named(host, names)) {
             return refuse(StatusCode::FORBIDDEN);
         }
         Ok(response)
@@ -267,8 +233,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Caller<S> {
     }
 }
 
-const READY: &[u8] = b"{\"ready\":true}";
-
 fn standing(standing: Standing) -> Vec<u8> {
     json!(standing).to_string().into_bytes()
 }
@@ -286,54 +250,22 @@ pub async fn call<S: AsyncRead + AsyncWrite + Unpin>(
     host: &PublicKey,
     greeting: &Greeting,
 ) -> Result<(Wire<S>, Standing), LinkError> {
-    let payload = serde_json::to_vec(greeting).map_err(io::Error::from)?;
-    let (initiator, first) = sei_crypto::initiate(me, host, &payload).map_err(broken)?;
+    let hail = Hail::new(me, host, greeting)?;
     let answered = async {
-        put(&mut ws, first.clone()).await?;
+        put(&mut ws, hail.first.clone()).await?;
         loop {
             match timeout(RESEND, next(&mut ws)).await {
                 Ok(answer) => return answer,
-                Err(_) => put(&mut ws, first.clone()).await?,
+                Err(_) => put(&mut ws, hail.first.clone()).await?,
             }
         }
     };
     let answer = (timeout(HANDSHAKE, answered).await).map_err(|_| late())??;
-    let (mut secure, standing) = finish(initiator, &answer)?;
-    if standing == Standing::Revoked {
-        return Err(refused(
-            ErrorCode::DeviceRevoked,
-            "this device was revoked; pair it again to use it",
-        ));
-    }
+    let (mut secure, standing) = hail.answered(&answer)?;
     for message in secure.seal(Channel::Rpc, READY).map_err(broken)? {
         put(&mut ws, message).await?;
     }
     Ok((Wire { ws, secure }, standing))
-}
-
-fn finish(initiator: Initiator, answer: &[u8]) -> Result<(Secure, Standing), LinkError> {
-    // Nothing secret went out: the first message can be read by nobody but the right host.
-    let stranger = || {
-        refused(
-            ErrorCode::FingerprintMismatch,
-            "what answered is not the Space this device was paired with, so nothing was sent to \
-             it. If the Space's keys were replaced on purpose, pair again",
-        )
-    };
-    if let Some(code) = answer.strip_prefix(HINT).filter(|_| answer.len() == 5) {
-        return Err(match code[0] {
-            NOT_FOR_ME => stranger(),
-            NOT_KNOWN => LinkError::Unreachable(
-                "the Space does not know this device, or the invitation is used up; if that \
-                 stays so, pair again"
-                    .into(),
-            ),
-            _ => LinkError::Unreachable("the Space is not connected to the relay now".into()),
-        });
-    }
-    let (secure, payload) = initiator.finish(answer).map_err(|_| stranger())?;
-    let standing = serde_json::from_slice(&payload).map_err(|_| stranger())?;
-    Ok((secure, standing))
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
@@ -526,6 +458,7 @@ pub struct Probe {
 /// Whether `url` leads through the private network that Tailscale makes.
 fn through(url: &str) -> DeviceTransport {
     let host = url.split("://").nth(1).unwrap_or(url);
+    let host = host.split_once('/').map_or(host, |(host, _)| host);
     let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
     match host.parse::<IpAddr>() {
         Ok(ip) => network(ip),
@@ -569,13 +502,12 @@ pub async fn dial(
     Result<(Wire<Outgoing>, Standing, DeviceTransport), LinkError>,
     Vec<Probe>,
 ) {
-    let direct = (paths.direct.iter()).map(|url| (through(url), format!("{url}{PATH}")));
-    let relay = (paths.relay.iter()).map(|Relay { url, route }| {
-        let url = url.trim_end_matches('/');
-        (DeviceTransport::E2eeRelay, format!("{url}{PATH}/{route}"))
-    });
-    let mut tries: FuturesUnordered<_> = (direct.chain(relay))
-        .map(|(path, url)| async move {
+    let mut tries: FuturesUnordered<_> = (paths.addresses())
+        .map(|(url, relay)| async move {
+            let path = match relay {
+                true => DeviceTransport::E2eeRelay,
+                false => through(&url),
+            };
             let (head_start, patience) = match path {
                 DeviceTransport::Lan => (0, 350),
                 DeviceTransport::Tailscale => (150, 800),

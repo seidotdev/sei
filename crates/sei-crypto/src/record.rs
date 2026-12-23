@@ -76,7 +76,7 @@ impl Secure {
         frame.extend_from_slice(body);
         // Each frame on its own: nothing is learnt from one for the next.
         let packed = (frame.len() >= COMPRESS_FROM)
-            .then(|| zstd::bulk::compress(&frame, 0).ok())
+            .then(|| pack(&frame))
             .flatten()
             .filter(|packed| packed.len() < frame.len());
         let compressed = if packed.is_some() { COMPRESSED } else { 0 };
@@ -179,16 +179,35 @@ impl Secure {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn pack(frame: &[u8]) -> Option<Vec<u8>> {
+    zstd::bulk::compress(frame, 0).ok()
+}
+
+/// What a browser sends is short, and packing is each side's own choice.
+#[cfg(target_arch = "wasm32")]
+fn pack(_: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn unpacking(packed: &[u8]) -> Result<impl Read, Error> {
+    zstd::stream::read::Decoder::new(packed).map_err(|_| UNPACKABLE)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn unpacking(packed: &[u8]) -> Result<impl Read, Error> {
+    ruzstd::decoding::StreamingDecoder::new(packed).map_err(|_| UNPACKABLE)
+}
+
+const UNPACKABLE: Error = Error::Framing("a frame does not unpack");
+
 /// Stops at the limit, whatever size the frame claims to unpack to.
 fn unpack(packed: &[u8]) -> Result<Vec<u8>, Error> {
-    let bad = |_| Error::Framing("a frame does not unpack");
     let mut frame = Vec::new();
-    let limit = MAX_FRAME as u64 + 1;
-    (zstd::stream::read::Decoder::new(packed)
-        .map_err(bad)?
-        .take(limit))
-    .read_to_end(&mut frame)
-    .map_err(bad)?;
+    (unpacking(packed)?.take(MAX_FRAME as u64 + 1))
+        .read_to_end(&mut frame)
+        .map_err(|_| UNPACKABLE)?;
     if frame.len() > MAX_FRAME {
         return Err(Error::TooLarge);
     }

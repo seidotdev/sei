@@ -60,6 +60,7 @@ struct Open {
 pub(super) struct Network {
     listen: SocketAddr,
     names: Vec<String>,
+    origins: Vec<String>,
     relay: Option<crate::provider::Relay>,
     host: tokio::sync::OnceCell<Host>,
     offers: Mutex<HashMap<String, Open>>,
@@ -79,6 +80,7 @@ impl Network {
         Self {
             listen: (config.listen).unwrap_or((Ipv4Addr::LOCALHOST, PORT).into()),
             names: config.host_names.clone(),
+            origins: config.web_origins.clone(),
             relay: config.relay.clone(),
             host: Default::default(),
             offers: Mutex::default(),
@@ -253,7 +255,7 @@ pub(super) async fn run(shared: Arc<Shared>) {
                     let busy = busy.clone();
                     tokio::spawn(async move {
                         let _busy = busy;
-                        if let Ok(ws) = remote::accept(stream, &shared.network.names).await {
+                        if let Ok(ws) = remote::accept(stream, &shared.network.names, &shared.network.origins).await {
                             let path = remote::network(ip);
                             let _ = let_in(&shared, ws, path, slot).await;
                         }

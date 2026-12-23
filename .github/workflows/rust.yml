@@ -16,9 +16,14 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo fmt --all --check
       - run: bash scripts/check-dependencies.sh
-      - run: cargo check --locked -p sei-types --target wasm32-unknown-unknown
+      - run: cargo check --locked -p sei-client-core --target wasm32-unknown-unknown
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked -p sei-client --features bindgen -- -D warnings
       - run: cargo test --locked --workspace
       - run: python3 scripts/check-write-budget.py
       - run: python -m pip install jsonschema==4.26.0
       - run: python scripts/check-rpc-schema.py
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+      - run: cargo install wasm-bindgen-cli --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')" --locked
+      - run: bash scripts/check-web.sh

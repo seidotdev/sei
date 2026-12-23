@@ -1010,6 +1010,10 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
         .await;
         return;
     }
+    if let Err(e) = sei_link::rpc::admits(&params) {
+        let _ = reply(&mut stream, id, Err(e)).await;
+        return;
+    }
     // Being paired keeps the daemon up for a device, whether it is connected or not.
     let keep_alive =
         params["keep_alive"].as_bool().unwrap_or(false) && matches!(caller, Caller::Local(_));

@@ -1,0 +1,16 @@
+{
+  "name": "@sei_dev/sdk",
+  "version": "0.1.0",
+  "description": "Use a Sei Space from a web page",
+  "license": "MIT",
+  "repository": "github:seidotdev/sei",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./core.wasm": "./core_bg.wasm"
+  },
+  "files": ["index.js", "index.d.ts", "core.js", "core.d.ts", "core_bg.wasm"]
+}

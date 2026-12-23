@@ -1,6 +1,8 @@
 //! The link that lets one device pair. Everything in it sits behind the `#`, which browsers never
 //! send to a server.
+use crate::hail::{Greeting, PATH, Pair};
 use data_encoding::BASE64URL_NOPAD;
+use sei_types::schema::DeviceKind;
 use serde::{Deserialize, Serialize};
 use std::io;
 
@@ -27,6 +29,18 @@ pub struct Paths {
     pub relay: Option<Relay>,
 }
 
+impl Paths {
+    /// The WebSockets to try, and which of them lead through a relay. The better ones are first.
+    pub fn addresses(&self) -> impl Iterator<Item = (String, bool)> {
+        let direct = (self.direct.iter()).map(|url| (format!("{url}{PATH}"), false));
+        let relay = (self.relay.iter()).map(|Relay { url, route }| {
+            let url = url.trim_end_matches('/');
+            (format!("{url}{PATH}/{route}"), true)
+        });
+        direct.chain(relay)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Relay {
     pub url: String,
@@ -34,6 +48,18 @@ pub struct Relay {
 }
 
 impl Offer {
+    /// What a device that calls itself `label` says to be let in.
+    pub fn greeting(&self, label: &str, kind: DeviceKind) -> Greeting {
+        Greeting {
+            pair: Some(Pair {
+                offer: self.offer.clone(),
+                token: self.token.clone(),
+                label: label.to_owned(),
+                kind,
+            }),
+        }
+    }
+
     pub fn link(&self) -> io::Result<String> {
         Ok(PREFIX.to_owned() + &BASE64URL_NOPAD.encode(&serde_json::to_vec(self)?))
     }

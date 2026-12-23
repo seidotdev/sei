@@ -1,0 +1,73 @@
+// The web package against a real daemon, over a network that fails. Prints what it saw as JSON.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import net from "node:net";
+import { fileURLToPath } from "node:url";
+import { SeiClient, load, newKey, pair } from "@sei_dev/sdk";
+
+const [link, session] = process.argv.slice(2);
+await load(await readFile(fileURLToPath(import.meta.resolve("@sei_dev/sdk/core.wasm"))));
+
+await assert.rejects(pair("nothing"), { code: "INVALID_PARAMS", passes: false });
+const paired = await pair(link, { label: "page" });
+await assert.rejects(pair(link, { label: "page" }), { name: "SeiError" });
+
+// A way there that can fail.
+const straight = JSON.parse(paired).direct[0];
+const to = new URL(straight);
+let mode = "pass";
+const open = new Set();
+const way = net.createServer((near) => {
+  const far = net.connect(to.port, to.hostname);
+  open.add(near);
+  const end = () => (near.destroy(), far.destroy(), open.delete(near));
+  near.on("data", (data) => far.write(data)).on("close", end).on("error", end);
+  far.on("data", (data) => (mode === "pass" ? near.write(data) : end()));
+  far.on("close", end).on("error", end);
+});
+await new Promise((listens) => way.listen(0, "127.0.0.1", listens));
+const detour = JSON.stringify({
+  ...JSON.parse(paired),
+  direct: [`ws://127.0.0.1:${way.address().port}`],
+});
+
+// The Space says where it really is, so only the first connection goes that way.
+let kept;
+const client = new SeiClient(detour, { changed: (known) => (kept = known) });
+assert.deepEqual((await client.call("agent.queue_list", { target: session })).items, []);
+assert.equal(JSON.parse(kept).direct[0], straight);
+
+const all = [];
+let live = "";
+let cut;
+for await (const seen of new SeiClient(detour).follow(session)) {
+  if (seen.type === "event") all.push(seen.event.id);
+  if (seen.type === "text") live = seen.replace ? seen.text : live + seen.text;
+  if (seen.type === "settled") assert.equal(seen.status, "idle");
+  if (seen.type === "caught_up" && cut) await client.call("session.stop", { session_id: session });
+  if (!cut && live.includes("Applying migration 3")) {
+    cut = { cursor: seen.cursor, shown: all.length };
+    // The Space takes the message, and its answer never comes.
+    mode = "lose";
+    await client.call(
+      "agent.send",
+      { target: session, content: "then test it" },
+      { key: newKey() },
+    );
+    for (const near of open) near.destroy();
+  }
+}
+assert(cut);
+
+// Somebody else goes on from there.
+const rest = [];
+for await (const seen of new SeiClient(kept).follow(session, { cursor: cut.cursor })) {
+  if (seen.type === "event") rest.push(seen.event.id);
+}
+assert(rest.length);
+assert.deepEqual(rest, all.slice(cut.shown));
+
+await assert.rejects(client.call("project.add"), { code: "SCOPE_FORBIDDEN", passes: false });
+await client.close();
+way.close();
+console.log(JSON.stringify(all));

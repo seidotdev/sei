@@ -5,6 +5,7 @@ use crate::{
     terminal::{self, Said},
     uds,
 };
+use sei_client_core::rpc::{self, Heard, Told};
 use sei_types::{
     envelope::{Envelope, Reply},
     error::{ErrorCode, SeiError},
@@ -24,7 +25,7 @@ use std::{
 };
 use tokio::{net::UnixStream, sync::mpsc, time::Instant};
 
-pub const PROTOCOL_VERSION: u64 = 1;
+pub use sei_client_core::rpc::PROTOCOL_VERSION;
 // Measured cold start: 31 ms median, 271 ms worst over 20 launches including first-time
 // migration. The bound leaves room for slow disks and large upgrades.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,6 +47,17 @@ pub enum LinkError {
 impl From<io::Error> for LinkError {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
+    }
+}
+
+impl From<sei_client_core::Error> for LinkError {
+    fn from(e: sei_client_core::Error) -> Self {
+        use sei_client_core::Error::*;
+        match e {
+            Refused(e) => Self::Refused(e),
+            Unreachable(why) => Self::Unreachable(why),
+            Broken(why) => Self::Io(io::Error::new(io::ErrorKind::InvalidData, why)),
+        }
     }
 }
 
@@ -109,14 +121,11 @@ impl Connection {
     }
 
     async fn hello(&mut self, keep_alive: bool) -> Result<Value, LinkError> {
-        let hello = json!({
-            "protocol_version": PROTOCOL_VERSION,
-            "client": { "kind": "cli", "version": env!("CARGO_PKG_VERSION") },
-            "capabilities": [],
-            "keep_alive": keep_alive,
-        });
-        self.exchange("session.hello", hello, None, &mut |_, _| {})
-            .await
+        let mut hello = rpc::hello("cli", env!("CARGO_PKG_VERSION"));
+        hello["keep_alive"] = json!(keep_alive);
+        let ready = (self.exchange("session.hello", hello, None, &mut |_| {})).await?;
+        rpc::fits(&ready)?;
+        Ok(ready)
     }
 
     /// Greet a Space on another machine over `stream`, which leads to it.
@@ -159,13 +168,16 @@ impl Connection {
             idempotency_key.is_some() || params["wait"] == true || method == "session.attach";
         let mut lost = 0;
         loop {
-            let sent = self.exchange(
-                method,
-                params.clone(),
-                idempotency_key.clone(),
-                &mut on_event,
-            );
-            let result = sent.await;
+            let result = self
+                .exchange(
+                    method,
+                    params.clone(),
+                    idempotency_key.clone(),
+                    &mut |told| {
+                        on_event(&told.topic, &told.data);
+                    },
+                )
+                .await;
             let next = match &result {
                 // It was refused, not run, so the daemon that comes next can have it.
                 Err(LinkError::Refused(e)) => e.code == ErrorCode::DaemonShuttingDown,
@@ -190,12 +202,13 @@ impl Connection {
         }
     }
 
+    /// Ask once, over this connection only.
     async fn exchange(
         &mut self,
         method: &str,
         params: Value,
         idempotency_key: Option<String>,
-        on_event: &mut impl FnMut(&str, &Value),
+        on_event: &mut impl FnMut(Told),
     ) -> Result<Value, LinkError> {
         let id = self.ask(method, params, idempotency_key).await?;
         loop {
@@ -206,7 +219,15 @@ impl Connection {
         }
     }
 
-    async fn ask(
+    /// The next thing the Space says about request `id`. Dropped halfway, this leaves the
+    /// connection of no more use.
+    pub async fn hear(&mut self, id: &str) -> Result<Heard, LinkError> {
+        let frame = frame::read(&mut self.stream).await?.ok_or_else(closed)?;
+        Ok(rpc::heard(id, frame)?)
+    }
+
+    /// Ask, and leave the answer for [`Self::hear`]. Returns the request's name.
+    pub async fn ask(
         &mut self,
         method: &str,
         params: Value,
@@ -214,13 +235,7 @@ impl Connection {
     ) -> Result<String, LinkError> {
         self.next += 1;
         let id = self.next.to_string();
-        let request = Envelope::Request {
-            id: id.clone(),
-            method: method.into(),
-            idempotency_key,
-            traceparent: None,
-            params,
-        };
+        let request = rpc::request(id.clone(), method, params, idempotency_key);
         let sent = frame::write(&mut self.stream, &request).await;
         // Not all of it got through, so nothing ran.
         sent.map_err(|e| match e.kind() {
@@ -268,7 +283,7 @@ impl Connection {
                 }
                 let frame = (body.map(|body| serde_json::from_slice(&body)).transpose())
                     .map_err(io::Error::from)?;
-                if let Some(result) = answer(&id, frame, &mut |_, _| {})? {
+                if let Some(result) = answer(&id, frame, &mut |_| {})? {
                     return Ok(result);
                 }
             }
@@ -342,9 +357,9 @@ impl Connection {
             let frame = (body.map(|body| serde_json::from_slice(&body)).transpose())
                 .map_err(io::Error::from)?;
             let mut promise = None;
-            let done = answer(&id, frame, &mut |topic, data| {
-                if topic == "blob.open" {
-                    promise = serde_json::from_value(data.clone()).ok();
+            let done = answer(&id, frame, &mut |told| {
+                if told.topic == "blob.open" {
+                    promise = serde_json::from_value(told.data).ok();
                 }
             })?;
             if let (Some(promise), Some(hash)) = (promise, hash.take()) {
@@ -359,36 +374,24 @@ impl Connection {
     }
 }
 
+fn closed() -> LinkError {
+    LinkError::Unreachable("the daemon closed the connection".into())
+}
+
 /// What a frame says about request `id`: its result, or nothing yet.
 fn answer(
     id: &str,
     frame: Option<Envelope>,
-    on_event: &mut impl FnMut(&str, &Value),
+    on_event: &mut impl FnMut(Told),
 ) -> Result<Option<Value>, LinkError> {
-    match frame {
-        // It names no request: the daemon closes, and read nothing more.
-        Some(Envelope::Response {
-            id,
-            reply: Reply::Failure { error, .. },
-        }) if id.is_empty() => Err(LinkError::Refused(error)),
-        Some(Envelope::Response { id: got, reply }) if got == id => match reply {
-            Reply::Success { result, .. } => Ok(Some(result)),
-            Reply::Failure { error, .. } => Err(LinkError::Refused(error)),
-        },
-        Some(Envelope::Event {
-            sub_id,
-            topic,
-            data,
-            ..
-        }) if sub_id == id => {
-            on_event(&topic, &data);
-            Ok(None)
+    Ok(match rpc::heard(id, frame.ok_or_else(closed)?)? {
+        Heard::Done(result) => Some(result),
+        Heard::Told(told) => {
+            on_event(told);
+            None
         }
-        Some(_) => Ok(None),
-        None => Err(LinkError::Unreachable(
-            "the daemon closed the connection".into(),
-        )),
-    }
+        Heard::Nothing => None,
+    })
 }
 
 /// Create the Space directory as a private directory.
@@ -635,7 +638,8 @@ mod tests {
     async fn greet(stream: &mut UnixStream, home: &Path) {
         let (id, _) = asked(stream).await;
         let meta = fs::metadata(home).unwrap();
-        let result = json!({ "home": { "dev": meta.dev(), "ino": meta.ino() } });
+        let result = json!({ "protocol_version": PROTOCOL_VERSION,
+            "home": { "dev": meta.dev(), "ino": meta.ino() } });
         answer(stream, id, json!({ "ok": true, "result": result })).await;
     }
 

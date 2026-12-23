@@ -1,9 +1,10 @@
 //! The Space's own keys, in `$SEI_HOME/host-identity.json`. They are made for this alone: never an
 //! SSH key, never in the database, never in a keychain that would hold up an unattended start.
-use data_encoding::{BASE64, BASE64URL_NOPAD};
-use sei_crypto::{Identity, KEY_LEN, PublicKey, Signer};
+use crate::notice::Keys;
+use data_encoding::BASE64;
+pub use sei_client_core::keys::{broken, key, route};
+use sei_crypto::{Identity, Signer};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     io::{Read, Write},
@@ -50,19 +51,13 @@ impl Host {
     pub fn route(&self) -> String {
         route(&self.signing.public())
     }
-}
 
-pub fn route(signing: &PublicKey) -> String {
-    BASE64URL_NOPAD.encode(&Sha256::digest(signing)[..16])
-}
-
-pub(crate) fn broken(e: impl std::fmt::Display) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
-}
-
-pub fn key(text: &str) -> io::Result<[u8; KEY_LEN]> {
-    let bytes = BASE64.decode(text.as_bytes()).map_err(broken)?;
-    bytes.try_into().map_err(|_| broken("a key has 32 bytes"))
+    pub fn keys(&self) -> Keys {
+        Keys {
+            noise: BASE64.encode(&self.noise.public()),
+            signing: BASE64.encode(&self.signing.public()),
+        }
+    }
 }
 
 /// Refuses a link, and a file that anybody else can read or that is somebody else's.

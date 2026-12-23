@@ -1,5 +1,5 @@
 use sei_types::{
-    envelope::{Envelope, RPC_SCHEMA},
+    envelope::{Envelope, RPC_SCHEMA, Reply},
     error::ErrorCode,
 };
 use serde_json::Value;
@@ -25,4 +25,15 @@ fn rpc_wire_examples_round_trip_and_inconsistent_replies_fail() {
         let code: ErrorCode = serde_json::from_value(name.clone()).unwrap();
         assert_eq!(serde_json::to_value(code).unwrap(), *name);
     }
+    // What a newer version says is still an answer, and not the end of the connection.
+    let newer = serde_json::json!({ "t": "res", "id": "r_1", "ok": false,
+        "error": { "code": "ADDED_LATER", "message": "no", "retryable": false } });
+    let Envelope::Response {
+        reply: Reply::Failure { error, .. },
+        ..
+    } = serde_json::from_value(newer).unwrap()
+    else {
+        panic!("it was not understood");
+    };
+    assert_eq!((error.code, &*error.message), (ErrorCode::Unknown, "no"));
 }

@@ -38,7 +38,7 @@ pub fn run(dir: &Path, args: &[&str]) -> (i32, String, String) {
     )
 }
 
-fn invite(dir: &Path, more: &[&str]) -> String {
+pub fn invite(dir: &Path, more: &[&str]) -> String {
     let (code, made, said) = run(dir, &[&["device", "pair", "--json"], more].concat());
     assert_eq!(code, 0, "{said}");
     let made: serde_json::Value = serde_json::from_str(&made).unwrap();

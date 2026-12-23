@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/sei-types", "crates/sei-crypto", "crates/sei-store", "crates/sei-link", "crates/sei-proxy", "crates/sei-relay", "crates/sei-worker", "crates/sei-control", "crates/sei-cli"]
+members = ["crates/sei-types", "crates/sei-crypto", "crates/sei-store", "crates/sei-client-core", "crates/sei-client", "crates/sei-link", "crates/sei-proxy", "crates/sei-relay", "crates/sei-worker", "crates/sei-control", "crates/sei-cli"]
 exclude = ["vendor/transcript-ir"]
 resolver = "3"
 
@@ -28,3 +28,11 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
+
+# A page loads this over the network.
+[profile.web]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

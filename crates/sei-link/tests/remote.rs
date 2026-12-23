@@ -173,9 +173,11 @@ async fn lan_listener_rejects_plaintext_http_and_forged_origin_dns_rebinding() {
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
-            tokio::spawn(
-                async move { remote::accept(stream, &["home.test".into()]).await.is_ok() },
-            );
+            tokio::spawn(async move {
+                let origins = ["https://deck.test".into()];
+                let accepted = remote::accept(stream, &["home.test".into()], &origins).await;
+                accepted.is_ok()
+            });
         }
     });
     let ask = async |path: &str, header: Option<(&'static str, &str)>| {
@@ -194,6 +196,8 @@ async fn lan_listener_rejects_plaintext_http_and_forged_origin_dns_rebinding() {
         ("origin", "https://evil.test"),
         ("origin", "null"),
         ("origin", "http://127.0.0.1"),
+        ("origin", "http://deck.test"),
+        ("origin", "https://deck.test.evil.test"),
         ("cookie", "a=b"),
         ("host", "evil.test"),
         ("host", "evil.test:80"),
@@ -201,6 +205,8 @@ async fn lan_listener_rejects_plaintext_http_and_forged_origin_dns_rebinding() {
     ] {
         assert!(!ask(remote::PATH, Some(header)).await, "{header:?}");
     }
+    // The one page that was named.
+    assert!(ask(remote::PATH, Some(("origin", "https://deck.test"))).await);
     for host in ["localhost", "127.0.0.1:1", "[::1]:7345", "HOME.test:7345"] {
         assert!(ask(remote::PATH, Some(("host", host))).await, "{host}");
     }
