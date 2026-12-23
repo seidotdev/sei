@@ -196,6 +196,17 @@ impl Proxy {
         self.credentials.iter().filter(used).collect()
     }
 
+    /// The ways in which this harness can be asked to reach its model.
+    pub fn speaks(&self, harness: &str) -> Vec<ModelApi> {
+        let its = self
+            .credentials
+            .iter()
+            .filter(|c| c.harness.as_deref() == Some(harness));
+        let mut all: Vec<_> = its.filter_map(Credential::api).collect();
+        all.dedup();
+        all
+    }
+
     /// The credentials for models, for whoever chooses between them.
     pub fn lanes(&self) -> Vec<Lane> {
         let models = self.credentials.iter().filter(|c| c.kind == Kind::Llm);

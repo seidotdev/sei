@@ -7,8 +7,8 @@ use rusqlite::{Connection, Row, Transaction};
 use sei_types::{
     id::{HookId, PluginId, ProjectId},
     store::{
-        Plugin, PluginBinding, PluginCall, PluginCallView, PluginContent, PluginDecision,
-        PluginHook, PluginOutcome, PluginStore, StoreResult,
+        HarnessCheck, Plugin, PluginBinding, PluginCall, PluginCallView, PluginContent,
+        PluginDecision, PluginHook, PluginOutcome, PluginStore, StoreResult,
     },
 };
 use std::collections::BTreeMap;
@@ -148,7 +148,9 @@ fn install(tx: &Transaction<'_>, project: ProjectId, new: &PluginContent) -> Res
 fn bindings(db: &Connection, project: Option<ProjectId>) -> Result<Vec<PluginBinding>> {
     let mut query = db.prepare_cached(
         "SELECT b.project_id,b.capability,b.version,b.plugin_id,b.bound_at,p.package,p.removed_at IS NULL,
-                p.manifest_json->('$.provides.'||json_quote(b.capability)||'.version')
+                p.manifest_json->('$.provides.'||json_quote(b.capability)||'.version'),
+                p.manifest_json->('$.harnesses.'||json_quote(substr(b.capability,8))||'.version'),
+                b.capability LIKE 'plugin/%'
          FROM plugin_bindings b JOIN plugins p ON p.id=b.plugin_id
          WHERE ?1 IS NULL OR b.project_id=?1 ORDER BY 1,2,3",
     )?;
@@ -157,8 +159,9 @@ fn bindings(db: &Connection, project: Option<ProjectId>) -> Result<Vec<PluginBin
     while let Some(row) = rows.next()? {
         let id = |n| row.get::<_, String>(n);
         let version: u32 = row.get(2)?;
+        let harness: bool = row.get(9)?;
         let there: Option<u32> = row
-            .get::<_, Option<String>>(7)?
+            .get::<_, Option<String>>(if harness { 8 } else { 7 })?
             .and_then(|v| v.parse().ok());
         let broken = match (row.get(6)?, there == Some(version)) {
             (true, true) => None,
@@ -218,7 +221,11 @@ fn bind(
 ) -> Result<()> {
     let plugin = (some(tx, "p.id=?", &plugin.to_string())?.pop())
         .ok_or(StoreError::CannotRun("there is no such plugin"))?;
-    if plugin.content.manifest["provides"][capability]["version"] != version {
+    let offers = match capability.strip_prefix("plugin/") {
+        Some(harness) => &plugin.content.manifest["harnesses"][harness],
+        None => &plugin.content.manifest["provides"][capability],
+    };
+    if offers["version"] != version {
         return Err(StoreError::CannotRun("that plugin does not offer this"));
     }
     let project = plugin.project;
@@ -278,6 +285,22 @@ fn hooks(db: &Connection, also: &str, of: &str) -> Result<Vec<PluginHook>> {
                 (true, false) => Some("the plugin no longer does this as you approved it".into()),
                 (false, _) => Some("the plugin was removed".into()),
             },
+        });
+    }
+    Ok(all)
+}
+
+fn harness_checks(db: &Connection, harness: &str) -> Result<Vec<HarnessCheck>> {
+    let mut query = db.prepare_cached(
+        "SELECT print,missing_json,checked_at FROM harness_checks WHERE harness=? ORDER BY checked_at DESC",
+    )?;
+    let mut rows = query.query([harness])?;
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        all.push(HarnessCheck {
+            print: row.get(0)?,
+            missing: serde_json::from_str(&row.get::<_, String>(1)?)?,
+            checked_at: row.get(2)?,
         });
     }
     Ok(all)
@@ -460,6 +483,34 @@ impl PluginStore for StorePool {
             }
         })
         .await
+    }
+
+    async fn keep_harness_check(
+        &self,
+        harness: &str,
+        print: &str,
+        missing: &[String],
+    ) -> StoreResult<HarnessCheck> {
+        let (harness, print) = (harness.to_owned(), print.to_owned());
+        let missing = missing.to_vec();
+        self.queued(move |tx| {
+            tx.execute(
+                &format!(
+                    "INSERT INTO harness_checks(harness,print,missing_json,checked_at) VALUES(?,?,?,{NOW})
+                     ON CONFLICT DO UPDATE SET missing_json=excluded.missing_json,checked_at=excluded.checked_at"
+                ),
+                (&harness, &print, serde_json::to_string(&missing)?),
+            )?;
+            (harness_checks(tx, &harness)?.into_iter())
+                .find(|check| check.print == print)
+                .ok_or(StoreError::Reconcile)
+        })
+        .await
+    }
+
+    async fn harness_checks(&self, harness: &str) -> StoreResult<Vec<HarnessCheck>> {
+        let harness = harness.to_owned();
+        self.reading(move |db| harness_checks(db, &harness)).await
     }
 
     async fn plugin_hooks(&self, project: ProjectId) -> StoreResult<Vec<PluginHook>> {

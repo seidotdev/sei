@@ -1,0 +1,20 @@
+{
+  "sei_plugin": "1.0",
+  "id": "example/tiny",
+  "version": "1.0.0",
+  "source": "https://example.com/tiny",
+  "about": "Has the coding agent tiny-engine work in Sei",
+  "run": { "any": "translate.py" },
+  "files": ["translate.py"],
+  "harnesses": {
+    "tiny": {
+      "version": 1,
+      "about": "A small coding agent with a protocol of its own",
+      "speaks": "own",
+      "command": "tiny-engine",
+      "args": ["own", "{model}", "{url}"],
+      "env": { "TINY_KEY": "{key}" },
+      "models": ["messages"]
+    }
+  }
+}

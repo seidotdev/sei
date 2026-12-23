@@ -45,6 +45,7 @@ fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, Kept) {
         delegates: false,
         aside: false,
         engine: Engine::Codex,
+        launch: None,
         instructions: None,
         last_turn_id: None,
         returning_to: None,

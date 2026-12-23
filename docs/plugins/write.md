@@ -60,6 +60,7 @@ sei plugin call text.count --project <project-id> --input '{"text": "one two"}'
 | `needs` | What it asks other plugins for, with the version: `{"text.count": 1}` |
 | `workflows` | [Work that it carries on](#work-that-goes-on) |
 | `hooks` | [What leaves the project, before or after it does](#look-at-what-leaves) |
+| `harnesses` | [Coding agents that it makes known to Sei](#a-coding-agent) |
 | `requires` | Members of this file without which it must not run. A Sei that does not know one refuses the plugin |
 
 Raise the `version` of a capability when a question or an answer that was right before no longer is.
@@ -136,6 +137,69 @@ The program gets a `call` with the name of the hook, and this as its `input`:
 A `veto` hook has 60 seconds to give one of two `output`s: `{"ok": true}` or `{"refuse": "why"}`. Anything else stops what was about to happen, just as a refusal does. A hook cannot change what is done, and it cannot allow what the user still has to approve.
 
 The output of an `observe` hook is not used, and nobody waits for it. If too many are waiting, it is not told.
+
+## A coding agent
+
+A plugin can have Sei work with a coding agent that it does not know, or your own one. The user installs the program of that agent; it is not part of the package.
+
+```json
+"harnesses": {
+  "acme": {
+    "version": 1,
+    "about": "Acme's coding agent",
+    "speaks": "acp",
+    "command": "acme",
+    "args": ["--acp", "--model", "{model}"],
+    "env": { "ACME_BASE_URL": "{url}", "ACME_API_KEY": "{key}" },
+    "models": ["messages"]
+  }
+}
+```
+
+- `speaks`: `acp` for the [Agent Client Protocol](https://agentclientprotocol.com), version 1, on standard input and output. For any other protocol see [below](#a-protocol-of-its-own).
+- `command`: the name of the program, as in a shell. `args` and `env` are what it gets. Sei fills in these:
+
+| | |
+|---|---|
+| `{model}` | The model that the user chose |
+| `{url}`, `{key}` | Where the agent asks the model, and with what. The key is good for that only, and only while the Session has a turn. Sei puts the real one in its place |
+| `{api}` | What is at `{url}`: `messages` for `{url}/v1/messages`, or `responses` for `{url}/responses` |
+| `{port}` | A port of this machine that is free, for an agent whose parts talk to each other |
+
+- `models`: which of the two it can use.
+- `version`: goes up when the agent cannot go on with conversations that it began before.
+
+Such an agent works only in a [sandbox](../cli/commands.md#sandboxes). Have it do all that it may there without a question. When it does ask, Sei says yes, because nothing gets out.
+
+What you write here is not taken on trust. Before the agent gets any work, the user has Sei try it out:
+
+```sh
+sei provider check plugin/acme --project <project-id>
+```
+
+Sei plays the model for this, so it takes a moment and costs nothing. The agent has to:
+
+1. run a command that the model asks for, and pass on the last answer
+2. stay in its sandbox
+3. go on with a conversation in a new process, and still know what was said
+4. not do what it was refused, if it asks
+5. stop when it is told to, with everything that it started
+6. not call a turn done when the model never answered
+
+A program that does one thing and ends fails the third, so it gets no work.
+
+### A protocol of its own
+
+With `"speaks": "own"`, the program of your plugin stands between Sei and the agent and translates. Sei starts both. Your program reads and writes one JSON object per line:
+
+| Line | Meaning |
+|---|---|
+| `{"sei": {...}}` | A message of the Agent Client Protocol. Your program has the part of the agent |
+| `{"engine": "..."}` | One line that the agent wrote, or is to read |
+
+Your program runs as all plugins do: apart, without a network, and without the files of the work. The agent runs in the sandbox of the work. The agent has to talk in lines of text on its standard input and output.
+
+Pass on what the agent says, and nothing that it did not say. Sei tries it out in the same way as one that speaks the protocol itself. The folder [`crates/sei-plugin/examples/tiny`](../../crates/sei-plugin/examples/tiny) has a whole example. For Rust, the crate `sei-plugin` has the line as `harness::Line`.
 
 ## Sign it
 

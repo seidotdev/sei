@@ -109,7 +109,7 @@ With `--pass-env`, a harness holds the key itself. Instead, name the key in `con
 [[credentials]]
 name = "work"
 kind = "llm"
-harness = "codex"                          # or "claude", "pi" or "opencode"
+harness = "codex"                          # or "claude", "pi", "opencode" or "plugin/<name>"
 url = "https://api.openai.com/v1"          # Claude Code: https://api.anthropic.com
 auth = "env://OPENAI_API_KEY"              # Claude Code also needs: header = "x-api-key"
 
@@ -126,7 +126,7 @@ url = "https://github.com"
 auth = "keychain://github-token/me"
 ```
 
-For Pi and OpenCode, add `api = "messages"` or `api = "responses"`: which of the two model interfaces is at `url`. A harness can have several credentials: [the next one is used when one is at its limit](#when-an-account-is-at-its-limit).
+For Pi, OpenCode and one from a plugin, add `api = "messages"` or `api = "responses"`: which of the two model interfaces is at `url`. A harness can have several credentials: [the next one is used when one is at its limit](#when-an-account-is-at-its-limit).
 
 `auth` says where the key is kept: `env://NAME` for the environment the daemon starts in, `op://vault/item/field` for the 1Password CLI, or `keychain://service/account` for the system's keyring. Sei refuses a `config.toml` that holds the key itself. It is sent as a bearer token unless `header` names another header. Restart the daemon after a change, then allow each project what it needs:
 
@@ -276,7 +276,8 @@ A rollback is refused while any session's turn is running in the same checkout, 
 
 | Command | Description |
 |---|---|
-| `sei provider list [--check-updates]` | Show where Claude Code, Codex, Pi and OpenCode are on this machine, their versions, whether you are signed in, and why Sei cannot use one if it cannot. OpenCode is never started to ask, because it runs only in a [sandbox](#sandboxes). `--check-updates` also asks the public npm registry for the newest versions, and looks up the public list of engines that speak the Agent Client Protocol. Sei keeps that list, shows it offline too, and runs only OpenCode of it: the others need a login that a sandbox does not have. `sei exec --harness` with one of them exits `3`, and the engine is not started |
+| `sei provider list [--check-updates]` | Show where Claude Code, Codex, Pi and OpenCode are on this machine, their versions, whether you are signed in, and why Sei cannot use one if it cannot. OpenCode is never started to ask, because it runs only in a [sandbox](#sandboxes). `--check-updates` also asks the public npm registry for the newest versions, and looks up the public list of engines that speak the Agent Client Protocol. Sei keeps that list, shows it offline too, and runs only OpenCode of it by itself. Another one can come [from a plugin](#coding-agents-from-a-plugin). `sei exec --harness` with one of them exits `3`, and the engine is not started |
+| `sei provider check <name> [--project <project-id>] [--json]` | Try out what a coding CLI really does in a [sandbox](#sandboxes): whether it runs what the model wants, stays inside, goes on with a conversation, takes a no, stops, and admits a failure. Sei plays the model, so this costs nothing. Exits `1` if something is missing. That CLI then gets no work in a sandbox until it, or how it is paid for, changes and passes. One [from a plugin](#coding-agents-from-a-plugin) has to pass before its first work |
 | `sei provider install <name>...` | Run the vendor's official installer for a CLI that is not here yet; `--top3` does all three. Anything already here is reported and left alone, even if it is broken. The installer decides where the CLI goes and may add that directory to your shell profile |
 | `sei provider update <name>` | Update a CLI with its own update command. One from Homebrew is left to `brew upgrade` |
 | `sei agents [--json]` | List your delegated Sessions with their status and whether a turn is running now. `pending` means the reply came but a command or subagent it started is still running. Read-only; it never wakes anything |
@@ -371,6 +372,22 @@ sei plugin unhook <hook-id>
 - **It cannot be asked:** that counts as a no. This is so when the plugin was removed, when a new version no longer has the hook, or when it gives no clear answer in 60 seconds.
 - **What it cannot do:** change what is sent, or approve something for you.
 - **One that only looks** never holds anything up. If it fails, you see that in `sei plugin calls`.
+
+#### Coding agents from a plugin
+
+A plugin can also bring a coding agent that Sei does not know. You install that agent yourself. Then:
+
+```sh
+sei plugin bind <plugin-id> plugin/acme
+sei project outbound <project-id> --allow llm:acme-work:<model>
+sei provider check plugin/acme --project <project-id>            # try it out; costs nothing
+sei exec --workspace <workspace-id> --harness plugin/acme --model <model> "Fix the login test"
+```
+
+- **Its model:** keep a [credential](#credentials-that-sei-keeps) for it, with `harness = "plugin/acme"` and `api`. It has no other way to a model, and always needs `--model`.
+- **It has to pass first:** `sei provider check` has it work in a sandbox of its own and looks at what it really does. It shows each point with `yes` or `no`. With one `no` it gets no work, and you read why.
+- **Only as it was tried:** if its program, the plugin, its credential, or Sei's sandbox changes, it gets no work until you try it out again. Your choice with `bind` stays, and so do its Sessions.
+- **Where it works:** only in a [sandbox](#sandboxes) on this machine, not on other machines, and not for a Bot itself.
 
 ## Bots
 

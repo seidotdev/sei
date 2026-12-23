@@ -25,6 +25,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, tokio::sync::mpsc::UnboundedRece
         delegates: false,
         aside: false,
         engine: Engine::Claude,
+        launch: None,
         instructions: Some("Answer in English.".into()),
         last_turn_id: None,
         returning_to: None,

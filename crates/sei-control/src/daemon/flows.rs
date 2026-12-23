@@ -79,8 +79,8 @@ async fn can(shared: &Shared, due: &DueFlow, next: &Next) -> Result<(), SeiError
     let Some(harness) = wanted else {
         return Ok(());
     };
-    if matches!(harness, "pi" | "opencode") {
-        // It runs in a sandbox, where these two start only with a model that the user allowed.
+    if matches!(harness, "pi" | "opencode") || harness.starts_with(harnesses::PLUGIN) {
+        // It runs in a sandbox, where these start only with a model that the user allowed.
         return Err(invalid(&format!(
             "{harness} has to be told its model in a sandbox, and a plugin cannot choose one"
         )));

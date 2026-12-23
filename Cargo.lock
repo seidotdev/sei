@@ -3080,6 +3080,7 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
+ "data-encoding",
  "futures-util",
  "git-cow",
  "jiff 1.1.1",
@@ -3089,6 +3090,7 @@ dependencies = [
  "sei-claude-agent-sdk",
  "sei-codex-app-server-client",
  "sei-link",
+ "sei-plugin",
  "sei-types",
  "serde",
  "serde_json",

@@ -47,6 +47,7 @@ mod estop;
 mod feed;
 mod flows;
 mod guards;
+mod harnesses;
 mod hosts;
 mod lent;
 mod memory;
@@ -55,6 +56,7 @@ mod network;
 mod notices;
 mod observe;
 mod plugins;
+mod prompter;
 pub(crate) mod proxy;
 mod purge;
 mod queue;
@@ -228,6 +230,8 @@ struct Shared {
     plugins: plugins::Plugins,
     flows: flows::Flows,
     guards: guards::Guards,
+    /// One harness is tried at a time.
+    trying: tokio::sync::Mutex<()>,
     /// Where services tell what happened.
     webhooks: Option<std::net::SocketAddr>,
     funnel: Option<u16>,
@@ -781,6 +785,7 @@ pub async fn run(
         plugins: Default::default(),
         flows: Default::default(),
         guards: Default::default(),
+        trying: Default::default(),
         webhooks: config.webhooks,
         funnel: config.funnel,
         observe: config.observe,
@@ -1930,6 +1935,30 @@ async fn run_turn(
     } else if !place.program.is_absolute() {
         return not_sent(&format!("{} is not on this machine", place.choice.provider));
     }
+    let apart = sei_types::sandbox::place(Path::new(&cwd)).is_some();
+    let provider = &place.choice.provider;
+    // As it is now, which can be another one than when this was asked for.
+    let chain = match host.there {
+        Some(there) if provider.starts_with(harnesses::PLUGIN) => {
+            return not_sent(&format!(
+                "a harness of a plugin works only on this machine, not on {}",
+                there.name
+            ));
+        }
+        Some(_) => None,
+        None => match harnesses::ready(shared, place.project, provider, apart).await {
+            Ok(chain) => chain,
+            Err(why) => return not_sent(&why),
+        },
+    };
+    let print = chain.as_ref().map(|chain| chain.print.clone());
+    let engine = match &chain {
+        Some(chain) => {
+            program = chain.program.to_string_lossy().into_owned();
+            "acp"
+        }
+        None => provider.as_str(),
+    };
     loop {
         if let Some(mut loaded) = slot.take() {
             // A loaded process keeps the variables it was started with and its own thread.
@@ -1939,6 +1968,7 @@ async fn run_turn(
                 && runtime.env == place.requested
                 && shared.proxy.serves(&runtime.leases, &wanted)
                 && runtime.harness == place.choice.provider
+                && runtime.print == print
                 && session.resume_thread_id.is_some()
                 && runtime.thread == session.resume_thread_id;
             if fits && loaded.runtime.alive() {
@@ -1993,6 +2023,7 @@ async fn run_turn(
                 }
             };
             started.runtime.leases = leases;
+            started.runtime.print.clone_from(&print);
             *slot = Some(started);
         }
         let loaded = slot.as_mut().expect("just loaded");
@@ -2031,7 +2062,8 @@ async fn run_turn(
             "resume_thread_id": session.resume_thread_id,
             "last_turn_id": session.last_turn_id,
             "returning_to": session.returning_to, "rollover": rollover, "model": session.model,
-            "engine": place.choice.provider, "instructions": place.instructions,
+            "engine": engine, "launch": chain.as_ref().map(|chain| &chain.launch),
+            "instructions": place.instructions,
             "delegates": place.project.is_none(), "lent": servers,
             "program": program, "allow": place.allow,
             "run_marker": session.physical_session_id, "limits": shared.turn_limits,
@@ -2606,6 +2638,7 @@ async fn handle(
         "provider.check_updates" => shared.providers.list(true).await,
         "provider.install" => shared.providers.install(name(params)?).await,
         "provider.update" => shared.providers.update(name(params)?).await,
+        "provider.check" => harnesses::check(shared, params).await,
         "bot.create" => bots::create(shared, params, key).await,
         "bot.list" => bots::list(shared, params).await,
         "bot.change" => bots::change(shared, params, key).await,
@@ -3081,6 +3114,13 @@ async fn prepare(
              is a sandbox",
         ));
     }
+    if harness.starts_with(harnesses::PLUGIN) {
+        let project = project.into();
+        let chain = harnesses::ready(shared, project, harness, sandboxed).await;
+        let chain = chain.map_err(|why| error(ErrorCode::ProviderPreflightFailed, &why))?;
+        let chain = chain.ok_or_else(|| internal("it is a harness of a plugin"))?;
+        return Ok((chain.program, instructions(shared, project).await?));
+    }
     let told = match program_name(harness) {
         Some(name) => name,
         None => {
@@ -3093,14 +3133,7 @@ async fn prepare(
             });
         }
     };
-    let instructions = match project.into() {
-        Some(project) => {
-            let root = shared.store.project(project).await?.root_path;
-            crate::project::local_instructions(Path::new(&root))
-                .map_err(|e| error(ErrorCode::InvalidParams, &format!("AGENTS.local.md: {e}")))?
-        }
-        None => None,
-    };
+    let instructions = instructions(shared, project.into()).await?;
     let told = shared.ambient.get(told);
     let program = match harness {
         "opencode" => shared.providers.opencode(told),
@@ -3112,6 +3145,18 @@ async fn prepare(
         program => program?,
     };
     Ok((program, instructions))
+}
+
+async fn instructions(
+    shared: &Shared,
+    project: Option<ProjectId>,
+) -> Result<Option<String>, SeiError> {
+    let Some(project) = project else {
+        return Ok(None);
+    };
+    let root = shared.store.project(project).await?.root_path;
+    crate::project::local_instructions(Path::new(&root))
+        .map_err(|e| error(ErrorCode::InvalidParams, &format!("AGENTS.local.md: {e}")))
 }
 
 impl Shared {

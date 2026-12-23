@@ -10,6 +10,7 @@ pub mod installer;
 mod lines;
 mod pi;
 pub mod registry;
+pub mod translate;
 
 use crate::{
     policy::{Access, Decision, Policy},
@@ -143,6 +144,9 @@ pub struct TurnOutcome {
     pub workspace_check_error: Option<String>,
     /// Tools the vendor ran on its own authority, kept as evidence only.
     pub observed_tools: Vec<String>,
+    /// It was refused something while it was tried out, which does not end such a turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
     /// What still runs. While there is any, the work as a whole is not finished.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<Pending>,
@@ -229,6 +233,7 @@ impl TurnOutcome {
             observed_tools: Vec::new(),
             pending: Vec::new(),
             not_sent: None,
+            refused: false,
             cause: None,
             retry_at: None,
             reached: None,
@@ -251,10 +256,26 @@ pub enum Engine {
     /// Reached over the Agent Client Protocol.
     #[serde(rename = "opencode")]
     OpenCode,
+    /// The same for one that a plugin made known. [`TurnSpec::launch`] says how it starts.
+    Acp,
+}
+
+/// How to start a harness that a plugin made known. What stands in braces in it is filled in.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Launch {
+    pub args: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Say no to all that it asks, to see what it then does.
+    #[serde(default)]
+    pub refuse: bool,
+    /// What puts its own words into those of the protocol, if it does not speak that itself.
+    #[serde(default)]
+    pub through: Option<translate::Through>,
 }
 
 pub struct TurnSpec {
     pub engine: Engine,
+    pub launch: Option<Launch>,
     /// The vendor's CLI.
     pub program: PathBuf,
     /// The workspace the turn works in; the harness may write only inside it.
@@ -327,7 +348,7 @@ impl TurnSpec {
                  config.toml and allow it with `sei project outbound <project> --allow \
                  llm:<credential>:<model>`",
             )
-        } else if matches!(self.engine, Engine::Pi | Engine::OpenCode) && self.model.is_none() {
+        } else if self.model.is_none() && !matches!(self.engine, Engine::Codex | Engine::Claude) {
             // Their own choice would be one that may not be allowed.
             Some("in a sandbox this harness has to be told its model; name one with --model")
         } else {
@@ -499,7 +520,7 @@ impl Runtime {
                 let setup = setup.insert(pi::Setup::new(spec).map_err(unavailable)?);
                 setup.arguments(&thread, spec)
             }
-            Engine::OpenCode => acp::arguments(spec).map_err(unavailable)?,
+            Engine::OpenCode | Engine::Acp => acp::arguments(spec).map_err(unavailable)?,
         };
         env.extend(spec.env.iter().cloned());
         let services = (spec.proxy.iter()).flat_map(|p| p.services().chain(p.git()));
@@ -525,9 +546,15 @@ impl Runtime {
                     .await
                     .map(|(s, opened)| (Session::Pi(s), "Pi", opened))
             }
-            Engine::OpenCode => acp::Session::open(child, spec, approvals.clone())
+            Engine::OpenCode | Engine::Acp => acp::Session::open(child, spec, approvals.clone())
                 .await
-                .map(|(s, opened)| (Session::Acp(s), "OpenCode", opened)),
+                .map(|(s, opened)| {
+                    let vendor = match spec.engine {
+                        Engine::OpenCode => "OpenCode",
+                        _ => "the harness",
+                    };
+                    (Session::Acp(s), vendor, opened)
+                }),
         };
         match opened {
             Ok((session, vendor, mut opened)) => Ok(Self {

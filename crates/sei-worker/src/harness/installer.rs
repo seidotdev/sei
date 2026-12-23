@@ -64,7 +64,12 @@ pub const NATIVE: [Harness; 3] = [
 /// Where OpenCode is, without running it. It is not run outside a sandbox for anything, so its
 /// version shows only there.
 pub fn opencode() -> Option<PathBuf> {
-    locate("opencode")
+    found("opencode")
+}
+
+/// Where a program is that is only run in a sandbox.
+pub fn found(program: &str) -> Option<PathBuf> {
+    locate(program)
         .filter(|(_, runs)| *runs)
         .map(|(path, _)| path)
 }

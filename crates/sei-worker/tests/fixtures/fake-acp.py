@@ -129,10 +129,13 @@ def turn(text):
         until_cancel()
         return -32603, "aborted"
     elif mode == "late":
-        # About the call of an earlier turn, and an answer to a prompt long since answered.
+        # About the call of an earlier turn, an answer to a prompt long since answered, and
+        # something of another session.
         record("late request: " + may("call-1", kind="edit")["outcome"])
         update("tool_call_update", toolCallId="call-1", status="completed")
         send(id="nobody-asked", result={"stopReason": "refusal"})
+        send(method="session/update", params={"sessionId": "ses-2", "update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Not I."}}})
         say("Fine.")
     elif mode == "garbage":
         say("Half an ans")

@@ -54,13 +54,14 @@ fn service() -> Service {
     Service { port, seen }
 }
 
-fn answer(mut stream: TcpStream, seen: &Mutex<Seen>) {
+/// A whole request, unless the other side leaves first.
+pub(super) fn request(stream: &mut TcpStream) -> Option<String> {
     let mut got = Vec::new();
     let mut piece = [0; 4096];
-    let request = loop {
+    loop {
         match stream.read(&mut piece) {
             Ok(n) if n > 0 => got.extend_from_slice(&piece[..n]),
-            _ => return,
+            _ => return None,
         }
         let said = text(&got);
         let Some((head, body)) = said.split_once("\r\n\r\n") else {
@@ -75,8 +76,14 @@ fn answer(mut stream: TcpStream, seen: &Mutex<Seen>) {
             })
             .unwrap_or(0);
         if body.len() >= length {
-            break said;
+            return Some(said);
         }
+    }
+}
+
+fn answer(mut stream: TcpStream, seen: &Mutex<Seen>) {
+    let Some(request) = request(&mut stream) else {
+        return;
     };
     seen.lock().unwrap().requests.push(request.clone());
     let head =

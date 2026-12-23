@@ -824,7 +824,10 @@ pub(super) async fn offered(shared: &Shared, project: ProjectId) -> Result<Vec<V
         .collect();
     // Of several versions the last one, which is the one that `used` takes.
     let mut all = BTreeMap::new();
-    for one in bound.iter().filter(|bound| bound.broken.is_none()) {
+    let usable = |bound: &&sei_types::store::PluginBinding| {
+        bound.broken.is_none() && !bound.capability.starts_with(harnesses::PLUGIN)
+    };
+    for one in bound.iter().filter(usable) {
         let Some(plugin) = there.get(&one.plugin) else {
             continue;
         };

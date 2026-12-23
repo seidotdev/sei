@@ -3257,6 +3257,16 @@ pub struct PluginBinding {
     pub broken: Option<String>,
 }
 
+/// What a harness did when it was tried out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessCheck {
+    /// Stands for all that it was then.
+    pub print: String,
+    /// What it needs to be able to do and did not do.
+    pub missing: Vec<String>,
+    pub checked_at: String,
+}
+
 /// A plugin that is asked before, or told after, some of what leaves its project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginHook {
@@ -3360,6 +3370,14 @@ pub trait PluginStore {
         hook: &str,
     ) -> StoreResult<PluginHook>;
     async fn end_plugin_hook(&self, hook: crate::id::HookId) -> StoreResult<()>;
+    async fn keep_harness_check(
+        &self,
+        harness: &str,
+        print: &str,
+        missing: &[String],
+    ) -> StoreResult<HarnessCheck>;
+    /// The last one first.
+    async fn harness_checks(&self, harness: &str) -> StoreResult<Vec<HarnessCheck>>;
     /// Those of the project, also those that are broken.
     async fn plugin_hooks(&self, project: crate::id::ProjectId) -> StoreResult<Vec<PluginHook>>;
     /// Write down that this is about to be done, if the plugin still is what `call` says. Returns

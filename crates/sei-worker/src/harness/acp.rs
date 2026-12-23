@@ -6,7 +6,7 @@ use super::{
     Approvals, Boxed, NotSent, TurnEnd, TurnOutcome, TurnSpec, Undelivered,
     capture::{Capture, Done},
     installer::numbers,
-    lines, unavailable,
+    lines, translate, unavailable,
 };
 use crate::policy::Access;
 use agent_client_protocol::{
@@ -46,13 +46,29 @@ pub fn arguments(spec: &TurnSpec) -> io::Result<super::Program> {
     if spec.program == tests::fixture() {
         return Ok(Default::default());
     }
-    let (true, Some(model), Some(name)) = (spec.isolated(), spec.model_proxy(), model_name(spec))
-    else {
+    let (true, Some(model), Some(name)) = (spec.isolated(), spec.model_proxy(), &spec.model) else {
         return Err(io::Error::other(
-            "OpenCode runs its own tools without asking Sei, so it is started only in a sandbox",
+            "this harness runs its own tools without asking Sei, so it is started only in a sandbox",
         ));
     };
     let port = crate::sandbox::own_port()?.to_string();
+    if let Some(launch) = &spec.launch {
+        let api = match model.api {
+            ModelApi::Messages => "messages",
+            ModelApi::Responses => "responses",
+        };
+        let blanks = [
+            ("{model}", name.as_str()),
+            ("{url}", &model.url),
+            ("{key}", model.token),
+            ("{api}", api),
+            ("{port}", &port),
+        ];
+        let fill = |text: &String| filled(text, &blanks);
+        let env = launch.env.iter().map(|(n, v)| (n.into(), fill(v).into()));
+        return Ok((launch.args.iter().map(fill).collect(), env.collect()));
+    }
+    let name = model_name(spec);
     let args = ["acp", "--hostname", "127.0.0.1", "--port", &port];
     let (provider, path) = provider(model.api);
     let options = json!({ "baseURL": format!("{}{path}", model.url), "apiKey": model.token });
@@ -78,6 +94,20 @@ pub fn arguments(spec: &TurnSpec) -> io::Result<super::Program> {
     Ok((args.map(String::from).into(), env.into()))
 }
 
+/// `text` with each blank filled in, once: what is filled in is not looked at again.
+fn filled(mut text: &str, blanks: &[(&str, &str)]) -> String {
+    let mut done = String::new();
+    while let Some(at) = text.find('{') {
+        done.push_str(&text[..at]);
+        text = &text[at..];
+        let blank = blanks.iter().find(|(blank, _)| text.starts_with(blank));
+        let (from, to) = blank.copied().unwrap_or(("{", "{"));
+        done.push_str(to);
+        text = &text[from.len()..];
+    }
+    done + text
+}
+
 /// OpenCode's name for a provider that speaks this, and what its addresses begin with.
 fn provider(api: ModelApi) -> (&'static str, &'static str) {
     match api {
@@ -88,6 +118,9 @@ fn provider(api: ModelApi) -> (&'static str, &'static str) {
 
 /// The turn's model as OpenCode names it, when Sei decides which one that is.
 fn model_name(spec: &TurnSpec) -> Option<String> {
+    if spec.engine != super::Engine::OpenCode {
+        return None;
+    }
     let (provider, _) = provider(spec.model_proxy()?.api);
     Some(format!("{provider}/{}", spec.model.as_ref()?))
 }
@@ -134,6 +167,10 @@ pub struct Session {
     id: SessionId,
     cwd: PathBuf,
     approvals: Arc<Approvals>,
+    /// Whether all it asks for may be done, because nothing leaves its sandbox.
+    contained: bool,
+    /// Whether it is only tried out, and gets nothing of what it asks for.
+    refuses: bool,
     /// What this engine can and cannot do, until the history says it.
     abilities: Option<String>,
     turn: Option<String>,
@@ -200,6 +237,11 @@ impl Session {
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
             return Err(unavailable("engine stdio not piped"));
+        };
+        let through = spec.launch.as_ref().and_then(|l| l.through.as_ref());
+        let (stdin, stdout): translate::Ends = match through {
+            Some(through) => through.start(stdin, stdout).map_err(unavailable)?,
+            None => (Box::new(stdin), Box::new(stdout)),
         };
         // Read so it never blocks; it can quote anything, so it is not shown.
         tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
@@ -332,6 +374,8 @@ impl Session {
             id,
             cwd: cwd.clone(),
             approvals,
+            contained: spec.launch.is_some(),
+            refuses: spec.launch.as_ref().is_some_and(|launch| launch.refuse),
             abilities: Some(abilities),
             turn: None,
             reply: None,
@@ -398,6 +442,9 @@ impl Session {
         }
         match event {
             Event::Ask(request, responder) => {
+                if let Some(outcome) = outcome.filter(|_| self.refuses) {
+                    outcome.refused = true;
+                }
                 let answer = RequestPermissionResponse::new(self.decide(request));
                 let _ = responder.respond(answer);
             }
@@ -586,6 +633,13 @@ impl Session {
         };
         let once =
             option(PermissionOptionKind::AllowOnce).filter(|_| request.session_id == self.id);
+        if self.refuses {
+            return option(PermissionOptionKind::RejectOnce)
+                .unwrap_or(RequestPermissionOutcome::Cancelled);
+        }
+        if self.contained {
+            return once.unwrap_or(RequestPermissionOutcome::Cancelled);
+        }
         let paths = paths(&call);
         // `..` would name another place than the grant's prefix suggests.
         let plain = |path: &&Path| !path.components().any(|part| part == Component::ParentDir);

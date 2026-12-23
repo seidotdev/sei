@@ -739,6 +739,17 @@ enum Provider {
     },
     /// Update a CLI with its own update command.
     Update { name: String },
+    /// Try out in a sandbox whether a harness does all that Sei relies on. Sei plays the model,
+    /// so this costs nothing and asks nobody.
+    Check {
+        /// `claude`, `codex`, `pi`, `opencode`, or `plugin/<name>` for one of a plugin.
+        name: String,
+        /// The project that has the plugin.
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2433,6 +2444,32 @@ async fn provider(home: &Path, action: Provider) -> Result<(), (u8, String)> {
             return Err((2, "name what to install, or pass --top3".into()));
         }
         Provider::Update { name } => ("provider.update", vec![name]),
+        Provider::Check {
+            name,
+            project,
+            json,
+        } => {
+            let params = json!({ "harness": name, "project_id": project });
+            let tried = connection
+                .call("provider.check", params)
+                .await
+                .map_err(fail)?;
+            if json {
+                println!("{tried:#}");
+            } else {
+                for found in tried["found"].as_array().into_iter().flatten() {
+                    let what = found["what"].as_str().unwrap_or_default();
+                    match found["missing"].as_str() {
+                        None => println!("yes  {what}"),
+                        Some(why) => println!("no   {what}: {}", line(why)),
+                    }
+                }
+            }
+            return match tried["ready"] == true {
+                true => Ok(()),
+                false => Err((1, format!("{name} gets no work in a sandbox as it is now"))),
+            };
+        }
     };
     let mut worst = 0;
     for name in names {

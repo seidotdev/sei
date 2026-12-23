@@ -329,6 +329,15 @@ mod tests {
         assert_eq!((mode("bin/ci"), mode("notes.txt")), (0o500, 0o400));
 
         // What changed on disk no longer counts, and the package puts it right.
+        for file in ["bin/ci", manifest::NAME] {
+            let mut text = fs::read(at.join(file)).unwrap();
+            // Still a script and still JSON, so only what was approved tells the difference.
+            text.push(b'\n');
+            fs::remove_file(at.join(file)).unwrap();
+            fs::write(at.join(file), text).unwrap();
+            assert!(intact(&space, &first.digest).is_err(), "{file}");
+            unpack(&plain, &first.digest, &space).unwrap();
+        }
         fs::remove_file(at.join("notes.txt")).unwrap();
         symlink(made.join("notes.txt"), at.join("notes.txt")).unwrap();
         assert!(intact(&space, &first.digest).is_err());

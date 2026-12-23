@@ -444,6 +444,8 @@ pub(crate) struct Runtime {
     pub pinned: bool,
     /// What it may ask the credential proxy for.
     pub leases: crate::daemon::proxy::Leases,
+    /// The harness of a plugin as it was tried out when this was started with it.
+    pub print: Option<String>,
     running: Option<Running>,
 }
 
@@ -798,6 +800,7 @@ impl Runtime {
                 tools: Value::Null,
                 pinned: false,
                 leases: Default::default(),
+                print: None,
                 running: Some(Running {
                     process,
                     link,
@@ -871,6 +874,7 @@ impl Runtime {
             tools: greeted.tools,
             pinned: false,
             leases: Default::default(),
+            print: None,
             running: Some(Running {
                 process,
                 link: greeted.link,

@@ -1,5 +1,6 @@
 //! What a plugin for Sei says about itself, and how it talks to Sei. This contract has a version
 //! of its own: a plugin made for one version works with each later one of the same major version.
+pub mod harness;
 pub mod hook;
 pub mod manifest;
 pub mod schema;

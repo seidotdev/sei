@@ -14,6 +14,7 @@ async fn an_engine_without_a_sandbox_is_refused_before_anything_starts() {
             delegates: false,
             aside: false,
             engine: Engine::OpenCode,
+            launch: None,
             program: program.clone(),
             cwd: dir.path().to_owned(),
             prompt: "hi".into(),

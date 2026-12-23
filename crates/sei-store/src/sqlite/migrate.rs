@@ -8,7 +8,7 @@ use std::{
 
 pub(super) const INITIAL: &str = include_str!("../../migrations/0001_initial.sql");
 const APPLICATION: i64 = 0x53454931;
-pub(super) const DATABASE_VERSION: i64 = 22;
+pub(super) const DATABASE_VERSION: i64 = 2 + LATER.len() as i64;
 /// Free space that a write leaves alone.
 pub(super) const RESERVE: u64 = 128 * 1024 * 1024;
 const RUN_ENGINE: &str = include_str!("../../migrations/0002_run_engine.sql");
@@ -234,6 +234,31 @@ pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
     Ok(db)
 }
 
+/// Each leads from one version to the next. One that was published is never changed.
+const LATER: [&str; 21] = [
+    RUN_ENGINE,
+    include_str!("../../migrations/0003_session_seals.sql"),
+    include_str!("../../migrations/0004_governance_ledgers.sql"),
+    include_str!("../../migrations/0005_queue_origin.sql"),
+    include_str!("../../migrations/0006_usage_details.sql"),
+    include_str!("../../migrations/0007_fork_reset.sql"),
+    include_str!("../../migrations/0008_goal_limits.sql"),
+    include_str!("../../migrations/0009_duties.sql"),
+    include_str!("../../migrations/0010_purge_grants.sql"),
+    include_str!("../../migrations/0011_budgets.sql"),
+    include_str!("../../migrations/0012_bots.sql"),
+    include_str!("../../migrations/0013_cards.sql"),
+    include_str!("../../migrations/0014_takeover.sql"),
+    include_str!("../../migrations/0015_observed.sql"),
+    include_str!("../../migrations/0016_attention.sql"),
+    include_str!("../../migrations/0017_workers.sql"),
+    include_str!("../../migrations/0018_memory.sql"),
+    include_str!("../../migrations/0019_trace.sql"),
+    include_str!("../../migrations/0020_plugins.sql"),
+    include_str!("../../migrations/0021_plugin_hooks.sql"),
+    include_str!("../../migrations/0022_harness_checks.sql"),
+];
+
 fn install_schema(db: &mut Connection, version: i64) -> Result<()> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if version == 0 {
@@ -243,64 +268,10 @@ fn install_schema(db: &mut Connection, version: i64) -> Result<()> {
             "../../migrations/0001_upgrade_batch_proof.sql"
         ))?;
     }
-    if version < 3 {
-        tx.execute_batch(RUN_ENGINE)?;
+    // The first one leads to version 3.
+    for step in LATER.iter().skip((version - 2).max(0) as usize) {
+        tx.execute_batch(step)?;
     }
-    if version < 4 {
-        tx.execute_batch(include_str!("../../migrations/0003_session_seals.sql"))?;
-    }
-    if version < 5 {
-        tx.execute_batch(include_str!("../../migrations/0004_governance_ledgers.sql"))?;
-    }
-    if version < 6 {
-        tx.execute_batch(include_str!("../../migrations/0005_queue_origin.sql"))?;
-    }
-    if version < 7 {
-        tx.execute_batch(include_str!("../../migrations/0006_usage_details.sql"))?;
-    }
-    if version < 8 {
-        tx.execute_batch(include_str!("../../migrations/0007_fork_reset.sql"))?;
-    }
-    if version < 9 {
-        tx.execute_batch(include_str!("../../migrations/0008_goal_limits.sql"))?;
-    }
-    if version < 10 {
-        tx.execute_batch(include_str!("../../migrations/0009_duties.sql"))?;
-    }
-    if version < 11 {
-        tx.execute_batch(include_str!("../../migrations/0010_purge_grants.sql"))?;
-    }
-    if version < 12 {
-        tx.execute_batch(include_str!("../../migrations/0011_budgets.sql"))?;
-    }
-    if version < 13 {
-        tx.execute_batch(include_str!("../../migrations/0012_bots.sql"))?;
-    }
-    if version < 14 {
-        tx.execute_batch(include_str!("../../migrations/0013_cards.sql"))?;
-    }
-    if version < 15 {
-        tx.execute_batch(include_str!("../../migrations/0014_takeover.sql"))?;
-    }
-    if version < 16 {
-        tx.execute_batch(include_str!("../../migrations/0015_observed.sql"))?;
-    }
-    if version < 17 {
-        tx.execute_batch(include_str!("../../migrations/0016_attention.sql"))?;
-    }
-    if version < 18 {
-        tx.execute_batch(include_str!("../../migrations/0017_workers.sql"))?;
-    }
-    if version < 19 {
-        tx.execute_batch(include_str!("../../migrations/0018_memory.sql"))?;
-    }
-    if version < 20 {
-        tx.execute_batch(include_str!("../../migrations/0019_trace.sql"))?;
-    }
-    if version < 21 {
-        tx.execute_batch(include_str!("../../migrations/0020_plugins.sql"))?;
-    }
-    tx.execute_batch(include_str!("../../migrations/0021_plugin_hooks.sql"))?;
     if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err(StoreError::ForeignDatabase);
     }

@@ -26,6 +26,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         delegates: false,
         aside: false,
         engine: Engine::Pi,
+        launch: None,
         instructions: Some("Answer in English.".into()),
         last_turn_id: None,
         returning_to: None,

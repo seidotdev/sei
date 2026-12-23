@@ -46,6 +46,8 @@ struct Activity {
     #[serde(default)]
     engine: Engine,
     #[serde(default)]
+    launch: Option<harness::Launch>,
+    #[serde(default)]
     instructions: Option<String>,
     #[serde(default)]
     last_turn_id: Option<String>,
@@ -563,6 +565,7 @@ async fn work(
     let (out, mut outs) = mpsc::channel(64);
     let spec = harness::TurnSpec {
         engine: activity.engine,
+        launch: activity.launch,
         instructions: activity.instructions,
         last_turn_id: activity.last_turn_id,
         returning_to: activity.returning_to,

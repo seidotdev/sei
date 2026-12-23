@@ -7,6 +7,7 @@
 //! [`crate::process`], which asks [`Sandbox::of`], so none has to remember to.
 use crate::checkout::{Created, git};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::{OsStr, OsString},
     fs,
@@ -253,6 +254,41 @@ impl Sandbox {
         };
         Self::program(space, real, &mut needs)?;
         Ok((needs.read, needs.path))
+    }
+
+    /// Stands for the program at `path` and all that was installed with it, as it is on disk now.
+    /// Whatever is written there makes it another one, also if it says the same version.
+    pub fn print(space: &Path, path: &Path) -> io::Result<String> {
+        use std::os::unix::fs::MetadataExt;
+        let real = path.canonicalize()?;
+        let mut left = Self::needed(space, &real)?.0;
+        left.push(real);
+        left.sort();
+        left.dedup();
+        let mut sum = Sha256::new();
+        while let Some(path) = left.pop() {
+            let about = fs::symlink_metadata(&path)?;
+            sum.update(path.as_os_str().as_encoded_bytes());
+            // Nobody can set the last one, so it tells even what was made to look the same.
+            let told = [
+                about.mode().into(),
+                about.ino(),
+                about.size(),
+                about.ctime() as u64,
+                about.ctime_nsec() as u64,
+            ];
+            for n in told {
+                sum.update(n.to_le_bytes());
+            }
+            if about.is_dir() {
+                let mut inside = fs::read_dir(&path)?
+                    .map(|one| Ok(one?.path()))
+                    .collect::<io::Result<Vec<_>>>()?;
+                inside.sort();
+                left.extend(inside);
+            }
+        }
+        Ok(data_encoding::HEXLOWER.encode(&sum.finalize()))
     }
 
     fn program(own: &Path, real: &Path, needs: &mut Needs) -> io::Result<()> {

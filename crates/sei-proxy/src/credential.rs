@@ -45,7 +45,7 @@ pub struct Credential {
     /// GitHub, the token that writes comments.
     #[serde(default)]
     pub app: Option<AuthRef>,
-    /// The harness it is for, one of [`HARNESSES`].
+    /// The harness it is for, one of [`HARNESSES`] or of a plugin.
     #[serde(default)]
     pub harness: Option<String>,
     /// What a model provider speaks. Only for a harness that can speak more than one.
@@ -123,15 +123,17 @@ impl Credential {
             return Err("fallback is set only for kind = \"llm\"");
         }
         if let Some(harness) = self.harness.as_deref() {
-            if !HARNESSES.contains(&harness) {
-                return Err("harness is claude, codex, pi or opencode");
+            let plugin = harness.strip_prefix("plugin/");
+            if !HARNESSES.contains(&harness) && !plugin.is_some_and(|name| name.chars().all(named))
+            {
+                return Err("harness is claude, codex, pi, opencode or plugin/<name>");
             }
             if self.api().is_none() {
-                return Err("api is messages or responses for the harness pi or opencode");
+                return Err("api is messages or responses for any harness but claude and codex");
             }
         }
         if self.api.is_some() && self.api != self.api() {
-            return Err("api is set only for the harness pi or opencode");
+            return Err("api is not set for the harness claude or codex");
         }
         if let Some(header) = &self.header
             && (!matches!(self.kind, Kind::Llm | Kind::Service | Kind::Mcp)

@@ -279,9 +279,9 @@ async fn connector_rejects_plaintext_secret_and_requires_auth_ref() {
             "host and a path",
         ),
         (r#","name":"A""#, "name"),
-        (r#","harness":"gemini""#, "claude, codex, pi or opencode"),
+        (r#","harness":"gemini""#, "opencode or plugin/<name>"),
         (r#","harness":"pi""#, "messages or responses"),
-        (r#","api":"responses""#, "only for the harness"),
+        (r#","api":"responses""#, "not set for the harness"),
         (r#","kind":"service""#, "harness is set"),
         (r#","header":"no header""#, "header"),
     ] {

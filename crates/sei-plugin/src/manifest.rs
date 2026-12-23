@@ -1,7 +1,12 @@
 //! `plugin.json`: all that a plugin is and wants, to be read before any of its code runs.
-use crate::{CONTRACT, Invalid, hook, no, schema, workflow::Workflow};
+use crate::{
+    CONTRACT, Invalid,
+    harness::{Harness, Speaks},
+    hook, no, schema,
+    workflow::Workflow,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const NAME: &str = "plugin.json";
@@ -42,6 +47,9 @@ pub struct Manifest {
     /// What it wants to be asked before, or told after, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hooks: BTreeMap<String, hook::Hook>,
+    /// Coding agents that it makes known to Sei, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub harnesses: BTreeMap<String, Harness>,
     /// Everything in the package, by its path.
     pub files: BTreeMap<String, File>,
     /// What only a later version of the contract explains.
@@ -186,8 +194,22 @@ impl Manifest {
             }
             text(&hook.about, name)?;
         }
+        for (name, harness) in &self.harnesses {
+            let taken = self.provides.contains_key(name)
+                || self.workflows.contains_key(name)
+                || self.hooks.contains_key(name);
+            if !named(name) || harness.version == 0 || taken {
+                return no(format!(
+                    "{name:?} cannot be the name of a harness, or has no version"
+                ));
+            }
+            text(&harness.about, name)?;
+            harness.check(name)?;
+        }
         let nothing =
             self.provides.is_empty() && self.workflows.is_empty() && self.hooks.is_empty();
+        let mut harnesses = self.harnesses.values();
+        let nothing = nothing && !harnesses.any(|h| h.speaks == Speaks::Own);
         if self.run.is_empty() && !nothing {
             return no("it offers something, but has no program to do it");
         }
@@ -243,8 +265,8 @@ impl Manifest {
             version,
             about: about.to_owned(),
             effect: Effect::Read,
-            input: serde_json::json!({}),
-            output: serde_json::json!({ "type": "object" }),
+            input: json!({}),
+            output: json!({ "type": "object" }),
         };
         let step = |workflow: &Workflow| looks(workflow.version, &workflow.about);
         let hook = |hook: &hook::Hook| looks(hook.version, &hook.about);
@@ -278,7 +300,15 @@ impl Manifest {
             };
             format!("{does} {} as {name} {}", on.join(", "), hook.version)
         });
+        let harnesses = self.harnesses.iter().map(|(name, harness)| {
+            let what = json!([harness.command, harness.args, harness.env]);
+            format!(
+                "have agents work with your program {} as {name} {}, started with {what}",
+                harness.command, harness.version
+            )
+        });
         access
+            .chain(harnesses)
             .chain(provides)
             .chain(needs)
             .chain(workflows)
@@ -287,7 +317,15 @@ impl Manifest {
     }
 }
 
-const KNOWN: [&str; 6] = ["run", "access", "provides", "needs", "workflows", "hooks"];
+const KNOWN: [&str; 7] = [
+    "run",
+    "access",
+    "provides",
+    "needs",
+    "workflows",
+    "hooks",
+    "harnesses",
+];
 
 /// Whether this version of the contract covers one that a plugin was made for.
 fn made_for(version: &str) -> Result<(), Invalid> {
@@ -343,7 +381,6 @@ fn text(text: &str, of: &str) -> Result<(), Invalid> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn plugin() -> Value {
         let file = |executable: bool| json!({ "sha256": "0".repeat(64), "size": 3, "executable": executable });
@@ -399,6 +436,49 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn a_harness_is_a_program_of_the_user_that_gets_no_way_around_its_sandbox() {
+        let good = json!({ "version": 1, "about": "Acme's agent", "speaks": "acp",
+            "command": "acme", "args": ["acp", "--port", "{port}"],
+            "env": { "ACME_KEY": "{key}" }, "models": ["messages"] });
+        let with = |change: Value| {
+            let mut harness = good.clone();
+            harness
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            read(|p| {
+                p["harnesses"] = json!({ "acme": harness });
+                // It needs no program of its own for this.
+                p["provides"] = json!({});
+                p["run"] = json!({});
+            })
+        };
+        let asks = with(json!({})).unwrap().asks();
+        assert!(asks.iter().any(|ask| ask.contains("{port}")), "{asks:?}");
+        for change in [
+            json!({ "command": "/tmp/acme" }),
+            json!({ "command": "../acme" }),
+            json!({ "command": "-acme" }),
+            json!({ "command": "sh acme" }),
+            json!({ "env": { "PATH": "/tmp" } }),
+            json!({ "env": { "LD_PRELOAD": "/tmp/x.so" } }),
+            json!({ "env": { "SEI_PROXY": "{}" } }),
+            json!({ "env": { "GIT_CONFIG_COUNT": "0" } }),
+            json!({ "env": { "A=B": "c" } }),
+            json!({ "models": [] }),
+            json!({ "models": ["mine"] }),
+            json!({ "speaks": "telnet" }),
+            // Nothing is there to translate it.
+            json!({ "speaks": "own" }),
+            json!({ "version": 0 }),
+            json!({ "trusted": true }),
+        ] {
+            assert!(with(change.clone()).is_err(), "{change}");
+        }
+        assert!(read(|p| p["harnesses"] = json!({ "ci.check": good })).is_err());
     }
 
     #[test]

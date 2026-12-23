@@ -35,6 +35,7 @@ fn spec(dir: &Path, like: &str, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         delegates: false,
         aside: false,
         engine: Engine::OpenCode,
+        launch: None,
         program: fixture(),
         cwd: work,
         prompt: prompt.into(),
