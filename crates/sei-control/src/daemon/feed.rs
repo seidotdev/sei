@@ -246,6 +246,7 @@ async fn about_task(
         "approve" => WorkItemChange::Approve,
         "cancel" | "reject" => WorkItemChange::Cancel,
         "seen" => WorkItemChange::Seen,
+        "look" => WorkItemChange::Look,
         "retry" => {
             let run = card.ok_or_else(closed)?.details["run_id"].clone();
             return tasks::retry(view, run, key).await;

@@ -2620,8 +2620,14 @@ async fn send(
         "{}",
         serde_json::to_string_pretty(&result).unwrap_or_default()
     );
+    if result["redacted"] == true {
+        eprintln!("{REDACTED}");
+    }
     Ok(())
 }
+
+const REDACTED: &str =
+    "sei: what looked like a secret was left out of this text, so no model gets it either";
 
 /// Call the daemon, starting it if needed.
 async fn call(

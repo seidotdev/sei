@@ -112,6 +112,11 @@ pub(super) fn missing(db: &Connection, id: &str) -> Result<Option<&'static str>>
     Ok((!done).then_some(MISSING))
 }
 
+fn open(db: &Connection, goal: &str) -> Result<bool> {
+    let open = "SELECT lifecycle='open' FROM work_items WHERE id=?";
+    Ok(db.query_row(open, [goal], |r| r.get(0))?)
+}
+
 /// All that the Goal was for is done, and nothing new begins for it.
 pub(super) fn complete_goal(tx: &Transaction<'_>, goal: &str) -> Result<()> {
     let closed = [(
@@ -121,16 +126,16 @@ pub(super) fn complete_goal(tx: &Transaction<'_>, goal: &str) -> Result<()> {
     if let Some(why) = super::runs::against(tx, goal, &closed)? {
         return Err(StoreError::CannotRun(why));
     }
+    if open(tx, goal)? && race::load(tx, goal)?.ongoing {
+        return Err(StoreError::CannotRun(
+            "this Goal goes on until you end it: `sei tasks end`, or give it an end with `sei tasks edit --ongoing off`",
+        ));
+    }
     version(tx, goal)?;
     if let Some(why) = missing(tx, goal)? {
         return Err(StoreError::CannotRun(why));
     }
-    let open: bool = tx.query_row(
-        "SELECT lifecycle='open' FROM work_items WHERE id=?",
-        [goal],
-        |r| r.get(0),
-    )?;
-    if open {
+    if open(tx, goal)? {
         patrols::end(tx, goal)?;
     }
     graph::close(tx, goal, "lifecycle='completed'")

@@ -275,6 +275,9 @@ fn show(found: &Value) {
         if let Some(why) = details["reason"].as_str() {
             println!("    {}", line(why));
         }
+        if details["reworded"] == true {
+            println!("    its text was changed after this run began");
+        }
         for option in card["options"].as_array().into_iter().flatten() {
             let refused = match option["refused"].as_str() {
                 Some(why) => format!(" (not now: {})", line(why)),

@@ -3,7 +3,7 @@
 //! what to read, models without any tool, since others write there. All that comes of it is
 //! suggested. One round at a time, which is a duty of the lead.
 use super::{
-    Result, StoreError, StorePool, bots, duties, estop, graph, handoff,
+    Result, StoreError, StorePool, bots, duties, estop, feed, graph, handoff,
     project::{NOW, new_id},
     runs::against,
 };
@@ -13,8 +13,8 @@ use sei_types::{
     policy::OutboundGrant,
     sanitize::canonical_content_sha256,
     store::{
-        CheckStore, CheckView, Finding, LastRound, Noticed, Round, RoundEnd, StoreResult, Subject,
-        Timing,
+        CheckStore, CheckView, FeedCard, Finding, LastRound, Noticed, Round, RoundEnd, StoreResult,
+        Subject, Timing,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,8 @@ const READS: usize = 8;
 const MOST_DAYS: u32 = 90;
 /// Most Tasks of the Goal that a round is told of, the latest ones.
 const KNOWN: usize = 50;
+/// After so many failures in a row nobody looks any more until a person asks for it.
+const FAILURES: u32 = 5;
 const OPEN: &str =
     "duty_kind='patrol' AND status IN ('watching_batch','awaiting_fulfillment','escalated')";
 
@@ -37,6 +39,11 @@ struct Sources {
     /// The digest of what was there when a round last dealt with it.
     #[serde(default)]
     seen: BTreeMap<String, String>,
+    /// So many rounds in a row failed. Neither a new time nor another text starts this over.
+    #[serde(default)]
+    failed: u32,
+    #[serde(default)]
+    why: Option<String>,
 }
 
 fn sources(db: &Connection, check: &str) -> Result<Sources> {
@@ -60,9 +67,13 @@ pub(super) fn create(tx: &Transaction<'_>, id: &str, read: &[OutboundGrant]) -> 
         read: read.to_vec(),
         ..Sources::default()
     };
+    keep(tx, id, &kept)
+}
+
+fn keep(tx: &Transaction<'_>, check: &str, kept: &Sources) -> Result<()> {
     tx.execute(
         "UPDATE work_items SET work_refs_json=? WHERE id=?",
-        (serde_json::to_string(&kept)?, id),
+        (serde_json::to_string(kept)?, check),
     )?;
     Ok(())
 }
@@ -100,8 +111,22 @@ pub(super) fn hinders(db: &Connection, check: &str) -> Result<Option<&'static st
     )
 }
 
-/// Somebody looks now. While they still do, they look once more after that.
+/// Why nobody looks by themselves any more, if so.
+pub(super) fn given_up(db: &Connection, check: &str) -> Result<Option<&'static str>> {
+    Ok((sources(db, check)?.failed >= FAILURES)
+        .then_some("it failed 5 times in a row, so it waits until you have it look again"))
+}
+
+/// Somebody looks now because its time came or something happened.
 pub(super) fn begin(tx: &Transaction<'_>, check: &str, why: &str) -> Result<()> {
+    match given_up(tx, check)? {
+        Some(why) => Err(StoreError::CannotRun(why)),
+        None => look(tx, check, why),
+    }
+}
+
+/// Somebody looks now. While they still do, they look once more after that.
+pub(super) fn look(tx: &Transaction<'_>, check: &str, why: &str) -> Result<()> {
     if let Some(why) = hinders(tx, check)? {
         return Err(StoreError::CannotRun(why));
     }
@@ -330,7 +355,7 @@ pub(super) fn allow(tx: &Transaction<'_>, id: &str, days: Option<u32>) -> Result
     Ok(())
 }
 
-fn revoke(tx: &Transaction<'_>, check: &str, why: &str) -> Result<()> {
+pub(super) fn revoke(tx: &Transaction<'_>, check: &str, why: &str) -> Result<()> {
     tx.execute(
         &format!("UPDATE standing_grants SET revoked_at={NOW},revoked_reason=? WHERE scope=? AND revoked_at IS NULL"),
         (why, check),
@@ -500,7 +525,12 @@ fn round_over(
     // All of it is looked at once more: the user may have changed their mind since.
     match (hinders(tx, &check)?, end) {
         (Some(why), _) => failed = Some(why.to_owned()),
-        (None, RoundEnd::Failed(why)) => failed = Some(why.clone()),
+        (None, RoundEnd::Failed(why)) => {
+            let mut kept = sources(tx, &check)?;
+            (kept.failed, kept.why) = (kept.failed + 1, Some(why.clone()));
+            keep(tx, &check, &kept)?;
+            failed = Some(why.clone());
+        }
         (None, RoundEnd::Full) => left_out = 1,
         (None, RoundEnd::Found(found)) => {
             for finding in found {
@@ -517,14 +547,14 @@ fn round_over(
             }
         }
     }
-    if failed.is_none() && left_out == 0 {
-        // Else the next round looks at the same again.
+    if failed.is_none() {
         let mut kept = sources(tx, &check)?;
-        kept.seen = seen;
-        tx.execute(
-            "UPDATE work_items SET work_refs_json=? WHERE id=?",
-            (serde_json::to_string(&kept)?, &check),
-        )?;
+        (kept.failed, kept.why) = (0, None);
+        // Else the next round looks at the same again.
+        if left_out == 0 {
+            kept.seen = seen;
+        }
+        keep(tx, &check, &kept)?;
     }
     tx.execute(
         &format!("UPDATE coordination_duties SET status='fulfilled',fulfillment_kind='summary',fulfillment_ref=?,updated_at={NOW} WHERE id=?"),
@@ -579,6 +609,38 @@ pub(super) fn view(db: &Connection, id: &str) -> Result<CheckView> {
             None
         },
     })
+}
+
+/// The checks that nobody looks for any more, because they only failed.
+pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
+    let mut query = db.prepare_cached(&format!(
+        "SELECT w.id,w.title,w.project_id,w.owner_agent_id,w.updated_at,w.work_refs_json->>'$.why' FROM work_items w JOIN work_items g ON g.id=w.goal_id
+         WHERE w.execution_mode='wake_bot' AND w.lifecycle='open' AND g.lifecycle='open' AND w.work_refs_json->>'$.failed'>={FAILURES}
+           AND NOT EXISTS(SELECT 1 FROM coordination_duties WHERE work_item_id=w.id AND {OPEN})"
+    ))?;
+    let cards = query.query_map([], |r| {
+        let id: String = r.get(0)?;
+        let title: String = r.get(1)?;
+        Ok(FeedCard {
+            card_id: id.clone(),
+            kind: "check".into(),
+            version: String::new(),
+            needs_you: true,
+            title: format!("A check failed {FAILURES} times in a row and stopped: {title}"),
+            project_id: r.get(2)?,
+            work_item_id: Some(id),
+            session_id: None,
+            lead: r.get(3)?,
+            options: vec![
+                feed::option("look", "Look again now, and go on if that works", None),
+                feed::option("cancel", "Cancel the check", None),
+            ],
+            details: json!({ "reason": r.get::<_, Option<String>>(5)? }),
+            blocks: 0,
+            created_at: r.get(4)?,
+        })
+    })?;
+    Ok(cards.collect::<rusqlite::Result<_>>()?)
 }
 
 /// How often checks came upon the work that `task` is for.

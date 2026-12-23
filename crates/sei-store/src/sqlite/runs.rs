@@ -12,9 +12,9 @@ use sei_types::{
     schema::{ActorKind, WorkItemKind},
     store::{
         AttemptView, CancelProgress, DelegatedSession, DispatchTask, DueRun, DueStep, GateAnswer,
-        GateAnswered, GateView, GoalView, MutualWait, NextStep, RunRequest, RunStarted, RunState,
-        RunView, StepView, StoreCaller, StoreResult, TaskStore, TurnSettlement, WorkItemChange,
-        WorkItemDraft, WorkItemView,
+        GateAnswered, GateView, GoalView, HandOver, MutualWait, NextStep, RunRequest, RunStarted,
+        RunState, RunView, StepView, StoreCaller, StoreResult, TaskStore, TurnSettlement,
+        WorkItemChange, WorkItemDraft, WorkItemView,
     },
 };
 use serde_json::{Value, json};
@@ -109,7 +109,8 @@ pub(super) fn create(
                 || new.verify.is_some()
                 || new.draft
                 || !new.depends_on.is_empty()))
-        || (!goal && new.from_task.is_some())
+        || (!goal && (new.from_task.is_some() || new.ongoing))
+        || (new.copied_from.is_some() && (goal || new.check.is_some() || new.parent_id.is_some()))
         // A part is approved with what it is a part of.
         || (new.draft && new.parent_id.is_some())
     {
@@ -177,6 +178,20 @@ pub(super) fn create(
             graph::has_place(tx, id, true)?;
         }
     }
+    // What somebody outside wrote stays that in a copy, and waits for a person again.
+    let role: Option<String> = match new.copied_from {
+        Some(from) => Some(
+            tx.query_row(
+                "SELECT origin_role FROM work_items WHERE id=? AND project_id=? AND kind='task' AND execution_mode<>'wake_bot'",
+                (from.to_string(), &project),
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::CannotRun("only a Task of this project can be copied"))?,
+        ),
+        None => None,
+    };
+    let draft = new.draft || role.as_ref().is_some_and(|role| role != "owner");
     let id: WorkItemId = new_id("wrk_");
     // Only a Task that is no part of another takes a place.
     let stands = !goal && new.parent_id.is_none() && new.check.is_none();
@@ -196,12 +211,13 @@ pub(super) fn create(
     }
     tx.execute(
         &format!("INSERT INTO work_items(id,kind,parent_id,goal_id,origin_role,owner_agent_id,project_id,title,objective_md,done_when_md,verifier_json,plan_status,review,notify_on_done,execution_mode,created_at,updated_at)
-         VALUES(?,?,?,?,'owner',?,?,?,?,?,?,?,?,?,?,{NOW},{NOW})"),
+         VALUES(?,?,?,?,coalesce(?,'owner'),?,?,?,?,?,?,?,?,?,?,{NOW},{NOW})"),
         rusqlite::params![
             id.to_string(),
             if goal { "goal" } else { "task" },
             new.parent_id.map(|id| id.to_string()),
             goal_id,
+            role,
             coordinator,
             project,
             new.title.trim(),
@@ -225,7 +241,13 @@ pub(super) fn create(
     for on in &new.depends_on {
         graph::depend(tx, &own, &on.to_string())?;
     }
-    if stands && !new.draft {
+    if new.ongoing || new.copied_from.is_some() {
+        let mut kept = super::race::load(tx, &own)?;
+        kept.ongoing = new.ongoing;
+        kept.copied_from = new.copied_from.map(|id| id.to_string());
+        super::race::store(tx, &own, &kept)?;
+    }
+    if stands && !draft {
         graph::approve(tx, &own)?;
     }
     if let Some(task) = new.from_task {
@@ -865,6 +887,8 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             check: None,
             noticed: None,
             deliveries: Vec::new(),
+            ongoing: false,
+            copied_from: None,
         };
         Ok((view, r.get::<_, bool>(19)?))
     })?;
@@ -876,6 +900,8 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
         if check {
             view.check = Some(patrols::view(db, &view.id)?);
         }
+        let kept = super::race::load(db, &view.id)?;
+        (view.ongoing, view.copied_from) = (kept.ongoing, kept.copied_from);
         view.runs = runs(db, &view.id)?;
         view.budget = budget::of(db, &view.id)?;
         view.depends_on = needs
@@ -940,6 +966,10 @@ impl TaskStore for StorePool {
         change: &WorkItemChange,
     ) -> StoreResult<Vec<MutualWait>> {
         self.work_item_changed(caller, key, id, change).await
+    }
+
+    async fn led_by(&self, id: WorkItemId, to: AgentId) -> StoreResult<HandOver> {
+        self.handing_over(id, to).await
     }
 
     async fn cancel_task(&self, id: WorkItemId) -> StoreResult<CancelProgress> {

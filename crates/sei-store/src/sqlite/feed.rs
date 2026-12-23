@@ -161,6 +161,8 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         program: Option<String>,
         /// Whom a Bot wants to give it to at the same time.
         race: Option<Value>,
+        /// Its text was changed after its last run began.
+        reworded: bool,
     }
     // A Task that somebody took over, or that waits for an answer, asks for nothing else.
     let rows: Vec<Row> = db
@@ -170,7 +172,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                (SELECT s.result_json->>'$.reason' FROM run_steps s WHERE s.run_id=r.id ORDER BY s.rowid DESC LIMIT 1),
                EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id) AS split,
                CASE WHEN {missed} THEN w.trigger_config_json->>'$.missed.why' END,{goes_on},{holds_up},
-               iif({submitted},substr(w.event_match_key,5),NULL),w.plan_artifact_json->'$.asked'
+               iif({submitted},substr(w.event_match_key,5),NULL),w.plan_artifact_json->'$.asked',coalesce(r.task_revision<w.revision,0)
              FROM work_items w LEFT JOIN runs r ON r.id=
                (SELECT id FROM runs l WHERE l.task_id=w.id ORDER BY l.admitted_at DESC,l.id DESC LIMIT 1)
              WHERE w.kind='task' AND w.execution_mode<>'wake_bot' AND (
@@ -216,6 +218,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 holds_up: r.get(16)?,
                 program: r.get(17)?,
                 race: r.get::<_, Option<String>>(18)?.and_then(|race| serde_json::from_str(&race).ok()),
+                reworded: r.get(19)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -262,7 +265,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             lead: row.lead,
             options,
             details: json!({ "objective": row.objective, "done_when": row.done_when,
-                "program": row.program, "race": row.race, "review": review, "run_id": row.run, "outcome": row.outcome, "reason": row.missed.or(row.reason), "over_budget": over_budget }),
+                "reworded": row.reworded, "program": row.program, "race": row.race, "review": review, "run_id": row.run, "outcome": row.outcome, "reason": row.missed.or(row.reason), "over_budget": over_budget }),
             blocks,
             created_at: row.updated_at,
         })?);
@@ -424,7 +427,8 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
         .chain(deliveries::cards(db)?)
         .chain(tools::cards(db)?)
         .chain(super::flows::cards(db)?)
-        .chain(super::requests::cards(db)?);
+        .chain(super::requests::cards(db)?)
+        .chain(super::patrols::cards(db)?);
     for card in others {
         all.push(versioned(card)?);
     }

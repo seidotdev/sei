@@ -703,7 +703,7 @@ fn work_that_waits_goes_on_in_another_version_and_what_it_sent_is_not_sent_again
             manifest["workflows"]["ci.again"]["version"] = json!(reads);
             manifest["workflows"]["ci.again"]["once_for"] = json!("after");
             *program = match dies {
-                true => "#!/bin/sh\nexit 3\n".into(),
+                true => "#!/bin/sh\necho out of luck >&2\nexit 3\n".into(),
                 false => program.replace("WAITS = False", "WAITS = True"),
             };
         })
@@ -765,7 +765,10 @@ fn work_that_waits_goes_on_in_another_version_and_what_it_sent_is_not_sent_again
     assert!(update(&three).unwrap_err().contains("did not say"));
     r.s.done(&["plugin", "trust", &plugin]);
     let said = update(&pack("2", 1, true)).unwrap_err();
-    assert!(said.contains("the one from before stays"), "{said}");
+    assert!(
+        said.contains("the one from before stays") && said.contains("out of luck"),
+        "{said}"
+    );
     assert_eq!(version(), "1");
     update(&three).unwrap();
     assert_eq!(version(), "3");

@@ -71,6 +71,21 @@ Storing an event and waking a Bot are separate choices. For each source a Bot li
 
 Each wake includes short summaries of the top new items, not just an unread count. Before starting a turn, Sei re-checks the trigger condition against current state: if the item was already handled, superseded by the agent's own push, or archived/deleted, the stale wake is discarded without spending tokens. Watchers also treat merge-queue removal, superseded check runs, and target deletion as terminal states so a Bot never waits forever, and changes to a Bot's configured provider or model apply on its next admitted turn. A Bot never handles the same event twice, even when two subscriptions deliver it, and your own actions (such as approving the Bot's pull request) do not wake it again. If a watcher keeps failing, it pauses and posts a Feed card instead of waking the Bot in a loop.
 
+### Hand Work to Another Bot
+
+A Task or a Goal is led by one Bot: at first the project's coordinator, or the Bot that suggested it. Have another one lead it, also while it runs:
+
+```bash
+sei tasks lead <task-id> @release                  # shows what would go over, and changes nothing
+sei tasks lead <task-id> @release --seen <code>
+```
+
+- **What goes over:** a Task with all of its open parts. A Goal goes with its checks and with the Tasks for it that the same Bot leads; those of another Bot stay there. The new Bot is told at once, also of what came back to the Bot before and is not dealt with yet.
+- **What stays as it is:** the Task's ID, its Sessions, and a run that is under way. Both Bots keep their own conversation and notes.
+- **What does not go along:** permissions. The new Bot has to be allowed to work in every project of it, and it has only its own permissions there. If you let a check start its suggestions without asking, that ends. If you let the Bot before read the history of the Task, the new one still cannot.
+
+If you take a Session over and go back to an earlier point in it, the Bot is told after you give it back: how far it went back, and whether the files did too.
+
 ## Switching Agents, Deliverables & Rewinding Safely
 
 - **Switch providers cleanly mid-conversation**: Start a plan with one coding agent and hand implementation or review to another at a clean turn boundary by starting a fresh provider session seeded with bounded recent context and on-demand history lookup. A Session you control yourself can switch the same way: one with no Task, or one whose current Task you took over. Work that a Bot runs changes harness only through Context Reset or a new Run.

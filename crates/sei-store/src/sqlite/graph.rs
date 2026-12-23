@@ -631,7 +631,8 @@ pub(super) fn settle(tx: &Transaction<'_>, id: &str) -> Result<()> {
             "SELECT w.review=0 AND NOT {} AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND NOT {}
                AND NOT EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.work_item_id=w.id)
                AND (EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id) OR 'completed' IS
-                 (SELECT outcome FROM runs r WHERE r.task_id=w.id ORDER BY r.admitted_at DESC,r.id DESC LIMIT 1))
+                 -- One that began before its text was changed did something else.
+                 (SELECT iif(r.task_revision=w.revision,r.outcome,NULL) FROM runs r WHERE r.task_id=w.id ORDER BY r.admitted_at DESC,r.id DESC LIMIT 1))
              FROM work_items w WHERE w.id=?",
             super::schedule::GOES_ON,
             feed::HELD.0
@@ -763,6 +764,8 @@ pub(super) fn change(
         WorkItemChange::Look => "work_item.look",
         WorkItemChange::Allow { .. } => "work_item.allow",
         WorkItemChange::End => "work_item.end",
+        WorkItemChange::Lead { .. } => "work_item.lead",
+        WorkItemChange::Edit(_) => "work_item.edit",
         WorkItemChange::Update { .. } => "work_item.update",
     };
     if key.trim().is_empty() {
@@ -795,12 +798,14 @@ pub(super) fn change(
                 super::schedule::set(tx, &id, to.as_ref())?;
                 duties::changed(tx, &id, "when it runs")?;
             }
-            WorkItemChange::Look => patrols::begin(tx, &id, "the user asked for it")?,
+            WorkItemChange::Look => patrols::look(tx, &id, "the user asked for it")?,
             WorkItemChange::Allow { days } => patrols::allow(tx, &id, *days)?,
             WorkItemChange::End => {
                 patrols::end(tx, &id)?;
                 duties::changed(tx, &id, "it has ended, so nothing new is begun for it")?;
             }
+            WorkItemChange::Edit(new) => super::wording::edit(tx, &id, new)?,
+            WorkItemChange::Lead { to, seen } => super::lead::hand_over(tx, &id, *to, seen)?,
             WorkItemChange::Seen => {
                 tx.execute(
                     "UPDATE work_items SET notify_on_done=0 WHERE id=? AND lifecycle='completed'",
@@ -890,7 +895,18 @@ fn goals(db: &Connection) -> Result<Vec<GoalView>> {
                 [&id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
+            let ongoing = super::race::load(db, &id)?.ongoing;
+            let moved: bool = db.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM work_items w WHERE (w.id=?1 OR w.goal_id=?1) AND (w.updated_at>={week}
+                       OR EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND (r.outcome IS NULL OR r.ended_at>={week}))))"
+                ),
+                [&id],
+                |r| r.get(0),
+            )?;
             Ok(GoalView {
+                ongoing,
+                stands_still: !ongoing && !moved && lifecycle == "open",
                 spare_microusd: budget::spare(db, &id)?,
                 completed,
                 cost_microusd,
@@ -914,7 +930,11 @@ pub(super) fn held_back(db: &Connection, id: &str) -> Result<Option<&'static str
         .prepare_cached("SELECT 1 FROM work_items WHERE id=? AND execution_mode='wake_bot'")?
         .exists([id])?;
     if check {
-        return patrols::hinders(db, id);
+        let hindered = patrols::hinders(db, id)?;
+        return match hindered {
+            None => patrols::given_up(db, id),
+            why => Ok(why),
+        };
     }
     let running = db
         .prepare_cached("SELECT 1 FROM runs WHERE task_id=? AND outcome IS NULL")?

@@ -56,6 +56,10 @@ pub enum Tasks {
         /// Remind you once in `sei feed list` when it is completed.
         #[arg(long)]
         notify: bool,
+        /// For a Goal: it is never done, such as looking after a release, and goes on until
+        /// `sei tasks end`.
+        #[arg(long)]
+        ongoing: bool,
         #[command(flatten)]
         verify: Verify,
         title: String,
@@ -69,6 +73,49 @@ pub enum Tasks {
     },
     /// List the Goals, with how many Tasks of each are open and which wait for each other.
     Goals {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change what a Task or a Goal says. A run that began already keeps the text it began with,
+    /// and so does `sei run retry`. The next run gets the new one.
+    #[command(group = clap::ArgGroup::new("what").required(true).multiple(true)
+        .args(["title", "objective", "done_when", "command", "ongoing"]))]
+    Edit {
+        id: String,
+        #[arg(long, value_name = "TEXT")]
+        title: Option<String>,
+        /// What to do, for the model. An empty text takes it away.
+        #[arg(long, value_name = "TEXT")]
+        objective: Option<String>,
+        /// When it is done, for the model. An empty text takes it away.
+        #[arg(long, value_name = "TEXT")]
+        done_when: Option<String>,
+        /// For a Goal: whether it goes on until you end it.
+        #[arg(long, value_name = "on|off", value_parser = super::on_off)]
+        ongoing: Option<bool>,
+        #[command(flatten)]
+        verify: Verify,
+    },
+    /// Add a new Task with the text and the check of this one. It has no part in what this one
+    /// waits for, was allowed, may use or did, and gets a Session of its own.
+    Copy {
+        task: String,
+        /// Another title.
+        #[arg(long, value_name = "TEXT")]
+        title: Option<String>,
+        /// Only propose it, until you approve it.
+        #[arg(long)]
+        draft: bool,
+    },
+    /// Have another Bot lead a Task or a Goal, with all that the Bot before led in it. Its Sessions
+    /// go on as they are.
+    Lead {
+        id: String,
+        /// The Bot, such as `@release`.
+        bot: String,
+        /// The code from when you looked at what goes over. Without it nothing is changed.
+        #[arg(long, value_name = "CODE")]
+        seen: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -423,13 +470,14 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             no_review,
             review,
             notify,
+            ongoing,
             verify,
             title,
         } => {
             let params = json!({ "project_id": project, "kind": kind, "parent_id": parent,
                 "goal_id": goal, "title": title, "objective": objective, "read": read, "done_when": done_when,
                 "depends_on": depends_on, "draft": draft, "from_task_id": from_task,
-                "budget": budget(budget_usd, budget_tokens), "no_review": no_review, "review": review, "notify": notify,
+                "budget": budget(budget_usd, budget_tokens), "no_review": no_review, "review": review, "notify": notify, "ongoing": ongoing,
                 "verify": verify.command, "repair_attempts": verify.repair_attempts });
             let sent = send(home, "work_item.create", params, Some(new_key())).await;
             sent.map_err(fail)
@@ -493,6 +541,12 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                     goal["max_drafts"],
                     line(text(goal, "title"))
                 );
+                if goal["ongoing"] == true && goal["lifecycle"] == "open" {
+                    println!("    goes on until you end it");
+                }
+                if goal["stands_still"] == true {
+                    println!("    nothing happened for it in 7 days");
+                }
                 if let Some(cost) = goal["cost_microusd"].as_f64() {
                     let done = goal["completed"].as_f64().unwrap_or_default();
                     let each = match done > 0.0 {
@@ -546,6 +600,76 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 "not_depends_on": not_depends_on, "goal_id": goal, "max_open": max_open,
                 "max_drafts": max_drafts, "budget": budget, "share_results": share_results });
             change(home, "work_item.update", params).await
+        }
+        Tasks::Edit {
+            id,
+            title,
+            objective,
+            done_when,
+            ongoing,
+            verify,
+        } => {
+            let params = json!({ "work_item_id": id, "title": title, "objective": objective,
+                "done_when": done_when, "ongoing": ongoing, "verify": verify.command,
+                "repair_attempts": verify.repair_attempts });
+            change(home, "work_item.edit", params).await
+        }
+        Tasks::Copy { task, title, draft } => {
+            let params = json!({ "work_item_id": task, "title": title, "draft": draft });
+            let sent = send(home, "work_item.copy", params, Some(new_key())).await;
+            sent.map_err(fail)
+        }
+        Tasks::Lead {
+            id,
+            bot,
+            seen,
+            json,
+        } => {
+            by_a_person().map_err(fail)?;
+            let params = json!({ "work_item_id": id, "bot": bot, "seen": seen });
+            if seen.is_some() {
+                return change(home, "work_item.lead", params).await;
+            }
+            let plan = call(home, "work_item.lead", params, Some(new_key())).await;
+            let plan = plan.map_err(fail)?;
+            if json {
+                println!("{plan}");
+                return Ok(());
+            }
+            let moves = plan["moves"].as_array().map_or(&[][..], Vec::as_slice);
+            if moves.is_empty() {
+                println!("{bot} leads it already");
+                return Ok(());
+            }
+            if let Some(now) = plan["now"].as_str() {
+                println!("@{now} leads it now");
+            }
+            println!("{bot} would lead:");
+            for one in moves {
+                let now = match (one["running"] == true, one["questions"].as_u64()) {
+                    (_, Some(1..)) => "  waits for your answer",
+                    (true, _) => "  running",
+                    _ => "",
+                };
+                println!(
+                    "  {}  {:<4}  {}{now}",
+                    text(one, "id"),
+                    text(one, "kind"),
+                    line(text(one, "title"))
+                );
+            }
+            for one in plan["stays"].as_array().into_iter().flatten() {
+                println!(
+                    "  another Bot goes on to lead {}",
+                    one.as_str().unwrap_or("?")
+                );
+            }
+            println!(
+                "It runs on {}, and sees how far they are and what they delivered. It cannot read the history of their Sessions unless you allow that.\nWhat you allowed the Bot before does not go along.",
+                text(&plan["runs_on"], "provider")
+            );
+            println!("sei tasks lead {id} {bot} --seen {}", text(&plan, "seen"));
+            Ok(())
         }
         Tasks::Approve { task } => {
             change(home, "work_item.approve", json!({ "work_item_id": task })).await
@@ -884,6 +1008,9 @@ async fn change(home: &Path, method: &str, params: Value) -> Result<(), (u8, Str
         "{}",
         serde_json::to_string_pretty(&done).unwrap_or_default()
     );
+    if done["redacted"] == true {
+        eprintln!("{}", crate::REDACTED);
+    }
     blocked(&done["stuck"], |told| eprintln!("sei: {told}"));
     let running = done["unconfirmed"].as_array().map_or(0, Vec::len);
     match running {

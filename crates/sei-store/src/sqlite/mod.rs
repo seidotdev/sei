@@ -19,6 +19,8 @@ mod estop;
 mod failures;
 mod feed;
 mod gates;
+mod lead;
+mod wording;
 pub use census::Census;
 pub use diary::DiaryCursor;
 mod checkpoints;

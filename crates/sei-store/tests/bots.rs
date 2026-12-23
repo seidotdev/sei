@@ -28,7 +28,7 @@ use sei_types::{
         Proposal, Proposed, PurgeRequest, PurgeTarget, QueueInput, RaceStart, ResultPage, Review,
         RoundEnd, Rule, RunRequest, RunStarted, Schedule, SessionDelegation, SessionResumption,
         SessionRewind, Shared, SharedResult, SliceReader, Stepped, StopScope, StoppedTurn,
-        StoreCaller, Subject, Takeover, Timing, Trial, TurnSettlement, Verdict, When,
+        StoreCaller, Subject, Takeover, Timing, Trial, TurnSettlement, Verdict, When, Wording,
         WorkItemChange, WorkItemDraft, WorkspaceCreate,
     },
 };
@@ -244,7 +244,7 @@ impl Space {
                 idempotency_key: key.into(),
                 request: json!({}),
                 task_id: task,
-                revision: 1,
+                revision: view_of(self, task).revision,
                 workspace_id: Some(place),
                 choice: Some(codex()),
                 fresh_context: None,
@@ -277,6 +277,8 @@ fn task(s: &Space, key: &str) -> WorkItemDraft {
         independent_review: false,
         notify: false,
         check: None,
+        ongoing: false,
+        copied_from: None,
     }
 }
 
@@ -1216,6 +1218,8 @@ fn a_stopped_goal_holds_its_own_work_only() {
                 independent_review: false,
                 notify: false,
                 check: None,
+                ongoing: false,
+                copied_from: None,
             },
         ))
         .unwrap()
@@ -1629,7 +1633,11 @@ fn a_lead_hears_only_what_is_still_a_part_of_the_session() {
     block_on(s.pool.rewind_session(&StoreCaller::Host, &back)).unwrap();
     s.give_back(&held).unwrap();
     let turn = s.woken(bot);
-    assert_eq!(s.hears(&turn), ["tidy up", "kept"]);
+    let back = format!(
+        "The Session went back to its event {}. What was said after that is no part of it any more. The files stayed as they were.",
+        kept.at_seq
+    );
+    assert_eq!(s.hears(&turn), ["tidy up", "kept", back.as_str()]);
     s.says(&turn, "I saw it.");
     s.end(&turn, Outcome::Succeeded);
 
@@ -5728,4 +5736,330 @@ fn a_button_counts_once_for_who_was_shown_it_and_only_for_the_plugin_as_it_was()
     assert!(block_on(s.pool.button(one[0])).is_err());
     block_on(s.pool.remove_plugin(later.id)).unwrap();
     assert!(press(two[1], None).is_err());
+}
+
+#[test]
+fn another_bot_leads_all_of_a_task_or_goal_and_no_permission_goes_along() {
+    let s = space();
+    let (one, work, session) = led(&s);
+    let new = |slug: &str, projects: &[ProjectId]| s.create(&draft(slug, projects)).unwrap().id;
+    let (two, far) = (new("two", &[s.a]), new("far", &[s.b]));
+    let plan = |id, bot| block_on(s.pool.led_by(id, bot));
+    let lead = |key: &str, id, to, seen: &str| {
+        let seen = seen.to_owned();
+        s.set(key, id, WorkItemChange::Lead { to, seen })
+    };
+    let leads = |id: WorkItemId| -> String {
+        let sql = "SELECT owner_agent_id FROM work_items WHERE id=?";
+        (s.db().query_row(sql, [id.to_string()], |r| r.get(0))).unwrap()
+    };
+    let read = |key: &str, bot, allow| {
+        let task_id = work;
+        s.change(key, bot, BotChange::ReadTask { task_id, allow })
+    };
+    read("read one", one, true).unwrap();
+    let part = s.add(&WorkItemDraft {
+        parent_id: Some(work),
+        ..task(&s, "part")
+    });
+    let closed = s.add(&WorkItemDraft {
+        parent_id: Some(work),
+        ..task(&s, "over")
+    });
+    s.set("closed", closed, WorkItemChange::Cancel).unwrap();
+
+    assert!(why(plan(work, far)).contains("every project"));
+    assert!(why(plan(work, session)).contains("no such Bot"));
+    assert!(why(plan(part, two)).contains("goes with its Task"));
+    assert!(
+        why(plan(closed, two)).contains("goes with its Task") || leads(closed) != two.to_string()
+    );
+    s.change("pause", two, BotChange::Pause).unwrap();
+    assert!(why(plan(work, two)).contains("paused"));
+    s.change("resume", two, BotChange::Resume).unwrap();
+
+    // Something came back to the one before, who has not been told of it yet.
+    let held = s.take_over(&work.to_string());
+    s.give_back(&held).unwrap();
+    let old = plan(work, two).unwrap();
+    assert_eq!((old.from, old.to), (Some(one), two));
+    let ids: Vec<_> = old.moves.iter().map(|one| one.id.clone()).collect();
+    assert_eq!(ids, [work.to_string(), part.to_string()]);
+    assert_eq!(old.moves[0].session_id, Some(session.to_string()));
+    let extra = s.add(&WorkItemDraft {
+        parent_id: Some(work),
+        ..task(&s, "one more")
+    });
+    assert!(why(lead("late", work, two, &old.seen)).contains("changed since"));
+    assert_eq!(leads(work), one.to_string());
+
+    let seen = plan(work, two).unwrap().seen;
+    lead("go", work, two, &seen).unwrap();
+    assert_eq!(
+        [work, part, extra].map(leads),
+        [(); 3].map(|()| two.to_string())
+    );
+    assert_ne!(leads(closed), two.to_string(), "that is over");
+    assert_eq!(block_on(s.pool.lead_of(session)).unwrap(), Some(two));
+    let woken = block_on(s.pool.wake_leads()).unwrap();
+    assert!(!woken.is_empty() && woken.iter().all(|wake| wake.lead == two));
+    // The answer got lost, so it is asked for again, with the same key and with another.
+    lead("go", work, two, &seen).unwrap();
+    lead("again", work, two, &seen).unwrap();
+    assert!(plan(work, two).unwrap().moves.is_empty());
+    assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+    assert!(s.view(two).reads.is_empty(), "nobody allowed that");
+    assert!(
+        why(read("more", one, true)).len() > 1,
+        "it leads it no more"
+    );
+
+    // A Goal goes with its checks and what the same Bot leads for it.
+    let coordinator = s.coordinator();
+    let goal = s.goal("Docs");
+    let check = s.check(goal, "Releases", &[]);
+    let allow = WorkItemChange::Allow { days: Some(30) };
+    s.set("allow", check, allow).unwrap();
+    let starts = || view_of(&s, check).check.unwrap().starts_until;
+    assert!(starts().is_some());
+    let member = s.add(&WorkItemDraft {
+        goal_id: Some(goal),
+        ..task(&s, "member")
+    });
+    let link = WorkItemChange::Update {
+        share_results: None,
+        depends_on: Vec::new(),
+        not_depends_on: Vec::new(),
+        goal_id: Some(goal),
+        max_open: None,
+        max_drafts: None,
+        budget: None,
+    };
+    s.set("join", work, link).unwrap();
+    assert!(why(plan(check, one)).contains("with its Goal"));
+    let to_one = plan(goal, one).unwrap();
+    assert_eq!((to_one.from, to_one.moves.len()), (Some(coordinator), 3));
+    let mut stays = [work, part, extra].map(|id| id.to_string());
+    stays.sort();
+    assert_eq!(to_one.stays, stays);
+    lead("goal", goal, one, &to_one.seen).unwrap();
+    assert_eq!(
+        [goal, check, member].map(leads),
+        [(); 3].map(|()| one.to_string())
+    );
+    assert_eq!([work, part].map(leads), [(); 2].map(|()| two.to_string()));
+    assert_eq!(starts(), None);
+    let back = plan(goal, coordinator).unwrap();
+    lead("back", goal, coordinator, &back.seen).unwrap();
+    assert_eq!(starts(), None, "that was over");
+}
+
+#[test]
+fn a_task_can_say_something_else_and_every_run_keeps_what_it_began_with() {
+    let s = space();
+    let bot = s.coordinator();
+    let edit = |new: Wording| WorkItemChange::Edit(new);
+    let says = |text: &str| Wording {
+        objective: Some(text.into()),
+        ..Wording::default()
+    };
+    let one = s.add(&WorkItemDraft {
+        no_review: true,
+        done_when: Some("It builds.".into()),
+        ..task(&s, "Guide")
+    });
+    s.set("first", one, edit(says("the old way"))).unwrap();
+    let run = s.run(one, "r1").unwrap();
+    // A run under way goes on as it began, and does not close a Task that asks for more now.
+    let new = Wording {
+        done_when: Some(String::new()),
+        ..says("the new way")
+    };
+    s.set("again", one, edit(new.clone())).unwrap();
+    s.ran(run, Outcome::Succeeded);
+    let now = view_of(&s, one);
+    assert_eq!((now.lifecycle.as_str(), now.revision), ("open", 3));
+    assert_eq!(
+        (now.objective.as_deref(), now.done_when),
+        (Some("the new way"), None)
+    );
+    assert_eq!((now.runs.len(), now.runs[0].task_revision), (1, 2));
+    assert_eq!(now.runs[0].definition["objective"], "the old way");
+    let card = s
+        .cards()
+        .into_iter()
+        .find(|card| card.work_item_id == Some(one.to_string()));
+    assert_eq!(card.unwrap().details["reworded"], true);
+    // The same words again are no change. The Bot in charge was told of the real ones, once.
+    s.set("same", one, edit(new)).unwrap();
+    assert_eq!(view_of(&s, one).revision, 3);
+    let turn = s.woken(bot);
+    let read = block_on(s.pool.woken_for(turn.physical_session_id)).unwrap();
+    let told: Vec<_> = read.into_iter().filter_map(|woken| woken.why).collect();
+    assert_eq!(
+        told,
+        [format!("a person changed the task {one}: what it says")]
+    );
+    s.end(&turn, Outcome::Succeeded);
+    s.runs(one, "r2", Outcome::Succeeded);
+    let done = view_of(&s, one);
+    assert_eq!(done.runs[0].definition["objective"], "the new way");
+    assert_eq!(done.lifecycle, "completed");
+    let closed = why(s.set("late", one, edit(says("later"))));
+    assert!(closed.contains("is closed"), "{closed}");
+
+    // What a check may start by itself was allowed for what it looked for until now.
+    let goal = s.goal("Docs");
+    let check = s.check(goal, "Releases", &[]);
+    let allowed = || view_of(&s, check).check.unwrap().starts_until.is_some();
+    s.set("yes", check, WorkItemChange::Allow { days: Some(1) })
+        .unwrap();
+    s.set("t0", goal, edit(says("All guides."))).unwrap();
+    assert!(allowed());
+    s.set("t1", check, edit(says("Is anything new?"))).unwrap();
+    assert!(!allowed());
+    let verify = Wording {
+        verify: Some(json!({ "command": "true", "repair_attempts": 0 })),
+        ..Wording::default()
+    };
+    for (key, item) in [("v1", goal), ("v2", check)] {
+        assert!(why(s.set(key, item, edit(verify.clone()))).contains("check of its own"));
+    }
+}
+
+#[test]
+fn a_copy_has_the_text_and_nothing_else_of_the_task() {
+    let s = space();
+    s.coordinator();
+    let goal = s.goal("Docs");
+    let from = s.add(&WorkItemDraft {
+        goal_id: Some(goal),
+        ..task(&s, "Guide")
+    });
+    s.runs(from, "r1", Outcome::Failed);
+    let copy = |key: &str, of| WorkItemDraft {
+        copied_from: Some(of),
+        ..task(&s, key)
+    };
+    let new = s.add(&copy("Copy", from));
+    let (new, old) = (view_of(&s, new), view_of(&s, from));
+    assert_eq!(new.copied_from, Some(from.to_string()));
+    assert_eq!(
+        (new.goal_id, new.session_id, new.runs.len()),
+        (None, None, 0)
+    );
+    assert_eq!((new.plan_status.as_str(), old.runs.len()), ("ready", 1));
+    // What somebody outside wrote waits for a person again, and is known as theirs.
+    let theirs = block_on(s.pool.intake(s.channel(), &message("1", "42", "Hello?")));
+    let theirs = theirs.unwrap().unwrap();
+    s.approve(theirs).unwrap();
+    let again = view_of(&s, s.add(&copy("Theirs", theirs)));
+    assert_eq!((again.plan_status.as_str(), again.outside), ("draft", true));
+    let check = s.check(goal, "Releases", &[]);
+    for of in [goal, check] {
+        let refused = block_on((s.pool).create_work_item(&StoreCaller::Host, &copy("No", of)));
+        assert!(why(refused).contains("only a Task of this project"));
+    }
+}
+
+#[test]
+fn an_ongoing_goal_is_never_done_until_it_is_ended() {
+    let s = space();
+    s.coordinator();
+    let watch = s.add(&WorkItemDraft {
+        kind: WorkItemKind::Goal,
+        ongoing: true,
+        ..task(&s, "Watch")
+    });
+    let aim = s.goal("Release");
+    let goals = || {
+        let all = block_on(s.pool.goals()).unwrap();
+        let of = |id: WorkItemId| {
+            let goal = all.iter().find(|goal| goal.id == id.to_string()).unwrap();
+            (goal.ongoing, goal.stands_still)
+        };
+        (of(watch), of(aim))
+    };
+    assert_eq!(goals(), ((true, false), (false, false)));
+    s.db()
+        .execute(
+            "UPDATE work_items SET updated_at='2026-01-01T00:00:00.000Z'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(goals(), ((true, false), (false, true)));
+
+    let refused = why(s.set("done", watch, WorkItemChange::Complete));
+    assert!(refused.contains("until you end it"), "{refused}");
+    let ongoing = |on| {
+        WorkItemChange::Edit(Wording {
+            ongoing: Some(on),
+            ..Wording::default()
+        })
+    };
+    s.set("off", watch, ongoing(false)).unwrap();
+    s.set("off again", watch, ongoing(false)).unwrap();
+    let now = view_of(&s, watch);
+    assert_eq!((now.ongoing, now.revision), (false, 2));
+    let refused = why(s.set("done too", watch, WorkItemChange::Complete));
+    assert!(!refused.contains("until you end it"), "{refused}");
+    s.set("on", watch, ongoing(true)).unwrap();
+    s.set("end", watch, WorkItemChange::End).unwrap();
+    // It has ended, so what is left is to see whether all of it was done.
+    let refused = why(s.set("done at last", watch, WorkItemChange::Complete));
+    assert!(!refused.contains("until you end it"), "{refused}");
+    let only = why(s.set("task", s.add(&task(&s, "T")), ongoing(true)));
+    assert!(only.contains("only an open Goal"), "{only}");
+}
+
+#[test]
+fn a_check_that_only_fails_stops_and_asks_for_a_person() {
+    let s = space();
+    s.coordinator();
+    let goal = s.goal("Docs");
+    let check = s.check(goal, "Releases", &["svc:repo:/releases"]);
+    let fails = |key: &str| {
+        s.set(key, check, WorkItemChange::Look).unwrap();
+        let round = block_on(s.pool.rounds()).unwrap().remove(0);
+        let end = RoundEnd::Failed("the page answered 500".into());
+        block_on(s.pool.round_over(&round.duty_id, Default::default(), end)).unwrap();
+    };
+    let card = || s.cards().into_iter().find(|card| card.kind == "check");
+    let every = |seconds| {
+        WorkItemChange::Schedule(Some(Schedule {
+            when: Timing::Every { seconds },
+            run: json!({}),
+        }))
+    };
+    let its_time = || {
+        let past = "UPDATE work_items SET next_run_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 minute') WHERE next_run_at IS NOT NULL";
+        s.db().execute(past, []).unwrap();
+        block_on(s.pool.due_schedules(u32::MAX)).unwrap();
+        block_on(s.pool.rounds()).unwrap().len()
+    };
+    s.set("every", check, every(3600)).unwrap();
+    for i in 0..4 {
+        fails(&format!("f{i}"));
+    }
+    assert!(card().is_none());
+    assert_eq!(its_time(), 1, "four failures are no reason to stop");
+    // One that works starts the count over.
+    s.found(&[]);
+    for i in 0..5 {
+        fails(&format!("g{i}"));
+    }
+    let asks = card().unwrap();
+    assert!(asks.needs_you);
+    assert_eq!(asks.details["reason"], "the page answered 500");
+    assert_eq!(its_time(), 0);
+    // Neither another time nor another text brings it back.
+    s.set("sooner", check, every(1800)).unwrap();
+    assert_eq!(its_time(), 0);
+    let held = view_of(&s, check).held_back.unwrap();
+    assert!(held.contains("failed 5 times"), "{held}");
+    s.set("again", check, WorkItemChange::Look).unwrap();
+    assert!(card().is_none(), "somebody looks");
+    s.found(&[]);
+    assert!(card().is_none());
+    assert_eq!(its_time(), 1);
 }

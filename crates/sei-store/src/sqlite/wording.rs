@@ -1,0 +1,79 @@
+//! A person changes what a Task or a Goal says. Every run keeps the text that it began with.
+use super::{Result, StoreError, duties, graph, patrols, project::NOW, race, runs::against};
+use rusqlite::Transaction;
+use sei_types::store::Wording;
+
+pub(super) fn edit(tx: &Transaction<'_>, id: &str, new: &Wording) -> Result<()> {
+    let cancelling = graph::cancelling("w.id");
+    let alike = "all candidates of a race have the same text, so it stays as it is";
+    let mut reasons = vec![
+        (
+            "w.lifecycle NOT IN ('open','completing')",
+            "it is closed; `sei tasks copy` makes a new Task of it",
+        ),
+        (cancelling.as_str(), graph::CANCELLING),
+        (race::IS.0, alike),
+        (race::UNPICKED.0, alike),
+    ];
+    if new.verify.is_some() {
+        reasons.push((
+            "w.kind='goal' OR w.execution_mode='wake_bot'",
+            "only a Task that delivers something has a check of its own",
+        ));
+    }
+    if new.ongoing.is_some() {
+        reasons.push((
+            "w.kind<>'goal' OR w.lifecycle<>'open'",
+            "only an open Goal can go on without an end",
+        ));
+    }
+    if let Some(why) = against(tx, id, &reasons)? {
+        return Err(StoreError::CannotRun(why));
+    }
+    if (new.title.as_ref()).is_some_and(|title| title.trim().is_empty()) {
+        return Err(StoreError::InvalidEvent);
+    }
+    let some = |text: &Option<String>| text.clone().filter(|text| !text.is_empty());
+    let verify = new.verify.as_ref().map(ToString::to_string);
+    let says = tx.execute(
+        &format!(
+            "UPDATE work_items SET title=coalesce(?2,title),objective_md=iif(?3,?4,objective_md),
+               done_when_md=iif(?5,?6,done_when_md),verifier_json=coalesce(?7,verifier_json),updated_at={NOW}
+             WHERE id=?1 AND (title,objective_md,done_when_md,verifier_json) IS NOT
+               (coalesce(?2,title),iif(?3,?4,objective_md),iif(?5,?6,done_when_md),coalesce(?7,verifier_json))"
+        ),
+        rusqlite::params![
+            id,
+            new.title.as_deref().map(str::trim),
+            new.objective.is_some(),
+            some(&new.objective),
+            new.done_when.is_some(),
+            some(&new.done_when),
+            verify,
+        ],
+    )? > 0;
+    let mut kept = race::load(tx, id)?;
+    let ends = new.ongoing.is_some_and(|ongoing| ongoing != kept.ongoing);
+    if ends {
+        kept.ongoing = !kept.ongoing;
+        // What somebody said of it was about a Goal of the other kind.
+        kept.reviews.clear();
+        race::store(tx, id, &kept)?;
+    }
+    if !says && !ends {
+        return Ok(());
+    }
+    tx.execute("UPDATE work_items SET revision=revision+1 WHERE id=?", [id])?;
+    if says {
+        let check = [("w.execution_mode='wake_bot'", "")];
+        // What starts by itself was permitted for what the check looked for until now.
+        if against(tx, id, &check)?.is_some() {
+            patrols::revoke(tx, id, "what it says was changed")?;
+        }
+        duties::changed(tx, id, "what it says")?;
+    }
+    if ends {
+        duties::changed(tx, id, "whether it ever ends")?;
+    }
+    Ok(())
+}

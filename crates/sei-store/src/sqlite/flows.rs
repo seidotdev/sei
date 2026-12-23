@@ -629,6 +629,8 @@ fn begin(tx: &Transaction<'_>, project: ProjectId, flow: &Flow, new: &Task) -> R
         independent_review: false,
         notify: false,
         check: None,
+        ongoing: false,
+        copied_from: None,
     };
     let task = runs::create(tx, &StoreCaller::Host, &draft)?.to_string();
     tx.execute(

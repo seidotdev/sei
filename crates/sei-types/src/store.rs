@@ -1727,6 +1727,23 @@ pub struct WorkItemDraft {
     /// Goal. The Bot in charge does, unless this names what is to be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check: Option<Vec<crate::policy::OutboundGrant>>,
+    /// Of a Goal: it is never done, and goes on until a person ends it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ongoing: bool,
+    /// The Task that its text is from. It has nothing else of that one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copied_from: Option<crate::id::WorkItemId>,
+}
+
+/// What a person changes about what a Task or a Goal says. An empty text takes it away.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Wording {
+    pub title: Option<String>,
+    pub objective: Option<String>,
+    pub done_when: Option<String>,
+    /// As `WorkItemDraft` has it.
+    pub verify: Option<Value>,
+    pub ongoing: Option<bool>,
 }
 
 /// What a suggested piece of work is about. Only two that agree in all of it are the same.
@@ -1897,6 +1914,13 @@ pub enum WorkItemChange {
     },
     /// Of a Goal: begin nothing new for it. What was approved is still carried out.
     End,
+    /// It says something else from its next run on.
+    Edit(Wording),
+    /// Another Bot leads it from now on, if what the person was shown still holds.
+    Lead {
+        to: crate::id::AgentId,
+        seen: String,
+    },
     Update {
         depends_on: Vec<crate::id::WorkItemId>,
         not_depends_on: Vec<crate::id::WorkItemId>,
@@ -1912,6 +1936,33 @@ pub enum WorkItemChange {
         #[serde(skip_serializing_if = "Option::is_none")]
         share_results: Option<bool>,
     },
+}
+
+/// What another Bot would take over.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HandOver {
+    pub from: Option<crate::id::AgentId>,
+    pub to: crate::id::AgentId,
+    /// What it would lead. Empty if it does already.
+    pub moves: Vec<HandedOver>,
+    /// Tasks of the Goal that yet another Bot leads, and goes on to lead.
+    pub stays: Vec<String>,
+    /// Stands for all of this, but not for how far it is right now.
+    pub seen: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HandedOver {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub project_id: Option<String>,
+    pub revision: i64,
+    /// The Session that works on it, which goes on as it is.
+    pub session_id: Option<String>,
+    pub running: bool,
+    /// It waits for this many answers of the user.
+    pub questions: i64,
 }
 
 /// Open Tasks wait for a draft that cannot be approved, because they take the places of its Goal.
@@ -1943,6 +1994,10 @@ pub struct GoalView {
     /// What is left of its budget, and not set aside for one of its open Tasks. That much can go to
     /// another Goal.
     pub spare_microusd: Option<i64>,
+    /// It goes on until a person ends it.
+    pub ongoing: bool,
+    /// It has an end, and nothing happened for it in the last 7 days.
+    pub stands_still: bool,
 }
 
 /// Run a Task once, from its definition as it is now.
@@ -2515,6 +2570,9 @@ pub struct WorkItemView {
     pub noticed: Option<Noticed>,
     /// The last one to each branch.
     pub deliveries: Vec<DeliveryView>,
+    /// A Goal that goes on until a person ends it.
+    pub ongoing: bool,
+    pub copied_from: Option<String>,
 }
 
 /// The code that the last run of a completed Task left, and what shows that it is good.
@@ -2911,6 +2969,12 @@ pub trait TaskStore {
         id: crate::id::WorkItemId,
         change: &WorkItemChange,
     ) -> StoreResult<Vec<MutualWait>>;
+    /// What changes if this Bot leads the Task or Goal, or why it cannot.
+    async fn led_by(
+        &self,
+        id: crate::id::WorkItemId,
+        to: crate::id::AgentId,
+    ) -> StoreResult<HandOver>;
     /// Go on cancelling a Task and its parts, a few at a time and the innermost first, so that
     /// other writes get their turn in between.
     async fn cancel_task(&self, id: crate::id::WorkItemId) -> StoreResult<CancelProgress>;

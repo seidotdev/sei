@@ -207,6 +207,10 @@ fn a_failed_run_is_tried_again_in_place_and_a_new_run_is_another_one() {
     let (code, first, said) = run(dir, &task, &[]);
     assert_eq!(code, 1, "{said}");
     let id = first["run"]["run_id"].as_str().unwrap();
+    // What it is about changes meanwhile. That is for its next run.
+    let edit = ["tasks", "edit", &task, "--title", "Count fake:count anew"];
+    let out = sei(dir, "hang", &edit);
+    assert!(out.status.success(), "{}", text(&out.stderr));
     let (code, again, said) = retry(id);
     assert_eq!(code, 1, "{said}");
     assert_eq!(again["run"]["run_id"], id, "{again}");
@@ -228,13 +232,11 @@ fn a_failed_run_is_tried_again_in_place_and_a_new_run_is_another_one() {
         })
         .collect();
     assert_eq!(tries, [(1, "first"), (2, "retry"), (3, "retry")]);
-    assert_eq!(
-        sent(&log)
-            .iter()
-            .filter(|s| s.starts_with("prompt:"))
-            .count(),
-        3
-    );
+    let anew = || -> Vec<bool> {
+        let prompts = sent(&log).into_iter().filter(|s| s.starts_with("prompt:"));
+        prompts.map(|s| s.contains("anew")).collect()
+    };
+    assert_eq!(anew(), [false; 3]);
 
     let (code, _, said) = retry(id);
     assert_eq!(code, 1);
@@ -242,12 +244,36 @@ fn a_failed_run_is_tried_again_in_place_and_a_new_run_is_another_one() {
     let (code, later, _) = run(dir, &task, &[]);
     assert_eq!(code, 1);
     assert_ne!(later["run"]["run_id"], id);
+    assert_eq!(anew(), [false, false, false, true]);
     assert_eq!(ended(dir, &task), ["failed", "completed"]);
     let (code, _, said) = retry(id);
     assert_eq!(code, 1);
     assert!(said.contains("a later run"), "{said}");
     let (code, _, said) = retry("run_nothing");
     assert_eq!(code, 2, "{said}");
+
+    let out = sei(
+        dir,
+        "hang",
+        &["tasks", "copy", &task, "--title", "Once more"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let out = sei(dir, "hang", &["tasks", "board", "--json"]);
+    let all: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    let copy = all
+        .iter()
+        .find(|item| item["title"] == "Once more")
+        .unwrap();
+    assert_eq!(copy["copied_from"], task.as_str());
+    assert_eq!(copy["verify"]["command"], check[1]);
+    assert!(copy["runs"].as_array().unwrap().is_empty());
+
+    let token = format!("Use ghp_{}", "a1B2".repeat(9));
+    let edit = ["tasks", "edit", &task, "--objective", &token];
+    let said = text(&sei(dir, "hang", &edit).stderr);
+    assert!(said.contains("a secret was left out"), "{said}");
+    let out = sei(dir, "hang", &["tasks", "board", "--json"]);
+    assert!(!text(&out.stdout).contains("ghp_"));
 }
 
 /// `sei gate`, by somebody who comes back later. It starts the daemon if none is left.
@@ -807,4 +833,57 @@ fn a_task_runs_by_itself_at_its_time_once_and_not_for_a_time_long_past() {
     assert_eq!(schedule(&["--off"]).0, 0);
     assert!(!board().contains("runs next at"));
     drop(up);
+}
+
+#[test]
+fn another_bot_leads_a_task_while_it_runs_once_you_saw_what_goes_over() {
+    let (dir, project, log, _up) = ready();
+    let dir = dir.path();
+    let good = |args: &[&str]| {
+        let out = sei(dir, "hang", args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        text(&out.stdout)
+    };
+    let task = create(dir, &project, &["Release it fake:hang"]);
+    let new = ["bot", "create", "@release", "--specialty", "Releases."];
+    good(&[&new[..], &["--harness", "codex"]].concat());
+    let lead = ["tasks", "lead", &task, "@release"];
+    let refused = |args: &[&str]| {
+        let out = sei(dir, "hang", args);
+        assert!(!out.status.success(), "{args:?}");
+        text(&out.stderr)
+    };
+    assert!(
+        refused(&lead).contains("--bind"),
+        "it is not for this project"
+    );
+    good(&["bot", "set", "@release", "--bind", &project]);
+
+    let (code, result, said) = run(dir, &task, &["--no-wait"]);
+    assert_eq!(code, 0, "{said}");
+    let session = result["session"]["session_id"].as_str().unwrap();
+    wait_for("the run to be at work", || !turns(&log).is_empty());
+    let shown = good(&lead);
+    assert!(
+        shown.contains("Release it") && shown.contains("running") && shown.contains("codex"),
+        "{shown}"
+    );
+    let seen = shown.trim().rsplit(' ').next().unwrap();
+    let go = [&lead[..], &["--seen", seen]].concat();
+    let agent = command(dir, "hang", &go).env("CLAUDECODE", "1").output();
+    assert!(!agent.unwrap().status.success(), "only the user decides");
+    good(&go);
+    good(&go);
+    assert!(good(&lead).contains("already"));
+
+    // The run is the same one, and ends as it would have.
+    assert_eq!(ended(dir, &task), ["running"]);
+    good(&["stop", session]);
+    wait_for("the run to end", || ended(dir, &task) == ["cancelled"]);
+    let of = |args: &[&str]| -> Value { serde_json::from_str(&good(args)).unwrap() };
+    let board = of(&["tasks", "board", "--json"]);
+    let bots = of(&["bot", "list", "--json"]);
+    let mut bots = bots.as_array().unwrap().iter();
+    let release = bots.find(|bot| bot["slug"] == "release").unwrap();
+    assert_eq!(board[0]["bot_id"], release["id"]);
 }

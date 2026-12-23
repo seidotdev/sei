@@ -58,6 +58,11 @@ pub(super) struct Kept {
     pub review: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reviews: Vec<Review>,
+    /// Of a Goal: it goes on until a person ends it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ongoing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_from: Option<String>,
     /// What the user said about failures, by their IDs.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub notes: BTreeMap<String, FailureNote>,
@@ -268,6 +273,8 @@ fn begin(
             independent_review: kept.review,
             notify: false,
             check: None,
+            ongoing: false,
+            copied_from: None,
         };
         let candidate = runs::create(tx, &StoreCaller::Host, &draft)?;
         // Whoever is in charge of the race is in charge of it, and it is as little to be trusted.

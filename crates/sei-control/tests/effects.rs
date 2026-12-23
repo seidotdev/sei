@@ -132,6 +132,8 @@ fn release(key: &str) -> WorkItemDraft {
         independent_review: false,
         notify: false,
         check: None,
+        ongoing: false,
+        copied_from: None,
         idempotency_key: key.into(),
         kind: WorkItemKind::Task,
         project_id: "prj_01JX0000000000000000000000".parse().unwrap(),

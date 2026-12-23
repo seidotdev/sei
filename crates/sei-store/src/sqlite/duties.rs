@@ -373,14 +373,19 @@ fn woken_for(tx: &Transaction<'_>, turn: &str) -> Result<Vec<Woken>> {
 }
 
 /// What was said in a Session after `since` and is still a part of it, oldest first, and whether
-/// there was more. What was erased or rewound is not.
+/// there was more. What was erased or rewound is not, but that the person went back is.
 fn said_since(db: &Connection, session: &str, since: i64) -> Result<(Vec<Heard>, bool)> {
     let mut query = db.prepare_cached(
-        "SELECT e.occurred_at,e.actor_kind,e.payload_json->>'$.text' FROM agents a
+        "SELECT e.occurred_at,e.actor_kind,CASE e.kind
+           WHEN 'branch.created' THEN 'The Session went back to its event '||(e.payload_json->>'$.at_seq')||'. What was said after that is no part of it any more.'
+             ||iif(e.payload_json->>'$.code' IS NULL,' The files stayed as they were.',' So did the files.')
+           WHEN 'checkpoint' THEN 'The files went back to how they were at an earlier time.'
+           ELSE e.payload_json->>'$.text' END FROM agents a
          JOIN segment_paths p ON p.segment_id=a.head_segment_id
          JOIN timeline_events e ON e.segment_id=p.member_id AND e.stream_seq<=coalesce(p.end_seq,e.stream_seq)
          WHERE a.id=? AND e.agent_id=a.id AND e.seq>? AND e.codec=0 AND e.subagent_key IS NULL
-           AND e.kind IN ('message.user','message.assistant') ORDER BY e.seq DESC",
+           AND (e.kind IN ('message.user','message.assistant') OR (e.kind='branch.created' AND e.payload_json->>'$.action'='rewind')
+             OR (e.kind='checkpoint' AND e.payload_json->>'$.action'='rollback')) ORDER BY e.seq DESC",
     )?;
     let mut rows = query.query((session, since))?;
     let (mut said, mut size) = (Vec::new(), 0);

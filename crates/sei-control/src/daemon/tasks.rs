@@ -66,11 +66,15 @@ async fn make(
     };
     let (_, redactor) = approved_env(shared, project, &json!({})).await?;
     // Stored as a prompt is: without the secrets known here.
-    let text = |name: &str| {
-        let text = params[name].as_str().map(|t| clean_prompt(t, &redactor));
-        text.filter(|t| !t.is_empty())
+    let mut cut = false;
+    let mut text = |name: &str| {
+        let given = params[name].as_str()?;
+        let kept = clean_prompt(given, &redactor);
+        cut |= kept != given.trim();
+        Some(kept).filter(|t| !t.is_empty())
     };
     let title = text("title").ok_or_else(|| invalid("a title is required"))?;
+    let (objective, done_when) = (text("objective"), text("done_when"));
     let root = shared.store.project(project).await?.root_path;
     // Every run freezes the check again, against the files as they are then.
     let gate = Gate::requested(params, &root, &redactor).await?;
@@ -81,8 +85,8 @@ async fn make(
         parent_id: item(params, "parent_id")?,
         goal_id: item(params, "goal_id")?,
         title,
-        objective: text("objective"),
-        done_when: text("done_when"),
+        objective,
+        done_when,
         verify: gate.as_ref().map(Gate::request),
         depends_on: items(params, "depends_on")?,
         draft: params["draft"].as_bool().unwrap_or(false),
@@ -92,12 +96,66 @@ async fn make(
         independent_review: params["review"] == true,
         notify: params["notify"] == true,
         check,
+        ongoing: params["ongoing"] == true,
+        copied_from: item(params, "copied_from")?,
     };
     let id = match from {
         Some(program) => shared.store.submit_work_item(program, &draft).await?,
         None => (shared.store.create_work_item(&StoreCaller::Host, &draft)).await?,
     };
-    Ok(json!({ "work_item_id": id }))
+    let mut made = json!({ "work_item_id": id });
+    if cut {
+        made["redacted"] = json!(true);
+    }
+    Ok(made)
+}
+
+/// New work with the text of a Task as it is now, and nothing else of that one.
+pub(super) async fn copy(
+    shared: &Shared,
+    params: &Value,
+    key: Option<String>,
+) -> Result<Value, SeiError> {
+    let id = item(params, "work_item_id")?.ok_or_else(|| invalid("a full Task ID is required"))?;
+    let of = (shared.store.work_items(Some(id)).await?.pop())
+        .ok_or_else(|| invalid("there is no such Task"))?;
+    let check = of.verify.unwrap_or_default();
+    let title = Some(&params["title"]).filter(|title| !title.is_null());
+    let asked = json!({ "project_id": of.project_id, "title": title.unwrap_or(&json!(of.title)),
+        "objective": of.objective, "done_when": of.done_when, "verify": check["command"],
+        "repair_attempts": check["repair_attempts"], "draft": params["draft"], "copied_from": id });
+    make(shared, &asked, key, None).await
+}
+
+/// What a person changes about the text of a Task or a Goal.
+async fn wording(
+    shared: &Shared,
+    params: &Value,
+    id: WorkItemId,
+) -> Result<(sei_types::store::Wording, bool), SeiError> {
+    let of = (shared.store.work_items(Some(id)).await?.pop())
+        .ok_or_else(|| invalid("there is no such Task or Goal"))?;
+    let project = of
+        .project_id
+        .ok_or_else(|| invalid("it belongs to no project"))?;
+    let (_, redactor) = approved_env(shared, Some(project), &Value::Null).await?;
+    let root = shared.store.project(project).await?.root_path;
+    let verify = (Gate::requested(params, &root, &redactor).await?.as_ref()).map(Gate::request);
+    let mut cut = false;
+    let mut text = |name: &str| {
+        let given = params[name].as_str()?;
+        let kept = clean_prompt(given, &redactor);
+        cut |= kept != given.trim();
+        Some(kept)
+    };
+    let new = sei_types::store::Wording {
+        title: text("title"),
+        objective: text("objective"),
+        done_when: text("done_when"),
+        verify,
+        ongoing: params["ongoing"].as_bool(),
+    };
+    Ok((new, cut))
 }
 
 /// What went wrong with a Task so far, and what of it the next try is told.
@@ -185,12 +243,39 @@ pub(super) async fn change(
             .map(Some)
             .ok_or_else(|| invalid(&format!("{name} is a whole number"))),
     };
+    let mut cut = false;
     let change = match method {
         "work_item.approve" => WorkItemChange::Approve,
         "work_item.complete" => WorkItemChange::Complete,
         "work_item.cancel" => WorkItemChange::Cancel,
         "work_item.look" => WorkItemChange::Look,
         "work_item.end" => WorkItemChange::End,
+        "work_item.edit" => {
+            let (new, redacted) = wording(shared, params, id).await?;
+            cut = redacted;
+            WorkItemChange::Edit(new)
+        }
+        "work_item.lead" => {
+            let to = bots::one(shared, params["bot"].as_str().unwrap_or_default()).await?;
+            match params["seen"].as_str() {
+                Some(seen) => WorkItemChange::Lead {
+                    to: to.id,
+                    seen: seen.to_owned(),
+                },
+                // Only to look at. Nothing is changed by that.
+                None => {
+                    let plan = shared.store.led_by(id, to.id).await?;
+                    let now = match plan.from {
+                        Some(id) => Some(bots::one(shared, &id.to_string()).await?.slug),
+                        None => None,
+                    };
+                    let mut plan = json!(plan);
+                    plan["now"] = json!(now);
+                    plan["runs_on"] = json!(to.choice);
+                    return Ok(plan);
+                }
+            }
+        }
         "work_item.allow" => WorkItemChange::Allow {
             days: limit("days")?,
         },
@@ -209,7 +294,11 @@ pub(super) async fn change(
     let suggested = matches!(change, WorkItemChange::Approve)
         && (store.work_items(Some(id)).await?.first()).is_some_and(|t| t.proposed);
     let stuck = (store.change_work_item(&StoreCaller::Host, &key, id, &change)).await?;
-    changed(shared, id, &change, suggested, stuck).await
+    let mut done = changed(shared, id, &change, suggested, stuck).await?;
+    if cut {
+        done["redacted"] = json!(true);
+    }
+    Ok(done)
 }
 
 /// Stop what still runs of a Task that is being cancelled. Returns the turns not seen to end.

@@ -57,9 +57,15 @@ What comes of it is marked as written by somebody outside. It runs only in a san
 - **It waits for you** in `sei feed list`. Approving it starts it, under the same ID.
 - **The same work is suggested once.** It is the same if it is about the same thing, in the same version, with the same to be done. Then Sei only counts how often it came up, also if you rejected it. Work that merely sounds alike is a suggestion of its own.
 - **A Goal has room for five suggestions and five open Tasks.** `sei tasks update <goal-id> --max-drafts <N> --max-open <N>` changes that. When there is no room, the check leaves the rest and looks at it again later. A Task takes one place however often it runs or is split up, and one that repeats gives its place back between runs.
-- **You can let a check start what it suggests**, with `sei tasks allow <check-id> --days 30`. This holds for new suggestions only, never for one that waits already. If you change when the check looks, you have to allow it again, except from 9 to 10 o'clock on the same days, for example. Changing it back does not bring the permission back.
+- **You can let a check start what it suggests**, with `sei tasks allow <check-id> --days 30`. This holds for new suggestions only, never for one that waits already. If you change what the check looks for, or when it looks, you have to allow it again, except from 9 to 10 o'clock on the same days, for example. Changing it back does not bring the permission back.
+
+### If a check keeps failing
+
+A page that does not answer, or an answer that makes no sense, is a failed look. After five in a row the check stops and asks for you in `sei feed list`, with the reason. Answer that card with `look`, or use `sei tasks look <check-id>`, to have it look once more. If that works, its times count again. Another schedule or another text does not start the count over.
 
 ### End the watch
+
+A Goal that you made with `--ongoing` goes on until you end it. One without it ends when all of its Tasks are done and a review says so. `sei tasks edit <goal-id> --ongoing on` or `off` changes that later; the Goal keeps its Tasks, its budget and what you rejected.
 
 `sei tasks end <goal-id>` stops the checks and schedules of a Goal. Open suggestions can no longer be approved. Work that you approved is still finished, and may be split up, but nothing new can be added to the Goal. If something else turns out to be necessary first, change what the Task delivers or cancel it.
 

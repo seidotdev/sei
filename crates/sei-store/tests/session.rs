@@ -2520,6 +2520,8 @@ mod handover {
                 independent_review: false,
                 notify: false,
                 check: None,
+                ongoing: false,
+                copied_from: None,
             }
         }
 

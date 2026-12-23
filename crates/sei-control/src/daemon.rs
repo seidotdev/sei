@@ -2658,6 +2658,7 @@ async fn handle(
         "estop.release" => estop::release(shared, params, key).await,
         "estop.status" => estop::status(shared).await,
         "work_item.create" => tasks::create(shared, params, key).await,
+        "work_item.copy" => tasks::copy(shared, params, key).await,
         "work_item.submit" => tasks::submit(shared, params, key).await,
         "work_item.submitted" => tasks::submitted(shared, params).await,
         "work_item.board" => tasks::board(shared, params).await,
@@ -2675,9 +2676,8 @@ async fn handle(
         "project.apply" => deliveries::apply(shared, params).await,
         "work_item.schedule" => tasks::schedule(shared, params, key).await,
         "work_item.approve" | "work_item.complete" | "work_item.cancel" | "work_item.update"
-        | "work_item.look" | "work_item.allow" | "work_item.end" => {
-            tasks::change(shared, method, params, key).await
-        }
+        | "work_item.look" | "work_item.allow" | "work_item.end" | "work_item.lead"
+        | "work_item.edit" => tasks::change(shared, method, params, key).await,
         "feed.list" => feed::list(shared, params).await,
         "feed.guesses" => attention::guesses(shared).await,
         "account.list" => accounts::list(shared).await,
