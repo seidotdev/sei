@@ -139,8 +139,8 @@ fn unfit(kind: u32, kernel: &str) -> Option<&'static str> {
     }
 }
 
-/// Exercise the SQLite VFS on a disposable database before opening the user's file.
-pub(super) fn probe(home: &Path) -> Result<()> {
+/// Refuse a filesystem that no database can be kept on.
+pub(super) fn local(home: &Path) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use nix::sys::statfs;
@@ -156,6 +156,11 @@ pub(super) fn probe(home: &Path) -> Result<()> {
             return Err(StoreError::UnsupportedDirectory(why.into()));
         }
     }
+    Ok(())
+}
+
+/// Exercise the SQLite VFS on a disposable database before opening the user's file.
+pub(super) fn probe(home: &Path) -> Result<()> {
     let probe = tempfile::tempdir_in(home)?;
     let path = probe.path().join("probe.db");
     let writer = Connection::open(&path)?;

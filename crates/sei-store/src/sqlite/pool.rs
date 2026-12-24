@@ -139,6 +139,10 @@ pub(super) struct Accounts {
 fn check_directory(home: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let meta = fs::symlink_metadata(home)?;
+    if meta.is_dir() {
+        // First, because permissions cannot be set on a Windows drive.
+        migrate::local(home)?;
+    }
     let wrong = if !meta.is_dir() {
         "expected a directory"
     } else if meta.permissions().mode() & 0o077 != 0 {

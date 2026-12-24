@@ -119,11 +119,19 @@ fn sandbox_member_and_unknown_never_mount_host_cli_oauth_dirs_and_route_via_prox
     let guest = "python3 -c 'import socket; socket.socket(40, socket.SOCK_STREAM)'";
     let ring = "python3 -c 'import ctypes, sys; c = ctypes.CDLL(None, use_errno=True); \
                 c.syscall(425, 1, None); sys.exit(ctypes.get_errno() == 38)'";
-    let hidden: &[&str] = match cfg!(target_os = "linux") {
-        true => &[guest, ring],
-        false => &[],
+    let mut hidden = match cfg!(target_os = "linux") {
+        true => vec![guest, ring],
+        false => vec![],
     };
-    for command in hidden {
+    // Under WSL, unless that is switched off: the drives and the programs of Windows.
+    if Path::new("/mnt/c/Windows").exists() {
+        hidden.push("ls /mnt/c/Windows");
+        hidden.push(
+            "for s in /run/WSL/*_interop; do \
+             WSL_INTEROP=$s /mnt/c/Windows/System32/cmd.exe /c ver && exit 0; done; exit 1",
+        );
+    }
+    for command in &hidden {
         let out = Command::new("sh").args(["-c", command]).output().unwrap();
         assert!(out.status.success(), "{out:?}");
     }
