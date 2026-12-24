@@ -118,6 +118,7 @@ wsl.exe --shell-type login -- sei device pair --json --allow workspace.read,work
 Take `link` from the answer of the second one and give it to `pair`. It works once, for 5 minutes. Then connect with `Client::new(dir, Some("name"))`, as to any other Space.
 
 - **Ask for the [rights](../cli/commands.md#rights-of-a-device) that you need.** Coming from the same computer gives a device none: Windows and Linux are kept apart here, and the connection is encrypted and authenticated as any other.
+- **Choose a `dir` in the user's own folder,** such as in `%LOCALAPPDATA%`. The key of this device is in it, and Windows lets nobody else in there but administrators. In a folder elsewhere, such as on `D:`, other users of that computer can normally read it. Sei does not notice that on Windows.
 - **Closing your application leaves Sei running.** Start `--hold` so that it outlives your windows. Every window, and every other application, uses the same Space.
 - **For a new version,** install it in Linux and run `wsl.exe --shell-type login -- sei daemon upgrade`. Only one of the two versions ever writes. `--hold` goes on.
 - **Never open the files of a Space from Windows,** such as through `\\wsl.localhost`. Windows does not see the locks on them.

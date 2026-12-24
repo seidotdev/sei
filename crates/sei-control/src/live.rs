@@ -104,6 +104,11 @@ impl Turn {
         })
     }
 
+    /// End it. Kept for a turn that began a moment ago and does not listen yet.
+    pub(crate) fn stop(&self) {
+        self.cancel.send_replace(true);
+    }
+
     /// Live text. The Worker sends a block's text in order; a new revision restarts it. The rest
     /// of a block whose start went to an earlier daemon is left to the committed fact.
     pub(crate) fn delta(&self, block: &str, revision: u64, offset: usize, text: &str) {

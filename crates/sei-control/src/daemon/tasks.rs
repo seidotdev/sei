@@ -306,7 +306,7 @@ pub(super) async fn stop(shared: &Shared, id: WorkItemId) -> Result<Vec<Value>, 
     cancel::tree(&shared.store, id, cancel::LIMIT, |session| {
         // Accepted a moment ago, it is not live yet and is told the next time.
         if let Some(turn) = shared.live.lock().unwrap().get(&session) {
-            let _ = turn.cancel.send(true);
+            turn.stop();
         }
     })
     .await

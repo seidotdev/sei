@@ -395,6 +395,7 @@ async fn a_slow_network_is_still_a_way_to_the_space() {
 }
 
 /// A device that asks for much and reads nothing holds nobody up, least of all its own revocation.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_device_that_does_not_read_is_cut_off_at_once_when_revoked_and_soon_otherwise() {
     for revoked in [true, false] {

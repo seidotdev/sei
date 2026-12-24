@@ -1,3 +1,4 @@
+#![cfg(unix)]
 use sei_link::uds::{self, PublishError};
 use std::{
     fs,

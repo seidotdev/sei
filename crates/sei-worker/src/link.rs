@@ -368,7 +368,7 @@ where
                     // It wants this Worker to end, so there is nothing to wait for.
                     Envelope::Event { topic, .. } if topic == LEAVE => break 'linked,
                     Envelope::Event { topic, .. } if topic == CANCEL => {
-                        let _ = link_closed.send(true);
+                        link_closed.send_replace(true);
                         Ok(())
                     }
                     Envelope::Event { topic, data, .. } if topic == TOOLS_END => {
@@ -430,7 +430,7 @@ where
             kick.notify_one();
         }
         // Nobody is left to work for: cancel the turn even when no request waits for a reply.
-        let _ = link_closed.send(true);
+        link_closed.send_replace(true);
     });
     let mut link = Link {
         writer: Box::new(writer),
@@ -480,7 +480,7 @@ where
     let end = tokio::select! {
         end = &mut working => end,
         () = stop => {
-            let _ = cancel.send(true);
+            cancel.send_replace(true);
             working.await
         }
     };
@@ -505,8 +505,8 @@ async fn claim(
             }
         };
         tokio::select! {
+            // A turn that came together with its cancel is taken, and reported as cancelled.
             biased;
-            _ = cancelled.wait_for(|c| *c) => return Ok(None),
             reply = link.replies.recv() => return match reply {
                 Some(Up::Frame(Envelope::Response { id: got, reply: Reply::Success { result, .. } }))
                     if Some(&got) == id.as_ref() =>
@@ -525,6 +525,7 @@ async fn claim(
                 }
                 _ => Ok(None),
             },
+            _ = cancelled.wait_for(|c| *c) => return Ok(None),
             (facts, pending) = changed => {
                 // The vendor left by itself: nothing to keep, and the next turn needs a new one.
                 let Some(facts) = facts else { return Ok(None) };
@@ -722,7 +723,7 @@ async fn work(
             if let Err(refused) = sent {
                 // Fail-stop: a closed link or a refused batch ends the turn; nothing more is sent.
                 fenced = Some(refused.map_or("the daemon closed the link".into(), |e| e.message));
-                let _ = cancel.send(true);
+                cancel.send_replace(true);
             }
         }
         fenced

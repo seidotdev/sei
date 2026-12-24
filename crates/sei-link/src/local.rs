@@ -8,18 +8,21 @@ use crate::{
     terminal::{self, Said},
 };
 use sei_client_core::rpc::{self, Heard, Told};
+#[cfg(unix)]
+use sei_types::envelope::Reply;
 use sei_types::{
-    envelope::{Envelope, Reply},
+    envelope::Envelope,
     error::{ErrorCode, SeiError},
     id::WorkspaceSurfaceId,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::time::Duration;
 use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Child,
-    time::Duration,
 };
 use tokio::sync::mpsc;
 #[cfg(unix)]
@@ -40,14 +43,18 @@ pub(crate) fn near() -> io::Result<(Near, Near)> {
 }
 
 pub use sei_client_core::rpc::PROTOCOL_VERSION;
+#[cfg(unix)]
+const POLL: Duration = Duration::from_millis(25);
 // Measured cold start: 31 ms median, 271 ms worst over 20 launches including first-time
 // migration. The bound leaves room for slow disks and large upgrades.
+#[cfg(unix)]
 const START_TIMEOUT: Duration = Duration::from_secs(10);
-const POLL: Duration = Duration::from_millis(25);
 /// How long a daemon may take to greet before it is asked over another connection. macOS can
 /// leave one open that nobody holds, when the daemon is killed as the client connects.
+#[cfg(unix)]
 const GREETING: Duration = Duration::from_secs(1);
 /// How long a client that leaves waits for the daemon to notice.
+#[cfg(unix)]
 const DEPARTURE: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]

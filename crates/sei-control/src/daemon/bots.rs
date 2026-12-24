@@ -154,7 +154,7 @@ pub(super) async fn change(
             while !left.is_empty() && tokio::time::Instant::now() < until {
                 for session in &left {
                     if let Some(turn) = shared.live.lock().unwrap().get(session) {
-                        let _ = turn.cancel.send(true);
+                        turn.stop();
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;

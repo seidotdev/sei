@@ -367,7 +367,8 @@ impl Link {
             // sent again to the next daemon.
             let frame = tokio::select! {
                 biased;
-                () = async { drop(cancel.wait_for(|c| *c).await) }, if !cancelled => {
+                // Only a turn that it has can be reported as cancelled.
+                () = async { drop(cancel.wait_for(|c| *c).await) }, if *given && !cancelled => {
                     cancelled = true;
                     tell(&mut self.writer, CANCEL).await?;
                     continue;
@@ -1724,6 +1725,42 @@ mod tests {
     }
 
     /// A Space with one delegated Session, as `sei exec` leaves it before the Worker starts.
+    #[tokio::test]
+    async fn a_turn_stopped_before_its_worker_had_it_is_given_and_then_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, session) = delegated(&dir.path().join("space")).await;
+        let (daemon, mut worker) = tokio::io::duplex(64 * 1024);
+        let (daemon_r, daemon_w) = tokio::io::split(daemon);
+        let turn = crate::live::Turn::new(session.session_id, session.physical_session_id, false);
+        // Nobody listens yet.
+        turn.stop();
+        let served = tokio::spawn(async move {
+            let mut link = Link::over(daemon_r, daemon_w, &Arc::default(), Vec::new());
+            let queues = watch::channel(()).0;
+            let leaving = watch::channel(false).1;
+            let mut host = TurnHost::new(&pool, &session, turn, &queues, None, leaving, "UTC");
+            let mut given = false;
+            let ended = link.serve(Some(json!({})), &mut host, &mut given).await;
+            (matches!(ended, Ok(Ended::Reported(_))), given)
+        });
+        let mut ask = async |method: &str| {
+            let request = json!({ "t": "req", "id": method, "method": method, "params": {} });
+            let request = serde_json::from_value(request).unwrap();
+            frame::write(&mut worker, &request).await.unwrap();
+            let wait = Duration::from_secs(10);
+            let said = tokio::time::timeout(wait, frame::read(&mut worker)).await;
+            said.expect("it was told nothing").unwrap().unwrap()
+        };
+        let first = ask("worker.claim").await;
+        assert!(matches!(first, Envelope::Response { .. }), "{first:?}");
+        let then = ask("worker.report").await;
+        assert!(
+            matches!(&then, Envelope::Event { topic, .. } if topic == CANCEL),
+            "{then:?}"
+        );
+        assert_eq!(served.await.unwrap(), (true, true));
+    }
+
     async fn delegated(space: &std::path::Path) -> (StorePool, DelegatedSession) {
         use sei_store::{ProjectStore, WorkspaceStore};
         use sei_types::{

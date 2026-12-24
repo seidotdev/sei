@@ -1,7 +1,7 @@
 //! The Worker's end of its link when one daemon after another goes away at the worst moment.
 use sei_link::frame;
 use sei_types::envelope::Envelope;
-use sei_worker::link::{Rejoin, serve};
+use sei_worker::link::{CANCEL, Rejoin, serve};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -135,4 +135,50 @@ async fn a_new_daemon_gets_what_the_last_one_had_not_stored_and_nothing_else_aga
     let both = async { tokio::join!(worker, daemons).0 };
     let end = tokio::time::timeout(Duration::from_secs(60), both).await;
     end.unwrap().unwrap();
+}
+
+// On one thread, so that the Worker sees neither before the other.
+#[tokio::test]
+async fn a_turn_that_comes_with_its_cancel_is_reported_and_reaches_no_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-codex.py");
+    let activity = json!({
+        "cwd": dir.path(), "prompt": "fake:hang", "run_marker": "psn_1", "program": fake,
+        "head": { "segment_id": 1, "path_version": 1, "expected_end_seq": 1 },
+    });
+    let (mut ours, theirs) = tokio::io::duplex(1024 * 1024);
+    let (read, write) = tokio::io::split(theirs);
+    let worker = serve(read, write, None, std::future::pending());
+    let talk = async {
+        let mut say = Vec::new();
+        let claim = frame::read(&mut ours).await.unwrap().unwrap();
+        let Envelope::Request { id, .. } = claim else {
+            panic!("{claim:?}");
+        };
+        // Both in one piece, so that the Worker finds them together.
+        for one in [
+            json!({ "t": "res", "id": id, "ok": true, "result": activity }),
+            json!({ "t": "evt", "sub_id": "", "topic": CANCEL, "ephemeral": true, "data": null }),
+        ] {
+            let one: Envelope = serde_json::from_value(one).unwrap();
+            frame::write(&mut say, &one).await.unwrap();
+        }
+        tokio::io::AsyncWriteExt::write_all(&mut ours, &say)
+            .await
+            .unwrap();
+        daemon(ours, |method, _| match method {
+            "worker.report" => Then::Last,
+            _ => Then::Say(json!({ "expected_end_seq": 1 })),
+        })
+        .await
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(worker, talk).1
+    })
+    .await;
+    let asked = asked.expect("it goes on");
+    let (method, report) = asked.last().unwrap();
+    assert_eq!(method, "worker.report", "{asked:?}");
+    assert_eq!(report["outcome"]["end"]["status"], "cancelled", "{report}");
+    assert!(report["outcome"]["turn_id"].is_null(), "{report}");
 }

@@ -1124,8 +1124,8 @@ pub async fn run(
         loop {
             // A queued input may just have started another one.
             for turn in shared.live.lock().unwrap().values() {
-                let _ = turn.cancel.send(!leaving || *turn.cancel.borrow());
                 if !leaving {
+                    turn.stop();
                     turn.hold.send_replace(false);
                 }
             }
@@ -1254,7 +1254,7 @@ async fn adopt(
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
             if !turn.followed() {
-                let _ = turn.cancel.send(true);
+                turn.stop();
             }
         });
     }
@@ -1701,7 +1701,7 @@ async fn exec_turn(
             told = news.recv() => told,
             () = async { let _ = done.wait_for(Option::is_some).await; } => break,
             () = closed(&read) => {
-                let _ = turn.cancel.send(true);
+                turn.stop();
                 return false;
             }
         };
@@ -1720,7 +1720,7 @@ async fn exec_turn(
             Err(RecvError::Closed) => break,
         };
         if sent.is_err() {
-            let _ = turn.cancel.send(true);
+            turn.stop();
             return false;
         }
     }
@@ -3033,7 +3033,7 @@ async fn handle(
                     "background_stopped": background, "status": summary.status, "run": run }),
                 );
             };
-            let _ = turn.cancel.send(true);
+            turn.stop();
             let mut done = turn.done.subscribe();
             let _ = done.wait_for(Option::is_some).await;
             let settled = done.borrow().clone().and_then(Result::ok);
