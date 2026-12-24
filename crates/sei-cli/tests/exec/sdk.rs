@@ -212,7 +212,6 @@ fn a_device_compares_a_race_and_decides_until_it_is_revoked() {
         assert!(board.to_string().contains(task), "{board}");
         for (method, params) in [
             ("work_item.goals", json!({})),
-            ("project.list", json!({})),
             ("gate.list", json!({})),
             ("result.list", json!({ "project_id": t.project })),
             ("review.get", about.clone()),

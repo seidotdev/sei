@@ -69,43 +69,74 @@ fn connect(known: &str) -> Result<link::Link, String> {
 
 /// One connection, for pairing or for requests.
 #[wasm_bindgen]
-pub struct Link(link::Link);
+pub struct Link {
+    link: link::Link,
+    /// What came in HTTP.
+    bytes: Vec<u8>,
+}
+
+impl From<link::Link> for Link {
+    fn from(link: link::Link) -> Self {
+        let bytes = Vec::new();
+        Self { link, bytes }
+    }
+}
 
 #[wasm_bindgen]
 impl Link {
     #[wasm_bindgen(constructor)]
     pub fn new(known: &str) -> Result<Link, String> {
-        connect(known).map(Self)
+        connect(known).map(Self::from)
+    }
+
+    /// One to say HTTP/1.1 over.
+    pub fn http(known: &str) -> Result<Link, String> {
+        let known: Known = serde_json::from_str(known).map_err(wrong)?;
+        link::Link::http(&known).map(Self::from).map_err(thrown)
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.link.send(bytes).map_err(thrown)
+    }
+
+    /// What came since the last call.
+    pub fn bytes(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.bytes)
     }
 
     pub fn pair(known: &str, invitation: &str, label: &str) -> Result<Link, String> {
         let known: Known = serde_json::from_str(known).map_err(wrong)?;
         let offer = Offer::parse(invitation).map_err(wrong)?;
         let made = link::Link::pair(&known, &offer, label, DeviceKind::Web);
-        made.map(Self).map_err(thrown)
+        made.map(Self::from).map_err(thrown)
     }
 
     pub fn repeat(&mut self) {
-        self.0.repeat();
+        self.link.repeat();
     }
 
     /// The next message to send, until there is none.
     pub fn outgoing(&mut self) -> Option<Vec<u8>> {
-        self.0.outgoing()
+        self.link.outgoing()
     }
 
     /// Returns the request's number.
     pub fn ask(&mut self, method: &str, params: &str, key: Option<String>) -> Result<f64, String> {
         let params = serde_json::from_str(params).map_err(wrong)?;
-        let id = self.0.ask(method, params, key).map_err(thrown)?;
+        let id = self.link.ask(method, params, key).map_err(thrown)?;
         Ok(id as f64)
     }
 
     /// What a message that arrived led to, as JSON, if to anything.
     pub fn take(&mut self, message: &[u8]) -> Result<Option<String>, String> {
-        let told = match self.0.take(message).map_err(thrown)? {
+        let told = match self.link.take(message).map_err(thrown)? {
             None | Some(Happened::Told(..)) => return Ok(None),
             Some(Happened::Paired) => json!({ "is": "paired" }),
+            Some(Happened::Ready) => json!({ "is": "ready" }),
+            Some(Happened::Http(bytes)) => {
+                self.bytes.extend(bytes);
+                json!({ "is": "bytes" })
+            }
             Some(Happened::Open(ready)) => json!({ "is": "open", "ready": ready }),
             Some(Happened::Done(id, Ok(result))) => {
                 json!({ "is": "done", "id": id, "result": result })
@@ -155,7 +186,7 @@ impl Follower {
     pub fn take(&mut self, message: &[u8]) -> Option<String> {
         let link = self.link.as_mut()?;
         let told = match link.take(message) {
-            Ok(None | Some(Happened::Paired)) => return None,
+            Ok(None | Some(Happened::Paired | Happened::Ready | Happened::Http(_))) => return None,
             Ok(Some(Happened::Told(_, told))) => {
                 let seen = self.follow.told(told)?;
                 json!({ "is": "seen", "seen": seen, "cursor": self.follow.cursor() })

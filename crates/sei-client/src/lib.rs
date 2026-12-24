@@ -5,6 +5,10 @@
 #[cfg(feature = "uniffi")]
 mod ffi;
 
+pub use hyper::{
+    body::{Bytes, Incoming},
+    http,
+};
 pub use sei_client_core::follow::Seen;
 use sei_client_core::{
     backoff,
@@ -14,7 +18,7 @@ use sei_client_core::{
 use sei_link::{
     local::{self, Connection, LinkError},
     offer::Offer,
-    spaces,
+    spaces, uds,
 };
 use sei_types::error::ErrorCode;
 pub use sei_types::schema::DeviceKind;
@@ -180,6 +184,30 @@ impl Client {
         result
     }
 
+    /// Send one HTTP request to the Space, such as `POST /ag-ui`, and get the answer as it comes.
+    /// It is sent once: whether a request whose connection was lost was carried out is not known.
+    pub async fn http(
+        &self,
+        request: http::Request<Bytes>,
+    ) -> Result<http::Response<Incoming>, Error> {
+        use hyper::header::{HOST, HeaderValue};
+        // This also learns where the Space is from now on.
+        if self.idle.lock().unwrap().is_empty() {
+            let greeted = self.to.connect().await?;
+            self.idle.lock().unwrap().push(greeted);
+        }
+        let stream = self.to.open().await?;
+        let lost = |e: hyper::Error| Error::Unreachable { why: e.to_string() };
+        let stream = hyper_util::rt::TokioIo::new(stream);
+        let made = hyper::client::conn::http1::handshake(stream).await;
+        let (mut to, connection) = made.map_err(lost)?;
+        tokio::spawn(connection);
+        let mut request = request.map(http_body_util::Full::new);
+        let headers = request.headers_mut();
+        headers.insert(HOST, HeaderValue::from_static("sei"));
+        to.send_request(request).await.map_err(lost)
+    }
+
     /// See what a Session did and does, until it has nothing more to do. `cursor` is where an
     /// earlier follower had come to. Must be called on a Tokio runtime.
     pub fn follow(&self, session: &str, cursor: Option<String>) -> Following {
@@ -199,6 +227,16 @@ impl To {
             None => (local::connect(&self.dir, false, None).await?).ok_or_else(|| {
                 LinkError::Unreachable("it is not running; start it with `sei daemon start`".into())
             }),
+        }
+    }
+}
+
+impl To {
+    /// A connection on which nothing was said yet.
+    async fn open(&self) -> Result<tokio::net::UnixStream, LinkError> {
+        match &self.space {
+            Some(name) => spaces::join(&self.dir, name).await,
+            None => Ok(tokio::net::UnixStream::connect(self.dir.join(uds::SOCKET)).await?),
         }
     }
 }

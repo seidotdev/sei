@@ -158,7 +158,27 @@ No model has a part in a query or a command. Sei refuses an operation that it do
 
 ### From another machine
 
-Without pairing, a machine on your network can only ask for `/ag-ui/capabilities`, and learns no more than the versions and how to pair. A run is refused with `401`.
+Pair your application with the library for a [web page](#web-page) or for [Rust](#rust), Swift and Kotlin. Then let your AG-UI client send its requests through it. They go over the same verified connection as everything else, also through a relay, which can read none of it. The host in the address does not matter.
+
+```ts
+const sei = new SeiClient(localStorage.space, { changed: (space) => (localStorage.space = space) });
+const answer = await sei.fetch("/ag-ui", { method: "POST", headers, body }); // or give `sei.fetch` to your client
+```
+
+```rust
+let answer = sei.http(http::Request::post("/ag-ui").header("content-type", "application/json").body(input)?).await?;
+```
+
+```swift
+let answer = try await sei.http(method: "POST", path: "/ag-ui", headers: ["Content-Type": "application/json"], body: input)
+while let piece = try await answer.next() { read(piece) }
+```
+
+A request is sent once. If its connection is lost, send the same one again, with the same message `id` or `operationId`.
+
+The device can do what it was [given](../cli/commands.md#rights-of-a-device), and `/ag-ui/capabilities` lists only that. When its rights change, its answers are cut off, and it can connect again at once.
+
+Without pairing, a machine on your network can only ask for `/ag-ui/capabilities`, and learns no more than the versions and how to pair. A run is refused with `401`. There is no way around the verified connection.
 
 ## Build the packages
 

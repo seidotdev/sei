@@ -41,6 +41,9 @@ pub enum Device {
         /// Give access to these projects and Sessions only, by their full IDs.
         #[arg(long, value_delimiter = ',', value_name = "ID,...")]
         scope: Option<Vec<String>>,
+        /// Give exactly these rights, or `all`, instead of the usual ones.
+        #[arg(long, value_delimiter = ',', value_name = "RIGHT,...")]
+        allow: Option<Vec<String>>,
         /// What to call the device, instead of what it calls itself.
         #[arg(long)]
         label: Option<String>,
@@ -52,8 +55,19 @@ pub enum Device {
         #[arg(long)]
         json: bool,
     },
-    /// End a device's access at once. Work that runs goes on; what it sent that still waits is
-    /// paused.
+    /// Give a paired device exactly these rights from now on. Its connection ends, and it comes
+    /// back with them.
+    Access {
+        device_id: String,
+        /// Such as `workspace.read,gate.approve`, or `all`.
+        #[arg(long, value_delimiter = ',', value_name = "RIGHT,...", required = true)]
+        allow: Vec<String>,
+        /// For these projects and Sessions only, by their full IDs.
+        #[arg(long, value_delimiter = ',', value_name = "ID,...")]
+        scope: Option<Vec<String>>,
+    },
+    /// End a device's access at once, and that of every device it let in. Work that runs goes on;
+    /// what it sent that still waits is paused.
     Revoke {
         device_id: String,
         #[arg(long, value_enum)]
@@ -144,11 +158,12 @@ pub async fn device(home: &Path, action: Device) -> Result<(), LinkError> {
             relay,
             preset,
             scope,
+            allow,
             label,
             json: as_json,
         } => {
-            let params =
-                json!({ "relay": relay, "preset": preset, "scope": scope, "label": label });
+            let params = json!({ "relay": relay, "preset": preset, "scope": scope,
+                "allow": allow, "label": label });
             let made = crate::call(home, "device.pair_create", params, None).await?;
             if as_json {
                 println!("{made}");
@@ -183,10 +198,16 @@ pub async fn device(home: &Path, action: Device) -> Result<(), LinkError> {
                 let grants = device["scopes_json"]
                     .as_array()
                     .map_or(&[][..], Vec::as_slice);
+                let mut rights: Vec<_> = (grants.iter())
+                    .filter_map(|grant| grant["permission"].as_str())
+                    .collect();
+                rights.sort_unstable();
+                rights.dedup();
                 let access = match () {
-                    _ if !device["revoked_at"].is_null() => "revoked",
-                    _ if grants.iter().any(whole) => "whole Space",
-                    _ => "limited",
+                    _ if !device["revoked_at"].is_null() => "revoked".to_owned(),
+                    _ if grants.is_empty() => "none".to_owned(),
+                    _ if grants.iter().any(whole) => format!("whole Space: {}", rights.join(",")),
+                    _ => format!("limited: {}", rights.join(",")),
                 };
                 println!(
                     "{}  {}  {}  {access}  last seen {} ({})",
@@ -197,6 +218,18 @@ pub async fn device(home: &Path, action: Device) -> Result<(), LinkError> {
                     text("last_transport"),
                 );
             }
+        }
+        Device::Access {
+            device_id,
+            allow,
+            scope,
+        } => {
+            let params = json!({ "device_id": device_id, "allow": allow, "scope": scope });
+            crate::call(home, "device.set_access", params, None).await?;
+            println!(
+                "{device_id} has just that from now on: {}.",
+                allow.join(", ")
+            );
         }
         Device::Revoke { device_id, reason } => {
             let reason = reason.and_then(|reason| reason.to_possible_value());

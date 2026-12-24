@@ -344,8 +344,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         let _ = timeout(Duration::from_secs(1), self.ws.close(None)).await;
     }
 
-    /// Carry frames between this connection and `local`, which speaks as on the Space's own
-    /// socket, until either ends or `end` gives the last frame to send.
+    /// Carry what is said between this connection and `local`, which speaks as on the Space's
+    /// own socket, in frames or HTTP, until either ends or `end` gives the last frame to send, if any.
     pub async fn carry(
         self,
         local: UnixStream,
@@ -356,6 +356,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         // Never held across an await: each direction has its own counter in it.
         let secure = Mutex::new(self.secure);
         let inward = async {
+            let mut raw = false;
             loop {
                 let message = match (timeout(SILENCE, stream.next()).await).map_err(|_| late())? {
                     Some(Ok(Message::Binary(message))) => message,
@@ -365,6 +366,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                 };
                 let opened = secure.lock().unwrap().open(&message).map_err(broken)?;
                 match opened {
+                    Some((Channel::Http, body)) => {
+                        raw = true;
+                        write.write_all(&body).await?;
+                    }
+                    // Why the connection ends. HTTP has no place for it.
+                    Some(_) if raw => return Ok(()),
                     Some((Channel::Rpc, body)) => frame::write_body(&mut write, &body).await?,
                     Some((channel, mut body)) => {
                         let mark = match channel {
@@ -384,9 +391,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         };
         let outward = async {
             let mut ping = tokio::time::interval_at(Instant::now() + PING, PING);
+            let mut first = [0];
+            let started = loop {
+                tokio::select! {
+                    started = read.read(&mut first) => break started?,
+                    _ = ping.tick() => sink.put(Message::Ping(Vec::new().into())).await?,
+                }
+            };
+            // The length of a frame starts with a zero, and nothing in HTTP does.
+            let raw = first != [0];
+            let mut read = (&first[..started]).chain(&mut read);
             loop {
                 // The pinned read survives a ping: a frame half read must not be lost.
-                let reading = frame::read_body(&mut read);
+                let reading = async {
+                    match raw {
+                        true => piece(&mut read).await,
+                        false => frame::read_body(&mut read).await,
+                    }
+                };
                 tokio::pin!(reading);
                 let body = loop {
                     tokio::select! {
@@ -395,7 +417,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                     }
                 };
                 let Some(body) = body else { return Ok(()) };
-                sink.seal(&body).await?;
+                match raw {
+                    true => sink.seal_as(Channel::Http, &body).await?,
+                    false => sink.seal(&body).await?,
+                }
             }
         };
         let (result, last) = tokio::select! {
@@ -406,7 +431,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             result = outward => (result, None),
         };
         let _ = timeout(Duration::from_millis(500), async {
-            if let Some(last) = last {
+            if let Some(last) = last.filter(|last| !last.is_empty()) {
                 sink.seal(&last).await?;
             }
             sink.sink.close().await.map_err(lost)
@@ -414,6 +439,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         .await;
         result
     }
+}
+
+/// What there is to read now, or `None` at the end.
+async fn piece(read: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Vec<u8>>> {
+    let mut piece = Vec::with_capacity(60 << 10);
+    let read = read.read_buf(&mut piece).await?;
+    Ok((read > 0).then_some(piece))
 }
 
 struct Sealing<'a, S> {
@@ -439,6 +471,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Sealing<'_, S> {
             Some((&terminal::MARK, said)) => (Channel::Terminal, said),
             _ => (Channel::Rpc, body),
         };
+        self.seal_as(channel, body).await
+    }
+
+    async fn seal_as(&mut self, channel: Channel, body: &[u8]) -> Result<(), LinkError> {
         let sealed = self.secure.lock().unwrap().seal(channel, body);
         for message in sealed.map_err(broken)? {
             self.put(Message::Binary(message.into())).await?;

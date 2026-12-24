@@ -506,9 +506,53 @@ pub enum Permission {
     AutomationManage,
     #[serde(rename = "gate.approve")]
     GateApprove,
+    #[serde(rename = "terminal.read")]
+    TerminalRead,
+    #[serde(rename = "terminal.write")]
+    TerminalWrite,
+    #[serde(rename = "plugin.manage")]
+    PluginManage,
+    /// Give access on to another device, never more than its own.
+    #[serde(rename = "access.delegate")]
+    AccessDelegate,
+    /// What acts on the Space's machine itself: its settings, files, tools and other machines.
+    #[serde(rename = "system.control")]
+    SystemControl,
     /// Permanently purge history. No other permission or role implies it.
     #[serde(rename = "history.purge")]
     HistoryPurge,
+}
+
+impl Permission {
+    pub const ALL: [Self; 14] = [
+        Self::DaemonRead,
+        Self::DaemonManage,
+        Self::AccessManage,
+        Self::WorkspaceRead,
+        Self::WorkspaceWrite,
+        Self::WorkspaceManage,
+        Self::AutomationManage,
+        Self::GateApprove,
+        Self::TerminalRead,
+        Self::TerminalWrite,
+        Self::PluginManage,
+        Self::AccessDelegate,
+        Self::SystemControl,
+        Self::HistoryPurge,
+    ];
+
+    /// Whether it means something for one project or Session, and not only for the whole Space.
+    pub fn has_parts(self) -> bool {
+        matches!(
+            self,
+            Self::WorkspaceRead
+                | Self::WorkspaceWrite
+                | Self::GateApprove
+                | Self::TerminalRead
+                | Self::TerminalWrite
+                | Self::AccessDelegate
+        )
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -528,6 +572,9 @@ pub struct PairedDevice {
     pub created_at: String,
     pub revoked_at: Option<String>,
     pub revoked_reason: Option<RevocationReason>,
+    /// The device that gave it its access, if one did. Each has at most the access of that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<DeviceId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

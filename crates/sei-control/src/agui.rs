@@ -239,6 +239,7 @@ const COMMANDS: &[&str] = &[
     "daemon.stop",
     "device.pair_create",
     "device.revoke",
+    "device.set_access",
     "diary.erase_event",
     "estop.release",
     "estop.trigger",
@@ -316,6 +317,14 @@ const COMMANDS: &[&str] = &[
     "workspace.create",
     "workspace.settle",
 ];
+
+#[cfg(test)]
+pub(crate) fn operations() -> impl Iterator<Item = &'static str> {
+    [QUERIES, OBSERVATIONS, COMMANDS]
+        .into_iter()
+        .flatten()
+        .copied()
+}
 
 /// What this Space can do for a caller that may use the operations for which `may` holds.
 pub(crate) fn capabilities(may: impl Fn(&str) -> bool) -> Value {

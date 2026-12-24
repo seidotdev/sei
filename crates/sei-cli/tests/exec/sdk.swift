@@ -14,6 +14,12 @@ struct App {
         } catch Error.Refused(let code, let why, _) {
             guard code == "SCOPE_FORBIDDEN", !why.isEmpty else { fatalError(code) }
         }
+        let answer = try await client.http(method: "GET", path: "/ag-ui/capabilities", headers: [:], body: Data())
+        var about = Data()
+        while let piece = try await answer.next() { about.append(piece) }
+        guard answer.status() == 200, answer.header(name: "content-type") == "application/json",
+            String(data: about, encoding: .utf8)!.contains("project.list")
+        else { fatalError("the Space did not answer over HTTP") }
         let following = await client.follow(session: session, cursor: nil)
         var seen: [String] = []
         var stopped = false

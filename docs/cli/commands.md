@@ -35,9 +35,10 @@ sei --home ~/.sei-work daemon status
 
 | Command | Description |
 |---|---|
-| `sei device pair [--relay] [--scope <id>,...] [--label <name>] [--json]` | Invite one device: prints a link, and a QR code in a terminal. It works once, for 5 minutes, and is gone after five wrong tokens. Whoever has it gets access, so do not post it anywhere. `--relay` also makes this Space reachable through the [relay](../relay.md) from now on. `--scope` gives access to only the projects and Sessions with these full IDs; such a device can read, stop, take inputs back, fork and rewind there, but cannot have anything run. Runs only on the Space's own machine. Only your own devices can be paired; another `--preset` than `owner` is refused |
+| `sei device pair [--relay] [--scope <id>,...] [--allow <right>,...] [--label <name>] [--json]` | Invite one device: prints a link, and a QR code in a terminal. It works once, for 5 minutes, and is gone after five wrong tokens. Whoever has it gets access, so do not post it anywhere. `--relay` also makes this Space reachable through the [relay](../relay.md) from now on. `--scope` gives access to only the projects and Sessions with these full IDs; such a device can read, stop, take inputs back, fork and rewind there, but cannot have anything run. `--allow` gives exactly the [rights](#rights-of-a-device) that you name, or `all`, instead of the usual ones. Only your own devices can be paired; another `--preset` than `owner` is refused |
 | `sei device list [--json]` | List paired devices, also the revoked ones, and when and how each was last connected |
-| `sei device revoke <dev-id> [--reason lost_device\|manual_revoke\|rotated]` | End a device's access. It is disconnected within a second and cannot come back. Turns that run go on; its inputs that still wait are paused, and are never sent |
+| `sei device access <dev-id> --allow <right>,... [--scope <id>,...]` | Give a paired device exactly these [rights](#rights-of-a-device) from now on. Its connection ends, and what it follows ends with it. It comes back with the new rights |
+| `sei device revoke <dev-id> [--reason lost_device\|manual_revoke\|rotated]` | End a device's access, and that of every device it let in. It is disconnected within a second and cannot come back. Turns that run go on; its inputs that still wait are paused, and are never sent |
 | `sei space add <link> [--name <name>] [--label <name>]` | On the other machine: accept the invitation and keep that Space as `<name>`. A link from `sei space link` gives a Space that is paired already its new address |
 | `sei space list` | List the Spaces this machine is paired with, and their addresses |
 | `sei space remove <name>` | Forget a paired Space on this machine. Revoke this device there as well |
@@ -47,7 +48,30 @@ sei --home ~/.sei-work daemon status
 | `sei space set-relay <url>` | Reach this Space through another relay from now on. Nothing changes if that relay does not answer. The Space also waits at the earlier relay until each paired device has been there once and learned the new one |
 | `sei space link` | Print where this Space is now, signed, for a paired device that lost it. The link gives no access, so it can be sent any way |
 
-A paired device can read and search Sessions, follow them, stop them, take waiting inputs back, take a Task over and hand it back, fork a conversation and rewind. In a [sandbox workspace](#sandboxes), or with access to the whole Space, it can also send inputs, steer, reorder and release the queue, and switch harness. With access to the whole Space it can see the projects, the board of Tasks, how the candidates of a race compare, reviews, shared results, open approvals and what a snapshot changed. It can also list and revoke devices, see the daemon's status, and install or update coding CLIs. Everything that uses folders, repository hooks or credentials of the Space's machine is done there: adding projects, creating workspaces, `sei exec`, creating and running Tasks, `--pass-env`, export and import, pairing, and starting or stopping the daemon.
+A device that you pair without `--allow` can read and search Sessions, follow them, stop them, take waiting inputs back, take a Task over and hand it back, fork a conversation and rewind. In a [sandbox workspace](#sandboxes), or with access to the whole Space, it can also send inputs, steer, reorder and release the queue, and switch harness. With access to the whole Space it can see the projects, the board of Tasks, how the candidates of a race compare, reviews, shared results, open approvals and what a snapshot changed. It can also list and revoke devices, see the daemon's status, and install or update coding CLIs. It cannot add projects, create workspaces or run Tasks until you give it that right.
+
+#### Rights of a device
+
+| Right | What it allows | Without `--allow` |
+|---|---|---|
+| `workspace.read` | Read projects, Sessions, Tasks and the Feed | yes |
+| `workspace.write` | Prompt, steer and stop Sessions | yes |
+| `gate.approve` | Answer cards and approvals | yes |
+| `terminal.read`, `terminal.write` | Watch terminals; open them and type in them | yes |
+| `daemon.read`, `daemon.manage` | See the daemon's status; install and update coding CLIs | yes, for the whole Space |
+| `access.manage` | List and revoke devices, take rights away from them, end an emergency stop | yes, for the whole Space |
+| `workspace.manage` | Add and remove projects, create workspaces, approve repository hooks, take and restore snapshots | no |
+| `automation.manage` | Create and run Tasks, Goals, races and reviews, and manage Bots, schedules and channels | no |
+| `plugin.manage` | Approve, connect and update plugins | no |
+| `access.delegate` | Pair another device, with no more than its own rights | no |
+| `system.control` | Settings of the Space, shared tools, remote Workers, backups, exports, and starting or stopping the daemon | no |
+| `history.purge` | Purge history for good. `all` does not include it | no |
+
+With `--scope`, only the rights to read, write, approve, use terminals and pair can be given. All others are for the whole Space.
+
+A device that lets another one in answers for it. When it is revoked or loses a right, so do the devices that it let in, and those that they let in. An invitation that it made before is checked again when it is used.
+
+What uses folders, a terminal or environment variables of the person at the Space's machine is only done there, such as `--pass-env`.
 
 The daemon stays up while a device is paired. By default it listens on this machine only, so devices need `--relay` or a private address in `config.toml`:
 

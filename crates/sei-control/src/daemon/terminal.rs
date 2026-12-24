@@ -127,14 +127,26 @@ pub(super) async fn list(view: &View) -> Result<Value, SeiError> {
         if let Caller::Device(device) = view.caller {
             let project = view.shared.store.workspace(surface.workspace_id).await?;
             let target = GrantTarget::Project(project.project_id);
-            match may(view, device, Permission::WorkspaceRead, target, false).await {
-                Err(e) if e.code == ErrorCode::ScopeForbidden => continue,
-                other => other?,
+            if !sees(view, device, target).await? {
+                continue;
             }
         }
         surfaces.push(surface);
     }
     Ok(json!({ "surfaces": surfaces }))
+}
+
+/// Whether a device may read this now.
+pub(super) async fn sees(
+    shared: &Shared,
+    device: DeviceId,
+    target: GrantTarget,
+) -> Result<bool, SeiError> {
+    match may(shared, device, Permission::WorkspaceRead, target, false).await {
+        Ok(()) => Ok(true),
+        Err(e) if e.code == ErrorCode::ScopeForbidden => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 async fn may(
@@ -193,13 +205,13 @@ pub(super) async fn attach(stream: &mut UnixStream, view: &View, id: String, par
         Caller::Local(_) => Ok(()),
         Caller::Device(device) => {
             let target = GrantTarget::Project(project);
-            (may(view, device, Permission::WorkspaceWrite, target, true).await).map_err(|e| match e
+            (may(view, device, Permission::TerminalWrite, target, true).await).map_err(|e| match e
                 .code
             {
                 ErrorCode::ScopeForbidden => error(
                     e.code,
-                    "a device with access to only part of this Space may watch a terminal but \
-                         not type in it, because terminals are not confined to their project yet",
+                    "this device may only watch: to type takes terminal.write and workspace.write \
+                         for the whole Space, because terminals are not confined to their project",
                 ),
                 _ => e,
             })

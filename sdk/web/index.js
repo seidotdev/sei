@@ -157,6 +157,83 @@ export async function pair(invitation, { label = "Browser" } = {}) {
   return known;
 }
 
+/** An HTTP/1.1 answer, read from the bytes that `more` gives. */
+class Said {
+  #held = new Uint8Array();
+  #more;
+
+  constructor(more) {
+    this.#more = more;
+  }
+
+  async #line() {
+    for (let from = 0; ; ) {
+      const end = this.#held.indexOf(10, from);
+      if (end >= 0) {
+        const line = new TextDecoder().decode(this.#held.subarray(0, end));
+        this.#held = this.#held.subarray(end + 1);
+        return line.replace(/\r$/, "");
+      }
+      from = this.#held.length;
+      const more = await this.#more();
+      const held = new Uint8Array(from + more.length);
+      held.set(this.#held);
+      held.set(more, from);
+      this.#held = held;
+    }
+  }
+
+  /** At most `most` bytes. */
+  async #some(most) {
+    if (!this.#held.length) this.#held = await this.#more();
+    const some = this.#held.slice(0, most);
+    this.#held = this.#held.subarray(some.length);
+    return some;
+  }
+
+  async *#body(length) {
+    const chunked = length === undefined;
+    do {
+      let left = length ?? parseInt(await this.#line(), 16);
+      if (!(left >= 0)) throw gone("the answer makes no sense");
+      if (chunked && left === 0) return;
+      while (left > 0) {
+        const some = await this.#some(left);
+        left -= some.length;
+        yield some;
+      }
+      if (chunked) await this.#line();
+    } while (chunked);
+  }
+
+  async answer(close) {
+    const status = Number((await this.#line()).split(" ")[1]);
+    const headers = new Headers();
+    for (let line; (line = await this.#line()); ) {
+      const colon = line.indexOf(":");
+      headers.append(line.slice(0, colon), line.slice(colon + 1).trim());
+    }
+    const chunked = headers.get("transfer-encoding") === "chunked";
+    const pieces = this.#body(chunked ? undefined : Number(headers.get("content-length") ?? 0));
+    const body = new ReadableStream({
+      async pull(to) {
+        try {
+          const { done, value } = await pieces.next();
+          if (!done) return to.enqueue(value);
+          to.close();
+        } catch (e) {
+          to.error(e);
+        }
+        close();
+      },
+      cancel: close,
+    });
+    const empty = status === 204 || status === 304;
+    if (empty) close();
+    return new Response(empty ? null : body, { status, headers });
+  }
+}
+
 /** A Space this browser is paired with. */
 export class SeiClient {
   #known;
@@ -237,6 +314,72 @@ export class SeiClient {
       await sleep(backoff(lost));
     }
   }
+
+  /**
+   * The `fetch` to give to an AG-UI client: it sends one request, such as `POST /ag-ui`, to this
+   * Space over a verified connection of its own, whatever host the address names. It never sends
+   * a request twice.
+   */
+  fetch = async (input, init = {}) => {
+    if (input instanceof Request) {
+      const { method, headers, signal } = input;
+      init = { method, headers, signal, body: await input.arrayBuffer(), ...init };
+      input = input.url;
+    }
+    const { pathname, search } = new URL(input, "http://sei.invalid");
+    const { signal } = init;
+    signal?.throwIfAborted();
+    const sent = new Response(init.body ?? null);
+    const headers = new Headers(init.headers);
+    const kind = sent.headers.get("content-type");
+    if (kind && !headers.has("content-type")) headers.set("content-type", kind);
+    const body = new Uint8Array(await sent.arrayBuffer());
+    headers.set("host", "sei");
+    headers.set("connection", "close");
+    headers.set("content-length", String(body.length));
+    const method = (init.method ?? "GET").toUpperCase();
+    if (!/^[A-Z]+$/.test(method)) throw new TypeError("this is no HTTP method");
+    const lines = [...headers].map(([name, value]) => `${name}: ${value}\r\n`).join("");
+    const head = `${method} ${pathname}${search} HTTP/1.1\r\n${lines}\r\n`;
+
+    // This also learns where the Space is from now on.
+    await this.#open();
+    const pieces = [];
+    let why;
+    let wake = () => {};
+    let link;
+    const wire = await connect(
+      this.#known,
+      () => (link = Link.http(this.#known)),
+      () => (pieces.push(link.bytes()), wake()),
+      (e) => ((why ??= e), wake()),
+    ).then(([, wire]) => wire);
+    const stop = () => {
+      why ??= signal.reason;
+      wire.close();
+      wake();
+    };
+    signal?.addEventListener("abort", stop);
+    const close = () => {
+      signal?.removeEventListener("abort", stop);
+      wire.close();
+    };
+    const said = new Said(async () => {
+      while (!pieces.length && !why) await new Promise((said) => (wake = said));
+      if (signal?.aborted || !pieces.length) throw why;
+      return pieces.shift();
+    });
+    try {
+      signal?.throwIfAborted();
+      made(() => link.send(new TextEncoder().encode(head)));
+      made(() => link.send(body));
+      wire.flush();
+      return await said.answer(close);
+    } catch (e) {
+      close();
+      throw e;
+    }
+  };
 
   /**
    * See what a Session did and does, until it has nothing more to do, also while the connection

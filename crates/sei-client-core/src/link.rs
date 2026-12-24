@@ -18,6 +18,10 @@ pub enum Happened {
     Paired,
     /// Requests can be made now. This is the answer to `session.hello`.
     Open(Value),
+    /// A connection for HTTP is there.
+    Ready,
+    /// More of what the Space says in HTTP.
+    Http(Vec<u8>),
     Told(u64, Told),
     Done(u64, Result<Value, Error>),
 }
@@ -27,12 +31,21 @@ enum State {
     Pairing(Secure),
     Greeting(Secure),
     Open(Secure),
+    Http(Secure),
     Over,
+}
+
+/// What a connection is for.
+enum Use {
+    Pair,
+    /// Requests of this kind of client.
+    Ask(String),
+    Http,
 }
 
 pub struct Link {
     state: State,
-    kind: String,
+    for_: Use,
     asked: u64,
     waiting: BTreeSet<u64>,
     outgoing: VecDeque<Vec<u8>>,
@@ -40,11 +53,18 @@ pub struct Link {
 
 /// The number of the request that greets.
 const HELLO: u64 = 0;
+/// How much HTTP is sealed at a time. The other side gets nothing of a piece before all of it.
+const PIECE: usize = 60 << 10;
 
 impl Link {
     /// Connect to a Space this device is paired with. `kind` says what sort of client it is.
     pub fn open(known: &Known, kind: &str) -> Result<Self, Error> {
-        Self::start(known, kind, &Greeting::default())
+        Self::start(known, Use::Ask(kind.to_owned()), &Greeting::default())
+    }
+
+    /// The same, to say HTTP/1.1 over it as over any other byte stream.
+    pub fn http(known: &Known) -> Result<Self, Error> {
+        Self::start(known, Use::Http, &Greeting::default())
     }
 
     /// Answer an invitation.
@@ -54,16 +74,16 @@ impl Link {
         label: &str,
         kind: DeviceKind,
     ) -> Result<Self, Error> {
-        Self::start(known, "", &offer.greeting(label, kind))
+        Self::start(known, Use::Pair, &offer.greeting(label, kind))
     }
 
-    fn start(known: &Known, kind: &str, greeting: &Greeting) -> Result<Self, Error> {
+    fn start(known: &Known, for_: Use, greeting: &Greeting) -> Result<Self, Error> {
         let (me, host) = known.keys().map_err(|e| Error::Broken(e.to_string()))?;
         let hail = Hail::new(&me, &host, greeting)?;
         Ok(Self {
             outgoing: [hail.first.clone()].into(),
             state: State::Hailing(hail),
-            kind: kind.to_owned(),
+            for_,
             asked: HELLO,
             waiting: BTreeSet::new(),
         })
@@ -93,6 +113,17 @@ impl Link {
         Ok(self.asked)
     }
 
+    /// Say more in HTTP.
+    pub fn send(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let State::Http(secure) = &mut self.state else {
+            return Err(Error::Unreachable("the connection is not open".into()));
+        };
+        for piece in bytes.chunks(PIECE) {
+            self.outgoing.extend(secure.seal(Channel::Http, piece)?);
+        }
+        Ok(())
+    }
+
     /// Take a message. After an error nothing more comes of this connection, and every request
     /// that waits has no answer: whether it was carried out is not known.
     pub fn take(&mut self, message: &[u8]) -> Result<Option<Happened>, Error> {
@@ -101,12 +132,13 @@ impl Link {
             State::Hailing(hail) => {
                 let (mut secure, standing) = hail.answered(message)?;
                 self.outgoing.extend(secure.seal(Channel::Rpc, READY)?);
-                match standing {
-                    Standing::Pairing => (State::Pairing(secure), None),
+                match (standing, &self.for_) {
+                    (Standing::Pairing, _) => (State::Pairing(secure), None),
                     // An invitation used by this very device: its first answer was lost.
-                    _ if self.kind.is_empty() => (State::Over, Some(Happened::Paired)),
-                    _ => {
-                        let hello = rpc::hello(&self.kind, env!("CARGO_PKG_VERSION"));
+                    (_, Use::Pair) => (State::Over, Some(Happened::Paired)),
+                    (_, Use::Http) => (State::Http(secure), Some(Happened::Ready)),
+                    (_, Use::Ask(kind)) => {
+                        let hello = rpc::hello(kind, env!("CARGO_PKG_VERSION"));
                         let hello = rpc::request(HELLO.to_string(), "session.hello", hello, None);
                         self.outgoing.extend(seal(&mut secure, &hello)?);
                         (State::Greeting(secure), None)
@@ -140,6 +172,15 @@ impl Link {
                     _ => None,
                 };
                 (State::Open(secure), happened)
+            }
+            State::Http(mut secure) => {
+                let happened = match secure.open(message)? {
+                    Some((Channel::Http, body)) => Some(Happened::Http(body)),
+                    // It says why the connection ends.
+                    Some((Channel::Rpc, body)) => self.heard(read(&body)?)?,
+                    _ => None,
+                };
+                (State::Http(secure), happened)
             }
             State::Over => return Err(Error::Unreachable("the connection is over".into())),
         };

@@ -17,11 +17,14 @@ required-features = ["bindgen"]
 workspace = true
 
 [dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 sei-client-core = { path = "../sei-client-core" }
 sei-link = { path = "../sei-link" }
 sei-types = { path = "../sei-types" }
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 ulid = { workspace = true, features = ["std"] }
 uniffi = { version = "0.33", features = ["tokio"], optional = true }

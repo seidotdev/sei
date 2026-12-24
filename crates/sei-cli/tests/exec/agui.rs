@@ -134,7 +134,7 @@ fn block_on<T>(what: impl Future<Output = T>) -> T {
     { runtime }.enable_all().build().unwrap().block_on(what)
 }
 
-fn bot(home: &Path, name: &str, project: &str) -> PathBuf {
+pub(super) fn bot(home: &Path, name: &str, project: &str) -> PathBuf {
     let new = [
         "bot",
         "create",

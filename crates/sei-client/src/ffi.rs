@@ -1,6 +1,7 @@
 //! The same for Swift and Kotlin, where JSON is text.
-use crate::{Client, DeviceKind, Error, Following, Seen};
-use std::{path::PathBuf, sync::Arc};
+use crate::{Client, DeviceKind, Error, Following, Incoming, Seen, http};
+use http_body_util::BodyExt;
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 #[uniffi::remote(Enum)]
 pub enum DeviceKind {
@@ -100,9 +101,60 @@ impl SeiClient {
         Ok(answer.to_string())
     }
 
+    /// Send one HTTP request to the Space, such as `POST /ag-ui`. It is sent once.
+    pub async fn http(
+        &self,
+        method: String,
+        path: String,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    ) -> Result<Arc<SeiAnswer>, Error> {
+        let mut request = http::Request::builder().method(&*method).uri(path);
+        for (name, value) in &headers {
+            request = request.header(name, value);
+        }
+        let request = request.body(body.into()).map_err(|e| Error::Local {
+            why: format!("this is no HTTP request: {e}"),
+        })?;
+        let (head, body) = self.0.http(request).await?.into_parts();
+        let body = tokio::sync::Mutex::new(body);
+        Ok(Arc::new(SeiAnswer { head, body }))
+    }
+
     /// See what a Session did and does, until it has nothing more to do.
     pub async fn follow(&self, session: String, cursor: Option<String>) -> Arc<SeiFollowing> {
         Arc::new(SeiFollowing(self.0.follow(&session, cursor)))
+    }
+}
+
+/// An answer in HTTP, whose body comes in pieces. Letting go of it ends the connection.
+#[derive(uniffi::Object)]
+pub struct SeiAnswer {
+    head: http::response::Parts,
+    body: tokio::sync::Mutex<Incoming>,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl SeiAnswer {
+    pub fn status(&self) -> u16 {
+        self.head.status.as_u16()
+    }
+
+    pub fn header(&self, name: String) -> Option<String> {
+        let value = self.head.headers.get(name)?;
+        value.to_str().ok().map(str::to_owned)
+    }
+
+    /// The next piece, or nothing at the end. An error means that the answer was cut off.
+    pub async fn next(&self) -> Result<Option<Vec<u8>>, Error> {
+        let mut body = self.body.lock().await;
+        while let Some(piece) = body.frame().await {
+            let piece = piece.map_err(|e| Error::Unreachable { why: e.to_string() })?;
+            if let Ok(data) = piece.into_data() {
+                return Ok(Some(data.into()));
+            }
+        }
+        Ok(None)
     }
 }
 

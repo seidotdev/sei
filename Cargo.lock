@@ -3362,6 +3362,7 @@ dependencies = [
  "clap",
  "data-encoding",
  "futures-util",
+ "http-body-util",
  "jiff 1.1.1",
  "nix 0.31.4",
  "qrcode",
@@ -3389,6 +3390,9 @@ dependencies = [
 name = "sei-client"
 version = "0.1.0"
 dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "sei-client-core",
  "sei-link",
  "sei-types",

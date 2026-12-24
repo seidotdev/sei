@@ -3,7 +3,7 @@ use rusqlite::{Transaction, params};
 use sei_types::{
     id::DeviceId,
     sanitize::sanitize_device_label,
-    schema::{PairedDevice, RevocationReason},
+    schema::{DeviceGrant, PairedDevice, RevocationReason},
 };
 
 pub(in crate::sqlite) fn pair(tx: &Transaction<'_>, device: PairedDevice) -> Result<()> {
@@ -19,11 +19,14 @@ pub(in crate::sqlite) fn pair(tx: &Transaction<'_>, device: PairedDevice) -> Res
     }
     crate::sqlite::authorization::check_owner(tx, &device.member_id)?;
     crate::sqlite::authorization::validate_targets(tx, &device.scopes_json)?;
+    if let Some(by) = device.delegated_by {
+        crate::sqlite::authorization::may_give(tx, by, &device.scopes_json)?;
+    }
     let label = sanitize_device_label(&device.label).map_err(|_| StoreError::InvalidEvent)?;
     let count = tx.execute(
         "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,
-            signing_public_key,role,scopes_json,paired_via,last_transport,last_seen_at,created_at)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+            signing_public_key,role,scopes_json,paired_via,last_transport,last_seen_at,created_at,delegated_by)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
         params![
             device.id.to_string(),
             device.host_id.to_string(),
@@ -37,7 +40,8 @@ pub(in crate::sqlite) fn pair(tx: &Transaction<'_>, device: PairedDevice) -> Res
             serde_json::to_value(device.paired_via)?.as_str(),
             serde_json::to_value(device.last_transport)?.as_str(),
             device.last_seen_at,
-            device.created_at
+            device.created_at,
+            device.delegated_by.map(|by| by.to_string())
         ],
     )?;
     if count != 1 {
@@ -52,15 +56,51 @@ pub(in crate::sqlite) fn revoke(
     reason: RevocationReason,
 ) -> Result<()> {
     let id = id.to_string();
-    let updated = tx.execute(
-        "UPDATE paired_devices SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),revoked_reason=?
-         WHERE id=? AND revoked_at IS NULL",
-        (serde_json::to_value(reason)?.as_str(), &id),
-    )?;
-    if updated != 1 {
+    let live = "SELECT 1 FROM paired_devices WHERE id=? AND revoked_at IS NULL";
+    if !tx.prepare_cached(live)?.exists([&id])? {
         return Err(StoreError::Conflict);
     }
-    tx.execute("UPDATE agent_queue_items SET status='paused',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                WHERE origin_device_id=? AND status='pending'", [id])?;
+    let all: Vec<String> = tx
+        .prepare_cached(
+            "WITH RECURSIVE below(id) AS (SELECT ?1 UNION
+               SELECT d.id FROM paired_devices d JOIN below b ON d.delegated_by=b.id)
+             SELECT id FROM below",
+        )?
+        .query_map([&id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in all {
+        tx.execute(
+            "UPDATE paired_devices SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),revoked_reason=?
+             WHERE id=? AND revoked_at IS NULL",
+            (serde_json::to_value(reason)?.as_str(), &id),
+        )?;
+        tx.execute("UPDATE agent_queue_items SET status='paused',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                    WHERE origin_device_id=? AND status='pending'", [id])?;
+    }
     Ok(())
+}
+
+pub(in crate::sqlite) fn set_access(
+    tx: &Transaction<'_>,
+    id: DeviceId,
+    grants: &[DeviceGrant],
+    by: Option<DeviceId>,
+) -> Result<()> {
+    use crate::sqlite::authorization;
+    // Nothing at all is what `revoke` is for.
+    if grants.is_empty() {
+        return Err(StoreError::InvalidEvent);
+    }
+    authorization::validate_targets(tx, grants)?;
+    if let Some(by) = by {
+        authorization::may_change(tx, by, id, grants)?;
+    }
+    let updated = tx.execute(
+        "UPDATE paired_devices SET scopes_json=? WHERE id=? AND revoked_at IS NULL AND device_kind<>'worker'",
+        (serde_json::to_string(grants)?, id.to_string()),
+    )?;
+    match updated {
+        1 => Ok(()),
+        _ => Err(StoreError::Conflict),
+    }
 }

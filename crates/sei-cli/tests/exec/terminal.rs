@@ -382,7 +382,7 @@ fn a_device_types_only_with_the_whole_space_and_never_after_it_is_revoked() {
     // It cannot type there: what runs in a terminal is not confined to the project.
     watching.types("touch typed");
     let says = watching.ends(3);
-    assert!(says.contains("not type"), "{says}");
+    assert!(says.contains("only watch"), "{says}");
     for args in [
         &["attach", &hidden][..],
         &["open", &shown_in, "--detach"],

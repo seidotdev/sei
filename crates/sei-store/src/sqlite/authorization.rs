@@ -9,10 +9,16 @@ use sei_types::{
 pub(super) struct Authority<'a> {
     db: &'a Connection,
     pub(super) space: SpaceId,
-    grants: Vec<DeviceGrant>,
+    /// What the device was given, and each one before it that its access comes from.
+    chain: Vec<Vec<DeviceGrant>>,
 }
 
 impl Authority<'_> {
+    /// Whether every one in the chain has a grant for which `fits` holds.
+    fn all_have(&self, fits: impl Fn(&DeviceGrant) -> bool) -> bool {
+        !self.chain.is_empty() && self.chain.iter().all(|grants| grants.iter().any(&fits))
+    }
+
     fn current_project(&self, target: GrantTarget) -> Result<Option<ProjectId>> {
         let project = match target {
             GrantTarget::Space(id) if id == self.space => None,
@@ -35,7 +41,7 @@ impl Authority<'_> {
 
     pub(super) fn require(&self, permission: Permission, target: GrantTarget) -> Result<()> {
         let project = self.current_project(target)?;
-        if self.grants.iter().any(|grant| {
+        if self.all_have(|grant| {
             grant.permission == permission
                 && (grant.target == target
                     || grant.target == GrantTarget::Space(self.space)
@@ -60,7 +66,7 @@ impl Authority<'_> {
 
     // A Space manager or a direct Agent manager can remove a stale grant even after deletion.
     fn manage_existing_source(&self, source: AgentId) -> Result<()> {
-        if self.grants.iter().any(|grant| {
+        if self.all_have(|grant| {
             grant.permission == Permission::AccessManage
                 && (grant.target == GrantTarget::Space(self.space)
                     || grant.target == GrantTarget::Agent(source))
@@ -171,7 +177,7 @@ pub(super) fn gate_agent(db: &Connection, id: GateId) -> Result<Option<AgentId>>
         .transpose()
 }
 
-fn authority(db: &Connection, grants: Vec<DeviceGrant>) -> Result<Authority<'_>> {
+fn authority(db: &Connection, chain: Vec<Vec<DeviceGrant>>) -> Result<Authority<'_>> {
     let space: String = db
         .query_row(
             "SELECT space_id FROM space_state WHERE singleton=1",
@@ -183,7 +189,7 @@ fn authority(db: &Connection, grants: Vec<DeviceGrant>) -> Result<Authority<'_>>
     Ok(Authority {
         db,
         space: space.parse().map_err(|_| StoreError::Forbidden)?,
-        grants,
+        chain,
     })
 }
 
@@ -215,24 +221,94 @@ pub(super) fn device_authority<'a>(
     id: sei_types::id::DeviceId,
     member_id: &str,
 ) -> Result<Authority<'a>> {
-    let (role, scopes, revoked): (String, Option<String>, Option<String>) = tx
-        .query_row(
-            "SELECT role,scopes_json,revoked_at FROM paired_devices WHERE id=? AND member_id=?",
-            (id.to_string(), member_id),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?
-        .ok_or(StoreError::Forbidden)?;
-    if revoked.is_some() {
-        return Err(StoreError::Revoked);
+    check_owner(tx, member_id)?;
+    authority(tx, chain(tx, id, member_id)?)
+}
+
+/// The access of a device and of each one that its access comes from, itself first.
+fn chain(
+    db: &Connection,
+    id: sei_types::id::DeviceId,
+    member_id: &str,
+) -> Result<Vec<Vec<DeviceGrant>>> {
+    let mut chain = Vec::new();
+    let mut next = Some(id.to_string());
+    let mut query = db.prepare_cached(
+        "SELECT role,scopes_json,revoked_at,delegated_by FROM paired_devices WHERE id=? AND member_id=?",
+    )?;
+    while let Some(id) = next {
+        let found = query
+            .query_row((id, member_id), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        let (role, scopes, revoked, by): (String, Option<String>, Option<String>, _) =
+            found.ok_or(StoreError::Forbidden)?;
+        if revoked.is_some() {
+            return Err(StoreError::Revoked);
+        }
+        if role != "owner" {
+            return Err(StoreError::Forbidden);
+        }
+        let grants = serde_json::from_str(scopes.as_deref().ok_or(StoreError::Forbidden)?);
+        chain.push(grants.map_err(|_| StoreError::Forbidden)?);
+        next = by;
     }
-    if role != "owner" {
+    Ok(chain)
+}
+
+pub(super) fn access(
+    db: &Connection,
+    id: sei_types::id::DeviceId,
+) -> Result<Vec<Vec<DeviceGrant>>> {
+    Ok(authority_of(db, id)?.0.chain)
+}
+
+/// Check that a device can give all of this to another one.
+pub(in crate::sqlite) fn may_give(
+    db: &Connection,
+    by: sei_types::id::DeviceId,
+    grants: &[DeviceGrant],
+) -> Result<()> {
+    let (auth, _) = authority_of(db, by)?;
+    if grants.is_empty() {
         return Err(StoreError::Forbidden);
     }
-    check_owner(tx, member_id)?;
-    let grants = serde_json::from_str(scopes.as_deref().ok_or(StoreError::Forbidden)?)
-        .map_err(|_| StoreError::Forbidden)?;
-    authority(tx, grants)
+    for grant in grants {
+        auth.require(Permission::AccessDelegate, grant.target)?;
+        auth.require(grant.permission, grant.target)?;
+    }
+    Ok(())
+}
+
+/// Check that a device can leave another one with just this: some of what it has, or anything
+/// that it could give if its access comes from this one.
+pub(in crate::sqlite) fn may_change(
+    db: &Connection,
+    by: sei_types::id::DeviceId,
+    id: sei_types::id::DeviceId,
+    grants: &[DeviceGrant],
+) -> Result<()> {
+    let (has, _) = authority_of(db, id)?;
+    let more: Vec<_> = grants
+        .iter()
+        .filter(|grant| has.require(grant.permission, grant.target).is_err())
+        .copied()
+        .collect();
+    if more.is_empty() {
+        return Ok(());
+    }
+    let below = db
+        .prepare_cached(
+            "WITH RECURSIVE above(id) AS (SELECT delegated_by FROM paired_devices WHERE id=?1 UNION
+               SELECT d.delegated_by FROM paired_devices d JOIN above a ON d.id=a.id)
+             SELECT 1 FROM above WHERE id=?2",
+        )?
+        .exists([id.to_string(), by.to_string()])?;
+    match below {
+        true => may_give(db, by, &more),
+        false => Err(StoreError::Forbidden),
+    }
 }
 
 fn authority_of(tx: &Connection, id: sei_types::id::DeviceId) -> Result<(Authority<'_>, String)> {
@@ -525,11 +601,8 @@ pub(super) fn authorize(
             }
             StorageWrite::PairDevice(device) => {
                 auth.require(AccessManage, Space(auth.space))?;
-                if device.member_id != *member_id {
+                if device.member_id != *member_id || device.delegated_by != Some(*id) {
                     return Err(StoreError::Forbidden);
-                }
-                for grant in &device.scopes_json {
-                    auth.require(grant.permission, grant.target)?;
                 }
             }
             StorageWrite::RetryDispatch(_)

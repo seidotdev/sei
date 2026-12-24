@@ -259,7 +259,7 @@ pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
 }
 
 /// Each leads from one version to the next. One that was published is never changed.
-const LATER: [&str; 26] = [
+const LATER: [&str; 27] = [
     RUN_ENGINE,
     include_str!("../../migrations/0003_session_seals.sql"),
     include_str!("../../migrations/0004_governance_ledgers.sql"),
@@ -286,6 +286,7 @@ const LATER: [&str; 26] = [
     include_str!("../../migrations/0025_plugin_notes.sql"),
     include_str!("../../migrations/0026_plugin_panels.sql"),
     include_str!("../../migrations/0027_attachments_accounts.sql"),
+    include_str!("../../migrations/0028_device_rights.sql"),
 ];
 
 /// How many of [`LATER`] a database of this version has behind it. The first leads to version 3.
@@ -512,6 +513,62 @@ mod tests {
             install_schema(&mut db, 12),
             Err(StoreError::ForeignDatabase)
         ));
+    }
+
+    /// Devices that were paired before each right was given by itself can do what they could.
+    #[test]
+    fn paired_devices_keep_what_they_could_do_and_get_nothing_more() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(INITIAL).unwrap();
+        for step in &LATER[..steps(27)] {
+            db.execute_batch(step).unwrap();
+        }
+        db.execute_batch("PRAGMA user_version=27").unwrap();
+        let old = r#"[{"permission":"workspace.read","target":{"space":"s"}},
+            {"permission":"workspace.write","target":{"space":"s"}},
+            {"permission":"workspace.manage","target":{"space":"s"}},
+            {"permission":"automation.manage","target":{"space":"s"}}]"#;
+        let odd = r#"["workspace.write"]"#;
+        for (id, scopes) in [
+            ("a", Some(old)),
+            ("b", Some(odd)),
+            ("c", Some("[]")),
+            ("d", None),
+        ] {
+            db.execute(
+                "INSERT INTO hosts(id,name,kind,created_at) VALUES('hst_'||?1,?1,'local','now')",
+                [id],
+            )
+            .unwrap();
+            db.execute("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+                VALUES('dev_'||?1,'hst_'||?1,'o',?1,'cli',?1,'owner',?2,'cli_token','now')", (id, scopes)).unwrap();
+        }
+        install_schema(&mut db, 27).unwrap();
+        let has = |id: &str| -> Option<String> {
+            let found = "SELECT scopes_json FROM paired_devices WHERE label=?";
+            db.query_row(found, [id], |r| r.get(0)).unwrap()
+        };
+        let kept: serde_json::Value = serde_json::from_str(&has("a").unwrap()).unwrap();
+        let names: Vec<_> = (kept.as_array().unwrap().iter())
+            .map(|grant| {
+                (
+                    grant["permission"].as_str().unwrap(),
+                    &grant["target"]["space"],
+                )
+            })
+            .collect();
+        let s = &serde_json::json!("s");
+        assert_eq!(
+            names,
+            [
+                ("workspace.read", s),
+                ("workspace.write", s),
+                ("terminal.read", s),
+                ("terminal.write", s)
+            ]
+        );
+        assert_eq!(has("b").as_deref(), Some("[]"), "it never gave anything");
+        assert_eq!((has("c").as_deref(), has("d")), (Some("[]"), None));
     }
 
     #[test]

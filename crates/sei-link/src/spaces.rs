@@ -205,8 +205,8 @@ fn learned(home: &Path, known: &Known, is: &Value) -> io::Result<bool> {
     Ok(moved)
 }
 
-/// Connect to the Space called `name` as a machine that works for it. What comes over that is for
-/// [`crate::streams`].
+/// Connect to the Space called `name` without a greeting: as a machine that works for it, for
+/// [`crate::streams`], or to say HTTP.
 pub async fn join(home: &Path, name: &str) -> Result<tokio::net::UnixStream, LinkError> {
     carried(&find(home, name)?).await.map(|(framed, _)| framed)
 }

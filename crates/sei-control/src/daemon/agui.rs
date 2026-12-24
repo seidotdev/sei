@@ -19,7 +19,7 @@ use sei_link::{
     follow::{Follow, Next},
     rpc::Told,
 };
-use sei_store::QueueStore as _;
+use sei_store::{DeviceStore as _, QueueStore as _};
 use sei_types::{envelope::Position, id::QueueItemId, schema::QueueItemStatus};
 use sha2::{Digest, Sha256};
 use std::{convert::Infallible, pin::Pin};
@@ -33,6 +33,8 @@ const MOST: usize = frame::MAX_FRAME as usize;
 const QUIET: Duration = Duration::from_secs(15);
 /// A refusal that comes within this time is an HTTP status. A later one ends the run.
 const SOON: Duration = Duration::from_secs(5);
+/// The same for what has no answer but only something to tell, perhaps much later.
+const QUICK: Duration = Duration::from_secs(1);
 
 /// Whether a connection that starts with this byte speaks HTTP. The length of a frame starts
 /// with a zero.
@@ -103,9 +105,18 @@ async fn answer(
     let post = request.method() == Method::POST;
     match request.uri().path() {
         "/ag-ui/capabilities" if request.method() == Method::GET => {
-            let may = |operation: &str| match caller {
-                Caller::Local(_) => true,
-                Caller::Device(_) => remote_right(operation).is_some(),
+            let access = match caller {
+                Caller::Local(_) => None,
+                Caller::Device(id) => match shared.store.access(id).await {
+                    Ok(access) => Some(access.unwrap_or_default()),
+                    Err(e) => return refused(&e),
+                },
+            };
+            // Somewhere at least. Each one is checked again, for what it is about.
+            let may = |operation: &str| match (&access, remote_right(operation)) {
+                (None, _) => true,
+                (Some(chain), Some((permission, _))) => somewhere(chain, permission),
+                _ => false,
             };
             return json_body(StatusCode::OK, &agui::capabilities(may));
         }
@@ -347,23 +358,25 @@ async fn operate(
     let params = Value::Object(asked.arguments);
     let method = asked.operation;
     if asked.kind == Kind::Observe || streams(&method, &params) {
+        // Refused before anything starts, however long the first piece takes.
+        view(shared, caller, &method, &mut params.clone()).await?;
         let mut answers = Asked::new(shared, caller, &method, params, asked.operation_id).await?;
-        // Nothing has started yet if this is all that comes.
-        let first = match answers.next().await {
-            Piece::End(Err(e)) => return Err(e),
-            first => first,
+        // Nothing has started yet if this is all that comes. A quiet Space has nothing to tell yet.
+        let mut first = Box::pin(async move { (answers.next().await, answers) });
+        let soon = match tokio::time::timeout(QUICK, &mut first).await {
+            Ok((Piece::End(Err(e)), _)) => return Err(e),
+            soon => soon.ok(),
         };
         let (out, response) = Out::open(&input, warnings);
         tokio::spawn(async move {
-            let mut next = Some(first);
+            let first = match soon {
+                Some(first) => Some(first),
+                None => patiently(&out, first).await,
+            };
+            let Some((mut piece, mut answers)) = first else {
+                return;
+            };
             loop {
-                let piece = match next.take() {
-                    Some(first) => first,
-                    None => match patiently(&out, answers.next()).await {
-                        Some(piece) => piece,
-                        None => return,
-                    },
-                };
                 match piece {
                     Piece::Told(told) => {
                         let mut value = json!({ "data": told.data });
@@ -380,6 +393,10 @@ async fn operate(
                     }
                     Piece::End(Err(e)) => return out.failed(&e).await,
                 }
+                piece = match patiently(&out, answers.next()).await {
+                    Some(piece) => piece,
+                    None => return,
+                };
             }
         });
         return Ok(response);

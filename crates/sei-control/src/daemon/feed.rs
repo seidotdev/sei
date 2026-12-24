@@ -221,7 +221,7 @@ async fn decide(view: &View, params: &Value, key: String) -> Result<Value, SeiEr
         ),
         _ => return Err(closed()),
     };
-    let view = acting(view, &card, runs(method)).await?;
+    let view = acting(view, &card, runs(method, Permission::WorkspaceWrite)).await?;
     Box::pin(handle(&view, method, &params, Some(key))).await
 }
 

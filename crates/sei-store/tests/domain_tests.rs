@@ -431,6 +431,7 @@ fn device_pairing_conflicts_and_revocation_isolates_the_lost_device() {
         created_at: "2026-12-21T00:00:00Z".into(),
         revoked_at: None,
         revoked_reason: None,
+        delegated_by: None,
     };
     let submit = |op| {
         let mut outcome = None;
@@ -802,11 +803,11 @@ fn grants_bind_each_permission_to_one_current_resource_and_limit_pairing() {
     let second = "prj_01ARZ3NDEKTSV4RRFFQ69G5FAW";
     let parent = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
     let child = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAW";
-    let pair = |id, grants| {
+    let pair = |id, grants, by: Option<&str>| {
         let device: PairedDevice = serde_json::from_value(serde_json::json!({
             "id":id,"host_id":host,"member_id":"owner","label":"test","device_kind":"cli",
             "noise_public_key":id,"role":"owner","scopes_json":grants,
-            "paired_via":"local_approval","created_at":"now"
+            "paired_via":"local_approval","created_at":"now","delegated_by":by
         }))
         .unwrap();
         StorageWrite::PairDevice(device)
@@ -814,9 +815,10 @@ fn grants_bind_each_permission_to_one_current_resource_and_limit_pairing() {
     let grants = serde_json::json!([
         {"permission":"workspace.write","target":{"project":first}},
         {"permission":"gate.approve","target":{"project":second}},
-        {"permission":"access.manage","target":{"space":space}}
+        {"permission":"access.manage","target":{"space":space}},
+        {"permission":"access.delegate","target":{"space":space}}
     ]);
-    submit(&pool, vec![pair(parent, grants.clone())]).unwrap();
+    submit(&pool, vec![pair(parent, grants.clone(), None)]).unwrap();
     let commit = |id: &str, writes| {
         let caller = StoreCaller::Device {
             id: id.parse().unwrap(),
@@ -856,13 +858,18 @@ fn grants_bind_each_permission_to_one_current_resource_and_limit_pairing() {
                 child,
                 serde_json::json!([
                     {"permission":"workspace.write","target":{"agent":B}}
-                ])
+                ]),
+                Some(parent)
             )]
         )
         .unwrap_err()
         .code,
         ErrorCode::ScopeForbidden
     );
+    // It cannot hide that the access comes from it.
+    let own = serde_json::json!([{"permission":"workspace.write","target":{"agent":A}}]);
+    let hidden = commit(parent, vec![pair(child, own, None)]);
+    assert_eq!(hidden.unwrap_err().code, ErrorCode::ScopeForbidden);
     commit(
         parent,
         vec![pair(
@@ -870,6 +877,7 @@ fn grants_bind_each_permission_to_one_current_resource_and_limit_pairing() {
             serde_json::json!([
                 {"permission":"workspace.write","target":{"agent":A}}
             ]),
+            Some(parent),
         )],
     )
     .unwrap();
@@ -913,6 +921,100 @@ fn grants_bind_each_permission_to_one_current_resource_and_limit_pairing() {
             ErrorCode::ScopeForbidden
         );
     }
+}
+
+/// A device lets another one in, which lets a third one in.
+#[test]
+fn a_device_gives_on_what_it_has_and_takes_it_along_when_it_goes() {
+    use sei_types::{
+        error::ErrorCode::ScopeForbidden,
+        id::DeviceId,
+        schema::{DeviceGrant, GrantTarget, RevocationReason},
+        store::DeviceStore,
+    };
+    let (_dir, pool, db) = setup_with_projects();
+    let space = GrantTarget::Space("spc_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap());
+    let first = GrantTarget::Project("prj_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap());
+    let second = GrantTarget::Project("prj_01ARZ3NDEKTSV4RRFFQ69G5FAW".parse().unwrap());
+    let id = |n: u8| -> DeviceId { format!("dev_01ARZ3NDEKTSV4RRFFQ69G5FA{n}").parse().unwrap() };
+    let give = |all: &[(&str, GrantTarget)]| -> Vec<DeviceGrant> {
+        (all.iter())
+            .map(|(name, target)| DeviceGrant {
+                permission: serde_json::from_value(serde_json::json!(name)).unwrap(),
+                target: *target,
+            })
+            .collect()
+    };
+    let pair = |n: u8, grants: Vec<DeviceGrant>, by: Option<u8>| {
+        let device = serde_json::from_value(serde_json::json!({
+            "id":id(n),"host_id":"hst_01ARZ3NDEKTSV4RRFFQ69G5FAV","member_id":"owner",
+            "label":"test","device_kind":"cli","noise_public_key":format!("key {n}"),
+            "role":"owner","scopes_json":grants,"paired_via":"cli_token","created_at":"now",
+            "delegated_by":by.map(id)
+        }));
+        block_on(pool.pair_device(device.unwrap())).map_err(|e| e.code)
+    };
+    let (read, write, delegate) = ("workspace.read", "workspace.write", "access.delegate");
+    // It has all of the first project, and may give on only what is there.
+    let own = give(&[(read, space), (write, first), (delegate, first)]);
+    pair(1, own, None).unwrap();
+    for (more, by) in [
+        (give(&[("gate.approve", first)]), 1),
+        (give(&[(read, second)]), 1),
+        (give(&[(read, space)]), 1),
+        (give(&[]), 1),
+    ] {
+        assert_eq!(pair(2, more, Some(by)), Err(ScopeForbidden));
+    }
+    pair(2, give(&[(read, first), (delegate, first)]), Some(1)).unwrap();
+    assert_eq!(
+        pair(3, give(&[(write, first)]), Some(2)),
+        Err(ScopeForbidden)
+    );
+    pair(3, give(&[(read, first)]), Some(2)).unwrap();
+    pair(4, give(&[(read, space)]), None).unwrap();
+    let agent: AgentId = A.parse().unwrap();
+    let sees = |n| {
+        let seen = block_on(pool.readable(id(n), vec![agent]));
+        seen.map(|seen| seen.len()).map_err(|e| e.code)
+    };
+    assert_eq!((sees(3), sees(4)), (Ok(1), Ok(1)));
+    assert_eq!(block_on(pool.access(id(3))).unwrap().unwrap().len(), 3);
+
+    let set = |n, grants, by: Option<u8>| {
+        let set = block_on(pool.set_access(id(n), grants, by.map(id)));
+        set.map_err(|e| e.code)
+    };
+    // To add takes having it, and having let that device in.
+    let more = || give(&[(read, first), (write, first)]);
+    assert_eq!(
+        set(4, give(&[(write, first)]), Some(1)),
+        Err(ScopeForbidden)
+    );
+    assert_eq!(set(3, more(), Some(2)), Err(ScopeForbidden));
+    set(3, more(), Some(1)).unwrap();
+    // To take away does not.
+    set(4, give(&[(read, second)]), Some(1)).unwrap();
+    assert_eq!(sees(4), Ok(0));
+    assert!(set(4, give(&[]), None).is_err(), "nothing is not an access");
+    // What the first one loses, all that came from it have lost, whatever they were given.
+    set(1, give(&[(read, second), (delegate, first)]), None).unwrap();
+    assert_eq!((sees(1), sees(2), sees(3)), (Ok(0), Ok(0), Ok(0)));
+    set(1, give(&[(read, first), (write, first)]), None).unwrap();
+    assert_eq!((sees(1), sees(2), sees(3)), (Ok(1), Ok(1), Ok(1)));
+
+    db.execute("INSERT INTO agent_queue_items(id,agent_id,position,content,status,origin_device_id,created_at,updated_at)
+        VALUES('que_01ARZ3NDEKTSV4RRFFQ69G5FAV',?,1,'{}','pending',?,'now','now')", (A, id(3).to_string())).unwrap();
+    block_on(pool.revoke_device(id(1), RevocationReason::LostDevice)).unwrap();
+    for n in 1..=3 {
+        assert_eq!(block_on(pool.access(id(n))).unwrap(), None, "device {n}");
+    }
+    let waits: String = db
+        .query_row("SELECT status FROM agent_queue_items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(waits, "paused");
+    assert!(set(3, more(), None).is_err(), "it cannot come back");
+    assert_eq!(sees(4), Ok(0));
 }
 
 fn setup_with_projects() -> (tempfile::TempDir, StorePool, Connection) {

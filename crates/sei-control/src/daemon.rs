@@ -301,7 +301,8 @@ enum About {
 }
 
 /// What a device needs for a method. Everything that is not here can only be done on the Space's
-/// own machine: it uses paths, programs, repository hooks or credentials there, or gives access.
+/// own machine. What uses paths, programs, repository hooks or credentials there takes a right
+/// that a device only has when it was named.
 fn remote_right(method: &str) -> Option<(Permission, About)> {
     use Permission::*;
     Some(match method {
@@ -309,7 +310,9 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         "provider.check_updates" | "provider.install" | "provider.update" => {
             (DaemonManage, About::Space)
         }
-        "device.list" | "device.revoke" => (AccessManage, About::Space),
+        "device.list" | "device.revoke" | "device.set_access" => (AccessManage, About::Space),
+        // What it gives is checked against what it has.
+        "device.pair_create" => (AccessDelegate, About::Each),
         "session.list" => (WorkspaceRead, About::Each),
         "bot.list" | "estop.status" => (WorkspaceRead, About::Space),
         "estop.trigger" => (WorkspaceWrite, About::Space),
@@ -341,12 +344,99 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         "plugin.press" => (WorkspaceWrite, About::Space),
         // What became of the work, for whoever may see all of it.
         "work_item.board" | "work_item.goals" | "race.get" | "review.get" | "result.list"
-        | "gate.list" | "project.list" | "checkpoint.diff" => (WorkspaceRead, About::Space),
+        | "gate.list" | "checkpoint.diff" => (WorkspaceRead, About::Space),
+        "project.list" => (WorkspaceRead, About::Each),
         "checkpoint.list" => (WorkspaceRead, About::Workspace),
         "surface.list" => (WorkspaceRead, About::Each),
-        "surface.attach" => (WorkspaceRead, About::Workspace),
-        "surface.open" | "surface.resize" | "surface.close" => (WorkspaceWrite, About::Workspace),
+        "surface.attach" => (TerminalRead, About::Workspace),
+        "surface.open" | "surface.resize" | "surface.close" => (TerminalWrite, About::Workspace),
         "agent.queue_recall" | "agent.queue_move" | "agent.steer" => (WorkspaceWrite, About::Input),
+        "checkpoint.create"
+        | "checkpoint.rollback"
+        | "project.apply"
+        | "project.approve_config"
+        | "project.inspect"
+        | "project.outbound"
+        | "project.register"
+        | "project.remove"
+        | "project.restore"
+        | "project.results"
+        | "workspace.approve_hooks"
+        | "workspace.archive"
+        | "workspace.create"
+        | "workspace.inspect_hooks"
+        | "workspace.sandbox"
+        | "workspace.settle" => (WorkspaceManage, About::Space),
+        "bot.change"
+        | "bot.change_memory"
+        | "bot.create"
+        | "bot.memory"
+        | "bot.tidy_memory"
+        | "channel.cancel"
+        | "channel.connect"
+        | "channel.events"
+        | "channel.list"
+        | "channel.messages"
+        | "channel.remove"
+        | "channel.reply"
+        | "feed.guesses"
+        | "outbound.list"
+        | "outbound.settle"
+        | "race.auto_pick"
+        | "race.pick"
+        | "race.start"
+        | "race.unpick"
+        | "result.judge"
+        | "review.start"
+        | "run.retry"
+        | "session.exec"
+        | "session.link"
+        | "session.recent"
+        | "session.resume"
+        | "work_item.allow"
+        | "work_item.approve"
+        | "work_item.cancel"
+        | "work_item.complete"
+        | "work_item.copy"
+        | "work_item.create"
+        | "work_item.deliver"
+        | "work_item.edit"
+        | "work_item.end"
+        | "work_item.failures"
+        | "work_item.lead"
+        | "work_item.look"
+        | "work_item.note_failure"
+        | "work_item.run_again"
+        | "work_item.schedule"
+        | "work_item.submit"
+        | "work_item.submitted"
+        | "work_item.update" => (AutomationManage, About::Space),
+        "plugin.allow" | "plugin.bind" | "plugin.calls" | "plugin.clear" | "plugin.decide"
+        | "plugin.disallow" | "plugin.flows" | "plugin.follow" | "plugin.hook" | "plugin.hooks"
+        | "plugin.kept" | "plugin.list" | "plugin.look" | "plugin.off" | "plugin.on"
+        | "plugin.refuse" | "plugin.remove" | "plugin.requests" | "plugin.restore"
+        | "plugin.unbind" | "plugin.unhook" | "plugin.update" => (PluginManage, About::Space),
+        "agent.export_native"
+        | "agent.import_native"
+        | "corpus.export"
+        | "daemon.db_backup"
+        | "daemon.db_verify"
+        | "daemon.start"
+        | "daemon.stop"
+        | "project.harness_env"
+        | "provider.check"
+        | "session.move"
+        | "space.address"
+        | "space.set_relay"
+        | "tools.add"
+        | "tools.approve"
+        | "tools.list"
+        | "tools.look"
+        | "tools.remove"
+        | "worker.drain"
+        | "worker.list"
+        | "worker.remove" => (SystemControl, About::Space),
+        "agent.purge" | "diary.erase_event" => (HistoryPurge, About::Space),
         _ => return None,
     })
 }
@@ -427,9 +517,13 @@ fn is_held(held: &Held) -> SeiError {
 }
 
 /// Whether a method has a Session run something, now or once its queue goes on, or acts on a
-/// terminal, where anything can be run.
-fn runs(method: &str) -> bool {
+/// terminal, where anything can be run. All that sets up work or changes the machine counts.
+fn runs(method: &str, permission: Permission) -> bool {
+    use Permission::*;
     matches!(
+        permission,
+        WorkspaceManage | AutomationManage | PluginManage | SystemControl
+    ) || matches!(
         method,
         "agent.send"
             | "agent.steer"
@@ -441,6 +535,14 @@ fn runs(method: &str) -> bool {
             | "surface.resize"
             | "surface.close"
     )
+}
+
+/// Whether a device and all that let it in have this right for anything at all.
+fn somewhere(chain: &[Vec<sei_types::schema::DeviceGrant>], permission: Permission) -> bool {
+    let has = |grants: &Vec<sei_types::schema::DeviceGrant>| {
+        grants.iter().any(|grant| grant.permission == permission)
+    };
+    !chain.is_empty() && chain.iter().all(has)
 }
 
 /// Let one request in, with the store as its caller may use it.
@@ -471,7 +573,7 @@ async fn view(
         }
         return Ok(view(shared.store.clone()));
     };
-    let forbidden = |message| error(ErrorCode::ScopeForbidden, message);
+    let forbidden = |message: &str| error(ErrorCode::ScopeForbidden, message);
     let (permission, about) = remote_right(method).ok_or_else(|| {
         forbidden("this can only be done on the Space's own machine, not from a paired device")
     })?;
@@ -496,8 +598,12 @@ async fn view(
     };
     let target = match about {
         About::Each => {
-            // Refuses a device without any access left.
+            // Refuses a device without any access left. What it asks about is checked one by one.
             shared.store.readable(device, Vec::new()).await?;
+            let access = shared.store.access(device).await?.unwrap_or_default();
+            if !somewhere(&access, permission) {
+                return Err(forbidden("this device may not do that anywhere"));
+            }
             return Ok(view(shared.store.clone()));
         }
         About::Space => GrantTarget::Space(shared.store.space_id().await?),
@@ -519,9 +625,15 @@ async fn view(
             GrantTarget::Project(project)
         }
     };
-    let runs = runs(method);
+    let runs = runs(method, permission);
     let view = view(shared.store.acting(device, permission, target, runs));
+    let named = json!(permission);
     view.still_allowed().await.map_err(|e| match e.code {
+        ErrorCode::ScopeForbidden if matches!(about, About::Space) => forbidden(&format!(
+            "this device was not given {} for the whole Space. `sei device access` on the \
+             Space's machine shows and changes what it may do",
+            named.as_str().unwrap_or_default()
+        )),
         // The same for a Session that it may read and one that it may not.
         ErrorCode::ScopeForbidden if runs => forbidden(
             "a device with access to only part of this Space may not have a Session run anything, \
@@ -2719,6 +2831,7 @@ async fn handle(
         "surface.resize" => terminal::resize(shared, params).await,
         "surface.close" => terminal::close(shared, params).await,
         "device.revoke" => network::revoke(shared, params).await,
+        "device.set_access" => network::set_access(shared, params).await,
         "session.recent" => {
             let cwd = params["cwd"]
                 .as_str()
@@ -2969,7 +3082,17 @@ async fn handle(
             Ok(json!(proxy::git::settle(shared, id, arrived).await?))
         }
         "project.list" => {
-            let all = shared.store.projects().await?.into_iter();
+            let mut all = Vec::new();
+            for (project, more) in shared.store.projects().await? {
+                let target = GrantTarget::Project(project.project_id);
+                if let Caller::Device(device) = shared.caller
+                    && !terminal::sees(shared, device, target).await?
+                {
+                    continue;
+                }
+                all.push((project, more));
+            }
+            let all = all.into_iter();
             let shown =
                 all.map(|(p, _)| json!({ "project_id": p.project_id, "path": p.root_path }));
             Ok(shown.collect())
@@ -4145,4 +4268,32 @@ async fn reply(
         Err(error) => Reply::Failure { ok: Flag, error },
     };
     frame::write(stream, &Envelope::Response { id, reply }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A client that can do everything needs no other way in, and what is new to a device is not
+    /// part of what it always had.
+    #[test]
+    fn every_operation_takes_a_right_of_its_own_kind() {
+        for operation in crate::agui::operations() {
+            assert!(remote_right(operation).is_some(), "{operation}");
+        }
+        for (method, right) in [
+            ("project.register", Permission::WorkspaceManage),
+            ("work_item.create", Permission::AutomationManage),
+            ("plugin.allow", Permission::PluginManage),
+            ("tools.add", Permission::SystemControl),
+            ("agent.purge", Permission::HistoryPurge),
+            ("device.pair_create", Permission::AccessDelegate),
+            ("surface.open", Permission::TerminalWrite),
+        ] {
+            assert_eq!(remote_right(method).unwrap().0, right, "{method}");
+        }
+        for method in ["mcp_temporary.attach", "nothing"] {
+            assert!(remote_right(method).is_none(), "{method}");
+        }
+    }
 }

@@ -37,6 +37,40 @@ const client = new SeiClient(detour, { changed: (known) => (kept = known) });
 assert.deepEqual((await client.call("agent.queue_list", { target: session })).items, []);
 assert.equal(JSON.parse(kept).direct[0], straight);
 
+// What an AG-UI client gets to send its runs with.
+const about = await client.fetch("/ag-ui/capabilities");
+assert.equal(about.status, 200);
+assert((await about.json()).custom.sei.query.includes("project.list"));
+const run = (kind, operation, options) =>
+  client.fetch("https://any.example/ag-ui", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify({
+      threadId: "system:page",
+      runId: "r",
+      messages: [],
+      forwardedProps: { sei: { version: "1.0", kind, operation } },
+    }),
+    ...options,
+  });
+const listed = await run("query", "project.list");
+assert.equal(listed.headers.get("content-type"), "text/event-stream");
+assert.match(await listed.text(), /^data: \{"type":"RUN_STARTED"[^]*"RUN_FINISHED"[^]*\n\n$/);
+const refused = await run("query", "tools.list");
+assert.equal(refused.status, 403);
+assert.equal((await refused.json()).error.code, "SCOPE_FORBIDDEN");
+const stop = new AbortController();
+const watching = (await run("observe", "feed.watch", { signal: stop.signal })).body.getReader();
+assert(!(await watching.read()).done);
+stop.abort();
+await assert.rejects(
+  async () => {
+    while (!(await watching.read()).done);
+  },
+  { name: "AbortError" },
+);
+await assert.rejects(run("query", "project.list", { signal: stop.signal }), { name: "AbortError" });
+
 const all = [];
 let live = "";
 let cut;

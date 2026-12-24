@@ -1490,10 +1490,29 @@ pub trait DeviceStore {
         noise_public_key: &str,
     ) -> StoreResult<Option<crate::schema::PairedDevice>>;
     async fn space_id(&self) -> StoreResult<crate::id::SpaceId>;
-    /// Refuses grants on something that does not exist.
-    async fn check_grants(&self, grants: Vec<crate::schema::DeviceGrant>) -> StoreResult<()>;
+    /// Refuses grants on something that does not exist, or that `by` cannot give.
+    async fn check_grants(
+        &self,
+        grants: Vec<crate::schema::DeviceGrant>,
+        by: Option<crate::id::DeviceId>,
+    ) -> StoreResult<()>;
+    /// What the device was given, and then each one before it that its access comes from: it may
+    /// do what all of them may. `None` if any of them was revoked.
+    async fn access(
+        &self,
+        id: crate::id::DeviceId,
+    ) -> StoreResult<Option<Vec<Vec<crate::schema::DeviceGrant>>>>;
+    /// Give a device other access from now on. `by` can take some away, and can only add to what
+    /// it gave itself.
+    async fn set_access(
+        &self,
+        id: crate::id::DeviceId,
+        grants: Vec<crate::schema::DeviceGrant>,
+        by: Option<crate::id::DeviceId>,
+    ) -> StoreResult<()>;
     async fn pair_device(&self, device: crate::schema::PairedDevice) -> StoreResult<()>;
-    /// Revoke one device and pause what it sent that still waits. Conflicts when it has no
+    /// Revoke one device, with all that have their access from it, and pause what they sent that
+    /// still waits. Conflicts when it has no
     /// access any more.
     async fn revoke_device(
         &self,

@@ -30,6 +30,8 @@ pub enum Channel {
     Rpc = 1,
     Terminal = 2,
     Blob = 3,
+    /// A piece of plain HTTP/1.1, in either direction.
+    Http = 4,
 }
 
 impl Channel {
@@ -169,6 +171,7 @@ impl Secure {
             Some(1) => Channel::Rpc,
             Some(2) => Channel::Terminal,
             Some(3) => Channel::Blob,
+            Some(4) => Channel::Http,
             _ => return Err(Error::Framing("a frame is for nothing known")),
         };
         if channel.kind() != kind {
@@ -269,7 +272,7 @@ mod tests {
             ("too much", TEXT, FIRST | FINAL, 2, b"\x01ab"),
             ("empty piece", TEXT, FIRST, 9, b""),
             ("unknown mark", TEXT, FIRST | FINAL | 8, 2, b"\x01a"),
-            ("unknown channel", BINARY, FIRST | FINAL, 2, b"\x04a"),
+            ("unknown channel", BINARY, FIRST | FINAL, 2, b"\x05a"),
             ("terminal as text", TEXT, FIRST | FINAL, 2, b"\x02a"),
             ("not packed", TEXT, FIRST | FINAL | COMPRESSED, 2, b"\x01a"),
         ];

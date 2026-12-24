@@ -13,6 +13,11 @@ fun main(args: Array<String>) = runBlocking {
         } catch (e: Exception.Refused) {
             check(e.code == "SCOPE_FORBIDDEN" && e.why.isNotEmpty()) { e.code }
         }
+        client.http("GET", "/ag-ui/capabilities", mapOf(), byteArrayOf()).use { answer ->
+            var about = ""
+            while (true) about += (answer.next() ?: break).decodeToString()
+            check(answer.status().toInt() == 200 && "project.list" in about) { about }
+        }
         val seen = mutableListOf<String>()
         var stopped = false
         client.follow(session, null).use { following ->

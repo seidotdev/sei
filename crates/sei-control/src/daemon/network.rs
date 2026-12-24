@@ -55,6 +55,8 @@ struct Open {
     grants: Vec<DeviceGrant>,
     /// For a machine that runs Sessions, which gets no permission for anything else.
     worker: bool,
+    /// The device that made it.
+    by: Option<DeviceId>,
 }
 
 pub(super) struct Network {
@@ -461,8 +463,11 @@ async fn let_in<S: tokio::io::AsyncRead + AsyncWrite + Unpin>(
     drop(unknown);
     // Told of any change from before the check that follows.
     let changed = shared.network.changed.subscribe();
-    let now = device(shared, &key).await?;
-    let Some(now) = now.filter(|device| device.revoked_at.is_none()) else {
+    let access = shared.store.access(id).await;
+    let (Some(now), Some(access)) = (
+        device(shared, &key).await?,
+        access.map_err(LinkError::Refused)?,
+    ) else {
         return Ok(());
     };
     shared
@@ -478,7 +483,7 @@ async fn let_in<S: tokio::io::AsyncRead + AsyncWrite + Unpin>(
         return Ok(());
     }
     let ended = wire
-        .carry(theirs, unwelcome(shared, key, path, changed))
+        .carry(theirs, unwelcome(shared, id, access, path, changed))
         .await;
     // It was told of the present relay, so an earlier one may have served its purpose.
     if (shared.network.relay_on(shared)).is_some_and(|relay| !relay.previous.is_empty()) {
@@ -496,26 +501,29 @@ async fn device(shared: &Shared, key: &PublicKey) -> Result<Option<PairedDevice>
 /// then.
 async fn unwelcome(
     shared: &Shared,
-    key: PublicKey,
+    id: DeviceId,
+    had: Vec<Vec<DeviceGrant>>,
     path: DeviceTransport,
     mut changed: watch::Receiver<()>,
 ) -> Vec<u8> {
     loop {
-        let paired =
-            matches!(device(shared, &key).await, Ok(Some(device)) if device.revoked_at.is_none());
-        let error = if !paired {
-            error(
+        let error = match shared.store.access(id).await {
+            Ok(Some(_)) if path == DeviceTransport::E2eeRelay && shared.providers.offline() => {
+                error(
+                    ErrorCode::OfflineModeBlocked,
+                    "this Space went offline, so it uses no relay",
+                )
+            }
+            Ok(Some(has)) if has == had => {
+                let _ = changed.changed().await;
+                continue;
+            }
+            // What it follows may be beyond it now. It can come back at once.
+            Ok(Some(_)) | Err(_) => return Vec::new(),
+            Ok(None) => error(
                 ErrorCode::DeviceRevoked,
                 "this device was revoked; pair it again to use it",
-            )
-        } else if path == DeviceTransport::E2eeRelay && shared.providers.offline() {
-            error(
-                ErrorCode::OfflineModeBlocked,
-                "this Space went offline, so it uses no relay",
-            )
-        } else {
-            let _ = changed.changed().await;
-            continue;
+            ),
         };
         let reply = Reply::Failure { ok: Flag, error };
         // It names no request: whatever the device still waits for is not answered.
@@ -578,6 +586,7 @@ async fn enrol(
         created_at: now.to_string(),
         revoked_at: None,
         revoked_reason: None,
+        delegated_by: offer.by,
     };
     if let Err(e) = shared.store.pair_device(device).await {
         network.offers.lock().unwrap().insert(pair.offer, offer);
@@ -593,10 +602,12 @@ async fn owner(shared: &Shared) -> Result<String, SeiError> {
     Ok((devices.into_iter().next()).map_or(LOCAL_OWNER.to_owned(), |device| device.member_id))
 }
 
-/// Invite one device. Only on the Space's own machine: whoever could do this from elsewhere
-/// could give more than it was given.
-pub(super) async fn invite(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
-    let invalid = |message: &str| error(ErrorCode::InvalidParams, message);
+/// Invite one device. Another device can only give what it has itself, and only while it has it.
+pub(super) async fn invite(shared: &View, params: &Value) -> Result<Value, SeiError> {
+    let by = match shared.caller {
+        Caller::Local(_) => None,
+        Caller::Device(id) => Some(id),
+    };
     if params["preset"]
         .as_str()
         .is_some_and(|preset| preset != "owner")
@@ -606,18 +617,25 @@ pub(super) async fn invite(shared: &Shared, params: &Value) -> Result<Value, Sei
             "only your own devices can be paired; use --preset owner",
         ));
     }
-    let targets = match &params["scope"] {
-        Value::Null => Vec::new(),
-        scope => (scope.as_array())
-            .and_then(|scope| scope.iter().map(|id| target(id.as_str()?)).collect())
-            .ok_or_else(|| invalid("scope is a list of project and Session IDs"))?,
-    };
     let worker = params["worker"] == true;
     let grants = match worker {
         true => Vec::new(),
-        false => grants(shared.store.space_id().await?, targets),
+        false => grants(shared.store.space_id().await?, params)?,
     };
-    shared.store.check_grants(grants.clone()).await?;
+    if by.is_some() && worker {
+        return Err(error(
+            ErrorCode::ScopeForbidden,
+            "a machine that runs Sessions can only be invited on the Space's own machine",
+        ));
+    }
+    let checked = shared.store.check_grants(grants.clone(), by).await;
+    checked.map_err(|e| match e.code {
+        ErrorCode::ScopeForbidden if by.is_some() => error(
+            e.code,
+            "a device can only give others what it has itself, where it has access.delegate",
+        ),
+        _ => e,
+    })?;
     let network = &shared.network;
     let host = network.host(&shared.path).await.map_err(internal)?;
     let marker = shared.path.join(RELAY_ON);
@@ -629,6 +647,12 @@ pub(super) async fn invite(shared: &Shared, params: &Value) -> Result<Value, Sei
             ));
         }
         if !marker.exists() {
+            if by.is_some() {
+                return Err(error(
+                    ErrorCode::ScopeForbidden,
+                    "whether this Space uses a relay is decided on its own machine",
+                ));
+            }
             std::fs::write(&marker, []).map_err(internal)?;
         }
     }
@@ -640,6 +664,7 @@ pub(super) async fn invite(shared: &Shared, params: &Value) -> Result<Value, Sei
         label: params["label"].as_str().map(str::to_owned),
         grants,
         worker,
+        by,
     };
     {
         let mut offers = network.offers.lock().unwrap();
@@ -689,34 +714,91 @@ fn target(id: &str) -> Option<GrantTarget> {
     project.or_else(|| id.parse().map(GrantTarget::Agent).ok())
 }
 
-/// What a device may do: everything on the whole Space, except to purge history for good, or
-/// only to work with the projects and Sessions named.
-fn grants(space: sei_types::id::SpaceId, targets: Vec<GrantTarget>) -> Vec<DeviceGrant> {
+/// What `params` says that a device may do. Without a word on it, it may use the whole Space or
+/// the projects and Sessions named, and not do what acts on the machine itself, sets up work or
+/// gives access on.
+fn grants(space: sei_types::id::SpaceId, params: &Value) -> Result<Vec<DeviceGrant>, SeiError> {
     use Permission::*;
-    let (targets, permissions): (_, &[Permission]) = match targets.is_empty() {
-        true => (
-            vec![GrantTarget::Space(space)],
-            &[
-                DaemonRead,
-                DaemonManage,
-                AccessManage,
+    let invalid = |message: &str| error(ErrorCode::InvalidParams, message);
+    let targets: Vec<GrantTarget> = match &params["scope"] {
+        Value::Null => Vec::new(),
+        scope => (scope.as_array())
+            .and_then(|scope| scope.iter().map(|id| target(id.as_str()?)).collect())
+            .ok_or_else(|| invalid("scope is a list of project and Session IDs"))?,
+    };
+    let whole = targets.is_empty();
+    let permissions: Vec<Permission> = match &params["allow"] {
+        Value::Null => {
+            let usual = [
                 WorkspaceRead,
                 WorkspaceWrite,
-                WorkspaceManage,
-                AutomationManage,
                 GateApprove,
-            ],
+                TerminalRead,
+                TerminalWrite,
+            ];
+            let more: &[_] = match whole {
+                true => &[DaemonRead, DaemonManage, AccessManage],
+                false => &[],
+            };
+            [&usual, more].concat()
+        }
+        // To purge for good is never part of something else.
+        allow if *allow == json!(["all"]) => (Permission::ALL.into_iter())
+            .filter(|p| *p != HistoryPurge && (whole || p.has_parts()))
+            .collect(),
+        allow => serde_json::from_value(allow.clone()).map_err(|_| {
+            let all = Permission::ALL.map(|p| json!(p).as_str().unwrap_or_default().to_owned());
+            invalid(&format!("allow is a list of: all, {}", all.join(", ")))
+        })?,
+    };
+    if permissions.is_empty() {
+        return Err(invalid("allow names nothing"));
+    }
+    if let Some(part) = permissions.iter().find(|p| !whole && !p.has_parts()) {
+        let name = json!(part);
+        return Err(invalid(&format!(
+            "{name} is only given for the whole Space, not with a scope"
+        )));
+    }
+    let targets = match whole {
+        true => vec![GrantTarget::Space(space)],
+        false => targets,
+    };
+    let each =
+        |target| (permissions.iter()).map(move |&permission| DeviceGrant { permission, target });
+    Ok(targets.into_iter().flat_map(each).collect())
+}
+
+/// Give a paired device other access than it has. Its connection ends, and it finds the new
+/// access when it comes back.
+pub(super) async fn set_access(view: &View, params: &Value) -> Result<Value, SeiError> {
+    let id = device_id(params)?;
+    let grants = grants(view.store.space_id().await?, params)?;
+    let by = match view.caller {
+        Caller::Local(_) => None,
+        Caller::Device(id) => Some(id),
+    };
+    let set = view.store.set_access(id, grants.clone(), by).await;
+    set.map_err(|e| match e.code {
+        ErrorCode::Conflict => error(
+            ErrorCode::InvalidParams,
+            "no device with access has this ID",
         ),
-        false => (targets, &[WorkspaceRead, WorkspaceWrite, GateApprove]),
-    };
-    let each = |target| {
-        permissions
-            .iter()
-            .map(move |&permission| (permission, target))
-    };
-    (targets.into_iter().flat_map(each))
-        .map(|(permission, target)| DeviceGrant { permission, target })
-        .collect()
+        ErrorCode::ScopeForbidden if by.is_some() => error(
+            e.code,
+            "a device can only take access away, or add what it has itself to a device that it \
+             let in",
+        ),
+        _ => e,
+    })?;
+    view.network.changed.send_replace(());
+    Ok(json!({ "device_id": id, "access": grants }))
+}
+
+fn device_id(params: &Value) -> Result<DeviceId, SeiError> {
+    (params["device_id"].as_str())
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| error(ErrorCode::InvalidParams, "a full device ID is required"))
 }
 
 pub(super) async fn list(view: &View) -> Result<Value, SeiError> {
@@ -724,9 +806,7 @@ pub(super) async fn list(view: &View) -> Result<Value, SeiError> {
 }
 
 pub(super) async fn revoke(view: &View, params: &Value) -> Result<Value, SeiError> {
-    let id: DeviceId = (params["device_id"].as_str())
-        .and_then(|id| id.parse().ok())
-        .ok_or_else(|| error(ErrorCode::InvalidParams, "a full device ID is required"))?;
+    let id = device_id(params)?;
     let reason = match &params["reason"] {
         Value::Null => RevocationReason::ManualRevoke,
         reason => serde_json::from_value(reason.clone()).map_err(|_| {

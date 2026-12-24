@@ -35,6 +35,7 @@ tokio = { version = "1", features = ["io-std", "rt-multi-thread", "signal", "tim
 # An independent client: only the tests use it.
 ag-ui = { version = "1.0.0", features = ["client", "sse"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http-body-util = "0.1"
 sei-client = { path = "../sei-client" }
 sei-relay = { path = "../sei-relay" }
 sei-store = { path = "../sei-store" }
