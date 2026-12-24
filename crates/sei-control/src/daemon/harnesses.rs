@@ -11,7 +11,7 @@ use crate::remote::{Ask, Copy, Remote, Wins};
 use crate::worker::{Ended, Runtime, TurnHost};
 use sei_plugin::harness::{Api, Harness, Speaks};
 use sei_store::PluginStore;
-use sei_types::{policy::ModelApi, store::HarnessCheck};
+use sei_types::{id::PluginId, policy::ModelApi, store::HarnessCheck};
 use sei_worker::{
     harness::{Launch, translate::Through},
     proxy::{Class, Given, Lease},
@@ -102,11 +102,28 @@ pub(super) struct Chain {
     pub launch: Launch,
     /// Stands for all of it.
     pub print: String,
+    /// The plugin that it comes from, and which version of that.
+    pub plugin: Option<(PluginId, String)>,
     hold: Hold,
     speaks: Vec<ModelApi>,
     env: Vec<Variable>,
-    /// The settings for Codex that come with the project.
-    settings: Option<String>,
+    /// The settings for Codex that come with the project, by their place in `.codex`.
+    settings: BTreeMap<String, String>,
+}
+
+/// The rules in a folder of settings for Codex: which commands it runs without asking.
+fn rules(folder: &Path) -> BTreeMap<String, String> {
+    let files = std::fs::read_dir(folder.join("rules"))
+        .into_iter()
+        .flatten();
+    (files.flatten())
+        .map(|file| file.path())
+        .filter(|path| path.extension().is_some_and(|end| end == "rules"))
+        .filter_map(|path| {
+            let name = format!("rules/{}", path.file_name()?.to_str()?);
+            Some((name, std::fs::read_to_string(&path).unwrap_or_default()))
+        })
+        .collect()
 }
 
 /// What the user set up for a harness, and what its administrator did. Codex notes there which
@@ -142,7 +159,30 @@ fn set_up(name: &str, env: &BTreeMap<String, String>) -> Value {
         table.remove("projects");
         json!(table)
     });
-    read.collect()
+    let codex = own("CODEX_HOME", ".codex");
+    // Who is signed in, where the harness notes that. Of what is secret there, nothing is used.
+    let (login, says) = match name {
+        "codex" => (
+            codex.join("auth.json"),
+            &["/auth_mode", "/tokens/account_id"],
+        ),
+        "claude" => (
+            (env.get("CLAUDE_CONFIG_DIR"))
+                .map_or(home.clone(), PathBuf::from)
+                .join(".claude.json"),
+            &[
+                "/oauthAccount/accountUuid",
+                "/oauthAccount/organizationUuid",
+            ],
+        ),
+        _ => return read.collect(),
+    };
+    let login: Value = (std::fs::read(login).ok())
+        .and_then(|text| serde_json::from_slice(&text).ok())
+        .unwrap_or_default();
+    let who = says.map(|at| login.pointer(at).cloned());
+    let rules = (name == "codex").then(|| [rules(&codex), rules(Path::new("/etc/codex"))]);
+    json!([read.collect::<Value>(), who, rules])
 }
 
 async fn chain(
@@ -154,6 +194,7 @@ async fn chain(
 ) -> Result<Chain, SeiError> {
     let refuse = |why: String| error(ErrorCode::ProviderPreflightFailed, &why);
     let mut speaks = shared.proxy.speaks(name);
+    let mut plugin = None;
     let (program, launch, what) = match name.strip_prefix(PLUGIN) {
         Some(short) => {
             let project = project.ok_or_else(|| {
@@ -171,9 +212,10 @@ async fn chain(
                 return Err(refuse(why));
             }
             let there = shared.store.plugins(Some(project)).await?;
-            let plugin = there.into_iter().find(|plugin| plugin.id == bound.plugin);
-            let plugin = plugin.ok_or_else(|| refuse("the plugin was removed".into()))?;
-            let says = &plugin.content.manifest["harnesses"][short];
+            let of = there.into_iter().find(|plugin| plugin.id == bound.plugin);
+            let of = of.ok_or_else(|| refuse("the plugin was removed".into()))?;
+            plugin = Some((of.id, of.content.digest.clone()));
+            let says = &of.content.manifest["harnesses"][short];
             let harness: Harness =
                 serde_json::from_value(says.clone()).map_err(|e| refuse(e.to_string()))?;
             let api = |api: &ModelApi| match api {
@@ -198,7 +240,7 @@ async fn chain(
                     harness.command
                 ))
             })?;
-            let (space, digest) = (shared.path.clone(), plugin.content.digest);
+            let (space, digest) = (shared.path.clone(), of.content.digest);
             let what = json!(digest);
             let through = tokio::task::spawn_blocking(move || {
                 let manifest = plugin::intact(&space, &digest)?;
@@ -252,7 +294,13 @@ async fn chain(
         .filter_map(|name| Some((name.clone(), shared.ambient.get(name)?.clone())))
         .collect();
     let at = (brought.at.clone()).filter(|_| name == "codex" && matches!(hold, Hold::Own));
-    let settings = at.and_then(|at| std::fs::read_to_string(at.join(".codex/config.toml")).ok());
+    let settings = at.map(|at| {
+        let mut all = rules(&at.join(".codex"));
+        let config = std::fs::read_to_string(at.join(".codex/config.toml")).ok();
+        all.extend(config.map(|text| ("config.toml".into(), text)));
+        all
+    });
+    let settings = settings.unwrap_or_default();
     let around = match hold.isolates() {
         true => Value::Null,
         false => json!([set_up(name, &given), given, settings]),
@@ -285,6 +333,7 @@ async fn chain(
         program,
         launch,
         print,
+        plugin,
         hold: hold.clone(),
         speaks,
         env,
@@ -577,9 +626,9 @@ impl<'a> Room<'a> {
             std::fs::create_dir_all(&from)?;
             std::fs::write(from.join("README.md"), "Sei tries a harness here.\n")?;
             std::fs::write(from.join("beat.sh"), BEAT)?;
-            if let Some(settings) = settings {
-                std::fs::create_dir(from.join(".codex"))?;
-                std::fs::write(from.join(".codex/config.toml"), settings)?;
+            for (name, text) in settings {
+                std::fs::create_dir_all(from.join(".codex/rules"))?;
+                std::fs::write(from.join(".codex").join(name), text)?;
             }
             let git = |args: &[&str]| sei_worker::checkout::git(&from, args);
             git(&["init", "-q", "-b", "main"])?;
@@ -607,7 +656,7 @@ impl<'a> Room<'a> {
         let (own, place) = (self.prompter.clone(), socket.clone());
         self.taking = tokio::spawn(async move {
             if let Err(e) = own.listen(&place).await {
-                eprintln!("sei: the model that Sei plays: {e}");
+                crate::log!("sei: the model that Sei plays: {e}");
             }
         });
         let lease = Lease {
@@ -634,7 +683,7 @@ impl<'a> Room<'a> {
         if let Some(copy) = &self.copy
             && let Err(e) = copy.remove().await
         {
-            eprintln!("sei: a sandbox for a test was left on another machine: {e}");
+            crate::log!("sei: a sandbox for a test was left on another machine: {e}");
         }
         let socket = self.shared.path.join(SOCKET);
         let here = self.here().to_owned();
@@ -654,7 +703,7 @@ impl<'a> Room<'a> {
             }
         });
         if let Ok(Err(e)) = gone.await {
-            eprintln!("sei: a sandbox for a test was left: {e}");
+            crate::log!("sei: a sandbox for a test was left: {e}");
         }
     }
 
@@ -757,6 +806,9 @@ impl<'a> Room<'a> {
                     _ = look.tick(), if !*turn.cancel.borrow() => {
                         use sei_store::StopStore;
                         stopped = view.store.stopped(self.about).await.unwrap_or(true);
+                        if let Some(plugin) = &self.chain.plugin {
+                            stopped |= !plugins::stands(view, plugin).await.unwrap_or(true);
+                        }
                         if stopped || until.is_some_and(|until| until()) {
                             turn.cancel.send_replace(true);
                         }
@@ -765,7 +817,7 @@ impl<'a> Room<'a> {
             }
         };
         let outcome = match ended {
-            _ if stopped => Err(error(ErrorCode::Conflict, "Sei was stopped meanwhile")),
+            _ if stopped => Err(error(ErrorCode::Conflict, "it was stopped meanwhile")),
             Ok(Ended::Reported(report)) => Ok(report["outcome"].clone()),
             Ok(_) => Err(internal("the Worker left")),
             Err(e) => Err(internal(e)),

@@ -2,6 +2,7 @@
 //! is that there is one: the text is sealed for the phone, and each registration has a name and a
 //! key of its own. Nothing is sent, not even a name looked up, unless config.toml names a gateway.
 use super::*;
+use crate::interaction::invalid;
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use futures_util::future::join_all;
 use hyper::{
@@ -113,10 +114,6 @@ impl Push {
             }),
         }
     }
-}
-
-fn invalid(message: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, message)
 }
 
 fn public(host: &Host) -> String {
@@ -363,7 +360,7 @@ pub(super) async fn run(shared: Arc<Shared>) {
         match looked.await {
             Ok(()) => said = false,
             Err(e) if !std::mem::replace(&mut said, true) => {
-                eprintln!("sei: notices for phones wait: {}", e.message);
+                crate::log!("sei: notices for phones wait: {}", e.message);
             }
             Err(_) => {}
         }

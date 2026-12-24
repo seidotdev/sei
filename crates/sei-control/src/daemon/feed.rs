@@ -1,6 +1,7 @@
 //! What waits for a person, on this machine and on each device as far as it may see, and what
 //! comes of the answers. The first valid answer counts; a later one finds the card closed.
 use super::*;
+use crate::interaction::invalid;
 use sei_store::{FeedStore, TaskStore};
 use sei_types::{
     id::WorkItemId,
@@ -13,11 +14,7 @@ const LISTED: u64 = 20;
 /// Cards with one cause that are listed one by one.
 const TOGETHER: usize = 20;
 /// An answer names at least this much of the version that it was given to.
-const SEEN: usize = 8;
-
-fn invalid(message: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, message)
-}
+pub(super) const SEEN: usize = 8;
 
 fn closed() -> SeiError {
     error(
@@ -123,7 +120,7 @@ pub(super) async fn respond(
     let told = decide(view, params, key.clone()).await?;
     if let Err(e) = view.shared.store.tell(&by, &key, params, &told).await {
         // It was done, so it is no failure.
-        eprintln!("sei: the reply to an answer was not kept: {}", e.message);
+        crate::log!("sei: the reply to an answer was not kept: {}", e.message);
     }
     Ok(told)
 }
@@ -152,7 +149,7 @@ async fn decide(view: &View, params: &Value, key: String) -> Result<Value, SeiEr
             let option = card.options.iter().find(|option| option.id == choice);
             let option = option.ok_or_else(|| {
                 let offered: Vec<_> = card.options.iter().map(|o| o.id.as_str()).collect();
-                invalid(&format!("choose one of: {}", offered.join(", ")))
+                invalid(format!("choose one of: {}", offered.join(", ")))
             })?;
             if let Some(why) = &option.refused {
                 return Err(error(ErrorCode::Conflict, why));
@@ -286,7 +283,7 @@ async fn about_task(
                 return Ok(json!({ "work_item_id": task, "run": bots::start(view, task).await }));
             }
             let asked = json!({ "work_item_id": task, "background": true });
-            let (result, launch) = tasks::accept_run(view, &asked, Some(key)).await?;
+            let (result, launch) = tasks::accept_run(view, &asked, Some(key), false).await?;
             bots::go(view, launch);
             return Ok(result);
         }

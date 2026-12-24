@@ -533,10 +533,7 @@ impl Interface for A2ui {
             RendererPayload::RendererFunctionResponse(answer) => Ok(Up::Answer {
                 id: answer.function_call_id,
             }),
-            RendererPayload::Error(fault) => Ok(Up::Fault {
-                code: fault.code,
-                message: fault.message,
-            }),
+            RendererPayload::Error(_) => Ok(Up::Fault),
         }
     }
 

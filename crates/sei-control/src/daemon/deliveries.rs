@@ -2,7 +2,8 @@
 //! as it will be there, and only then is Sei's own line of that branch moved. The user's branch
 //! follows when they say so.
 use super::*;
-use crate::checkpoint::kept;
+use crate::checkpoint::{LINES, kept};
+use crate::interaction::invalid;
 use sei_plugin::hook::Act;
 use sei_store::{DeliveryStore, ProjectStore, TaskStore};
 use sei_types::{
@@ -24,10 +25,6 @@ const TIME_LIMIT: Duration = Duration::from_secs(600);
 /// Files of a clash that are named.
 const NAMED: usize = 10;
 
-fn invalid(message: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, message)
-}
-
 fn conflict(message: impl AsRef<str>) -> SeiError {
     error(ErrorCode::Conflict, message.as_ref())
 }
@@ -37,7 +34,7 @@ async fn git<T: Send + 'static>(
 ) -> Result<T, SeiError> {
     let done = tokio::task::spawn_blocking(f).await.map_err(internal)?;
     done.map_err(|e| match e.kind() {
-        io::ErrorKind::InvalidInput => invalid(&e.to_string()),
+        io::ErrorKind::InvalidInput => invalid(e.to_string()),
         _ => conflict(e.to_string()),
     })
 }
@@ -94,6 +91,7 @@ pub(super) async fn early(
     upstream: WorkItemId,
     project: ProjectId,
 ) -> Result<(String, bool), SeiError> {
+    let _used = LINES.read().await;
     let work = Work::of(shared, upstream).await?;
     if work.of.project.0 != project {
         return Err(invalid("that Task is of another project"));
@@ -123,7 +121,10 @@ pub(super) async fn deliver(
     let digest = Sha256::digest(key.as_bytes());
     let digest: String = digest[..13].iter().map(|b| format!("{b:02x}")).collect();
     let operation = format!("dlv_{digest}");
-    let work = Work::of(shared, task).await?;
+    let work = {
+        let _used = LINES.read().await;
+        Work::of(shared, task).await?
+    };
     let (project, asked) = (work.project(), params["to"].as_str().map(str::to_owned));
     let line = match asked {
         Some(line) => line,
@@ -165,13 +166,22 @@ async fn round(
         work.of.title.clone(),
         task.to_string(),
     );
-    let (old, base, others, joined) = git(move || {
+    // The snapshot is in it, so that this goes as well once that is erased.
+    let name = format!("{operation}/{}", work.of.snapshot);
+    let used = LINES.read().await;
+    let (old, base, others, joined, held) = git(move || {
         let (old, base) = place(&lines, &project, &to)?;
         let others = lines.others(&base, &commit, &of)?;
         let joined = lines.join(&project, &base, &commit, &title)?;
-        Ok((old, base, others, joined))
+        let held = match &joined {
+            Together::Commit(new) => Some(lines.hold(new, &name)?),
+            Together::Clash(_) => None,
+        };
+        Ok((old, base, others, joined, held))
     })
     .await?;
+    drop(used);
+    let _held = held;
     if let Some(other) = others.first() {
         return Err(conflict(format!(
             "it is built on the work of {other}, which was not delivered to {line}; deliver that \
@@ -220,9 +230,9 @@ async fn round(
             );
             return failed(shared, &intent, &why, None).await.map(Some);
         };
-        let checked = check(shared, work, new.clone(), command).await?;
+        let checked = check(shared, work, task, new.clone(), command).await?;
         if checked.status == Status::Cancelled {
-            return Err(moved_on());
+            return Err(estop::ended(shared));
         }
         if checked.status != Status::Passed {
             let why = format!("together with what is on {line}, {}", checked.reason);
@@ -240,9 +250,11 @@ async fn round(
         Err(why) => return failed(shared, &intent, &why, None).await.map(Some),
     };
     let (lines, project, to) = (work.lines.clone(), work.project(), line.to_owned());
+    let used = LINES.read().await;
     if git(move || place(&lines, &project, &to)).await? != (old.clone(), base.clone()) {
         return Ok(None);
     }
+    drop(used);
     shared.store.begin_delivery(&intent).await?;
     drop(agreed);
     let (lines, to, at) = (work.lines.clone(), line.to_owned(), new.clone());
@@ -282,6 +294,7 @@ async fn failed(
 async fn check(
     shared: &Shared,
     work: &Work,
+    task: WorkItemId,
     commit: String,
     command: String,
 ) -> Result<Verification, SeiError> {
@@ -302,10 +315,7 @@ async fn check(
         Ok(frozen) => {
             let mut env = sei_worker::process::base_env();
             env.push(("SEI_CLI_RUN".into(), "delivery".into()));
-            let mut closing = shared.closing.subscribe();
-            let closing = async { drop(closing.wait_for(|c| *c).await) };
-            let started = async |_| {};
-            sei_worker::verify::run(&frozen, &trial.root, &env, &redactor, started, closing).await
+            estop::check(shared, task, &frozen, &trial.root, &env, &redactor).await
         }
         Err(e) => Verification::not_run(Status::Unverified, e.message),
     };

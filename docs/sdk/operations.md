@@ -103,7 +103,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `work_item.run_again` | command | `automation.manage` * | `work_item_id`, `harness?`, `model?`, `workspace_id?`, `on?`, `sandbox?`, `pass_env?`, `fresh_context?`, `reviewed?`, `background?` | Start it, for the first time or again. `on` names another Task whose files it goes on with. `fresh_context` says why the conversation starts anew |
 | `run.retry` | command | `automation.manage` * | `run_id`, `pass_env?`, `background?` | Try a run that failed once more, exactly as it was |
 | `work_item.schedule` | command | `automation.manage` * | `work_item_id`, and one of `cron`, `every`, `at`, `on` or `off` | Run it by itself. `zone?` goes with `cron` and `at`; `events` and `matches` go with `on`, a channel. `harness?`, `model?`, `workspace_id?` and `pass_env?` are for its runs |
-| `work_item.approve` | command | `automation.manage` * | `work_item_id` | Approve a draft or a suggestion, which then starts |
+| `work_item.approve` | command | `automation.manage` * | `work_item_id`, `version?` | Approve a draft or a suggestion, which then starts. `version` is the start of the card's `version`; what somebody outside can still add to needs it |
 | `work_item.allow` | command | `automation.manage` * | `work_item_id`, `days?` | Let a check suggest work by itself for so many days |
 | `work_item.complete` | command | `automation.manage` * | `work_item_id` | Accept what it delivered |
 | `work_item.cancel` | command | `automation.manage` * | `work_item_id` | End it without a result |
@@ -303,7 +303,7 @@ This works only on the machine of the Space itself. The last two need `"interact
 |---|---|---|---|---|
 | `plugin.list` | query | `plugin.manage` * | `project_id` | What is installed, chosen and decided |
 | `plugin.look` | command | `plugin.manage` * | `path`, `project_id` | What a package on the machine of the Space asks for, and its `digest` |
-| `plugin.decide` | command | `plugin.manage` * | `path`, `project_id`, `digest`, `approve` | Install exactly that package, or refuse it |
+| `plugin.decide` | command | `plugin.manage` * | `path`, `project_id`, `digest`, `publisher`, `approve` | Install exactly that package, or refuse it. `publisher` is the key it is signed with, or `null` if it is not signed |
 | `plugin.update` | command | `plugin.manage` * | `path`, `project_id` | Take a newer one that asks for nothing new |
 | `plugin.refuse` | command | `plugin.manage` * | `project_id`, `digest` | Refuse a version that is installed |
 | `plugin.follow` | command | `plugin.manage` * | `plugin_id`, `on` | Whether updates that ask for nothing new are taken |

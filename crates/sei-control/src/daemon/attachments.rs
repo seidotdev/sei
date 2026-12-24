@@ -1,6 +1,7 @@
 //! Files that go with a message. What an image holds besides its picture, such as where it was
 //! taken, goes no further than here.
 use super::*;
+use crate::interaction::invalid;
 use data_encoding::BASE64;
 use image::{
     DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage, codecs::jpeg::JpegEncoder,
@@ -29,10 +30,6 @@ struct Part {
 
 #[derive(Default)]
 pub(super) struct Parts(std::sync::Mutex<HashMap<String, Part>>);
-
-fn invalid(message: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, message)
-}
 
 /// What a request names to go with its message.
 pub(super) fn asked(params: &Value) -> Result<Vec<Attach>, SeiError> {
@@ -117,7 +114,7 @@ pub(super) async fn keep(shared: &View, name: &str, whole: Vec<u8>) -> Result<Va
             let seen = tokio::task::spawn_blocking(move || picture(&whole)).await;
             let (data, media_type) = (seen.map_err(|_| "its data is damaged".to_owned()))
                 .and_then(|seen| seen)
-                .map_err(|why| invalid(&format!("{name} cannot be read as an image: {why}")))?;
+                .map_err(|why| invalid(format!("{name} cannot be read as an image: {why}")))?;
             (data, media_type, false)
         }
         _ => {

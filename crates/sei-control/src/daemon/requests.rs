@@ -2,6 +2,7 @@
 //! asks the hooks, and sends it once. If no answer comes, it only looks at what the service says
 //! it has, and otherwise leaves it to the user. Nothing is ever sent again.
 use super::*;
+use crate::interaction::invalid;
 use sei_plugin::{
     hook::Act,
     request::{Became, Filled, State, kept},
@@ -48,7 +49,7 @@ fn begin(shared: &Arc<Shared>, operation: String) {
     let own = shared.clone();
     shared.turns.lock().unwrap().spawn(async move {
         if let Err(e) = carry(&own, &operation).await {
-            eprintln!("sei: {operation} was not kept: {}", e.message);
+            crate::log!("sei: {operation} was not kept: {}", e.message);
         }
         own.requests.0.lock().unwrap().remove(&operation);
         own.alarm.notify_one();
@@ -166,7 +167,7 @@ pub(super) fn look_up_left(shared: &Arc<Shared>, left: Vec<String>) {
     tokio::spawn(async move {
         for operation in left {
             if let Err(e) = found(&shared, &operation).await {
-                eprintln!("sei: {operation} was not looked up: {}", e.message);
+                crate::log!("sei: {operation} was not looked up: {}", e.message);
             }
         }
     });
@@ -345,10 +346,6 @@ fn external(answer: &Map<String, Value>, status: u16) -> String {
     }
 }
 
-fn invalid(why: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, why)
-}
-
 /// The user allows one, with a credential that may go there.
 pub(super) async fn allow(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
     let plugin = plugins::plugin_of(params)?;
@@ -384,7 +381,7 @@ pub(super) async fn end(shared: &Shared, params: &Value) -> Result<Value, SeiErr
 }
 
 pub(super) async fn list(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
-    let project = plugins::project_of(params)?;
+    let project = super::project_id(params)?;
     let allowed = shared.store.plugin_requests(project).await?;
     let sent = shared.store.sent_requests(project, 200).await?;
     Ok(json!({ "allowed": allowed, "sent": sent }))

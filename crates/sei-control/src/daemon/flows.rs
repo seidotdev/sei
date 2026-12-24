@@ -1,6 +1,7 @@
 //! Work that plugins carry on from one event to the next: ask for each step that is due, see
 //! whether it can be done, and have the store do it.
 use super::{plugins::*, *};
+use crate::interaction::invalid;
 use sei_plugin::workflow::Next;
 use sei_store::{FlowStore, PluginStore};
 use sei_types::{
@@ -11,10 +12,6 @@ use std::collections::HashSet;
 
 /// How many steps are asked for at once.
 const AT_ONCE: u32 = 8;
-
-fn invalid(why: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, why)
-}
 
 /// Those whose step is under way.
 #[derive(Default)]
@@ -35,7 +32,7 @@ pub(super) async fn look(shared: &Arc<Shared>) -> Result<(), SeiError> {
                 Ok(true) => own.alarm.notify_one(),
                 // It is due still, and what kept it from that says so when it is over.
                 Ok(false) => {}
-                Err(e) => eprintln!("sei: a step of {} was not kept: {}", due.id, e.message),
+                Err(e) => crate::log!("sei: a step of {} was not kept: {}", due.id, e.message),
             }
             own.update(|life| life.turns -= 1);
         });
@@ -81,7 +78,7 @@ async fn can(shared: &Shared, due: &DueFlow, next: &Next) -> Result<(), SeiError
     };
     if matches!(harness, "pi" | "opencode") || harness.starts_with(harnesses::PLUGIN) {
         // It runs in a sandbox, where these start only with a model that the user allowed.
-        return Err(invalid(&format!(
+        return Err(invalid(format!(
             "{harness} has to be told its model in a sandbox, and a plugin cannot choose one"
         )));
     }
@@ -127,7 +124,7 @@ pub(super) async fn end(shared: &Shared, params: &Value) -> Result<Value, SeiErr
 }
 
 pub(super) async fn list(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
-    let project = project_of(params)?;
+    let project = super::project_id(params)?;
     let rules = shared.store.rules(project).await?;
     let flows = shared.store.flows(project, 200).await?;
     Ok(json!({ "rules": rules, "flows": flows }))

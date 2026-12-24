@@ -204,6 +204,15 @@ impl Space {
         block_on((self.pool).change_work_item(&StoreCaller::Host, &key, task, &change)).map(|_| ())
     }
 
+    /// The same for what somebody outside wrote, as its card shows it now.
+    fn accept(&self, task: WorkItemId) -> Answer<()> {
+        let id = task.to_string();
+        let card = self.cards().into_iter().find(|card| card.card_id == id);
+        let (key, seen) = (format!("accept-{task}"), card.unwrap().version);
+        let change = WorkItemChange::Approve;
+        block_on((self.pool).answer_task(None, &key, task, &change, &seen)).map(|_| ())
+    }
+
     /// The one workspace of the first project.
     fn place(&self) -> WorkspaceId {
         self.workspace("place", CheckoutKind::LocalCheckout, "/work/alpha".into())
@@ -246,6 +255,17 @@ impl Space {
         place: WorkspaceId,
         at: Option<&str>,
     ) -> Answer<RunStarted> {
+        self.start(task, key, place, at, false)
+    }
+
+    fn start(
+        &self,
+        task: WorkItemId,
+        key: &str,
+        place: WorkspaceId,
+        at: Option<&str>,
+        for_lead: bool,
+    ) -> Answer<RunStarted> {
         block_on(self.pool.run_task(
             &StoreCaller::Host,
             &RunRequest {
@@ -259,6 +279,7 @@ impl Space {
                 reviewed: false,
                 retry: None,
                 batch: None,
+                for_lead,
                 scheduled_at: at.map(str::to_owned),
                 launch: json!({ "place": "here" }),
             },
@@ -964,7 +985,22 @@ fn a_bot_may_only_ask_for_a_race_and_all_of_it_counts_against_one_budget() {
         share_results: None,
     };
     s.set("more", race, more).unwrap();
+    // Nor does one begin that leaves too little for the review that has to follow.
     let repair = || block_on(s.pool.race_repair(tasks[1])).unwrap();
+    let reviewed = |on: bool| {
+        let sql = "UPDATE work_items SET plan_artifact_json=json_set(coalesce(plan_artifact_json,'{}'),'$.review',json(?1)) WHERE id=?2";
+        let on = if on { "true" } else { "false" };
+        assert_eq!(s.db().execute(sql, [on, &tasks[1].to_string()]).unwrap(), 1);
+    };
+    let took = "INSERT INTO usage_attempts(attempt_id,agent_id,work_item_id,provider,model,output_tokens,usage_status,occurred_at,purpose)
+        VALUES('review-before',?1,?2,'x','x',150,'reported','2026-12-24T00:00:00.000Z','review')";
+    let other = s.add(&task(&s, "reviewed before"));
+    s.db()
+        .execute(took, [bot.to_string(), other.to_string()])
+        .unwrap();
+    reviewed(true);
+    assert!(!repair());
+    reviewed(false);
     assert_eq!((repair(), repair()), (true, false));
 
     // What a check printed about the work of a Session goes with that Session.
@@ -2396,7 +2432,11 @@ impl Space {
     }
 
     fn part(&self, channel: ConnectorId) -> NextPart {
-        block_on(self.pool.next_part(channel)).unwrap()
+        let next = block_on(self.pool.next_part(channel)).unwrap();
+        if let NextPart::Send { operation, .. } = &next {
+            assert!(block_on(self.pool.claim_part(operation)).unwrap());
+        }
+        next
     }
 
     /// The name and text of the part that may go out now.
@@ -2438,6 +2478,12 @@ fn unknown_sender_intake_spawns_zero_process_and_creates_tainted_draft() {
     assert_eq!(take(&message("2", "42", "Hello?")), Some(hers));
     assert_eq!(s.cards().len(), 1);
     assert!(view(hers).objective.unwrap().contains("Hello?"));
+    // Whoever approves it says what they read, and that is not what it says by now.
+    assert!(why(s.approve(hers)).contains("which version you read"));
+    let old = WorkItemChange::Approve;
+    let old = block_on((s.pool).answer_task(None, "old", hers, &old, &card.version));
+    assert!(old.is_err());
+    assert_eq!(view(hers).plan_status, "draft");
     // What the user writes there is kept apart, and only suggested too.
     let own = take(&message("3", "1", "Please look")).unwrap();
     assert!(own != hers && !view(own).outside && view(own).plan_status == "draft");
@@ -2491,7 +2537,7 @@ fn what_a_stranger_wrote_never_gets_into_a_bots_conversation() {
         task.unwrap()
     };
     let task = take(&message("1", "42", "MARK"));
-    s.approve(task).unwrap();
+    s.accept(task).unwrap();
     let run = s.run_in(task, "r1", s.sandbox()).unwrap();
     let session = run.session.session_id;
     s.says(&run.session, "MARK, they said");
@@ -2548,7 +2594,12 @@ fn connector_channel_binding_dedupes_delivery_key_and_handles_chunked_effect_out
     );
 
     // The agent of the Task may only suggest an answer. Whoever wrote cannot approve it.
-    s.approve(task).unwrap();
+    s.accept(task).unwrap();
+    let goal = s.goal("Support");
+    let ids = [&goal.to_string(), &task.to_string()];
+    (s.db()
+        .execute("UPDATE work_items SET goal_id=?1 WHERE id=?2", ids))
+    .unwrap();
     let run = s.run_in(task, "r1", s.sandbox()).unwrap();
     let turn = run.session.physical_session_id;
     let long = format!("{} {}", "a".repeat(4000), "b".repeat(4000));
@@ -2570,6 +2621,23 @@ fn connector_channel_binding_dedupes_delivery_key_and_handles_chunked_effect_out
     assert_eq!((all.len(), all[0].parts.len()), (1, 2));
     let first = all[0].message_id.clone();
     assert_eq!(all[0].parts[1].operation_id, format!("{first}:2"));
+
+    // It waits as long as the Goal of its Task is stopped.
+    let halt = |at: Option<&str>| {
+        let sql = "UPDATE work_items SET estop_at=?1 WHERE id=?2";
+        s.db().execute(sql, (at, goal.to_string())).unwrap();
+    };
+    let ready = block_on(s.pool.next_part(channel)).unwrap();
+    assert!(matches!(ready, NextPart::Send { .. }));
+    let claim = || block_on(s.pool.claim_part(&format!("{first}:1"))).unwrap();
+    halt(Some("2026-01-01T00:00:00.000Z"));
+    assert_eq!(s.part(channel), NextPart::None);
+    assert!(!claim(), "nor does one go that was about to");
+    halt(None);
+    let all = "UPDATE space_state SET estop_at=?";
+    s.db().execute(all, ["2026-01-01T00:00:00.000Z"]).unwrap();
+    assert!(!claim());
+    s.db().execute(all, [None::<&str>]).unwrap();
 
     // One part after the other, and one that is put off keeps its place.
     let (one, text) = s.sends(channel);
@@ -2777,6 +2845,10 @@ fn webhook_10_burst_events_dedupe_and_debounce_into_single_wake() {
         ..happens("z", "comment", "pull_request.commented")
     };
     assert_eq!(tell(&own), EventFact::Ignored);
+    let session = view_of(&s, reviews).session_id.unwrap();
+    let chat = s.turn(session, "chat", true);
+    assert!(due().is_empty(), "somebody talks to it");
+    s.end(&chat, Outcome::Succeeded);
     let next = due().remove(0);
     let run = s.run_at(reviews, "r2", s.place(), Some(&next.at)).unwrap();
     assert_eq!(run.prompt.matches("- pull_request").count(), 1);
@@ -3162,6 +3234,65 @@ fn a_check_suggests_the_same_work_once_and_no_permission_reaches_back() {
 }
 
 #[test]
+fn what_was_refused_is_named_in_its_next_version_and_never_starts_by_itself() {
+    let s = space();
+    s.coordinator();
+    let goal = s.goal("Docs");
+    let check = s.check(goal, "Releases", &["svc:repo:/releases"]);
+    let look = |key: &str| s.set(key, check, WorkItemChange::Look).unwrap();
+    look("l1");
+    s.found(&[finding(
+        "Fix it",
+        Some(["Quick start", "v1.4", "fix the flag"]),
+    )]);
+    let fix: WorkItemId = s.looked(check).tasks[0].parse().unwrap();
+    s.set("no", fix, WorkItemChange::Cancel).unwrap();
+    s.set("yes", check, WorkItemChange::Allow { days: Some(30) })
+        .unwrap();
+    look("l2");
+    let start = s.found(&[
+        finding("Repair it", Some(["quick start", "v1.5", "Fix the flag"])),
+        finding("Rename it", Some(["Quick start", "", "rename the flag"])),
+        finding("New page", Some(["Page", "v1.5", "add"])),
+    ]);
+    assert_eq!(start.len(), 1);
+    assert_eq!(view_of(&s, start[0]).title, "New page");
+    let before: Vec<_> = (s.cards().into_iter())
+        .filter(|card| card.kind == "proposal")
+        .map(|card| (card.title, card.details["refused_before"].clone()))
+        .collect();
+    let of = |title: &str| {
+        before
+            .iter()
+            .find(|(t, _)| t.contains(title))
+            .unwrap()
+            .1
+            .clone()
+    };
+    let again = of("Repair it");
+    assert_eq!(
+        (&again["title"], &again["version"], &again["now"]),
+        (&json!("Fix it"), &json!("v1.4"), &json!("v1.5"))
+    );
+    assert!(again["at"].is_string() && of("Rename it").is_null());
+}
+
+#[test]
+fn a_check_of_a_goal_that_ended_during_its_turn_wakes_nobody_again() {
+    let s = space();
+    let bot = s.coordinator();
+    let goal = s.goal("Docs");
+    let check = s.check(goal, "Guides", &[]);
+    s.set("l", check, WorkItemChange::Look).unwrap();
+    let turn = s.woken(bot);
+    s.set("end", goal, WorkItemChange::End).unwrap();
+    s.end(&turn, Outcome::Cancelled);
+    s.later();
+    assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+    assert_eq!(s.looked(check).state, "given up");
+}
+
+#[test]
 fn an_ended_goal_finishes_what_was_approved_and_begins_nothing() {
     let s = space();
     s.coordinator();
@@ -3492,7 +3623,7 @@ fn what_strangers_wrote_is_never_shared_whoever_says_it() {
             .intake(channel.parse().unwrap(), &message("1", "42", "MARK")),
     );
     let outside = taken.unwrap().unwrap();
-    s.approve(outside).unwrap();
+    s.accept(outside).unwrap();
     let strange = s.run_in(outside, "r1", s.sandbox()).unwrap();
     assert!(why(s.finds(&strange.session, &noted("MARK"))).contains("user's own"));
     assert!(
@@ -3526,6 +3657,16 @@ fn what_strangers_wrote_is_never_shared_whoever_says_it() {
     let turn = turn.unwrap().unwrap().0;
     assert!(why(s.finds(&turn, &noted("MARK"))).contains("user's own"));
     s.end(&turn, Outcome::Succeeded);
+    // Nor does what it reports at its end.
+    let heard = turn.session_id;
+    let heard = (block_on(s.pool.work_items(None)).unwrap().into_iter())
+        .find(|task| task.session_id == Some(heard))
+        .unwrap();
+    let heard: WorkItemId = heard.id.parse().unwrap();
+    let again = s.run_in(heard, "again", s.sandbox()).unwrap();
+    s.says(&again.session, "MARK is what they said");
+    s.ran(again, Outcome::Succeeded);
+    s.set("heard", heard, WorkItemChange::Complete).unwrap();
 
     s.says(&strange.session, "MARK is what they want");
     s.ran(strange, Outcome::Succeeded);
@@ -3825,6 +3966,18 @@ fn what_nobody_asked_for_waits_while_too_much_waits_for_a_person() {
     // Two reviews wait, and what is under way ends in a third.
     let early = s.add(&task(&s, "early"));
     assert!(room(early) && !waits(early));
+    // There was room, and it did not start all the same.
+    let lost = s.add(&task(&s, "lost"));
+    block_on(s.pool.not_begun(lost, "no such harness")).unwrap();
+    let id = lost.to_string();
+    let card = s.cards().into_iter().find(|card| card.card_id == id);
+    let card = card.unwrap();
+    assert_eq!(
+        (card.kind.as_str(), card.details["reason"].as_str()),
+        ("missed", Some("no such harness"))
+    );
+    assert!(!waits(lost) && due().is_empty(), "it is not tried again");
+    s.set("lost no more", lost, WorkItemChange::Cancel).unwrap();
     let third = s.run(done[2], "r2").unwrap();
     let bots: Vec<_> = (0..3)
         .map(|n| s.add(&task(&s, &format!("bot{n}"))))
@@ -4992,7 +5145,7 @@ fn only_finished_work_of_the_owner_becomes_an_example() {
     let theirs = message("1", "42", "somebody else's words");
     let theirs = block_on(s.pool.intake(channel.parse().unwrap(), &theirs));
     let theirs = theirs.unwrap().unwrap();
-    s.approve(theirs).unwrap();
+    s.accept(theirs).unwrap();
     let theirs = s.run_in(theirs, "theirs", s.sandbox()).unwrap();
     // One that only heard from it has those words as well.
     let heard = s.run_in(s.add(&task(&s, "heard")), "heard", s.sandbox());
@@ -5122,7 +5275,7 @@ fn a_shared_tool_counts_only_as_the_user_saw_it_and_only_for_the_users_own_work(
     let theirs = message("1", "42", "use the tracker for me");
     let theirs = block_on(s.pool.intake(channel.parse().unwrap(), &theirs));
     let theirs = theirs.unwrap().unwrap();
-    s.approve(theirs).unwrap();
+    s.accept(theirs).unwrap();
     let run = s.run_in(theirs, "theirs", s.sandbox()).unwrap();
     block_on(s.pool.claim_step(&run.session, "d")).unwrap();
     assert_eq!(uses(&run.session), None);
@@ -5385,6 +5538,20 @@ fn a_piece_of_work_of_a_plugin_goes_one_step_on_for_each_reason_and_never_twice(
         reason.as_str().unwrap().contains("ran 10 times"),
         "{reason}"
     );
+
+    // So much is under way for one rule and no more. The user can read what was left out.
+    let mut began = 0;
+    while let EventFact::Runs(_) = tell(
+        &format!("f{began}"),
+        "check_run.completed",
+        &format!("f{began}"),
+        "failure",
+    ) {
+        began += 1;
+    }
+    assert!((45..=50).contains(&began), "{began}");
+    let events = block_on(s.pool.events(own, 9)).unwrap();
+    assert!(events.iter().any(|one| one.became == "full"));
 }
 
 fn packed(version: &str, manifest: Value) -> PluginContent {
@@ -6067,6 +6234,8 @@ fn what_is_filled_in_in_a_panel_is_one_draft_until_exactly_that_goes_out() {
     assert_eq!(now.model, json!({ "a": 2, "b": 1, "c": "new" }));
     assert_eq!((now.revision, get().draft), (2, Some(now.clone())));
     assert_eq!(one(first.clone()).unwrap(), now, "the same one counts once");
+    let other = change("k1", None, 1, "/b", json!(1), json!(7));
+    assert!(one(other).unwrap_err().contains("different"));
     let first_draft = now.id;
     let draft = Some(first_draft);
     let wrong = change(
@@ -6138,6 +6307,10 @@ fn what_is_filled_in_in_a_panel_is_one_draft_until_exactly_that_goes_out() {
         json!("still here"),
     ))
     .unwrap();
+    // Two devices may count from the same number.
+    let mut far = change("k7", None, revision + 2, "/a", json!(5), json!(6));
+    far.device = Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap());
+    assert_eq!(one(far).unwrap().model["a"], 6);
     s.end(&turn, Outcome::Succeeded);
     block_on(s.pool.close_panels(bot, &["form".into()])).unwrap();
     assert_eq!(get().draft.unwrap().model["b"], "still here");
@@ -6169,6 +6342,15 @@ fn another_bot_leads_all_of_a_task_or_goal_and_no_permission_goes_along() {
         s.change(key, bot, BotChange::ReadTask { task_id, allow })
     };
     read("read one", one, true).unwrap();
+    // Something came back to the one before, who has it go on. That is not what the next one said.
+    let held = s.take_over(&work.to_string());
+    s.give_back(&held).unwrap();
+    let turn = s.woken(one);
+    let id = turn.physical_session_id;
+    block_on(s.pool.woken_for(id)).unwrap();
+    block_on(s.pool.goes_on(id, work)).unwrap();
+    s.end(&turn, Outcome::Succeeded);
+    assert_eq!(block_on(s.pool.to_go_on()).unwrap().len(), 1);
     let part = s.add(&WorkItemDraft {
         parent_id: Some(work),
         ..task(&s, "part")
@@ -6191,9 +6373,6 @@ fn another_bot_leads_all_of_a_task_or_goal_and_no_permission_goes_along() {
     assert!(why(plan(work, two)).contains("paused"));
     s.change("resume", two, BotChange::Resume).unwrap();
 
-    // Something came back to the one before, who has not been told of it yet.
-    let held = s.take_over(&work.to_string());
-    s.give_back(&held).unwrap();
     let old = plan(work, two).unwrap();
     assert_eq!((old.from, old.to), (Some(one), two));
     let ids: Vec<_> = old.moves.iter().map(|one| one.id.clone()).collect();
@@ -6216,6 +6395,11 @@ fn another_bot_leads_all_of_a_task_or_goal_and_no_permission_goes_along() {
     assert_eq!(block_on(s.pool.lead_of(session)).unwrap(), Some(two));
     let woken = block_on(s.pool.wake_leads()).unwrap();
     assert!(!woken.is_empty() && woken.iter().all(|wake| wake.lead == two));
+    let waits = block_on(s.pool.queue(two)).unwrap();
+    let turn = block_on(s.pool.dispatch(waits[0].queue_item_id));
+    let turn = turn.unwrap().unwrap().0;
+    s.end(&turn, Outcome::Succeeded);
+    assert!(block_on(s.pool.to_go_on()).unwrap().is_empty());
     // The answer got lost, so it is asked for again, with the same key and with another.
     lead("go", work, two, &seen).unwrap();
     lead("again", work, two, &seen).unwrap();
@@ -6261,6 +6445,15 @@ fn another_bot_leads_all_of_a_task_or_goal_and_no_permission_goes_along() {
         [(); 3].map(|()| one.to_string())
     );
     assert_eq!([work, part].map(leads), [(); 2].map(|()| two.to_string()));
+    // Who hears that a run failed is the Bot that started it, not the one that leads the Goal.
+    let run = s.start(extra, "failed", s.sandbox(), None, true).unwrap();
+    s.ran(run, Outcome::Failed);
+    let woken = block_on(s.pool.wake_leads()).unwrap();
+    let of: Vec<_> = (woken.iter())
+        .filter(|wake| wake.run_id.is_some())
+        .map(|wake| wake.lead)
+        .collect();
+    assert_eq!(of, [two]);
     assert_eq!(starts(), None);
     let sql = "SELECT count(*) FROM coordination_duties WHERE lead_agent_id=? AND wake_reason=?";
     let why_woken = format!("a person changed the goal {goal}: which Bot leads it");
@@ -6377,7 +6570,7 @@ fn a_copy_has_the_text_and_nothing_else_of_the_task() {
     // What somebody outside wrote waits for a person again, and is known as theirs.
     let theirs = block_on(s.pool.intake(s.channel(), &message("1", "42", "Hello?")));
     let theirs = theirs.unwrap().unwrap();
-    s.approve(theirs).unwrap();
+    s.accept(theirs).unwrap();
     let again = view_of(&s, s.add(&copy("Theirs", theirs)));
     assert_eq!((again.plan_status.as_str(), again.outside), ("draft", true));
     let check = s.check(goal, "Releases", &[]);

@@ -178,7 +178,9 @@ async fn answer(
         let place = place.to_owned();
         return previews::serve(shared, caller, &place, request).await;
     }
-    let protocol = request.uri().path()[1..].to_owned();
+    // A proxy request names a host and no path.
+    let path = request.uri().path();
+    let protocol = path.strip_prefix('/').unwrap_or_default().to_owned();
     if !shared.protocols.known(&protocol) {
         return told(
             StatusCode::NOT_FOUND,
@@ -390,7 +392,7 @@ pub(super) async fn ask(
 ) -> Result<Value, SeiError> {
     let _request = admit(shared, method)?;
     let view = view(shared, caller, method, &mut params).await?;
-    carry_out(&view, method, &params, key).await
+    carry_out(&view, method, &params, own_id(caller, method, key)).await
 }
 
 /// A request whose answer comes in pieces, on a connection of its own.

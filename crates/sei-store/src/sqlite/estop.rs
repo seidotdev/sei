@@ -47,6 +47,13 @@ pub(super) fn refuse_new(db: &Connection, goal: Option<&str>) -> Result<()> {
     )?)
 }
 
+/// The Task or Goal `w` with its Goal `g` is stopped.
+pub(super) const OF_WORK: &str = "w.estop_at IS NOT NULL OR g.estop_at IS NOT NULL OR (SELECT estop_at FROM space_state WHERE singleton=1) IS NOT NULL";
+
+pub(super) fn of_work(db: &Connection, id: &str) -> Result<bool> {
+    Ok(super::runs::against(db, id, &[(OF_WORK, WHY)])?.is_some())
+}
+
 fn allow(stopped: bool) -> Result<()> {
     match stopped {
         true => Err(StoreError::CannotRun(WHY)),
@@ -311,6 +318,10 @@ impl StopStore for StorePool {
         blocking::unblock(move || pool.read(refused))
             .await
             .map_err(Into::into)
+    }
+
+    async fn work_stopped(&self, id: WorkItemId) -> StoreResult<bool> {
+        self.reading(move |db| of_work(db, &id.to_string())).await
     }
 
     async fn stops(&self) -> StoreResult<Vec<StopView>> {

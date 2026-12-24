@@ -132,3 +132,88 @@ fn what_agents_run_stands_still_while_the_disk_is_nearly_full() {
     let tool = pids["tool"].as_i64().unwrap();
     wait_for("the turn to end", || !alive(tool));
 }
+
+/// A check that hangs while there is a `hold`, and then says which process it is.
+fn holding(home: &Path, of: &str, check: &str) -> String {
+    let (hold, pid) = (home.join("hold"), home.join("pid"));
+    let (hold, pid) = (hold.display(), pid.display());
+    format!(
+        "test \"$SEI_CLI_RUN\" != {of} || test ! -e {hold} || {{ echo $$ >{pid}.new; mv {pid}.new {pid}; exec sleep 300; }}; {check}"
+    )
+}
+
+fn held(home: &Path) -> i64 {
+    let pid = home.join("pid");
+    wait_for("the check to hang", || pid.exists());
+    let of = fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+    fs::remove_file(pid).unwrap();
+    of
+}
+
+fn stop_and_release(home: &Path, meanwhile: impl FnOnce()) {
+    let run = |args: &[&str]| {
+        let out = sei(home, "hang", args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        text(&out.stdout)
+    };
+    run(&["estop"]);
+    meanwhile();
+    fs::remove_file(home.join("hold")).unwrap();
+    let status: Value = serde_json::from_str(&run(&["estop", "--status", "--json"])).unwrap();
+    let at = status["stops"][0]["at"].as_str().unwrap();
+    run(&["estop", "--release", "--at", at]);
+}
+
+#[test]
+fn a_stop_ends_the_check_of_a_delivery_and_nothing_is_delivered() {
+    let (_dir, mut w, _demo, _up) = super::deliveries::works();
+    let home = w.home.clone();
+    w.check = holding(&home, "delivery", &w.check);
+    let one = w.completed("One", "echo 1 >one", None);
+    let two = w.completed("Two", "echo 2 >two", None);
+    assert_eq!(super::tasks::tasks(&home, &["deliver", &one]).0, 0);
+    fs::write(home.join("hold"), "").unwrap();
+    let asked = command(&home, "hang", &["tasks", "deliver", &two])
+        .stderr(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = held(&home);
+    stop_and_release(&home, || {
+        let out = asked.wait_with_output().unwrap();
+        let said = text(&out.stderr);
+        assert!(
+            !out.status.success() && said.contains("emergency stop"),
+            "{said}"
+        );
+        assert!(!alive(pid));
+        assert!(w.cards().is_empty(), "it is no fault of the work");
+    });
+    assert_eq!(super::tasks::tasks(&home, &["deliver", &two]).0, 0);
+}
+
+#[test]
+fn a_stop_ends_the_check_of_a_race_which_goes_on_once_it_is_released() {
+    let (_dir, t, _up) = super::race::track("2");
+    fs::write(t.home.join("hold"), "").unwrap();
+    let objective = t.prompt(&[
+        ("good", "echo 3 >answer.txt"),
+        ("bad", "echo 0 >answer.txt"),
+    ]);
+    let check = holding(&t.home, "race", "sh tests/strict.sh");
+    let args = ["--objective", &objective, "--verify", &check, "Raise it"];
+    let task = super::tasks::create(&t.home, &t.project, &args);
+    let (code, _, said) = t.race(&task, &["--with", "codex:good,codex:bad", "--no-wait"]);
+    assert_eq!(code, 0, "{said}");
+    let pid = held(&t.home);
+    stop_and_release(&t.home, || {
+        wait_for("the check to end", || !alive(pid));
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!t.home.join("pid").exists(), "another one was started");
+        let race = t.compare(&task);
+        assert!(super::race::verdicts(&race).contains(&"checking"), "{race}");
+    });
+    wait_for("the race to be judged", || {
+        super::race::verdicts(&t.compare(&task)) == ["passed", "failed"]
+    });
+}

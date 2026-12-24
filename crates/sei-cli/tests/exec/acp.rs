@@ -190,8 +190,8 @@ fn acp_gateway_keeps_stdout_pure_and_eof_detaches_without_killing_session() {
 
     // An editor that dies says nothing any more. What it lent ends for that, and the turn goes on.
     let slow = json!([{ "tool": "my_notes/slow" }]);
-    editor.prompt(&session, &format!("fake:diary sei_editor_tool {slow}"));
     fs::remove_file(&pids).unwrap();
+    editor.prompt(&session, &format!("fake:diary sei_editor_tool {slow}"));
     wait_for("the tool server", || servers().len() == 2);
     let up = servers();
     editor.gateway.kill().unwrap();

@@ -2,6 +2,7 @@
 //! What names one also lets only its caller at it, only for one thing and only for a while. Each
 //! use of it checks again what that caller may do.
 use super::*;
+use crate::interaction::invalid;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
@@ -96,10 +97,6 @@ impl Files {
         })?;
         self.0.lock().unwrap().remove(id).ok_or_else(gone)
     }
-}
-
-fn invalid(message: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, message)
 }
 
 fn gone() -> SeiError {

@@ -191,6 +191,8 @@ struct Shared {
     brake: tokio::sync::watch::Sender<bool>,
     /// Set at the end: connections read no further request.
     closing: tokio::sync::watch::Sender<bool>,
+    /// Told of each emergency stop. Which work it holds is in the store.
+    stops: tokio::sync::watch::Sender<()>,
     /// The file this daemon's endpoint is, and a new listener when that had to be put back.
     endpoint: Mutex<(u64, u64)>,
     relisten: Mutex<Option<tokio::net::UnixListener>>,
@@ -541,6 +543,19 @@ fn harmless(method: &str) -> bool {
             | "plugin.panels"
             | "channel.messages"
             | "channel.events"
+            | "project.list"
+            | "project.inspect"
+            | "checkpoint.diff"
+            | "outbound.list"
+            | "work_item.goals"
+            | "work_item.submitted"
+            | "session.recent"
+            | "panel.list"
+            | "panel.draft"
+            | "tool.list"
+            | "file.open"
+            | "workspace.inspect_hooks"
+            | "workspace.previews"
     ) || of_a_copy(method).is_some()
 }
 
@@ -791,7 +806,7 @@ impl Shared {
                 *self.relisten.lock().unwrap() = Some(listener);
                 self.changed.notify_one();
             }
-            Err(e) => eprintln!("sei: the endpoint was not put back: {e}"),
+            Err(e) => crate::log!("sei: the endpoint was not put back: {e}"),
         }
     }
 }
@@ -862,6 +877,9 @@ pub async fn run(
     let offline = Arc::new(AtomicBool::new(offline || config.offline));
     let proxy = proxy::Proxy::new(config.credentials.clone(), &ambient, offline.clone())
         .map_err(DaemonError::Io)?;
+    if let Err(e) = crate::log::keep(&home, proxy.known(&ambient).await) {
+        crate::log!("sei: no log is kept: {e}");
+    }
     let keeps = config.accounts.keep_percent;
     store.set_accounts(proxy.lanes(), (keeps > 0).then_some(keeps.min(100)));
     let mut joined = Vec::new();
@@ -877,7 +895,7 @@ pub async fn run(
         match serde_json::from_value::<Kept>(loaded.runtime.context.clone()) {
             Ok(kept) => joined.push((loaded, kept)),
             Err(e) => {
-                eprintln!("sei: a Worker's turn was not taken over: {e}");
+                crate::log!("sei: a Worker's turn was not taken over: {e}");
                 loaded.runtime.shutdown().await;
             }
         }
@@ -922,7 +940,7 @@ pub async fn run(
             continue;
         }
         if let Err(e) = std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path)) {
-            eprintln!("sei: old temporary files were not removed: {e}");
+            crate::log!("sei: old temporary files were not removed: {e}");
         }
     }
     let listener = match taken {
@@ -975,6 +993,7 @@ pub async fn run(
         leaving: Default::default(),
         brake: Default::default(),
         closing: Default::default(),
+        stops: Default::default(),
         endpoint: Mutex::new(endpoint),
         relisten: Mutex::default(),
         generation,
@@ -1043,10 +1062,10 @@ pub async fn run(
     if shared.held.is_none()
         && let Err(e) = deliveries::recover(&shared).await
     {
-        eprintln!("sei: earlier deliveries were not looked up: {}", e.message);
+        crate::log!("sei: earlier deliveries were not looked up: {}", e.message);
     }
     if let Err(e) = shared.workspaces.quarantine_orphans().await {
-        eprintln!("sei: leftover worktrees were not listed: {}", e.message);
+        crate::log!("sei: leftover worktrees were not listed: {}", e.message);
     }
     let held = estop::at_work(&shared).await.map_err(DaemonError::Init)?;
     for (loaded, kept) in joined {
@@ -1212,10 +1231,15 @@ async fn adopt(
     let session = loaded.runtime.session.clone();
     let id = session.session_id;
     let running = shared.store.progress(id).await?;
+    // The daemon before this one may have died right after its plugin was taken away.
+    let gone = match &loaded.runtime.engine {
+        Some(engine) => !plugins::stands(shared, engine).await?,
+        None => false,
+    };
     let hold = shared.hold(&kept.place)?;
     if running.is_none_or(|now| now.turn != session.physical_session_id) {
         // Its turn is settled. Only work that went on after it is worth keeping.
-        if loaded.hold.count() == 0 {
+        if loaded.hold.count() == 0 || gone {
             unload(shared, loaded).await;
         } else {
             loaded.hold.keep(hold);
@@ -1224,6 +1248,10 @@ async fn adopt(
         return Ok(());
     }
     let turn = crate::live::Turn::new(id, kept.request, kept.foreground);
+    (turn.engine.lock().unwrap()).clone_from(&loaded.runtime.engine);
+    if gone {
+        turn.stop();
+    }
     match held {
         true => estop::hold(&turn),
         false => loaded.runtime.thaw().await,
@@ -1360,6 +1388,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
         else {
             return;
         };
+        let idempotency_key = own_id(caller, &method, idempotency_key);
         // Watching changes nothing, so it holds nothing up.
         let watching = matches!(
             method.as_str(),
@@ -1644,7 +1673,7 @@ async fn exec_turn(
 ) -> bool {
     let accepted = match method {
         "session.resume" => accept_resume(shared, &params, key).await,
-        "work_item.run_again" => tasks::accept_run(shared, &params, key).await,
+        "work_item.run_again" => tasks::accept_run(shared, &params, key, false).await,
         "run.retry" => tasks::accept_retry(shared, &params, key).await,
         _ => accept_exec(shared, &params, key).await,
     };
@@ -1684,7 +1713,7 @@ async fn exec_turn(
         if (attended(&params) || params["reviewed"] == true)
             && let Err(e) = shared.store.close_circuit(session).await
         {
-            eprintln!("sei: {session} still waits for somebody to look at it: {e}");
+            crate::log!("sei: {session} still waits for somebody to look at it: {e}");
         }
         start_turn(shared, launch, turn.clone());
     }
@@ -1829,7 +1858,9 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
             // A step that went on later was checked against the same start before.
             (Ok(start), Some(gate)) => drop(gate.start.get_or_insert(start)),
             (Ok(_), None) => {}
-            (Err(e), _) => eprintln!("sei: no baseline checkpoint for {workspace}: {}", e.message),
+            (Err(e), _) => {
+                crate::log!("sei: no baseline checkpoint for {workspace}: {}", e.message)
+            }
         }
     }
     let mut stopped = None;
@@ -1888,10 +1919,6 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
             queue::pump(&shared, other.session_id);
         }
     }
-    let of_race = {
-        use sei_store::RaceStore;
-        !parked && matches!(shared.store.seat_of(session.session_id).await, Ok(Some(_)))
-    };
     let result = outcome.map(|outcome| {
         let mut result = json!({ "outcome": outcome });
         if let Some(gate) = &gate {
@@ -1902,8 +1929,9 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
         }
         result
     });
-    if !parked && (run.is_some() || of_race || place.project.is_none()) {
-        // It may rest, or something came back to a lead, or a race has to be looked at. Before this turn is counted out, or
+    if !parked {
+        // It may rest, or something came back to a lead, or a race has to be looked at, or what
+        // happened meanwhile waited for the end of this. Before this turn is counted out, or
         // nothing would keep the daemon up.
         shared.update(|life| life.resting = true);
         shared.alarm.notify_one();
@@ -1989,7 +2017,7 @@ async fn one_turn(
         loaded.runtime.note(session);
         loaded.runtime.leave();
         if let Err(e) = shared.store.park_step(session).await {
-            eprintln!("sei: a step was not left in order: {}", e.message);
+            crate::log!("sei: a step was not left in order: {}", e.message);
         }
         return Err(moved_on());
     }
@@ -2014,7 +2042,7 @@ async fn one_turn(
         let kept = (shared.store).account_said(turn, host.account.take(), limit, &windows, worked);
         // It is settled either way.
         let kept = kept.await.unwrap_or_else(|e| {
-            eprintln!(
+            crate::log!(
                 "sei: what was said of an account was not kept: {}",
                 e.message
             );
@@ -2072,7 +2100,7 @@ async fn one_turn(
     let here = match &there {
         Some(there) if candidate.is_none() && !away => {
             let back = there.bring_back(&shared.store, session).await;
-            back.inspect_err(|e| eprintln!("sei: {}", e.message))
+            back.inspect_err(|e| crate::log!("sei: {}", e.message))
                 .is_ok()
         }
         _ => !away,
@@ -2090,7 +2118,7 @@ async fn one_turn(
             )
             .await
     {
-        eprintln!(
+        crate::log!(
             "sei: no checkpoint after the turn in {workspace}: {}",
             e.message
         );
@@ -2266,6 +2294,14 @@ async fn run_turn(
         program = chain.program.to_string_lossy().into_owned();
     }
     let print = chain.as_ref().map(|chain| chain.print.clone());
+    let plugin = chain.as_ref().and_then(|chain| chain.plugin.clone());
+    host.turn.engine.lock().unwrap().clone_from(&plugin);
+    // Whoever takes the plugin away finds this turn from here on. If that was before, it shows here.
+    if let Some(plugin) = &plugin
+        && !plugins::stands(shared, plugin).await?
+    {
+        return not_sent("the plugin that its harness comes from was just taken away");
+    }
     host.tried = (print.clone().filter(|_| signed_in)).map(|print| crate::worker::Tried {
         harness: provider.clone(),
         print,
@@ -2341,6 +2377,7 @@ async fn run_turn(
             };
             started.runtime.leases = leases;
             started.runtime.print.clone_from(&print);
+            started.runtime.engine.clone_from(&plugin);
             *slot = Some(started);
         }
         let loaded = slot.as_mut().expect("just loaded");
@@ -2399,7 +2436,8 @@ async fn run_turn(
         });
         // Before it has the turn: from then on this daemon may go at any time.
         loaded.runtime.context = json!({ "request": host.turn.request,
-            "foreground": host.turn.foreground, "place": place, "gate": gate, "print": print });
+            "foreground": host.turn.foreground, "place": place, "gate": gate, "print": print,
+            "plugin": plugin });
         loaded.runtime.note(session);
         (host.turn.pinned).store(loaded.runtime.pinned, std::sync::atomic::Ordering::Relaxed);
         // On record before the Worker can have it, so that no other daemon sends it again.
@@ -2449,7 +2487,7 @@ async fn unload(shared: &Shared, loaded: Loaded) {
 /// Nothing is left that would say how the commands ended that a turn had left running.
 async fn lose_commands(shared: &Shared, of: Option<AgentId>, kept: Vec<AgentId>) {
     if let Err(e) = shared.store.lose_commands(of, kept).await {
-        eprintln!("sei: commands whose process is gone still count as running: {e}");
+        crate::log!("sei: commands whose process is gone still count as running: {e}");
     }
 }
 
@@ -2472,7 +2510,7 @@ async fn store_late(
     if !events.is_empty()
         && let Err(e) = shared.store.append_late(session, events).await
     {
-        eprintln!(
+        crate::log!(
             "sei: facts of {} after its last turn were not stored: {e}",
             session.session_id
         );
@@ -2501,7 +2539,7 @@ async fn finish_purges(home: &Path, store: &StorePool) -> Result<bool, SeiError>
         Err(e) => Err(e),
     };
     if let Err(e) = &done {
-        eprintln!("sei: a purge is not finished yet: {}", e.message);
+        crate::log!("sei: a purge is not finished yet: {}", e.message);
     }
     done
 }
@@ -2514,7 +2552,7 @@ async fn back_up(store: &StorePool) {
     let store = store.clone();
     let made = tokio::task::spawn_blocking(move || store.back_up_if_due(DAY / 24)).await;
     if let Ok(Err(e)) = made {
-        eprintln!("sei: no automatic backup was made: {e}");
+        crate::log!("sei: no automatic backup was made: {e}");
     }
 }
 
@@ -2527,7 +2565,7 @@ async fn archive(shared: &Shared) -> tokio::time::Instant {
             Ok(Some(_)) => {}
             Ok(None) => return tokio::time::Instant::now() + (DAY / 24).min(shared.archive_after),
             Err(e) => {
-                eprintln!("sei: some history is not archived yet: {}", e.message);
+                crate::log!("sei: some history is not archived yet: {}", e.message);
                 return tokio::time::Instant::now() + DAY / 24;
             }
         }
@@ -2586,7 +2624,7 @@ async fn brake(shared: Arc<Shared>, floor: Option<String>) {
         }
         if low != was {
             let now = if low { "stands still" } else { "goes on" };
-            eprintln!("sei: what agents run here {now}, for the room that the disk has");
+            crate::log!("sei: what agents run here {now}, for the room that the disk has");
         }
     }
 }
@@ -2616,7 +2654,7 @@ async fn sweep(shared: Arc<Shared>) {
             let store = shared.store.clone();
             let swept = tokio::task::spawn_blocking(move || store.sweep_objects(DAY)).await;
             if let Ok(Err(e)) = swept {
-                eprintln!("sei: unused files were not removed: {e}");
+                crate::log!("sei: unused files were not removed: {e}");
             }
         }
         // Store what ended in the background; not only once the Session is idle for long.
@@ -2635,7 +2673,7 @@ async fn sweep(shared: Arc<Shared>) {
                         unload(&shared, loaded).await;
                     }
                 }
-                Err(e) => eprintln!("sei: facts of {session} are not stored yet: {}", e.message),
+                Err(e) => crate::log!("sei: facts of {session} are not stored yet: {}", e.message),
             }
         }
         shared
@@ -2645,7 +2683,7 @@ async fn sweep(shared: Arc<Shared>) {
                 async move {
                     // What it said must be stored before it goes. Its thread was when its turn settled.
                     if let Err(e) = loaded.runtime.settle(&shared.store).await {
-                        eprintln!("sei: {session} stays loaded: {}", e.message);
+                        crate::log!("sei: {session} stays loaded: {}", e.message);
                         return Err(loaded);
                     }
                     unload(&shared, loaded).await;
@@ -2710,6 +2748,17 @@ impl Drop for Departure {
     }
 }
 
+/// The ID of a command as Sei notes it. Two devices may count from the same number, so the same ID of
+/// another device is another one. A panel tells their edits apart itself, and a view its input.
+fn own_id(caller: Caller, method: &str, key: Option<String>) -> Option<String> {
+    match caller {
+        Caller::Device(id) if !matches!(method, "panel.edit" | "surface.input") => {
+            key.map(|key| format!("{id}/{key}"))
+        }
+        _ => key,
+    }
+}
+
 /// Do what is asked, and a command with an ID only once: sent again, it gets the first answer. A
 /// daemon that ended in the middle cannot say how far it came, so it says that.
 async fn carry_out(
@@ -2723,13 +2772,11 @@ async fn carry_out(
         Some(key) if crate::interaction::is_noted(method) => key,
         key => return handle(view, method, params, key).await,
     };
-    let by = match view.caller {
-        Caller::Local(_) => "host".to_owned(),
-        Caller::Device(id) => id.to_string(),
-    };
+    // Where the commands that note it themselves do.
+    let by = "host";
     let refused = |why: &str| Err(error(ErrorCode::Conflict, why));
     let store = &view.shared.store;
-    match (store.begin(&by, &key, method, params, &view.generation)).await? {
+    match (store.begin(by, &key, method, params, &view.generation)).await? {
         Begun::New => {}
         Begun::Done(Some(told)) => return Ok(told),
         Begun::Done(None) => {
@@ -2759,8 +2806,8 @@ async fn carry_out(
         }
         Err(_) => None,
     };
-    if let Err(e) = store.ended(&by, &key, told).await {
-        eprintln!("sei: what came of a command was not kept: {}", e.message);
+    if let Err(e) = store.ended(by, &key, told).await {
+        crate::log!("sei: what came of a command was not kept: {}", e.message);
     }
     result
 }
@@ -4515,6 +4562,25 @@ async fn reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a Space that only can be read still answers.
+    #[test]
+    fn a_held_space_answers_every_query_that_only_reads() {
+        let more = [
+            // Goes to the network, or is about a way in.
+            "provider.check_updates",
+            "space.address",
+            // Makes buttons, starts a program, tidies up, or is about an upload.
+            "file.status",
+            "panel.open",
+            "plugin.panel",
+            "surface.list",
+            "workspace.sandbox",
+        ];
+        for query in crate::interaction::queries() {
+            assert_eq!(harmless(query), !more.contains(&query), "{query}");
+        }
+    }
 
     /// A client that can do everything needs no other way in, and what is new to a device is not
     /// part of what it always had.

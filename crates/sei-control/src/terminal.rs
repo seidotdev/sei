@@ -186,7 +186,7 @@ impl Terminals {
                 () = telling => {}
             }
             if let Err(e) = store.remove_surface(id).await {
-                eprintln!("sei: a closed terminal is still listed: {}", e.message);
+                crate::log!("sei: a closed terminal is still listed: {}", e.message);
             }
             open.lock().unwrap().remove(&id);
             over.send_replace(true);

@@ -73,9 +73,12 @@ async fn screen(view: &View, params: &Value) -> Result<(WorkspaceId, Wanted), Se
         .ok_or_else(|| conflict(&format!("{harness} has no screen that Sei can open safely")))?;
     let (names, _) = approved_env(view, workspace.project_id, params).await?;
     env.extend(view.values(&names).map_err(|why| conflict(&why))?);
-    let told = program_name(&harness).and_then(|name| view.ambient.get(name));
-    let program = view.providers.ready(&harness, told).await?;
-    let program = program.into_os_string().into_string();
+    // There it works as in a turn outside of a sandbox, so it has to be as good for that.
+    let brought = harnesses::Brought::new(&names, Some(root.to_owned()));
+    let of = Some(workspace.project_id);
+    let ready = harnesses::ready(view, of, &harness, harnesses::Hold::Own, &brought).await;
+    let ready = ready.map_err(|why| error(ErrorCode::ProviderPreflightFailed, &why))?;
+    let program = ready.program.into_os_string().into_string();
     let program = program.map_err(|_| conflict("the harness's path is not UTF-8"))?;
     let wanted = Wanted {
         name: harness.clone(),

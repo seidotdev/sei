@@ -1441,13 +1441,12 @@ pub struct HostCopy {
 }
 
 /// The machines that run Sessions.
-#[allow(async_fn_in_trait)]
 pub trait HostStore {
     async fn hosts(&self) -> StoreResult<Vec<HostView>>;
     async fn host_named(&self, name: &str) -> StoreResult<crate::id::HostId>;
-    /// The machine that connects as `device` is there and says this of itself.
     /// Note how much is free there. `true` when it can take work again since.
     async fn host_room(&self, host: crate::id::HostId, free_bytes: u64) -> StoreResult<bool>;
+    /// The machine that connects as `device` is there and says this of itself.
     async fn host_up(
         &self,
         device: crate::id::DeviceId,
@@ -1463,7 +1462,6 @@ pub trait HostStore {
         &self,
         turn: crate::id::PhysicalSessionId,
     ) -> StoreResult<Option<crate::id::HostId>>;
-    /// Every workspace that it may have a copy of.
     /// The checkouts that are on it by what the Space knows, and those at `roots`, needed there or
     /// not.
     async fn copies(
@@ -2158,6 +2156,8 @@ pub struct RunRequest {
     pub retry: Option<String>,
     /// The batch it was sent out in, which must be watched already.
     pub batch: Option<String>,
+    /// The Bot that leads the Task has it run, so what becomes of it comes back to that Bot.
+    pub for_lead: bool,
     /// The time of the Task's schedule that it is for.
     pub scheduled_at: Option<String>,
     /// What the daemon needs to go on with it after a restart. The store only keeps it.
@@ -2516,6 +2516,8 @@ pub trait AttentionStore {
         most: Most,
         run: &serde_json::Value,
     ) -> StoreResult<bool>;
+    /// There was room, and it did not start all the same. A person has to look at that.
+    async fn not_begun(&self, task: crate::id::WorkItemId, why: &str) -> StoreResult<()>;
     /// Open questions about something on this machine that nobody guessed yet.
     async fn to_guess(&self) -> StoreResult<Vec<Guessable>>;
     /// It is only kept to be compared. The question stays as open as it was.
@@ -3079,10 +3081,19 @@ pub struct ReviewSubject {
     pub authors: Vec<Choice>,
     /// What else runs in this project already.
     pub known: Vec<String>,
-    /// The workspace, the Session and the last snapshot of it there.
-    pub left: Option<(crate::id::WorkspaceId, AgentId, crate::id::CheckpointId)>,
+    /// What its last run left, or the last run of each completed Task it consists of.
+    pub left: Vec<Left>,
     /// If it is a candidate of a race: what was found out about it there.
     pub race: Option<Value>,
+}
+
+/// The files that a run left.
+#[derive(Clone, Debug)]
+pub struct Left {
+    pub title: String,
+    pub workspace: crate::id::WorkspaceId,
+    pub session: AgentId,
+    pub snapshot: crate::id::CheckpointId,
 }
 
 pub trait ReviewStore {
@@ -3438,7 +3449,6 @@ pub struct Approved {
     pub definition: serde_json::Value,
 }
 
-#[allow(async_fn_in_trait)]
 pub trait ToolStore {
     /// Add it, or change how it is started. What was approved of another program does not count.
     async fn add_tools(&self, new: &ToolServer) -> StoreResult<ToolServer>;
@@ -3616,7 +3626,6 @@ pub struct RequestLeft {
     pub may_look: bool,
 }
 
-#[allow(async_fn_in_trait)]
 pub trait RequestStore {
     /// The user allows the request as the plugin has it now, in place of what they allowed before.
     async fn allow_request(
@@ -3689,7 +3698,6 @@ pub enum PluginOutcome {
     Unknown,
 }
 
-#[allow(async_fn_in_trait)]
 pub trait PluginStore {
     /// Those that `project` has now, or all.
     async fn plugins(&self, project: Option<crate::id::ProjectId>) -> StoreResult<Vec<Plugin>>;
@@ -3885,7 +3893,6 @@ pub struct Kept {
     pub removed_at: Option<String>,
 }
 
-#[allow(async_fn_in_trait)]
 pub trait NoteStore {
     /// What is kept under this key, and its revision: null and 0 if there is nothing.
     async fn plugin_note(
@@ -4118,7 +4125,6 @@ pub enum CallProof {
     },
 }
 
-#[allow(async_fn_in_trait)]
 pub trait CallStore {
     /// Keep all that a turn asked for. The same turn gets the same again.
     async fn ask_client(
@@ -4177,7 +4183,6 @@ pub trait CallStore {
     async fn answered_calls(&self) -> StoreResult<Vec<AgentId>>;
 }
 
-#[allow(async_fn_in_trait)]
 pub trait PanelStore {
     /// The open panel of this name, brought to what its maker has to show now, or a new one.
     async fn show_panel(&self, now: &PanelContent) -> StoreResult<PanelView>;
@@ -4242,7 +4247,6 @@ pub trait PanelStore {
     ) -> StoreResult<()>;
 }
 
-#[allow(async_fn_in_trait)]
 pub trait FlowStore {
     /// The user has a plugin carry on work after these events.
     async fn add_rule(&self, rule: &Rule) -> StoreResult<RuleView>;
@@ -4271,7 +4275,6 @@ pub trait FlowStore {
 }
 
 /// Chat services: what came from there, and what goes there.
-#[allow(async_fn_in_trait)]
 pub trait ChannelStore {
     async fn connect_channel(&self, new: &ChannelDraft) -> StoreResult<ChannelView>;
     async fn disconnect_channel(&self, id: crate::id::ConnectorId) -> StoreResult<ChannelView>;
@@ -4311,8 +4314,10 @@ pub trait ChannelStore {
         &self,
         to: Option<crate::id::ChannelBindingId>,
     ) -> StoreResult<Vec<MessageView>>;
-    /// Take the next part that may go out. The parts for one thread go one after the other.
+    /// The next part that may go out. The parts for one thread go one after the other.
     async fn next_part(&self, id: crate::id::ConnectorId) -> StoreResult<NextPart>;
+    /// Take it, right before it goes out. False if it may not any more.
+    async fn claim_part(&self, operation: &str) -> StoreResult<bool>;
     async fn part_is(&self, operation: &str, fact: PartFact) -> StoreResult<()>;
 }
 
@@ -4799,6 +4804,8 @@ pub trait StopStore {
     ) -> StoreResult<()>;
     /// Whether a stop keeps this Session or Bot from taking a turn.
     async fn stopped(&self, agent: AgentId) -> StoreResult<bool>;
+    /// Whether a stop holds back what is done for this Task or Goal.
+    async fn work_stopped(&self, id: crate::id::WorkItemId) -> StoreResult<bool>;
     /// Every stop in force, that of the Space first.
     async fn stops(&self) -> StoreResult<Vec<StopView>>;
 }

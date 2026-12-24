@@ -2,6 +2,7 @@
 //! suggestions, and gets the answers that a person approved. Others tell by themselves what
 //! happened, at an address that has nothing else, and the Tasks that are there for it run.
 use super::*;
+use crate::interaction::invalid;
 use crate::{channels as said, frame::Frame, hooks};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, header, server::conn::http1};
@@ -59,10 +60,6 @@ fn tells(kind: &str) -> bool {
     matches!(kind, "github" | "webhook")
 }
 
-fn invalid(message: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, message)
-}
-
 pub(super) fn why(refused: Refused) -> String {
     match refused {
         Refused::Address(why) => why.into(),
@@ -98,10 +95,10 @@ pub(super) async fn start_all(shared: &Arc<Shared>) {
     }
     match shared.store.channels().await {
         Ok(all) => (all.into_iter().filter(|c| c.on)).for_each(|channel| start(shared, channel)),
-        Err(e) => eprintln!("sei: no channel was connected: {}", e.message),
+        Err(e) => crate::log!("sei: no channel was connected: {}", e.message),
     }
     if let Err(e) = open(shared).await {
-        eprintln!("sei: no public address was opened: {}", e.message);
+        crate::log!("sei: no public address was opened: {}", e.message);
     }
 }
 
@@ -167,7 +164,7 @@ pub(super) async fn stop_all(shared: &Shared) {
 
 async fn trouble(shared: &Shared, id: ConnectorId, why: &str) {
     if let Err(e) = shared.store.channel_is(id, Some(why)).await {
-        eprintln!("sei: the state of a channel was not kept: {}", e.message);
+        crate::log!("sei: the state of a channel was not kept: {}", e.message);
     }
 }
 
@@ -186,7 +183,7 @@ async fn listen(shared: Arc<Shared>, at: SocketAddr) {
             Err(e) => {
                 let why = format!("{at} cannot be used: {e}");
                 if shared.channels.bound.borrow().is_none() {
-                    eprintln!("sei: no webhook arrives: {why}");
+                    crate::log!("sei: no webhook arrives: {why}");
                 }
                 shared.channels.bound.send_replace(Some(Err(why)));
             }
@@ -292,7 +289,7 @@ async fn reachable(shared: &Shared, id: ConnectorId) {
             }
             Some(Ok(_)) => {
                 if let Err(e) = shared.store.channel_is(id, None).await {
-                    eprintln!("sei: the state of a channel was not kept: {}", e.message);
+                    crate::log!("sei: the state of a channel was not kept: {}", e.message);
                 }
             }
             Some(Err(why)) => trouble(shared, id, &why).await,
@@ -704,13 +701,26 @@ async fn send(
                 let what = json!({ "channel": channel.credential, "kind": channel.kind,
                     "to": thread, "parts": whole });
                 // The parts after the first one were in what it was asked about.
-                if let (Some(_), Some(project)) = (&whole, channel.project_id)
-                    && let Err(why) =
-                        guards::cleared(shared, project, Act::Reply, &operation, &what).await
-                {
+                let agreed = match (&whole, channel.project_id) {
+                    (Some(_), Some(project)) => {
+                        Some(guards::cleared(shared, project, Act::Reply, &operation, &what).await)
+                    }
+                    _ => None,
+                };
+                // It may have been stopped or taken back while the plugins were asked.
+                match shared.store.claim_part(&operation).await {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) => {
+                        crate::log!("sei: no message could be sent: {}", e.message);
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
+                }
+                if let Some(why) = agreed.and_then(Result::err) {
                     let fact = PartFact::Refused(why);
                     if let Err(e) = shared.store.part_is(&operation, fact).await {
-                        eprintln!(
+                        crate::log!(
                             "sei: that a message was refused was not kept: {}",
                             e.message
                         );
@@ -749,7 +759,7 @@ async fn send(
                     shared.proxy.forget(&credential).await;
                 }
                 if let Err(e) = shared.store.part_is(&operation, fact).await {
-                    eprintln!("sei: what became of a message was not kept: {}", e.message);
+                    crate::log!("sei: what became of a message was not kept: {}", e.message);
                 }
                 if let (false, Some(project), Some(_)) =
                     (state.is_empty(), channel.project_id, &whole)
@@ -761,7 +771,7 @@ async fn send(
             Ok(NextPart::Wait(ms)) => Duration::from_millis(ms),
             Ok(NextPart::None) => Duration::MAX,
             Err(e) => {
-                eprintln!("sei: no message could be sent: {}", e.message);
+                crate::log!("sei: no message could be sent: {}", e.message);
                 Duration::from_secs(5)
             }
         };

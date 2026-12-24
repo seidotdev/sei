@@ -3,6 +3,7 @@
 //!
 //! A Worker's turn can outlive the daemon. For that, the Worker listens on a socket of its own,
 //! and a file beside it holds what the next daemon must know to go on with the turn.
+use crate::interaction::invalid;
 use crate::remote::{Ask, Hosts, Remote};
 use sei_link::frame;
 use sei_store::{BlobStore, QueueStore, SessionStore, sqlite::StorePool};
@@ -447,6 +448,8 @@ pub(crate) struct Runtime {
     pub leases: crate::daemon::proxy::Leases,
     /// The harness of a plugin as it was tried out when this was started with it.
     pub print: Option<String>,
+    /// The plugin that this harness comes from, and which version of that.
+    pub engine: Option<(sei_types::id::PluginId, String)>,
     running: Option<Running>,
 }
 
@@ -675,7 +678,7 @@ pub(crate) async fn rejoin(home: &Path, hosts: &Arc<Hosts>, window: Duration) ->
                     match Runtime::join(&post, tmp, &hosts, window).await {
                         Ok(joined) => Some(joined),
                         Err(e) => {
-                            eprintln!("sei: a Worker was not joined: {e}");
+                            crate::log!("sei: a Worker was not joined: {e}");
                             post.remove();
                             None
                         }
@@ -802,6 +805,7 @@ impl Runtime {
                 pinned: false,
                 leases: Default::default(),
                 print: None,
+                engine: None,
                 running: Some(Running {
                     process,
                     link,
@@ -872,6 +876,7 @@ impl Runtime {
             harness: record.harness,
             thread: record.thread,
             print: (record.context["print"].as_str()).map(str::to_owned),
+            engine: serde_json::from_value(record.context["plugin"].clone()).unwrap_or_default(),
             context: record.context,
             tools: greeted.tools,
             pinned: false,
@@ -922,7 +927,7 @@ impl Runtime {
         let written = write();
         self.pinned = written.is_err();
         if let Err(e) = written {
-            eprintln!("sei: this turn cannot outlive the daemon: {e}");
+            crate::log!("sei: this turn cannot outlive the daemon: {e}");
         }
     }
 
@@ -1145,15 +1150,6 @@ pub(crate) struct TurnHost<'a> {
 pub(crate) struct Tried {
     pub harness: String,
     pub print: String,
-}
-
-fn invalid(message: &str) -> SeiError {
-    SeiError {
-        code: ErrorCode::InvalidParams,
-        message: message.into(),
-        retryable: false,
-        details: None,
-    }
 }
 
 impl<'a> TurnHost<'a> {
@@ -1526,7 +1522,7 @@ fn new_event(
         .filter(|t| t.parse::<jiff::Timestamp>().is_ok())
         .ok_or_else(|| invalid("a fact needs a timestamp"))?;
     let content: EventContent = serde_json::from_value(fact["content"].clone())
-        .map_err(|e| invalid(&format!("invalid fact: {e}")))?;
+        .map_err(|e| invalid(format!("invalid fact: {e}")))?;
     let actor_kind = match &content {
         EventContent::Assistant { .. } | EventContent::ToolCall(_) => ActorKind::Agent,
         EventContent::ToolResult { result, .. } => {

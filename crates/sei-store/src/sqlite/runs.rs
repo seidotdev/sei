@@ -377,11 +377,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
             "w.held_by_member_id IS NOT NULL",
             "somebody took this Task over; it runs again once it is given back",
         ),
-        (
-            Act,
-            "w.estop_at IS NOT NULL OR g.estop_at IS NOT NULL OR (SELECT estop_at FROM space_state WHERE singleton=1) IS NOT NULL",
-            "an emergency stop is in force",
-        ),
+        (Act, super::estop::OF_WORK, "an emergency stop is in force"),
         (Act, bots::PAUSED.0, bots::PAUSED.1),
         (Act, feed::HELD.0, feed::HELD.1),
         (Start, bots::UNBOUND.0, bots::UNBOUND.1),
@@ -574,10 +570,15 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
     if let Some(why) = budget::used_up(tx, &id)? {
         return Err(StoreError::OverBudget(why));
     }
-    if let Some(batch) = &req.batch {
-        duties::expects(tx, batch, &id)?;
-    }
     let run_id = (req.retry.clone()).unwrap_or_else(|| format!("run_{}", ulid::Ulid::generate()));
+    let batch = match &req.batch {
+        Some(batch) => {
+            duties::expects(tx, batch, &id)?;
+            Some(batch.clone())
+        }
+        None if req.for_lead && req.retry.is_none() => Some(duties::sent_out(tx, &id, &run_id)?),
+        None => None,
+    };
     let missed = match &req.scheduled_at {
         Some(at) => schedule::went(tx, &id, at)?,
         None => {
@@ -630,7 +631,7 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
             &format!("INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,dispatch_batch_id,budget_json,admitted_at,scheduled_at)
              VALUES(?,?,?,?,?,?,?,?,?,(SELECT budget_json FROM work_items WHERE id=?2),{NOW},?)"),
             (&run_id, &id, task.revision, definition.to_string(), trigger, agent, member,
-             &input, &req.batch, &req.scheduled_at),
+             &input, &batch, &req.scheduled_at),
         )?;
         Ok::<_, StoreError>(())
     };

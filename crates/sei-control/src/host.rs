@@ -193,18 +193,18 @@ async fn connect(machine: &Arc<Machine>) -> io::Error {
     loop {
         match spaces::join(&machine.state, SPACE).await {
             Ok(framed) => {
-                eprintln!("sei: connected");
+                crate::log!("sei: connected");
                 (wait, said) = (Duration::from_millis(250), false);
                 let (opener, mut asked) = streams::over(framed, false);
                 *machine.space.lock().unwrap() = Some(opener);
                 while let Some(stream) = asked.recv().await {
                     tokio::spawn(serve(machine.clone(), stream));
                 }
-                eprintln!("sei: the connection ended");
+                crate::log!("sei: the connection ended");
             }
             Err(LinkError::Refused(e)) => return no(e.to_string()),
             Err(e) if !std::mem::replace(&mut said, true) => {
-                eprintln!("sei: the Space is out of reach, trying again: {e}");
+                crate::log!("sei: the Space is out of reach, trying again: {e}");
             }
             Err(_) => {}
         }
@@ -229,7 +229,7 @@ async fn brake(machine: &Machine) {
         }
         if low != was {
             let now = if low { "stands still" } else { "goes on" };
-            eprintln!("sei: work {now}, for the room that the disk has");
+            crate::log!("sei: work {now}, for the room that the disk has");
         }
         let workers: Vec<_> = machine.workers.lock().unwrap().values().cloned().collect();
         for worker in workers {

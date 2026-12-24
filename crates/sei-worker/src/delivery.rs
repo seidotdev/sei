@@ -14,6 +14,8 @@ use std::{
 const LINES: &str = "refs/sei/integration";
 /// The work of a Task as one of its runs left it. Never changed once it is there.
 const WORK: &str = "refs/sei/candidates";
+/// Work together with what is on a line, as long as a delivery needs it: `<delivery>/<snapshot>`.
+const JOINED: &str = "refs/sei/joined";
 const NONE: &str = "0000000000000000000000000000000000000000";
 
 fn refuse(message: impl Into<String>) -> io::Error {
@@ -317,6 +319,16 @@ impl Lines {
             .map(Together::Commit)
     }
 
+    /// Keep `commit` here until what this returns is dropped.
+    pub fn hold(&self, commit: &str, key: &str) -> io::Result<Lent> {
+        let name = format!("{JOINED}/{key}");
+        git(&self.dir, &["update-ref", &name, commit])?;
+        Ok(Lent {
+            project: self.dir.clone(),
+            name,
+        })
+    }
+
     pub fn tree(&self, commit: &str) -> io::Result<String> {
         tree_of(&self.dir, commit)
     }
@@ -389,7 +401,7 @@ impl Lines {
     }
 }
 
-/// A commit that is only there to be checked.
+/// A commit that is only there for a while.
 pub struct Lent {
     project: PathBuf,
     name: String,
@@ -407,7 +419,7 @@ pub fn forget(dir: &Path, snapshot: &str) -> io::Result<()> {
     if !dir.exists() || git(dir, &["rev-parse", "--git-dir"]).is_err() {
         return Ok(());
     }
-    let all = git(dir, &["for-each-ref", "--format=%(refname)", WORK])?;
+    let all = git(dir, &["for-each-ref", "--format=%(refname)", WORK, JOINED])?;
     for name in all
         .lines()
         .filter(|name| name.ends_with(&format!("/{snapshot}")))
@@ -415,6 +427,16 @@ pub fn forget(dir: &Path, snapshot: &str) -> io::Result<()> {
         git(dir, &["update-ref", "-d", name])?;
     }
     Ok(())
+}
+
+/// Remove from the repository at `dir` what no line and no kept work needs any more. Nobody may
+/// use it meanwhile: what a delivery just made has no name yet.
+pub fn prune(dir: &Path) -> io::Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    git(dir, &["repack", "-a", "-d", "-q"])?;
+    git(dir, &["prune", "--expire=now"]).map(drop)
 }
 
 /// What `apply` would change in the branch `line` of the user's repository.
@@ -553,6 +575,31 @@ mod tests {
         assert_eq!(lines.at("main").unwrap(), Some(new.clone()));
         lines.show_line(&project, "main").unwrap();
         assert_eq!(state(), before);
+
+        // What a delivery put together stays for as long as it needs it, whatever is cleaned up.
+        let args = [
+            "commit-tree",
+            "-p",
+            &new,
+            "-m",
+            "both",
+            &format!("{new}^{{tree}}"),
+        ];
+        let both = git(
+            &lines.dir,
+            &["-c", "user.name=N", "-c", "user.email=n@e"]
+                .iter()
+                .chain(&args)
+                .copied()
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let held = lines.hold(&both, "dlv_1/c1").unwrap();
+        prune(&lines.dir).unwrap();
+        assert!(commit_at(&lines.dir, &both).unwrap().is_some());
+        drop(held);
+        prune(&lines.dir).unwrap();
+        assert!(commit_at(&lines.dir, &both).unwrap().is_none());
 
         // Another Task went on from there, and a third one clashes with it.
         sh(

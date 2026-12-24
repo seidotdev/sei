@@ -2,7 +2,7 @@
 //! reaches the work that it found.
 use super::*;
 use sei_store::StopStore;
-use sei_types::store::StopScope;
+use sei_types::{id::WorkItemId, store::StopScope};
 use std::{collections::HashSet, sync::atomic::Ordering};
 
 /// A Worker that does not answer the cancel is suspended after its grace, which takes a moment.
@@ -21,6 +21,44 @@ pub(super) async fn at_work(shared: &Shared) -> Result<HashSet<AgentId>, SeiErro
         .filter(|turn| turn.state == "stopping")
         .map(|turn| turn.session_id)
         .collect())
+}
+
+/// Run a check of this Task, unless it may not start. It ends once Sei leaves or a stop holds
+/// the Task.
+pub(super) async fn check(
+    shared: &Shared,
+    task: WorkItemId,
+    check: &sei_worker::verify::Check,
+    root: &std::path::Path,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    redactor: &Arc<sei_worker::stream::Redactor>,
+) -> sei_worker::verify::Verification {
+    use sei_worker::verify::{Status, Verification, run};
+    if *shared.closing.borrow() || shared.store.work_stopped(task).await.unwrap_or(true) {
+        return Verification::not_run(Status::Cancelled, "the check was cancelled");
+    }
+    run(check, root, env, redactor, async |_| {}, ends(shared, task)).await
+}
+
+async fn ends(shared: &Shared, task: WorkItemId) {
+    let (mut closing, mut stops) = (shared.closing.subscribe(), shared.stops.subscribe());
+    while !*closing.borrow_and_update() && !shared.store.work_stopped(task).await.unwrap_or(true) {
+        let more = tokio::select! {
+            more = closing.changed() => more,
+            more = stops.changed() => more,
+        };
+        if more.is_err() {
+            return;
+        }
+    }
+}
+
+/// Why a check was broken off.
+pub(super) fn ended(shared: &Shared) -> SeiError {
+    match *shared.closing.borrow() {
+        true => moved_on(),
+        false => error(ErrorCode::Conflict, "an emergency stop ended the check"),
+    }
 }
 
 /// Bring what runs here in line with the stops in force. Doing it again changes nothing.
@@ -90,6 +128,7 @@ pub(super) async fn trigger(
     let (scope, key) = (scope(params)?, keyed(key)?);
     // From here on nothing new starts, whatever happens to this daemon.
     view.store.stop(&StoreCaller::Host, &key, scope).await?;
+    view.stops.send_replace(());
     let shared = view.shared.clone();
     // It goes on if the one who asked is gone.
     let reaching = tokio::spawn(async move {

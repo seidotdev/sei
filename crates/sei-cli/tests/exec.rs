@@ -159,6 +159,16 @@ fn command(dir: &Path, mode: &str, args: &[&str]) -> Command {
     command
 }
 
+/// What approves the package in this file: what is in it, and who signed it.
+fn approval(file: &str) -> Vec<String> {
+    let package = sei_control::plugin::open(Path::new(file)).unwrap();
+    let key = package.publisher.map(|key| ["--publisher".into(), key]);
+    let digest = ["--approve".into(), package.digest];
+    (digest.into_iter())
+        .chain(key.into_iter().flatten())
+        .collect()
+}
+
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }

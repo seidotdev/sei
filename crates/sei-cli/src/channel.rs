@@ -89,6 +89,7 @@ fn became(what: &str) -> &str {
         }
         "no_rule" => "nothing, because no Task is there for events of this kind",
         "no_match" => "nothing, because it does not have the values that --match asks for",
+        "full" => "left out, because the workflow of a plugin already has too much under way",
         "own" => "nothing, because Sei did this itself",
         "bot" => "nothing, because a bot did this that --allow does not name",
         "told_before" => "nothing, because Sei was told of it before",

@@ -796,9 +796,9 @@ pub(super) async fn act(
         Some(draft) => using.what.filled(shown, &draft.model),
         None => shown.to_vec(),
     };
-    let fault = |code: &str, message: &str| {
-        let id = panel.id;
-        eprintln!("sei: a client could not show {id}: {code}: {message}");
+    // The words are the client's own, and can quote what the panel holds.
+    let fault = || {
+        crate::log!("sei: a client could not show {}", panel.id);
         Ok(Did::Done(None))
     };
     if let Maker::Agent(session) = panel.is.maker {
@@ -812,7 +812,7 @@ pub(super) async fn act(
             }
             // The catalogs have none that an agent carries out.
             Up::Call { id, function } => Ok(Did::Into(using.what.unknown_function(&id, &function))),
-            Up::Fault { code, message } => fault(&code, &message),
+            Up::Fault => fault(),
             Up::Press { .. } | Up::Answer { .. } => Err(refused("nobody waits for this")),
         };
     }
@@ -841,7 +841,7 @@ pub(super) async fn act(
             Ok(Did::Done(Some(done)))
         }
         Up::Call { id, function } => Ok(Did::Into(using.what.unknown_function(&id, &function))),
-        Up::Fault { code, message } => fault(&code, &message),
+        Up::Fault => fault(),
         Up::Did { .. } | Up::Answer { .. } => Err(refused("nobody waits for this")),
     }
 }

@@ -351,8 +351,9 @@ fn taken(
     for task in &tasks {
         schedule::happened(tx, task, &thread, new)?;
     }
-    let flows = super::flows::happened(tx, &channel.channel_id, new)?;
+    let (flows, full) = super::flows::happened(tx, &channel.channel_id, new)?;
     match tasks.len() + flows {
+        0 if full => Ok((EventFact::Ignored, Some("full"))),
         0 => Ok((EventFact::Ignored, Some(unwanted))),
         n => Ok((EventFact::Runs(n), Some("started"))),
     }
@@ -581,9 +582,20 @@ fn draft(tx: &Transaction<'_>, turn: PhysicalSessionId, text: &str) -> Result<Ga
 /// The same message, by the start of the name of its parts.
 const SAME: &str = "substr(o.operation_id,1,31)=substr(e.operation_id,1,31)";
 
-fn next(tx: &Transaction<'_>, id: ConnectorId) -> Result<NextPart> {
+/// A part `e` that may go out, by the time it was put off to at the latest. What was approved for a
+/// Goal that is stopped waits with it.
+const FIRST: &str = "e.state='pending' AND NOT EXISTS(SELECT 1 FROM effect_receipts o
+        WHERE o.connector_id=e.connector_id AND o.channel_key=e.channel_key AND o.rowid<e.rowid AND o.state IN ('pending','sending'))
+        AND NOT EXISTS(SELECT 1 FROM gates k JOIN work_items w ON w.id=k.work_item_id JOIN work_items g ON g.id=w.goal_id
+          WHERE k.id=e.grant_ref AND g.estop_at IS NOT NULL)";
+
+fn halted(tx: &Transaction<'_>, id: ConnectorId) -> Result<bool> {
     let stopped: bool = tx.query_row(&format!("SELECT {}", estop::SPACE), [], |r| r.get(0))?;
-    if stopped || !one(tx, id)?.on {
+    Ok(stopped || !one(tx, id)?.on)
+}
+
+fn next(tx: &Transaction<'_>, id: ConnectorId) -> Result<NextPart> {
+    if halted(tx, id)? {
         return Ok(NextPart::None);
     }
     // Half an answer is not made whole by a part whose beginning may be missing.
@@ -593,8 +605,7 @@ fn next(tx: &Transaction<'_>, id: ConnectorId) -> Result<NextPart> {
            AND EXISTS(SELECT 1 FROM effect_receipts o WHERE {SAME} AND o.rowid<e.rowid AND o.state IN ('failed','unknown','withdrawn'))"),
         [id.to_string()],
     )?;
-    let first = "e.connector_id=?1 AND e.state='pending' AND NOT EXISTS(SELECT 1 FROM effect_receipts o
-        WHERE o.connector_id=e.connector_id AND o.channel_key=e.channel_key AND o.rowid<e.rowid AND o.state IN ('pending','sending'))";
+    let first = format!("e.connector_id=?1 AND {FIRST}");
     type Part = (String, String, String, Option<String>);
     let due: Option<Part> = tx
         .query_row(
@@ -618,16 +629,26 @@ fn next(tx: &Transaction<'_>, id: ConnectorId) -> Result<NextPart> {
             None => NextPart::None,
         });
     };
-    tx.execute(
-        &format!("UPDATE effect_receipts SET state='sending',attempts=attempts+1,updated_at={NOW} WHERE operation_id=?"),
-        [&operation],
-    )?;
     Ok(NextPart::Send {
         operation,
         thread,
         text,
         whole: whole.map(|all| serde_json::from_str(&all)).transpose()?,
     })
+}
+
+/// Whatever was taken back or stopped until here counts.
+fn claim(tx: &Transaction<'_>, operation: &str) -> Result<bool> {
+    let of = "SELECT connector_id FROM effect_receipts WHERE operation_id=?";
+    let of: String = tx.query_row(of, [operation], |r| r.get(0))?;
+    if halted(tx, of.parse().map_err(|_| StoreError::Reconcile)?)? {
+        return Ok(false);
+    }
+    let taken = tx.execute(
+        &format!("UPDATE effect_receipts AS e SET state='sending',attempts=attempts+1,updated_at={NOW} WHERE operation_id=? AND {FIRST}"),
+        [operation],
+    )?;
+    Ok(taken == 1)
 }
 
 fn told(tx: &Transaction<'_>, operation: &str, fact: &PartFact) -> Result<()> {
@@ -893,6 +914,11 @@ impl ChannelStore for StorePool {
 
     async fn next_part(&self, id: ConnectorId) -> StoreResult<NextPart> {
         self.queued(move |tx| next(tx, id)).await
+    }
+
+    async fn claim_part(&self, operation: &str) -> StoreResult<bool> {
+        let operation = operation.to_owned();
+        self.queued(move |tx| claim(tx, &operation)).await
     }
 
     async fn part_is(&self, operation: &str, fact: PartFact) -> StoreResult<()> {

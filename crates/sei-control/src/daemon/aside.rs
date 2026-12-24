@@ -2,6 +2,7 @@
 //! own. What is asked and answered is only in memory here and with the client. All that is
 //! stored is what the model used.
 use super::*;
+use crate::interaction::invalid;
 use crate::worker::{Ended, Runtime, TurnHost};
 use sei_store::{StopStore, TimelineStore};
 use sei_types::store::{BotView, DelegatedSession, DiaryQuery, SessionSummary, SliceReader, Usage};
@@ -15,10 +16,6 @@ const OF_MESSAGE: usize = 8 * 1024;
 const OF_RESULT: usize = 1500;
 /// What was asked and answered before in the same private talk.
 const EARLIER: usize = 32 * 1024;
-
-fn invalid(message: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, message)
-}
 
 fn fresh<T: std::str::FromStr>(prefix: &str) -> T {
     let id = format!("{prefix}{}", ulid::Ulid::generate()).parse();
@@ -159,7 +156,7 @@ pub(super) async fn alone(
             usage,
         );
         if let Err(e) = kept.await {
-            eprintln!("sei: what a question used was not recorded: {}", e.message);
+            crate::log!("sei: what a question used was not recorded: {}", e.message);
         }
     }
     if left {

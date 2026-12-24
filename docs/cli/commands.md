@@ -10,7 +10,7 @@ You rarely start the daemon yourself. The first local command that needs it star
 |---|---|
 | `sei daemon start` | Start the daemon, or keep an already running one, until you stop it |
 | `sei daemon stop` | Stop the daemon of the selected Space |
-| `sei daemon status` | Report whether the daemon runs, without starting it, and what is wrong with its storage, if anything is |
+| `sei daemon status` | Report whether the daemon runs, without starting it, and what is wrong with its storage, if anything is. [What it wrote down](../troubleshooting/index.md#what-the-service-wrote-down) is in `daemon.log` in the Space's directory |
 | `sei daemon db backup <path>` | Write a copy of the database as it is now to a new file. Work goes on meanwhile. Attachments and archived history are not in it: keep a copy of the Space's `blobs` directory with it, or use [`sei space export`](#moving-copying-and-recovering-a-space), which puts everything into one encrypted file |
 | `sei daemon protocols [--json]` | List the protocols that other applications can speak with this Space, such as `ag-ui@1.0`, and the ways to describe panels, such as `a2ui@1.0`, by version: whether each is available, which one is for applications that name none, and how many answers use it now |
 | `sei daemon protocols use <name>@<version>` | Make this version the one for applications that name none, from their next request on. If it does not start, nothing changes |
@@ -354,7 +354,7 @@ A rollback is refused while any session's turn is running in the same checkout, 
 
 A coding CLI gets work only after Sei saw it do all that it has to, the way it is now. Sei plays the model for that, so it costs nothing, and none of your files are used. It has to do what the model wants, stay where it works, ask first or take a no, go on with a conversation after it was closed, stop when it is told to, and admit a failure. A Bot must also have no tools but Sei's.
 
-- **Each way counts by itself.** What it does in a [sandbox](#sandboxes) says nothing about what it does without one, as a Bot, or on another machine.
+- **Each way counts by itself.** What it does in a [sandbox](#sandboxes) says nothing about what it does without one, as a Bot, or on another machine. Its own screen, `sei attach <session-id> --ui tui`, counts as without one.
 - **Claude Code, Codex, Pi and OpenCode** are tried by themselves before their first turn of that kind, so that turn starts later. One [from a plugin](#coding-agents-from-a-plugin) waits until you run `sei provider check`.
 - **Only as it was tried:** it is tried again after its program was replaced, also by the same version, and after a change to its settings, its login, how it is paid for, or Sei itself.
 - **If something is missing,** it gets no work that way, and you read what. Your Sessions stay as they were. Once that is repaired, run `sei provider check <name>`.
@@ -396,7 +396,7 @@ A plugin is a program that somebody else made for Sei. It comes as one file, and
 ```sh
 sei plugin inspect example-ci-1.0.0.sei-plugin                         # what is in it and what it asks for; runs nothing
 sei plugin install example-ci-1.0.0.sei-plugin --project <project-id>  # what it would get here, and what is different from before
-sei plugin install example-ci-1.0.0.sei-plugin --project <project-id> --approve <digest>
+sei plugin install example-ci-1.0.0.sei-plugin --project <project-id> --approve <digest> --publisher <key>
 sei plugin bind <plugin-id> ci.check                           # the project gets `ci.check` from this plugin
 ```
 
@@ -408,7 +408,7 @@ sei plugin bind <plugin-id> ci.check                           # the project get
 | `sei plugin call <capability> --project <project-id> [--input <json>]` | Ask for it yourself and print the answer |
 | `sei plugin calls --project <project-id> [--json]` | Show who asked which plugin for what, and how it ended. What was asked and answered is not kept there |
 | `sei plugin install <file> --project <project-id> --refuse <digest>` | Remember that you do not want this package |
-| `sei plugin remove <plugin-id>` | Take it out of the project. What it does right now ends before this command does |
+| `sei plugin remove <plugin-id>` | Take it out of the project. What it does right now ends before this command does, also a turn of a harness that comes from it. The same happens to the old version when you approve a package that replaces it |
 
 - **What it can reach:** each call starts its program anew in a [sandbox](#sandboxes) of its own, and the program is gone when the call ends. It sees its own files, and the files of the project only if you approved that, both read-only. It has no network, no login, none of your variables, and it cannot start other programs. It gets what other plugins offer only through Sei, and only if its package says so.
 - **Who can use it:** agents in Sessions of the project find what you chose in the same tool as [the tools they share](#tools-that-your-agents-share), as `plugin/<capability>`. An agent that may only read cannot reach a capability that changes something, not even through another plugin.
@@ -549,7 +549,7 @@ Most of what a Bot suggests waits for you as a draft. It starts at once only if 
 | `sei bot policy get <bot>`, `sei bot policy set <bot> --project <project-id> --allow-dispatch [--max-open <N>] [--days <N>]` | Show or set what a Bot may start without asking: single Tasks of one project, on the model it has now, while no more than `--max-open` of them are open, 1 at first, for 30 days unless you say otherwise. `--propose-first` ends it, and so does cancelling a Task that the Bot suggested after its work was done |
 | `sei bot pause <bot>`, `sei bot resume <bot>` | Stop a Bot and the Tasks that run for it. Each is listed as stopped or unconfirmed, and the command exits `1` if one is unconfirmed. Nothing starts for it until you resume it. Its Tasks stay, and `sei tasks run` goes on with one |
 
-A Task that ends as it should wakes no model: it shows on the board and in `sei feed`. When you change or cancel a Task or a Goal, each Bot that leads it, waits for it or works towards it is told once that something changed. If a harness replaced a Bot's conversation by a summary, its next message comes with what is still open: approvals, running Tasks, actions whose result is unknown, and your last messages.
+A Task of its own that ends as it should wakes no model: it shows on the board and in `sei feed`. Tasks that a Bot started for one Goal, or as parts of one Task, count as a batch: their Bot is woken once, when all of them have ended. When a run that a Bot started fails, that Bot is woken at once. When you change or cancel a Task or a Goal, each Bot that leads it, waits for it or works towards it is told once that something changed. If a harness replaced a Bot's conversation by a summary, its next message comes with what is still open: approvals, running Tasks, actions whose result is unknown, and your last messages.
 
 ### What a Bot keeps
 
@@ -606,7 +606,7 @@ sei bot send tides "When is high water in Lisbon?"
 | `sei tasks update <id> [--budget-usd <USD>] [--budget-tokens <N>]`, `sei tasks update <id> --no-budget` | Set what a Task, or all Tasks of a Goal together, may use, or take that limit away. Turns that already ran count. Once a budget is used up, no further turn starts, and `sei tasks run` and `sei run retry` exit `6`; a turn under way goes on, so a budget can be exceeded by one turn. A Task that is split up has no budget of its own |
 | `sei tasks update <id> --share-results on\|off` | Let other work in the project find what this Task found and delivered, what it handed in before included, or keep it back. For a Goal it holds for all of its Tasks: `off` hides theirs, and `on` lets each be as open as it is itself |
 | `sei tasks lead <task-id\|goal-id> <bot> [--seen <code>] [--json]` | Have [another Bot lead it](../guide/bots-and-sessions.md#hand-work-to-another-bot). Without `--seen` it only shows what would go over, with a code. With that code it is done, unless something changed since |
-| `sei tasks approve <task-id>` | Let a draft become an open Task. When it would take the last place that something it waits for needs, and nothing else could make room, it stays a draft and the command names what to approve first |
+| `sei tasks approve <task-id> [--seen <version>]` | Let a draft become an open Task. One that somebody outside can still add to, by writing on in the same channel, needs the version that you read: the start of what `sei feed list` shows for it. If more was added since, read it again. When it would take the last place that something it waits for needs, and nothing else could make room, it stays a draft and the command names what to approve first |
 | `sei tasks complete <task-id>` | Accept what a Task delivered. A successful run alone does not do this, unless the Task was created with `--no-review`. Its parts and what it depends on have to be completed first. Runs that waited for it go on by themselves |
 | `sei tasks deliver <task-id> [--to <branch>] [--json]` | Bring what a completed Task left to a branch, the one that the project's folder is on unless `--to` names another. Sei puts it together with what was delivered before, runs the Task's check again unless exactly this was checked already, and keeps the result on [a line of its own](../guide/feed-and-tasks.md#from-a-tasks-result-to-your-branch). Your branch, files and staged changes stay as they are. Exits `0` only when it was delivered |
 | `sei tasks cancel <task-id>` | Give a Task up with all of its open parts. Nothing new starts in them, and Sei stops the turns that run. Their history stays, and what waits in their Sessions is paused. A turn that has not ended after 30 seconds is listed as unconfirmed: its Task and what that is a part of stay open, and the command exits `1`. Run it again to go on. A Task that depends on one of them does not go on until you change the plan |
@@ -798,7 +798,7 @@ Sei connects to all of them from here, so your machine needs no public address.
 
 - **Who wrote it:** a message from anybody that `--allow` does not name counts as written by a stranger, in a shared thread too. The Task made of it says so to the agent, and runs only in a [sandbox](#sandboxes). At most 50 Tasks of one channel wait for you; the list tells how many more messages were left out.
 - **Answers of an agent:** the agent of such a Task can suggest an answer. You see all of it in a `gate`, and it goes out word for word once you approve it, to that thread only. What is written in a channel is never an approval.
-- **Long answers** go out in parts, one after the other. If the service asks Sei to slow down, the part waits and is sent then.
+- **Long answers** go out in parts, one after the other. If the service asks Sei to slow down, the part waits and is sent then. While the Goal of the Task is stopped, nothing goes out.
 - **A lost answer:** Sei sends no part twice. If nobody knows whether one arrived, the rest is kept back and a card tells you.
 - **A stop:** during an [emergency stop](#emergency-stop) messages are still taken in, and nothing goes out.
 
@@ -837,7 +837,7 @@ Sei takes events over plain HTTP at that address and offers nothing else there. 
 - **With your own tunnel or web server** in front of it: `https://<your-address>/hook/con_…`.
 
 - **What counts:** Sei checks the signature before it reads anything. It refuses an event with a wrong one, a Standard Webhooks event that is more than five minutes old, and one over 1 MiB. An event that comes again within seven days does nothing, also when two webhooks tell of the same one.
-- **When it runs:** 15 seconds after the last event, and 90 seconds after the first at the latest. All events until then make one run, and the agent is told about the last five of them. What happens during a run waits for its end and then makes one more. Every other rule of [a schedule](#scripting-mcp--acp) holds.
+- **When it runs:** 15 seconds after the last event, and 90 seconds after the first at the latest. All events until then make one run, and the agent is told about the last five of them. What happens during a run, or while you talk to the Task's Session, waits for the end of that and then makes one more. Every other rule of [a schedule](#scripting-mcp--acp) holds.
 - **Whose doing starts a run:** only that of the people `--allow` names, by their GitHub login. For a `webhook` the only name is `service`. Everything else that fits becomes a suggested Task, which runs only in a sandbox once you approve it: events of other people, code from a fork, and titles or comments that somebody without write access wrote. A comment in the conversation of a pull request does not say whose code it is about, so it is always only suggested; review comments do say so. Bots that `--allow` does not name are left out.
 - **Answers:** the agent can suggest one comment for the pull request or issue if all events of the run are about the same one. It goes out once you approve it. Neither that comment nor a push that Sei made for the Task runs the Task again. A push that an agent makes with your own Git login looks like yours, so give such a Task a budget.
 

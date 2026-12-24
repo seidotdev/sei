@@ -371,8 +371,10 @@ service = "codebuild"
         command.output().unwrap()
     }
 
-    fn approve(&self, (file, digest): &(String, String)) -> String {
-        let done = self.install(file, &["--approve", digest]);
+    fn approve(&self, (file, _): &(String, String)) -> String {
+        let approval = approval(file);
+        let approval: Vec<_> = approval.iter().map(String::as_str).collect();
+        let done = self.install(file, &approval);
         assert!(done.status.success(), "{}", text(&done.stderr));
         let list = ["plugin", "list", "--project", &self.s.project, "--json"];
         let plugin = self.s.json(&list)["plugins"][0]["id"].take();
@@ -862,7 +864,9 @@ fn a_plugin_goes_on_with_what_it_kept_and_after_a_removal_only_if_the_user_wants
     assert_eq!(count("ci.build")["was"], 2);
     r.s.done(&["plugin", "remove", &one]);
     let three = pack("3");
-    let done = r.install(&three.0, &["--approve", &three.1]);
+    let approval = approval(&three.0);
+    let approval: Vec<_> = approval.iter().map(String::as_str).collect();
+    let done = r.install(&three.0, &approval);
     let hint = format!("--from {one}");
     assert!(text(&done.stdout).contains(&hint), "{}", text(&done.stdout));
     let two = r.approve(&three);

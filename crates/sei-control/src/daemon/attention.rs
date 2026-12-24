@@ -77,7 +77,7 @@ pub(super) async fn guess(shared: &Arc<Shared>) -> Result<(), SeiError> {
         shared.update(|life| life.turns += 1);
         shared.turns.lock().unwrap().spawn(async move {
             if let Err(why) = guessed(&own, &choice, of).await {
-                eprintln!("sei: no guess was made: {why}");
+                crate::log!("sei: no guess was made: {why}");
             }
             own.update(|life| life.turns -= 1);
         });

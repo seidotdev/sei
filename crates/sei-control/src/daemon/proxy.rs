@@ -1101,7 +1101,7 @@ async fn ask_model(
                     Some(reached),
                 );
                 if let Err(e) = told.await {
-                    eprintln!("sei: a limit was not kept: {}", e.message);
+                    crate::log!("sei: a limit was not kept: {}", e.message);
                 }
                 left = Some(answer);
             }
@@ -1114,7 +1114,7 @@ async fn ask_model(
                     let told =
                         (shared.store).account_used(held.session, &credential.name, model, None);
                     if let Err(e) = told.await {
-                        eprintln!("sei: who pays was not kept: {}", e.message);
+                        crate::log!("sei: who pays was not kept: {}", e.message);
                     }
                 }
                 return Ok(answer);

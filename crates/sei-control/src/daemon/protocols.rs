@@ -278,7 +278,7 @@ impl Protocols {
             if !saved.off.contains_key(&one.name())
                 && let Err(why) = self.mount(one).await
             {
-                eprintln!("sei: {} is not available: {why}", one.name());
+                crate::log!("sei: {} is not available: {why}", one.name());
             }
         }
         Ok(())

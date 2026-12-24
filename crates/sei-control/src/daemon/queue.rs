@@ -17,7 +17,7 @@ pub(super) fn pump(shared: &Arc<Shared>, session: AgentId) {
     let shared = shared.clone();
     turns.spawn(async move {
         if let Err(e) = advance(&shared, session).await {
-            eprintln!("sei: the queue of {session} did not go on: {}", e.message);
+            crate::log!("sei: the queue of {session} did not go on: {}", e.message);
         }
         shared.queues.send_replace(());
         shared.update(|life| life.turns -= 1);
@@ -41,7 +41,7 @@ pub(super) async fn pump_all(shared: &Arc<Shared>) {
     ] {
         match sessions {
             Ok(sessions) => sessions.into_iter().for_each(|s| pump(shared, s)),
-            Err(e) => eprintln!("sei: waiting inputs were not read: {}", e.message),
+            Err(e) => crate::log!("sei: waiting inputs were not read: {}", e.message),
         }
     }
 }

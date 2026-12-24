@@ -9,10 +9,11 @@ use super::{
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{DeviceId, DraftId, PanelId},
+    sanitize::canonical_content_sha256,
     store::{DraftConflict, DraftEdit, DraftSeen, DraftView, StoreResult},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, StoreError>;
 
@@ -265,8 +266,21 @@ pub(super) fn edit(
             is: Draft::default(),
             seen: Vec::new(),
         });
-        if row.seen.contains(&edit.key) {
-            said.push(Ok(shown(&row, base)?));
+        let by = (edit.device).map_or("host".to_owned(), |device| device.to_string());
+        let by = format!("{by}/{}", edit.key);
+        let what: Vec<_> = (edit.changes.iter())
+            .map(|one| (&one.path, &one.was, &one.value))
+            .collect();
+        let what = canonical_content_sha256(&json!([what, edit.settles]))?;
+        let before = (row.seen.iter()).find_map(|seen| {
+            let (of, what) = seen.rsplit_once(' ')?;
+            (of == by).then_some(what)
+        });
+        if let Some(before) = before {
+            said.push(match before == what {
+                true => Ok(shown(&row, base)?),
+                false => Err(StoreError::KeyConflict.into()),
+            });
             now = Some(row);
             continue;
         }
@@ -285,7 +299,7 @@ pub(super) fn edit(
             Ok(()) => {
                 row.is = is;
                 row.revision += 1;
-                row.seen.push(edit.key.clone());
+                row.seen.push(format!("{by} {what}"));
                 let over = row.seen.len().saturating_sub(SEEN);
                 row.seen.drain(..over);
                 Ok(shown(&row, base)?)

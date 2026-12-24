@@ -1,6 +1,7 @@
 //! Reading what a Session said and did. The model's tools, the RPC methods and the CLI all come
 //! through here, so each gets the same and no more than that.
 use crate::daemon::error;
+use crate::interaction::invalid;
 use sei_link::blob::Sending;
 use sei_store::{BlobStore, TimelineStore, sqlite::StorePool};
 use sei_types::{
@@ -19,10 +20,6 @@ const MOST_LINES: u64 = 400;
 /// Longest part of a found line that is shown.
 const MOST_OF_LINE: usize = 400;
 
-fn invalid(message: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, message)
-}
-
 /// A day, in the one form that also compares as text.
 pub fn day(params: &Value, key: &str) -> Result<Option<jiff::civil::Date>, SeiError> {
     match &params[key] {
@@ -34,7 +31,7 @@ pub fn day(params: &Value, key: &str) -> Result<Option<jiff::civil::Date>, SeiEr
                 (day.to_string() == text).then_some(day)
             })
             .map(Some)
-            .ok_or_else(|| invalid(&format!("{key} is not a date like 2026-01-31"))),
+            .ok_or_else(|| invalid(format!("{key} is not a date like 2026-01-31"))),
     }
 }
 
@@ -43,14 +40,14 @@ fn number(params: &Value, key: &str) -> Result<Option<i64>, SeiError> {
         Value::Null => Ok(None),
         given => (given.as_i64().filter(|n| *n >= 0))
             .map(Some)
-            .ok_or_else(|| invalid(&format!("{key} must be a whole number, 0 or more"))),
+            .ok_or_else(|| invalid(format!("{key} must be a whole number, 0 or more"))),
     }
 }
 
 fn text<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, SeiError> {
     match &params[key] {
         Value::Null => Ok(None),
-        given => (given.as_str().map(Some)).ok_or_else(|| invalid(&format!("{key} must be text"))),
+        given => (given.as_str().map(Some)).ok_or_else(|| invalid(format!("{key} must be text"))),
     }
 }
 
@@ -252,7 +249,7 @@ pub(crate) async fn event_body(
         return Err(invalid("offset is behind the end"));
     }
     Sending::new(whole.from, whole.byte_length, whole.sha256, offset)
-        .map_err(|e| invalid(&e.to_string()))
+        .map_err(|e| invalid(e.to_string()))
 }
 
 /// The event that `params` name, as long as it is there and may be read.

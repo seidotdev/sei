@@ -1,6 +1,7 @@
 //! A vendor CLI's own session files: a Session written as one, and one taken over as a Session.
 //! Both are copies. Sei never changes a file or database the vendor already has.
 use super::*;
+use crate::interaction::invalid;
 use sei_store::NativeStore;
 use sei_types::{
     store::{Conversation, SessionImport},
@@ -9,22 +10,18 @@ use sei_types::{
 use sei_worker::native::{self, Format, Target};
 use std::path::PathBuf;
 
-fn invalid(message: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, message)
-}
-
 fn conflict(message: impl AsRef<str>) -> SeiError {
     error(ErrorCode::Conflict, message.as_ref())
 }
 
 fn format(params: &Value, key: &str) -> Result<Format, SeiError> {
     (params[key].as_str().and_then(Format::named))
-        .ok_or_else(|| invalid(&format!("{key} must be claude, codex or pi")))
+        .ok_or_else(|| invalid(format!("{key} must be claude, codex or pi")))
 }
 
 fn absolute(params: &Value, key: &str) -> Result<Option<PathBuf>, SeiError> {
     match params[key].as_str().map(PathBuf::from) {
-        Some(path) if !path.is_absolute() => Err(invalid(&format!("{key} must be absolute"))),
+        Some(path) if !path.is_absolute() => Err(invalid(format!("{key} must be absolute"))),
         path => Ok(path),
     }
 }
@@ -166,7 +163,7 @@ pub(super) async fn import(
     let read = tokio::task::spawn_blocking(move || native::read(from, &file, &redactor))
         .await
         .map_err(internal)?
-        .map_err(|why| invalid(&format!("{}: {why}", path.display())))?;
+        .map_err(|why| invalid(format!("{}: {why}", path.display())))?;
     let title = (read.title.filter(|t| !t.trim().is_empty()))
         .or_else(|| first_words(&read.events))
         .unwrap_or_else(|| format!("Imported from {}", from.name()));

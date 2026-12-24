@@ -58,12 +58,7 @@ fn watch(tx: &Transaction<'_>, key: &str, item: &str, tasks: &[WorkItemId]) -> R
             "a batch is of parts of the Task, or of Tasks of the Goal",
         ));
     }
-    let batch = format!("bat_{}", ulid::Ulid::generate());
-    tx.execute(
-        &format!("INSERT INTO coordination_duties(id,work_item_id,batch_id,lead_agent_id,status,members_json,created_at,updated_at)
-         VALUES(?,?,?,?,'watching_batch',?,{NOW},{NOW})"),
-        (format!("dty_{}", ulid::Ulid::generate()), item, &batch, lead, members),
-    )?;
+    let batch = batch_of(tx, item, &lead, &members)?;
     session::receipt(tx, &caller, key, METHOD, &digest, &batch)?;
     Ok(batch)
 }
@@ -84,6 +79,47 @@ pub(super) fn expects(tx: &Transaction<'_>, batch: &str, task: &str) -> Result<(
     }
 }
 
+/// The batch of a run that a lead has started. All that it has under way for the same Task or Goal
+/// is one batch. A Task that is part of nothing, or of what another Bot leads, is waited for by
+/// nobody: its run is a batch of its own, of which its lead only hears when it fails.
+pub(super) fn sent_out(tx: &Transaction<'_>, task: &str, run: &str) -> Result<String> {
+    let whole: Option<(String, String)> = tx
+        .query_row(
+            "SELECT g.id,g.owner_agent_id FROM work_items w JOIN work_items g ON g.id=coalesce(w.parent_id,w.goal_id)
+             WHERE w.id=? AND g.lifecycle='open' AND g.execution_mode<>'wake_bot' AND g.owner_agent_id=w.owner_agent_id",
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((whole, lead)) = whole else {
+        return Ok(run.to_owned());
+    };
+    let under_way = tx
+        .query_row(
+            &format!("UPDATE coordination_duties SET updated_at={NOW},members_json=iif(
+               EXISTS(SELECT 1 FROM json_each(members_json) WHERE value=?2),members_json,json_insert(members_json,'$[#]',?2))
+             WHERE id=(SELECT id FROM coordination_duties WHERE work_item_id=?1 AND lead_agent_id=?3 AND duty_kind='batch_fanin'
+               AND status='watching_batch' ORDER BY created_at DESC,id DESC LIMIT 1) RETURNING batch_id"),
+            (&whole, task, &lead),
+            |r| r.get(0),
+        )
+        .optional()?;
+    match under_way {
+        Some(batch) => Ok(batch),
+        None => batch_of(tx, &whole, &lead, &json!([task]).to_string()),
+    }
+}
+
+fn batch_of(tx: &Transaction<'_>, item: &str, lead: &str, members: &str) -> Result<String> {
+    let batch = format!("bat_{}", ulid::Ulid::generate());
+    tx.execute(
+        &format!("INSERT INTO coordination_duties(id,work_item_id,batch_id,lead_agent_id,status,members_json,created_at,updated_at)
+         VALUES(?,?,?,?,'watching_batch',?,{NOW},{NOW})"),
+        (format!("dty_{}", ulid::Ulid::generate()), item, &batch, lead, members),
+    )?;
+    Ok(batch)
+}
+
 /// Wake the lead, whose time starts now unless its clock stands still.
 pub(super) fn wake(tx: &Transaction<'_>, duty: &str, why: &str) -> Result<()> {
     tx.execute(
@@ -94,7 +130,7 @@ pub(super) fn wake(tx: &Transaction<'_>, duty: &str, why: &str) -> Result<()> {
     Ok(())
 }
 
-/// A run ended. Only one of a batch concerns anybody but the Task itself.
+/// A run ended. Only one that was sent out in a batch concerns anybody but the Task itself.
 pub(super) fn ended(tx: &Transaction<'_>, run: &str, outcome: &str) -> Result<()> {
     let of: Option<(String, String)> = tx
         .query_row(
@@ -110,14 +146,14 @@ pub(super) fn ended(tx: &Transaction<'_>, run: &str, outcome: &str) -> Result<()
         let id = format!("dty_{}", ulid::Ulid::generate());
         let new = tx.execute(
             &format!("INSERT OR IGNORE INTO coordination_duties(id,work_item_id,batch_id,duty_kind,trigger_item_id,trigger_key,lead_agent_id,status,created_at,updated_at)
-             SELECT ?1,d.work_item_id,d.batch_id,'exception',?2,r.id||'/'||r.attempt_no,w.owner_agent_id,'watching_batch',{NOW},{NOW}
-             FROM runs r JOIN coordination_duties d ON d.batch_id=r.dispatch_batch_id AND d.duty_kind='batch_fanin'
-             JOIN work_items w ON w.id=d.work_item_id AND w.lifecycle IN ('open','parked') AND w.owner_agent_id IS NOT NULL
+             SELECT ?1,w.id,r.dispatch_batch_id,'exception',?2,r.id||'/'||r.attempt_no,w.owner_agent_id,'watching_batch',{NOW},{NOW}
+             FROM runs r LEFT JOIN coordination_duties d ON d.batch_id=r.dispatch_batch_id AND d.duty_kind='batch_fanin'
+             JOIN work_items w ON w.id=coalesce(d.work_item_id,r.task_id) AND w.lifecycle IN ('open','parked') AND w.owner_agent_id IS NOT NULL
              WHERE r.id=?3"),
             (&id, &task, run),
         )?;
         if new > 0 {
-            wake(tx, &id, "a run of the batch failed")?;
+            wake(tx, &id, &format!("a run of the Task {task} failed"))?;
         }
     }
     settle(tx, "d.batch_id=?1", &batch)
@@ -254,7 +290,7 @@ fn tell(tx: &Transaction<'_>, lead: &str, item: &str) -> Result<Vec<DutyWake>> {
     type Row = (String, String, String, String, Option<String>);
     let rows: Vec<Row> = tx
         .prepare(&format!(
-            "UPDATE coordination_duties SET admitted_ref=?2,read_at=NULL,deliveries=deliveries+1,next_delivery_at={AFTER} WHERE id IN (
+            "UPDATE coordination_duties SET admitted_ref=?2,read_at=NULL,go_at=NULL,deliveries=deliveries+1,next_delivery_at={AFTER} WHERE id IN (
                SELECT d.id FROM coordination_duties d WHERE d.lead_agent_id=?1 AND d.status='awaiting_fulfillment' AND d.admitted_ref IS NULL
                  AND NOT {IN_VAIN} AND d.next_delivery_at<={NOW} AND NOT {HELD} ORDER BY d.next_delivery_at LIMIT 16)
              RETURNING id,lead_agent_id,work_item_id,batch_id,trigger_key"
@@ -327,6 +363,15 @@ pub(super) fn turn_ended(
            SELECT d.id FROM coordination_duties d WHERE {OF_TURN} AND (d.go_at IS NULL OR NOT ?3))"
         ),
         (&of.0, &of.1, outcome == Outcome::Succeeded),
+    )?;
+    // The check was given up while this turn looked.
+    tx.execute(
+        &format!(
+            "UPDATE coordination_duties SET status='cancelled',updated_at={NOW} WHERE lead_agent_id=? AND duty_kind='patrol'
+             AND status='awaiting_fulfillment' AND admitted_ref IS NULL
+             AND work_item_id IN (SELECT id FROM work_items WHERE lifecycle='archived')"
+        ),
+        [&of.0],
     )?;
     Ok(())
 }

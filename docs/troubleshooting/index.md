@@ -16,6 +16,10 @@ sei doctor --bundle
 
 This writes one JSON file. It has versions, numbers and states, such as how many runs failed. It has no prompts, code, names, paths or keys, and Sei sends it nowhere. Read it, then attach it.
 
+### What the Service Wrote Down
+
+The service runs in the background, so what it has to say goes to `daemon.log` in the Space's directory, usually `~/.sei/daemon.log`: for example, that no backup was made, or that the relay is out of reach. Each line starts with the time in UTC. Only you can read the file, and no agent or plugin in a sandbox gets it. Secrets that Sei knows are cut out of it. It can name your Bots, files and addresses, so read it before you give it to anybody. Once it is larger than 4 MiB, Sei goes on in a new file and keeps the last one as `daemon.log.1`.
+
 ---
 
 ## My Phone or Remote App Cannot Connect
@@ -35,8 +39,6 @@ Sei diagnoses connection issues step by step:
 - **For a schedule:** run `sei tasks board`. It shows the next time of a Task, and what holds it up.
 - **For either:** `sei feed list` shows what waits for your approval, and `sei estop --status` whether you stopped everything.
 
-When sharing a link to a specific execution with a teammate, Sei uses opaque execution links (`/open/executions/<id>`) that open directly in their app if they have access to that Space.
-
 ---
 
 ## Why Is My Task Still Running After the Agent Replied?
@@ -47,9 +49,9 @@ The agent's turn ended, but it still has background shells, terminals, sub-agent
 
 Switching accounts or models mid-session throws away the prompt cache, which can cost more than a short wait. When a quota resets soon, Sei pauses the Session until the reset. Run `sei usage` to see the reset times.
 
-## One Agent Is Quarantined After a Restart
+## A Session Does Not Go On After a Restart
 
-If one agent's saved state is damaged or incompatible, Sei sets that agent aside and starts everything else normally. A damaged agent never blocks the daemon. Upgrades on large installations run in the background with visible progress while you keep working.
+If the service ended while a turn ran and nobody can say how that turn ended, Sei does not guess. The Session's waiting messages stay where they are until you had a look: `sei feed list` shows it, and `sei logs <session>` what was stored. All other Sessions go on.
 
 ---
 

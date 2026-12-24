@@ -90,19 +90,30 @@ impl Engines {
                     "env": { "TINY_KEY": "{key}" }, "models": ["messages"] } } });
             fs::write(place.join("plugin.json"), manifest.to_string()).unwrap();
         }
-        let made = e._author.sei(&["plugin", "pack", "tiny", "--out", "t"]);
-        assert!(made.status.success(), "{}", text(&made.stderr));
-        let made = text(&made.stdout);
-        let digest = made.trim().rsplit_once("digest ").unwrap().1;
-        let file = e._author.0.path().join("t").display().to_string();
+        let (file, digest) = e.pack("1");
         let install = ["plugin", "install", &file, "--project", &e.project];
-        e.done(&[&install[..], &["--approve", digest]].concat());
+        e.done(&[&install[..], &["--approve", &digest]].concat());
         let list = e.done(&["plugin", "list", "--project", &e.project, "--json"]);
         let list: Value = serde_json::from_str(&list).unwrap();
         let id = list["plugins"][0]["id"].as_str().unwrap();
         e.done(&["plugin", "bind", id, NAME]);
         e.at = super::sandbox(e.dir.path(), &e.project);
         e
+    }
+
+    /// Its package in this version: the file and the digest.
+    fn pack(&self, version: &str) -> (String, String) {
+        let at = self._author.0.path();
+        let manifest = at.join("tiny/plugin.json");
+        let mut said: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        said["version"] = json!(version);
+        fs::write(manifest, said.to_string()).unwrap();
+        let out = format!("t{version}");
+        let made = (self._author).sei(&["plugin", "pack", "tiny", "--out", &out]);
+        assert!(made.status.success(), "{}", text(&made.stderr));
+        let digest = text(&made.stdout);
+        let digest = digest.trim().rsplit_once("digest ").unwrap().1.to_owned();
+        (at.join(out).display().to_string(), digest)
     }
 
     /// Install the program anew, for the user.
@@ -231,6 +242,40 @@ fn a_harness_of_a_plugin_gets_work_once_it_was_seen_to_do_all_that_it_must() {
     assert!(said.contains("the way it is now"), "{said}");
     e.done(&e.check());
     e.done(&next);
+
+    // What works right now ends with its plugin, and with it what it had started.
+    let beat = e.at.1.join("beat");
+    let busy = e.work("run: while :; do date +%s%N > beat; sleep 0.1; done");
+    let ends = |with: &[&str]| {
+        let _ = fs::remove_file(&beat);
+        let mut busy = (command(e.dir.path(), "hang", &busy).env("MODEL_KEY", "synth-model-key"))
+            .env("SEI_TEST_LOOPBACK", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for("its work", || beat.exists());
+        e.done(with);
+        let last = fs::read_to_string(&beat).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(fs::read_to_string(&beat).unwrap(), last);
+        assert!(!busy.wait().unwrap().success());
+    };
+    let id = || {
+        let list = e.done(&["plugin", "list", "--project", &e.project, "--json"]);
+        let list: Value = serde_json::from_str(&list).unwrap();
+        list["plugins"][0]["id"].as_str().unwrap().to_owned()
+    };
+    // Nobody signed either, so the next one of that name may be from anybody.
+    let (file, digest) = e.pack("2");
+    let install = ["plugin", "install", &file, "--project", &e.project];
+    let old = id();
+    ends(&[&install[..], &["--approve", &digest]].concat());
+    assert_ne!(id(), old);
+    e.done(&["plugin", "bind", &id(), NAME, "--instead"]);
+    e.done(&e.check());
+    ends(&["plugin", "remove", &id()]);
+    e.refused(&next);
 }
 
 #[test]

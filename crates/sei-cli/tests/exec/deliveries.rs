@@ -22,7 +22,7 @@ fn sh(dir: &Path, script: &str) -> String {
 pub struct Works {
     pub home: PathBuf,
     pub project: String,
-    check: String,
+    pub check: String,
 }
 
 impl Works {

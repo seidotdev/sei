@@ -16,6 +16,8 @@ pub mod host;
 mod interaction;
 mod links;
 pub(crate) mod live;
+pub mod log;
+pub(crate) use log::log;
 pub mod plugin;
 pub mod project;
 mod provider;

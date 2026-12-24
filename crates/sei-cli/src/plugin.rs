@@ -36,6 +36,9 @@ pub enum Plugin {
         /// Install exactly the package with this digest.
         #[arg(long, value_name = "DIGEST", conflicts_with = "refuse")]
         approve: Option<String>,
+        /// The key that it is signed with. Whoever made it counts, not only what is in it.
+        #[arg(long, value_name = "KEY", requires = "approve")]
+        publisher: Option<String>,
         /// Remember that you do not want the package with this digest.
         #[arg(long, value_name = "DIGEST")]
         refuse: Option<String>,
@@ -340,6 +343,7 @@ pub async fn run(home: PathBuf, action: Plugin) -> Result<(), (u8, String)> {
             package,
             project,
             approve,
+            publisher,
             refuse,
             update,
             json,
@@ -367,6 +371,7 @@ pub async fn run(home: PathBuf, action: Plugin) -> Result<(), (u8, String)> {
             let mut params = params;
             params["approve"] = json!(approve.is_some());
             params["digest"] = json!(approve.or(refuse));
+            params["publisher"] = json!(publisher);
             let done = ask("plugin.decide", params).await?;
             match (json, done["refused"].as_str()) {
                 (true, _) => println!("{done}"),
@@ -850,5 +855,11 @@ fn compare(found: &Value) {
         println!("    {}", line(one.as_str().unwrap_or_default()));
     }
     lines("-", &found["drops"]);
-    println!("approve it with `--approve {}`", text(plugin, "digest"));
+    let key = plugin["publisher"].as_str();
+    let key = key.map(|key| format!(" --publisher {key}"));
+    println!(
+        "approve it with `--approve {}{}`",
+        text(plugin, "digest"),
+        key.unwrap_or_default()
+    );
 }

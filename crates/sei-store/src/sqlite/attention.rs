@@ -343,6 +343,12 @@ impl AttentionStore for StorePool {
         .await
     }
 
+    async fn not_begun(&self, task: WorkItemId, why: &str) -> StoreResult<()> {
+        let why = why.to_owned();
+        self.queued(move |tx| schedule::failed(tx, &task.to_string(), &why))
+            .await
+    }
+
     async fn to_guess(&self) -> StoreResult<Vec<Guessable>> {
         let pool = self.clone();
         (blocking::unblock(move || pool.read(to_guess)).await).map_err(Into::into)

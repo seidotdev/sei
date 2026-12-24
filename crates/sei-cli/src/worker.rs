@@ -250,9 +250,15 @@ async fn invite(home: &Path, name: Option<String>, relay: bool) -> Result<Value,
 /// Where everything goes that this puts on the machine.
 const THERE: &str = "$HOME/.sei-worker";
 
-/// Run a command there. Nothing of this machine is lent to it: no keys, no ports.
+/// Run a command there. Nothing of this machine is lent to it: no keys, no ports,
+/// no variables.
 fn ssh(target: &str, command: &str, input: Stdio) -> Result<Vec<u8>, LinkError> {
+    let agent = ["SSH_AUTH_SOCK", "KRB5CCNAME"];
+    let agent = agent.map(|name| std::env::var_os(name).map(|value| (name, value)));
     let out = Command::new("ssh")
+        .env_clear()
+        .envs(sei_worker::process::base_env())
+        .envs(agent.into_iter().flatten())
         .args(["-o", "BatchMode=yes", "-o", "ForwardAgent=no"])
         .args(["-o", "ClearAllForwardings=yes", "-o", "ForwardX11=no"])
         .args(["-o", "PermitLocalCommand=no", target, command])

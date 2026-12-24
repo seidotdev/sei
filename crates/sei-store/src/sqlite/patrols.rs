@@ -220,13 +220,14 @@ pub(super) fn of_turn(
     }
 }
 
+fn plain(text: &str) -> String {
+    let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+    words.join(" ")
+}
+
 /// Only what names the same thing, in the same version, with the same to be done, is one piece of
 /// work. Anything less may be another one, however alike they sound.
 fn fingerprint(check: &Check, subject: &Subject) -> Result<Option<String>> {
-    let plain = |text: &str| {
-        let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
-        words.join(" ")
-    };
     let all = [&subject.object, &subject.version, &subject.action].map(|text| plain(text));
     match all.iter().any(String::is_empty) {
         true => Ok(None),
@@ -276,10 +277,11 @@ pub(super) fn suggest(
             // A Bot's own turn has only what its user and Sei told it.
             let origin = turn.map_or("unknown", |_| "owner");
             tx.execute(
-                &format!("INSERT INTO work_items(id,kind,origin_role,owner_agent_id,goal_id,project_id,title,objective_md,done_when_md,plan_status,proposed_in,work_fingerprint,created_at,updated_at)
-                 VALUES(?,'task',?,?,?,?,?,?,?,'draft',?,?,{NOW},{NOW})"),
+                &format!("INSERT INTO work_items(id,kind,origin_role,owner_agent_id,goal_id,project_id,title,objective_md,done_when_md,plan_status,proposed_in,work_fingerprint,work_refs_json,created_at,updated_at)
+                 VALUES(?,'task',?,?,?,?,?,?,?,'draft',?,?,?,{NOW},{NOW})"),
                 (id.to_string(), origin, &check.lead, &check.goal, &check.project, &found.title,
-                 &found.objective, &found.done_when, turn, same),
+                 &found.objective, &found.done_when, turn, same,
+                 found.subject.as_ref().map(|subject| json!({ "subject": subject }).to_string())),
             )?;
             super::results::begin(tx, &id.to_string())?;
             Suggested::New(id.to_string())
@@ -292,6 +294,41 @@ pub(super) fn suggest(
         (id, duty),
     )?;
     Ok(suggested)
+}
+
+/// The last one of the Goal that the user said no to, if it was to do the same to the same thing as
+/// the suggestion `id`, in another version.
+pub(super) fn refused_before(db: &Connection, id: &str) -> Result<Option<serde_json::Value>> {
+    let Some((goal, own)) = db
+        .prepare_cached(
+            "SELECT goal_id,work_refs_json->'$.subject' FROM work_items
+             WHERE id=? AND goal_id IS NOT NULL AND work_refs_json->'$.subject' IS NOT NULL",
+        )?
+        .query_row([id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let own: Subject = serde_json::from_str(&own)?;
+    let mut query = db.prepare_cached(
+        "SELECT title,updated_at,work_refs_json->'$.subject' FROM work_items
+         WHERE goal_id=? AND id<>? AND plan_status='rejected' AND work_refs_json->'$.subject' IS NOT NULL ORDER BY rowid DESC",
+    )?;
+    let all = query.query_map((goal, id), |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))
+    })?;
+    let same = |a: &str, b: &str| plain(a) == plain(b);
+    for before in all {
+        let (title, at, subject): (String, String, String) = before?;
+        let before: Subject = serde_json::from_str(&subject)?;
+        if same(&before.object, &own.object) && same(&before.action, &own.action) {
+            return Ok(Some(json!({ "title": title, "at": at,
+                "version": before.version, "now": own.version })));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the user lets what this check suggests start without being asked, as it is now.
@@ -312,10 +349,16 @@ fn allowed(db: &Connection, check: &Check) -> Result<Option<String>> {
         .optional()?)
 }
 
-/// Approve the new suggestion `id` if that was allowed before it was made. An older one, or one
-/// that the user said no to, is never asked about here.
+/// Approve the new suggestion `id` if that was allowed before it was made. An older one is never
+/// asked about here. One that does not say exactly what it is about may be what the user said no
+/// to, and so may another version of that.
 pub(super) fn approve_new(tx: &Transaction<'_>, check: &str, id: &str) -> Result<bool> {
-    if allowed(tx, &of(tx, check)?)?.is_none() {
+    let named: bool = tx.query_row(
+        "SELECT work_fingerprint IS NOT NULL FROM work_items WHERE id=?",
+        [id],
+        |r| r.get(0),
+    )?;
+    if !named || allowed(tx, &of(tx, check)?)?.is_none() || refused_before(tx, id)?.is_some() {
         return Ok(false);
     }
     match graph::approve(tx, id) {

@@ -208,8 +208,13 @@ pub(super) fn begins(tx: &Transaction<'_>, channel: &str, new: &ChannelEvent) ->
 }
 
 /// Wake what waited for this, keep it for what does not wait now, and begin what is new. Says how
-/// many have something to do now.
-pub(super) fn happened(tx: &Transaction<'_>, channel: &str, new: &ChannelEvent) -> Result<usize> {
+/// many have something to do now, and whether something was left out because a rule has too much
+/// under way.
+pub(super) fn happened(
+    tx: &Transaction<'_>,
+    channel: &str,
+    new: &ChannelEvent,
+) -> Result<(usize, bool)> {
     let event = Event {
         kind: new.kind.clone(),
         thread: new.thread.clone(),
@@ -218,7 +223,7 @@ pub(super) fn happened(tx: &Transaction<'_>, channel: &str, new: &ChannelEvent) 
         body: new.body.clone(),
     };
     let what = (new.kind.as_str(), &new.body);
-    let mut woken = 0;
+    let (mut woken, mut full) = (0, false);
     for one in rules(tx, "r.connector_id", channel)? {
         let live: Vec<(String, String, Option<String>, String)> = tx
             .prepare_cached(&format!(
@@ -256,6 +261,7 @@ pub(super) fn happened(tx: &Transaction<'_>, channel: &str, new: &ChannelEvent) 
         if one.broken.is_none() && schedule::wanted(&one.rule.kinds, &one.rule.says, what) {
             let about = about(tx, &one, new)?;
             if live.len() as i64 >= AT_ONCE {
+                full = true;
                 continue;
             }
             woken += tx.execute(
@@ -273,7 +279,7 @@ pub(super) fn happened(tx: &Transaction<'_>, channel: &str, new: &ChannelEvent) 
             )?;
         }
     }
-    Ok(woken)
+    Ok((woken, full))
 }
 
 /// What there is one piece of work for.

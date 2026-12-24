@@ -1,6 +1,7 @@
 //! The machines that run Sessions for this Space. Each connects by itself, as a device that can
 //! do nothing else. What it is asked for, and how files get there, is in [`crate::remote`].
 use super::*;
+use crate::interaction::invalid;
 use crate::remote::{Ask, Copy, Held as There, Remote, Wins, ask_over, parsed};
 use sei_link::streams::{self, Stream};
 use sei_store::{HostStore, WorkspaceStore};
@@ -15,10 +16,6 @@ const TIDY: Duration = Duration::from_secs(600);
 /// How often it is asked for the room it has.
 const ROOM: Duration = Duration::from_secs(60);
 
-fn invalid(message: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, message)
-}
-
 /// Work with the machine that connected as `device` until it leaves.
 pub(super) async fn serve(shared: Arc<Shared>, framed: UnixStream, device: DeviceId) {
     let (opener, mut asked) = streams::over(framed, true);
@@ -29,7 +26,7 @@ pub(super) async fn serve(shared: Arc<Shared>, framed: UnixStream, device: Devic
         }
     });
     match meet(&shared, &opener, device).await {
-        Err(e) => eprintln!("sei: a Worker that connected cannot be used: {e}"),
+        Err(e) => crate::log!("sei: a Worker that connected cannot be used: {e}"),
         Ok((host, name)) => {
             let mut moved = shared.hosts.moved.subscribe();
             let mut tidied = tokio::time::Instant::now();
@@ -51,13 +48,13 @@ pub(super) async fn serve(shared: Arc<Shared>, framed: UnixStream, device: Devic
                 }
                 tidied = tokio::time::Instant::now();
                 if let Err(e) = tidy(&shared, host, &name).await {
-                    eprintln!("sei: what {name} has was not looked through: {e}");
+                    crate::log!("sei: what {name} has was not looked through: {e}");
                 }
             }
             if shared.hosts.left(host)
                 && let Err(e) = shared.store.host_down(Some(host)).await
             {
-                eprintln!("sei: that {name} left was not noted: {}", e.message);
+                crate::log!("sei: that {name} left was not noted: {}", e.message);
             }
         }
     }
@@ -121,7 +118,7 @@ async fn meet(
     let name = all.into_iter().find(|view| view.host_id == Some(host));
     let name = name.map_or_else(|| host.to_string(), |view| view.name);
     if let Err(e) = tidy(shared, host, &name).await {
-        eprintln!("sei: what {name} has was not looked through: {e}");
+        crate::log!("sei: what {name} has was not looked through: {e}");
     }
     facts.refused = refused;
     if !opener.is_open() {
@@ -165,7 +162,7 @@ async fn tidy(shared: &Shared, host: HostId, name: &str) -> io::Result<()> {
             })
             .await?;
         if gone["gone"] != true {
-            eprintln!("sei: an earlier Worker on {name} did not end");
+            crate::log!("sei: an earlier Worker on {name} did not end");
         }
     }
     let all = shared.path.join("sandboxes");
@@ -186,7 +183,7 @@ async fn tidy(shared: &Shared, host: HostId, name: &str) -> io::Result<()> {
         );
         let Some(copy) = copy else { continue };
         if let Err(e) = tidy_one(shared, &copy, known, name).await {
-            eprintln!("sei: the copy of {rel} on {name} stays for now: {e}");
+            crate::log!("sei: the copy of {rel} on {name} stays for now: {e}");
         }
     }
     Ok(())
@@ -230,7 +227,7 @@ async fn told_aside(shared: &Shared, session: Option<AgentId>, name: &str, aside
          workspace's repository as {at}."
     );
     if let Err(e) = shared.store.note(session, &note).await {
-        eprintln!("sei: {session} was not told of {at}: {}", e.message);
+        crate::log!("sei: {session} was not told of {at}: {}", e.message);
     }
 }
 
@@ -441,7 +438,7 @@ pub(super) async fn remove(view: &View, params: &Value) -> Result<Value, SeiErro
     if view.hosts.is_up(id)
         && let Err(e) = tidy(view, id, &host.name).await
     {
-        eprintln!("sei: what {} has was not removed: {e}", host.name);
+        crate::log!("sei: what {} has was not removed: {e}", host.name);
     }
     if let Some(device) = host.device_id {
         network::revoke(view, &json!({ "device_id": device })).await?;
@@ -476,17 +473,22 @@ pub(super) async fn move_session(view: &View, params: &Value) -> Result<Value, S
     }
     let old = view.store.workspace(workspace).await?;
     for from in view.store.hosts().await? {
-        let Some(id) = from
-            .host_id
-            .filter(|id| *id != host && view.hosts.is_up(*id))
-        else {
+        let Some(id) = from.host_id.filter(|id| *id != host && !from.here) else {
             continue;
         };
         let copies = view.store.copies(id, Vec::new()).await?;
         let mine = |copy: &&HostCopy| copy.workspace_id == workspace && copy.needed;
-        if let Some(mine) = copies.iter().find(mine)
-            && let Some(copy) = Copy::of(view.remote(id), &view.path, &mine.root_path, view.away())
-        {
+        let Some(mine) = copies.iter().find(mine) else {
+            continue;
+        };
+        if !view.hosts.is_up(id) {
+            return Err(conflict(&format!(
+                "nothing was moved: {0} is not connected, and may have files that are not here yet; \
+                 start it again, or give it up with `sei worker remove {0}`",
+                from.name
+            )));
+        }
+        if let Some(copy) = Copy::of(view.remote(id), &view.path, &mine.root_path, view.away()) {
             let aside = (copy.take(Wins::Newer).await).map_err(|e| {
                 conflict(&format!(
                     "nothing was moved: {} did not give the files: {e}",

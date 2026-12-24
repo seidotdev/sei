@@ -156,7 +156,13 @@ pub enum Tasks {
         auto_pick: Option<bool>,
     },
     /// Let a draft become an open Task.
-    Approve { task: String },
+    Approve {
+        task: String,
+        /// The version you read, as `sei feed list` shows it. A Task that somebody outside can still
+        /// add to needs it.
+        #[arg(long, value_name = "VERSION")]
+        seen: Option<String>,
+    },
     /// Let what a check suggests from now on start without asking you, always in a sandbox. What
     /// waits for you already still does.
     #[command(group = clap::ArgGroup::new("how").required(true).args(["days", "off"]))]
@@ -671,8 +677,9 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             println!("sei tasks lead {id} {bot} --seen {}", text(&plan, "seen"));
             Ok(())
         }
-        Tasks::Approve { task } => {
-            change(home, "work_item.approve", json!({ "work_item_id": task })).await
+        Tasks::Approve { task, seen } => {
+            let asked = json!({ "work_item_id": task, "version": seen });
+            change(home, "work_item.approve", asked).await
         }
         Tasks::Allow {
             check,

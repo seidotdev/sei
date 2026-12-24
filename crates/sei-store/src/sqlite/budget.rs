@@ -144,6 +144,28 @@ pub(super) fn spare(db: &Connection, goal: &str) -> Result<Option<i64>> {
 
 /// Which budget leaves nothing for another turn of the Task, if one does.
 pub(super) fn used_up(db: &Connection, task: &str) -> Result<Option<String>> {
+    leaves(db, task, (0, 0))
+}
+
+/// What the last review of a Task in the project of `task` took: money and tokens.
+pub(super) fn of_a_review(db: &Connection, task: &str) -> Result<(i64, i64)> {
+    Ok(db
+        .prepare_cached(
+            "SELECT coalesce(u.cost_microusd,0),coalesce(u.input_tokens,0)+coalesce(u.output_tokens,0) FROM usage_attempts u
+             JOIN work_items w ON w.id=u.work_item_id JOIN work_items o ON o.id=? AND o.project_id=w.project_id
+             WHERE u.purpose='review' ORDER BY u.rowid DESC LIMIT 1",
+        )?
+        .query_row([task], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .unwrap_or_default())
+}
+
+/// The same if so much more money and tokens is kept for something else.
+pub(super) fn leaves(
+    db: &Connection,
+    task: &str,
+    (cost, tokens): (i64, i64),
+) -> Result<Option<String>> {
     let goal: Option<String> =
         db.query_row("SELECT goal_id FROM work_items WHERE id=?", [task], |r| {
             r.get(0)
@@ -158,11 +180,11 @@ pub(super) fn used_up(db: &Connection, task: &str) -> Result<Option<String>> {
         let Some(budget) = of(db, id)? else { continue };
         let used = if let (Some(limit), Some(spent)) =
             (budget.limit_microusd, budget.spent_microusd)
-            && spent >= limit
+            && spent + cost >= limit
         {
             format!("about {} of {}", usd(spent), usd(limit))
         } else if let Some(max) = budget.max_tokens
-            && budget.tokens >= max
+            && budget.tokens + tokens >= max
         {
             format!("{} of {max} tokens", budget.tokens)
         } else {

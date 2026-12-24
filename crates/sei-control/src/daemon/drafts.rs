@@ -1,6 +1,7 @@
 //! What is filled in in panels and not sent yet. It is the same on all devices of the user that may
 //! fill in something. That it goes to whoever made the panel is allowed apart from that.
 use super::{panels::there, protocols::Using, *};
+use crate::interaction::invalid;
 use crate::ui::Interface;
 use sei_store::PanelStore;
 use sei_types::{
@@ -19,10 +20,6 @@ const MANY: usize = 64;
 
 fn refused(why: &str) -> SeiError {
     error(ErrorCode::Conflict, why)
-}
-
-fn invalid(why: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, why)
 }
 
 type Waiting = (DraftEdit, oneshot::Sender<StoreResult<DraftView>>);

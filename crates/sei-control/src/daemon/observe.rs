@@ -68,7 +68,7 @@ async fn send_all(shared: &Shared, to: SocketAddr) {
             }
             Err(why) => {
                 if wait == EVERY {
-                    eprintln!("sei: the collector at {to} takes no traces, trying again: {why}");
+                    crate::log!("sei: the collector at {to} takes no traces, trying again: {why}");
                 }
                 let longer = (wait * 2).min(LATER);
                 tokio::time::sleep(longer).await;
@@ -101,7 +101,7 @@ async fn some(shared: &Shared, to: SocketAddr, sent: &mut i64) -> Result<bool, S
     let status = send(to, body(traces, env!("CARGO_PKG_VERSION"))).await?;
     // It would refuse the same again.
     if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS {
-        eprintln!("sei: the collector refused {} spans: {status}", next.len());
+        crate::log!("sei: the collector refused {} spans: {status}", next.len());
     } else if !status.is_success() {
         return Err(status.to_string());
     }
@@ -113,7 +113,7 @@ async fn some(shared: &Shared, to: SocketAddr, sent: &mut i64) -> Result<bool, S
 /// Written after the collector has it. If that is lost, it gets some again, with the same IDs.
 fn keep(path: &Path, sent: i64) {
     if let Err(e) = std::fs::write(path, sent.to_string()) {
-        eprintln!("sei: how far traces were sent was not kept: {e}");
+        crate::log!("sei: how far traces were sent was not kept: {e}");
     }
 }
 
@@ -218,7 +218,7 @@ async fn show(shared: &Arc<Shared>, at: SocketAddr) {
             Ok(listener) => break listener,
             Err(e) if !told => {
                 told = true;
-                eprintln!("sei: no metrics are shown at {at}, trying again: {e}");
+                crate::log!("sei: no metrics are shown at {at}, trying again: {e}");
             }
             Err(_) => {}
         }

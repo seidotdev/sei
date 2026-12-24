@@ -111,7 +111,7 @@ impl Network {
             return Some(Switched::default());
         }
         (serde_json::from_slice(&text))
-            .inspect_err(|e| eprintln!("sei: the relay is off: {RELAY_ON} is damaged: {e}"))
+            .inspect_err(|e| crate::log!("sei: the relay is off: {RELAY_ON} is damaged: {e}"))
             .ok()
     }
 
@@ -192,7 +192,7 @@ pub(super) async fn run(shared: Arc<Shared>) {
         let open = match wanted(&shared).await {
             Ok(open) => open,
             Err(e) => {
-                eprintln!("sei: paired devices were not read: {}", e.message);
+                crate::log!("sei: paired devices were not read: {}", e.message);
                 false
             }
         };
@@ -219,7 +219,7 @@ pub(super) async fn run(shared: Arc<Shared>) {
             };
             if network.bound.borrow().as_ref() != Some(&told) {
                 if let Err(why) = &told {
-                    eprintln!("sei: devices cannot connect directly: {why}");
+                    crate::log!("sei: devices cannot connect directly: {why}");
                 }
                 network.bound.send_replace(Some(told));
             }
@@ -297,7 +297,7 @@ async fn leave_previous(shared: &Shared, mut switched: Switched) -> Vec<String> 
         if let Err(e) =
             sei_link::identity::write_private(&shared.path.join(RELAY_ON), &switched, true)
         {
-            eprintln!("sei: the change of relay is not finished: {e}");
+            crate::log!("sei: the change of relay is not finished: {e}");
         }
     }
     let mut urls = vec![shared.network.endpoint(&switched)];
@@ -394,7 +394,7 @@ async fn through_relay(
         if let Err(e) = end
             && !std::mem::replace(&mut said, true)
         {
-            eprintln!("sei: the relay at {url} is out of reach, trying again: {e}");
+            crate::log!("sei: the relay at {url} is out of reach, trying again: {e}");
         }
         // Not all Spaces at once when a relay comes back.
         let jitter = sei_crypto::random::<1>().map_or(0, |[byte]| u32::from(byte));

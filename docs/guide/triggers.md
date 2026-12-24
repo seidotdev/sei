@@ -50,14 +50,14 @@ sei tasks create --project <project-id> --kind check --goal <goal-id> --read "ti
 2. One model without any tool reads it, and hands on only short facts in fixed fields.
 3. Another one, also without tools, sees only these facts and the Goal's Tasks, and suggests what to do.
 
-What comes of it is marked as written by somebody outside. It runs only in a sandbox, and your Bot sees that it exists but not what it says. A page may be 128 KiB at most.
+What comes of it is marked as written by somebody outside. It runs only in a sandbox, and your Bot sees that it exists but not what it says. The second model also sees what your Bot is for (`--specialty`), and leaves out what does not belong to that. A page may be 128 KiB at most.
 
 ### What a suggestion becomes
 
 - **It waits for you** in `sei feed list`. Approving it starts it, under the same ID.
-- **The same work is suggested once.** It is the same if it is about the same thing, in the same version, with the same to be done. Then Sei only counts how often it came up, also if you rejected it. Work that merely sounds alike is a suggestion of its own.
+- **The same work is suggested once.** It is the same if it is about the same thing, in the same version, with the same to be done. Then Sei only counts how often it came up, also if you rejected it. A new version of something you rejected is suggested again, and its card says what you rejected and when. Work that merely sounds alike is a suggestion of its own.
 - **A Goal has room for five suggestions and five open Tasks.** `sei tasks update <goal-id> --max-drafts <N> --max-open <N>` changes that. When there is no room, the check leaves the rest and looks at it again later. A Task takes one place however often it runs or is split up, and one that repeats gives its place back between runs.
-- **You can let a check start what it suggests**, with `sei tasks allow <check-id> --days 30`. This holds for new suggestions only, never for one that waits already. If you change what the check looks for, or when it looks, you have to allow it again, except from 9 to 10 o'clock on the same days, for example. Changing it back does not bring the permission back.
+- **You can let a check start what it suggests**, with `sei tasks allow <check-id> --days 30`. This holds for new suggestions only, never for one that waits already. A new version of something you rejected still waits for you, and so does a suggestion that does not name its version. If one cannot start, its card says why. If you change what the check looks for, or when it looks, you have to allow it again, except from 9 to 10 o'clock on the same days, for example. Changing it back does not bring the permission back.
 
 ### If a check keeps failing
 

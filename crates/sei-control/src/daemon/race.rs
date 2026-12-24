@@ -2,8 +2,9 @@
 //! judged by the check as it was then, in a checkout that none of them ever saw, and a person says
 //! with which one to go on.
 use super::*;
-use crate::checkpoint::kept;
-use sei_store::{ProjectStore, RaceStore, TaskStore};
+use crate::checkpoint::{LINES, kept};
+use crate::interaction::invalid;
+use sei_store::{ProjectStore, RaceStore, StopStore, TaskStore};
 use sei_types::{
     id::WorkItemId,
     store::{Choice, DelegatedSession, Judged, RaceNeeds, RaceStart, RaceView, Trial},
@@ -18,10 +19,6 @@ use std::path::PathBuf;
 
 /// How long the check may take each time.
 const TIME_LIMIT: Duration = Duration::from_secs(600);
-
-fn invalid(message: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, message)
-}
 
 async fn disk<T: Send + 'static>(
     f: impl FnOnce() -> io::Result<T> + Send + 'static,
@@ -159,7 +156,7 @@ pub(super) async fn begin(
     for (task, choice) in tasks.iter().zip(&start.candidates) {
         let asked = json!({ "work_item_id": task, "harness": choice.provider, "model": choice.model,
             "pass_env": params["pass_env"], "background": true });
-        match tasks::accept_run(shared, &asked, Some(format!("{key}/{task}"))).await {
+        match tasks::accept_run(shared, &asked, Some(format!("{key}/{task}")), false).await {
             Ok((_, launch)) => bots::go(shared, launch),
             Err(e) => shared.store.not_started(*task, &e.message).await?,
         }
@@ -205,8 +202,8 @@ pub(super) async fn pick(
         shared.turns.lock().unwrap().spawn(async move {
             match tasks::stop(&own, other).await {
                 Ok(left) if left.is_empty() => {}
-                Ok(_) => eprintln!("sei: {other} was not seen to stop"),
-                Err(e) => eprintln!("sei: {other} was not stopped: {}", e.message),
+                Ok(_) => crate::log!("sei: {other} was not seen to stop"),
+                Err(e) => crate::log!("sei: {other} was not stopped: {}", e.message),
             }
             own.update(|life| life.turns -= 1);
         });
@@ -290,7 +287,7 @@ async fn at_start(shared: &Shared, race: WorkItemId) -> Result<(), SeiError> {
     };
     match found.filter(|found| found.status != "cancelled") {
         Some(found) => shared.store.race_start_is(race, &found).await,
-        None => Err(moved_on()),
+        None => Err(super::estop::ended(shared)),
     }
 }
 
@@ -319,6 +316,7 @@ async fn judge(
     check: &Check,
     mut judged: Option<Judged>,
 ) -> Result<Judged, SeiError> {
+    let id: WorkItemId = race.task_id.parse().map_err(internal)?;
     let project = race.project_id.ok_or_else(|| invalid("no such Task"))?;
     let (_, redactor) = approved_env(shared, project, &Value::Null).await?;
     let trial = (shared.workspaces)
@@ -339,7 +337,7 @@ async fn judge(
         })
         .await?;
         let mut judged = judged.take().unwrap_or_default();
-        let ran = try_out(shared, &trial.root, check, &redactor).await?;
+        let ran = try_out(shared, id, &trial.root, check, &redactor).await?;
         let status = |ran: &verify::Verification| {
             json!(ran.status)
                 .as_str()
@@ -349,7 +347,7 @@ async fn judge(
         if !added.is_empty() && ran.status != Status::Cancelled {
             let (root, at, paths) = (trial.root.clone(), commit.to_owned(), added.clone());
             disk(move || snapshots::put_back(&root, &at, &paths, &root)).await?;
-            let with = try_out(shared, &trial.root, check, &redactor).await?;
+            let with = try_out(shared, id, &trial.root, check, &redactor).await?;
             judged.with_added = Some(status(&with));
         }
         (judged.changed, judged.added) = (changed, added);
@@ -368,6 +366,7 @@ async fn judge(
 
 async fn try_out(
     shared: &Shared,
+    race: WorkItemId,
     root: &Path,
     check: &Check,
     redactor: &Arc<sei_worker::stream::Redactor>,
@@ -379,10 +378,7 @@ async fn try_out(
     env.retain(|(name, _)| name != "TMPDIR");
     env.push(("TMPDIR".into(), own.clone().into()));
     env.push(("SEI_CLI_RUN".into(), "race".into()));
-    let mut closing = shared.closing.subscribe();
-    let closing = async { drop(closing.wait_for(|c| *c).await) };
-    let started = async |_| {};
-    let ran = verify::run(check, root, &env, redactor, started, closing).await;
+    let ran = super::estop::check(shared, race, check, root, &env, redactor).await;
     let _ = std::fs::remove_dir_all(&own);
     Ok(ran)
 }
@@ -407,6 +403,7 @@ async fn candidate(
         race.start.clone(),
     );
     let name = format!("{task}/{snapshot}");
+    let used = LINES.read().await;
     let (lent, commit, judged) = disk(move || {
         let lines = Lines::open(dir)?;
         let commit = lines.keep(&at, &root, (&name, &commit), &title)?;
@@ -422,18 +419,16 @@ async fn candidate(
         Ok((lent, commit, judged))
     })
     .await?;
+    drop(used);
     let done = judge(shared, race, &commit, &check, Some(judged.clone())).await;
     drop(tokio::task::spawn_blocking(move || drop(lent)).await);
     let judged = done.unwrap_or_else(|e| Judged {
         trials: vec![not_run(&e.message)],
         ..judged
     });
-    match judged
-        .trials
-        .iter()
-        .any(|trial| trial.status == "cancelled")
-    {
-        // The next daemon does it.
+    let mut all = (judged.trials.iter()).map(|trial| trial.status.as_str());
+    match all.any(|of| of == "cancelled") || judged.with_added.as_deref() == Some("cancelled") {
+        // The next daemon does it, or this one once the stop is released.
         true => Err(moved_on()),
         false => shared.store.race_judged(task, snapshot, &judged).await,
     }
@@ -455,7 +450,7 @@ pub(super) async fn look(shared: &Arc<Shared>) -> Result<(), SeiError> {
             if let Err(e) = done
                 && e.code != ErrorCode::DaemonShuttingDown
             {
-                eprintln!("sei: the race {race} was not looked at: {}", e.message);
+                crate::log!("sei: the race {race} was not looked at: {}", e.message);
             }
             shared.looks.lock().unwrap().remove(&own);
             shared.update(|life| (life.turns, life.resting) = (life.turns - 1, true));
@@ -470,7 +465,8 @@ async fn find_out(shared: &Shared, race: WorkItemId) -> Result<(), SeiError> {
     let only = shared.one_race(race);
     let _only = only.lock().await;
     while let Some(needs) = shared.store.race_needs(race).await? {
-        if *shared.closing.borrow() {
+        // It is due again once the stop is released.
+        if *shared.closing.borrow() || shared.store.work_stopped(race).await? {
             return Ok(());
         }
         match needs {

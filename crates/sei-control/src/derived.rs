@@ -57,19 +57,19 @@ impl Derived {
         // `false`: someone reads the index, so the next round clears what was purged from it.
         let indexed = self.with(async |db| db.collect_purges().await).await;
         let indexed = indexed.unwrap_or_else(|e| {
-            eprintln!("sei: the search index is behind: {}", e.message);
+            crate::log!("sei: the search index is behind: {}", e.message);
             false
         });
         match self.store.catch_up_mirrors(&self.zone).await {
             Ok(failed) => {
                 let all = failed.is_empty();
                 for (bot, e) in failed {
-                    eprintln!("sei: the diary mirror of {bot} is behind: {}", e.message);
+                    crate::log!("sei: the diary mirror of {bot} is behind: {}", e.message);
                 }
                 indexed && all
             }
             Err(e) => {
-                eprintln!("sei: diary mirrors are behind: {}", e.message);
+                crate::log!("sei: diary mirrors are behind: {}", e.message);
                 false
             }
         }

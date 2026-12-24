@@ -2,7 +2,7 @@
 //! checkout of its own, and all of them have the same start and the same check. The Task itself
 //! keeps what was found out about them, and which one somebody picked.
 use super::{
-    Result, StoreError, StorePool, feed, graph,
+    Result, StoreError, StorePool, estop, feed, graph,
     project::NOW,
     review,
     runs::{self, Check},
@@ -341,7 +341,7 @@ pub(super) struct Row {
     lifecycle: String,
     cancelled: bool,
     held: bool,
-    session: Option<String>,
+    pub session: Option<String>,
     pub busy: bool,
     pub workspace: Option<String>,
     pub checkout: Option<String>,
@@ -403,12 +403,14 @@ pub(super) fn row(db: &Connection, task: &str) -> Result<Row> {
     if let Some((turn, reason, id)) = last {
         (row.turn, row.reason, row.turn_id) = (turn, reason, id);
     }
+    // Not that of a turn which the user took in the Session since: that is no part of the run.
     row.snapshot = db
         .prepare_cached(
-            "SELECT id,turn_id FROM checkpoints WHERE workspace_id=? AND agent_id=? AND kind='turn_end' AND status='ready'
+            "SELECT id,turn_id FROM checkpoints WHERE workspace_id=?1 AND agent_id=?2 AND kind='turn_end' AND status='ready'
+               AND captured_at<=(SELECT max(s.ended_at) FROM run_steps s WHERE s.run_id=?3 AND s.kind='agent_turn')
              ORDER BY ordinal DESC LIMIT 1",
         )?
-        .query_row((&row.workspace, &row.session), |r| {
+        .query_row((&row.workspace, &row.session, &row.run), |r| {
             Ok((r.get(0)?, r.get(1)?))
         })
         .optional()?;
@@ -801,6 +803,9 @@ pub(super) fn decide(tx: &Transaction<'_>, race: &str) -> Result<()> {
     if undecided(tx, race).is_err() {
         return Ok(());
     }
+    if estop::of_work(tx, race)? {
+        return Ok(());
+    }
     let race = view(tx, race)?;
     match clear(&race) {
         Some(only) => choose(tx, "sei", &race, &only.task_id, false).map(drop),
@@ -1036,6 +1041,9 @@ impl RaceStore for StorePool {
         self.reading(|db| {
             let mut due = Vec::new();
             for task in open_races(db)? {
+                if estop::of_work(db, &task)? {
+                    continue;
+                }
                 let race = view(db, &task)?;
                 if needs(db, &task)?.is_some() || clear(&race).is_some() {
                     due.push(task.parse().map_err(|_| StoreError::Reconcile)?);
@@ -1093,7 +1101,17 @@ impl RaceStore for StorePool {
             let Some(race) = of(tx, &task)? else {
                 return Ok(true);
             };
-            if super::budget::used_up(tx, &task)?.is_some() {
+            let reviewed: bool = tx.query_row(
+                &format!("SELECT {} FROM work_items w WHERE w.id=?", review::REQUIRED),
+                [&task],
+                |r| r.get(0),
+            )?;
+            // Work that nobody can pay the review of any more is of no use.
+            let review = match reviewed {
+                true => super::budget::of_a_review(tx, &task)?,
+                false => (0, 0),
+            };
+            if super::budget::leaves(tx, &task, review)?.is_some() {
                 return Ok(false);
             }
             change(tx, &race, |race| {

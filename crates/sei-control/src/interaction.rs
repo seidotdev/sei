@@ -234,6 +234,12 @@ fn kind_of(operation: &str) -> Option<Kind> {
     }
 }
 
+/// Those that change nothing.
+#[cfg(test)]
+pub(crate) fn queries() -> impl Iterator<Item = &'static str> {
+    QUERIES.iter().copied()
+}
+
 const QUERIES: &[&str] = &[
     "account.list",
     "agent.get",

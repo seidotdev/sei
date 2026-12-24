@@ -1,11 +1,11 @@
 //! What a Bot sees and may ask for during its turn, and which projects a text names. The model
 //! only suggests: what comes of a suggestion is decided after the turn, without it.
-use crate::daemon::error;
+use crate::interaction::invalid;
 use sei_store::{
     BotStore, DutyStore, FeedStore, MemoryStore, ProjectStore, TaskStore, sqlite::StorePool,
 };
 use sei_types::{
-    error::{ErrorCode, SeiError},
+    error::SeiError,
     id::{AgentId, PhysicalSessionId, ProjectId},
     memory::Note,
     store::{
@@ -25,10 +25,6 @@ const REPORT: usize = 2000;
 const FROM_OUTSIDE: &str = "(written by somebody outside, so only the user sees it)";
 
 type Project = (RegisteredProject, String);
-
-fn invalid(message: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, message)
-}
 
 /// Answer a tool that only a Bot has, for the turn that runs.
 pub async fn answer(
@@ -217,7 +213,7 @@ async fn propose(
         },
     };
     // The same suggestion twice in one turn is one: a harness may ask again after a lost answer.
-    let same = serde_json::to_vec(&proposal).map_err(|e| invalid(&e.to_string()))?;
+    let same = serde_json::to_vec(&proposal).map_err(|e| invalid(e.to_string()))?;
     let key = data_encoding::HEXLOWER.encode(&Sha256::digest(same));
     let turn = session.physical_session_id;
     let id = store.propose(turn, &key, &proposal).await?;
@@ -270,7 +266,7 @@ async fn conflict(
         side("first").ok_or_else(ids)?,
         side("second").ok_or_else(ids)?,
     ];
-    let same = serde_json::to_vec(&sides).map_err(|e| invalid(&e.to_string()))?;
+    let same = serde_json::to_vec(&sides).map_err(|e| invalid(e.to_string()))?;
     let key = data_encoding::HEXLOWER.encode(&Sha256::digest(same));
     let turn = session.physical_session_id;
     let id = store.report_conflict(turn, &key, &sides).await?;

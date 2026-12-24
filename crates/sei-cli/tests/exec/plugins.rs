@@ -126,7 +126,15 @@ fn a_plugin_gets_what_was_approved_of_exactly_its_content_and_nothing_of_it_ran(
         let all = found["plugin"]["asks"].as_array().unwrap().len();
         let adds = found["adds"].as_array().unwrap().len();
         assert_eq!(adds, if goes_on { 0 } else { all }, "{version}");
-        let done = install(&file, &["--approve", &digest]);
+        if key.is_some() {
+            // Anybody can sign what somebody else made.
+            let done = install(&file, &["--approve", &digest]);
+            let said = text(&done.stderr);
+            assert!(!done.status.success() && said.contains("signed with the key"));
+        }
+        let approval = approval(&file);
+        let approval: Vec<_> = approval.iter().map(String::as_str).collect();
+        let done = install(&file, &approval);
         assert!(done.status.success(), "{}", text(&done.stderr));
         let now = list()["plugins"].clone();
         assert_eq!(now.as_array().unwrap().len(), 1);

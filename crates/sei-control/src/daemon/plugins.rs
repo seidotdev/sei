@@ -2,6 +2,7 @@
 //! of one. A plugin never meets another one, nor this daemon: all that it asks for comes here,
 //! and is held against what the user approved and against what whoever began it may do.
 use super::*;
+use crate::interaction::invalid;
 use crate::plugin::{self, Package};
 use rutis::host::{CtxHost, DisposeWaitError, FiberView};
 use sei_plugin::{
@@ -44,10 +45,6 @@ const IDLE: Duration = Duration::from_secs(600);
 /// How many plugins may wait for one another.
 const DEEPEST: usize = 8;
 
-fn invalid(why: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, why)
-}
-
 /// The package that is asked about, the project it is for, and what that has of the same name.
 async fn looked(
     shared: &Shared,
@@ -66,7 +63,7 @@ async fn looked(
     if !path.is_absolute() {
         return Err(invalid("give the whole path of the package"));
     }
-    let project = project_of(params)?;
+    let project = super::project_id(params)?;
     let from = path.clone();
     let package = blocking(move || plugin::open(&from)).await?;
     let unknown = package.manifest.unknown.keys().cloned().collect();
@@ -81,7 +78,7 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T, SeiError> {
     let done = tokio::task::spawn_blocking(f).await;
     let done = done.map_err(|e| error(ErrorCode::Internal, &e.to_string()))?;
-    done.map_err(|e| invalid(&e.to_string()))
+    done.map_err(|e| invalid(e.to_string()))
 }
 
 fn content(package: Package) -> PluginContent {
@@ -132,9 +129,23 @@ pub(super) async fn decide(shared: &Shared, params: &Value) -> Result<Value, Sei
     }
     if params["approve"] != true {
         let _one = shared.plugins.changing.lock().await;
+        let there = installed(shared, project).await?;
         shared.store.refuse_plugin(project, &new).await?;
-        drop_version(shared, &new.digest).await?;
+        drop_version(shared, &there, &new.digest).await?;
         return Ok(json!({ "refused": new.digest }));
+    }
+    // The digest is of what is in it. Who made it is not in there, and is approved as well.
+    if params["publisher"].as_str() != new.publisher.as_deref() {
+        return Err(error(
+            ErrorCode::Conflict,
+            &match &new.publisher {
+                Some(key) => format!(
+                    "this package is signed with the key {key}, and that is not what you approved; \
+                     look at it again"
+                ),
+                None => "this package is not signed by whom you approved; look at it again".into(),
+            },
+        ));
     }
     place(shared, path, project, &new, there, false).await
 }
@@ -160,6 +171,7 @@ async fn place(
     }
     let (space, digest) = (shared.path.clone(), new.digest.clone());
     blocking(move || plugin::unpack(&path, &digest, &space)).await?;
+    let before = there.as_ref().map(|there| there.id);
     let done = async {
         // Whatever cannot even start does not take the place of what works.
         if there.is_some_and(|there| there.content.digest != new.digest) {
@@ -172,18 +184,29 @@ async fn place(
         }
     };
     let done: Result<Plugin, SeiError> = done.await;
+    // One of the same name from somebody else takes nothing over, so what the other did ends.
+    let ended = match (&done, before) {
+        (Ok(now), Some(before)) if now.id != before => {
+            end_engines(shared, |(id, _)| *id == before).await
+        }
+        _ => Ok(()),
+    };
     tidy(shared).await?;
     // Its work was waiting for this, or goes on with it.
     shared.alarm.notify_one();
-    Ok(json!(done?))
+    let done = done?;
+    ended.map_err(|why| invalid(&why))?;
+    Ok(json!(done))
 }
 
 /// The user never wants a version of before again.
 pub(super) async fn refuse(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
     let digest = params["digest"].as_str().unwrap_or_default();
     let _one = shared.plugins.changing.lock().await;
-    (shared.store.refuse_version(project_of(params)?, digest)).await?;
-    drop_version(shared, digest).await?;
+    let project = super::project_id(params)?;
+    let there = installed(shared, project).await?;
+    shared.store.refuse_version(project, digest).await?;
+    drop_version(shared, &there, digest).await?;
     Ok(json!({ "refused": digest }))
 }
 
@@ -195,7 +218,7 @@ pub(super) async fn follow(shared: &Shared, params: &Value) -> Result<Value, Sei
 
 /// What plugins keep in a project, also those that were removed.
 pub(super) async fn kept(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
-    Ok(json!({ "kept": shared.store.plugin_notes(project_of(params)?).await? }))
+    Ok(json!({ "kept": shared.store.plugin_notes(super::project_id(params)?).await? }))
 }
 
 /// Give one plugin what the same one kept before it was removed.
@@ -211,14 +234,60 @@ pub(super) async fn clear(shared: &Shared, params: &Value) -> Result<Value, SeiE
 }
 
 /// End what this version does right now, and delete it if nothing needs it.
-async fn drop_version(shared: &Shared, digest: &str) -> Result<(), SeiError> {
+async fn drop_version(shared: &Shared, of: &[PluginId], digest: &str) -> Result<(), SeiError> {
+    let ended = end_engines(shared, |(id, is)| of.contains(id) && is == digest).await;
     let mut up = shared.plugins.up.lock().await;
     for (_, one) in up.iter().filter(|((_, of), _)| of == digest) {
         end(&one.fiber).await.map_err(|why| invalid(&why))?;
     }
     up.retain(|(_, of), _| of != digest);
     drop(up);
-    tidy(shared).await
+    tidy(shared).await?;
+    ended.map_err(|why| invalid(&why))
+}
+
+/// Those that the project has right now.
+async fn installed(shared: &Shared, project: ProjectId) -> Result<Vec<PluginId>, SeiError> {
+    let there = shared.store.plugins(Some(project)).await?;
+    Ok(there.into_iter().map(|plugin| plugin.id).collect())
+}
+
+/// Whether exactly this is still installed.
+pub(super) async fn stands(
+    shared: &Shared,
+    (id, digest): &(PluginId, String),
+) -> Result<bool, SeiError> {
+    let there = shared.store.plugins(None).await?;
+    Ok((there.iter()).any(|plugin| plugin.id == *id && plugin.content.digest == *digest))
+}
+
+/// End the harnesses that come from such a plugin, also those that work right now. None of them
+/// can begin anew once the store has no such plugin any more.
+async fn end_engines(
+    shared: &Shared,
+    which: impl Fn(&(PluginId, String)) -> bool,
+) -> Result<(), String> {
+    let busy: Vec<_> = (shared.live.lock().unwrap().values())
+        .filter(|turn| turn.engine.lock().unwrap().as_ref().is_some_and(&which))
+        .cloned()
+        .collect();
+    for turn in &busy {
+        turn.stop();
+    }
+    let all = async {
+        for turn in &busy {
+            let mut done = turn.done.subscribe();
+            let _ = done.wait_for(Option::is_some).await;
+        }
+    };
+    let gone = timeout(crate::cancel::LIMIT, all).await;
+    super::release(shared, |loaded| {
+        loaded.runtime.engine.as_ref().is_some_and(&which)
+    })
+    .await;
+    gone.map_err(|_| {
+        "a harness of this plugin was told to stop and still works; `sei estop` holds it".into()
+    })
 }
 
 /// Delete what nothing needs any more.
@@ -259,10 +328,13 @@ pub(super) async fn list(shared: &Shared, params: &Value) -> Result<Value, SeiEr
 pub(super) async fn remove(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
     let plugin = plugin_of(params)?;
     let _one = shared.plugins.changing.lock().await;
-    let _asked = shared.plugins.asked.write().await;
-    shared.store.remove_plugin(plugin).await?;
-    // From here on it can begin nothing. What it does now ends with it.
-    let ended = end_all(&mut *shared.plugins.up.lock().await, plugin, None).await;
+    let ended = {
+        let _asked = shared.plugins.asked.write().await;
+        shared.store.remove_plugin(plugin).await?;
+        // From here on it can begin nothing. What it does now ends with it.
+        end_all(&mut *shared.plugins.up.lock().await, plugin, None).await
+    };
+    let ended = ended.and(end_engines(shared, |(id, _)| *id == plugin).await);
     tidy(shared).await?;
     Ok(json!({ "not_seen_gone": ended.err() }))
 }
@@ -418,8 +490,8 @@ pub(super) async fn stop_all(shared: &Shared) {
     while let Some(ended) = ends.join_next().await {
         match ended {
             Ok((id, Ok(()))) => drop(up.remove(&id)),
-            Ok((id, Err(why))) => eprintln!("sei: {}: {why}", id.0),
-            Err(e) => eprintln!("sei: {e}"),
+            Ok((id, Err(why))) => crate::log!("sei: {}: {why}", id.0),
+            Err(e) => crate::log!("sei: {e}"),
         }
     }
 }
@@ -629,7 +701,7 @@ fn launch(
 async fn tries(shared: &Shared, new: &PluginContent) -> Result<(), SeiError> {
     let no = |why: &str| {
         let version = &new.version;
-        invalid(&format!(
+        invalid(format!(
             "{version} is not put in place, and the one from before stays: {why}"
         ))
     };
@@ -1032,7 +1104,7 @@ pub(super) async fn call(
     let answer = async {
         let only = plugin_of(params).ok();
         let project = match only {
-            None => project_of(params)?,
+            None => super::project_id(params)?,
             Some(id) => {
                 let all = shared.store.plugins(None).await?;
                 let there = all.into_iter().find(|plugin| plugin.id == id);
@@ -1070,11 +1142,6 @@ pub(super) fn plugin_of(params: &Value) -> Result<PluginId, SeiError> {
         .ok_or_else(|| invalid("a full plugin ID is required"))
 }
 
-pub(super) fn project_of(params: &Value) -> Result<ProjectId, SeiError> {
-    (params["project_id"].as_str().and_then(|id| id.parse().ok()))
-        .ok_or_else(|| invalid("a full project ID is required"))
-}
-
 fn named(params: &Value) -> Result<(String, u32), SeiError> {
     let name = params["capability"].as_str().unwrap_or_default().to_owned();
     let version = params["version"].as_u64().unwrap_or(1).try_into();
@@ -1094,13 +1161,16 @@ pub(super) async fn unbind(shared: &Shared, params: &Value) -> Result<Value, Sei
     let (name, version) = named(params)?;
     (shared
         .store
-        .unbind_plugin(project_of(params)?, &name, version))
+        .unbind_plugin(super::project_id(params)?, &name, version))
     .await?;
     Ok(json!({}))
 }
 
 pub(super) async fn calls(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
-    let calls = shared.store.plugin_calls(project_of(params)?, 200).await?;
+    let calls = shared
+        .store
+        .plugin_calls(super::project_id(params)?, 200)
+        .await?;
     Ok(json!({ "calls": calls }))
 }
 

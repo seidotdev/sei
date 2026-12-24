@@ -194,6 +194,7 @@ async fn fixture(space: &Path) -> (StorePool, AgentId, EffectIntent) {
         reviewed: false,
         retry: None,
         batch: None,
+        for_lead: false,
         scheduled_at: None,
         launch: json!({}),
     };

@@ -3,6 +3,7 @@
 //! logs in with. They only ever read what the user approved: a tool that says something else
 //! than it did is held back until somebody has looked at it.
 use super::*;
+use crate::interaction::invalid;
 use hyper::{Request, StatusCode, header};
 use rmcp::{
     Peer, RoleClient,
@@ -130,10 +131,6 @@ async fn stop_named(shared: &Shared, name: &str) {
             shard.stop().await;
         }
     }
-}
-
-fn invalid(message: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, message)
 }
 
 /// One request at a time to a server on the web, each with its credential.
@@ -373,7 +370,7 @@ async fn start(
     tokio::spawn(async move {
         while changed.changed().await.is_ok() {
             if let Err(why) = check(&shared, &name, &peer).await {
-                eprintln!("sei: the tools of {name} were not looked at: {why}");
+                crate::log!("sei: the tools of {name} were not looked at: {why}");
             }
         }
     });

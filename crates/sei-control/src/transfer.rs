@@ -160,7 +160,7 @@ pub(crate) fn histories(home: &Path) -> Vec<StorePool> {
     for copy in copies.into_iter().flatten().flatten() {
         match StorePool::open(&copy.path()) {
             Ok(pool) => found.push(pool),
-            Err(e) => eprintln!("sei: copied history is not shown: {e}"),
+            Err(e) => crate::log!("sei: copied history is not shown: {e}"),
         }
         found.extend(histories(&copy.path()));
     }

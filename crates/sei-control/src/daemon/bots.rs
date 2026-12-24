@@ -1,6 +1,7 @@
 //! Bots, as a client sets them up, and what follows from one of their turns.
 use super::*;
 use crate::cancel;
+use crate::interaction::invalid;
 use sei_store::{BotStore, TaskStore};
 use sei_types::{
     id::WorkItemId,
@@ -9,16 +10,12 @@ use sei_types::{
     store::{BotChange, BotDraft, BotView, DelegatedSession, Proposed},
 };
 
-fn invalid(message: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, message)
-}
-
 fn projects(params: &Value, name: &str) -> Result<Vec<ProjectId>, SeiError> {
     if params[name].is_null() {
         return Ok(Vec::new());
     }
     serde_json::from_value(params[name].clone())
-        .map_err(|_| invalid(&format!("{name} is a list of full project IDs")))
+        .map_err(|_| invalid(format!("{name} is a list of full project IDs")))
 }
 
 fn chosen(params: &Value) -> Result<Option<Choice>, SeiError> {
@@ -72,7 +69,7 @@ pub(super) async fn create(
     let known = ["slug", "specialty", "title", "harness", "model", "projects"];
     knows(params, &known)?;
     if let Some(name) = known[..2].iter().find(|name| !params[**name].is_string()) {
-        return Err(invalid(&format!("{name} is required")));
+        return Err(invalid(format!("{name} is required")));
     }
     let (_, redactor) = approved_env(shared, None, &Value::Null).await?;
     let text = |name: &str| clean_prompt(params[name].as_str().unwrap_or_default(), &redactor);
@@ -110,7 +107,7 @@ pub(super) async fn change(
     let bot = one(shared, bot).await?;
     let number = |name: &str| {
         let given = params[name].as_u64().and_then(|n| u32::try_from(n).ok());
-        given.ok_or_else(|| invalid(&format!("{name} is a whole number")))
+        given.ok_or_else(|| invalid(format!("{name} is a whole number")))
     };
     let change = match params["change"].as_str() {
         Some("choose") => {
@@ -246,7 +243,7 @@ pub(super) async fn ready(
         (true, Some(_)) => std::env::current_exe().map_err(internal)?,
         (true, None) => {
             let name = &choice.provider[AGENT.len()..];
-            return Err(invalid(&format!(
+            return Err(invalid(format!(
                 "config.toml has no credential {name:?} with kind = \"ag-ui\""
             )));
         }
@@ -295,9 +292,10 @@ pub(super) async fn settled(shared: &Arc<Shared>, session: &DelegatedSession) {
             }
         }
         // They wait for an answer, which is what happens to a suggestion anyway.
-        Err(e) => eprintln!(
+        Err(e) => crate::log!(
             "sei: suggestions of {} wait: {}",
-            session.session_id, e.message
+            session.session_id,
+            e.message
         ),
     }
 }
@@ -315,7 +313,7 @@ pub(super) async fn start(shared: &Arc<Shared>, task: WorkItemId) -> Value {
     match try_start(shared, task).await {
         Ok(run) => run,
         Err(e) => {
-            eprintln!("sei: {task} is approved but did not start: {}", e.message);
+            crate::log!("sei: {task} is approved but did not start: {}", e.message);
             json!({ "not_started": e.message })
         }
     }
@@ -330,10 +328,21 @@ pub(super) async fn start_if_room(shared: &Arc<Shared>, task: WorkItemId) {
         Err(_) => Value::Null,
     };
     let most = shared.feed.most();
-    match shared.store.has_room(task, most, &run).await {
-        Ok(true) => drop(start(shared, task).await),
-        Ok(false) => shared.alarm.notify_one(),
-        Err(e) => eprintln!("sei: {task} did not start: {}", e.message),
+    let done = match shared.store.has_room(task, most, &run).await {
+        Ok(true) => match try_start(shared, task).await {
+            Err(e) if e.code != ErrorCode::DaemonShuttingDown => {
+                shared.store.not_begun(task, &e.message).await
+            }
+            _ => Ok(()),
+        },
+        Ok(false) => {
+            shared.alarm.notify_one();
+            Ok(())
+        }
+        Err(e) => Err(e),
+    };
+    if let Err(e) = done {
+        crate::log!("sei: {task} did not start: {}", e.message);
     }
 }
 
@@ -380,7 +389,7 @@ pub(super) async fn try_start(shared: &Arc<Shared>, id: WorkItemId) -> Result<Va
         "sandbox": true, "background": true });
     // Approved twice, or after a crash in between, it is still the same run.
     let key = Some(format!("bot/{id}"));
-    let (result, launch) = tasks::accept_run(shared, &asked, key).await?;
+    let (result, launch) = tasks::accept_run(shared, &asked, key, true).await?;
     go(shared, launch);
     Ok(result)
 }

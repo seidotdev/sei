@@ -7,7 +7,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::WorkItemId,
     sanitize::canonical_content_sha256,
-    store::{Choice, Part, Review, ReviewStore, ReviewSubject, ReviewView, StoreResult, Verdict},
+    store::{
+        Choice, Left, Part, Review, ReviewStore, ReviewSubject, ReviewView, StoreResult, Verdict,
+    },
 };
 use serde_json::{Value, json};
 
@@ -17,7 +19,7 @@ const MISSING: &str =
 const KEPT: usize = 20;
 
 /// The Task `w` cannot be accepted without a review.
-const REQUIRED: &str = "coalesce(w.plan_artifact_json->>'$.review',0)=1";
+pub(super) const REQUIRED: &str = "coalesce(w.plan_artifact_json->>'$.review',0)=1";
 
 struct Of {
     goal: bool,
@@ -245,20 +247,34 @@ fn subject(db: &Connection, id: &str) -> Result<ReviewSubject> {
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let mut left = None;
     let mut all = Vec::new();
     if of.goal || of.split {
         for (task, ..) in parts(db, id, of.goal)? {
             all.push(part(db, &task)?.0);
         }
-    } else {
-        let row = race::row(db, id)?;
-        if let (Some(place), Some((snapshot, _))) = (row.workspace, row.snapshot) {
-            left = Some((
-                place.parse().map_err(|_| bad())?,
-                about.parse().map_err(|_| bad())?,
-                snapshot.parse().map_err(|_| bad())?,
-            ));
+    }
+    let ran: Vec<(String, String)> = db
+        .prepare(
+            "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION
+               SELECT w.id FROM work_items w JOIN tree ON w.parent_id=tree.id OR w.goal_id=tree.id)
+             SELECT w.id,w.title FROM tree JOIN work_items w ON w.id=tree.id
+             WHERE (w.id=?1 OR w.lifecycle='completed') AND w.execution_mode<>'wake_bot'
+               AND EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id) ORDER BY w.id",
+        )?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut left = Vec::new();
+    for (task, title) in ran {
+        let row = race::row(db, &task)?;
+        if let (Some(place), Some(by), Some((snapshot, _))) =
+            (row.workspace, row.session, row.snapshot)
+        {
+            left.push(Left {
+                title,
+                workspace: place.parse().map_err(|_| bad())?,
+                session: by.parse().map_err(|_| bad())?,
+                snapshot: snapshot.parse().map_err(|_| bad())?,
+            });
         }
     }
     let authors = db

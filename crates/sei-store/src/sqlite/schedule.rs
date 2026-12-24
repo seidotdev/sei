@@ -28,8 +28,10 @@ const TOLD: usize = 5;
 
 /// The Task `w` is not over with its last run.
 pub(super) const GOES_ON: &str = "(w.next_run_at IS NOT NULL OR w.trigger_kind='webhook')";
-/// What happened during a run waits for the end of it.
-const FREE: &str = "(trigger_kind<>'webhook' OR NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=work_items.id AND r.outcome IS NULL))";
+/// What happened during a run, or while somebody talks to the Session, waits for the end of that.
+const FREE: &str = "(trigger_kind<>'webhook' OR (NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=work_items.id AND r.outcome IS NULL)
+    AND NOT EXISTS(SELECT 1 FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
+      WHERE a.id=work_items.bound_agent_id AND p.status='delivering')))";
 
 /// Who waited this long for room goes first, however much waits for a person.
 const LONG: SignedDuration = SignedDuration::from_hours(4);
@@ -438,16 +440,34 @@ fn kept(tx: &Transaction<'_>, task: &str, at: &str) -> Result<Option<Kept>> {
     Ok(kept.map(|kept| serde_json::from_str(&kept)).transpose()?)
 }
 
-fn skip(tx: &Transaction<'_>, due: &DueRun, why: &str) -> Result<()> {
-    let task = due.task_id.to_string();
+fn skip(tx: &Transaction<'_>, task: &str, at: &str, why: &str) -> Result<()> {
     // It was changed meanwhile, or this was said before.
-    let Some(mut kept) = kept(tx, &task, &due.at)? else {
+    let Some(mut kept) = kept(tx, task, at)? else {
         return Ok(());
     };
-    kept.miss(1, &due.at, &due.at, why);
+    kept.miss(1, at, at, why);
     kept.waits = None;
-    let next = kept.after(Timestamp::now().max(time(&due.at)?))?;
-    kept.store(tx, &task, next)
+    let next = kept.after(Timestamp::now().max(time(at)?))?;
+    kept.store(tx, task, next)
+}
+
+/// It was to start by itself just now, and did not.
+pub(super) fn failed(tx: &Transaction<'_>, task: &str, why: &str) -> Result<()> {
+    let at_work: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE task_id=? AND outcome IS NULL)",
+        [task],
+        |r| r.get(0),
+    )?;
+    if at_work {
+        return Ok(());
+    }
+    wait(tx, task, &Value::Null)?;
+    let at: String = tx.query_row(
+        "SELECT next_run_at FROM work_items WHERE id=?",
+        [task],
+        |r| r.get(0),
+    )?;
+    skip(tx, task, &at, why)
 }
 
 /// A run for the time `at` is admitted: that time is over from here on. Returns what it makes up
@@ -638,6 +658,7 @@ impl super::StorePool {
         why: &str,
     ) -> sei_types::store::StoreResult<()> {
         let (due, why) = (due.clone(), why.to_owned());
-        self.queued(move |tx| skip(tx, &due, &why)).await
+        self.queued(move |tx| skip(tx, &due.task_id.to_string(), &due.at, &why))
+            .await
     }
 }

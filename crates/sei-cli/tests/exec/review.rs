@@ -114,6 +114,16 @@ fn a_review_counts_only_for_what_it_saw_and_accepts_nothing() {
     );
     refused(&t, &["complete", &task], NO_PART);
 
+    // What the user does in the Session since is no part of what the run left.
+    let (_, all, _) = tasks(&t.home, &["board", "--json"]);
+    let mut all = all.as_array().unwrap().iter();
+    let session = &all.find(|it| it["id"] == task).unwrap()["session_id"];
+    let session = session.as_str().unwrap();
+    let args = ["-p", "-r", session, &script("echo 9 >answer.txt")];
+    let out = sei(&t.home, "hang", &[&args[..], &PASS].concat());
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(last(&t, &task)["current"]["verdict"], "continue");
+
     // The user can ask somebody further away. That it is done is still for them to say.
     says(&t, "claude", "DONE", &[]);
     let (code, found, said) = tasks(
@@ -126,6 +136,8 @@ fn a_review_counts_only_for_what_it_saw_and_accepts_nothing() {
         (&review["independence"], &review["fallback"]),
         (&json!("cross_vendor"), &Value::Null)
     );
+    let shown = asked(&t).pop().unwrap();
+    assert!(shown.contains("-2\n+3") && !shown.contains("+9"), "{shown}");
     assert_eq!(
         (t.lifecycle(&task).as_str(), found["earlier"].as_u64()),
         ("open", Some(1))
@@ -209,7 +221,7 @@ fn a_goal_is_done_when_all_its_tasks_are_and_somebody_else_says_so() {
     );
     let shown = asked(&t).pop().unwrap();
     assert!(
-        shown.contains("First") && shown.contains("Second") && !shown.contains("<changes>"),
+        shown.contains("Second") && shown.contains("Of the Task \"First\":\ndiff"),
         "{shown}"
     );
     assert_eq!(t.lifecycle(&goal), "open");

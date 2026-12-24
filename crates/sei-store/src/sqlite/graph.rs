@@ -778,7 +778,14 @@ pub(super) fn change(
             super::feed::unchanged(tx, &id, seen)?;
         }
         match change {
-            WorkItemChange::Approve => approve(tx, &id)?,
+            WorkItemChange::Approve => {
+                if seen.is_none() {
+                    let grows = format!("w.plan_status='draft' AND {}", super::channels::FROM);
+                    let why = "somebody outside can still add to it, so say which version you read; `sei feed list` shows both";
+                    refuse(against(tx, &id, &[(&grows, why)])?)?;
+                }
+                approve(tx, &id)?;
+            }
             WorkItemChange::Complete => complete(tx, &id)?,
             WorkItemChange::Cancel => {
                 super::bots::turned_down(tx, &id)?;

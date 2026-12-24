@@ -442,12 +442,17 @@ fn a_session_moves_with_its_files_and_the_space_can_leave_all_sessions_to_others
     fs::set_permissions(&packs, mode(0o700)).unwrap();
     ask("echo here >stayed.txt");
     assert!(root.join("stayed.txt").exists());
-    // Nor does one that cannot be reached.
+    // Nor does one that cannot be reached, and what may only be there is not left behind unsaid.
+    done(home, &["session", "move", session, "--worker", "one"]);
     let mut one = one;
     one.lose();
     wait_for("that to be seen", || worker(home, "one")["online"] == false);
     let said = refused(home, &["session", "move", session, "--worker", "one"]);
     assert!(said.contains("not connected"), "{said}");
+    let said = refused(home, &["session", "move", session, "--worker", "local"]);
+    assert!(said.contains("files that are not here yet"), "{said}");
+    done(home, &["worker", "remove", "one", "--force"]);
+    done(home, &["session", "move", session, "--worker", "local"]);
     ask("echo still >here.txt");
     assert!(root.join("here.txt").exists());
 }

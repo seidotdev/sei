@@ -264,6 +264,20 @@ fn show(found: &Value) {
                 println!("    asked for by the program {:?}", line(program));
             }
             quote(details["objective"].as_str().unwrap_or_default());
+            let before = &details["refused_before"];
+            if before.is_object() {
+                let named = |of, key| match text(of, key) {
+                    none if none.is_empty() => "no version".to_owned(),
+                    version => version,
+                };
+                println!(
+                    "    You refused this for {} on {}: {}. This one is for {}.",
+                    named(before, "version"),
+                    text(before, "at").get(..10).unwrap_or_default(),
+                    line(&text(before, "title")),
+                    named(before, "now")
+                );
+            }
             if let Some(done) = details["done_when"].as_str() {
                 println!("    It is done when:");
                 quote(done);

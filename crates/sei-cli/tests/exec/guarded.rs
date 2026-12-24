@@ -81,11 +81,12 @@ impl Guard {
             .author
             .sei(&["plugin", "pack", "guard", "--key", key, "--out", "g"]);
         assert!(made.status.success(), "{}", text(&made.stderr));
-        let made = text(&made.stdout);
-        let digest = made.trim().rsplit_once("digest ").unwrap().1;
         let file = self.author.0.path().join("g");
-        let install = ["plugin", "install", file.to_str().unwrap(), "--project"];
-        self.done(&[&install[..], &[&self.project, "--approve", digest]].concat());
+        let file = file.to_str().unwrap();
+        let approval = approval(file);
+        let approval: Vec<_> = approval.iter().map(String::as_str).collect();
+        let install = ["plugin", "install", file, "--project", &self.project];
+        self.done(&[&install[..], &approval].concat());
         let list = self.json(&["plugin", "list", "--project", &self.project, "--json"]);
         list["plugins"][0]["id"].as_str().unwrap().to_owned()
     }

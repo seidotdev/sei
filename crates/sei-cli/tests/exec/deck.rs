@@ -324,6 +324,20 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
 
         // One with everything lets others in, with no more than it has, and without this machine.
         let (full, _full) = device(&remote::invite(home, &["--allow", "all"])).await;
+
+        // Two devices may choose the same ID: the stop of the second is not that of the first.
+        let stop = input("command", "estop.trigger", &json!({}));
+        for client in [&full, &few] {
+            let (status, said) = ask(client, &stop).await.unwrap();
+            assert_eq!(status, 200, "{said}");
+            let stops = does(&full, "query", "estop.status", json!({})).await;
+            let stops = stops.unwrap();
+            let at = stops["stops"][0]["at"].as_str().expect("it is in force");
+            let release = json!({ "at": at });
+            does(&full, "command", "estop.release", release)
+                .await
+                .unwrap();
+        }
         let purge = json!({ "allow": ["history.purge"] });
         assert_eq!(
             does(&full, "command", "device.pair_create", purge).await,

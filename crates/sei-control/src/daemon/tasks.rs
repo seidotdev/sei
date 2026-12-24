@@ -1,8 +1,9 @@
 //! Tasks and Goals as a client creates and reads them, how a run of one is accepted, and how it
 //! goes from one step to the next, across restarts and while it rests.
 use super::*;
+use crate::interaction::invalid;
 use crate::{cancel, verify::Gate};
-use sei_store::{FailureStore, TaskStore};
+use sei_store::{FailureStore, FeedStore, TaskStore};
 use sei_types::{
     id::WorkItemId,
     schema::WorkItemKind,
@@ -13,30 +14,26 @@ use sei_types::{
 };
 use std::time::SystemTime;
 
-fn invalid(message: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, message)
-}
-
 fn items(params: &Value, name: &str) -> Result<Vec<WorkItemId>, SeiError> {
     let given = match &params[name] {
         Value::Null => return Ok(Vec::new()),
         Value::Array(given) => given,
-        _ => return Err(invalid(&format!("{name} is a list of full Task IDs"))),
+        _ => return Err(invalid(format!("{name} is a list of full Task IDs"))),
     };
     let ids = given
         .iter()
         .map(|id| id.as_str().unwrap_or_default().parse());
     ids.collect::<Result<_, _>>()
-        .map_err(|_| invalid(&format!("{name} is a list of full Task IDs")))
+        .map_err(|_| invalid(format!("{name} is a list of full Task IDs")))
 }
 
 fn item(params: &Value, name: &str) -> Result<Option<WorkItemId>, SeiError> {
     let id = params[name].as_str().map(str::parse).transpose();
-    id.map_err(|_| invalid(&format!("{name} must be a full Task or Goal ID")))
+    id.map_err(|_| invalid(format!("{name} must be a full Task or Goal ID")))
 }
 
 fn budget(params: &Value) -> Result<Option<sei_types::policy::Budget>, SeiError> {
-    serde_json::from_value(params["budget"].clone()).map_err(|e| invalid(&format!("budget: {e}")))
+    serde_json::from_value(params["budget"].clone()).map_err(|e| invalid(format!("budget: {e}")))
 }
 
 pub(super) async fn create(
@@ -241,7 +238,7 @@ pub(super) async fn change(
         Value::Null => Ok(None),
         given => (given.as_u64().and_then(|n| u32::try_from(n).ok()))
             .map(Some)
-            .ok_or_else(|| invalid(&format!("{name} is a whole number"))),
+            .ok_or_else(|| invalid(format!("{name} is a whole number"))),
     };
     let mut cut = false;
     let change = match method {
@@ -293,7 +290,17 @@ pub(super) async fn change(
     // A suggestion is only that until somebody approves it, and then it is carried out.
     let suggested = matches!(change, WorkItemChange::Approve)
         && (store.work_items(Some(id)).await?.first()).is_some_and(|t| t.proposed);
-    let stuck = (store.change_work_item(&StoreCaller::Host, &key, id, &change)).await?;
+    let stuck = match (&change, params["version"].as_str()) {
+        (WorkItemChange::Approve, Some(seen)) if seen.len() < super::feed::SEEN => {
+            return Err(invalid(
+                "that is too little of the version to tell it from another",
+            ));
+        }
+        (WorkItemChange::Approve, Some(seen)) => {
+            store.answer_task(None, &key, id, &change, seen).await?
+        }
+        _ => (store.change_work_item(&StoreCaller::Host, &key, id, &change)).await?,
+    };
     let mut done = changed(shared, id, &change, suggested, stuck).await?;
     if cut {
         done["redacted"] = json!(true);
@@ -367,7 +374,7 @@ pub(super) async fn accept_retry(
         let asked = json!({ "harness": choice["provider"], "model": choice["model"],
             "pass_env": names, "background": params["background"],
             "interactive": params["interactive"] });
-        return accept(shared, &asked, key, task, Some(run.run_id), None).await;
+        return accept(shared, &asked, key, task, Some(run.run_id), None, false).await;
     }
     Err(invalid("there is no such run"))
 }
@@ -390,11 +397,12 @@ pub(super) async fn accept_run(
     shared: &Shared,
     params: &Value,
     key: Option<String>,
+    for_lead: bool,
 ) -> Result<(Value, Option<Launch>), SeiError> {
     let task_id = item(params, "work_item_id")?.ok_or_else(|| invalid("a Task ID is required"))?;
     let found = shared.store.work_items(Some(task_id)).await?;
     let task: WorkItemView = (found.into_iter().next()).ok_or_else(|| invalid("no such Task"))?;
-    accept(shared, params, key, task, None, None).await
+    accept(shared, params, key, task, None, None, for_lead).await
 }
 
 async fn accept(
@@ -404,6 +412,7 @@ async fn accept(
     task: WorkItemView,
     retry: Option<String>,
     scheduled_at: Option<String>,
+    for_lead: bool,
 ) -> Result<(Value, Option<Launch>), SeiError> {
     let key = key.ok_or_else(|| invalid("a run needs an idempotency key"))?;
     let task_id: WorkItemId = task.id.parse().map_err(internal)?;
@@ -530,8 +539,8 @@ async fn accept(
         fresh_context,
         reviewed,
         retry,
-        // Only a Bot sends out batches.
         batch: None,
+        for_lead,
         scheduled_at,
         launch: launch(&place, &gate),
     };
@@ -734,7 +743,7 @@ pub(super) async fn drop_step(
     let dropped = (shared.store.drop_step(session.session_id, cancelled, why)).await;
     // One that is still open is taken up by the next daemon.
     dropped.unwrap_or_else(|e| {
-        eprintln!("sei: a run was not closed: {}", e.message);
+        crate::log!("sei: a run was not closed: {}", e.message);
         None
     })
 }
@@ -766,7 +775,7 @@ pub(super) async fn wake(shared: Arc<Shared>, mut left: Vec<DueStep>) {
                 let next = match due(&shared, std::mem::take(&mut left)).await {
                     Ok(next) => next,
                     Err(e) => {
-                        eprintln!("sei: what is due was not read: {}", e.message);
+                        crate::log!("sei: what is due was not read: {}", e.message);
                         Some(sei_worker::session::SWEEP)
                     }
                 };
@@ -804,8 +813,8 @@ async fn due(shared: &Arc<Shared>, left: Vec<DueStep>) -> Result<Option<Duration
             let session = step.session_id;
             if let Err(e) = go_on(&own, step).await {
                 match own.store.drop_step(session, false, &e.message).await {
-                    Ok(_) => eprintln!("sei: the run of {session} did not go on: {}", e.message),
-                    Err(e) => eprintln!("sei: a run was not closed: {}", e.message),
+                    Ok(_) => crate::log!("sei: the run of {session} did not go on: {}", e.message),
+                    Err(e) => crate::log!("sei: a run was not closed: {}", e.message),
                 }
             }
             own.update(|life| life.turns -= 1);
@@ -843,7 +852,17 @@ async fn scheduled(shared: &Arc<Shared>) -> Result<(), SeiError> {
         let key = Some(format!("schedule/{}/{}", next.task_id, next.at));
         let task = shared.store.work_items(Some(next.task_id)).await?.pop();
         let Some(task) = task else { continue };
-        match accept(shared, &asked, key, task, None, Some(next.at.clone())).await {
+        match accept(
+            shared,
+            &asked,
+            key,
+            task,
+            None,
+            Some(next.at.clone()),
+            false,
+        )
+        .await
+        {
             Ok((_, launch)) => bots::go(shared, launch),
             // The next daemon does it.
             Err(e) if e.code == ErrorCode::DaemonShuttingDown => {}
@@ -937,7 +956,7 @@ async fn leads(shared: &Arc<Shared>) -> Result<(), SeiError> {
         let asked = json!({ "work_item_id": next.work_item_id, "background": true });
         // After a crash in between, it is still the same run.
         let key = Some(format!("duty/{}", next.duty_id));
-        let run = match accept_run(shared, &asked, key).await {
+        let run = match accept_run(shared, &asked, key, true).await {
             Ok((accepted, launch)) => {
                 bots::go(shared, launch);
                 accepted["run"]["run_id"].as_str().map(str::to_owned)
@@ -945,7 +964,7 @@ async fn leads(shared: &Arc<Shared>) -> Result<(), SeiError> {
             // The next daemon does it.
             Err(e) if e.code == ErrorCode::DaemonShuttingDown => continue,
             Err(e) => {
-                eprintln!("sei: {} did not go on: {}", next.work_item_id, e.message);
+                crate::log!("sei: {} did not go on: {}", next.work_item_id, e.message);
                 None
             }
         };

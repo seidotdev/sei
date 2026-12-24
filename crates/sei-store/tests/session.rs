@@ -2774,6 +2774,7 @@ mod handover {
                 reviewed: false,
                 retry: None,
                 batch: None,
+                for_lead: false,
                 scheduled_at: None,
                 launch: json!({ "place": "here" }),
             }
@@ -4962,6 +4963,59 @@ mod handover {
                     assert!(wakes(&pool).is_empty());
                     change(&pool, "rest", rest[1], Cancel).unwrap();
                     assert_eq!(wakes(&pool).len(), 1);
+                }
+
+                #[test]
+                fn what_a_bot_started_comes_back_to_it() {
+                    // The split only gives each Bot a harness.
+                    let (dir, pool, ..) = split(1);
+                    let whole = create(&pool, draft(&pool, "of the Bot")).unwrap();
+                    let parts: Vec<_> = (0..4)
+                        .map(|i| part(&pool, &format!("its {i}"), whole, &[]).unwrap())
+                        .collect();
+                    let start = |task: WorkItemId, key: &str, for_lead| {
+                        let workspace: String = db(&dir)
+                            .query_row("SELECT id FROM workspaces", [], |r| r.get(0))
+                            .unwrap();
+                        let to = RunRequest {
+                            workspace_id: Some(workspace.parse().unwrap()),
+                            for_lead,
+                            ..request(task, key, Some("codex"))
+                        };
+                        run(&pool, &to).unwrap()
+                    };
+                    let first = start(parts[0], "b0", true);
+                    let second = start(parts[1], "b1", true);
+                    end(&pool, &first.session, Outcome::Succeeded, "t");
+                    assert!(wakes(&pool).is_empty(), "one is still at work");
+                    // One that starts meanwhile is of the same batch, and a failure cannot wait.
+                    let third = start(parts[2], "b2", true);
+                    end(&pool, &third.session, Outcome::Failed, "t");
+                    let woken = wakes(&pool);
+                    assert_eq!(woken.len(), 1);
+                    assert_eq!(woken[0].run_id.as_ref(), Some(&third.run_id));
+                    assert_eq!(woken[0].work_item_id, whole.to_string());
+                    end(&pool, &second.session, Outcome::Succeeded, "t");
+                    let woken = wakes(&pool);
+                    assert_eq!((woken.len(), &woken[0].run_id), (1, &None));
+                    assert!(wakes(&pool).is_empty());
+
+                    // What a person starts is theirs.
+                    let own = start(parts[3], "b3", false);
+                    end(&pool, &own.session, Outcome::Failed, "t");
+                    assert!(wakes(&pool).is_empty());
+
+                    // Nobody waits for a Task that is part of nothing, but a failure is told.
+                    let alone = create(&pool, draft(&pool, "alone")).unwrap();
+                    let run = start(alone, "b4", true);
+                    end(&pool, &run.session, Outcome::Succeeded, "t");
+                    assert!(wakes(&pool).is_empty());
+                    let run = start(alone, "b5", true);
+                    end(&pool, &run.session, Outcome::Failed, "t");
+                    let woken = wakes(&pool);
+                    assert_eq!(woken.len(), 1);
+                    assert_eq!(woken[0].work_item_id, alone.to_string());
+                    assert_eq!(woken[0].run_id.as_ref(), Some(&run.run_id));
                 }
 
                 #[test]

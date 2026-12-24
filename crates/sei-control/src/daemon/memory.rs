@@ -1,6 +1,7 @@
 //! What a Bot keeps between conversations: how its owner sees and changes it, what the Bot is told
 //! of it, and having a model without tools say what can go when there is little room left.
 use super::*;
+use crate::interaction::invalid;
 use sei_store::{MemoryStore, StopStore};
 use sei_types::{
     memory::{self, Memory, MemoryChange, NewNote, News, Told},
@@ -23,10 +24,6 @@ const TIDY: &str = "You tidy up the notes that an agent keeps between conversati
     preference of the user, a decision or a warning stays unless another note replaces it. If you \
     are not sure, leave it. At most a quarter of the notes can go at once. `{\"changes\":[]}` is a \
     good answer.";
-
-fn invalid(message: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, message)
-}
 
 pub(super) async fn get(view: &View, params: &Value) -> Result<Value, SeiError> {
     let bot = bots::one(view, params["bot"].as_str().unwrap_or_default()).await?;
@@ -76,7 +73,7 @@ pub(super) async fn change(
                 return Err(invalid("there is nothing in that file"));
             }
             if let Some((line, _)) = parts.iter().find(|(_, t)| t.len() > memory::LONGEST) {
-                return Err(invalid(&format!(
+                return Err(invalid(format!(
                     "what starts at line {line} is longer than 1,000 bytes; split it with an empty line"
                 )));
             }
@@ -181,7 +178,7 @@ pub(super) async fn look(shared: &Arc<Shared>) -> Result<(), SeiError> {
                 Err(e) => Err(e),
             };
             if let Err(e) = done {
-                eprintln!("sei: the notes of {bot} were not tidied up: {}", e.message);
+                crate::log!("sei: the notes of {bot} were not tidied up: {}", e.message);
             }
             own.update(|life| life.turns -= 1);
         });

@@ -256,6 +256,10 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         };
         let over_budget = kind == "failed" && budget::used_up(db, &row.id)?.is_some();
         let blocks = waiting_for(db, Some(&row.id))?;
+        let refused = match kind {
+            "proposal" => super::patrols::refused_before(db, &row.id)?,
+            _ => None,
+        };
         cards.push(versioned(FeedCard {
             card_id: row.id.clone(),
             kind: kind.into(),
@@ -268,7 +272,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             lead: row.lead,
             options,
             details: json!({ "objective": row.objective, "done_when": row.done_when,
-                "reworded": row.reworded, "program": row.program, "race": row.race, "review": review, "run_id": row.run, "outcome": row.outcome, "reason": row.missed.or(row.reason), "over_budget": over_budget }),
+                "reworded": row.reworded, "refused_before": refused, "program": row.program, "race": row.race, "review": review, "run_id": row.run, "outcome": row.outcome, "reason": row.missed.or(row.reason), "over_budget": over_budget }),
             blocks,
             created_at: row.updated_at,
         })?);

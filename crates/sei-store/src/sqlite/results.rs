@@ -427,7 +427,8 @@ pub(super) fn deliver(tx: &Transaction<'_>, task: &str) -> Result<()> {
                  JOIN run_attempts t ON t.run_id=r.id AND t.attempt_no=r.attempt_no
                  JOIN timeline_events e ON e.physical_session_id=t.physical_session_id AND e.seq>w.context_reset_seq
                    AND e.kind='message.assistant' AND e.codec=0 AND e.subagent_key IS NULL
-                 WHERE w.id=? AND w.project_id IS NOT NULL AND NOT {OUTSIDE} ORDER BY e.seq DESC LIMIT 1"
+                 JOIN agents a ON a.id=e.agent_id
+                 WHERE w.id=? AND w.project_id IS NOT NULL AND NOT {OUTSIDE} AND NOT {HEARD} ORDER BY e.seq DESC LIMIT 1"
             ),
             [task],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),

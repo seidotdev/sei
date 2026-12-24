@@ -408,7 +408,7 @@ pub(super) async fn look_up_left(shared: &Arc<Shared>) {
     let left = match shared.store.unsettled_effects().await {
         Ok(left) if left.is_empty() => return,
         Ok(left) => left,
-        Err(e) => return eprintln!("sei: earlier pushes were not looked up: {}", e.message),
+        Err(e) => return crate::log!("sei: earlier pushes were not looked up: {}", e.message),
     };
     let (requests, left): (Vec<_>, Vec<_>) =
         (left.into_iter()).partition(|effect| effect.action == REQUEST);
@@ -417,7 +417,7 @@ pub(super) async fn look_up_left(shared: &Arc<Shared>) {
     let host = looking(shared);
     tokio::spawn(async move {
         if let Err(e) = effects::settle(&host.shared.store, &host, left).await {
-            eprintln!("sei: earlier pushes were not looked up: {}", e.message);
+            crate::log!("sei: earlier pushes were not looked up: {}", e.message);
         }
     });
 }

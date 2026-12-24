@@ -72,6 +72,8 @@ pub(crate) struct Turn {
     pub hold: watch::Sender<bool>,
     /// All that the Worker started was seen to stand still.
     pub frozen: std::sync::atomic::AtomicBool,
+    /// The plugin whose harness works in it, and which version of that.
+    pub engine: Mutex<Option<(sei_types::id::PluginId, String)>>,
     /// What the user's editor lends for this turn.
     pub lent: std::sync::OnceLock<Lent>,
     /// What went to the model through Sei. Unset where nothing does, or not all of it was seen.
@@ -97,6 +99,7 @@ impl Turn {
             cancel: watch::channel(false).0,
             hold: watch::channel(false).0,
             frozen: Default::default(),
+            engine: Default::default(),
             lent: Default::default(),
             calls: Default::default(),
             steer: Notify::new(),

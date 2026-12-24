@@ -136,9 +136,15 @@ pub fn kept(home: &Path, project: ProjectId) -> PathBuf {
     home.join("deliveries").join(format!("{project}.git"))
 }
 
+/// Held while something is made in one of these repositories that has no name in it yet, and alone
+/// to clean one up.
+pub(crate) static LINES: RwLock<()> = RwLock::const_new(());
+
 /// Remove the Git refs of the snapshots that a purge took out of use, also from the repository a
-/// worktree that is gone belonged to. Files of plain folders are the store's own.
+/// worktree that is gone belonged to, and what they held from Sei's own. Files of plain folders are
+/// the store's own.
 pub async fn forget_purged(home: &Path, store: &StorePool) -> Result<(), SeiError> {
+    let (mut gone, mut used) = (Vec::new(), std::collections::BTreeSet::new());
     for snapshot in store.discarded_checkpoints().await? {
         let Ok(Refs::Git { repos }) = serde_json::from_value(snapshot.refs_json) else {
             continue;
@@ -149,6 +155,7 @@ pub async fn forget_purged(home: &Path, store: &StorePool) -> Result<(), SeiErro
         dirs.extend((members.into_iter().flatten().flatten()).map(|m| m.repo_path.into()));
         dirs.push(store.project(ws.project_id).await?.root_path.into());
         let kept = kept(home, ws.project_id);
+        used.insert(kept.clone());
         let id = snapshot.id.to_string();
         blocking(move || {
             dirs.iter().try_for_each(|dir| {
@@ -158,7 +165,20 @@ pub async fn forget_purged(home: &Path, store: &StorePool) -> Result<(), SeiErro
             delivery::forget(&kept, &id)
         })
         .await?;
-        store.checkpoint_removed(snapshot.id).await?;
+        gone.push(snapshot.id);
+    }
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let alone = LINES.write().await;
+    // It goes on when nobody waits for it any more, and so does what keeps the others away.
+    blocking(move || {
+        let _alone = alone;
+        used.iter().try_for_each(|dir| delivery::prune(dir))
+    })
+    .await?;
+    for id in gone {
+        store.checkpoint_removed(id).await?;
     }
     Ok(())
 }

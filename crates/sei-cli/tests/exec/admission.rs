@@ -120,6 +120,24 @@ fn a_harness_gets_work_only_after_it_was_seen_to_do_all_that_it_must_the_way_it_
     fs::write(&settings, format!("model = \"m\"\n{trusts}")).unwrap();
     done(home, &go_on);
     assert_eq!(kept(home).len(), 3);
+    // So it is with a rule for what it runs without asking, and with another login.
+    fs::create_dir_all(home.join(".codex/rules")).unwrap();
+    let rule = "prefix_rule(pattern=[\"rm\"], decision=\"allow\")\n";
+    fs::write(home.join(".codex/rules/default.rules"), rule).unwrap();
+    done(home, &go_on);
+    assert_eq!(kept(home).len(), 4);
+    for (n, account) in ["one", "two"].into_iter().enumerate() {
+        let login = format!(r#"{{"tokens":{{"account_id":"{account}","access_token":"{n}"}}}}"#);
+        fs::write(home.join(".codex/auth.json"), login).unwrap();
+        done(home, &["provider", "check", "codex"]);
+        done(home, &go_on);
+    }
+    let seen = kept(home).len();
+    // A new token of the same login is nothing new.
+    let login = r#"{"tokens":{"account_id":"two","access_token":"new"}}"#;
+    fs::write(home.join(".codex/auth.json"), login).unwrap();
+    done(home, &go_on);
+    assert_eq!(kept(home).len(), seen);
 
     // The same version from another build, which does what nobody allowed.
     like(home, "free");
@@ -161,6 +179,8 @@ fn a_harness_gets_work_only_after_it_was_seen_to_do_all_that_it_must_the_way_it_
         ],
     );
     assert_eq!((threads(), done(home, &["agents"])), before);
+    // Its own screen is the same harness, held in the same way.
+    refused(home, &["attach", &session, "--ui", "tui"], &why);
     like(home, "");
     done(home, &["provider", "check", "codex"]);
     done(home, &go_on);

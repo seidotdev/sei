@@ -801,6 +801,16 @@ async fn a_purged_snapshot_leaves_the_repository_even_when_its_worktree_is_gone(
     let to = format!("HEAD:{}", work(&ids[0]));
     git(&repo, &["push", "-q", lines.to_str().unwrap(), &to]);
     git(&repo, &["update-ref", &work(&ids[0]), "HEAD"]);
+    let held = git(&repo, &["rev-parse", "HEAD:"]);
+    let has = |what: &str| {
+        let mut git = Command::new("git");
+        git.arg("-C").arg(&lines).args(["cat-file", "-e", what]);
+        git.output().unwrap().status.success()
+    };
+    // Loose and packed alike.
+    git(&lines, &["repack", "-a", "-d", "-q"]);
+    let loose = git(&lines, &["commit-tree", &held, "-m", "in no pack"]);
+    assert!(has(&held) && has(&loose));
     let before = observable(&repo);
     purged(&ids[0]);
     let why = checkpoints.rollback(ids[0]).await.unwrap_err();
@@ -816,6 +826,7 @@ async fn a_purged_snapshot_leaves_the_repository_even_when_its_worktree_is_gone(
         [name(&ids[1]), name(&ids[2])]
     );
     assert_eq!(git(&lines, &["for-each-ref"]), "");
+    assert!(!has(&held) && !has(&loose), "what it held is still there");
     assert!(checkpoints.diff(ids[0], None).await.is_err());
 
     // The directory it was taken in is gone, and somebody removed the ref already.

@@ -2,6 +2,7 @@
 //! that the application offered with a message, or to answer a question. Sei only passes it on. It
 //! hands each to one device, once, and gives all answers back together.
 use super::*;
+use crate::interaction::invalid;
 use sei_store::CallStore;
 use sei_types::{
     id::{DeviceId, EffectId, EventId, PhysicalSessionId, QueueItemId},
@@ -18,10 +19,6 @@ const TOOLS: usize = 256 * 1024;
 const ANSWERS: usize = 8 * 1024 * 1024;
 /// How much of an answer is in the history, in bytes.
 const SAID: usize = 2000;
-
-fn invalid(why: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, why)
-}
 
 fn device(caller: Caller) -> Option<DeviceId> {
     match caller {
@@ -57,7 +54,7 @@ struct Tool {
 /// The tools that go with one message to an agent elsewhere, as they are kept with it.
 pub(super) fn offered(caller: Caller, given: &Value) -> Result<Value, SeiError> {
     let tools: Vec<Tool> = serde_json::from_value(given["tools"].clone())
-        .map_err(|e| invalid(&format!("offers.tools: {e}")))?;
+        .map_err(|e| invalid(format!("offers.tools: {e}")))?;
     if tools.len() > MOST || given.to_string().len() > TOOLS {
         return Err(invalid("offer 64 tools at most, with 256 KB in all"));
     }
@@ -73,13 +70,13 @@ pub(super) fn offered(caller: Caller, given: &Value) -> Result<Value, SeiError> 
             ));
         }
         if !names.insert(name.clone()) {
-            return Err(invalid(&format!("two tools are called {name}")));
+            return Err(invalid(format!("two tools are called {name}")));
         }
         if tool.parameters.is_null() {
             tool.parameters = json!({ "type": "object" });
         }
         jsonschema::validator_for(&tool.parameters)
-            .map_err(|e| invalid(&format!("the parameters of {name}: {e}")))?;
+            .map_err(|e| invalid(format!("the parameters of {name}: {e}")))?;
         // One that does not say what it does may do anything.
         let effect = tool.effect.get_or_insert_with(|| "write".into());
         if !matches!(effect.as_str(), "read" | "write") {
@@ -403,8 +400,8 @@ pub(super) async fn answer(view: &View, params: &Value) -> Result<Value, SeiErro
     if let (true, CallAnswer::Done(content), form @ Value::Object(_)) =
         (call.question, &given, &call.about["responseSchema"])
     {
-        let form = jsonschema::validator_for(form).map_err(|e| invalid(&e.to_string()))?;
-        (form.validate(content)).map_err(|e| invalid(&format!("the answer does not fit: {e}")))?;
+        let form = jsonschema::validator_for(form).map_err(|e| invalid(e.to_string()))?;
+        (form.validate(content)).map_err(|e| invalid(format!("the answer does not fit: {e}")))?;
     }
     let others = view.store.open_calls(call.session).await?.into_iter();
     let others = others.filter(|one| one.id != call.id);

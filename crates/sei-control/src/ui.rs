@@ -71,7 +71,7 @@ pub(crate) enum Up {
     /// What came of a function that the client was asked to run.
     Answer { id: String },
     /// The client could not show it.
-    Fault { code: String, message: String },
+    Fault,
 }
 
 /// Why a panel that somebody else made is not taken.

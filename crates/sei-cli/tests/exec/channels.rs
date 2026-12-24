@@ -397,6 +397,10 @@ fn cards(home: &Path) -> Vec<Value> {
     list["cards"].as_array().unwrap().clone()
 }
 
+pub fn seen(card: &Value) -> &str {
+    &card["version"].as_str().unwrap()[..8]
+}
+
 fn respond(home: &Path, card: &Value, choice: &str) {
     let of = |key: &str| card[key].as_str().unwrap().to_owned();
     let (id, version) = (of("card_id"), of("version"));
@@ -455,7 +459,9 @@ fn a_telegram_message_starts_nothing_and_only_an_approved_answer_goes_out_once()
         "{shown}"
     );
     let task = hers["work_item_id"].as_str().unwrap();
-    done(home, &["tasks", "approve", task]);
+    let said = refused(home, &["tasks", "approve", task]);
+    assert!(said.contains("which version you read"), "{said}");
+    done(home, &["tasks", "approve", task, "--seen", seen(&hers)]);
     let said = refused(home, &[&["tasks", "run", task][..], &PASS].concat());
     assert!(said.contains("only in a sandbox"), "{said}");
     done(home, &["tasks", "cancel", task]);
@@ -466,11 +472,9 @@ fn a_telegram_message_starts_nothing_and_only_an_approved_answer_goes_out_once()
     let reply = json!({ "text": answer });
     service.says(2, 1, &format!("fake:diary sei_reply {reply}"));
     wait_for("the next suggestion", || cards(home).len() == 1);
-    let mine = cards(home).remove(0)["work_item_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    done(home, &["tasks", "approve", &mine]);
+    let card = cards(home).remove(0);
+    let mine = card["work_item_id"].as_str().unwrap().to_owned();
+    done(home, &["tasks", "approve", &mine, "--seen", seen(&card)]);
     done(home, &[&["tasks", "run", &mine][..], &PASS].concat());
     let gate = cards(home)
         .into_iter()
@@ -950,6 +954,29 @@ fn webhook_rejects_invalid_hmac_and_filters_irrelevant_payloads_before_waking_mo
     assert_eq!(lines.len(), 7, "one for each notice: {events}");
     assert!(lines[6].contains("acme/api#43  ann: nothing, because it does not have the values"));
     assert!(lines[5].ends_with(": runs a Task") && lines[4].contains("told of it before"));
+
+    // What happens while the user talks to its Session waits for the end of that, and no longer.
+    let session = item()["session_id"].as_str().unwrap().to_owned();
+    wait_for("the run to end", || {
+        let all = done(home, &["agents"]);
+        let mut of = all.lines().filter(|line| line.starts_with(&session));
+        of.next().is_some_and(|line| !line.contains("running"))
+    });
+    let chat = [&["resume", &session][..], &PASS, &["Wait fake:hang"]].concat();
+    let mut chat = with_keys(home, &chat)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let turns = || fs::read_to_string(home.join("turns.log")).unwrap();
+    wait_for("the chat", || turns().lines().count() == 2);
+    assert_eq!(post(address, PR, "xh", &event(42, "h"), HOOK_KEY), 202);
+    // As long as others could still come, and a little more.
+    std::thread::sleep(Duration::from_secs(18));
+    assert!(waits() && runs() == 1);
+    done(home, &["stop", &session]);
+    assert!(!chat.wait().unwrap().success());
+    wait_for("the next run", || runs() == 2);
 }
 
 #[test]

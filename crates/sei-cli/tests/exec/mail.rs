@@ -1,5 +1,5 @@
 //! A mailbox, against a server for IMAP and SMTP on this machine.
-use super::channels::{done, parsed, refused};
+use super::channels::{done, parsed, refused, seen};
 use super::*;
 use serde_json::{Value, json};
 use std::{
@@ -231,7 +231,7 @@ auth = "env://MAIL_KEY"
         "{shown}"
     );
     let task = hers[0]["work_item_id"].as_str().unwrap();
-    done(home, &["tasks", "approve", task]);
+    done(home, &["tasks", "approve", task, "--seen", seen(&hers[0])]);
     let said = refused(home, &[&["tasks", "run", task][..], &PASS].concat());
     assert!(said.contains("only in a sandbox"), "{said}");
     assert!(!home.join("turns.log").exists() && post.lock().unwrap().sent.is_empty());

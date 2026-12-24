@@ -1,6 +1,7 @@
 //! What leaves a project, as its hooks see it: who may say no is asked before it is done, and who
 //! only looks is told afterwards. No approval of a person takes the place of that answer.
 use super::*;
+use crate::interaction::invalid;
 use sei_plugin::hook::{Act, Asked, Verdict};
 use sei_store::PluginStore;
 use sei_types::store::PluginHook;
@@ -113,7 +114,7 @@ pub(super) async fn observed(
 ) {
     let hooks = match hooks(shared, project, act, false).await {
         Ok(hooks) => hooks,
-        Err(e) => return eprintln!("sei: nobody was told of {id}: {e}"),
+        Err(e) => return crate::log!("sei: nobody was told of {id}: {e}"),
     };
     let became = match state {
         "sent" => "done",
@@ -129,7 +130,7 @@ pub(super) async fn observed(
     for hook in hooks.into_iter().filter(|hook| hook.broken.is_none()) {
         if shared.guards.waiting.fetch_add(1, Ordering::Relaxed) >= WAITING {
             shared.guards.waiting.fetch_sub(1, Ordering::Relaxed);
-            eprintln!(
+            crate::log!(
                 "sei: {} was not told of {id}: it is too far behind",
                 hook.hook
             );
@@ -148,10 +149,6 @@ pub(super) async fn observed(
     }
 }
 
-fn invalid(why: &str) -> SeiError {
-    error(ErrorCode::InvalidParams, why)
-}
-
 pub(super) async fn add(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
     let hook = params["hook"].as_str().unwrap_or_default();
     let plugin = plugins::plugin_of(params)?;
@@ -168,6 +165,6 @@ pub(super) async fn end(shared: &Shared, params: &Value) -> Result<Value, SeiErr
 }
 
 pub(super) async fn list(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
-    let project = plugins::project_of(params)?;
+    let project = super::project_id(params)?;
     Ok(json!({ "hooks": shared.store.plugin_hooks(project).await? }))
 }
