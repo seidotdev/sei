@@ -6,6 +6,7 @@ mod capture;
 mod claude;
 mod codex;
 mod diary;
+pub use agui::PANEL;
 pub use diary::SHARED;
 pub mod installer;
 mod lines;
@@ -24,6 +25,7 @@ pub use acp::UNCONTAINED;
 use capture::Capture;
 pub use capture::{Pending, PendingKind};
 use sei_types::limit::{Reached, Window};
+use sei_types::policy::IN_PANEL;
 use sei_types::store::{
     Asked as Wanted, Cause, Handover, HandoverState, Limit, Opened, QUESTION, Said, SteerState,
     Usage,
@@ -444,13 +446,18 @@ impl Session {
     }
 
     /// Send the prompt and return the ID its turn will report. No retry, whatever happens.
-    async fn send(&mut self, prompt: &str, images: &[&Attached]) -> Result<String, Undelivered> {
+    async fn send(
+        &mut self,
+        prompt: &str,
+        images: &[&Attached],
+        spec: &TurnSpec,
+    ) -> Result<String, Undelivered> {
         match self {
             Self::Codex(s) => s.send(prompt, images).await,
             Self::Claude(s) => s.send(prompt, images).await,
             Self::Pi(s) => s.send(prompt, images).await,
             Self::Acp(s) => s.send(prompt, images).await,
-            Self::AgUi(s) => s.send(prompt, images).await,
+            Self::AgUi(s) => s.send(prompt, images, spec).await,
         }
     }
 
@@ -746,10 +753,11 @@ impl Runtime {
             None => spec.prompt.clone(),
         };
         let prompt = with_texts(prompt, &spec.attached);
-        let images: Vec<_> = spec.attached.iter().filter(|f| !f.is_text()).collect();
+        let image = |f: &&Attached| !f.is_text() && f.media_type != IN_PANEL;
+        let images: Vec<_> = spec.attached.iter().filter(image).collect();
         approvals.open(out, spec.allow.clone());
         capture.sent();
-        let turn = match session.send(&prompt, &images).await {
+        let turn = match session.send(&prompt, &images, spec).await {
             Ok(turn) => turn,
             Err(why) => {
                 approvals.close();

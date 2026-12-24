@@ -1702,6 +1702,39 @@ fn each_turn_leaves_a_checkpoint_the_owner_can_roll_back_to_and_undo() {
         .collect();
     assert_eq!(kinds, ["baseline", "turn_end", "turn_end"]);
     let after_one = list[1]["id"].as_str().unwrap();
+    let between = serde_json::json!({ "from": list[0]["id"], "to": after_one });
+    for (catalog, part) in [
+        ("https://sei.dev/a2ui/catalogs/v1/catalog.json", "\"Diff\""),
+        (
+            "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+            "```diff",
+        ),
+    ] {
+        let shown = agui::panel(dir.path(), catalog, between.clone());
+        assert_eq!(shown["content"]["sei"]["summary"], "Changes in 2 files");
+        let shown = shown["content"]["a2ui_operations"].to_string();
+        assert!(shown.contains(part), "{shown}");
+        assert!(
+            shown.contains("+more") && !shown.contains("+start"),
+            "{shown}"
+        );
+    }
+    // Up to now, without what the project keeps secret, and not without end.
+    let notes = repo.join("notes.txt");
+    let kept = fs::read_to_string(&notes).unwrap();
+    let secret = log.to_str().unwrap();
+    let long = "a long line\n".repeat(40_000);
+    fs::write(&notes, format!("{kept}{secret}\n{long}")).unwrap();
+    let catalog = "https://sei.dev/a2ui/catalogs/v1/catalog.json";
+    let since = serde_json::json!({ "from": list[2]["id"] });
+    let shown = agui::panel(dir.path(), catalog, since)["content"]["a2ui_operations"].to_string();
+    assert!(shown.contains("+a long line") && !shown.contains(secret));
+    assert!(
+        shown.contains("\"truncated\":true") && shown.len() < 400_000,
+        "{}",
+        shown.len()
+    );
+    fs::write(&notes, kept).unwrap();
 
     let back = json(sei(
         dir.path(),

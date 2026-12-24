@@ -1,0 +1,290 @@
+{
+  "about": "A panel of a plugin, and how it comes out in A2UI 1.0.",
+  "panel": {
+    "summary": "2 of 9 failed",
+    "body": [
+      {
+        "kind": "text",
+        "text": "2 failed",
+        "tone": "bad"
+      },
+      {
+        "kind": "facts",
+        "facts": [
+          [
+            "Branch",
+            "main"
+          ]
+        ]
+      },
+      {
+        "kind": "list",
+        "items": [
+          {
+            "title": "lint",
+            "detail": "3 lines",
+            "tone": "warn"
+          },
+          {
+            "title": "unit"
+          }
+        ]
+      },
+      {
+        "kind": "group",
+        "title": "Again",
+        "body": [
+          {
+            "kind": "field",
+            "name": "why",
+            "label": "Why",
+            "takes": "text",
+            "value": "it was flaky"
+          },
+          {
+            "kind": "field",
+            "name": "size",
+            "label": "Size",
+            "takes": "choice",
+            "options": [
+              "s",
+              "l"
+            ],
+            "value": "l"
+          },
+          {
+            "kind": "field",
+            "name": "where",
+            "label": "Where",
+            "takes": "choice",
+            "options": [
+              "here",
+              "there"
+            ]
+          },
+          {
+            "kind": "field",
+            "name": "clean",
+            "label": "Clean",
+            "takes": "switch"
+          },
+          {
+            "kind": "button",
+            "label": "Build",
+            "does": "ci.build",
+            "input": {
+              "secret-ish": 1
+            },
+            "with": [
+              "why",
+              "size",
+              "where",
+              "clean"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "operations": [
+    {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "sfc_1",
+        "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+        "sendDataModel": false,
+        "components": [
+          {
+            "id": "part_0",
+            "component": "Text",
+            "text": "Problem: 2 failed"
+          },
+          {
+            "id": "part_1_0_0",
+            "component": "Text",
+            "text": "Branch"
+          },
+          {
+            "id": "part_1_0_1",
+            "component": "Text",
+            "text": "main"
+          },
+          {
+            "id": "part_1_0",
+            "component": "Row",
+            "children": [
+              "part_1_0_0",
+              "part_1_0_1"
+            ]
+          },
+          {
+            "id": "part_1",
+            "component": "Column",
+            "children": [
+              "part_1_0"
+            ]
+          },
+          {
+            "id": "part_2_0_0",
+            "component": "Text",
+            "text": "Warning: lint"
+          },
+          {
+            "id": "part_2_0_1",
+            "component": "Text",
+            "text": "3 lines"
+          },
+          {
+            "id": "part_2_0",
+            "component": "Column",
+            "children": [
+              "part_2_0_0",
+              "part_2_0_1"
+            ]
+          },
+          {
+            "id": "part_2_1_0",
+            "component": "Text",
+            "text": "unit"
+          },
+          {
+            "id": "part_2_1",
+            "component": "Column",
+            "children": [
+              "part_2_1_0"
+            ]
+          },
+          {
+            "id": "part_2",
+            "component": "List",
+            "children": [
+              "part_2_0",
+              "part_2_1"
+            ]
+          },
+          {
+            "id": "part_3_title",
+            "component": "Text",
+            "text": "Again"
+          },
+          {
+            "id": "part_3_0",
+            "component": "TextField",
+            "label": "Why",
+            "value": {
+              "@path": "/fields/why"
+            }
+          },
+          {
+            "id": "part_3_1",
+            "component": "ChoicePicker",
+            "label": "Size",
+            "value": {
+              "@path": "/fields/size"
+            },
+            "variant": "mutuallyExclusive",
+            "options": [
+              {
+                "label": "s",
+                "value": "s"
+              },
+              {
+                "label": "l",
+                "value": "l"
+              }
+            ]
+          },
+          {
+            "id": "part_3_2",
+            "component": "ChoicePicker",
+            "label": "Where",
+            "value": {
+              "@path": "/fields/where"
+            },
+            "variant": "mutuallyExclusive",
+            "options": [
+              {
+                "label": "here",
+                "value": "here"
+              },
+              {
+                "label": "there",
+                "value": "there"
+              }
+            ]
+          },
+          {
+            "id": "part_3_3",
+            "component": "CheckBox",
+            "label": "Clean",
+            "value": {
+              "@path": "/fields/clean"
+            }
+          },
+          {
+            "id": "part_3_4_label",
+            "component": "Text",
+            "text": "Build"
+          },
+          {
+            "id": "part_3_4",
+            "component": "Button",
+            "child": "part_3_4_label",
+            "action": {
+              "event": {
+                "name": "sei.press",
+                "context": {
+                  "button": "btn_1",
+                  "field.why": {
+                    "@path": "/fields/why"
+                  },
+                  "field.size": {
+                    "@path": "/fields/size"
+                  },
+                  "field.where": {
+                    "@path": "/fields/where"
+                  },
+                  "field.clean": {
+                    "@path": "/fields/clean"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "id": "part_3",
+            "component": "Column",
+            "children": [
+              "part_3_title",
+              "part_3_0",
+              "part_3_1",
+              "part_3_2",
+              "part_3_3",
+              "part_3_4"
+            ]
+          },
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "part_0",
+              "part_1",
+              "part_2",
+              "part_3"
+            ]
+          }
+        ],
+        "dataModel": {
+          "fields": {
+            "why": "it was flaky",
+            "size": [
+              "l"
+            ],
+            "where": [],
+            "clean": false
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 //! The seam between the daemon and the protocols that clients speak. A protocol reads what a client
 //! asks for and writes what it is told. Connections, rights, receipts and the work itself are the
 //! daemon's, so another protocol changes none of them.
+use crate::ui::Drawn;
 use sei_link::{follow::Seen, rpc::Told};
 use sei_types::error::{ErrorCode, SeiError};
 use serde::Deserialize;
@@ -13,12 +14,18 @@ pub(crate) const EXTENSION: &str = "1.0";
 pub(crate) trait Interaction: Send + Sync {
     /// Read one request whole, or refuse it, and give what tells its answer.
     fn read(&self, body: &[u8]) -> Result<(Request, Box<dyn Teller>), SeiError>;
+    /// Whether panels that are described like this can be told in it, and what is done in them can
+    /// come back. That both are there does not say so.
+    fn carries(&self, interface: &str, version: &str) -> bool;
 }
 
 /// What a request comes down to, in whatever protocol it was.
 pub(crate) struct Request {
     pub thread: String,
     pub asked: Asked,
+    pub draws: Option<Draws>,
+    /// All that is filled in in the panels whose maker gets it, in the words of what describes them.
+    pub models: Option<Value>,
     /// What was left out of it.
     pub warnings: Vec<String>,
 }
@@ -26,6 +33,43 @@ pub(crate) struct Request {
 pub(crate) enum Asked {
     Do(Operation),
     Say(Say),
+    Act(Act),
+}
+
+/// What a client can draw panels with.
+#[derive(Clone)]
+pub(crate) struct Draws {
+    pub interface: &'static str,
+    /// In the words of that.
+    pub capabilities: Value,
+}
+
+/// What somebody did in a panel, or what the client has to say of it.
+pub(crate) struct Act {
+    pub interface: &'static str,
+    pub panel: String,
+    /// What was seen.
+    pub revision: i64,
+    /// What was filled in, by its ID and revision, if it was seen like that.
+    pub draft: Option<(String, i64)>,
+    /// In the words of `interface`.
+    pub message: Value,
+}
+
+/// A panel for one client.
+pub(crate) struct Shown {
+    pub id: String,
+    pub revision: i64,
+    /// Who really made it, which is not up to them.
+    pub source: Value,
+    /// It says all that can be said to a client that cannot draw it.
+    pub summary: String,
+    /// How it is described, such as `a2ui@1.0`. Without it, it can only be read.
+    pub drawn: Option<(String, Drawn)>,
+    /// What was filled in and not sent yet, by all devices. `drawn` has it already.
+    pub draft: Option<Value>,
+    /// Its maker wants all that is filled in with every message: who that is, and whether it may.
+    pub wants: Option<Value>,
 }
 
 /// What the user says anew, the oldest first and never empty.
@@ -63,12 +107,18 @@ pub(crate) trait Teller: Send + Sync {
     fn start(&mut self, warnings: Vec<String>) -> String;
     /// Something that is only told: what is observed, and of which of the resources asked for.
     fn notice(&mut self, told: Told, resource: Option<usize>) -> String;
+    fn panel(&mut self, shown: Shown) -> String;
+    /// Something for a panel that the client has.
+    fn within_panel(&mut self, panel: &str, message: Value) -> String;
     /// From now on, what comes of this input is told, and of no other.
     fn answers(&mut self, input: &str);
     /// All that is said in the Session is told, whoever asked. `input` is what it was at work on
     /// where this goes on; without one it comes from its start.
     fn all(&mut self, input: Option<String>);
     fn seen(&mut self, seen: Seen) -> String;
+    /// The IDs of the panels that came up in what was told since this was asked last. They are
+    /// told next.
+    fn panels(&mut self) -> Vec<String>;
     /// All up to here was told. One that sees everything can go on from here another time.
     fn reached(&mut self, cursor: &str) -> String;
     /// The history changed, and comes from its start again.
@@ -197,6 +247,9 @@ const QUERIES: &[&str] = &[
     "feed.list",
     "gate.list",
     "outbound.list",
+    "panel.draft",
+    "panel.list",
+    "panel.open",
     "plugin.calls",
     "plugin.flows",
     "plugin.hooks",
@@ -241,6 +294,7 @@ const OBSERVATIONS: &[&str] = &[
 /// The request of the daemon that an operation of this seam alone comes down to.
 pub(crate) fn asks_for(operation: &str) -> &str {
     match operation {
+        "panel.open" => "plugin.panel",
         "session.follow" => "session.attach",
         "watch" => "feed.watch",
         _ => operation,
@@ -254,6 +308,7 @@ pub(crate) fn is_noted(command: &str) -> bool {
 }
 
 const NOTED: &[&str] = &[
+    "panel.edit",
     "agent.fork",
     "agent.import_native",
     "agent.rewind",
@@ -335,6 +390,11 @@ const COMMANDS: &[&str] = &[
     "feed.respond",
     "gate.resolve",
     "outbound.settle",
+    "panel.allow",
+    "panel.clear",
+    "panel.close",
+    "panel.edit",
+    "panel.move",
     "plugin.allow",
     "plugin.bind",
     "plugin.clear",

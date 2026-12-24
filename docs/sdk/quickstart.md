@@ -172,6 +172,61 @@ The `resource` in the value of each event is the place in your list, from `0`. `
 
 **Show a Session as a conversation.** The operation `session.follow` with a `target` gives what was said as one `MESSAGES_SNAPSHOT`, and then the same text and tool events as a turn of your own. A message has the same `id` in both, so your client shows it once. `dev.sei.reached` has a `cursor` and an `input`: send both to go on from there instead of from the start.
 
+### Panels
+
+A panel is something to read, fields to fill in and buttons, which your client draws with its own parts. Sei describes it in [A2UI](https://a2ui.org) 1.0. The operation `panel.open` shows one:
+
+| `arguments` | What it shows |
+|---|---|
+| `plugin_id` and `panel` | [What a plugin has to show](../plugins/write.md#show-something). `plugin.panels` lists them |
+| `from` and `to` | What changed between two checkpoints, without the secrets that Sei knows. Without `to`, up to now |
+| `gate_id` | What waits for an approval. It only shows it: nothing in a panel approves anything |
+| `panel_id` | One that you were shown before, by its `instanceId` |
+
+Say what your client can draw, next to the operation:
+
+```json
+{ "sei": { "version": "1.0", "kind": "query", "operation": "panel.open",
+    "arguments": { "plugin_id": "plg_…", "panel": "ci.board" },
+    "a2ui": { "a2uiRendererCapabilities": { "1.0": { "supportedCatalogIds": [
+      "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json" ] } } } } }
+```
+
+The panel comes as an `ACTIVITY_SNAPSHOT`. Its `content` has the messages of A2UI in `a2ui_operations`, and in `sei` the `instanceId`, the `revision`, who made it (`source`) and a `summary`.
+
+- **Show the `source` outside of the panel.** Whoever made the panel has no say in that.
+- **If Sei cannot describe it for your client,** the type is `sei-summary` and there is only the `summary`. Draw that as text.
+- **Send what the user did** in a request without messages: `{ "sei": { "version": "1.0", "a2ui": { "instanceId": "…", "revision": 3, "message": { … } } } }`, where `message` is the `action` of A2UI as your client made it. It counts once, for all devices. If the panel has changed since, you get `409`: open it again and let the user look.
+- **There are two catalogs.** The basic one of A2UI has all that plugins need. With `https://sei.dev/a2ui/catalogs/v1/catalog.json` your client can draw a diff and an approval in its own way. It is in `crates/sei-control/src/a2ui/catalog-1.json`, and nothing has to be loaded from that address.
+- **Test your client** with the cases in `conformance/a2ui-1.0`.
+
+**Keep what the user fills in.** Sei keeps it for all devices of the user until it is sent, also over a restart. No agent and no plugin gets it by that.
+
+1. **Watch the panel.** Give `watch` a resource `panel.open` with the `panel_id`. You get the panel again each time that something was filled in or whoever made it changed it, with everything in its data. `sei.draft` has the `id` and the `revision` of what was filled in.
+2. **Send each change** with the command `panel.edit`, at once or when the device is online again:
+
+   ```json
+   { "panel_id": "pnl_…", "draft_id": "dft_…",
+     "changes": [ { "path": "/branch", "was": "main", "value": "dev" } ] }
+   ```
+
+   `was` is what your client had there before; leave it out if there was nothing. Leave out `value` to take something away. If there is no draft yet, name the `revision` of the panel instead of a `draft_id`. Send a list as a whole. A request that comes again with the same `operationId` counts once.
+3. **Let the user settle conflicts.** If something else is there than your `was`, Sei keeps both: what is there stays, and yours comes in `sei.draft.conflicts` with an `id`, the `path` and the `other` value. Show both. Then send a `panel.edit` with the `id` in `settles`, and a change if the other value is to count. Before that, nothing in the panel can be sent.
+4. **Name what you show when the user presses something:** `"draft": { "id": "…", "revision": 4 }` next to `revision` and `message`. If anything was filled in since, you get `409`: show the panel again.
+
+Once it was sent or cleared, a draft is over. Sei then refuses edits that still name it, so nothing comes back by itself. Keep them on the device and let the user copy them. `panel.clear` takes out what was filled in, and `panel.draft` gives all of it as JSON, also when the panel is over or nothing can draw it any more. A device that may only read gets the panel without what was filled in. The cases in `conformance/drafts-1.0` say what becomes of changes that meet.
+
+**An agent somewhere else may want all of it with every message** (`sendDataModel`). The panel then has `sei.wants`, with who gets it (`to`) and whether that is `allowed`.
+
+- Show that next to the panel and next to the field for the message, and that it takes along what was not sent yet.
+- Until the user allows it, Sei refuses every message to this agent. `panel.allow` takes `target`, `panel_id`, `allow` and the same `to` that you showed. It has to be allowed again if the agent wants more places, or if somebody else gets it.
+- Send the data of these panels as you show them, in `a2uiRendererDataModel` next to `a2uiRendererCapabilities`. If that is not what Sei has, you get `409` and nothing goes out.
+- `panel.close` closes the panel. The agent then gets nothing of it.
+
+**A panel stays in the version of A2UI in which it was first shown.** `panel.move` has a panel of a plugin described in another one (`to`, such as `a2ui@1.0`), if all of its data comes out the same. What was filled in stays, and buttons that were shown before do nothing any more.
+
+[An agent somewhere else](../cli/commands.md#bots-that-run-somewhere-else) can make panels too. They come with the turn that made them, and with `session.follow`, which first shows those that are open.
+
 ### From another machine
 
 Pair your application with the library for a [web page](#web-page) or for [Rust](#rust), Swift and Kotlin. Then let your AG-UI client send its requests through it. They go over the same verified connection as everything else, also through a relay, which can read none of it. The host in the address does not matter.

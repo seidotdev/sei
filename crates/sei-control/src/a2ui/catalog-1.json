@@ -1,0 +1,207 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sei.dev/a2ui/catalogs/v1/catalog.json",
+  "protocolVersion": "1.0",
+  "title": "Sei Catalog",
+  "description": "What Sei shows besides the basic components.",
+  "catalogId": "https://sei.dev/a2ui/catalogs/v1/catalog.json",
+  "components": {
+    "Diff": {
+      "type": "object",
+      "description": "The changes of files, as text. A client without a view for it shows the patch as it is.",
+      "properties": {
+        "component": {
+          "const": "Diff"
+        },
+        "title": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "What the changes are of."
+        },
+        "patch": {
+          "type": "string",
+          "description": "A unified diff, of one or more files."
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "Whether some of it was left out because it is too long.",
+          "default": false
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        }
+      },
+      "required": [
+        "component",
+        "patch"
+      ]
+    },
+    "FileReference": {
+      "type": "object",
+      "description": "A file in a project. It names the file, and gives no access to it.",
+      "properties": {
+        "component": {
+          "const": "FileReference"
+        },
+        "path": {
+          "type": "string",
+          "description": "Relative to the project."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "label": {
+          "$ref": "common_types.json#/$defs/DynamicString"
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        }
+      },
+      "required": [
+        "component",
+        "path"
+      ]
+    },
+    "TaskTree": {
+      "type": "object",
+      "description": "Tasks and what they are made of, in the order in which they are shown.",
+      "properties": {
+        "component": {
+          "const": "TaskTree"
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Names it in this tree."
+              },
+              "title": {
+                "type": "string",
+                "description": "In one line."
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "waiting",
+                  "running",
+                  "needs_you",
+                  "done",
+                  "failed",
+                  "cancelled"
+                ]
+              },
+              "partOf": {
+                "type": "string",
+                "description": "The `id` of the one that it is a part of."
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "state"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        }
+      },
+      "required": [
+        "component",
+        "tasks"
+      ]
+    },
+    "Progress": {
+      "type": "object",
+      "description": "How far something is. Without a value nobody knows.",
+      "properties": {
+        "component": {
+          "const": "Progress"
+        },
+        "label": {
+          "$ref": "common_types.json#/$defs/DynamicString"
+        },
+        "value": {
+          "$ref": "common_types.json#/$defs/DynamicNumber"
+        },
+        "max": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 1
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        }
+      },
+      "required": [
+        "component",
+        "label"
+      ]
+    },
+    "ApprovalSummary": {
+      "type": "object",
+      "description": "What waits for an approval in Sei. Only the Space itself makes one. It approves nothing: that takes the client's own dialog and the command `gate.resolve`.",
+      "properties": {
+        "component": {
+          "const": "ApprovalSummary"
+        },
+        "gateId": {
+          "type": "string",
+          "description": "The ID for `gate.resolve`."
+        },
+        "title": {
+          "type": "string",
+          "description": "What is asked, in one line."
+        },
+        "details": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        }
+      },
+      "required": [
+        "component",
+        "gateId",
+        "title"
+      ]
+    }
+  },
+  "functions": {},
+  "$defs": {
+    "anyComponent": {
+      "oneOf": [
+        {
+          "$ref": "#/components/Diff"
+        },
+        {
+          "$ref": "#/components/FileReference"
+        },
+        {
+          "$ref": "#/components/TaskTree"
+        },
+        {
+          "$ref": "#/components/Progress"
+        },
+        {
+          "$ref": "#/components/ApprovalSummary"
+        }
+      ],
+      "discriminator": {
+        "propertyName": "component"
+      }
+    },
+    "anyFunction": false,
+    "Weight": {
+      "type": "number",
+      "description": "The relative weight of this component in a Row or a Column of the basic catalog."
+    }
+  }
+}

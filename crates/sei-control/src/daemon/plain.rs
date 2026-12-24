@@ -1,7 +1,10 @@
 //! A protocol of nothing but what the daemon needs, to show in tests that another one can take the
 //! place of AG-UI. It also does what a broken one might do.
-use crate::interaction::{
-    Asked, End, Interaction, Operation, Part, Request, Said, Say, Teller, invalid,
+use crate::{
+    interaction::{
+        Asked, End, Interaction, Operation, Part, Request, Said, Say, Shown, Teller, invalid,
+    },
+    ui::{Drawn, Interface, NOTHING, Refusal, Scene, Taken, Up},
 };
 use sei_link::{follow::Seen, rpc::Told};
 use sei_types::error::SeiError;
@@ -43,9 +46,94 @@ impl Interaction for Plain {
         let request = Request {
             thread: asks.to,
             asked,
+            draws: None,
+            models: None,
             warnings,
         };
         Ok((request, Box::new(Tells { mine: None, huge })))
+    }
+
+    fn carries(&self, _: &str, _: &str) -> bool {
+        false
+    }
+}
+
+/// A way to describe panels that has nothing in common with A2UI but its place.
+pub(super) struct Lines;
+
+impl Interface for Lines {
+    fn catalogs(&self) -> Vec<String> {
+        vec!["lines".into()]
+    }
+
+    fn understood(&self, capabilities: &Value) -> Result<Vec<String>, SeiError> {
+        Ok(match capabilities["2.0"] == true {
+            true => self.catalogs(),
+            false => Vec::new(),
+        })
+    }
+
+    fn draw(&self, _: &str, scene: &Scene, _: &[String]) -> Option<Drawn> {
+        let line = match scene {
+            Scene::Panel { panel, buttons } => {
+                json!({ "lines": [panel.summary], "press": buttons })
+            }
+            Scene::Diff { title, .. } | Scene::Approval { title, .. } => {
+                json!({ "lines": [title] })
+            }
+        };
+        Some(Drawn {
+            catalog: "lines".into(),
+            operations: vec![line],
+        })
+    }
+
+    fn model(&self, _: &str, _: &[Value]) -> Value {
+        json!({})
+    }
+
+    fn filled(&self, operations: &[Value], _: &Value) -> Vec<Value> {
+        operations.to_vec()
+    }
+
+    fn places(&self, _: &str, _: &[Value]) -> std::collections::BTreeSet<String> {
+        Default::default()
+    }
+
+    fn agrees(&self, _: &str, _: &[Value], _: &Value) -> bool {
+        true
+    }
+
+    fn models(&self, _: &Value) -> Result<serde_json::Map<String, Value>, SeiError> {
+        Err(invalid(NOTHING))
+    }
+
+    fn tells(&self, models: serde_json::Map<String, Value>) -> Value {
+        json!(models)
+    }
+
+    fn offers(&self) -> Value {
+        json!({ "2.0": true })
+    }
+
+    fn take(&self, _: &[Value]) -> Result<Taken, Refusal> {
+        Err(Refusal {
+            error: Box::new(invalid(NOTHING)),
+            reply: None,
+        })
+    }
+
+    fn read(&self, _: &str, _: &[Value], message: &Value) -> Result<Up, SeiError> {
+        let button = message["pressed"].as_str();
+        let button = button.ok_or_else(|| invalid("only something pressed is understood"))?;
+        Ok(Up::Press {
+            button: button.into(),
+            fields: serde_json::Map::new(),
+        })
+    }
+
+    fn unknown_function(&self, _: &str, _: &str) -> Value {
+        Value::Null
     }
 }
 
@@ -65,6 +153,14 @@ impl Teller for Tells {
 
     fn notice(&mut self, told: Told, _: Option<usize>) -> String {
         line(&json!({ "topic": told.topic, "data": told.data }))
+    }
+
+    fn panel(&mut self, shown: Shown) -> String {
+        line(&json!({ "panel": shown.summary }))
+    }
+
+    fn within_panel(&mut self, _: &str, _: Value) -> String {
+        String::new()
     }
 
     fn answers(&mut self, input: &str) {
@@ -88,6 +184,10 @@ impl Teller for Tells {
             _ => {}
         }
         String::new()
+    }
+
+    fn panels(&mut self) -> Vec<String> {
+        Vec::new()
     }
 
     fn reached(&mut self, _: &str) -> String {

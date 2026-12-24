@@ -8,6 +8,7 @@ use super::{
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{DeviceId, EventId, UploadId},
+    policy::IN_PANEL,
     store::{Attach, Attachment, AttachmentStore, StoreResult},
     transcript::ContentBlock,
 };
@@ -104,7 +105,8 @@ pub(super) fn chosen(
                 .ok_or(GONE)?,
             Attach::Earlier { event, n } => {
                 let mut files = earlier(tx, device, *event)?;
-                if *n >= files.len() {
+                // What was done in a panel is not done again.
+                if *n >= files.len() || files[*n].media_type == IN_PANEL {
                     return Err(GONE);
                 }
                 Attachment {
@@ -236,6 +238,17 @@ impl AttachmentStore for StorePool {
             blob_sha256.to_owned(),
         );
         self.queued(move |tx| {
+            // The same file once more is the same one, so that a message sent again is too.
+            let known: Option<String> = tx
+                .prepare_cached(&format!(
+                    "UPDATE uploads SET created_at={NOW} WHERE device_id IS ?1 AND name=?2
+                     AND media_type=?3 AND bytes=?4 AND blob_sha256=?5 RETURNING id"
+                ))?
+                .query_row((&row.1, &row.2, &row.3, &row.4, &row.5), |r| r.get(0))
+                .optional()?;
+            if let Some(known) = known {
+                return known.parse().map_err(|_| StoreError::Reconcile);
+            }
             tx.execute(
                 &format!("INSERT INTO uploads VALUES(?,?,?,?,?,?,{NOW})"),
                 row,

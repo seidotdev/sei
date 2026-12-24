@@ -1,0 +1,721 @@
+{
+ "about": "What several devices fill in in one panel, in turn, and what comes out. A step with `base` is new data of whoever made the panel.",
+ "cases": [
+  {
+   "name": "two devices fill in different fields",
+   "base": {
+    "fields": {
+     "mail": "",
+     "age": 1
+    }
+   },
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/fields/mail",
+       "was": "",
+       "value": "a@b.c"
+      }
+     ]
+    },
+    {
+     "by": "desk",
+     "changes": [
+      {
+       "path": "/fields/age",
+       "was": 1,
+       "value": 2
+      }
+     ]
+    }
+   ],
+   "model": {
+    "fields": {
+     "mail": "a@b.c",
+     "age": 2
+    }
+   },
+   "conflicts": []
+  },
+  {
+   "name": "both write the same",
+   "base": {
+    "mail": ""
+   },
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/mail",
+       "was": "",
+       "value": "x"
+      }
+     ]
+    },
+    {
+     "by": "desk",
+     "changes": [
+      {
+       "path": "/mail",
+       "was": "",
+       "value": "x"
+      }
+     ]
+    }
+   ],
+   "model": {
+    "mail": "x"
+   },
+   "conflicts": []
+  },
+  {
+   "name": "two values for one field keeps both",
+   "base": {
+    "mail": ""
+   },
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/mail",
+       "was": "",
+       "value": "x"
+      }
+     ]
+    },
+    {
+     "by": "desk",
+     "changes": [
+      {
+       "path": "/mail",
+       "was": "",
+       "value": "y"
+      }
+     ]
+    }
+   ],
+   "model": {
+    "mail": "x"
+   },
+   "conflicts": [
+    {
+     "path": "/mail",
+     "other": "y"
+    }
+   ]
+  },
+  {
+   "name": "one that saw the other's value goes on from it",
+   "base": {
+    "mail": ""
+   },
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/mail",
+       "was": "",
+       "value": "x"
+      }
+     ]
+    },
+    {
+     "by": "desk",
+     "changes": [
+      {
+       "path": "/mail",
+       "was": "x",
+       "value": "y"
+      }
+     ]
+    }
+   ],
+   "model": {
+    "mail": "y"
+   },
+   "conflicts": []
+  },
+  {
+   "name": "a conflict is settled by whoever saw it",
+   "base": {
+    "mail": ""
+   },
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/mail",
+       "was": "",
+       "value": "x"
+      }
+     ]
+    },
+    {
+     "by": "desk",
+     "changes": [
+      {
+       "path": "/mail",
+       "was": "",
+       "value": "y"
+      }
+     ]
+    },
+    {
+     "by": "phone",
+     "settles": "all",
+     "changes": [
+      {
+       "path": "/mail",
+       "was": "x",
+       "value": "y"
+      }
+     ]
+    }
+   ],
+   "model": {
+    "mail": "y"
+   },
+   "conflicts": []
+  },
+  {
+   "name": "writing on without a word about the conflict leaves it",
+   "base": {
+    "mail": ""
+   },
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/mail",
+       "was": "",
+       "value": "x"
+      }
+     ]
+    },
+    {
+     "by": "desk",
+     "changes": [
+      {
+       "path": "/mail",
+       "was": "",
+       "value": "y"
+      }
+     ]
+    },
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/mail",
+       "was": "x",
+       "value": "xx"
+      }
+     ]
+    }
+   ],
+   "model": {
+    "mail": "xx"
+   },
+   "conflicts": [
+    {
+     "path": "/mail",
+     "other": "y"
+    }
+   ]
+  },
+  {
+   "name": "one takes out what the other changes something in",
+   "base": {
+    "home": {
+     "city": "Bern"
+    }
+   },
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/home",
+       "was": {
+        "city": "Bern"
+       }
+      }
+     ]
+    },
+    {
+     "by": "desk",
+     "changes": [
+      {
+       "path": "/home/city",
+       "was": "Bern",
+       "value": "Basel"
+      }
+     ]
+    }
+   ],
+   "model": {},
+   "conflicts": [
+    {
+     "path": "/home/city",
+     "other": "Basel"
+    }
+   ]
+  },
+  {
+   "name": "one changes something in what the other takes out",
+   "base": {
+    "home": {
+     "city": "Bern"
+    }
+   },
+   "steps": [
+    {
+     "by": "desk",
+     "changes": [
+      {
+       "path": "/home/city",
+       "was": "Bern",
+       "value": "Basel"
+      }
+     ]
+    },
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/home",
+       "was": {
+        "city": "Bern"
+       }
+      }
+     ]
+    }
+   ],
+   "model": {
+    "home": {
+     "city": "Basel"
+    }
+   },
+   "conflicts": [
+    {
+     "path": "/home"
+    }
+   ]
+  },
+  {
+   "name": "a list is one value",
+   "base": {
+    "list": [
+     "a",
+     "b"
+    ]
+   },
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/list",
+       "was": [
+        "a",
+        "b"
+       ],
+       "value": [
+        "b",
+        "a"
+       ]
+      }
+     ]
+    },
+    {
+     "by": "desk",
+     "changes": [
+      {
+       "path": "/list",
+       "was": [
+        "a",
+        "b"
+       ],
+       "value": [
+        "a",
+        "b",
+        "c"
+       ]
+      }
+     ]
+    }
+   ],
+   "model": {
+    "list": [
+     "b",
+     "a"
+    ]
+   },
+   "conflicts": [
+    {
+     "path": "/list",
+     "other": [
+      "a",
+      "b",
+      "c"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "nobody changes one entry of a list",
+   "base": {
+    "list": [
+     {
+      "id": 1,
+      "done": false
+     }
+    ]
+   },
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/list/0/done",
+       "was": false,
+       "value": true
+      }
+     ],
+     "refused": true
+    }
+   ],
+   "model": {
+    "list": [
+     {
+      "id": 1,
+      "done": false
+     }
+    ]
+   },
+   "conflicts": []
+  },
+  {
+   "name": "names with signs of their own",
+   "base": {
+    "a/b": {
+     "c~d": 1
+    }
+   },
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/a~1b/c~0d",
+       "was": 1,
+       "value": 2
+      }
+     ]
+    }
+   ],
+   "model": {
+    "a/b": {
+     "c~d": 2
+    }
+   },
+   "conflicts": []
+  },
+  {
+   "name": "a new place is made",
+   "base": {},
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/a/b",
+       "value": 1
+      }
+     ]
+    }
+   ],
+   "model": {
+    "a": {
+     "b": 1
+    }
+   },
+   "conflicts": []
+  },
+  {
+   "name": "nothing is put into a text",
+   "base": {
+    "a": "x"
+   },
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/a/b",
+       "value": 1
+      }
+     ],
+     "refused": true
+    }
+   ],
+   "model": {
+    "a": "x"
+   },
+   "conflicts": []
+  },
+  {
+   "name": "an edit counts whole or not at all",
+   "base": {
+    "a": "x",
+    "b": [
+     1
+    ]
+   },
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/a",
+       "was": "x",
+       "value": "y"
+      },
+      {
+       "path": "/b/0",
+       "was": 1,
+       "value": 2
+      }
+     ],
+     "refused": true
+    }
+   ],
+   "model": {
+    "a": "x",
+    "b": [
+     1
+    ]
+   },
+   "conflicts": []
+  },
+  {
+   "name": "the maker changes something else",
+   "base": {
+    "mail": "",
+    "open": 3
+   },
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/mail",
+       "was": "",
+       "value": "x"
+      }
+     ]
+    },
+    {
+     "base": {
+      "mail": "",
+      "open": 4
+     }
+    }
+   ],
+   "model": {
+    "mail": "x",
+    "open": 4
+   },
+   "conflicts": []
+  },
+  {
+   "name": "the maker changes the same field",
+   "base": {
+    "mail": ""
+   },
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/mail",
+       "was": "",
+       "value": "x"
+      }
+     ]
+    },
+    {
+     "base": {
+      "mail": "z"
+     }
+    }
+   ],
+   "model": {
+    "mail": "z"
+   },
+   "conflicts": [
+    {
+     "path": "/mail",
+     "other": "x"
+    }
+   ]
+  },
+  {
+   "name": "the maker comes to the same",
+   "base": {
+    "mail": ""
+   },
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/mail",
+       "was": "",
+       "value": "x"
+      }
+     ]
+    },
+    {
+     "base": {
+      "mail": "x"
+     }
+    }
+   ],
+   "model": {
+    "mail": "x"
+   },
+   "conflicts": []
+  },
+  {
+   "name": "the maker takes the field away",
+   "base": {
+    "home": {
+     "city": "Bern"
+    }
+   },
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/home/city",
+       "was": "Bern",
+       "value": "Basel"
+      }
+     ]
+    },
+    {
+     "base": {}
+    }
+   ],
+   "model": {},
+   "conflicts": [
+    {
+     "path": "/home/city",
+     "other": "Basel"
+    }
+   ]
+  },
+  {
+   "name": "what was put into something new goes with it",
+   "base": {},
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/home",
+       "value": {
+        "city": "Basel"
+       }
+      }
+     ]
+    },
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/home/street",
+       "value": "Rain"
+      }
+     ]
+    },
+    {
+     "base": {
+      "home": {
+       "city": "Bern"
+      }
+     }
+    }
+   ],
+   "model": {
+    "home": {
+     "city": "Bern"
+    }
+   },
+   "conflicts": [
+    {
+     "path": "/home",
+     "other": {
+      "city": "Basel"
+     }
+    },
+    {
+     "path": "/home/street",
+     "other": "Rain"
+    }
+   ]
+  },
+  {
+   "name": "back to what it was",
+   "base": {
+    "home": {
+     "city": "Bern"
+    }
+   },
+   "steps": [
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/home/city",
+       "was": "Bern",
+       "value": "Basel"
+      }
+     ]
+    },
+    {
+     "by": "phone",
+     "changes": [
+      {
+       "path": "/home/city",
+       "was": "Basel",
+       "value": "Bern"
+      }
+     ]
+    },
+    {
+     "base": {
+      "home": {
+       "city": "Biel"
+      }
+     }
+    }
+   ],
+   "model": {
+    "home": {
+     "city": "Biel"
+    }
+   },
+   "conflicts": []
+  }
+ ]
+}

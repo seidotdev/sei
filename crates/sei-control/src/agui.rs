@@ -3,7 +3,8 @@
 mod shape;
 
 use crate::interaction::{
-    Asked, End, Interaction, Operation, Part, Request, Said, Say, Teller, invalid, speaks,
+    Act, Asked, Draws, EXTENSION, End, Interaction, Operation, Part, Request, Said, Say, Shown,
+    Teller, invalid, speaks,
 };
 use ag_ui::{
     AssistantMessage, Event, InputContent, InputContentSource, Message, RunAgentInput,
@@ -11,6 +12,8 @@ use ag_ui::{
 };
 use sei_link::{follow::Seen, rpc::Told};
 use sei_types::error::SeiError;
+use sei_worker::harness::PANEL;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -32,12 +35,94 @@ fn read(ours: &str, body: &[u8], warnings: &mut Vec<String>) -> Result<RunAgentI
     Ok(input)
 }
 
+const A2UI: &str = "a2ui";
+
+/// What is done in a panel, instead of something that is asked for.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Acted {
+    instance_id: String,
+    revision: i64,
+    draft: Option<Drafted>,
+    message: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Drafted {
+    id: String,
+    revision: i64,
+}
+
+/// What a client says about panels.
+#[derive(Default)]
+struct OfPanels {
+    draws: Option<Draws>,
+    models: Option<Value>,
+    act: Option<Act>,
+}
+
+/// Take out what is about panels.
+fn panels(
+    input: &RunAgentInput,
+    given: &mut Value,
+    warnings: &mut Vec<String>,
+) -> Result<OfPanels, SeiError> {
+    let of = given.as_object_mut().and_then(|given| given.remove(A2UI));
+    let Some(mut of) = of else {
+        return Ok(OfPanels::default());
+    };
+    let at = |e: &dyn std::fmt::Display| invalid(format!("forwardedProps.sei.a2ui: {e}"));
+    let mut part = |name: &str| of.as_object_mut().and_then(|of| of.remove(name));
+    let draws = part("a2uiRendererCapabilities").map(|capabilities| Draws {
+        interface: A2UI,
+        capabilities,
+    });
+    let models = part("a2uiRendererDataModel");
+    if models.as_ref().is_some_and(|models| !models.is_object()) {
+        return Err(at(&"a2uiRendererDataModel is an object"));
+    }
+    if of.as_object().is_some_and(serde_json::Map::is_empty) {
+        // Only what the client has, next to something else.
+        if given
+            .as_object()
+            .is_some_and(|given| given.len() == 1 && given.contains_key("version"))
+        {
+            *given = Value::Null;
+        }
+        return Ok(OfPanels {
+            draws,
+            models,
+            act: None,
+        });
+    }
+    let acted: Acted = serde_json::from_value(of).map_err(|e| at(&e))?;
+    let version = given["version"].as_str().unwrap_or_default();
+    speaks(EXTENSION, version, "the Sei extension", warnings)?;
+    if given.as_object().is_some_and(|given| given.len() != 1) || !news(input).is_empty() {
+        return Err(at(&"what is done in a panel goes alone"));
+    }
+    *given = Value::Null;
+    let act = Act {
+        interface: A2UI,
+        panel: acted.instance_id,
+        revision: acted.revision,
+        draft: acted.draft.map(|draft| (draft.id, draft.revision)),
+        message: acted.message,
+    };
+    Ok(OfPanels {
+        draws,
+        models,
+        act: Some(act),
+    })
+}
+
 /// The operation in a request, or nothing if it is part of a conversation.
 fn operation(
     input: &RunAgentInput,
+    given: &Value,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Operation>, SeiError> {
-    let given = &input.forwarded_props["sei"];
     let system = input.thread_id.as_str().starts_with("system:");
     if given.is_null() {
         return match system {
@@ -99,9 +184,14 @@ impl Interaction for AgUi {
     fn read(&self, body: &[u8]) -> Result<(Request, Box<dyn Teller>), SeiError> {
         let mut warnings = Vec::new();
         let input = read(self.0, body, &mut warnings)?;
-        let asked = match operation(&input, &mut warnings)? {
-            Some(asked) => Asked::Do(asked),
-            None => Asked::Say(say(&input, &mut warnings)?),
+        let mut given = input.forwarded_props["sei"].clone();
+        let OfPanels { draws, models, act } = panels(&input, &mut given, &mut warnings)?;
+        let asked = match act {
+            Some(act) => Asked::Act(act),
+            None => match operation(&input, &given, &mut warnings)? {
+                Some(asked) => Asked::Do(asked),
+                None => Asked::Say(say(&input, &mut warnings)?),
+            },
         };
         let thread = input.thread_id.as_str().to_owned();
         let teller = Telling {
@@ -113,9 +203,19 @@ impl Interaction for AgUi {
         let request = Request {
             thread,
             asked,
+            draws,
+            models,
             warnings,
         };
         Ok((request, Box::new(teller)))
+    }
+
+    fn carries(&self, interface: &str, version: &str) -> bool {
+        // Both sides of `forwardedProps.sei.a2ui` and of the activity are settled for these.
+        let settled = self.0.starts_with("1.") && version.starts_with("1.");
+        // In tests, another way to describe panels takes the place of the one that there is.
+        let tested = cfg!(debug_assertions) && self.0 == "1.1" && version == "2.0";
+        interface == A2UI && (settled || tested)
     }
 }
 
@@ -156,6 +256,36 @@ impl Teller for Telling {
         written([Event::custom(format!("dev.sei.{}", told.topic), value)])
     }
 
+    fn panel(&mut self, shown: Shown) -> String {
+        let (interface, drawn) = shown.drawn.unzip();
+        let mut content = json!({ "sei": { "instanceId": shown.id, "revision": shown.revision,
+            "interface": interface, "source": shown.source, "summary": shown.summary } });
+        for (key, value) in [("draft", shown.draft), ("wants", shown.wants)] {
+            if let Some(value) = value {
+                content["sei"][key] = value;
+            }
+        }
+        let kind = match drawn {
+            Some(drawn) => {
+                content["a2ui_operations"] = json!(drawn.operations);
+                "a2ui-surface"
+            }
+            None => "sei-summary",
+        };
+        let content = content.as_object().expect("an object").clone();
+        let id = content["sei"]["instanceId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        written([Event::activity_snapshot(id, kind, content)])
+    }
+
+    fn within_panel(&mut self, panel: &str, message: Value) -> String {
+        let add = json!([{ "op": "add", "path": "/a2ui_operations/-", "value": message }]);
+        let add: Vec<ag_ui::PatchOperation> = serde_json::from_value(add).expect("a patch");
+        written([Event::activity_delta(panel, "a2ui-surface", add)])
+    }
+
     fn answers(&mut self, input: &str) {
         self.talk.from = Some(input.to_owned());
     }
@@ -167,6 +297,10 @@ impl Teller for Telling {
 
     fn seen(&mut self, seen: Seen) -> String {
         written(self.talk.take(seen))
+    }
+
+    fn panels(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.talk.panels)
     }
 
     fn reached(&mut self, cursor: &str) -> String {
@@ -266,6 +400,8 @@ struct Talk {
     told: HashSet<String>,
     /// What each call of a tool is named here.
     calls: HashMap<String, String>,
+    /// The panels that came up.
+    panels: Vec<String>,
     /// The whole conversation as the client has it, to say it anew if something was shown wrong.
     known: Vec<Message>,
 }
@@ -284,6 +420,7 @@ impl Talk {
             open: BTreeMap::new(),
             told: HashSet::new(),
             calls: HashMap::new(),
+            panels: Vec::new(),
             known,
         }
     }
@@ -422,6 +559,15 @@ impl Talk {
                 ],
                 _ => Vec::new(),
             },
+            "tool.call" if said["tool_name"] == PANEL && said["input"]["panels"][0].is_object() => {
+                // It is told as what it is. Of the past, only those that are open are.
+                if self.all != Some(true) {
+                    let panels = said["input"]["panels"].as_array().into_iter().flatten();
+                    let ids = panels.filter_map(|one| one["panel_id"].as_str());
+                    self.panels.extend(ids.map(str::to_owned));
+                }
+                Vec::new()
+            }
             "tool.call" => {
                 let given = said["tool_call_id"].as_str().unwrap_or(id);
                 // A harness may count its calls anew.

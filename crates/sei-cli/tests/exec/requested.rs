@@ -449,10 +449,16 @@ service = "codebuild"
     }
 
     fn die(&self) {
+        self.die_with(&[]);
+    }
+
+    fn die_with(&self, set: &[&str]) {
         let home = self.s.dir.path();
         signal(daemon_pid(home), nix::sys::signal::Signal::SIGKILL);
         wait_for("the daemon to go", || daemon_gone(home));
-        self.s.done(&["daemon", "start"]);
+        let mut start = self.s.command(&["daemon", "start"]);
+        let out = start.envs(set.iter().map(|name| (name, "1"))).output();
+        assert!(out.unwrap().status.success());
     }
 }
 
@@ -892,12 +898,15 @@ if call["capability"] == "ci.board":
     field = {"kind": "field", "name": "branch", "label": "Branch", "takes": "text", "value": "main"}
     body = [{"kind": "facts", "facts": [["Builds", str(count)]]},
             {"kind": "group", "title": "Again", "body": [field, button, look]}]
-    if count == 2:
+    if count == 3:
         body.append({"kind": "chart", "button_id": "mine"})
     output = {"summary": f"{count} builds", "body": body}
 elif call["capability"] == "ci.build":
     say({"keep": {"id": 2, "key": "count", "revision": was["revision"], "value": count + 1}})
     output = {"built": call["input"]}
+elif call["capability"] == "ci.plain":
+    output = {"summary": "plain", "body": [{"kind": "text", "text": "Nothing to fill in"},
+        {"kind": "button", "label": "Look", "does": "ci.show"}]}
 print(json.dumps({"done": {"output": output}}))
 "#;
 
@@ -931,8 +940,8 @@ fn a_button_does_once_what_was_seen_and_only_where_it_was_seen() {
     let press = |button: &str| r.s.refused(&["plugin", "press", button]);
 
     let [build, look] = buttons(r.s.json(&open));
-    let [there, _] = opened_there();
-    assert!(press(&there).contains("not yours"));
+    let [strange, _] = opened_there();
+    assert!(press(&strange).contains("not yours"));
     let (code, _, said) = at_phone(&["plugin", "press", &build]);
     assert!(code != 0 && said.contains("not yours"), "{said}");
     let (code, _, said) = remote::there(part.path(), &open);
@@ -946,21 +955,30 @@ fn a_button_does_once_what_was_seen_and_only_where_it_was_seen() {
         press(&look).contains("already"),
         "nothing changed, but it is used up"
     );
+    // Whatever is pressed uses up all that was shown before it, wherever that was.
+    assert!(press(&build).contains("since"));
+    let [there, _] = opened_there();
+    let [build, _] = buttons(r.s.json(&open));
     let press_with = |fields: &'static str| ["plugin", "press", &build, "--fields", fields];
     let refused = r.s.refused(&press_with(r#"{"size": "xl"}"#));
     assert!(refused.contains("takes no"), "{refused}");
     let done = r.s.json(&press_with(r#"{"branch": "dev"}"#));
     assert_eq!(done["built"], json!({ "size": "l", "branch": "dev" }));
+    // A press asks once more how it is, also when nobody opened the panel since.
+    let [old, _] = buttons(r.s.json(&open));
+    let call = ["plugin", "call", "ci.build", "--project", &r.s.project];
+    r.s.done(&[&call[..], &["--input", r#"{"size": "s"}"#]].concat());
+    assert!(press(&old).contains("has changed"));
     // The phone still shows the panel from before that build.
     let (code, _, said) = at_phone(&["plugin", "press", &there]);
-    assert!(code != 0 && said.contains("has changed"), "{said}");
+    assert!(code != 0 && said.contains("since"), "{said}");
     let [there, _] = opened_there();
     let (code, done, said) = at_phone(&["plugin", "press", &there]);
     assert!(code == 0 && done.contains("main"), "{said}");
 
     let shown = r.s.done(&open[..4]);
     assert!(
-        shown.contains("2 builds") && shown.contains("upgrade") && !shown.contains("btn_"),
+        shown.contains("3 builds") && shown.contains("upgrade") && !shown.contains("btn_"),
         "{shown}"
     );
     let shown = r.s.json(&open);
@@ -975,4 +993,178 @@ fn a_button_does_once_what_was_seen_and_only_where_it_was_seen() {
             .status
             .success()
     );
+}
+
+#[test]
+fn any_client_draws_a_panel_and_another_way_to_describe_it_changes_nothing_else() {
+    let r = Requested::new();
+    let plugin = r.approve(&r.package("ci", "1", None, |manifest, program| {
+        manifest["keeps"] = json!({ "version": 1, "about": "How many builds there were" });
+        manifest["panels"] = json!({ "ci.board": { "version": 1, "about": "The builds" },
+            "ci.plain": { "version": 1, "about": "Nothing much" } });
+        *program = BOARD.into();
+    }));
+    let home = r.s.dir.path();
+    r.die_with(&["SEI_TEST_PROTOCOLS"]);
+    let basic = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json";
+    let draws = json!({ "1.0": { "supportedCatalogIds": [basic] } });
+    let lines = json!({ "2.0": true });
+    let ask = |version: &str, sei: Value| {
+        let input = json!({ "threadId": "system:panels", "runId": "r", "protocolVersion": version,
+            "messages": [], "forwardedProps": { "sei": sei } });
+        agui::run(home, &input)
+    };
+    let panel = json!({ "plugin_id": plugin, "panel": "ci.board" });
+    let open = |version: &str, can: &Value, what: &Value| {
+        let mut sei = json!({ "version": "1.0", "kind": "query", "operation": "panel.open",
+            "arguments": what });
+        if !can.is_null() {
+            sei["a2ui"] = json!({ "a2uiRendererCapabilities": can });
+        }
+        let events = ask(version, sei).events();
+        assert_eq!(events[2]["type"], "RUN_FINISHED", "{events:?}");
+        assert_eq!(events[1]["type"], "ACTIVITY_SNAPSHOT");
+        events[1].clone()
+    };
+    let act = |version: &str, shown: &Value, message: Value| {
+        let of = &shown["content"]["sei"];
+        let sei = json!({ "version": "1.0", "a2ui": { "instanceId": of["instanceId"],
+            "revision": of["revision"], "message": message } });
+        ask(version, sei)
+    };
+    let refused = |reply: agui::Reply, why: &str| {
+        let said = text(&reply.body);
+        assert!(reply.status == 409 && said.contains(why), "{said}");
+    };
+    // The button that says this, as a client reports that it was pressed.
+    let pressed = |shown: &Value, with: Value| {
+        let parts = &shown["content"]["a2ui_operations"][0]["createSurface"];
+        let mut parts_of = parts["components"].as_array().unwrap().iter();
+        let button = parts_of.find(|part| part["component"] == "Button").unwrap();
+        let mut context = button["action"]["event"]["context"].clone();
+        for (key, value) in with.as_object().unwrap() {
+            context[key] = value.clone();
+        }
+        json!({ "version": "1.0", "action": { "name": button["action"]["event"]["name"],
+            "surfaceId": parts["surfaceId"], "sourceComponentId": button["id"],
+            "timestamp": "2026-12-23T12:00:00Z", "context": context } })
+    };
+
+    let first = open("1.0", &draws, &panel);
+    let of = first["content"]["sei"].clone();
+    assert_eq!(
+        (&of["interface"], &of["source"]["package"], &of["summary"]),
+        (&json!("a2ui@1.0"), &json!("example/ci"), &json!("0 builds"))
+    );
+    assert_eq!(first["activityType"], "a2ui-surface");
+    let model = &first["content"]["a2ui_operations"][0]["createSurface"];
+    assert_eq!(model["dataModel"]["fields"]["branch"], "main");
+    assert_eq!(model["sendDataModel"], false);
+    // Whoever cannot draw it gets what can be said of it.
+    let told = open("1.0", &Value::Null, &panel);
+    assert_eq!(told["activityType"], "sei-summary");
+    assert_eq!(told["content"]["sei"]["summary"], "0 builds");
+    assert_eq!(told["content"]["a2ui_operations"], Value::Null);
+
+    // The same version is chosen by its number while another one is the usual one.
+    let done = |args: &[&str]| r.s.done(&[&["daemon", "protocols"], args].concat());
+    done(&["use", "a2ui@2.0"]);
+    let press = pressed(&first, json!({ "field.branch": "dev" }));
+    let answer = act("1.0", &first, press.clone()).events();
+    assert_eq!(
+        answer[1]["result"]["output"]["built"],
+        json!({ "size": "l", "branch": "dev" })
+    );
+    refused(act("1.0", &first, press), "has changed");
+    let second = open("1.1", &lines, &panel);
+    assert_eq!(
+        second["activityType"], "sei-summary",
+        "it stays what it began as"
+    );
+    let second = open("1.0", &draws, &panel);
+    assert_eq!(second["content"]["sei"]["interface"], "a2ui@1.0");
+    assert_eq!(second["content"]["sei"]["instanceId"], of["instanceId"]);
+    assert_eq!(second["content"]["sei"]["summary"], "1 builds");
+
+    // It is described in another way only if nothing of it is lost, and is another one then.
+    let change = |shown: &Value| {
+        let of = &shown["content"]["sei"];
+        let with =
+            json!({ "panel_id": of["instanceId"], "revision": of["revision"], "to": "a2ui@2.0" });
+        let key = of["instanceId"].as_str().unwrap();
+        agui::operate(home, "command", "panel.move", key, with)
+    };
+    refused(change(&second), "not all that is in this panel");
+    let plain = json!({ "plugin_id": plugin, "panel": "ci.plain" });
+    done(&["use", "a2ui@1.0"]);
+    let before = open("1.0", &draws, &plain);
+    assert_eq!(before["content"]["sei"]["interface"], "a2ui@1.0");
+    // A button does it only from the panel that it is in.
+    let foreign = pressed(&before, json!({}))["action"]["context"]["button"].clone();
+    let foreign = pressed(&second, json!({ "button": foreign }));
+    refused(act("1.0", &second, foreign), "too old");
+    let moved = change(&before).events();
+    assert_eq!(moved[1]["type"], "RUN_FINISHED", "{moved:?}");
+    done(&["use", "a2ui@2.0"]);
+    let after = open("1.1", &lines, &plain);
+    assert_eq!(after["content"]["sei"]["interface"], "a2ui@2.0");
+    assert_eq!(
+        after["content"]["sei"]["instanceId"],
+        before["content"]["sei"]["instanceId"]
+    );
+    assert_ne!(
+        after["content"]["sei"]["revision"],
+        before["content"]["sei"]["revision"]
+    );
+
+    // A function that nobody has is answered in the panel, and nothing is carried out.
+    let call = json!({ "version": "1.0", "callAgentFunction": { "surfaceId": of["instanceId"],
+        "functionCallId": "f1", "callFunction": { "@call": "sum", "args": {} } } });
+    let answer = act("1.0", &second, call).events();
+    assert_eq!(answer[1]["type"], "ACTIVITY_DELTA", "{answer:?}");
+    let answer = answer[1].to_string();
+    assert!(answer.contains("UNKNOWN_FUNCTION"), "{answer}");
+    let mut other = pressed(&second, json!({}));
+    other["action"]["name"] = json!("sei.approve");
+    let reply = act("1.0", &second, other);
+    assert_eq!(reply.status, 400, "{}", text(&reply.body));
+
+    // Of another version of the plugin it is another panel, which begins with the usual way.
+    let again = r.package("ci", "2", None, |manifest, program| {
+        manifest["keeps"] = json!({ "version": 1, "about": "How many builds there were" });
+        manifest["panels"] = json!({ "ci.board": { "version": 1, "about": "The builds" } });
+        *program = BOARD.into();
+    });
+    let panel = json!({ "plugin_id": r.approve(&again), "panel": "ci.board" });
+    let none = open("1.0", &lines, &panel);
+    assert_eq!(
+        none["activityType"], "sei-summary",
+        "this protocol has no place for it"
+    );
+    let third = open("1.1", &lines, &panel);
+    assert_eq!(third["content"]["sei"]["interface"], "a2ui@2.0");
+    let old = json!({ "panel_id": of["instanceId"] });
+    let old = open("1.0", &draws, &old);
+    assert_eq!(old["activityType"], "sei-summary");
+    assert_eq!(old["content"]["sei"]["summary"], "1 builds");
+    refused(act("1.0", &second, pressed(&second, json!({}))), "is over");
+    let button = &third["content"]["a2ui_operations"][0]["press"][0];
+    let press = json!({ "pressed": button });
+    refused(act("1.0", &third, press.clone()), "cannot carry");
+    let answer = act("1.1", &third, press.clone()).events();
+    assert_eq!(answer[1]["type"], "RUN_FINISHED", "{answer:?}");
+    refused(act("1.1", &third, press), "changed");
+
+    // What nothing can carry is not taken, and without any way there is still what can be said.
+    let said = r.s.refused(&["daemon", "protocols", "use", "a2ui@3.0"]);
+    assert!(said.contains("can carry it"), "{said}");
+    done(&["withdraw", "a2ui@2.0"]);
+    let third = open("1.1", &lines, &panel);
+    assert_eq!(third["activityType"], "sei-summary");
+    // What the version before had noted is not its own unless the user hands it over.
+    assert_eq!(third["content"]["sei"]["summary"], "1 builds");
+    done(&["withdraw", "a2ui@1.0"]);
+    let (phone, _) = remote::paired(home, "phone", &[]);
+    let (code, bots, said) = remote::there(phone.path(), &["bot", "list", "--json"]);
+    assert!(code == 0 && !bots.is_empty(), "{said}");
 }

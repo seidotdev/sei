@@ -14,7 +14,7 @@ async fn piece(body: &mut Incoming) -> Option<Result<Bytes, String>> {
     Some((next.map_err(|e| e.to_string())).map(|frame| frame.into_data().unwrap()))
 }
 
-async fn ask(client: &Client, input: &Value) -> Result<(u16, String), Error> {
+pub(super) async fn ask(client: &Client, input: &Value) -> Result<(u16, String), Error> {
     let request = http::Request::post("/ag-ui")
         .header("content-type", "application/json")
         .body(Bytes::from(input.to_string()));
@@ -26,7 +26,7 @@ async fn ask(client: &Client, input: &Value) -> Result<(u16, String), Error> {
     Ok((head.status.as_u16(), String::from_utf8(said).unwrap()))
 }
 
-fn input(kind: &str, operation: &str, with: &Value) -> Value {
+pub(super) fn input(kind: &str, operation: &str, with: &Value) -> Value {
     let mut sei =
         json!({ "version": "1.0", "kind": kind, "operation": operation, "arguments": with });
     if kind == "command" {
@@ -37,7 +37,7 @@ fn input(kind: &str, operation: &str, with: &Value) -> Value {
 }
 
 /// The result, or the status and code of the refusal.
-async fn does(
+pub(super) async fn does(
     client: &Client,
     kind: &str,
     what: &str,
@@ -54,7 +54,7 @@ async fn does(
     Ok(last["result"].clone())
 }
 
-async fn device(link: &str) -> (Client, tempfile::TempDir) {
+pub(super) async fn device(link: &str) -> (Client, tempfile::TempDir) {
     let device = tempfile::tempdir().unwrap();
     let paired = sei_client::pair(device.path(), link, "work", "deck", DeviceKind::Desktop);
     paired.await.unwrap();
@@ -88,7 +88,7 @@ async fn tap(to: String) -> (String, Arc<Mutex<Vec<u8>>>) {
     (format!("ws://{at}"), heard)
 }
 
-fn runtime() -> tokio::runtime::Runtime {
+pub(super) fn runtime() -> tokio::runtime::Runtime {
     let mut made = tokio::runtime::Builder::new_multi_thread();
     made.worker_threads(2).enable_all().build().unwrap()
 }

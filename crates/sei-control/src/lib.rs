@@ -1,4 +1,5 @@
 //! The `sei daemon` control plane.
+mod a2ui;
 mod agui;
 mod bots;
 pub mod cancel;
@@ -24,6 +25,7 @@ pub use provider::Config;
 pub mod terminal;
 pub mod transfer;
 pub mod trust;
+mod ui;
 mod verify;
 mod worker;
 pub mod workspace;

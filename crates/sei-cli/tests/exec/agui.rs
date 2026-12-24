@@ -107,6 +107,18 @@ pub(super) fn operate(dir: &Path, kind: &str, operation: &str, id: &str, with: V
     )
 }
 
+/// Something to see, as a client gets it that can draw this catalog.
+pub(super) fn panel(dir: &Path, catalog: &str, with: Value) -> Value {
+    let can = json!({ "1.0": { "supportedCatalogIds": [catalog] } });
+    let sei = json!({ "version": "1.0", "kind": "query", "operation": "panel.open",
+        "arguments": with, "a2ui": { "a2uiRendererCapabilities": can } });
+    let input = json!({ "threadId": "system:test", "runId": "r", "messages": [],
+        "forwardedProps": { "sei": sei } });
+    let events = run(dir, &input).events();
+    assert_eq!(events[1]["type"], "ACTIVITY_SNAPSHOT", "{events:?}");
+    events[1].clone()
+}
+
 /// How a standard client reaches a Space. All that is special is the socket.
 #[derive(Clone)]
 struct Local(PathBuf, Arc<Mutex<Vec<RunAgentInput>>>);
@@ -360,7 +372,15 @@ pub(super) struct Watching(UnixStream, Arc<Mutex<Vec<Value>>>);
 
 impl Watching {
     pub(super) fn new(home: &Path, operation: &str, with: Value) -> Self {
-        let sei = json!({ "version": "1.0", "kind": "observe", "operation": operation, "arguments": with });
+        Self::drawing(home, operation, with, Value::Null)
+    }
+
+    /// The same for a client that can draw something.
+    pub(super) fn drawing(home: &Path, operation: &str, with: Value, can: Value) -> Self {
+        let mut sei = json!({ "version": "1.0", "kind": "observe", "operation": operation, "arguments": with });
+        if !can.is_null() {
+            sei["a2ui"] = json!({ "a2uiRendererCapabilities": can });
+        }
         let input = json!({ "threadId": "system:watch", "runId": "w", "messages": [],
             "forwardedProps": { "sei": sei } });
         let stream = asking(home, "POST", "/ag-ui", JSON, &input.to_string());

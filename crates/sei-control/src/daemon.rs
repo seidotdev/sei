@@ -52,6 +52,7 @@ mod harnesses;
 mod interaction;
 pub(crate) use harnesses::prints;
 use harnesses::{Brought, Hold};
+mod drafts;
 mod hosts;
 mod lent;
 mod mail;
@@ -77,6 +78,7 @@ mod terminal;
 mod tools;
 mod tunnel;
 pub(crate) use hosts::Elsewhere;
+pub(crate) use panels::Taker;
 pub(crate) use tools::Desk;
 
 /// How long a cold-started daemon waits for its launcher's first connection.
@@ -231,6 +233,7 @@ struct Shared {
     alarm: Notify,
     /// Told whenever a queued input may have changed.
     queues: tokio::sync::watch::Sender<()>,
+    drafts: drafts::Batches,
     ambient: std::collections::HashMap<String, String>,
     /// Serializes read-modify-write of the recent-conversation file.
     recent: Mutex<()>,
@@ -346,6 +349,13 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         "agent.takeover" | "agent.hand_back" => (WorkspaceWrite, About::Session("target")),
         "plugin.panels" | "plugin.panel" => (WorkspaceRead, About::Space),
         "plugin.press" => (WorkspaceWrite, About::Space),
+        "panel.list" => (WorkspaceRead, About::Session("target")),
+        // What each needs for the panel that it is about is looked at there.
+        "panel.draft" | "panel.edit" | "panel.clear" | "panel.close" | "panel.move" => {
+            (WorkspaceWrite, About::Each)
+        }
+        // More than to fill it in: it lets all of that go to somebody else.
+        "panel.allow" => (GateApprove, About::Session("target")),
         // What became of the work, for whoever may see all of it.
         "work_item.board" | "work_item.goals" | "race.get" | "review.get" | "result.list"
         | "gate.list" | "checkpoint.diff" => (WorkspaceRead, About::Space),
@@ -921,6 +931,7 @@ pub async fn run(
         races: Mutex::default(),
         alarm: Notify::new(),
         queues: Default::default(),
+        drafts: Default::default(),
         ambient,
         recent: Mutex::default(),
         network,
@@ -1849,6 +1860,9 @@ async fn one_turn(
     host.desk = place
         .project
         .map(|project| tools::Desk::new(shared, session, project));
+    if place.choice.provider.starts_with(sei_types::policy::AGENT) {
+        host.panels = Some(Taker::new(shared, session.session_id));
+    }
     let there = shared.elsewhere(session, &place.cwd).await?;
     host.there = there.as_ref();
     if place.project.is_none() {
@@ -2082,10 +2096,15 @@ async fn run_turn(
         Some(event) => attachments::of(shared, event).await,
         None => Ok(Vec::new()),
     };
-    let attached = match attached {
+    let mut attached = match attached {
         Ok(attached) => attached,
         Err(e) => return not_sent(&e.message),
     };
+    if place.choice.provider.starts_with(sei_types::policy::AGENT)
+        && let Err(e) = panels::along(shared, session.session_id, &mut attached).await
+    {
+        return not_sent(&e.message);
+    }
     // A Bot runs on the harness's own login. A project's credentials are for work in it.
     let grants = match place.project {
         Some(project) => shared.store.outbound(project).await?,
@@ -3039,6 +3058,13 @@ async fn handle(
         "plugin.panels" => panels::list(shared).await,
         "plugin.panel" => panels::open(shared, params).await,
         "plugin.press" => panels::press(shared, params).await,
+        "panel.list" => drafts::list(shared, params).await,
+        "panel.draft" => drafts::read(shared, params).await,
+        "panel.edit" => drafts::edit(shared, params, key).await,
+        "panel.clear" => drafts::clear(shared, params).await,
+        "panel.close" => drafts::close(shared, params).await,
+        "panel.move" => drafts::change(shared, params).await,
+        "panel.allow" => drafts::allow(shared, params).await,
         "plugin.restore" => plugins::restore(shared, params).await,
         "plugin.clear" => plugins::clear(shared, params).await,
         "channel.connect" => channels::connect(shared, params).await,

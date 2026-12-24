@@ -2,7 +2,7 @@
 //! said and offered no tool, and all it answers is material. There is no process here, so what it
 //! does over there cannot be stopped or looked at, and an answer that breaks off stays unknown.
 use super::{
-    Attached, Boxed, NotSent, TurnEnd, TurnOutcome, TurnSpec, Undelivered,
+    Attached, Boxed, NotSent, Out, TurnEnd, TurnOutcome, TurnSpec, Undelivered,
     capture::{Capture, Done},
     unavailable,
 };
@@ -18,11 +18,11 @@ use ag_ui::{
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Bytes, header};
-use sei_types::store::Opened;
+use sei_types::{policy::IN_PANEL, store::Opened};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs, io,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -42,11 +42,40 @@ const LATE: Duration = Duration::from_secs(5);
 /// The most that is kept of a name or of the arguments of a tool over there.
 const MAX_INPUT: usize = 64 * 1024;
 
+/// How a tool is called that shows a panel. Only Sei itself names one like this.
+pub const PANEL: &str = "sei.panel";
+/// The kind of activity that a panel is.
+const ACTIVITY: &str = "a2ui-surface";
+const OPERATIONS: &str = "a2ui_operations";
+/// The most that a panel may hold.
+const MAX_PANEL: usize = 1024 * 1024;
+
 /// Where Sei keeps what the next request has to repeat.
 #[derive(Serialize, Deserialize)]
 struct Kept {
     last_turn_id: String,
     thread: ThreadSnapshot,
+    /// Why its last panel was not taken, which it has not been told yet.
+    #[serde(default)]
+    owed: Option<Value>,
+}
+
+/// What of panels goes with a turn: what clients can draw, and perhaps what was done in one.
+#[derive(Default, Deserialize)]
+struct Panels {
+    capabilities: Value,
+    did: Option<Did>,
+    /// What is filled in in the panels that want that with every message.
+    #[serde(default)]
+    models: Value,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Did {
+    instance_id: String,
+    revision: i64,
+    message: Value,
 }
 
 fn folder(cwd: &Path) -> PathBuf {
@@ -151,7 +180,10 @@ fn short(text: &str, most: usize) -> &str {
 
 struct Turn {
     id: String,
-    message: Message,
+    /// Nothing, if all there is to say is what was done in a panel.
+    message: Option<Message>,
+    panels: Panels,
+    out: mpsc::Sender<Out>,
     heard: oneshot::Sender<Result<(), Undelivered>>,
 }
 
@@ -202,6 +234,7 @@ impl Session {
             heard: heard.clone(),
         };
         let file = folder(&spec.cwd).join(format!("{thread}.json"));
+        let mut owed = None;
         let snapshot = match &spec.resume_thread_id {
             None => ThreadSnapshot::new(thread.as_str()),
             Some(_) => match fs::read(&file) {
@@ -212,7 +245,10 @@ impl Session {
                 Ok(kept) => {
                     let kept: Option<Kept> = serde_json::from_slice(&kept).ok();
                     match kept.filter(|k| Some(&k.last_turn_id) == spec.last_turn_id.as_ref()) {
-                        Some(kept) => kept.thread,
+                        Some(kept) => {
+                            owed = kept.owed;
+                            kept.thread
+                        }
                         None => {
                             let why = "what Sei kept of the conversation is not where it ended";
                             return Err((NotSent::HistoryChanged, io::Error::other(why)));
@@ -232,6 +268,7 @@ impl Session {
                 heard,
                 abort: Arc::clone(&abort),
                 said,
+                owed,
             }
             .run(asked),
         );
@@ -258,8 +295,15 @@ impl Session {
         &self,
         prompt: &str,
         images: &[&Attached],
+        spec: &TurnSpec,
     ) -> Result<String, Undelivered> {
         let id = uuid::Uuid::new_v4().to_string();
+        let panels = spec.attached.iter().find(|f| f.media_type == IN_PANEL);
+        let panels = panels.map(|file| serde_json::from_str::<Panels>(&file.data));
+        let panels = panels.transpose().map_err(|e| {
+            Undelivered::NotSent(format!("what was done in the panel cannot be read: {e}"))
+        })?;
+        let panels = panels.unwrap_or_default();
         let message = match images {
             [] => Message::user(id.as_str(), prompt.to_owned()),
             images => {
@@ -278,9 +322,15 @@ impl Session {
         };
         let (heard, told) = oneshot::channel();
         let gone = || Undelivered::NotSent("the conversation with the agent is over".into());
+        // What was done in a panel is not said once more in words, unless the agent knows nothing
+        // of what came before.
+        let alone =
+            panels.did.is_some() && prompt == spec.prompt && spec.resume_thread_id.is_some();
         let turn = Turn {
             id: id.clone(),
-            message,
+            message: (!alone).then_some(message),
+            panels,
+            out: spec.out.clone(),
             heard,
         };
         self.turns.send(turn).await.map_err(|_| gone())?;
@@ -339,15 +389,28 @@ struct Talk {
     heard: Heard,
     abort: Arc<Mutex<Option<AbortHandle>>>,
     said: mpsc::Sender<Frame>,
+    owed: Option<Value>,
+}
+
+/// How each panel stands in what the agent said.
+fn drawn(messages: &[Message]) -> HashMap<MessageId, Value> {
+    let panel = |message: &Message| match message {
+        Message::Activity(one) if one.activity_type == ACTIVITY => {
+            Some((one.id.clone(), json!(one.content.get(OPERATIONS))))
+        }
+        _ => None,
+    };
+    messages.iter().filter_map(panel).collect()
 }
 
 impl Talk {
     async fn run(mut self, mut turns: mpsc::Receiver<Turn>) {
         while let Some(turn) = turns.recv().await {
-            let end = self.answer(&turn.id, turn.message, turn.heard).await;
+            let id = turn.id.clone();
+            let end = self.answer(turn).await;
             // Before it is told: a turn that is on record can always be followed by another one.
             if end == TurnEnd::Completed
-                && let Err(e) = self.keep(&turn.id)
+                && let Err(e) = self.keep(&id)
             {
                 eprintln!("sei: the conversation with an agent was not kept: {e}");
             }
@@ -363,6 +426,7 @@ impl Talk {
         let kept = Kept {
             last_turn_id: turn.into(),
             thread: self.thread.snapshot(),
+            owed: self.owed.clone(),
         };
         let next = self.file.with_extension("new");
         let mut open = fs::OpenOptions::new();
@@ -377,12 +441,107 @@ impl Talk {
         fs::rename(&next, &self.file)
     }
 
-    async fn answer(
+    /// What goes with a request besides what was said.
+    fn along(&mut self, panels: &Panels) -> Value {
+        let mut of = json!({ "a2uiRendererCapabilities": panels.capabilities });
+        match &panels.did {
+            Some(did) => {
+                of["instanceId"] = json!(did.instance_id);
+                of["revision"] = json!(did.revision);
+                of["message"] = did.message.clone();
+            }
+            None => {
+                if let Some(owed) = self.owed.take() {
+                    of["message"] = owed;
+                }
+            }
+        }
+        if !panels.models.is_null() {
+            of["a2uiRendererDataModel"] = panels.models.clone();
+        }
+        match panels.capabilities.is_null() {
+            true => json!({}),
+            false => json!({ "sei": { "version": "1.0", "a2ui": of } }),
+        }
+    }
+
+    /// Have the daemon check and keep a panel, and give what the history says of it.
+    async fn show(
+        &mut self,
+        (id, panel): (&MessageId, &Value),
+        out: &mpsc::Sender<Out>,
+        news: &mut News,
+    ) -> Frame {
+        let taken = match panel.to_string().len() > MAX_PANEL {
+            true => Err("a panel may hold 1 MB at most".to_owned()),
+            false => {
+                let params = json!({ "activity": id.as_str(), "operations": panel });
+                let (answer, told) = oneshot::channel();
+                let tool = PANEL.to_owned();
+                let asked = Out::Diary {
+                    tool,
+                    params,
+                    answer,
+                };
+                let _ = out.send(asked).await;
+                match told.await {
+                    Ok(told) => told.map(|told| serde_json::from_str(&told).unwrap_or(json!({}))),
+                    Err(_) => Err("Sei did not take the panel".into()),
+                }
+            }
+        };
+        let (input, output, failed) = match taken {
+            Ok(mut taken) => {
+                if let Some(owed) = taken.get_mut("reply").filter(|owed| !owed.is_null()) {
+                    self.owed = Some(owed.take());
+                }
+                let said = taken["said"].as_str().unwrap_or_default().to_owned();
+                (
+                    json!({ "panels": taken["panels"] }),
+                    said,
+                    taken["refused"] == true,
+                )
+            }
+            Err(why) => (json!({ "panels": [] }), why, true),
+        };
+        Frame::Used {
+            id: news.id(id),
+            name: PANEL.into(),
+            input,
+            output,
+            failed,
+        }
+    }
+
+    async fn answer(&mut self, turn: Turn) -> TurnEnd {
+        let before = drawn(self.thread.messages());
+        let along = self.along(&turn.panels);
+        self.thread.set_forwarded_props(along);
+        let (end, mut news) = self.run_one(&turn.id, turn.message, turn.heard).await;
+        // How each panel stands at the end, in their order. What comes between is not shown by
+        // itself.
+        let changed: Vec<_> = {
+            let messages = self.thread.messages();
+            let mut now = drawn(messages);
+            let changed = messages.iter().filter_map(|message| {
+                let panel = now.remove(message.id())?;
+                (before.get(message.id()) != Some(&panel)).then(|| (message.id().clone(), panel))
+            });
+            changed.collect()
+        };
+        for (id, panel) in &changed {
+            let frame = self.show((id, panel), &turn.out, &mut news).await;
+            let _ = self.said.send(frame).await;
+        }
+        end
+    }
+
+    async fn run_one(
         &mut self,
         turn: &str,
-        message: Message,
+        message: Option<Message>,
         heard: oneshot::Sender<Result<(), Undelivered>>,
-    ) -> TurnEnd {
+    ) -> (TurnEnd, News) {
         let mut news = News {
             turn: turn.to_owned(),
             known: self
@@ -393,7 +552,7 @@ impl Talk {
                 .collect(),
             ids: Vec::new(),
         };
-        news.known.insert(message.id().clone());
+        news.known.extend(message.iter().map(|m| m.id().clone()));
         self.thread.set_next_run_id(turn);
         let over = Arc::new(tokio::sync::Notify::new());
         let finished = Arc::clone(&over);
@@ -403,15 +562,18 @@ impl Talk {
             }
         });
         *self.heard.lock().unwrap() = Some(heard);
-        let mut run = match self.thread.send_message(message) {
+        let run = match message {
+            Some(message) => self.thread.send_message(message),
+            None => self.thread.run(),
+        };
+        let mut run = match run {
             Ok(run) => run,
             Err(e) => {
                 if let Some(heard) = self.heard.lock().unwrap().take() {
                     let _ = heard.send(Err(Undelivered::NotSent(e.to_string())));
                 }
-                return TurnEnd::Failed {
-                    reason: e.to_string(),
-                };
+                let reason = e.to_string();
+                return (TurnEnd::Failed { reason }, news);
             }
         };
         *self.abort.lock().unwrap() = Some(run.abort_handle());
@@ -465,7 +627,7 @@ impl Talk {
         for frame in rest {
             let _ = self.said.send(frame).await;
         }
-        judge(end, reported)
+        (judge(end, reported), news)
     }
 }
 
@@ -554,7 +716,10 @@ impl News {
                 };
                 Frame::Used {
                     id: self.id(&result.id),
-                    name: short(&call.function.name, 200).into(),
+                    name: match call.function.name.strip_prefix("sei.") {
+                        Some(name) => format!("agent.{}", short(name, 200)),
+                        None => short(&call.function.name, 200).into(),
+                    },
                     input,
                     output: match &result.error {
                         Some(why) => format!("{}\n{why}", result.content.to_text()),

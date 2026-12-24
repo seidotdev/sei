@@ -3860,14 +3860,103 @@ pub trait NoteStore {
     async fn clear_plugin_notes(&self, plugin: crate::id::PluginId) -> StoreResult<()>;
 }
 
+/// Who made a panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Maker {
+    /// A plugin, as it was then.
+    Plugin {
+        id: crate::id::PluginId,
+        generation: i64,
+    },
+    /// An agent elsewhere, in its conversation.
+    Agent(crate::id::AgentId),
+}
+
+/// What somebody has to show now.
+#[derive(Clone, Debug)]
+pub struct PanelContent {
+    pub maker: Maker,
+    /// What its maker calls it.
+    pub name: String,
+    /// Stands for what is in it. Another one makes another revision.
+    pub mark: String,
+    /// Of an agent, the `operations` that make it, and their `catalog`.
+    pub content: serde_json::Value,
+    /// The same without anything filled in.
+    pub summary: String,
+    /// Its maker wants all that is filled in with every message.
+    pub wants_model: bool,
+}
+
+/// A panel that somebody has open, the same one for all devices of the user.
+#[derive(Clone, Debug)]
+pub struct PanelView {
+    pub id: crate::id::PanelId,
+    pub is: PanelContent,
+    /// The way to describe panels that it began with, once it was drawn.
+    pub interface: Option<String>,
+    pub revision: i64,
+    /// Its maker is gone, or is another one now. It can only be read.
+    pub closed: bool,
+    /// Its data as its maker has it, once it was drawn.
+    pub model: Option<serde_json::Value>,
+    pub draft: Option<DraftView>,
+    /// That its maker gets all that is filled in: who that is, and what of it.
+    pub allows: Option<serde_json::Value>,
+}
+
+/// What was filled in in a panel and not sent yet, by all devices of the user together.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DraftView {
+    pub id: crate::id::DraftId,
+    pub revision: i64,
+    /// The data of the panel with it.
+    pub model: serde_json::Value,
+    pub conflicts: Vec<DraftConflict>,
+}
+
+/// Two did not agree. What `model` has at `path` counts until somebody settles it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DraftConflict {
+    pub id: i64,
+    pub path: String,
+    /// The other one. Nothing if it was taken out there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<serde_json::Value>,
+    /// Who filled that in. Nothing stands for the Space's own machine.
+    pub device: Option<crate::id::DeviceId>,
+}
+
+/// A draft as somebody saw it.
+pub type DraftSeen = (crate::id::DraftId, i64);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DraftChange {
+    /// Where it is, as a JSON Pointer.
+    pub path: String,
+    /// What was there when it was changed, and is there now. Nothing if there was nothing.
+    pub was: Option<serde_json::Value>,
+    pub value: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DraftEdit {
+    /// One that comes again counts once.
+    pub key: String,
+    /// The draft that it goes on with. Without one, the panel is as it was at `revision`.
+    pub draft: Option<crate::id::DraftId>,
+    pub revision: i64,
+    pub changes: Vec<DraftChange>,
+    /// The conflicts that somebody saw and settled with this.
+    pub settles: Vec<i64>,
+    pub device: Option<crate::id::DeviceId>,
+}
+
 /// A button of a panel, as somebody was shown it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelButton {
-    pub plugin: crate::id::PluginId,
-    pub generation: i64,
-    pub panel: String,
-    /// What the panel was about then.
-    pub revision: String,
+    pub panel: crate::id::PanelId,
+    pub revision: i64,
     pub button: serde_json::Value,
     /// Who was shown it. Nothing stands for the Space's own machine.
     pub device: Option<crate::id::DeviceId>,
@@ -3875,6 +3964,52 @@ pub struct PanelButton {
 
 #[allow(async_fn_in_trait)]
 pub trait PanelStore {
+    /// The open panel of this name, brought to what its maker has to show now, or a new one.
+    async fn show_panel(&self, now: &PanelContent) -> StoreResult<PanelView>;
+    async fn panel(&self, id: crate::id::PanelId) -> StoreResult<Option<PanelView>>;
+    /// How it is described from now on, unless that was settled before, and its data described like
+    /// that. What was filled in goes on with it, as far as it still fits.
+    async fn draw_panel(
+        &self,
+        id: crate::id::PanelId,
+        interface: &str,
+        model: &serde_json::Value,
+    ) -> StoreResult<PanelView>;
+    /// Have it described in another way, with the same data. Nothing that was shown of it before
+    /// can be used any more, and all that was filled in stays.
+    async fn move_panel(
+        &self,
+        id: crate::id::PanelId,
+        revision: i64,
+        interface: &str,
+        model: &serde_json::Value,
+    ) -> StoreResult<()>;
+    /// Put edits of any devices into the draft of a panel, all at once. One that does not count is
+    /// refused by itself.
+    async fn edit_panel(
+        &self,
+        id: crate::id::PanelId,
+        edits: Vec<DraftEdit>,
+    ) -> StoreResult<Vec<StoreResult<DraftView>>>;
+    /// Drop what was filled in. Nothing brings it back.
+    async fn clear_panel(&self, id: crate::id::PanelId) -> StoreResult<()>;
+    async fn allow_panel(
+        &self,
+        id: crate::id::PanelId,
+        allows: Option<&serde_json::Value>,
+    ) -> StoreResult<()>;
+    /// Those that this Session has open, the oldest first.
+    async fn open_panels(&self, session: AgentId) -> StoreResult<Vec<PanelView>>;
+    /// The agent of this Session took back those that it calls so. They can still be read.
+    async fn close_panels(&self, session: AgentId, names: &[String]) -> StoreResult<()>;
+    /// Something is done in a panel as it was at `revision`, which uses that up for everybody.
+    /// So does what was filled in, which has to be `draft`.
+    async fn use_panel(
+        &self,
+        id: crate::id::PanelId,
+        revision: i64,
+        draft: Option<DraftSeen>,
+    ) -> StoreResult<()>;
     /// Give each of `buttons` in this panel a number that can be used once.
     async fn show_buttons(
         &self,
@@ -3882,11 +4017,13 @@ pub trait PanelStore {
         buttons: &[serde_json::Value],
     ) -> StoreResult<Vec<crate::id::ButtonId>>;
     async fn button(&self, id: crate::id::ButtonId) -> StoreResult<PanelButton>;
-    /// Use it up, if it still counts and the plugin is the same.
+    /// Use it up, if the panel is still as it was shown. All other buttons that anybody was shown
+    /// in it are used up as well.
     async fn press_button(
         &self,
         id: crate::id::ButtonId,
         device: Option<crate::id::DeviceId>,
+        draft: Option<DraftSeen>,
     ) -> StoreResult<()>;
 }
 

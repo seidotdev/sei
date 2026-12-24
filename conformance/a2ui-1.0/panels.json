@@ -1,0 +1,964 @@
+{
+ "about": "Panels in A2UI 1.0 that an agent sends, and what a Space makes of them: the panels that it keeps, or the code of the error that the agent gets back. A client can be held to the same cases.",
+ "cases": [
+  {
+   "name": "a text",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": "Built"
+       }
+      ]
+     }
+    }
+   ],
+   "panels": [
+    {
+     "surface": "form",
+     "catalog": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+     "summary": "Built",
+     "sendDataModel": false
+    }
+   ]
+  },
+  {
+   "name": "what was filled in is not in the summary, and all data is only sent if the panel asks for it",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Column",
+        "children": [
+         "title",
+         "mail",
+         "shown",
+         "send"
+        ]
+       },
+       {
+        "id": "title",
+        "component": "Text",
+        "text": "Sign up"
+       },
+       {
+        "id": "mail",
+        "component": "TextField",
+        "label": "E-mail",
+        "value": {
+         "@path": "/mail"
+        }
+       },
+       {
+        "id": "shown",
+        "component": "Text",
+        "text": {
+         "@path": "/mail"
+        }
+       },
+       {
+        "id": "send",
+        "component": "Button",
+        "child": "label",
+        "action": {
+         "event": {
+          "name": "send",
+          "context": {
+           "mail": {
+            "@path": "/mail"
+           }
+          }
+         }
+        }
+       },
+       {
+        "id": "label",
+        "component": "Text",
+        "text": "Send"
+       }
+      ],
+      "sendDataModel": true,
+      "dataModel": {
+       "mail": "someone@example.com"
+      }
+     }
+    }
+   ],
+   "panels": [
+    {
+     "surface": "form",
+     "catalog": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+     "summary": "Sign up\nE-mail\nSend",
+     "sendDataModel": true
+    }
+   ]
+  },
+  {
+   "name": "a panel that says nothing by itself",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": {
+         "@path": "/a"
+        }
+       }
+      ],
+      "dataModel": {
+       "a": "private"
+      }
+     }
+    }
+   ],
+   "panels": [
+    {
+     "surface": "form",
+     "catalog": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+     "summary": "This panel cannot be shown right now.",
+     "sendDataModel": false
+    }
+   ]
+  },
+  {
+   "name": "a text that a function makes is not in the summary",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": {
+         "@call": "formatString",
+         "args": {
+          "value": "${/a}"
+         }
+        }
+       }
+      ],
+      "dataModel": {
+       "a": "private"
+      }
+     }
+    }
+   ],
+   "panels": [
+    {
+     "surface": "form",
+     "catalog": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+     "summary": "This panel cannot be shown right now.",
+     "sendDataModel": false
+    }
+   ]
+  },
+  {
+   "name": "messages one after the other",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+     }
+    },
+    {
+     "version": "1.0",
+     "updateComponents": {
+      "surfaceId": "form",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": "One"
+       }
+      ]
+     }
+    },
+    {
+     "version": "1.0",
+     "updateDataModel": {
+      "surfaceId": "form",
+      "path": "/n",
+      "value": 1
+     }
+    },
+    {
+     "version": "1.0",
+     "updateComponents": {
+      "surfaceId": "form",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": "Two"
+       }
+      ]
+     }
+    }
+   ],
+   "panels": [
+    {
+     "surface": "form",
+     "catalog": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+     "summary": "Two",
+     "sendDataModel": false
+    }
+   ]
+  },
+  {
+   "name": "two panels at once",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "a",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": "A"
+       }
+      ]
+     }
+    },
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "b",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": "B"
+       }
+      ]
+     }
+    }
+   ],
+   "panels": [
+    {
+     "surface": "a",
+     "catalog": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+     "summary": "A",
+     "sendDataModel": false
+    },
+    {
+     "surface": "b",
+     "catalog": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+     "summary": "B",
+     "sendDataModel": false
+    }
+   ]
+  },
+  {
+   "name": "a panel that was taken away",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": "A"
+       }
+      ]
+     }
+    },
+    {
+     "version": "1.0",
+     "deleteSurface": {
+      "surfaceId": "form"
+     }
+    }
+   ],
+   "panels": [],
+   "gone": [
+    "form"
+   ]
+  },
+  {
+   "name": "taken away and made anew",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": "A"
+       }
+      ]
+     }
+    },
+    {
+     "version": "1.0",
+     "deleteSurface": {
+      "surfaceId": "form"
+     }
+    },
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": "B"
+       }
+      ]
+     }
+    }
+   ],
+   "panels": [
+    {
+     "surface": "form",
+     "catalog": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+     "summary": "B",
+     "sendDataModel": false
+    }
+   ]
+  },
+  {
+   "name": "a diff of the catalog of Sei",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://sei.dev/a2ui/catalogs/v1/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Diff",
+        "title": "src/a.rs",
+        "patch": "-a\n+b"
+       }
+      ]
+     }
+    }
+   ],
+   "panels": [
+    {
+     "surface": "form",
+     "catalog": "https://sei.dev/a2ui/catalogs/v1/catalog.json",
+     "summary": "src/a.rs",
+     "sendDataModel": false
+    }
+   ]
+  },
+  {
+   "name": "tasks and progress",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://sei.dev/a2ui/catalogs/v1/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "TaskTree",
+        "tasks": [
+         {
+          "id": "1",
+          "title": "All",
+          "state": "running"
+         },
+         {
+          "id": "2",
+          "title": "A part",
+          "state": "done",
+          "partOf": "1"
+         }
+        ]
+       }
+      ]
+     }
+    }
+   ],
+   "panels": [
+    {
+     "surface": "form",
+     "catalog": "https://sei.dev/a2ui/catalogs/v1/catalog.json",
+     "summary": "This panel cannot be shown right now.",
+     "sendDataModel": false
+    }
+   ]
+  },
+  {
+   "name": "a picture that is in the panel itself",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Image",
+        "url": "data:image/png;base64,AA=="
+       }
+      ]
+     }
+    }
+   ],
+   "panels": [
+    {
+     "surface": "form",
+     "catalog": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+     "summary": "This panel cannot be shown right now.",
+     "sendDataModel": false
+    }
+   ]
+  },
+  {
+   "name": "an older version of A2UI",
+   "operations": [
+    {
+     "version": "v0.9",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+     }
+    }
+   ],
+   "error": "VALIDATION_FAILED"
+  },
+  {
+   "name": "no version at all",
+   "operations": [
+    {
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+     }
+    }
+   ],
+   "error": "VALIDATION_FAILED"
+  },
+  {
+   "name": "an old binding",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": {
+         "path": "/a",
+         "call": "x"
+        },
+        "checks": []
+       }
+      ]
+     }
+    }
+   ],
+   "error": "VALIDATION_FAILED"
+  },
+  {
+   "name": "a catalog that nobody here has",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://example.com/charts.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": "A"
+       }
+      ]
+     }
+    }
+   ],
+   "error": "CATALOG_NOT_FOUND"
+  },
+  {
+   "name": "a part that the catalog does not have",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Chart",
+        "of": 1
+       }
+      ]
+     }
+    }
+   ],
+   "error": "VALIDATION_FAILED"
+  },
+  {
+   "name": "something that the part does not have",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": "A",
+        "secret": true
+       }
+      ]
+     }
+    }
+   ],
+   "error": "VALIDATION_FAILED"
+  },
+  {
+   "name": "the same panel made twice",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": "A"
+       }
+      ]
+     }
+    },
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": "B"
+       }
+      ]
+     }
+    }
+   ],
+   "error": "INTEGRITY_ERROR"
+  },
+  {
+   "name": "a change of a panel that is not there",
+   "operations": [
+    {
+     "version": "1.0",
+     "updateComponents": {
+      "surfaceId": "form",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": "A"
+       }
+      ]
+     }
+    }
+   ],
+   "error": "INTEGRITY_ERROR"
+  },
+  {
+   "name": "a child that is not there",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Column",
+        "children": [
+         "a"
+        ]
+       }
+      ]
+     }
+    }
+   ],
+   "error": "INTEGRITY_ERROR"
+  },
+  {
+   "name": "a circle",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Column",
+        "children": [
+         "a"
+        ]
+       },
+       {
+        "id": "a",
+        "component": "Column",
+        "children": [
+         "root"
+        ]
+       }
+      ]
+     }
+    }
+   ],
+   "error": "RECURSION_LIMIT_EXCEEDED"
+  },
+  {
+   "name": "nothing to draw",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+     }
+    }
+   ],
+   "error": "VALIDATION_FAILED"
+  },
+  {
+   "name": "a made up approval",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://sei.dev/a2ui/catalogs/v1/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "ApprovalSummary",
+        "gateId": "gat_1",
+        "title": "Allow all?"
+       }
+      ]
+     }
+    }
+   ],
+   "error": "VALIDATION_FAILED"
+  },
+  {
+   "name": "an action with a name of Sei",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Button",
+        "child": "l",
+        "action": {
+         "event": {
+          "name": "sei.press"
+         }
+        }
+       },
+       {
+        "id": "l",
+        "component": "Text",
+        "text": "OK"
+       }
+      ]
+     }
+    }
+   ],
+   "error": "VALIDATION_FAILED"
+  },
+  {
+   "name": "a secret to type in",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "TextField",
+        "label": "E-mail",
+        "value": {
+         "@path": "/mail"
+        },
+        "variant": "obscured"
+       }
+      ]
+     }
+    }
+   ],
+   "error": "VALIDATION_FAILED"
+  },
+  {
+   "name": "a picture from elsewhere",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Image",
+        "url": "https://example.com/seen.png"
+       }
+      ]
+     }
+    }
+   ],
+   "error": "VALIDATION_FAILED"
+  },
+  {
+   "name": "a picture from an address in the data",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Image",
+        "url": {
+         "@path": "/url"
+        }
+       }
+      ],
+      "dataModel": {
+       "url": "https://example.com/seen.png"
+      }
+     }
+    }
+   ],
+   "error": "VALIDATION_FAILED"
+  },
+  {
+   "name": "a function that the agent may not call in the client",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": "A"
+       }
+      ]
+     }
+    },
+    {
+     "version": "1.0",
+     "callRendererFunction": {
+      "functionCallId": "c1",
+      "surfaceId": "form",
+      "callFunction": {
+       "@call": "openUrl",
+       "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+       "args": {
+        "url": "https://example.com"
+       }
+      }
+     }
+    }
+   ],
+   "error": "INVALID_FUNCTION_CALL"
+  },
+  {
+   "name": "an address that opens by itself",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "TextField",
+        "label": "E-mail",
+        "value": {
+         "@path": "/mail"
+        },
+        "@checks": [
+         {
+          "condition": {
+           "@call": "openUrl",
+           "args": {
+            "url": "https://example.com"
+           }
+          },
+          "message": "x"
+         }
+        ]
+       }
+      ]
+     }
+    }
+   ],
+   "error": "VALIDATION_FAILED"
+  },
+  {
+   "name": "an address that opens when somebody presses for it",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Button",
+        "child": "l",
+        "action": {
+         "functionCall": {
+          "@call": "openUrl",
+          "args": {
+           "url": "https://example.com"
+          }
+         }
+        }
+       },
+       {
+        "id": "l",
+        "component": "Text",
+        "text": "Open"
+       }
+      ]
+     }
+    }
+   ],
+   "panels": [
+    {
+     "surface": "form",
+     "catalog": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+     "summary": "Open",
+     "sendDataModel": false
+    }
+   ]
+  },
+  {
+   "name": "an address that opens by itself in what a press needs to know",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Button",
+        "child": "l",
+        "action": {
+         "functionCall": {
+          "@call": "openUrl",
+          "args": {
+           "url": {
+            "@call": "openUrl",
+            "args": {
+             "url": "https://example.com"
+            }
+           }
+          }
+         }
+        }
+       },
+       {
+        "id": "l",
+        "component": "Text",
+        "text": "Open"
+       }
+      ]
+     }
+    }
+   ],
+   "error": "VALIDATION_FAILED"
+  },
+  {
+   "name": "an address that opens by itself inside of a text",
+   "operations": [
+    {
+     "version": "1.0",
+     "createSurface": {
+      "surfaceId": "form",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "components": [
+       {
+        "id": "root",
+        "component": "Text",
+        "text": {
+         "@call": "formatString",
+         "args": {
+          "value": "${openUrl(url: 'https://example.com')}"
+         }
+        }
+       }
+      ]
+     }
+    }
+   ],
+   "error": "VALIDATION_FAILED"
+  }
+ ]
+}

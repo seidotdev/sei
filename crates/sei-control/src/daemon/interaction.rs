@@ -3,7 +3,8 @@
 //! the same caller, so there is one place that decides what the caller may do.
 use super::{protocols::Using, *};
 use crate::interaction::{
-    Asked as What, End, Kind, Operation, Part, Request as Input, Say, Teller, asks_for,
+    Act, Asked as What, Draws, End, Interaction, Kind, Operation, Part, Request as Input, Say,
+    Shown, Teller, asks_for,
 };
 use bytes::Bytes;
 use data_encoding::HEXLOWER;
@@ -176,35 +177,17 @@ async fn answer(
     };
     let run = async {
         let (held, input, teller) = read(shared, &protocol, body.to_bytes()).await?;
-        let warnings = input.warnings;
+        let begun = Begun {
+            held,
+            teller,
+            warnings: input.warnings,
+            draws: input.draws,
+        };
+        let models = input.models;
         match input.asked {
-            What::Do(asked) => {
-                operate(
-                    shared,
-                    caller,
-                    asked,
-                    Begun {
-                        held,
-                        teller,
-                        warnings,
-                    },
-                )
-                .await
-            }
-            What::Say(said) => {
-                converse(
-                    shared,
-                    caller,
-                    &input.thread,
-                    said,
-                    Begun {
-                        held,
-                        teller,
-                        warnings,
-                    },
-                )
-                .await
-            }
+            What::Do(asked) => operate(shared, caller, asked, begun).await,
+            What::Say(said) => converse(shared, caller, &input.thread, (said, models), begun).await,
+            What::Act(act) => did(shared, caller, (act, models), begun).await,
         }
     };
     run.await.unwrap_or_else(|e| refused(&e))
@@ -248,6 +231,7 @@ struct Begun {
     held: Using,
     teller: Box<dyn Teller>,
     warnings: Vec<String>,
+    draws: Option<Draws>,
 }
 
 /// Where an answer goes.
@@ -258,6 +242,9 @@ struct Out {
     /// Only something to watch, that can be watched again.
     watched: bool,
     ended: Arc<AtomicBool>,
+    draws: Option<Draws>,
+    /// The panels that are open have to be told yet.
+    due: bool,
 }
 
 impl Begun {
@@ -267,6 +254,7 @@ impl Begun {
             held,
             mut teller,
             warnings,
+            draws,
         } = self;
         let (to, from) = mpsc::channel::<Bytes>(64);
         let first = teller.start(warnings);
@@ -299,6 +287,8 @@ impl Begun {
             teller,
             watched,
             ended,
+            draws,
+            due: false,
         };
         (out, answer)
     }
@@ -342,7 +332,7 @@ impl Out {
 }
 
 /// Ask the daemon for one thing, as this caller.
-async fn ask(
+pub(super) async fn ask(
     shared: &Arc<Shared>,
     caller: Caller,
     method: &str,
@@ -460,6 +450,21 @@ async fn operate(
     match method.as_str() {
         "session.follow" => return observe(shared, caller, params, begun).await,
         "watch" => return watch(shared, caller, params, begun).await,
+        "panel.open" => {
+            let through = begun.held.what.clone();
+            let can = begun.draws.as_ref();
+            let shown = panels::draw(shared, caller, &params, &*through, can).await?;
+            let result = json!({ "instanceId": shown.id, "revision": shown.revision,
+                "summary": shown.summary });
+            let (mut out, response) = begun.open(false);
+            tokio::spawn(async move {
+                let text = out.teller.panel(shown);
+                if out.tell(text).await {
+                    out.finish(End::Done(Some(result))).await;
+                }
+            });
+            return Ok(response);
+        }
         _ => {}
     }
     if asked.kind == Kind::Observe || streams(&method, &params) {
@@ -526,6 +531,37 @@ async fn operate(
     Ok(response)
 }
 
+/// What was done in a panel. It is carried out whether or not the client stays for the answer.
+async fn did(
+    shared: &Arc<Shared>,
+    caller: Caller,
+    (act, models): (Act, Option<Value>),
+    begun: Begun,
+) -> Result<Response<Body>, SeiError> {
+    let (own, through) = (shared.clone(), begun.held.what.clone());
+    let panel = act.panel.clone();
+    let doing =
+        tokio::spawn(async move { panels::act(&own, caller, act, models, &*through).await });
+    let (result, message) = match doing.await.map_err(internal)?? {
+        panels::Did::Done(result) => (result, None),
+        panels::Did::Into(message) => (None, Some(message)),
+        panels::Did::Sent(session, sent) => {
+            return answered(shared, caller, session, &sent, None, begun).await;
+        }
+    };
+    let (mut out, response) = begun.open(false);
+    tokio::spawn(async move {
+        if let Some(message) = message {
+            let text = out.teller.within_panel(&panel, message);
+            if !out.tell(text).await {
+                return;
+            }
+        }
+        out.finish(End::Done(result)).await;
+    });
+    Ok(response)
+}
+
 /// Whether the daemon answers this in pieces.
 fn streams(method: &str, params: &Value) -> bool {
     matches!(
@@ -558,6 +594,7 @@ async fn observe(
     }
     let (mut out, response) = begun.open(true);
     out.teller.all(params["input"].as_str().map(str::to_owned));
+    out.due = true;
     let mut talk = Follow::new(&session.to_string(), cursor);
     let shared = shared.clone();
     tokio::spawn(async move {
@@ -565,7 +602,7 @@ async fn observe(
         let end = async {
             loop {
                 let seen = place(&shared, session).await?;
-                if !follow(&shared, caller, &mut talk, &mut out).await? {
+                if !follow(&shared, caller, session, &mut talk, &mut out).await? {
                     return Ok(());
                 }
                 let more = stirred(&shared, session, seen, &mut changed);
@@ -651,6 +688,7 @@ async fn watch(
     }
     let mut watched = tokio::task::JoinSet::new();
     let (to, mut from) = mpsc::channel(64);
+    let (through, draws) = (begun.held.what.clone(), begun.draws.clone());
     for (n, resource) in resources.into_iter().enumerate() {
         let mut params = Value::Object(resource.arguments);
         let session = match resource.operation.as_str() {
@@ -660,10 +698,23 @@ async fn watch(
                 let target = params["target"].as_str().unwrap_or_default();
                 Some(listener(&shared.store, target).await?.session_id)
             }
+            "panel.open" => {
+                let id = params["panel_id"].as_str().unwrap_or_default().to_owned();
+                panels::there(shared, caller, &id).await?;
+                let (shared, to) = (shared.clone(), to.clone());
+                let (through, draws) = (through.clone(), draws.clone());
+                watched.spawn(async move {
+                    let can = (&*through, draws.as_ref());
+                    let ended = watch_panel(&shared, caller, &id, can, n, &to).await;
+                    let data = ended.map_or_else(|e| json!({ "error": e }), |()| json!({}));
+                    let _ = to.send((n, One::Told(over(data)))).await;
+                });
+                continue;
+            }
             _ => {
                 return Err(error(
                     ErrorCode::InvalidParams,
-                    "a resource is feed.watch or session.attach",
+                    "a resource is feed.watch, session.attach or panel.open",
                 ));
             }
         };
@@ -677,16 +728,7 @@ async fn watch(
                 Ok(()) => return,
                 Err(e) => json!({ "error": e }),
             };
-            let topic = "resource.ended".into();
-            let _ = (to.send((
-                n,
-                Told {
-                    topic,
-                    cursor: None,
-                    data,
-                },
-            )))
-            .await;
+            let _ = to.send((n, One::Told(over(data)))).await;
         });
     }
     drop(to);
@@ -695,16 +737,66 @@ async fn watch(
         // They end with this.
         let _watched = watched;
         while let Some(told) = patiently(&out, from.recv()).await {
-            let Some((n, told)) = told else {
-                return out.finish(End::Done(None)).await;
+            let text = match told {
+                None => return out.finish(End::Done(None)).await,
+                Some((n, One::Told(told))) => out.teller.notice(told, Some(n)),
+                Some((_, One::Panel(shown))) => out.teller.panel(*shown),
             };
-            let text = out.teller.notice(told, Some(n));
             if !out.tell(text).await {
                 return;
             }
         }
     });
     Ok(response)
+}
+
+/// What is told of one resource.
+enum One {
+    Told(Told),
+    Panel(Box<Shown>),
+}
+
+fn over(data: Value) -> Told {
+    Told {
+        topic: "resource.ended".into(),
+        cursor: None,
+        data,
+    }
+}
+
+/// Tell how a panel is now and each time that it is another one or something was filled in in it,
+/// also on another device, until it is over. Whoever made it is not asked again.
+async fn watch_panel(
+    shared: &Arc<Shared>,
+    caller: Caller,
+    id: &str,
+    (through, draws): (&dyn Interaction, Option<&Draws>),
+    n: usize,
+    to: &mpsc::Sender<(usize, One)>,
+) -> Result<(), SeiError> {
+    let mut changed = shared.queues.subscribe();
+    let mut leaving = shared.leaving.subscribe();
+    let mut seen = None;
+    loop {
+        changed.mark_unchanged();
+        let panel = panels::there(shared, caller, id).await?;
+        let draft = panel.draft.as_ref().map(|draft| (draft.id, draft.revision));
+        let now = (panel.revision, draft, panel.closed, panel.allows.clone());
+        if seen.as_ref() != Some(&now) {
+            seen = Some(now);
+            let closed = panel.closed;
+            let shown = panels::again(shared, caller, panel, through, draws).await?;
+            if to.send((n, One::Panel(Box::new(shown)))).await.is_err() || closed {
+                return Ok(());
+            }
+        }
+        tokio::select! {
+            _ = changed.changed() => {}
+            // Who made it may be gone, or the right to see it, without anybody saying so.
+            () = tokio::time::sleep(LOOK) => {}
+            () = crate::worker::left(&mut leaving) => return Err(moved_on()),
+        }
+    }
 }
 
 /// Tell all of one resource, until it cannot be told any more or nobody listens.
@@ -714,7 +806,7 @@ async fn watch_one(
     session: Option<AgentId>,
     mut params: Value,
     n: usize,
-    to: &mpsc::Sender<(usize, Told)>,
+    to: &mpsc::Sender<(usize, One)>,
 ) -> Result<(), SeiError> {
     let method = match session {
         Some(_) => "session.attach",
@@ -742,7 +834,7 @@ async fn watch_one(
             match piece {
                 Piece::End(end) => break end,
                 Piece::Told(told) => {
-                    if to.send((n, told)).await.is_err() {
+                    if to.send((n, One::Told(told))).await.is_err() {
                         return Ok(());
                     }
                 }
@@ -768,7 +860,7 @@ async fn watch_one(
                     cursor: None,
                     data: json!({}),
                 };
-                if to.send((n, told)).await.is_err() {
+                if to.send((n, One::Told(told))).await.is_err() {
                     return Ok(());
                 }
             }
@@ -791,7 +883,7 @@ async fn converse(
     shared: &Arc<Shared>,
     caller: Caller,
     thread: &str,
-    said: Say,
+    (said, models): (Say, Option<Value>),
     mut begun: Begun,
 ) -> Result<Response<Body>, SeiError> {
     let target = with(thread);
@@ -818,6 +910,7 @@ async fn converse(
         let mut params = params.clone();
         params["content"] = json!(text);
         params["attach"] = json!(attach);
+        params["panels"] = json!(models);
         // The same message again is the same input, over however many runs a client sends it.
         let key = Sha256::digest(json!(["ag-ui", thread, one.id]).to_string());
         let key = Some(HEXLOWER.encode(&key));
@@ -829,6 +922,18 @@ async fn converse(
         }
     }
     let sent = sent.expect("the last one is in");
+    answered(shared, caller, session, &sent, before, begun).await
+}
+
+/// Tell what comes of a message that is in the queue. `before` is where the history ended then.
+async fn answered(
+    shared: &Arc<Shared>,
+    caller: Caller,
+    session: AgentId,
+    sent: &Value,
+    before: Option<String>,
+    begun: Begun,
+) -> Result<Response<Body>, SeiError> {
     let item: QueueItemId = serde_json::from_value(sent["queue_item_id"].clone())
         .map_err(|_| internal("an input without an ID"))?;
     // One that was in already may have its answer in what came before.
@@ -923,7 +1028,7 @@ async fn tell(
             let waits = queue::waits(&shared, session, &entry).await?;
             if let Some(input) = entry.input_event_id {
                 out.teller.answers(&input.to_string());
-                if !follow(&shared, caller, &mut talk, &mut out).await? {
+                if !follow(&shared, caller, session, &mut talk, &mut out).await? {
                     return Ok(None);
                 }
             }
@@ -974,6 +1079,7 @@ async fn tell(
 async fn follow(
     shared: &Arc<Shared>,
     caller: Caller,
+    session: AgentId,
     talk: &mut Follow,
     out: &mut Out,
 ) -> Result<bool, SeiError> {
@@ -989,7 +1095,9 @@ async fn follow(
                     let seen = talk.told(told);
                     let there = matches!(seen, Some(Seen::CaughtUp));
                     let text = seen.map(|seen| out.teller.seen(seen));
-                    if !out.tell(text.unwrap_or_default()).await {
+                    if !out.tell(text.unwrap_or_default()).await
+                        || !panels_of(shared, caller, session, there, out).await?
+                    {
                         return Ok(false);
                     }
                     if (there || talk.cursor() != before.as_deref())
@@ -1004,7 +1112,10 @@ async fn follow(
             }
         };
         match talk.ended(end.map_err(sei_link::follow::Error::Refused)) {
-            Next::Again(Some(_)) => out.teller.again(),
+            Next::Again(Some(_)) => {
+                out.teller.again();
+                out.due = out.watched;
+            }
             Next::Again(None) if shared.life.lock().unwrap().phase == Phase::Stopping => {
                 return Err(shutting_down());
             }
@@ -1014,4 +1125,33 @@ async fn follow(
             Next::Stop(e) => return Err(internal(e)),
         }
     }
+}
+
+/// Tell the panels that came up just now, and once those that were open before.
+async fn panels_of(
+    shared: &Arc<Shared>,
+    caller: Caller,
+    session: AgentId,
+    there: bool,
+    out: &mut Out,
+) -> Result<bool, SeiError> {
+    use sei_store::PanelStore;
+    let through = out.held.what.clone();
+    let mut now = Vec::new();
+    if there && std::mem::take(&mut out.due) {
+        now = shared.store.open_panels(session).await?;
+    }
+    for id in out.teller.panels() {
+        let id = id.parse().map_err(|_| internal("a panel without an ID"))?;
+        // It is gone if what it is of was erased meanwhile.
+        now.extend(shared.store.panel(id).await?);
+    }
+    for panel in now {
+        let shown = panels::made(shared, caller, &panel, &*through, out.draws.as_ref()).await?;
+        let text = out.teller.panel(shown);
+        if !out.tell(text).await {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

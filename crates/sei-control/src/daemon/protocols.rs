@@ -1,7 +1,8 @@
-//! The protocols that clients speak. Each version of each is a plugin of its own that comes with
-//! this daemon, so one can be chosen, stopped or taken out while the others and all work go on.
+//! The protocols that clients speak, and the ways to describe panels in them. Each version of each
+//! is a plugin of its own that comes with this daemon, so one can be chosen, stopped or taken out
+//! while the others and all work go on.
 use super::*;
-use crate::{agui::AgUi, interaction::Interaction};
+use crate::{a2ui::A2ui, agui::AgUi, interaction::Interaction, ui::Interface};
 use rutis::host::{CtxHost, FiberView};
 use sei_types::schema::DeviceKind;
 use std::{collections::BTreeMap, path::Path, sync::OnceLock};
@@ -16,20 +17,52 @@ const LEAVE: Duration = Duration::from_secs(5);
 struct Built {
     protocol: &'static str,
     version: &'static str,
-    make: fn() -> Result<Arc<dyn Interaction>, String>,
-    /// A request that it has to understand before anybody else may send it one.
+    make: Make,
+    /// What it has to understand before anybody else may send it something.
     sample: &'static str,
+}
+
+#[derive(Clone, Copy)]
+enum Make {
+    Speaks(fn() -> Result<Arc<dyn Interaction>, String>),
+    Draws(fn() -> Result<Arc<dyn Interface>, String>),
+}
+
+#[derive(Clone)]
+enum What {
+    Speaks(Arc<dyn Interaction>),
+    Draws(Arc<dyn Interface>),
+}
+
+impl What {
+    /// Whether it does what it is for.
+    fn understands(&self, sample: &str) -> Result<(), String> {
+        match self {
+            Self::Speaks(what) => what.read(sample.as_bytes()).map(|_| ()),
+            Self::Draws(what) => (serde_json::from_str(sample).map_err(|e| internal(&e)))
+                .and_then(|sample| what.understood(&sample).map(|_| ())),
+        }
+        .map_err(|e| e.message)
+    }
 }
 
 const SAMPLE: &str =
     r#"{"threadId":"t","runId":"r","messages":[{"id":"m","role":"user","content":"hello"}]}"#;
 
-const BUILT: &[Built] = &[Built {
-    protocol: "ag-ui",
-    version: ag_ui::PROTOCOL_VERSION,
-    make: || Ok(Arc::new(AgUi(ag_ui::PROTOCOL_VERSION))),
-    sample: SAMPLE,
-}];
+const BUILT: &[Built] = &[
+    Built {
+        protocol: "ag-ui",
+        version: ag_ui::PROTOCOL_VERSION,
+        make: Make::Speaks(|| Ok(Arc::new(AgUi(ag_ui::PROTOCOL_VERSION)))),
+        sample: SAMPLE,
+    },
+    Built {
+        protocol: "a2ui",
+        version: "1.0",
+        make: Make::Draws(|| Ok(Arc::new(A2ui))),
+        sample: r#"{"1.0":{"supportedCatalogIds":[]}}"#,
+    },
+];
 
 /// What takes the place of a protocol in tests.
 #[cfg(debug_assertions)]
@@ -37,33 +70,46 @@ const TEST: &[Built] = &[
     Built {
         protocol: "ag-ui",
         version: "1.1",
-        make: || Ok(Arc::new(AgUi("1.1"))),
+        make: Make::Speaks(|| Ok(Arc::new(AgUi("1.1")))),
         sample: SAMPLE,
     },
     Built {
         protocol: "ag-ui",
         version: "1.2",
-        make: || Err("it is made to fail".into()),
+        make: Make::Speaks(|| Err("it is made to fail".into())),
         sample: SAMPLE,
     },
     Built {
         protocol: "ag-ui",
         version: "1.3",
-        make: || Ok(Arc::new(AgUi("1.3"))),
+        make: Make::Speaks(|| Ok(Arc::new(AgUi("1.3")))),
         // It is made, and then does not understand what it has to.
         sample: "{}",
     },
     Built {
         protocol: "ag-ui",
         version: "2.0",
-        make: || Ok(Arc::new(AgUi("2.0"))),
+        make: Make::Speaks(|| Ok(Arc::new(AgUi("2.0")))),
         sample: SAMPLE,
     },
     Built {
         protocol: "plain",
         version: "1.0",
-        make: || Ok(Arc::new(super::plain::Plain)),
+        make: Make::Speaks(|| Ok(Arc::new(super::plain::Plain))),
         sample: r#"{"to":"@sei","id":"m","say":"hello"}"#,
+    },
+    Built {
+        protocol: "a2ui",
+        version: "2.0",
+        make: Make::Draws(|| Ok(Arc::new(super::plain::Lines))),
+        sample: r#"{"2.0":true}"#,
+    },
+    // Nothing here can carry this one.
+    Built {
+        protocol: "a2ui",
+        version: "3.0",
+        make: Make::Draws(|| Ok(Arc::new(super::plain::Lines))),
+        sample: "{}",
     },
 ];
 
@@ -102,7 +148,7 @@ struct Used {
 }
 
 struct Ready {
-    what: Arc<dyn Interaction>,
+    what: What,
     used: Used,
 }
 
@@ -127,13 +173,22 @@ pub(super) struct Protocols {
 }
 
 /// One request that is read and answered with a version of a protocol, which is not gone before.
-pub(super) struct Using {
-    pub(super) what: Arc<dyn Interaction>,
+pub(super) struct Using<T: ?Sized = dyn Interaction> {
+    pub(super) what: Arc<T>,
     busy: Arc<watch::Sender<usize>>,
     going: watch::Receiver<Going>,
 }
 
-impl Using {
+impl<T: ?Sized> Using<T> {
+    fn of(what: &Arc<T>, used: &Used) -> Self {
+        used.busy.send_modify(|n| *n += 1);
+        Self {
+            what: what.clone(),
+            busy: used.busy.clone(),
+            going: used.going.subscribe(),
+        }
+    }
+
     /// Until nothing more may be told. What is only watched can be watched again elsewhere, so
     /// that ends as soon as its protocol is to go.
     pub(super) async fn cut(&self, watched: bool) {
@@ -145,7 +200,7 @@ impl Using {
     }
 }
 
-impl Drop for Using {
+impl<T: ?Sized> Drop for Using<T> {
     fn drop(&mut self) {
         self.busy.send_modify(|n| *n -= 1);
     }
@@ -162,8 +217,11 @@ impl rutis::Plugin for Instance {
     async fn apply(&self, ctx: &rutis::Ctx, (): ()) -> rutis::Result {
         let built = self.built;
         let what = tokio::task::spawn_blocking(move || {
-            let what = (built.make)()?;
-            what.read(built.sample.as_bytes()).map_err(|e| e.message)?;
+            let what = match built.make {
+                Make::Speaks(make) => What::Speaks(make()?),
+                Make::Draws(make) => What::Draws(make()?),
+            };
+            what.understands(built.sample)?;
             Ok::<_, String>(what)
         });
         let busy = Arc::new(watch::channel(0).0);
@@ -258,7 +316,8 @@ impl Protocols {
     /// Whether this is the name of a protocol at all, whatever became of it.
     pub(super) fn known(&self, protocol: &str) -> bool {
         let all = self.all.lock().unwrap();
-        all.iter().any(|(one, _)| one.protocol == protocol)
+        all.iter()
+            .any(|(one, _)| one.protocol == protocol && one.speaks())
     }
 
     /// What reads the next request in this protocol: the version that the client names if it is
@@ -268,7 +327,10 @@ impl Protocols {
         let all = self.all.lock().unwrap();
         let up: Vec<_> = (all.iter())
             .filter_map(|(one, state)| match state {
-                State::Up(ready, _) if one.protocol == protocol => Some((one, ready)),
+                State::Up(ready, _) if one.protocol == protocol => match &ready.what {
+                    What::Speaks(what) => Some((one, (what, &ready.used))),
+                    What::Draws(_) => None,
+                },
                 _ => None,
             })
             .collect();
@@ -294,33 +356,79 @@ impl Protocols {
                     error(ErrorCode::InvalidParams, &message)
                 })?,
         };
-        let ready = picked.1;
-        ready.used.busy.send_modify(|n| *n += 1);
-        Ok(Using {
-            what: ready.what.clone(),
-            busy: ready.used.busy.clone(),
-            going: ready.used.going.subscribe(),
+        let (what, used) = picked.1;
+        Ok(Using::of(what, used))
+    }
+
+    /// What describes panels for a client, and what `fits` found out about it: the version that a
+    /// panel began with if there is one, or else the usual one or another that fits.
+    pub(super) fn drawing<T>(
+        &self,
+        name: &str,
+        settled: Option<&str>,
+        fits: impl Fn(&str, &dyn Interface) -> Option<T>,
+    ) -> Option<(String, Using<dyn Interface>, T)> {
+        let usual = self.usual.lock().unwrap().get(name).cloned();
+        let up: Vec<_> = {
+            let all = self.all.lock().unwrap();
+            let up = all.iter().filter_map(|(one, state)| match state {
+                State::Up(ready, _) if one.protocol == name => match &ready.what {
+                    What::Draws(what) => Some((one.version, Using::of(what, &ready.used))),
+                    What::Speaks(_) => None,
+                },
+                _ => None,
+            });
+            up.filter(|(version, _)| settled.is_none_or(|settled| settled == *version))
+                .collect()
+        };
+        let mut up = up;
+        up.sort_by_key(|(version, _)| usual.as_deref() != Some(*version));
+        up.into_iter().find_map(|(version, using)| {
+            let fits = fits(version, &*using.what)?;
+            Some((version.to_owned(), using, fits))
         })
     }
 
-    /// What a client can speak here now.
-    pub(super) fn spoken(&self) -> Vec<Value> {
+    /// What there is now, and which version of it is taken for those who name none.
+    fn up(&self) -> Vec<(Built, What, bool)> {
         let usual = self.usual.lock().unwrap().clone();
         let all = self.all.lock().unwrap();
+        let up: Vec<_> = (all.iter())
+            .filter_map(|(one, state)| match state {
+                State::Up(ready, _) => Some((*one, ready.what.clone())),
+                _ => None,
+            })
+            .collect();
         let mut seen = std::collections::HashSet::new();
-        let up = (all.iter()).filter(|(_, state)| matches!(state, State::Up(..)));
-        let up: Vec<_> = up.map(|(one, _)| one).collect();
         (up.iter())
-            .map(|one| {
+            .map(|(one, what)| {
                 let chosen = usual.get(one.protocol).filter(|chosen| {
-                    (up.iter()).any(|o| o.protocol == one.protocol && o.version == **chosen)
+                    (up.iter()).any(|(o, _)| o.protocol == one.protocol && o.version == **chosen)
                 });
                 let default = match chosen {
                     Some(chosen) => chosen == one.version,
                     None => seen.insert(one.protocol),
                 };
+                (*one, what.clone(), default)
+            })
+            .collect()
+    }
+
+    /// What a client can speak here now, each with the ways to describe panels that go in it.
+    pub(super) fn spoken(&self) -> Vec<Value> {
+        let up = self.up();
+        (up.iter())
+            .filter_map(|(one, what, default)| match what {
+                What::Speaks(what) => Some((one, what, default)),
+                What::Draws(_) => None,
+            })
+            .map(|(one, speaks, default)| {
+                let drawn = up.iter().filter(|(drawn, what, _)| {
+                    matches!(what, What::Draws(_)) && speaks.carries(drawn.protocol, drawn.version)
+                });
+                let drawn: Vec<_> = drawn.map(|(one, ..)| one.name()).collect();
                 json!({ "protocol": one.protocol, "version": one.version, "default": default,
-                    "path": format!("/{}", one.protocol) })
+                    "path": format!("/{}", one.protocol), "panels": drawn })
             })
             .collect()
     }
@@ -330,19 +438,22 @@ impl Built {
     fn name(&self) -> String {
         format!("{}@{}", self.protocol, self.version)
     }
+
+    /// Whether a client speaks it, instead of only being given panels in it.
+    fn speaks(&self) -> bool {
+        matches!(self.make, Make::Speaks(_))
+    }
 }
 
-fn major(version: &str) -> &str {
+pub(super) fn major(version: &str) -> &str {
     version.split('.').next().unwrap_or(version)
 }
 
 pub(super) fn list(shared: &Shared) -> Value {
-    let spoken = shared.protocols.spoken();
+    let up = shared.protocols.up();
     let all = shared.protocols.all.lock().unwrap();
     let each = all.iter().map(|(one, state)| {
-        let usual = (spoken.iter()).any(|up| {
-            up["protocol"] == one.protocol && up["version"] == one.version && up["default"] == true
-        });
+        let usual = (up.iter()).any(|(up, _, default)| *default && up.name() == one.name());
         let used = |used: &Used| *used.busy.borrow();
         let (state, why, used) = match state {
             State::Idle => ("starting", None, 0),
@@ -397,6 +508,19 @@ pub(super) async fn choose(shared: &Shared, params: &Value) -> Result<Value, Sei
     if !up {
         (shared.protocols.mount(built).await).map_err(|why| failed(&why))?;
     }
+    if !built.speaks() {
+        let up = shared.protocols.up();
+        let carried = up.iter().any(|(_, what, _)| match what {
+            What::Speaks(what) => what.carries(built.protocol, built.version),
+            What::Draws(_) => false,
+        });
+        if !carried {
+            return Err(error(
+                ErrorCode::Conflict,
+                "no protocol that is available here can carry it, so nothing was changed",
+            ));
+        }
+    }
     change(&shared.path, |saved| {
         let version = built.version.to_owned();
         saved.usual.insert(built.protocol.to_owned(), version);
@@ -443,12 +567,13 @@ pub(super) async fn stop(shared: &Shared, params: &Value) -> Result<Value, SeiEr
     // That it is there does not say that it works.
     let works = match other {
         Some((sample, what)) => {
-            let read = move || what.read(sample.as_bytes()).is_ok();
+            let read = move || what.understands(sample).is_ok();
             tokio::task::spawn_blocking(read).await.unwrap_or(false)
         }
         None => false,
     };
-    if !remotes.is_empty() && !works {
+    // Without a way to describe panels their summaries are still told, and everything else.
+    if built.speaks() && !remotes.is_empty() && !works {
         let message = format!(
             "nothing else that is available speaks what these devices speak, so they could not \
              even stop anything here any more: {}. `withdraw` does it all the same",
@@ -469,7 +594,7 @@ pub(super) async fn withdraw(shared: &Shared, params: &Value) -> Result<Value, S
         up["protocol"] == built.protocol
             && up["version"].as_str().map(major) == Some(major(built.version))
     };
-    if !spoken.iter().any(same) {
+    if built.speaks() && !spoken.iter().any(same) {
         done["cut_off"] = json!(remotes(shared).await?);
     }
     Ok(done)

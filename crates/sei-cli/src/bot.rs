@@ -53,6 +53,31 @@ pub enum Bot {
         /// A text or an image that goes with it. `evt_…#1` is the second one of an earlier message.
         #[arg(long, value_name = "FILE", conflicts_with_all = ["ephemeral", "btw"])]
         attach: Vec<String>,
+        /// Send along what is filled in in its open panels, which `sei bot panels` shows. An agent
+        /// elsewhere may want that with every message.
+        #[arg(long, conflicts_with_all = ["ephemeral", "btw"])]
+        with_panels: bool,
+    },
+    /// Show the open panels of an agent elsewhere, or do something about one of them.
+    Panels {
+        bot: String,
+        /// Show all that is in this one, with what was filled in and not sent yet.
+        #[arg(long, value_name = "PANEL", group = "one")]
+        show: Option<String>,
+        /// Let all that is filled in in this one go to the agent with every message, as it wants.
+        #[arg(long, value_name = "PANEL", group = "one")]
+        allow: Option<String>,
+        /// Do not let it any more.
+        #[arg(long, value_name = "PANEL", group = "one")]
+        disallow: Option<String>,
+        /// Take out of this one what was filled in and not sent yet, on all devices.
+        #[arg(long, value_name = "PANEL", group = "one")]
+        clear: Option<String>,
+        /// Close this one.
+        #[arg(long, value_name = "PANEL", group = "one")]
+        close: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Change what a Bot runs on, or where it may work. Either ends what it may start by itself
     /// there.
@@ -253,14 +278,87 @@ pub async fn run(home: &Path, action: Bot) -> Done {
             ephemeral,
             btw,
             attach,
+            with_panels,
         } => {
             let bot = find(home, &bot).await?;
             let mode = match (ephemeral, btw) {
                 (true, _) => "ephemeral",
                 (_, true) => "btw",
-                _ => return send(home, &bot, message.unwrap_or_default(), &attach).await,
+                _ => {
+                    let message = message.unwrap_or_default();
+                    return send(home, &bot, message, &attach, with_panels).await;
+                }
             };
             return aside::ask(home, text(&bot, "id"), mode, message, (None, None)).await;
+        }
+        Bot::Panels {
+            bot,
+            show,
+            allow,
+            disallow,
+            clear,
+            close,
+            json,
+        } => {
+            let bot = find(home, &bot).await?;
+            let target = text(&bot, "id");
+            let ask = async |method: &str, params: Value| {
+                call(home, method, params, None).await.map_err(fail)
+            };
+            if let Some(panel) = show {
+                println!(
+                    "{:#}",
+                    ask("panel.draft", json!({ "panel_id": panel })).await?
+                );
+                return Ok(());
+            }
+            let found = ask("panel.list", json!({ "target": target })).await?;
+            let panels = found["panels"].as_array().map_or(&[][..], Vec::as_slice);
+            if let Some(panel) = allow {
+                by_a_person().map_err(fail)?;
+                let one = panels.iter().find(|one| one["panel_id"] == *panel);
+                let to = one.map_or(&Value::Null, |one| &one["wants"]["to"]);
+                let params =
+                    json!({ "target": target, "panel_id": panel, "allow": true, "to": to });
+                let done = ask("panel.allow", params).await?;
+                println!("all that is filled in there goes to {}", text(&done, "to"));
+            } else if let Some(panel) = disallow {
+                by_a_person().map_err(fail)?;
+                let params = json!({ "target": target, "panel_id": panel, "allow": false });
+                ask("panel.allow", params).await?;
+                println!("nothing goes from there any more");
+            } else if let Some(panel) = clear {
+                by_a_person().map_err(fail)?;
+                ask("panel.clear", json!({ "panel_id": panel })).await?;
+                println!("cleared");
+            } else if let Some(panel) = close {
+                by_a_person().map_err(fail)?;
+                ask("panel.close", json!({ "panel_id": panel })).await?;
+                println!("closed");
+            } else if json {
+                println!("{found}");
+            } else {
+                for one in panels {
+                    let filled = match one["filled_in"] == true {
+                        true => "  something is filled in",
+                        false => "",
+                    };
+                    println!("{}{filled}", text(one, "panel_id"));
+                    println!("  {}", line(text(one, "summary")));
+                    if let Some(to) = one["wants"]["to"].as_str() {
+                        println!(
+                            "  {}",
+                            match one["wants"]["allowed"] == true {
+                                true => format!("all that is filled in goes to {to}"),
+                                false => format!(
+                                    "no message goes out until you --allow that all that is \
+                                     filled in goes to {to}, or --close it"
+                                ),
+                            }
+                        );
+                    }
+                }
+            }
         }
         Bot::Set {
             bot,
@@ -389,10 +487,19 @@ async fn answer(home: &Path, action: Proposals) -> Done {
     Ok(())
 }
 
-async fn send(home: &Path, bot: &Value, message: String, attach: &[String]) -> Done {
+async fn send(
+    home: &Path,
+    bot: &Value,
+    message: String,
+    attach: &[String],
+    with_panels: bool,
+) -> Done {
     let before = open_tasks(home, bot).await?;
-    let params = json!({ "target": bot["id"], "content": message, "interactive": attended(),
+    let mut params = json!({ "target": bot["id"], "content": message, "interactive": attended(),
         "attach": crate::attach::hand_over(home, attach).await? });
+    if with_panels {
+        params["panels"] = json!(true);
+    }
     let sent = (call(home, "agent.send", params, Some(new_key())).await).map_err(fail)?;
     if sent["redacted"] == true {
         eprintln!("a secret was removed from this message; the Bot gets it without");

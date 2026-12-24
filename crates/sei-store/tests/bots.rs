@@ -12,7 +12,7 @@ use sei_types::{
     error::{ErrorCode, SeiError},
     event::Outcome,
     id::{
-        AgentId, ButtonId, ChannelBindingId, ConnectorId, DeviceId, EventId, ProjectId,
+        AgentId, ButtonId, ChannelBindingId, ConnectorId, DeviceId, DraftId, EventId, ProjectId,
         QueueItemId, WorkItemId, WorkspaceId,
     },
     limit::{Reached, Window},
@@ -22,14 +22,15 @@ use sei_types::{
     },
     store::{
         BotChange, BotDraft, BotView, ChannelDraft, ChannelEvent, Choice, ConflictSide, CutPoint,
-        DelegatedSession, DiaryQuery, DueFlow, EffectClaim, EffectIntent, EventFact, FailureNote,
-        FeedCard, Finding, GateAnswer, GateAnswered, Incoming, InputOrigin, Judged, Lane, Most,
-        NewEvent, NewFinding, NextPart, NextStep, PanelButton, PartFact, PluginContent,
-        ProjectRegistration, Proposal, Proposed, PurgeRequest, PurgeTarget, QueueInput, RaceStart,
-        ResultPage, Review, RoundEnd, Rule, RunRequest, RunStarted, Schedule, SessionDelegation,
-        SessionResumption, SessionRewind, Shared, SharedResult, SliceReader, Stepped, StopScope,
-        StoppedTurn, StoreCaller, Subject, Takeover, Timing, Trial, TurnSettlement, Verdict,
-        VerificationFact, When, Wording, WorkItemChange, WorkItemDraft, WorkspaceCreate,
+        DelegatedSession, DiaryQuery, DraftChange, DraftEdit, DraftView, DueFlow, EffectClaim,
+        EffectIntent, EventFact, FailureNote, FeedCard, Finding, GateAnswer, GateAnswered,
+        Incoming, InputOrigin, Judged, Lane, Maker, Most, NewEvent, NewFinding, NextPart, NextStep,
+        PanelButton, PanelContent, PanelView, PartFact, PluginContent, ProjectRegistration,
+        Proposal, Proposed, PurgeRequest, PurgeTarget, QueueInput, RaceStart, ResultPage, Review,
+        RoundEnd, Rule, RunRequest, RunStarted, Schedule, SessionDelegation, SessionResumption,
+        SessionRewind, Shared, SharedResult, SliceReader, Stepped, StopScope, StoppedTurn,
+        StoreCaller, Subject, Takeover, Timing, Trial, TurnSettlement, Verdict, VerificationFact,
+        When, Wording, WorkItemChange, WorkItemDraft, WorkspaceCreate,
     },
 };
 use serde_json::{Value, json};
@@ -5879,55 +5880,272 @@ fn what_a_plugin_keeps_is_its_own_and_only_the_user_gives_it_to_the_next_one() {
 }
 
 #[test]
-fn a_button_counts_once_for_who_was_shown_it_and_only_for_the_plugin_as_it_was() {
+fn a_panel_is_one_for_all_devices_and_a_press_uses_up_what_anybody_was_shown_of_it() {
     let s = space();
     let install = |n: &str| block_on(s.pool.install_plugin(s.a, &packed(n, json!({})))).unwrap();
-    let show = |plugin: &sei_types::store::Plugin, device| {
-        let panel = PanelButton {
-            plugin: plugin.id,
-            generation: plugin.generation,
-            panel: "ci.board".into(),
-            revision: "c1".into(),
+    let shows = |plugin: &sei_types::store::Plugin, mark: &str| {
+        let now = PanelContent {
+            maker: Maker::Plugin {
+                id: plugin.id,
+                generation: plugin.generation,
+            },
+            name: "ci.board".into(),
+            mark: mark.into(),
+            content: json!({ "summary": mark }),
+            summary: mark.into(),
+            wants_model: false,
+        };
+        block_on(s.pool.show_panel(&now)).unwrap()
+    };
+    let show = |panel: &PanelView, device| {
+        let shown = PanelButton {
+            panel: panel.id,
+            revision: panel.revision,
             button: Value::Null,
             device,
         };
-        let shown = block_on(s.pool.show_buttons(&panel, &[json!(1), json!(2)])).unwrap();
-        assert_eq!(
-            block_on(s.pool.button(shown[1])).unwrap(),
-            PanelButton {
-                button: json!(2),
-                ..panel
-            }
-        );
-        shown
+        let ids = block_on(s.pool.show_buttons(&shown, &[json!(1), json!(2)])).unwrap();
+        let button = json!(2);
+        let second = PanelButton { button, ..shown };
+        assert_eq!(block_on(s.pool.button(ids[1])).unwrap(), second);
+        ids
     };
-    let press = |id, device| block_on(s.pool.press_button(id, device)).map_err(|e| e.message);
+    let press = |id, device| block_on(s.pool.press_button(id, device, None)).map_err(|e| e.message);
+    let get = |id| block_on(s.pool.panel(id)).unwrap().unwrap();
     let phone: DeviceId = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap();
     let plugin = install("1");
-    let one = show(&plugin, Some(phone));
+    let first = shows(&plugin, "c1");
+    let same = shows(&plugin, "c1");
+    assert_eq!((same.id, same.revision), (first.id, 1), "nothing changed");
+    let draw = |id, by: &str| {
+        let drawn = block_on(s.pool.draw_panel(id, by, &json!({}))).unwrap();
+        drawn.interface.unwrap()
+    };
+    assert_eq!(draw(first.id, "a2ui@1.0"), "a2ui@1.0");
+    assert_eq!(
+        draw(first.id, "a2ui@2.0"),
+        "a2ui@1.0",
+        "it stays what it was"
+    );
+
+    let one = show(&first, Some(phone));
+    let desk = show(&first, None);
     assert!(press(one[0], None).unwrap_err().contains("not yours"));
     press(one[0], Some(phone)).unwrap();
     assert!(press(one[0], Some(phone)).unwrap_err().contains("already"));
-    let later = install("2");
-    assert!(press(one[1], Some(phone)).unwrap_err().contains("old"));
+    assert!(press(one[1], Some(phone)).unwrap_err().contains("since"));
+    assert!(press(desk[0], None).unwrap_err().contains("since"));
+    assert_eq!(get(first.id).revision, 2);
+    let changed = shows(&plugin, "c2");
+    assert_eq!((changed.id, changed.revision), (first.id, 3));
+    assert_eq!(changed.is.summary, "c2");
 
-    let two = show(&later, None);
+    let before = show(&changed, None);
+    let later = install("2");
+    assert!(press(before[0], None).unwrap_err().contains("old"));
+    let new = shows(&later, "c2");
+    assert_ne!(new.id, first.id, "of another version it is another panel");
+    let old = get(first.id);
+    assert!(old.closed && !get(new.id).closed);
+    assert_eq!(
+        (old.is.summary.as_str(), old.revision),
+        ("c2", 3),
+        "to read"
+    );
+
+    let two = show(&new, None);
     let ago = |id: ButtonId, minutes: i64| {
-        let set = "UPDATE plugin_buttons SET expires_at=strftime('%Y-%m-%dT%H:%M:%fZ','now',?1||' minutes') WHERE id=?2";
+        let set = "UPDATE panel_buttons SET expires_at=strftime('%Y-%m-%dT%H:%M:%fZ','now',?1||' minutes') WHERE id=?2";
         s.db().execute(set, (-minutes, id.to_string())).unwrap();
     };
     ago(two[0], 1);
     assert!(press(two[0], None).unwrap_err().contains("old"));
     // What was pressed is remembered for a day, and the rest only as long as it counts.
     ago(one[0], 60);
-    show(&later, None);
+    show(&new, None);
     assert!(block_on(s.pool.button(two[0])).is_err());
     assert!(press(one[0], Some(phone)).unwrap_err().contains("already"));
     ago(one[0], 60 * 25);
-    show(&later, None);
+    show(&new, None);
     assert!(block_on(s.pool.button(one[0])).is_err());
     block_on(s.pool.remove_plugin(later.id)).unwrap();
     assert!(press(two[1], None).is_err());
+    assert!(get(new.id).closed);
+}
+
+#[test]
+fn what_an_agent_shows_is_used_once_and_goes_with_what_it_said() {
+    let s = space();
+    let bot = s.create(&draft("scout", &[s.a])).unwrap().id;
+    let show = |name: &str, text: &str| {
+        let now = PanelContent {
+            maker: Maker::Agent(bot),
+            name: name.into(),
+            mark: text.into(),
+            content: json!({ "operations": [text] }),
+            summary: text.into(),
+            wants_model: false,
+        };
+        block_on(s.pool.show_panel(&now)).unwrap()
+    };
+    let open = || block_on(s.pool.open_panels(bot)).unwrap();
+    let names = || -> Vec<String> { open().into_iter().map(|one| one.is.name).collect() };
+    let first = s.turn(bot, "one", true);
+    let form = show("form", "Which branch?");
+    s.end(&first, Outcome::Succeeded);
+    let taken =
+        |id, revision| block_on(s.pool.use_panel(id, revision, None)).map_err(|e| e.message);
+    taken(form.id, 1).unwrap();
+    assert!(taken(form.id, 1).unwrap_err().contains("changed"));
+    assert_eq!(open()[0].revision, 2);
+
+    let second = s.turn(bot, "two", true);
+    let list = show("list", "3 left");
+    s.end(&second, Outcome::Succeeded);
+    assert_eq!(names(), ["form", "list"]);
+    block_on(s.pool.close_panels(bot, &["form".into()])).unwrap();
+    assert_eq!(names(), ["list"]);
+    assert!(taken(form.id, 2).is_err());
+    let new = show("form", "Which branch?");
+    assert_ne!(
+        new.id, form.id,
+        "it is made anew, and the old one stays to read"
+    );
+    s.erase(&second);
+    let get = |id| block_on(s.pool.panel(id)).unwrap();
+    assert!(get(list.id).is_none() && get(new.id).is_none());
+    let old = get(form.id).unwrap();
+    assert!(old.closed && old.is.summary == "Which branch?");
+}
+
+#[test]
+fn what_is_filled_in_in_a_panel_is_one_draft_until_exactly_that_goes_out() {
+    let s = space();
+    let bot = s.create(&draft("scout", &[s.a])).unwrap().id;
+    let turn = s.turn(bot, "one", true);
+    let show = |mark: &str, model: Value| {
+        let now = PanelContent {
+            maker: Maker::Agent(bot),
+            name: "form".into(),
+            mark: mark.into(),
+            content: json!({}),
+            summary: "Which?".into(),
+            wants_model: false,
+        };
+        let panel = block_on(s.pool.show_panel(&now)).unwrap();
+        block_on(s.pool.draw_panel(panel.id, "a2ui@1.0", &model)).unwrap()
+    };
+    let panel = show("1", json!({ "a": 1, "b": 1 }));
+    let id = panel.id;
+    let get = || block_on(s.pool.panel(id)).unwrap().unwrap();
+    let change = |key: &str, draft, revision, path: &str, was: Value, value: Value| DraftEdit {
+        key: key.into(),
+        draft,
+        revision,
+        changes: vec![DraftChange {
+            path: path.into(),
+            was: Some(was),
+            value: Some(value),
+        }],
+        settles: Vec::new(),
+        device: None,
+    };
+    let edit = |edits: Vec<DraftEdit>| block_on(s.pool.edit_panel(id, edits));
+    let one = |one: DraftEdit| edit(vec![one]).unwrap().remove(0).map_err(|e| e.message);
+
+    // One that does not fit does not hold up the others that are written with it.
+    let first = change("k1", None, 1, "/a", json!(1), json!(2));
+    let done = edit(vec![
+        change("k0", None, 9, "/a", json!(1), json!(7)),
+        first.clone(),
+        change("k2", None, 1, "/c", json!(null), json!("new")),
+    ]);
+    let done = done.unwrap();
+    assert!(done[0].is_err());
+    let now = done[2].as_ref().unwrap().clone();
+    assert_eq!(now.model, json!({ "a": 2, "b": 1, "c": "new" }));
+    assert_eq!((now.revision, get().draft), (2, Some(now.clone())));
+    assert_eq!(one(first.clone()).unwrap(), now, "the same one counts once");
+    let first_draft = now.id;
+    let draft = Some(first_draft);
+    let wrong = change(
+        "k3",
+        Some("dft_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
+        1,
+        "/a",
+        json!(2),
+        json!(3),
+    );
+    assert!(one(wrong).unwrap_err().contains("sent or cleared"));
+
+    // Who made the panel changes it meanwhile: that counts, and what was filled in is kept apart.
+    let changed = show("2", json!({ "a": 5, "b": 2 }));
+    let now = changed.draft.unwrap();
+    assert_eq!((changed.id, now.id), (id, first_draft));
+    assert_eq!(now.model, json!({ "a": 5, "b": 2, "c": "new" }));
+    let conflict = &now.conflicts[0];
+    assert_eq!(
+        (conflict.path.as_str(), &conflict.other),
+        ("/a", &Some(json!(2)))
+    );
+    let out = |seen: Option<(DraftId, i64)>| {
+        let sent = s.pool.use_panel(id, get().revision, seen);
+        block_on(sent).map_err(|e| e.message)
+    };
+    let seen = |now: &DraftView| Some((now.id, now.revision));
+    assert!(out(seen(&now)).unwrap_err().contains("different things"));
+    let settle = DraftEdit {
+        settles: vec![conflict.id],
+        ..change("k4", draft, 0, "/b", json!(2), json!(3))
+    };
+    let last = one(settle).unwrap();
+    assert_eq!(last.conflicts, []);
+    for old in [None, seen(&now)] {
+        assert!(out(old).unwrap_err().contains("since you saw it"));
+    }
+    out(seen(&last)).unwrap();
+    assert_eq!(get().draft, None);
+    let late = change("k5", draft, 0, "/b", json!(3), json!(4));
+    assert!(one(late).unwrap_err().contains("sent or cleared"));
+
+    // What was cleared does not come back with something that was on its way.
+    let revision = get().revision;
+    let again = change("k6", None, revision, "/b", json!(2), json!(9));
+    one(again.clone()).unwrap();
+    block_on(s.pool.clear_panel(id)).unwrap();
+    assert!(one(again).unwrap_err().contains("changed"));
+    block_on(s.pool.clear_panel(id)).unwrap();
+    assert_eq!(get().revision, revision + 1, "there was nothing any more");
+
+    // Another way to describe it takes only the same data, and uses up what was shown before.
+    let go = |revision, model: Value| {
+        let moved = s.pool.move_panel(id, revision, "a2ui@2.0", &model);
+        block_on(moved).is_ok()
+    };
+    let same = json!({ "a": 5, "b": 2 });
+    assert!(!go(revision, same.clone()) && !go(revision + 1, json!({ "a": 5 })));
+    assert!(go(revision + 1, same));
+    assert_eq!(get().interface.as_deref(), Some("a2ui@2.0"));
+
+    // Once it is over it can be read and nothing else, until the history goes.
+    one(change(
+        "k7",
+        None,
+        revision + 2,
+        "/b",
+        json!(2),
+        json!("still here"),
+    ))
+    .unwrap();
+    s.end(&turn, Outcome::Succeeded);
+    block_on(s.pool.close_panels(bot, &["form".into()])).unwrap();
+    assert_eq!(get().draft.unwrap().model["b"], "still here");
+    let late = change("k8", None, revision + 2, "/b", json!(2), json!(1));
+    assert!(edit(vec![late]).is_err());
+    s.erase(&turn);
+    let drafts = "SELECT count(*) FROM panel_drafts";
+    let left: i64 = s.db().query_row(drafts, [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
 }
 
 #[test]

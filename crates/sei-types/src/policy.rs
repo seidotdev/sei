@@ -53,6 +53,10 @@ impl OutboundGrant {
 /// Names an agent of the configuration where a harness is named.
 pub const AGENT: &str = "agent/";
 
+/// What is done in a panel that an agent elsewhere made, as it goes with a message to it. Only
+/// Sei itself says that a file is one.
+pub const IN_PANEL: &str = "application/vnd.sei.panel+json";
+
 /// Where a credential is kept. It is never the credential itself: anything else is refused, and
 /// the refusal does not repeat it.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

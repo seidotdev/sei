@@ -904,7 +904,11 @@ mod queue {
         assert!(refused("large", vec![large.clone(), large]).contains("2.5 MB"));
 
         let sent = block_on(pool.enqueue(&with("a", vec![mine.clone()]))).unwrap();
-        let again = block_on(pool.enqueue(&with("a", vec![mine.clone()]))).unwrap();
+        // Also when a client that heard nothing hands the file over again.
+        let over = Attach::Upload {
+            upload: keep(None, 9),
+        };
+        let again = block_on(pool.enqueue(&with("a", vec![over]))).unwrap();
         assert_eq!(sent, again);
         let changed = block_on(pool.enqueue(&with("a", vec![]))).unwrap_err();
         assert_eq!(changed.code, ErrorCode::ConflictIdempotency);

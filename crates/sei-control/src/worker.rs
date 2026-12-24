@@ -1128,6 +1128,8 @@ pub(crate) struct TurnHost<'a> {
     pub desk: Option<crate::daemon::Desk>,
     /// What finds the results that others share.
     pub derived: Option<&'a crate::derived::Derived>,
+    /// Takes the panels of an agent that runs somewhere else.
+    pub panels: Option<crate::daemon::Taker>,
     /// What the turn began to be paid with, if this daemon chose that.
     pub account: Option<sei_types::store::Account>,
     /// Who pays for an aside, once its thread was open.
@@ -1183,6 +1185,7 @@ impl<'a> TurnHost<'a> {
             aside: None,
             desk: None,
             derived: None,
+            panels: None,
             account: None,
             opened: None,
             tried: None,
@@ -1347,6 +1350,12 @@ impl<'a> TurnHost<'a> {
                             }
                             _ => e,
                         })
+                    }
+                    Some(sei_worker::harness::PANEL) => {
+                        let (Some(panels), Some(redactor)) = (&self.panels, &self.bot) else {
+                            return Err(invalid("no such tool"));
+                        };
+                        panels.take(redactor, asked).await
                     }
                     Some("sei_find_results") => {
                         let derived = self.derived.ok_or_else(|| invalid("no such tool"))?;

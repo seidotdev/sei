@@ -333,6 +333,31 @@ fn a_run_waits_for_an_approval_without_a_daemon_and_then_does_exactly_that_once(
         let (code, shown, _) = gate(dir, &log, &["inspect", &id]);
         assert_eq!((code, &shown["status"]), (0, &"pending".into()));
         assert!(shown["requests"][0].to_string().contains("touch ran.txt"));
+        // Any client can draw it. What is approved is the gate, never something in what is drawn.
+        let up = resident(dir, &log);
+        for (catalog, part) in [
+            (
+                "https://sei.dev/a2ui/catalogs/v1/catalog.json",
+                "ApprovalSummary",
+            ),
+            (
+                "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+                "Column",
+            ),
+        ] {
+            let drawn = agui::panel(dir, catalog, serde_json::json!({ "gate_id": id }));
+            let what = drawn["content"]["a2ui_operations"].to_string();
+            assert!(
+                what.contains(part) && what.contains("touch ran.txt"),
+                "{what}"
+            );
+            assert!(!what.contains("\"action\""), "{what}");
+            assert_eq!(
+                drawn["content"]["sei"]["source"],
+                serde_json::json!({ "kind": "sei" })
+            );
+        }
+        drop(up);
         let (code, _, said) = run(dir, &task, &[]);
         assert_eq!(code, 1);
         assert!(said.contains("sei gate list"), "{said}");

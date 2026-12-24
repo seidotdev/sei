@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 /// Of all that a panel says, in bytes.
 const MOST: usize = 256 << 10;
 const PARTS: usize = 200;
-const BUTTONS: usize = 50;
+pub const BUTTONS: usize = 50;
 const DEPTH: usize = 4;
 /// Of what is typed into a field, in characters.
 const TYPED: usize = 4000;

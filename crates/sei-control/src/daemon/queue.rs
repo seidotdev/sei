@@ -105,6 +105,16 @@ pub(super) async fn send(
     params: &Value,
     key: Option<String>,
 ) -> Result<Value, SeiError> {
+    send_with(shared, params, key, None).await
+}
+
+/// The same, with something that was done in a panel.
+pub(super) async fn send_with(
+    shared: &View,
+    params: &Value,
+    key: Option<String>,
+    mut in_panel: Option<Value>,
+) -> Result<Value, SeiError> {
     let invalid = |message| error(ErrorCode::InvalidParams, message);
     let key = key.ok_or_else(|| invalid("agent.send needs an idempotency key"))?;
     let steer = match params["urgency"].as_str() {
@@ -143,8 +153,20 @@ pub(super) async fn send(
     if stored.is_empty() {
         return Err(invalid("the input is empty"));
     }
+    if in_panel.is_none() && harness.starts_with(sei_types::policy::AGENT) {
+        in_panel = drafts::along(shared, session, &params["panels"]).await?;
+    }
+    let mut attach = attachments::asked(params)?;
+    if let Some(what) = in_panel {
+        let device = match shared.caller {
+            Caller::Local(_) => None,
+            Caller::Device(id) => Some(id),
+        };
+        let upload = attachments::done(shared, device, &what).await?;
+        attach.push(sei_types::store::Attach::Upload { upload });
+    }
     let input = QueueInput {
-        attach: attachments::asked(params)?,
+        attach,
         idempotency_key: key,
         session_id: session,
         content: stored.clone(),

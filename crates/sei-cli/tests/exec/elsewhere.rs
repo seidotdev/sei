@@ -54,8 +54,18 @@ fn answer(mut stream: TcpStream, agent: &Mutex<Agent>) {
     agent.lock().unwrap().asked.push(input.clone());
     let last = input["messages"].as_array().unwrap().last().unwrap();
     // After a turn that did not end well it is told again what was said before.
-    let said = last["content"].as_str().unwrap().trim_end();
-    let said = said.lines().last().unwrap().to_owned();
+    let said = last["content"].as_str().unwrap_or_default().trim_end();
+    let mut said = said.lines().last().unwrap_or_default().to_owned();
+    let done = &input["forwardedProps"]["sei"]["a2ui"]["message"]["action"];
+    if done.is_object() {
+        let kept = done["context"]["branch"].to_string().contains("keep it");
+        let name = done["name"].as_str().unwrap();
+        said = format!(
+            "{} was pressed{}",
+            name,
+            if kept { ", and nothing is new" } else { "" }
+        );
+    }
     if said.contains("no entry") {
         let body = json!({ "message": "you may not" }).to_string();
         let head = "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\nconnection: close";
@@ -115,6 +125,43 @@ fn answer(mut stream: TcpStream, agent: &Mutex<Agent>) {
         );
         tell(json!({ "type": "STATE_SNAPSHOT", "snapshot": { "page": 3 } }));
     }
+    let panel = match said.as_str() {
+        "make a form" => Some(form("Which branch?", false)),
+        "submit was pressed" => Some(form("Which branch now?", false)),
+        "take all along" => Some(form("Which branch?", true)),
+        "make many" => {
+            let one = form("Which branch?", false).as_array().unwrap()[0].clone();
+            let many = (0..65).map(|n| {
+                let mut one = one.clone();
+                one["createSurface"]["surfaceId"] = json!(format!("form {n}"));
+                one
+            });
+            Some(many.collect())
+        }
+        "take more along" => {
+            let mut all = form("Which branch?", true);
+            all[0]["createSurface"]["dataModel"] = json!({ "branch": "main", "diary": "" });
+            Some(all)
+        }
+        "approve yourself" => {
+            let mut all = form("Which branch?", false);
+            all[0]["createSurface"]["components"][3]["action"]["event"]["name"] = json!("sei.ok");
+            Some(all)
+        }
+        "take it back" => {
+            let mut all = form("Which branch?", false).as_array().unwrap().clone();
+            all.push(json!({ "version": "1.0", "deleteSurface": { "surfaceId": "form" } }));
+            Some(json!(all))
+        }
+        _ => None,
+    };
+    if let Some(panel) = panel {
+        tell(json!({ "type": "ACTIVITY_SNAPSHOT", "messageId": "act-1",
+            "activityType": "a2ui-surface", "replace": true, "content": { "a2ui_operations": panel } }));
+    }
+    if said.contains("take a while") {
+        std::thread::sleep(Duration::from_secs(4));
+    }
     tell(finish);
     if said.contains("stay on the line") {
         std::thread::sleep(Duration::from_secs(120));
@@ -123,6 +170,21 @@ fn answer(mut stream: TcpStream, agent: &Mutex<Agent>) {
         std::thread::sleep(Duration::from_millis(200));
         tell(json!({ "type": "RUN_ERROR", "message": "it was not saved" }));
     }
+}
+
+const BASIC: &str = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json";
+
+/// A panel with a field that already has something in it, and a button that takes it along.
+fn form(title: &str, all: bool) -> Value {
+    let press =
+        json!({ "event": { "name": "submit", "context": { "branch": { "@path": "/branch" } } } });
+    json!([{ "version": "1.0", "createSurface": { "surfaceId": "form", "catalogId": BASIC,
+        "sendDataModel": all, "dataModel": { "branch": format!("made-up-{KEY}") }, "components": [
+            { "id": "root", "component": "Column", "children": ["title", "branch", "go"] },
+            { "id": "title", "component": "Text", "text": title },
+            { "id": "branch", "component": "TextField", "label": "Branch", "value": { "@path": "/branch" } },
+            { "id": "go", "component": "Button", "child": "go_label", "action": press },
+            { "id": "go_label", "component": "Text", "text": "Go" }] } }])
 }
 
 fn run(home: &Path, args: &[&str]) -> (bool, String) {
@@ -317,4 +379,453 @@ fn an_agent_somewhere_else_is_only_talked_to_and_its_silence_is_no_answer() {
     wait_for("the connection to end", || agent.lock().unwrap().left);
     assert!(!diary().contains(KEY) && !has(&home.join("space"), KEY));
     drop(up);
+}
+
+#[test]
+fn a_panel_that_an_agent_somewhere_else_makes_is_shown_and_answered_and_does_nothing_itself() {
+    let (dir, _repo, _project) = space();
+    let home = dir.path();
+    let agent = Arc::<Mutex<Agent>>::default();
+    let port = serve(&agent);
+    let last = || agent.lock().unwrap().asked.last().unwrap().clone();
+    let config = format!(
+        "[[credentials]]\nname = \"scout\"\nkind = \"ag-ui\"\nurl = \"http://127.0.0.1:{port}/talk\"\n\
+         auth = \"env://AGENT_KEY\"\n"
+    );
+    fs::write(home.join("space/config.toml"), config).unwrap();
+    done(home, &["daemon", "start"]);
+    let up = Resident(home.to_owned());
+    let bot = ["bot", "create", "scout", "--specialty", "Knows the sea."];
+    done(home, &[&bot[..], &["--harness", "agent/scout"]].concat());
+
+    // What a client of the thread sends, with what it can draw.
+    let send = |messages: Value, more: Value| {
+        let mut a2ui = more;
+        a2ui["a2uiRendererCapabilities"] = json!({ "1.0": { "supportedCatalogIds": [BASIC] } });
+        let input = json!({ "threadId": "@scout", "runId": "r", "messages": messages,
+            "forwardedProps": { "sei": { "version": "1.0", "a2ui": a2ui } } });
+        agui::run(home, &input)
+    };
+    let count = std::cell::Cell::new(0);
+    let say_ = |what: &str| {
+        count.set(count.get() + 1);
+        let id = format!("m{}", count.get());
+        let message = json!([{ "id": id, "role": "user", "content": what }]);
+        send(message, json!({}))
+    };
+    let say = |what: &str| say_(what).events();
+    let shown = |events: &[Value]| -> Value {
+        let end = events.last().unwrap();
+        assert_eq!(end["type"], "RUN_FINISHED", "{end}");
+        let mut panels = events.iter().filter(|e| e["type"] == "ACTIVITY_SNAPSHOT");
+        panels.next().unwrap_or(&Value::Null).clone()
+    };
+    let press = |panel: &Value, branch: &str| {
+        let of = &panel["content"]["sei"];
+        let action = json!({ "version": "1.0", "action": { "name": "submit", "surfaceId": "form",
+            "sourceComponentId": "go", "timestamp": "2026-12-23T12:00:00Z",
+            "context": { "branch": branch } } });
+        send(
+            json!([]),
+            json!({ "instanceId": of["instanceId"], "revision": of["revision"],
+            "message": action }),
+        )
+    };
+    let refused = |reply: agui::Reply, why: &str| {
+        let said = text(&reply.body);
+        assert!(reply.status == 409 && said.contains(why), "{said}");
+    };
+
+    // It comes with who made it, and the agent knows what can be shown here.
+    let events = say("make a form");
+    let first = shown(&events);
+    assert_eq!(first["activityType"], "a2ui-surface", "{events:?}");
+    let of = &first["content"]["sei"];
+    let session = of["source"]["sessionId"].as_str().unwrap();
+    assert_eq!(of["source"]["kind"], "agent");
+    assert_eq!(of["summary"], "Which branch?\nBranch\nGo");
+    let model = &first["content"]["a2ui_operations"][0]["createSurface"];
+    assert_eq!(model["surfaceId"], "form");
+    assert!(!first.to_string().contains(KEY), "{first}");
+    assert!(!events.iter().any(|e| e["type"] == "TOOL_CALL_START"));
+    let with = &last()["forwardedProps"]["sei"]["a2ui"];
+    let can = &with["a2uiRendererCapabilities"]["1.0"]["supportedCatalogIds"];
+    assert_eq!((can, &with["message"]), (&json!([BASIC]), &Value::Null));
+
+    // Something done in it reaches the agent as what it is, once, and all can read that it did.
+    let events = press(&first, "main").events();
+    let second = shown(&events);
+    assert_eq!(second["content"]["sei"]["instanceId"], of["instanceId"]);
+    assert_eq!(
+        second["content"]["sei"]["summary"],
+        "Which branch now?\nBranch\nGo"
+    );
+    let asked = last();
+    let done_there = &asked["forwardedProps"]["sei"]["a2ui"];
+    assert_eq!(
+        done_there["message"]["action"]["context"],
+        json!({ "branch": "main" })
+    );
+    assert_eq!(done_there["instanceId"], of["instanceId"]);
+    let said = asked["messages"].as_array().unwrap();
+    let users = said.iter().filter(|m| m["role"] == "user").count();
+    assert_eq!(users, 1, "it is not put into words for it: {asked}");
+    let asked_before = agent.lock().unwrap().asked.len();
+    refused(press(&first, "main"), "has changed");
+    assert_eq!(agent.lock().unwrap().asked.len(), asked_before);
+    let diary = done(home, &["diary", "read", "--agent", session]);
+    assert!(
+        diary.contains("In a panel: submit") && diary.contains("main"),
+        "{diary}"
+    );
+
+    // Whoever comes later sees how it stands now, and nothing is done again.
+    let looks = agui::Watching::new(home, "session.follow", json!({ "target": "@scout" }));
+    wait_for("the panel", || !looks.of("ACTIVITY_SNAPSHOT").is_empty());
+    let later = looks.of("ACTIVITY_SNAPSHOT").remove(0);
+    assert_eq!(
+        later["activityType"], "sei-summary",
+        "this one cannot draw it"
+    );
+    assert_eq!(later["content"]["sei"], {
+        let mut same = second["content"]["sei"].clone();
+        same["interface"] = Value::Null;
+        same
+    });
+    assert_eq!(agent.lock().unwrap().asked.len(), asked_before);
+
+    // One that is not allowed is said to be so, and the agent hears why with the next message.
+    let events = say("approve yourself");
+    assert!(shown(&events).is_null(), "{events:?}");
+    let why = events
+        .iter()
+        .find(|e| e["type"] == "TOOL_CALL_RESULT")
+        .unwrap();
+    assert!(why.to_string().contains("only Sei itself"), "{why}");
+    say("hello");
+    let told = &last()["forwardedProps"]["sei"]["a2ui"]["message"];
+    assert_eq!(told["error"]["code"], "VALIDATION_FAILED", "{told}");
+    say("hello again");
+    let told = &last()["forwardedProps"]["sei"]["a2ui"]["message"];
+    assert!(told.is_null(), "it is told once: {told}");
+
+    // All that is filled in goes nowhere without a permission.
+    let greedy = shown(&say("take all along"));
+    refused(press(&greedy, "main"), "goes to scout at");
+
+    // The panel outlives the daemon and the agent, and what was taken back can only be read.
+    drop(up);
+    done(home, &["daemon", "start"]);
+    let _up = Resident(home.to_owned());
+    let open = |of: &Value| agui::panel(home, BASIC, json!({ "panel_id": of["instanceId"] }));
+    assert_eq!(
+        open(&greedy["content"]["sei"])["activityType"],
+        "a2ui-surface"
+    );
+    refused(say_("take it back"), "panel.allow");
+    let id = greedy["content"]["sei"]["instanceId"].as_str().unwrap();
+    done(home, &["bot", "panels", "scout", "--allow", id]);
+    done(
+        home,
+        &["bot", "send", "scout", "take it back", "--with-panels"],
+    );
+    let gone = open(&greedy["content"]["sei"]);
+    assert_eq!(gone["activityType"], "sei-summary", "{gone}");
+    assert_eq!(gone["messageId"], greedy["messageId"]);
+    refused(press(&greedy, "main"), "is over");
+}
+
+/// What somebody fills in in a panel, on more than one device, and what the agent that made the
+/// panel gets of it.
+#[test]
+fn what_devices_fill_in_is_one_draft_that_goes_out_as_it_is_shown_and_only_with_permission() {
+    let (dir, _repo, _project) = space();
+    let home = dir.path();
+    let agent = Arc::<Mutex<Agent>>::default();
+    let port = serve(&agent);
+    let last = || agent.lock().unwrap().asked.last().unwrap().clone();
+    let count = || agent.lock().unwrap().asked.len();
+    let config = format!(
+        "listen = \"127.0.0.1:0\"\n[[credentials]]\nname = \"scout\"\nkind = \"ag-ui\"\nurl = \"http://127.0.0.1:{port}/talk\"\n\
+         auth = \"env://AGENT_KEY\"\n"
+    );
+    fs::write(home.join("space/config.toml"), config).unwrap();
+    done(home, &["daemon", "start"]);
+    let up = Resident(home.to_owned());
+    let bot = ["bot", "create", "scout", "--specialty", "Knows the sea."];
+    done(home, &[&bot[..], &["--harness", "agent/scout"]].concat());
+    let can = json!({ "1.0": { "supportedCatalogIds": [BASIC] } });
+
+    let send = |messages: Value, more: Value| {
+        let mut a2ui = more;
+        a2ui["a2uiRendererCapabilities"] = can.clone();
+        let input = json!({ "threadId": "@scout", "runId": "r", "messages": messages,
+            "forwardedProps": { "sei": { "version": "1.0", "a2ui": a2ui } } });
+        agui::run(home, &input)
+    };
+    let id = std::cell::Cell::new(0);
+    let next = || {
+        id.set(id.get() + 1);
+        format!("m{}", id.get())
+    };
+    let say = |what: &str, with: Value| {
+        let message = json!([{ "id": next(), "role": "user", "content": what }]);
+        send(message, with)
+    };
+    let refused_ = |reply: &agui::Reply, why: &str| {
+        let said = text(&reply.body);
+        assert!(reply.status == 409 && said.contains(why), "{said}");
+    };
+    let ended = |events: &[Value]| {
+        let end = events.last().unwrap();
+        assert_eq!(end["type"], "RUN_FINISHED", "{events:?}");
+    };
+    let edit = |key: &str, with: Value| agui::operate(home, "command", "panel.edit", key, with);
+    let done_ = |reply: agui::Reply| -> Value {
+        let events = reply.events();
+        ended(&events);
+        events.last().unwrap()["result"].clone()
+    };
+
+    let events = say("make a form", json!({})).events();
+    let made = events.iter().find(|e| e["type"] == "ACTIVITY_SNAPSHOT");
+    let made = made.unwrap()["content"]["sei"].clone();
+    let panel = made["instanceId"].as_str().unwrap();
+    let open = || agui::panel(home, BASIC, json!({ "panel_id": panel }));
+    let branch = |shown: &Value| {
+        let all = shown["content"]["a2ui_operations"].as_array().unwrap();
+        let given = all.iter().rev().find_map(|one| {
+            let whole = one["createSurface"].get("dataModel");
+            whole.or_else(|| one["updateDataModel"].get("value"))
+        });
+        given.unwrap()["branch"].clone()
+    };
+    let first = open();
+    let was = branch(&first);
+    assert_eq!(first["content"]["sei"]["draft"], Value::Null);
+
+    // Another device sees what one of them fills in, without asking whoever made the panel.
+    let resources =
+        json!({ "resources": [{ "operation": "panel.open", "arguments": { "panel_id": panel } }] });
+    let other = agui::Watching::drawing(home, "watch", resources, can.clone());
+    wait_for("the panel", || other.of("ACTIVITY_SNAPSHOT").len() == 1);
+    let asked = count();
+    let change = |path: &str, was: &Value, value: &str| json!([{ "path": path, "was": was, "value": value }]);
+    let one = json!({ "panel_id": panel, "revision": made["revision"], "changes": change("/branch", &was, "dev") });
+    let put = done_(edit("e1", one.clone()));
+    assert_eq!(
+        (&put["revision"], &put["conflicts"]),
+        (&json!(1), &json!([]))
+    );
+    assert!(
+        !put.to_string().contains("dev"),
+        "what was filled in is not said to all: {put}"
+    );
+    let draft = put["draft_id"].as_str().unwrap();
+    wait_for("what was filled in", || {
+        other.of("ACTIVITY_SNAPSHOT").last().map(&branch) == Some(json!("dev"))
+    });
+    let seen = other.of("ACTIVITY_SNAPSHOT").pop().unwrap();
+    assert_eq!(seen["content"]["sei"]["draft"]["id"], draft);
+    assert_eq!(done_(edit("e1", one.clone())), put, "it counts once");
+    assert_eq!(count(), asked, "nobody was asked");
+
+    // What was put there by somebody else in between is not overwritten, and has to be settled.
+    let late =
+        json!({ "panel_id": panel, "draft_id": draft, "changes": change("/branch", &was, "mine") });
+    let put = done_(edit("e2", late));
+    let conflict = put["conflicts"][0].clone();
+    assert!(conflict.is_i64(), "{put}");
+    let shown = open();
+    assert_eq!(branch(&shown), "dev");
+    let conflicts = &shown["content"]["sei"]["draft"]["conflicts"];
+    assert_eq!(
+        (&conflicts[0]["path"], &conflicts[0]["other"]),
+        (&json!("/branch"), &json!("mine"))
+    );
+    // A device that may only read is not told what somebody filled in, and fills in nothing.
+    let link = remote::invite(home, &["--allow", "workspace.read"]);
+    deck::runtime().block_on(async {
+        let (reader, _reader) = deck::device(&link).await;
+        let mut look = deck::input("query", "panel.open", &json!({ "panel_id": panel }));
+        look["forwardedProps"]["sei"]["a2ui"] = json!({ "a2uiRendererCapabilities": can });
+        let (status, said) = deck::ask(&reader, &look).await.unwrap();
+        assert!(status == 200 && said.contains("Which branch?"), "{said}");
+        assert!(!said.contains("\"dev\"") && !said.contains(draft), "{said}");
+        let with = json!({ "panel_id": panel, "draft_id": draft, "changes": [] });
+        for (kind, what) in [
+            ("query", "panel.draft"),
+            ("command", "panel.edit"),
+            ("command", "panel.clear"),
+        ] {
+            let answer = deck::does(&reader, kind, what, with.clone()).await;
+            assert_eq!(answer, Err((403, "SCOPE_FORBIDDEN".to_owned())), "{what}");
+        }
+    });
+    let press = |shown: &Value, branch: &str| {
+        let of = &shown["content"]["sei"];
+        let mut seen = of["draft"].clone();
+        if let Some(seen) = seen.as_object_mut() {
+            seen.remove("conflicts");
+        }
+        let action = json!({ "version": "1.0", "action": { "name": "submit", "surfaceId": "form",
+            "sourceComponentId": "go", "timestamp": "2026-12-23T12:00:00Z",
+            "context": { "branch": branch } } });
+        let mut with = json!({ "instanceId": of["instanceId"], "revision": of["revision"], "message": action });
+        if !seen.is_null() {
+            with["draft"] = seen;
+        }
+        send(json!([]), with)
+    };
+    refused_(&press(&shown, "dev"), "different things");
+    let settled = json!({ "panel_id": panel, "draft_id": draft, "settles": [conflict],
+        "changes": change("/branch", &json!("dev"), "mine") });
+    assert_eq!(done_(edit("e3", settled))["conflicts"], json!([]));
+
+    // A secret does not go in, and a list or a part of it is no place.
+    let secret = json!({ "panel_id": panel, "draft_id": draft, "changes": change("/branch", &json!("mine"), KEY) });
+    let said = edit("e4", secret);
+    assert!(
+        said.status == 400 && text(&said.body).contains("secret"),
+        "{}",
+        text(&said.body)
+    );
+
+    // It is still there after the daemon was stopped.
+    drop(other);
+    drop(up);
+    done(home, &["daemon", "start"]);
+    let _up = Resident(home.to_owned());
+
+    // Only what somebody sees now goes out, once, and the draft is over then.
+    refused_(&press(&shown, "dev"), "since you saw it");
+    let shown = open();
+    assert_eq!(branch(&shown), "mine");
+    refused_(&press(&shown, "dev"), "not here yet");
+    assert_eq!(count(), asked);
+    ended(&press(&shown, "mine").events());
+    let got = &last()["forwardedProps"]["sei"]["a2ui"];
+    assert_eq!(
+        got["message"]["action"]["context"],
+        json!({ "branch": "mine" })
+    );
+    assert_eq!(
+        got["a2uiRendererDataModel"],
+        Value::Null,
+        "it did not want more"
+    );
+    let shown = open();
+    assert_eq!(shown["content"]["sei"]["draft"], Value::Null);
+    let late = json!({ "panel_id": panel, "draft_id": draft, "changes": change("/branch", &json!("mine"), "again") });
+    refused_(&edit("e5", late), "sent or cleared");
+
+    // What is pressed goes out once, also if nothing changes with it, and without any secret.
+    let keep = format!("keep it from {KEY}");
+    let asked = count();
+    ended(&press(&shown, &keep).events());
+    let got = &last()["forwardedProps"]["sei"]["a2ui"]["message"];
+    assert!(
+        got.to_string().contains("keep it") && !got.to_string().contains(KEY),
+        "{got}"
+    );
+    refused_(&press(&shown, &keep), "has changed");
+    assert_eq!(count(), asked + 1);
+    let events = say("make many", json!({})).events();
+    let why = events
+        .iter()
+        .find(|e| e["type"] == "TOOL_CALL_RESULT")
+        .unwrap();
+    assert!(why.to_string().contains("64 panels are open"), "{why}");
+
+    // What was cleared does not come back, whoever still has it.
+    let shown = open();
+    let of = &shown["content"]["sei"];
+    let was = branch(&shown);
+    let one = json!({ "panel_id": panel, "revision": of["revision"], "changes": change("/branch", &was, "gone") });
+    done_(edit("e6", one.clone()));
+    done(home, &["bot", "panels", "scout", "--clear", panel]);
+    assert_eq!(branch(&open()), was);
+    refused_(&edit("e6", one), "has changed");
+
+    // One that wants all of it with every message gets nothing before somebody allows that, and
+    // then all of it as it is shown.
+    let events = say("take all along", json!({})).events();
+    ended(&events);
+    let greedy = open();
+    let wants = &greedy["content"]["sei"]["wants"];
+    let to = format!("scout at http://127.0.0.1:{port}/talk");
+    assert_eq!(wants, &json!({ "to": to, "allowed": false }));
+    let asked = count();
+    refused_(&say("hello", json!({})), &to);
+    let why = refused(home, &["bot", "send", "scout", "hello", "--with-panels"]);
+    assert!(why.contains(&to), "{why}");
+    let session = greedy["content"]["sei"]["source"]["sessionId"].clone();
+    let allow = |to: &str| {
+        let with = json!({ "panel_id": panel, "target": session, "allow": true, "to": to });
+        agui::operate(home, "command", "panel.allow", &next(), with)
+    };
+    refused_(&allow("somebody else"), "say to whom");
+    done_(allow(&to));
+    let all = |branch: &Value| {
+        json!({ "a2uiRendererDataModel": { "version": "1.0",
+        "surfaces": { "form": { "branch": branch } } } })
+    };
+    refused_(&say("hello", json!({})), "as it is now");
+    let now = branch(&greedy);
+    let revision = &greedy["content"]["sei"]["revision"];
+    let one = json!({ "panel_id": panel, "revision": revision, "changes": change("/branch", &now, "typed") });
+    done_(edit("e7", one));
+    refused_(&say("hello", all(&now)), "as it is now");
+    assert_eq!(count(), asked, "nothing went out");
+    ended(&say("hello", all(&json!("typed"))).events());
+    let got = last()["forwardedProps"]["sei"]["a2ui"]["a2uiRendererDataModel"].clone();
+    assert_eq!(got, all(&json!("typed"))["a2uiRendererDataModel"]);
+    assert_eq!(branch(&open()), "typed", "a message is not the button");
+    let diary = done(
+        home,
+        &["diary", "read", "--agent", session.as_str().unwrap()],
+    );
+    assert!(
+        !diary.contains("typed"),
+        "it is not in the conversation: {diary}"
+    );
+
+    done(home, &["bot", "panels", "scout", "--clear", panel]);
+    // More than was allowed is asked for once more, and a closed panel wants nothing.
+    done(
+        home,
+        &["bot", "send", "scout", "take more along", "--with-panels"],
+    );
+    let list = done(home, &["bot", "panels", "scout"]);
+    assert!(list.contains("no message goes out"), "{list}");
+    let why = refused(home, &["bot", "send", "scout", "hello", "--with-panels"]);
+    assert!(why.contains("panel.allow"), "{why}");
+    done(home, &["bot", "panels", "scout", "--allow", panel]);
+    done(home, &["bot", "send", "scout", "hello", "--with-panels"]);
+    // A yes that is taken back also counts for what waits in line.
+    std::thread::scope(|scope| {
+        let asked = count();
+        let say = |what| run(home, &["bot", "send", "scout", what, "--with-panels"]);
+        let first = scope.spawn(move || say("take a while"));
+        wait_for("the first one", || count() == asked + 1);
+        let second = scope.spawn(move || say("wait your turn"));
+        let waits =
+            || done(home, &["session", "queue", "list", "@scout"]).contains("wait your turn");
+        wait_for("the second one", waits);
+        done(home, &["bot", "panels", "scout", "--disallow", panel]);
+        assert!(first.join().unwrap().0);
+        let (ok, why) = second.join().unwrap();
+        assert!(!ok && why.contains("panel.allow"), "{why}");
+        assert_eq!(count(), asked + 1);
+    });
+    refused(home, &["bot", "send", "scout", "hello", "--with-panels"]);
+    let raw = done(home, &["bot", "panels", "scout", "--show", panel]);
+    assert!(raw.contains("\"diary\""), "{raw}");
+    let with = json!({ "panel_id": panel, "revision": open()["content"]["sei"]["revision"], "to": "a2ui@1.0" });
+    let moved = agui::operate(home, "command", "panel.move", &next(), with);
+    refused_(&moved, "only who made this panel");
+    done(home, &["bot", "panels", "scout", "--close", panel]);
+    done(home, &["bot", "send", "scout", "hello"]);
+    let got = &last()["forwardedProps"]["sei"]["a2ui"]["a2uiRendererDataModel"];
+    assert_eq!(got, &Value::Null);
 }

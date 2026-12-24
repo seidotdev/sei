@@ -114,20 +114,29 @@ const MAX_FIELD: usize = 16 * 1024;
 impl Redactor {
     /// `value` with every text in it redacted and cut to a bounded length.
     pub fn json(self: &Arc<Self>, value: &Value) -> Value {
+        self.each(value, MAX_FIELD)
+    }
+
+    /// The same, for what is of no use in parts. Whoever asks bounds it.
+    pub fn whole(self: &Arc<Self>, value: &Value) -> Value {
+        self.each(value, usize::MAX)
+    }
+
+    fn each(self: &Arc<Self>, value: &Value, most: usize) -> Value {
         match value {
             Value::String(text) => {
                 let mut text = self.all(text).text;
-                if text.len() > MAX_FIELD {
+                if text.len() > most {
                     let whole = text.len();
-                    text.truncate(text.floor_char_boundary(MAX_FIELD));
+                    text.truncate(text.floor_char_boundary(most));
                     text.push_str(&format!("... [cut: {whole} bytes in all]"));
                 }
                 Value::String(text)
             }
-            Value::Array(items) => items.iter().map(|v| self.json(v)).collect(),
+            Value::Array(items) => items.iter().map(|v| self.each(v, most)).collect(),
             Value::Object(fields) => fields
                 .iter()
-                .map(|(k, v)| (self.all(k).text, self.json(v)))
+                .map(|(k, v)| (self.all(k).text, self.each(v, most)))
                 .collect(),
             other => other.clone(),
         }
