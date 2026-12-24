@@ -12,19 +12,12 @@ const APPLICATION: i64 = 0x53454931;
 pub const DATABASE_VERSION: i64 = 2 + LATER.len() as i64;
 /// Free space that a write leaves alone.
 pub(super) const RESERVE: u64 = 128 * 1024 * 1024;
+const BATCH_PROOF: &str = include_str!("../../migrations/0001_upgrade_batch_proof.sql");
 const RUN_ENGINE: &str = include_str!("../../migrations/0002_run_engine.sql");
 
 fn legacy_needs_batch_proof(db: &Connection, version: i64) -> Result<bool> {
-    // Hash the persisted DDL only. Statistics, root page numbers and user data can change.
-    let mut objects = db.prepare(
-        "SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name",
-    )?;
-    let mut hash = Sha256::new();
-    for sql in objects.query_map([], |row| row.get::<_, String>(0))? {
-        hash.update(sql?.as_bytes());
-        hash.update([0]);
-    }
-    match format!("{:x}", hash.finalize()).as_str() {
+    let found = layout(db)?;
+    match found.as_str() {
         "6136a6c31c97a6389f9c5988d36a57a1df83f64d326d303d44a3281bd6c2ad28" if version == 1 => {
             Ok(true)
         }
@@ -53,8 +46,38 @@ fn legacy_needs_batch_proof(db: &Connection, version: i64) -> Result<bool> {
         {
             Ok(false)
         }
+        // A later one is what its steps make of either beginning.
+        _ if version > 5 => {
+            let first: String = (INITIAL.split_inclusive('\n'))
+                .filter(|line| !line.contains("batch_request_sha256"))
+                .collect();
+            for beginning in [INITIAL.to_owned(), first + BATCH_PROOF] {
+                let made = Connection::open_in_memory()?;
+                made.execute_batch(&beginning)?;
+                for step in &LATER[..steps(version)] {
+                    made.execute_batch(step)?;
+                }
+                if layout(&made)? == found {
+                    return Ok(false);
+                }
+            }
+            Err(StoreError::ForeignDatabase)
+        }
         _ => Err(StoreError::ForeignDatabase),
     }
+}
+
+/// A digest of the persisted DDL only. Statistics, root page numbers and user data can change.
+fn layout(db: &Connection) -> Result<String> {
+    let mut objects = db.prepare(
+        "SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name",
+    )?;
+    let mut hash = Sha256::new();
+    for sql in objects.query_map([], |row| row.get::<_, String>(0))? {
+        hash.update(sql?.as_bytes());
+        hash.update([0]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 pub(super) fn read_only(path: &Path) -> Result<Connection> {
@@ -265,17 +288,19 @@ const LATER: [&str; 26] = [
     include_str!("../../migrations/0027_attachments_accounts.sql"),
 ];
 
+/// How many of [`LATER`] a database of this version has behind it. The first leads to version 3.
+fn steps(version: i64) -> usize {
+    (version - 2).max(0) as usize
+}
+
 fn install_schema(db: &mut Connection, version: i64) -> Result<()> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if version == 0 {
         tx.execute_batch(INITIAL)?;
     } else if legacy_needs_batch_proof(&tx, version)? {
-        tx.execute_batch(include_str!(
-            "../../migrations/0001_upgrade_batch_proof.sql"
-        ))?;
+        tx.execute_batch(BATCH_PROOF)?;
     }
-    // The first one leads to version 3.
-    for step in LATER.iter().skip((version - 2).max(0) as usize) {
+    for step in &LATER[steps(version)..] {
         tx.execute_batch(step)?;
     }
     if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
@@ -453,6 +478,40 @@ mod tests {
                 .unwrap(),
             DATABASE_VERSION
         );
+    }
+
+    /// Every version that a Space can have goes on, however it began, and none with a table that
+    /// Sei did not make.
+    #[test]
+    fn a_space_of_any_version_is_upgraded() {
+        let first: String = (INITIAL.split_inclusive('\n'))
+            .filter(|line| !line.contains("batch_request_sha256"))
+            .collect();
+        for beginning in [INITIAL.to_owned(), first + BATCH_PROOF] {
+            for version in 2..DATABASE_VERSION {
+                let mut db = Connection::open_in_memory().unwrap();
+                db.execute_batch(&beginning).unwrap();
+                for step in &LATER[..steps(version)] {
+                    db.execute_batch(step).unwrap();
+                }
+                db.pragma_update(None, "user_version", version).unwrap();
+                install_schema(&mut db, version).unwrap_or_else(|e| panic!("{version}: {e}"));
+                let now: i64 = db
+                    .query_row("PRAGMA user_version", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(now, DATABASE_VERSION);
+            }
+        }
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(INITIAL).unwrap();
+        for step in &LATER[..steps(12)] {
+            db.execute_batch(step).unwrap();
+        }
+        db.execute_batch("CREATE TABLE stray(x)").unwrap();
+        assert!(matches!(
+            install_schema(&mut db, 12),
+            Err(StoreError::ForeignDatabase)
+        ));
     }
 
     #[test]
