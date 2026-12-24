@@ -2784,6 +2784,7 @@ fn queued(dir: &Path, target: &str, content: &str) -> String {
 
 /// Start a turn that is still running when this returns.
 fn busy(dir: &Path, project: &str, prompt: &str, log: &Path) -> String {
+    let before = turns(log).len();
     let mut args = vec!["--bg", "--project", project];
     args.extend(PASS);
     args.push(prompt);
@@ -2793,7 +2794,7 @@ fn busy(dir: &Path, project: &str, prompt: &str, log: &Path) -> String {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    wait_for("the turn to start", || turns(log).len() == 1);
+    wait_for("the turn to start", || turns(log).len() == before + 1);
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
