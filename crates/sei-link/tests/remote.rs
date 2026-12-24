@@ -353,6 +353,14 @@ async fn path_selector_falls_back_from_unreachable_lan_to_e2ee_relay_with_diagno
     // Nothing goes to a relay that was not switched on.
     let (made, probes) = remote::dial(&without, &me, &key, &Greeting::default()).await;
     assert!(made.is_err() && probes.len() == 1);
+    // A port where nobody listens any more is not a fault of this machine.
+    let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut gone = without;
+    gone.direct = vec![format!("ws://{}", nobody.local_addr().unwrap())];
+    drop(nobody);
+    let (made, _) = remote::dial(&gone, &me, &key, &Greeting::default()).await;
+    let why = made.map(drop).unwrap_err();
+    assert!(matches!(why, LinkError::Unreachable(_)), "{why}");
 }
 
 /// Without another way, a network that takes longer than usual is waited for.

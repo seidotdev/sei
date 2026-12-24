@@ -867,6 +867,10 @@ enum Daemon {
         /// local --undo` ends that.
         #[arg(long)]
         no_worker: bool,
+        /// Stay until the service stops. If this command ends first, the service goes on. WSL
+        /// ends a Linux in which no command runs, and the service with it: this one prevents that.
+        #[arg(long)]
+        hold: bool,
     },
     /// Stop the service.
     Stop,
@@ -1228,11 +1232,18 @@ fn main() -> ExitCode {
                     .await
                     .map_err(|e| (e.exit_code(), e.to_string()))
             }
-            Daemon::Start { offline, no_worker } => {
+            Daemon::Start {
+                offline,
+                no_worker,
+                hold,
+            } => {
                 async {
                     start(&home, offline).await?;
                     if no_worker {
                         call(&home, "worker.drain", json!({ "worker": "local" }), None).await?;
+                    }
+                    if hold {
+                        stay(&home).await?;
                     }
                     Ok(())
                 }
@@ -2388,6 +2399,21 @@ async fn start(home: &Path, offline: bool) -> Result<(), LinkError> {
         )
         .await?;
     println!("Sei daemon running (launch {generation}).");
+    Ok(())
+}
+
+/// Return once the Space has no service any more. Another version may take over meanwhile.
+async fn stay(home: &Path) -> Result<(), LinkError> {
+    let mut gone = 0;
+    while gone < 3 {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        match local::connect(home, false, None).await {
+            Ok(None) | Err(LinkError::Unreachable(_)) => gone += 1,
+            // Also one that no longer talks to this version.
+            Ok(Some(_)) | Err(_) => gone = 0,
+        }
+    }
+    println!("Sei daemon is not running any more.");
     Ok(())
 }
 

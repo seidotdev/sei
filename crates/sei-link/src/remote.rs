@@ -57,10 +57,7 @@ fn limits() -> WebSocketConfig {
 }
 
 fn lost(e: tungstenite::Error) -> LinkError {
-    match e {
-        tungstenite::Error::Io(e) => LinkError::Io(e),
-        e => LinkError::Unreachable(e.to_string()),
-    }
+    LinkError::Unreachable(e.to_string())
 }
 
 fn broken(e: sei_crypto::Error) -> LinkError {

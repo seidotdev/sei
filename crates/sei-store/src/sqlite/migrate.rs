@@ -116,6 +116,29 @@ pub(super) fn wal(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const REMOTE: &str = "network filesystem";
+
+/// Why no database can be kept on this kind of filesystem. Windows does not see the locks that
+/// Linux takes on its drives, so a second writer would not be kept out.
+#[cfg(target_os = "linux")]
+fn unfit(kind: u32, kernel: &str) -> Option<&'static str> {
+    let wsl = kernel.to_ascii_lowercase().contains("microsoft");
+    match kind {
+        // All of WSL 1, which also keeps no process apart.
+        0x5346_4846 => Some("Sei needs WSL 2, and this is WSL 1"),
+        // 9P, and virtiofs where that is switched on.
+        0x0102_1997 | 0x6573_5546 if wsl => {
+            Some("this is a Windows drive; use a folder of Linux, such as ~/.sei")
+        }
+        // NFS, Coda, NCP, CIFS, SMB 2, SMB, 9P.
+        0x6969 | 0x7375_7245 | 0x564c | 0xff53_4d42 | 0xfe53_4d42 | 0x517b | 0x0102_1997 => {
+            Some(REMOTE)
+        }
+        _ => None,
+    }
+}
+
 /// Exercise the SQLite VFS on a disposable database before opening the user's file.
 pub(super) fn probe(home: &Path) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -123,19 +146,14 @@ pub(super) fn probe(home: &Path) -> Result<()> {
         use nix::sys::statfs;
         let mount = statfs::statfs(home).map_err(std::io::Error::from)?;
         #[cfg(target_os = "macos")]
-        let remote = !mount.flags().contains(nix::mount::MntFlags::MNT_LOCAL);
+        let unfit = (!mount.flags().contains(nix::mount::MntFlags::MNT_LOCAL)).then_some(REMOTE);
         #[cfg(target_os = "linux")]
-        let remote = matches!(
-            mount.filesystem_type(),
-            statfs::NFS_SUPER_MAGIC | statfs::CODA_SUPER_MAGIC | statfs::NCP_SUPER_MAGIC
-        ) || matches!(
+        let unfit = unfit(
             mount.filesystem_type().0 as u32,
-            0xff534d42 | 0xfe534d42 | 0x517b | 0x01021997
+            &std::fs::read_to_string("/proc/sys/kernel/osrelease")?,
         );
-        if remote {
-            return Err(StoreError::UnsupportedDirectory(
-                "network filesystem".into(),
-            ));
+        if let Some(why) = unfit {
+            return Err(StoreError::UnsupportedDirectory(why.into()));
         }
     }
     let probe = tempfile::tempdir_in(home)?;
@@ -620,5 +638,29 @@ mod tests {
             )
             .unwrap();
         assert!(legacy.contains(&guard));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_filesystem_whose_locks_do_not_hold_gets_no_database() {
+        let (linux, wsl) = ("7.0.0-48-generic", "6.6.87.2-microsoft-standard-WSL2");
+        // ext4, btrfs and tmpfs, there and here.
+        for kind in [0xef53, 0x9123_683e, 0x0102_1994] {
+            assert_eq!((unfit(kind, linux), unfit(kind, wsl)), (None, None));
+        }
+        for kind in [0x6969, 0xff53_4d42, 0xfe53_4d42, 0x0102_1997] {
+            assert_eq!(unfit(kind, linux), Some(REMOTE));
+        }
+        // A folder shared by FUSE is a drive of Windows only there.
+        assert_eq!(unfit(0x6573_5546, linux), None);
+        for kind in [0x0102_1997, 0x6573_5546] {
+            assert!(unfit(kind, wsl).unwrap().contains("Windows drive"));
+        }
+        // The first WSL calls itself Microsoft too.
+        assert!(
+            unfit(0x5346_4846, "4.4.0-26100-Microsoft")
+                .unwrap()
+                .contains("WSL 2")
+        );
     }
 }

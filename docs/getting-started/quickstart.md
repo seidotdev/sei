@@ -1,6 +1,6 @@
 # Quickstart
 
-Get from zero to a live coding session — controllable from both your desktop and your phone — in three minutes.
+Get from zero to a first coding session in a few minutes, in a terminal. Apps for desktops and phones are planned.
 
 ## 1. Start Sei on Your Computer
 
@@ -10,31 +10,56 @@ sei daemon start
 
 This starts Sei on this machine, ready to run coding agents. It keeps running until `sei daemon stop` or a restart of the machine. Starting it with the machine is planned. Until then, add the command to what your system runs when you log in.
 
+On [Windows](./install.md#windows), do all of this inside WSL 2, and start Sei with `sei daemon start --hold`.
+
 ## 2. Connect a Coding Agent
 
-Run `sei provider list` to see which coding CLIs Sei finds on your machine, such as Claude Code, Codex or OpenCode. The Sei apps, which will install one with a single click, are planned.
+```bash
+sei provider list
+```
+
+This shows which coding CLIs Sei finds on your machine, such as Claude Code, Codex or OpenCode, and whether you are signed in. `sei provider install codex` installs one.
 
 Sei uses your existing CLI accounts and leaves your personal CLI configuration files untouched.
 
-## 3. Delegate Your First Task
+## 3. Run Your First Task
 
-Add any Git repository or folder in Sei (or press `⌘L` / `Ctrl+L` to message **`@sei`** from anywhere, or `⌘K` / `Ctrl+K` to search and jump):
+```bash
+sei project add ~/code/my-app
+sei exec --project <project-id> "Find out why the login test is slow"
+```
 
-1. Click your project in **Projects** to open its built-in **Project Coordinator**.
-2. Choose your preferred coding agent (for example, Claude Code or Codex).
-3. Type what you want built or fixed and press Enter.
+The first command prints the project's ID. The second starts a **Session** in the project's folder and shows its answer. Before a turn, Sei takes a snapshot of your files, so you can [go back](../cli/commands.md#checkpoints).
 
-Your Project Coordinator dispatches an isolated delegated **Session** with a Git checkpoint before changes begin, so you can open the live workspace anytime to inspect diffs, steer, fork, or rewind safely.
+- `sei agents` lists your Sessions, and `sei -r <session-id> "…"` goes on with one.
+- `sei bot set sei --harness codex`, and then `sei bot send sei "…"`, talks to the built-in Bot, which can suggest and start Tasks.
+- `sei feed list` shows what waits for your answer.
 
-## 4. Connect Your Phone or Second Laptop
+## 4. Connect Your Second Machine
 
-Pair additional devices directly using cryptographic public keys — no cloud account required:
+On the first machine, let Sei listen on your own network. Put this line at the top of `~/.sei/config.toml`:
 
-1. On your computer, run `sei device pair --relay`.
-2. Scan the QR code or paste the one-time pairing link in the Sei app on iOS, Android, or another desktop.
-3. Your devices connect end-to-end encrypted — whether you are on the same Wi-Fi, on Tailscale, or on cellular data through the open-source relay.
+```toml
+listen = "0.0.0.0:7345"     # private addresses only; public ones are refused
+```
 
-You can now review diffs, answer agent questions in **Feed**, approve commands, and kick off new tasks from anywhere.
+Then restart Sei and invite the second machine:
+
+```bash
+sei daemon stop && sei daemon start
+sei device pair
+```
+
+This prints a link that works once, for 5 minutes. On the second machine, with Sei installed:
+
+```bash
+sei space add <link> --name desk
+sei --host desk agents
+```
+
+- **No account is needed.** The two machines know each other by their keys, and everything between them is encrypted end to end.
+- **If the two share no network,** use Tailscale, or a [relay](../relay.md) that you run yourself. The relay cannot read what passes through.
+- **Phones come later:** the phone apps are planned.
 
 ## Next Steps
 

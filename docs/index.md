@@ -1,13 +1,15 @@
 # Sei Documentation
 
-**Sei** is the agent development environment (ADE): one place to plan work, run your favorite coding agents across your machines, and review what they ship — from your desktop or phone.
+**Sei** is the agent development environment (ADE): one place to plan work, run your favorite coding agents across your machines, and review what they ship.
+
+> Today, Sei is a command-line program for macOS and Linux, and for Windows inside WSL 2. Apps for desktops and phones are planned. Where a guide shows an app, it describes that plan.
 
 ---
 
 ## Start Here
 
-- **[Install Sei](./getting-started/install.md)** — Install the `sei` CLI and native apps for macOS, Windows, Linux, iOS, and Android.
-- **[Quickstart](./getting-started/quickstart.md)** — Message your project Bot, run your first delegated coding session, and pair your phone in under 3 minutes.
+- **[Install Sei](./getting-started/install.md)** — Build the `sei` command on macOS, on Linux, or on Windows inside WSL 2.
+- **[Quickstart](./getting-started/quickstart.md)** — Start Sei, run your first coding session, and connect a second machine.
 - **[Supported Coding Agents](./getting-started/agents.md)** — Connect Claude Code, Codex, Pi, and OpenCode.
 
 ---
@@ -23,9 +25,9 @@
 
 ## Multi-Machine Setup
 
-- **[Multi-Machine Setup](./multi-machine/overview.md)** — Grow seamlessly from one computer to a multi-machine fleet of remote Workers and switch Spaces with one tap.
-- **[Relay & Self-Hosting](./relay.md)** — Connect across firewalls without port forwarding using the free zero-account relay or your own 100% open-source self-hosted `sei-relay`.
-- **[Notices on Your Phone](./push.md)** — Let a gateway wake your phone without letting it read anything.
+- **[Multi-Machine Setup](./multi-machine/overview.md)** — Grow seamlessly from one computer to a multi-machine fleet of remote Workers and use several Spaces side by side.
+- **[Relay & Self-Hosting](./relay.md)** — Connect across firewalls without port forwarding, through a relay that you run yourself. A free public one is planned.
+- **[Notices on Your Phone](./push.md)** — For applications: let a gateway wake a phone without letting it read anything.
 
 ---
 

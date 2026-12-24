@@ -18,9 +18,9 @@ There is no separate server product to learn. The Space stays on one machine, wi
 Sei scales cleanly without adding external database infrastructure:
 
 - **Fast Single-Backend SQLite**: Every `sei daemon` uses local SQLite with a separate, rebuildable full-text search index and local content-addressed object storage (for attachments, non-Git checkpoints, and sealed delegated Sessions).
-- **Horizontal Multi-Space Scaling**: Split independent projects or environments into separate Spaces (one `sei daemon` per Space) and manage them together from **All Spaces** in the app.
+- **Horizontal Multi-Space Scaling**: Split independent projects or environments into separate Spaces (one `sei daemon` per Space) and pick one with `--host`. Seeing them together in an app is planned.
 - **More machines for one Space**: Each `sei worker` works for one Space. A machine can work for two Spaces if it runs two of them, each with its own `--state-dir`.
-- **Cross-Space Hand-Off & MCP**: Independent Spaces stay strictly isolated. Move a Git branch and summary across Spaces with explicit **Hand-off**, or connect authorized capabilities over standard `sei mcp`.
+- **Spaces stay apart**: Nothing passes from one Space to another by itself. Moving a branch with its summary is planned.
 
 ---
 
@@ -93,19 +93,18 @@ A machine that has no copy it needs any more removes it by itself. It never touc
 
 ---
 
-## Switching Spaces & Hand-Off
+## Switching Spaces
 
 In Sei, each `sei daemon` is a **Space**. You can connect to multiple Spaces at once — for example, your home workstation (`Home`) and a lab server (`Lab`):
 
 - **Direct public-key pairing**: Pair any Space with a QR code or one-time pairing link (`sei space add <pair-link>`) — zero cloud account required.
-- **One-tap Space switcher**: Switch between Spaces instantly from the top-left Space pill (`⌘I` / `⌘1–9`), or open **All Spaces** to clear approvals across every Space at once.
-- **One-click Hand-off**: Move a Git branch and summary from one Space into another without exposing private history or credentials.
-- **Automatic capability adaptation**: The app adapts its UI cleanly to each connected Space's enabled features.
+- **Switch Spaces**: `sei space switch <name>` uses that Space for every command, and `sei --host <name> <command>` for one.
+- **Planned, with the apps**: One place for the approvals of all Spaces, and moving a branch with its summary from one Space into another.
 
 ---
 
 ## Relay & Self-Hosting
 
-When your phone, laptop, or remote Workers sit behind separate networks without a direct LAN or Tailscale path, **`sei-relay`** provides end-to-end encrypted traversal with zero port forwarding and zero cloud account. You can use the free hosted relay or self-host the 100% open-source Rust `sei-relay` (standalone binary or Docker).
+When your phone, laptop, or remote Workers sit behind separate networks without a direct LAN or Tailscale path, **`sei-relay`** provides end-to-end encrypted traversal with zero port forwarding and zero cloud account. You run the open-source `sei-relay` yourself. A free public relay and a Docker image are planned.
 
 See the dedicated **[Relay Guide](../relay.md)** for full setup, security guarantees, and self-hosting configuration.

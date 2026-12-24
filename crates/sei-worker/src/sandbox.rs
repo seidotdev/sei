@@ -731,7 +731,8 @@ mod system {
 
 #[cfg(target_os = "linux")]
 mod system {
-    use super::{Needs, OsString, Path, REACH, Sandbox, io};
+    use super::{Needs, OsString, Path, PathBuf, REACH, Sandbox, fs, io};
+    use crate::filter::{self, OPEN};
 
     pub const HINT: &str = " (it needs bubblewrap at /usr/bin/bwrap, and user namespaces)";
     pub const UNLOCK: [(&str, &str); 1] = [("/bin/chmod", "u+rwX")];
@@ -744,9 +745,28 @@ mod system {
             .any(|dir| program.starts_with(dir))
     }
 
+    /// Where the filter is. Others may be reading it, so it is only ever there whole.
+    fn filter(sandbox: &Sandbox) -> io::Result<PathBuf> {
+        let (file, code) = (
+            sandbox.note("filter"),
+            filter::agent(std::env::consts::ARCH)?,
+        );
+        if fs::read(&file).ok().as_deref() != Some(&code) {
+            let mut whole = tempfile::NamedTempFile::new_in(&sandbox.dir)?;
+            io::Write::write_all(&mut whole, &code)?;
+            whole.persist(&file)?;
+        }
+        Ok(file)
+    }
+
     pub fn line(sandbox: &Sandbox, needs: &Needs, cwd: &Path) -> io::Result<Vec<OsString>> {
-        let mut line: Vec<OsString> = [
+        let filter = filter(sandbox)?.into_os_string();
+        let mut line: Vec<OsString> = ["/bin/sh", "-c", OPEN, "sh"].map(OsString::from).into();
+        line.push(filter);
+        let bwrap = [
             "/usr/bin/bwrap",
+            "--seccomp",
+            "3",
             "--unshare-user",
             "--unshare-pid",
             "--unshare-ipc",
@@ -762,9 +782,8 @@ mod system {
             "/dev",
             "--tmpfs",
             "/tmp",
-        ]
-        .map(OsString::from)
-        .into();
+        ];
+        line.extend(bwrap.map(OsString::from));
         for dir in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"] {
             line.extend(["--ro-bind-try", dir, dir].map(OsString::from));
         }

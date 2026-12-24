@@ -5,6 +5,8 @@ pub mod checkout;
 pub mod checkpoint;
 pub mod delivery;
 pub mod files;
+#[cfg(target_os = "linux")]
+mod filter;
 pub mod harness;
 pub mod hooks;
 pub mod lent;

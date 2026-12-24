@@ -114,6 +114,20 @@ fn sandbox_member_and_unknown_never_mount_host_cli_oauth_dirs_and_route_via_prox
     let out = Command::new("sh").args(["-c", &spy]).output().unwrap();
     assert!(text(&out.stdout).contains("synth-other"), "{out:?}");
 
+    // Ways out that belong to no network: to the machine that this one may be a guest of, and to
+    // sockets that nobody sees being opened. Both are there outside.
+    let guest = "python3 -c 'import socket; socket.socket(40, socket.SOCK_STREAM)'";
+    let ring = "python3 -c 'import ctypes, sys; c = ctypes.CDLL(None, use_errno=True); \
+                c.syscall(425, 1, None); sys.exit(ctypes.get_errno() == 38)'";
+    let hidden: &[&str] = match cfg!(target_os = "linux") {
+        true => &[guest, ring],
+        false => &[],
+    };
+    for command in hidden {
+        let out = Command::new("sh").args(["-c", command]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
     // `mv` would copy it and empty the old one, which may be done.
     let swap = |dir: &str| {
         format!("python3 -c 'import os; os.rename({dir}, os.environ[\"TMPDIR\"] + \"/moved\")'")
@@ -166,6 +180,7 @@ fn sandbox_member_and_unknown_never_mount_host_cli_oauth_dirs_and_route_via_prox
         ] {
             wanted.push(sh(command));
         }
+        wanted.extend(hidden.iter().map(|command| sh(*command)));
         // These would have Git run a program for whoever looks at the workspace from outside.
         for name in [
             "core.fsmonitor",

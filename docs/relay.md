@@ -37,9 +37,9 @@ Your `sei daemon` makes an **outbound** connection to the relay, and your phone 
 
 ---
 
-## Using the Free Official Relay
+## Using a Relay
 
-Sei provides a free-forever, zero-account hosted relay at `wss://relay.sei.dev` with published fair-use rate limits.
+> The free public relay at `wss://relay.sei.dev`, which needs no account, is planned. It does not run yet, so for now [run your own](#self-hosting-sei-relay-100-open-source) and [name it](#pointing-sei-daemon-to-your-self-hosted-relay) before you use `--relay`.
 
 ### Enable via the Desktop App (planned)
 
@@ -66,13 +66,14 @@ Pairing works across different networks, for example between your Mac at home an
 
 ## Self-Hosting `sei-relay` (100% Open Source)
 
-`sei-relay` is **100% open source** and runs the exact same code as the official hosted relay. You can self-host your own private relay for complete network control or corporate compliance.
+`sei-relay` is **100% open source** and is the same code that the public relay will run. You can self-host your own private relay for complete network control or corporate compliance.
 
 ### Option 1: Standalone Binary (~3 MB)
 
-Download `sei-relay` from the official releases and start it on any Linux/macOS server or edge VM:
+There is no released version yet, so build it with [Rust](https://rustup.rs). Then start it on any Linux or macOS server:
 
 ```bash
+cargo install --locked --git https://github.com/seidotdev/sei sei-relay
 sei-relay --listen 0.0.0.0:8443
 ```
 
@@ -87,7 +88,7 @@ docker run -d --name sei-relay \
   ghcr.io/seidotdev/sei-relay:latest --listen 0.0.0.0:8443
 ```
 
-Verify a running relay with:
+There is no image yet. Verify a running relay with:
 
 ```bash
 curl http://127.0.0.1:8443/healthz

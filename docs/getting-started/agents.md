@@ -16,9 +16,7 @@ Codex and Claude Code run commands in their own sandboxes. On Linux, Claude Code
 
 ## Detecting or Installing Agents
 
-When you first open Sei, the onboarding flow scans your machine for installed coding CLIs and lets you install missing ones into their standard locations.
-
-You can manage agents anytime in **Settings › Agents** or from the terminal:
+Sei finds the coding CLIs on your machine by itself, and can install missing ones into their standard locations:
 
 ```bash
 sei provider list --check-updates
@@ -26,13 +24,13 @@ sei provider install codex
 sei provider update codex
 ```
 
-From **Settings › Agents**, you can:
+Settings screens for this come with the apps, which are planned. They will let you:
 
 - Choose your default agent per project or globally.
 - Pin or test multiple versions of a CLI side by side.
 - Check live authentication and usage quota status across accounts.
 - Pin an account to a project or Bot, so work and personal accounts run side by side.
-- See which models and reasoning levels each installed CLI version supports for each account. Sei checks this when a Worker starts or an account changes, so it never sends work to a model your CLI cannot run.
+- See which models and reasoning levels each installed CLI version supports for each account.
 
 Sei reads quota status only from real responses and from sources you authorize. It never reads other apps' saved sign-in tokens to poll private usage endpoints.
 

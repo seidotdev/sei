@@ -316,6 +316,46 @@ fn explicit_start_and_stop_apply_only_to_the_observed_launch() {
 }
 
 #[test]
+fn whoever_holds_the_service_leaves_after_it_and_does_not_end_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("space");
+    // Two windows of an application, say.
+    let mut held = [(); 2].map(|()| {
+        Command::new(SEI)
+            .arg("--home")
+            .arg(&home)
+            .args(["daemon", "start", "--hold"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while uds::is_dead(&home.join(uds::SOCKET)).unwrap_or(true) {
+        assert!(Instant::now() < deadline, "no service");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let launch = || {
+        let rt = runtime();
+        let connection = rt.block_on(local::connect(&home, false, None));
+        connection.unwrap().unwrap().generation().to_owned()
+    };
+    let first = launch();
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(held.iter_mut().all(|one| one.try_wait().unwrap().is_none()));
+    held[0].kill().unwrap();
+    held[0].wait().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(launch(), first, "one service for both, and it goes on");
+    assert!(
+        sei(Some(&home), &home, &["daemon", "stop"])
+            .status
+            .success()
+    );
+    wait_exit(&home);
+    assert!(held[1].wait().unwrap().success());
+}
+
+#[test]
 fn a_socket_that_leads_to_another_space_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (one, two) = (dir.path().join("one"), dir.path().join("two"));

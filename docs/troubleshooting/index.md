@@ -79,5 +79,5 @@ sei mcp trust <server> --seen <code>  # Approve what you just read
 ## Tracing Costs, Stalls & Offline Replay
 
 - **Inspect execution traces & spend**: `sei trace <task>` shows where the time and tokens of its newest run went. `sei usage --by goal` or `--by purpose` sums up all of it, reviews and other calls beside the turns included.
-- **Export to your own stack**: Enable opt-in local or private OpenTelemetry (`OTLP`) and Prometheus `/metrics` export in **Settings › Observability** — works even with `sei daemon start --offline` when targeting loopback or a declared private collector.
+- **Export to your own stack**: Enable opt-in local or private OpenTelemetry (`OTLP`) and Prometheus `/metrics` export in [`config.toml`](../cli/commands.md#where-time-and-tokens-went) — works even with `sei daemon start --offline` when targeting loopback or a declared private collector.
 - **Reproduce a failure without spending credits**: Run `sei debug replay <session-id>` to step through recorded events offline.

@@ -506,7 +506,8 @@ pub async fn connect(
     {
         let _ = (home, keep_alive, start);
         Err(LinkError::Unreachable(
-            "a Space does not run on Windows itself; pair with one on another machine".into(),
+            "a Space does not run on Windows itself; pair with one in WSL or on another machine"
+                .into(),
         ))
     }
 }

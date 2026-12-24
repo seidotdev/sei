@@ -148,9 +148,8 @@ mod system {
 #[cfg(target_os = "linux")]
 mod system {
     use super::*;
+    use crate::filter::{self, ALLOW, ANY, END, EQUAL, LOAD, OPEN, REFUSE, UNKNOWN};
 
-    /// Opens the filter for the one that needs it, so nothing else that is started gets it too.
-    const OPEN: &str = "exec 3<\"$1\"; shift; exec \"$@\"";
     /// Threads, counted for this one alone. The shells have different names for it.
     const THREADS: &str = "{ ulimit -u 64 || ulimit -p 64; } 2>/dev/null; exec \"$@\"";
 
@@ -222,10 +221,6 @@ mod system {
     /// What the kernel refuses to it: another process, a socket of any kind, and the ways around
     /// either. A thread is still a call to `clone`, with a flag that says so.
     fn filter_of(system: &str) -> io::Result<Vec<u8>> {
-        const REFUSE: u32 = 0x0005_0000 | 1;
-        const UNKNOWN: u32 = 0x0005_0000 | 38;
-        const ALLOW: u32 = 0x7fff_0000;
-        const KILL: u32 = 0x8000_0000;
         const THREAD: u32 = 0x0001_0000;
         // fork, vfork, socket, ptrace, unshare, setns, mount, keyctl, add_key, request_key, bpf,
         // io_uring_setup, userfaultfd, perf_event_open, process_vm_readv, process_vm_writev.
@@ -249,28 +244,14 @@ mod system {
                 return Err(io::Error::new(io::ErrorKind::Unsupported, why));
             }
         };
-        let (load, equal, least, any, end) = (0x20_u16, 0x15, 0x35, 0x45, 0x06);
-        let mut code = vec![(load, 0, 0, 4), (equal, 1, 0, kind), (end, 0, 0, KILL)];
-        // The other numbers of a 64-bit Intel system would lead around these.
-        code.extend([
-            (load, 0, 0, 0),
-            (least, 0, 1, 0x4000_0000),
-            (end, 0, 0, REFUSE),
-        ]);
+        let mut code = filter::begin(kind);
         for number in refused {
-            code.extend([(equal, 0, 1, *number), (end, 0, 0, REFUSE)]);
+            code.extend([(EQUAL, 0, 1, *number), (END, 0, 0, REFUSE)]);
         }
         // Its flags are out of reach here, so a program is told to use the older one.
-        code.extend([(equal, 0, 1, 435), (end, 0, 0, UNKNOWN)]);
-        code.extend([(equal, 0, 3, clone), (load, 0, 0, 16), (any, 1, 0, THREAD)]);
-        code.extend([(end, 0, 0, REFUSE), (end, 0, 0, ALLOW)]);
-        Ok(code
-            .into_iter()
-            .flat_map(|(code, yes, no, value): (u16, u8, u8, u32)| {
-                let [a, b] = code.to_ne_bytes();
-                let [c, d, e, f] = value.to_ne_bytes();
-                [a, b, yes, no, c, d, e, f]
-            })
-            .collect())
+        code.extend([(EQUAL, 0, 1, 435), (END, 0, 0, UNKNOWN)]);
+        code.extend([(EQUAL, 0, 3, clone), (LOAD, 0, 0, 16), (ANY, 1, 0, THREAD)]);
+        code.extend([(END, 0, 0, REFUSE), (END, 0, 0, ALLOW)]);
+        Ok(filter::bytes(code))
     }
 }

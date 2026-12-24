@@ -102,7 +102,26 @@ while let Some((seen, _cursor)) = following.next().await? {
 
 `Client::new("~/.sei", None)`, with the full path, uses the Space on this machine. No pairing is needed there. It does not start Sei: use `sei daemon start`.
 
-The library works on macOS, iOS, Linux, Android and Windows. On Windows, a Space runs somewhere else: Sei itself does not run there yet.
+The library works on macOS, iOS, Linux, Android and Windows. On Windows, a Space runs in WSL 2 or on another machine, and your application pairs with it.
+
+### Windows
+
+To use the Space of this computer, your application starts it [in WSL 2](../getting-started/install.md#windows) and pairs with it once:
+
+```powershell
+wsl.exe --shell-type login -- sei daemon start --hold        # keep this running, one is enough for all windows
+wsl.exe --shell-type login -- sei device pair --json --allow workspace.read,workspace.write,gate.approve
+```
+
+`--shell-type login` finds what you installed in your home folder, such as `sei` and your coding CLIs.
+
+Take `link` from the answer of the second one and give it to `pair`. It works once, for 5 minutes. Then connect with `Client::new(dir, Some("name"))`, as to any other Space.
+
+- **Ask for the [rights](../cli/commands.md#rights-of-a-device) that you need.** Coming from the same computer gives a device none: Windows and Linux are kept apart here, and the connection is encrypted and authenticated as any other.
+- **Closing your application leaves Sei running.** Start `--hold` so that it outlives your windows. Every window, and every other application, uses the same Space.
+- **For a new version,** install it in Linux and run `wsl.exe --shell-type login -- sei daemon upgrade`. Only one of the two versions ever writes. `--hold` goes on.
+- **Never open the files of a Space from Windows,** such as through `\\wsl.localhost`. Windows does not see the locks on them.
+- **`127.0.0.1` leads nowhere?** Then WSL does not pass connections on, or another program has the port. A pairing never connects to the wrong program, because the Space has to prove its key.
 
 ### Pages of a service
 
