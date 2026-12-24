@@ -3,7 +3,8 @@
 //!
 //! From the crate `ag-ui` 1.0.0 (src/protocol.rs), https://github.com/KimSoungRyoul/ag-ui-rust,
 //! Copyright its authors, MIT License. It is private there. Here it takes any schema.
-use serde_json::{Map, Value};
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -177,13 +178,13 @@ fn normalize(
     }
 
     if let Some(object) = value.as_object_mut() {
-        let properties = known_properties(all, shape)?;
-        let required = required_fields(all, shape)?;
-        for (name, property) in &properties {
+        let properties = known_properties(all, shape);
+        let required = required_fields(all, shape);
+        for (&name, property) in &properties {
             if let Some(member) = object.get_mut(name) {
                 let member_path = format!("{path}/{}", name.replace('~', "~0").replace('/', "~1"));
                 if !normalize(all, member, property, &member_path, warnings)? {
-                    if required.contains(name) {
+                    if required.contains(&name) {
                         warnings.push(format!(
                             "dropped containing value at {} because {member_path} is required",
                             display_path(path)
@@ -192,7 +193,7 @@ fn normalize(
                     }
                     object.remove(name);
                 }
-            } else if required.contains(name) {
+            } else if required.contains(&name) {
                 return Err(format!(
                     "{} is missing required field {name}",
                     display_path(path)
@@ -203,7 +204,7 @@ fn normalize(
             || shape.get("additionalProperties") == Some(&Value::Bool(false));
         if closed {
             object.retain(|name, _| {
-                let known = properties.contains_key(name);
+                let known = properties.contains_key(name.as_str());
                 if !known {
                     warnings.push(format!(
                         "unrecognised property at {path}/{}",
@@ -283,38 +284,32 @@ fn resolve<'a>(all: &'a Value, shape: &Value) -> Option<&'a Value> {
     all.pointer(&format!("/$defs/{name}"))
 }
 
-fn known_properties(all: &Value, shape: &Value) -> Result<Map<String, Value>> {
-    let mut result = Map::new();
+fn known_properties<'a>(all: &'a Value, shape: &'a Value) -> BTreeMap<&'a str, &'a Value> {
+    let mut result = BTreeMap::new();
     if let Some(properties) = shape.get("properties").and_then(Value::as_object) {
-        result.extend(properties.clone());
+        result.extend(properties.iter().map(|(name, of)| (name.as_str(), of)));
     }
     if let Some(composed) = shape.get("allOf").and_then(Value::as_array) {
         for part in composed {
             let part = resolve(all, part).unwrap_or(part);
-            result.extend(known_properties(all, part)?);
+            result.extend(known_properties(all, part));
         }
     }
-    Ok(result)
+    result
 }
 
-fn required_fields(all: &Value, shape: &Value) -> Result<Vec<String>> {
+fn required_fields<'a>(all: &'a Value, shape: &'a Value) -> Vec<&'a str> {
     let mut required = shape
         .get("required")
         .and_then(Value::as_array)
-        .map(|array| {
-            array
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
+        .map(|array| array.iter().filter_map(Value::as_str).collect::<Vec<_>>())
         .unwrap_or_default();
     if let Some(composed) = shape.get("allOf").and_then(Value::as_array) {
         for part in composed {
-            required.extend(required_fields(all, resolve(all, part).unwrap_or(part))?);
+            required.extend(required_fields(all, resolve(all, part).unwrap_or(part)));
         }
     }
-    Ok(required)
+    required
 }
 
 fn type_matches(value: &Value, expected: &str) -> bool {

@@ -312,6 +312,9 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
         let board = does(&full, "query", "work_item.board", json!({})).await;
         assert!(board.is_ok(), "{board:?}");
         let mut watched = watch(&second).await;
+        // Nothing else speaks what they speak, so it is not simply stopped.
+        let (code, _, said) = remote::run(home, &["daemon", "protocols", "stop", "ag-ui@1.0"]);
+        assert!(code == 1 && said.contains("withdraw"), "{said}");
         // It goes, and takes along whom it let in.
         assert_eq!(remote::run(home, &["device", "revoke", &id(2)]).0, 0);
         while let Some(Ok(_)) = piece(&mut watched).await {}

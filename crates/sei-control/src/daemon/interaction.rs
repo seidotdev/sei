@@ -1,10 +1,9 @@
-//! The AG-UI entrance, `POST /ag-ui`: plain HTTP and Server-Sent Events on the same connections
-//! as Sei's own frames. It asks the daemon like any other client of the same caller, so there is
-//! one place that decides what the caller may do.
-use super::*;
-use crate::agui::{self, Kind, Talk};
-use ag_ui::{
-    Event, InputContent, InputContentSource, RunAgentInput, RunOutcome, SseFormatter, UserContent,
+//! The entrance for the protocols of clients, such as `POST /ag-ui`: plain HTTP and Server-Sent
+//! Events on the same connections as Sei's own frames. It asks the daemon like any other client of
+//! the same caller, so there is one place that decides what the caller may do.
+use super::{protocols::Using, *};
+use crate::interaction::{
+    Asked as What, End, Kind, Operation, Part, Request as Input, Say, Teller,
 };
 use bytes::Bytes;
 use data_encoding::HEXLOWER;
@@ -22,13 +21,21 @@ use sei_link::{
 use sei_store::{DeviceStore as _, QueueStore as _};
 use sei_types::{envelope::Position, id::QueueItemId, schema::QueueItemStatus};
 use sha2::{Digest, Sha256};
-use std::{convert::Infallible, pin::Pin};
+use std::{
+    convert::Infallible,
+    pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::mpsc;
 
-type Body = UnsyncBoxBody<Bytes, Infallible>;
+type Body = UnsyncBoxBody<Bytes, io::Error>;
 
 /// What one request may hold, like a frame.
 const MOST: usize = frame::MAX_FRAME as usize;
+/// What one piece of an answer may hold once it is written.
+const PIECE: usize = 4 * MOST;
+/// How long reading one request may take.
+const READING: Duration = Duration::from_secs(5);
 /// How long nothing is said before the client is told that the run is still there.
 const QUIET: Duration = Duration::from_secs(15);
 /// A refusal that comes within this time is an HTTP status. A later one ends the run.
@@ -67,7 +74,11 @@ pub(super) async fn serve(
 }
 
 fn json_body(status: StatusCode, body: &Value) -> Response<Body> {
-    let mut answer = Response::new(Full::from(body.to_string()).boxed_unsync());
+    let mut answer = Response::new(
+        Full::from(body.to_string())
+            .map_err(|never| match never {})
+            .boxed_unsync(),
+    );
     *answer.status_mut() = status;
     let kind = header::HeaderValue::from_static("application/json");
     answer.headers_mut().insert(header::CONTENT_TYPE, kind);
@@ -118,16 +129,21 @@ async fn answer(
                 (Some(chain), Some((permission, _))) => somewhere(chain, permission),
                 _ => false,
             };
-            return json_body(StatusCode::OK, &agui::capabilities(may));
+            let spoken = shared.protocols.spoken();
+            let can = crate::interaction::capabilities(&spoken, may);
+            return json_body(StatusCode::OK, &can);
         }
-        "/ag-ui" if post => {}
-        "/ag-ui" | "/ag-ui/capabilities" => {
-            return told(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "use POST /ag-ui, or GET for capabilities",
-            );
+        "/ag-ui/capabilities" => {
+            return told(StatusCode::METHOD_NOT_ALLOWED, "use GET for capabilities");
         }
-        _ => return told(StatusCode::NOT_FOUND, "there is only /ag-ui here"),
+        _ => {}
+    }
+    let protocol = request.uri().path()[1..].to_owned();
+    if !shared.protocols.known(&protocol) {
+        return told(StatusCode::NOT_FOUND, "there is only /ag-ui here");
+    }
+    if !post {
+        return told(StatusCode::METHOD_NOT_ALLOWED, "use POST for a run");
     }
     let header = |name| request.headers().get(name).and_then(|v| v.to_str().ok());
     let kind = header(header::CONTENT_TYPE).unwrap_or_default();
@@ -154,91 +170,171 @@ async fn answer(
             "a request holds 4 MiB at most",
         );
     };
-    let mut warnings = Vec::new();
     let run = async {
-        let input = agui::read(&body.to_bytes(), &mut warnings)?;
-        match agui::operation(&input, &mut warnings)? {
-            Some(asked) => operate(shared, caller, input, asked, &mut warnings).await,
-            None => converse(shared, caller, input, &mut warnings).await,
+        let (held, input, teller) = read(shared, &protocol, body.to_bytes()).await?;
+        let warnings = input.warnings;
+        match input.asked {
+            What::Do(asked) => {
+                operate(
+                    shared,
+                    caller,
+                    asked,
+                    Begun {
+                        held,
+                        teller,
+                        warnings,
+                    },
+                )
+                .await
+            }
+            What::Say(said) => {
+                converse(
+                    shared,
+                    caller,
+                    &input.thread,
+                    said,
+                    Begun {
+                        held,
+                        teller,
+                        warnings,
+                    },
+                )
+                .await
+            }
         }
     };
     run.await.unwrap_or_else(|e| refused(&e))
 }
 
-/// Where the events of one answer go.
-struct Out {
-    to: mpsc::Sender<Bytes>,
-    thread: String,
-    run: String,
+/// All that a version of a protocol may be asked for is in what it is given, so it holds up
+/// nothing but this request when it fails or takes long.
+async fn read(
+    shared: &Shared,
+    protocol: &str,
+    body: Bytes,
+) -> Result<(Using, Input, Box<dyn Teller>), SeiError> {
+    #[derive(serde::Deserialize)]
+    struct Peek {
+        #[serde(rename = "protocolVersion")]
+        version: Option<String>,
+    }
+    let asked = serde_json::from_slice::<Peek>(&body);
+    let asked = asked.ok().and_then(|peek| peek.version);
+    let held = shared.protocols.pick(protocol, asked.as_deref())?;
+    let reading = tokio::task::spawn_blocking(move || {
+        // What it is still busy with counts as use, also when nobody waits for it any more.
+        let read = held.what.read(&body);
+        (held, read)
+    });
+    let (held, read) = tokio::time::timeout(READING, reading)
+        .await
+        .map_err(|_| {
+            error(
+                ErrorCode::InvalidParams,
+                "this request took too long to read",
+            )
+        })?
+        .map_err(|_| error(ErrorCode::Internal, "this request could not be read"))?;
+    let (input, teller) = read?;
+    Ok((held, input, teller))
 }
 
-impl Out {
-    /// Start an answer. What runs from now on ends with an event, not with a status.
-    fn open(input: &RunAgentInput, warnings: &mut Vec<String>) -> (Self, Response<Body>) {
+/// A request that was read, before anything is said to it.
+struct Begun {
+    held: Using,
+    teller: Box<dyn Teller>,
+    warnings: Vec<String>,
+}
+
+/// Where an answer goes.
+struct Out {
+    to: mpsc::Sender<Bytes>,
+    held: Using,
+    teller: Box<dyn Teller>,
+    /// Only something to watch, that can be watched again.
+    watched: bool,
+    ended: Arc<AtomicBool>,
+}
+
+impl Begun {
+    /// Start an answer. What goes wrong from now on ends with an event, not with a status.
+    fn open(self, watched: bool) -> (Out, Response<Body>) {
+        let Self {
+            held,
+            mut teller,
+            warnings,
+        } = self;
         let (to, from) = mpsc::channel::<Bytes>(64);
-        let (thread, run) = (input.thread_id.as_str(), input.run_id.as_str());
-        let mut started = ag_ui::RunStartedEvent {
-            thread_id: thread.into(),
-            run_id: run.into(),
-            ..Default::default()
-        };
-        started.protocol_version = Some(ag_ui::PROTOCOL_VERSION.into());
-        let mut first = frame_of(&Event::RunStarted(started));
-        if !warnings.is_empty() {
-            let told = Event::custom("dev.sei.warnings", json!(std::mem::take(warnings)));
-            first.push_str(&frame_of(&told));
-        }
+        let first = teller.start(warnings);
         to.try_send(first.into()).expect("the first of 64");
-        let body = futures_util::stream::unfold(from, |mut from| async {
-            let next = from.recv().await?;
-            Some((Ok::<_, Infallible>(Frame::data(next)), from))
+        let ended = Arc::new(AtomicBool::new(false));
+        let whole = ended.clone();
+        let body = futures_util::stream::unfold(Some(from), move |from| {
+            let whole = whole.clone();
+            async move {
+                let mut from = from?;
+                match from.recv().await {
+                    Some(next) => Some((Ok(Frame::data(next)), Some(from))),
+                    None if whole.load(Ordering::Acquire) => None,
+                    // It must not look like one that came to its end.
+                    None => Some((Err(io::Error::other("it was cut off")), None)),
+                }
+            }
         });
         let mut answer = Response::new(StreamBody::new(body).boxed_unsync());
         let headers = answer.headers_mut();
         for (name, value) in [
-            (header::CONTENT_TYPE, ag_ui::SSE_MEDIA_TYPE),
+            (header::CONTENT_TYPE, "text/event-stream"),
             (header::CACHE_CONTROL, "no-store"),
         ] {
             headers.insert(name, header::HeaderValue::from_static(value));
         }
-        let (thread, run) = (thread.to_owned(), run.to_owned());
-        (Self { to, thread, run }, answer)
-    }
-
-    /// Whether the client is still there.
-    async fn tell(&self, events: impl IntoIterator<Item = Event>) -> bool {
-        let text: String = events.into_iter().map(|event| frame_of(&event)).collect();
-        text.is_empty() || self.to.send(text.into()).await.is_ok()
-    }
-
-    async fn still_there(&self) -> bool {
-        self.to
-            .send(Bytes::from_static(b": still there\n\n"))
-            .await
-            .is_ok()
-    }
-
-    async fn failed(&self, e: &SeiError) {
-        let mut event = ag_ui::RunErrorEvent::default();
-        event.message.clone_from(&e.message);
-        event.code = json!(e.code).as_str().map(str::to_owned);
-        self.tell([Event::RunError(event)]).await;
-    }
-
-    async fn finished(&self, outcome: RunOutcome, result: Option<Value>) {
-        let event = ag_ui::RunFinishedEvent {
-            thread_id: self.thread.as_str().into(),
-            run_id: self.run.as_str().into(),
-            result,
-            outcome: Some(outcome),
-            ..Default::default()
+        let out = Out {
+            to,
+            held,
+            teller,
+            watched,
+            ended,
         };
-        self.tell([Event::RunFinished(event)]).await;
+        (out, answer)
     }
 }
 
-fn frame_of(event: &Event) -> String {
-    (SseFormatter::new().encode_to_string(event)).expect("an event is always JSON")
+impl Out {
+    /// Whether the client is still there and may be told more.
+    async fn tell(&mut self, text: String) -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        if text.len() > PIECE {
+            let e = error(
+                ErrorCode::Internal,
+                "a part of this answer is too large to be told here; `sei diary` has all of it",
+            );
+            self.finish(End::Failed(&e)).await;
+            return false;
+        }
+        self.send(text).await
+    }
+
+    async fn send(&self, text: String) -> bool {
+        tokio::select! {
+            biased;
+            () = self.held.cut(self.watched) => false,
+            sent = self.to.send(text.into()) => sent.is_ok(),
+        }
+    }
+
+    async fn finish(&mut self, end: End<'_>) {
+        let text = self.teller.end(end);
+        if self.send(text).await {
+            self.ended.store(true, Ordering::Release);
+        }
+    }
+
+    async fn still_there(&self) -> bool {
+        self.send(": still there\n\n".into()).await
+    }
 }
 
 /// Ask the daemon for one thing, as this caller.
@@ -338,6 +434,7 @@ async fn patiently<T>(out: &Out, what: impl Future<Output = T>) -> Option<T> {
             biased;
             done = &mut what => return Some(done),
             () = out.to.closed() => return None,
+            () = out.held.cut(out.watched) => return None,
             () = tokio::time::sleep(QUIET) => {
                 if !out.still_there().await {
                     return None;
@@ -351,9 +448,8 @@ async fn patiently<T>(out: &Out, what: impl Future<Output = T>) -> Option<T> {
 async fn operate(
     shared: &Arc<Shared>,
     caller: Caller,
-    input: RunAgentInput,
-    asked: agui::Operation,
-    warnings: &mut Vec<String>,
+    asked: Operation,
+    begun: Begun,
 ) -> Result<Response<Body>, SeiError> {
     let params = Value::Object(asked.arguments);
     let method = asked.operation;
@@ -367,7 +463,7 @@ async fn operate(
             Ok((Piece::End(Err(e)), _)) => return Err(e),
             soon => soon.ok(),
         };
-        let (out, response) = Out::open(&input, warnings);
+        let (mut out, response) = begun.open(asked.kind == Kind::Observe);
         tokio::spawn(async move {
             let first = match soon {
                 Some(first) => Some(first),
@@ -379,19 +475,13 @@ async fn operate(
             loop {
                 match piece {
                     Piece::Told(told) => {
-                        let mut value = json!({ "data": told.data });
-                        if let Some(cursor) = told.cursor {
-                            value["cursor"] = json!(cursor);
-                        }
-                        let event = Event::custom(format!("dev.sei.{}", told.topic), value);
-                        if !out.tell([event]).await {
+                        let text = (out.teller).notice(&told.topic, told.cursor, told.data);
+                        if !out.tell(text).await {
                             return;
                         }
                     }
-                    Piece::End(Ok(result)) => {
-                        return out.finished(RunOutcome::Success, Some(result)).await;
-                    }
-                    Piece::End(Err(e)) => return out.failed(&e).await,
+                    Piece::End(Ok(result)) => return out.finish(End::Done(Some(result))).await,
+                    Piece::End(Err(e)) => return out.finish(End::Failed(&e)).await,
                 }
                 piece = match patiently(&out, answers.next()).await {
                     Some(piece) => piece,
@@ -410,7 +500,7 @@ async fn operate(
         Ok(done) => Some(done.map_err(internal)??),
         Err(_) => None,
     };
-    let (out, response) = Out::open(&input, warnings);
+    let (mut out, response) = begun.open(false);
     tokio::spawn(async move {
         let done = match done {
             Some(done) => Ok(done),
@@ -420,8 +510,8 @@ async fn operate(
             },
         };
         match done {
-            Ok(result) => out.finished(RunOutcome::Success, Some(result)).await,
-            Err(e) => out.failed(&e).await,
+            Ok(result) => out.finish(End::Done(Some(result))).await,
+            Err(e) => out.finish(End::Failed(&e)).await,
         }
     });
     Ok(response)
@@ -448,18 +538,11 @@ fn with(thread: &str) -> &str {
 async fn converse(
     shared: &Arc<Shared>,
     caller: Caller,
-    input: RunAgentInput,
-    warnings: &mut Vec<String>,
+    thread: &str,
+    said: Say,
+    mut begun: Begun,
 ) -> Result<Response<Body>, SeiError> {
-    let invalid = |message| error(ErrorCode::InvalidParams, message);
-    let news = agui::news(&input);
-    if news.is_empty() {
-        return Err(invalid("the last message must be one of the user"));
-    }
-    if !input.tools.is_empty() {
-        warnings.push("the tools of the application are not used".into());
-    }
-    let target = with(input.thread_id.as_str());
+    let target = with(thread);
     let session = (listener(&shared.store, target).await).map_err(|e| match caller {
         Caller::Local(_) => e,
         // The same as for one it may not see.
@@ -471,22 +554,20 @@ async fn converse(
     view(shared, caller, "agent.send", &mut params).await?;
     let before = tip(&shared.store, session).await?;
     let mut sent = None;
-    let last = news.len() - 1;
-    for (n, said) in news.into_iter().enumerate() {
-        let id = said.id.as_str();
-        let (mut text, attach) = parts(shared, caller, &said.content, warnings).await?;
-        if n == last && !input.context.is_empty() {
+    let last = said.news.len() - 1;
+    for (n, one) in said.news.into_iter().enumerate() {
+        let (mut text, attach) = parts(shared, caller, one.parts, &mut begun.warnings).await?;
+        if n == last && !said.context.is_empty() {
             text.push_str("\n\nFrom the application the user writes in:");
-            for context in &input.context {
-                text.push_str(&format!("\n- {}: {}", context.description, context.value));
+            for (what, value) in &said.context {
+                text.push_str(&format!("\n- {what}: {value}"));
             }
         }
         let mut params = params.clone();
         params["content"] = json!(text);
         params["attach"] = json!(attach);
         // The same message again is the same input, over however many runs a client sends it.
-        let thread = input.thread_id.as_str();
-        let key = Sha256::digest(json!(["ag-ui", thread, id]).to_string());
+        let key = Sha256::digest(json!(["ag-ui", thread, one.id]).to_string());
         let key = Some(HEXLOWER.encode(&key));
         match ask(shared, caller, "agent.send", params, key).await {
             Ok(entry) => sent = Some(entry),
@@ -501,10 +582,9 @@ async fn converse(
     // One that was in already may have its answer in what came before.
     let known = shared.store.queue_item(item).await?.input_event_id;
     let before = before.filter(|_| known.is_none());
-    let (out, response) = Out::open(&input, warnings);
+    let (out, response) = begun.open(false);
     let follow = Follow::new(&session.to_string(), before);
-    let talk = Talk::new(follow, input.messages);
-    tokio::spawn(tell(shared.clone(), caller, session, item, talk, out));
+    tokio::spawn(tell(shared.clone(), caller, session, item, follow, out));
     Ok(response)
 }
 
@@ -513,27 +593,21 @@ async fn converse(
 async fn parts(
     shared: &Arc<Shared>,
     caller: Caller,
-    content: &UserContent,
+    parts: Vec<Part>,
     warnings: &mut Vec<String>,
 ) -> Result<(String, Vec<Value>), SeiError> {
-    let parts = match content {
-        UserContent::Text(text) => return Ok((text.clone(), Vec::new())),
-        UserContent::Parts(parts) => parts,
-    };
     let (mut text, mut attach) = (Vec::new(), Vec::new());
-    for (n, part) in parts.iter().enumerate() {
-        let media = match part {
-            InputContent::Text(part) => {
-                text.push(part.text.as_str());
+    for (n, part) in parts.into_iter().enumerate() {
+        let (mime_type, value) = match part {
+            Part::Text(said) => {
+                text.push(said);
                 continue;
             }
-            InputContent::Image(media) | InputContent::Document(media) => Some(media),
-            _ => None,
-        };
-        let source = media.map(|media| &media.source);
-        let Some(InputContentSource::Data { value, mime_type }) = source else {
-            warnings.push(format!("part {n} of a message was left out: only text, images and documents that are in the message are taken"));
-            continue;
+            Part::File { kind, data } => (kind, data),
+            Part::Other => {
+                warnings.push(format!("part {n} of a message was left out: only text, images and documents that are in the message are taken"));
+                continue;
+            }
         };
         let kind = mime_type.rsplit('/').next().unwrap_or_default();
         let params =
@@ -585,8 +659,8 @@ async fn tell(
     caller: Caller,
     session: AgentId,
     item: QueueItemId,
-    mut talk: Talk,
-    out: Out,
+    mut talk: Follow,
+    mut out: Out,
 ) {
     let mut changed = shared.queues.subscribe();
     let mut leaving = shared.leaving.subscribe();
@@ -596,8 +670,8 @@ async fn tell(
             let entry = shared.store.queue_item(item).await?;
             let waits = queue::waits(&shared, session, &entry).await?;
             if let Some(input) = entry.input_event_id {
-                talk.from = Some(input.to_string());
-                if !follow(&shared, caller, &mut talk, &out).await? {
+                out.teller.answers(&input.to_string());
+                if !follow(&shared, caller, &mut talk, &mut out).await? {
                     return Ok(None);
                 }
             }
@@ -617,21 +691,17 @@ async fn tell(
         }
     };
     let end: Result<_, SeiError> = end.await;
-    if !out.tell(talk.end()).await {
-        return;
-    }
     let entry = match end {
         Ok(Some(entry)) => entry,
         Ok(None) => return,
-        Err(e) => return out.failed(&e).await,
+        Err(e) => return out.finish(End::Failed(&e)).await,
     };
     use sei_types::event::Outcome;
-    let result =
-        json!({ "sessionId": session, "queueItemId": item, "cursor": talk.follow.cursor() });
+    let result = json!({ "sessionId": session, "queueItemId": item, "cursor": talk.cursor() });
     match (entry.outcome, entry.status) {
-        (Some(Outcome::Succeeded), _) => out.finished(RunOutcome::Success, Some(result)).await,
+        (Some(Outcome::Succeeded), _) => out.finish(End::Done(Some(result))).await,
         (Some(Outcome::Cancelled | Outcome::Interrupted), _)
-        | (None, QueueItemStatus::Recalled) => out.finished(RunOutcome::Cancelled, None).await,
+        | (None, QueueItemStatus::Recalled) => out.finish(End::Cancelled).await,
         (outcome, status) => {
             let paused = outcome.is_none() && status == QueueItemStatus::Paused;
             let why = entry.reason.unwrap_or_else(|| match paused {
@@ -642,7 +712,7 @@ async fn tell(
                 true => ErrorCode::QueuePaused,
                 false => ErrorCode::Conflict,
             };
-            out.failed(&error(code, &why)).await
+            out.finish(End::Failed(&error(code, &why))).await
         }
     }
 }
@@ -651,29 +721,27 @@ async fn tell(
 async fn follow(
     shared: &Arc<Shared>,
     caller: Caller,
-    talk: &mut Talk,
-    out: &Out,
+    talk: &mut Follow,
+    out: &mut Out,
 ) -> Result<bool, SeiError> {
     loop {
-        let params = talk.follow.params();
+        let params = talk.params();
         let mut answers = Asked::new(shared, caller, Follow::METHOD, params, None).await?;
         let end = loop {
             match patiently(out, answers.next()).await {
                 None => return Ok(false),
                 Some(Piece::End(end)) => break end,
                 Some(Piece::Told(told)) => {
-                    let events = talk.take(told);
-                    if !out.tell(events).await {
+                    let seen = talk.told(told);
+                    let text = seen.map(|seen| out.teller.seen(seen));
+                    if !out.tell(text.unwrap_or_default()).await {
                         return Ok(false);
                     }
                 }
             }
         };
-        match talk
-            .follow
-            .ended(end.map_err(sei_link::follow::Error::Refused))
-        {
-            Next::Again(Some(_)) => talk.again(),
+        match talk.ended(end.map_err(sei_link::follow::Error::Refused)) {
+            Next::Again(Some(_)) => out.teller.again(),
             Next::Again(None) if shared.life.lock().unwrap().phase == Phase::Stopping => {
                 return Err(shutting_down());
             }

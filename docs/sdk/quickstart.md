@@ -132,6 +132,8 @@ curl --unix-socket ~/.sei/daemon.sock http://sei/ag-ui -H 'Content-Type: applica
 
 - **`threadId` says who you talk with:** a Bot by its name, such as `@sei`, or the ID of a Bot or a Session. Any other text is a conversation with `@sei`.
 - **Send the history as your client does.** Sei takes the new messages of the user from the end of it. It knows a message by its `id` within the thread, so the same message is never asked twice. If you lost the answer, send the request again and you get that answer. Use a new `id` for other words.
+- **Name the version you speak** in `protocolVersion`. `interactions` in `/ag-ui/capabilities` lists those that this Space speaks now. You get that version, or another one with the same first number. Without a version you get the default one.
+- **Limits:** a request holds 4 MiB at most, nested up to 120 levels deep.
 - **When your client disconnects,** only the watching ends. The Bot works on.
 - **Texts, images and documents** can be parts of a message if their data is in it. A part that is only an address is left out, and so are the tools of your application. The event `dev.sei.warnings` names what was left out.
 

@@ -1,99 +1,39 @@
-//! AG-UI, the protocol that any client may speak with a Space: what a request asks for, and how a
+//! AG-UI, a protocol that any client may speak with a Space: what a request asks for, and how a
 //! turn is told in its events. Nothing here opens a connection or decides what a caller may do.
 mod shape;
 
-use ag_ui::{AssistantMessage, Event, Message, RunAgentInput, ToolCall, ToolMessage};
-use sei_link::{
-    follow::{Follow, Seen},
-    rpc::Told,
+use crate::interaction::{
+    Asked, End, Interaction, Operation, Part, Request, Said, Say, Teller, invalid, speaks,
 };
-use sei_types::error::{ErrorCode, SeiError};
-use serde::Deserialize;
+use ag_ui::{
+    AssistantMessage, Event, InputContent, InputContentSource, Message, RunAgentInput,
+    SseFormatter, ToolCall, ToolMessage, UserContent,
+};
+use sei_link::follow::Seen;
+use sei_types::error::SeiError;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::LazyLock,
 };
 
-/// The version of what Sei adds to the protocol.
-pub(crate) const EXTENSION: &str = "1.0";
-
 static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("agui/schema-1.0.json")).expect("the published schema")
 });
 
-fn invalid(message: impl Into<String>) -> SeiError {
-    SeiError {
-        code: ErrorCode::InvalidParams,
-        message: message.into(),
-        retryable: false,
-        details: None,
-    }
-}
-
-/// `major.minor`, if it is a version at all.
-fn version(text: &str) -> Option<(u32, u32)> {
-    let (major, minor) = text.split_once('.')?;
-    Some((major.parse().ok()?, minor.parse().ok()?))
-}
-
-/// Whether a peer that speaks `theirs` is understood by one that speaks `ours`.
-fn speaks(
-    ours: &str,
-    theirs: &str,
-    what: &str,
-    warnings: &mut Vec<String>,
-) -> Result<(), SeiError> {
-    let known = version(ours).expect("a version");
-    match version(theirs) {
-        Some((major, _)) if major != known.0 => {
-            return Err(invalid(format!("this Space speaks {what} {ours}")));
-        }
-        Some(given) if given <= known => {}
-        _ => warnings.push(format!(
-            "this Space speaks {what} {ours}; the rest is left out"
-        )),
-    }
-    Ok(())
-}
-
 /// A request, read. What was left out of it is in `warnings`.
-pub(crate) fn read(body: &[u8], warnings: &mut Vec<String>) -> Result<RunAgentInput, SeiError> {
+fn read(ours: &str, body: &[u8], warnings: &mut Vec<String>) -> Result<RunAgentInput, SeiError> {
     let value = serde_json::from_slice(body).map_err(|e| invalid(format!("not JSON: {e}")))?;
     let value = shape::fit(&SCHEMA, "RunAgentInput", value, warnings).map_err(invalid)?;
     let input: RunAgentInput = serde_json::from_value(value).map_err(|e| invalid(e.to_string()))?;
     if let Some(theirs) = &input.protocol_version {
-        speaks(ag_ui::PROTOCOL_VERSION, theirs, "AG-UI", warnings)?;
+        speaks(ours, theirs, "AG-UI", warnings)?;
     }
     Ok(input)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Kind {
-    /// Reads something, and changes nothing.
-    Query,
-    /// Does something once, however often it is sent.
-    Command,
-    /// Tells what happens until the client goes, or answers in private. Nothing is changed.
-    Observe,
-}
-
-/// What a client that knows Sei asks for, with no model involved.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Operation {
-    version: String,
-    pub kind: Kind,
-    pub operation: String,
-    /// Stands for this command. The same one sent again gives the first answer.
-    pub operation_id: Option<String>,
-    #[serde(default)]
-    pub arguments: serde_json::Map<String, Value>,
-}
-
 /// The operation in a request, or nothing if it is part of a conversation.
-pub(crate) fn operation(
+fn operation(
     input: &RunAgentInput,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Operation>, SeiError> {
@@ -107,255 +47,153 @@ pub(crate) fn operation(
             false => Ok(None),
         };
     }
-    let asked: Operation = serde_json::from_value(given.clone())
-        .map_err(|e| invalid(format!("forwardedProps.sei: {e}")))?;
-    speaks(EXTENSION, &asked.version, "the Sei extension", warnings)?;
+    let asked = Operation::read(given.clone(), warnings)
+        .map_err(|e| invalid(format!("forwardedProps.sei: {}", e.message)))?;
     if !system || !input.messages.is_empty() {
         return Err(invalid(
             "an operation goes in a system thread, without messages",
         ));
     }
-    if kind_of(&asked.operation) != Some(asked.kind) {
-        return Err(invalid(format!("there is no such {}", name(asked.kind))));
-    }
-    if (asked.kind == Kind::Command) != asked.operation_id.as_ref().is_some_and(|id| !id.is_empty())
-    {
-        return Err(invalid(
-            "a command has an operationId, and nothing else has one",
-        ));
-    }
     Ok(Some(asked))
 }
 
-fn name(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Query => "query",
-        Kind::Command => "command",
-        Kind::Observe => "observation",
+/// What the user says anew, and what the application says of it.
+fn say(input: &RunAgentInput, warnings: &mut Vec<String>) -> Result<Say, SeiError> {
+    let news = news(input);
+    if news.is_empty() {
+        return Err(invalid("the last message must be one of the user"));
     }
-}
-
-fn kind_of(operation: &str) -> Option<Kind> {
-    let of = |all: &[&str]| all.contains(&operation);
-    if of(QUERIES) {
-        Some(Kind::Query)
-    } else if of(COMMANDS) {
-        Some(Kind::Command)
-    } else {
-        of(OBSERVATIONS).then_some(Kind::Observe)
+    if !input.tools.is_empty() {
+        warnings.push("the tools of the application are not used".into());
     }
-}
-
-const QUERIES: &[&str] = &[
-    "account.list",
-    "agent.get",
-    "agent.holder",
-    "agent.queue_list",
-    "attention.get",
-    "bot.list",
-    "bot.memory",
-    "channel.events",
-    "channel.list",
-    "channel.messages",
-    "checkpoint.diff",
-    "checkpoint.list",
-    "daemon.db_verify",
-    "daemon.status",
-    "debug.replay",
-    "device.list",
-    "diary.event_payload",
-    "diary.read",
-    "diary.search",
-    "estop.status",
-    "feed.guesses",
-    "feed.list",
-    "gate.list",
-    "outbound.list",
-    "plugin.calls",
-    "plugin.flows",
-    "plugin.hooks",
-    "plugin.kept",
-    "plugin.list",
-    "plugin.panel",
-    "plugin.panels",
-    "plugin.requests",
-    "project.inspect",
-    "project.list",
-    "provider.check_updates",
-    "provider.list",
-    "race.get",
-    "result.list",
-    "review.get",
-    "session.list",
-    "session.ping",
-    "session.recent",
-    "space.address",
-    "surface.list",
-    "tools.list",
-    "trace.inspect",
-    "usage.get",
-    "work_item.board",
-    "work_item.failures",
-    "work_item.goals",
-    "work_item.submitted",
-    "worker.list",
-    "workspace.inspect_hooks",
-    "workspace.sandbox",
-];
-
-const OBSERVATIONS: &[&str] = &["agent.ask", "feed.watch", "session.attach"];
-
-const COMMANDS: &[&str] = &[
-    "account.reopen",
-    "account.rotate",
-    "agent.export_native",
-    "agent.fork",
-    "agent.hand_back",
-    "agent.import_native",
-    "agent.purge",
-    "agent.queue_move",
-    "agent.queue_recall",
-    "agent.queue_resume",
-    "agent.rewind",
-    "agent.send",
-    "agent.steer",
-    "agent.switch_provider",
-    "agent.takeover",
-    "attachment.put",
-    "attention.set_mode",
-    "bot.change",
-    "bot.change_memory",
-    "bot.create",
-    "bot.tidy_memory",
-    "channel.cancel",
-    "channel.connect",
-    "channel.remove",
-    "channel.reply",
-    "checkpoint.create",
-    "checkpoint.rollback",
-    "corpus.export",
-    "daemon.db_backup",
-    "daemon.start",
-    "daemon.stop",
-    "device.pair_create",
-    "device.revoke",
-    "device.set_access",
-    "diary.erase_event",
-    "estop.release",
-    "estop.trigger",
-    "feed.respond",
-    "gate.resolve",
-    "outbound.settle",
-    "plugin.allow",
-    "plugin.bind",
-    "plugin.clear",
-    "plugin.decide",
-    "plugin.disallow",
-    "plugin.follow",
-    "plugin.hook",
-    "plugin.look",
-    "plugin.off",
-    "plugin.on",
-    "plugin.press",
-    "plugin.refuse",
-    "plugin.remove",
-    "plugin.restore",
-    "plugin.unbind",
-    "plugin.unhook",
-    "plugin.update",
-    "project.apply",
-    "project.approve_config",
-    "project.harness_env",
-    "project.outbound",
-    "project.register",
-    "project.remove",
-    "project.restore",
-    "project.results",
-    "provider.check",
-    "provider.install",
-    "provider.update",
-    "race.auto_pick",
-    "race.pick",
-    "race.start",
-    "race.unpick",
-    "result.judge",
-    "review.start",
-    "run.retry",
-    "session.exec",
-    "session.link",
-    "session.move",
-    "session.resume",
-    "session.stop",
-    "space.set_relay",
-    "surface.close",
-    "surface.open",
-    "surface.resize",
-    "tools.add",
-    "tools.approve",
-    "tools.look",
-    "tools.remove",
-    "work_item.allow",
-    "work_item.approve",
-    "work_item.cancel",
-    "work_item.complete",
-    "work_item.copy",
-    "work_item.create",
-    "work_item.deliver",
-    "work_item.edit",
-    "work_item.end",
-    "work_item.lead",
-    "work_item.look",
-    "work_item.note_failure",
-    "work_item.run_again",
-    "work_item.schedule",
-    "work_item.submit",
-    "work_item.update",
-    "worker.drain",
-    "worker.remove",
-    "workspace.approve_hooks",
-    "workspace.archive",
-    "workspace.create",
-    "workspace.settle",
-];
-
-#[cfg(test)]
-pub(crate) fn operations() -> impl Iterator<Item = &'static str> {
-    [QUERIES, OBSERVATIONS, COMMANDS]
-        .into_iter()
-        .flatten()
-        .copied()
-}
-
-/// What this Space can do for a caller that may use the operations for which `may` holds.
-pub(crate) fn capabilities(may: impl Fn(&str) -> bool) -> Value {
-    let list = |all: &[&'static str]| {
-        all.iter()
-            .copied()
-            .filter(|one| may(one))
-            .collect::<Vec<_>>()
+    let part = |part: &InputContent| match part {
+        InputContent::Text(part) => Part::Text(part.text.clone()),
+        InputContent::Image(media) | InputContent::Document(media) => match &media.source {
+            InputContentSource::Data { value, mime_type } => Part::File {
+                kind: mime_type.clone(),
+                data: value.clone(),
+            },
+            _ => Part::Other,
+        },
+        _ => Part::Other,
     };
-    json!({
-        "identity": { "name": "Sei", "type": "sei", "version": env!("CARGO_PKG_VERSION"),
-            "documentationUrl": "https://sei.dev" },
-        "transport": { "streaming": true, "websocket": false, "httpBinary": false,
-            "pushNotifications": false, "resumable": false },
-        "tools": { "supported": true, "clientProvided": false },
-        "state": { "snapshots": false, "deltas": false, "persistentState": true },
-        "reasoning": { "supported": true, "streaming": false },
-        "multimodal": { "input": { "image": true, "audio": false, "video": false } },
-        "custom": { "sei": { "versions": [EXTENSION], "query": list(QUERIES),
-            "command": list(COMMANDS), "observe": list(OBSERVATIONS) } },
+    let said = |said: &ag_ui::UserMessage| Said {
+        id: said.id.as_str().to_owned(),
+        parts: match &said.content {
+            UserContent::Text(text) => vec![Part::Text(text.clone())],
+            UserContent::Parts(parts) => parts.iter().map(part).collect(),
+        },
+    };
+    Ok(Say {
+        news: news.into_iter().map(said).collect(),
+        context: (input.context.iter())
+            .map(|context| (context.description.clone(), context.value.clone()))
+            .collect(),
     })
 }
 
-/// All that somebody is told who has not shown yet that they may be here.
-pub(crate) fn bootstrap() -> Value {
-    json!({ "custom": { "sei": { "protocolVersions": [ag_ui::PROTOCOL_VERSION],
-        "versions": [EXTENSION], "pairing": "sei device pair" } } })
+/// A version of the protocol, as this Space speaks it.
+pub(crate) struct AgUi(pub &'static str);
+
+impl Interaction for AgUi {
+    fn read(&self, body: &[u8]) -> Result<(Request, Box<dyn Teller>), SeiError> {
+        let mut warnings = Vec::new();
+        let input = read(self.0, body, &mut warnings)?;
+        let asked = match operation(&input, &mut warnings)? {
+            Some(asked) => Asked::Do(asked),
+            None => Asked::Say(say(&input, &mut warnings)?),
+        };
+        let thread = input.thread_id.as_str().to_owned();
+        let teller = Telling {
+            version: self.0,
+            run: input.run_id.as_str().to_owned(),
+            thread: thread.clone(),
+            talk: Talk::new(input.messages),
+        };
+        let request = Request {
+            thread,
+            asked,
+            warnings,
+        };
+        Ok((request, Box::new(teller)))
+    }
+}
+
+/// How one run is told.
+struct Telling {
+    version: &'static str,
+    thread: String,
+    run: String,
+    talk: Talk,
+}
+
+fn written(events: impl IntoIterator<Item = Event>) -> String {
+    let one = |event| (SseFormatter::new().encode_to_string(&event)).expect("an event is JSON");
+    events.into_iter().map(one).collect()
+}
+
+impl Teller for Telling {
+    fn start(&mut self, warnings: Vec<String>) -> String {
+        let mut started = ag_ui::RunStartedEvent {
+            thread_id: self.thread.as_str().into(),
+            run_id: self.run.as_str().into(),
+            ..Default::default()
+        };
+        started.protocol_version = Some(self.version.into());
+        let warned =
+            (!warnings.is_empty()).then(|| Event::custom("dev.sei.warnings", json!(warnings)));
+        written(std::iter::once(Event::RunStarted(started)).chain(warned))
+    }
+
+    fn notice(&mut self, topic: &str, cursor: Option<String>, data: Value) -> String {
+        let mut value = json!({ "data": data });
+        if let Some(cursor) = cursor {
+            value["cursor"] = json!(cursor);
+        }
+        written([Event::custom(format!("dev.sei.{topic}"), value)])
+    }
+
+    fn answers(&mut self, input: &str) {
+        self.talk.from = Some(input.to_owned());
+    }
+
+    fn seen(&mut self, seen: Seen) -> String {
+        written(self.talk.take(seen))
+    }
+
+    fn again(&mut self) {
+        self.talk.again();
+    }
+
+    fn end(&mut self, end: End) -> String {
+        let (outcome, result) = match end {
+            End::Done(result) => (ag_ui::RunOutcome::Success, result),
+            End::Cancelled => (ag_ui::RunOutcome::Cancelled, None),
+            End::Failed(e) => {
+                let mut event = ag_ui::RunErrorEvent::default();
+                event.message.clone_from(&e.message);
+                event.code = json!(e.code).as_str().map(str::to_owned);
+                return written(self.talk.end().into_iter().chain([Event::RunError(event)]));
+            }
+        };
+        let event = ag_ui::RunFinishedEvent {
+            thread_id: self.thread.as_str().into(),
+            run_id: self.run.as_str().into(),
+            result,
+            outcome: Some(outcome),
+            ..Default::default()
+        };
+        written(
+            self.talk
+                .end()
+                .into_iter()
+                .chain([Event::RunFinished(event)]),
+        )
+    }
 }
 
 /// The new messages of the user, the oldest first: those after all that was answered.
-pub(crate) fn news(input: &RunAgentInput) -> Vec<&ag_ui::UserMessage> {
+fn news(input: &RunAgentInput) -> Vec<&ag_ui::UserMessage> {
     let mut found: Vec<_> = (input.messages.iter().rev())
         .map_while(|message| match message {
             Message::User(said) => Some(Some(said)),
@@ -377,10 +215,9 @@ struct Open {
 }
 
 /// Tells one turn in standard events, from what a follower of its Session gets.
-pub(crate) struct Talk {
-    pub follow: Follow,
+struct Talk {
     /// The input that the turn answers. What comes of another one is not told.
-    pub from: Option<String>,
+    from: Option<String>,
     mine: bool,
     open: BTreeMap<String, Open>,
     told: HashSet<String>,
@@ -391,13 +228,12 @@ pub(crate) struct Talk {
 }
 
 impl Talk {
-    pub fn new(follow: Follow, known: Vec<Message>) -> Self {
+    fn new(known: Vec<Message>) -> Self {
         let known = known
             .into_iter()
             .filter(|message| !matches!(message, Message::Activity(_)))
             .collect();
         Self {
-            follow,
             from: None,
             mine: false,
             open: BTreeMap::new(),
@@ -407,25 +243,25 @@ impl Talk {
         }
     }
 
-    pub fn take(&mut self, told: Told) -> Vec<Event> {
-        match self.follow.told(told) {
-            Some(Seen::Event { event, block }) => self.event(&event, block),
-            Some(Seen::Text {
+    fn take(&mut self, seen: Seen) -> Vec<Event> {
+        match seen {
+            Seen::Event { event, block } => self.event(&event, block),
+            Seen::Text {
                 block,
                 text,
                 replace,
-            }) => self.text(block, text, replace),
+            } => self.text(block, text, replace),
             _ => Vec::new(),
         }
     }
 
     /// The history changed. It comes from the start again; what was told is not told twice.
-    pub fn again(&mut self) {
+    fn again(&mut self) {
         self.mine = false;
     }
 
     /// Nothing more comes, so nothing stays open.
-    pub fn end(&mut self) -> Vec<Event> {
+    fn end(&mut self) -> Vec<Event> {
         let open = std::mem::take(&mut self.open);
         open.into_keys()
             .map(|block| Event::text_message_end(self.id(&block)))
@@ -565,58 +401,28 @@ impl Talk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sei_link::{follow::Follow, rpc::Told};
 
-    /// What the daemon answers and this entrance does not offer.
-    const APART: &[&str] = &[
-        // Between two versions of the daemon.
-        "daemon.drain",
-        "daemon.yield",
-        // Each piece is confirmed on the connection that it comes on.
-        "diary.event_body",
-        "surface.attach",
-        // Lent by an editor for as long as its own connection stays.
-        "mcp_temporary.attach",
-        "mcp_temporary.detach",
-        "mcp_temporary.renew",
-        // It may write, and cannot be asked twice for one answer.
-        "plugin.call",
-        "session.hello",
-    ];
+    /// A teller with the follower that gives it what it tells.
+    struct Follower(Talk, Follow);
 
-    #[test]
-    fn every_method_is_offered_or_left_out_on_purpose() {
-        // How a method looks where it is answered: `"one.name" =>` or `"one.name" |`.
-        let source = include_str!("daemon.rs");
-        let mut found = 0;
-        for (at, _) in source.match_indices('"') {
-            let Some((name, rest)) = source[at + 1..].split_once('"') else {
-                continue;
-            };
-            let word = |part: &str| {
-                !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-            };
-            let method = name
-                .split_once('.')
-                .is_some_and(|(a, b)| word(a) && word(b));
-            let rest = rest.trim_start();
-            if method && (rest.starts_with("=>") || rest.starts_with('|')) {
-                found += 1;
-                assert_ne!(kind_of(name).is_some(), APART.contains(&name), "{name}");
-            }
-        }
-        assert!(found > 100, "{found}");
-        for all in [QUERIES, OBSERVATIONS, COMMANDS] {
-            assert!(all.is_sorted(), "{all:?}");
-            for name in all {
-                assert!(source.contains(&format!("\"{name}\"")), "{name}");
-            }
+    impl std::ops::Deref for Follower {
+        type Target = Talk;
+        fn deref(&self) -> &Talk {
+            &self.0
         }
     }
 
-    fn follower() -> Talk {
-        let mut talk = Talk::new(Follow::new("s", None), Vec::new());
+    impl std::ops::DerefMut for Follower {
+        fn deref_mut(&mut self) -> &mut Talk {
+            &mut self.0
+        }
+    }
+
+    fn follower() -> Follower {
+        let mut talk = Talk::new(Vec::new());
         talk.from = Some("evt_1".into());
-        talk
+        Follower(talk, Follow::new("s", None))
     }
 
     fn fact(id: &str, seq: u64, kind: &str, payload: Value) -> Told {
@@ -637,9 +443,12 @@ mod tests {
         }
     }
 
-    fn told(talk: &mut Talk, what: Vec<Told>) -> Vec<Value> {
+    fn told(talk: &mut Follower, what: Vec<Told>) -> Vec<Value> {
         (what.into_iter())
-            .flat_map(|one| talk.take(one))
+            .filter_map(|one| talk.1.told(one))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flat_map(|seen| talk.0.take(seen))
             .map(|event| json!(event))
             .collect()
     }
@@ -702,7 +511,7 @@ mod tests {
         assert!(talk.end().is_empty());
         // The history changed, and all of it comes again.
         talk.again();
-        talk.follow = Follow::new("s", None);
+        talk.1 = Follow::new("s", None);
         let again = vec![
             fact("evt_1", 3, "message.user", json!({ "text": "hello" })),
             fact(

@@ -354,3 +354,191 @@ fn what_is_not_a_run_is_refused_before_one_starts() {
     let told = text(&reply.body);
     assert!(reply.status == 409 || told.contains("RUN_ERROR"), "{told}");
 }
+
+/// A daemon that also has the protocols which are only there for tests.
+fn tested(home: &Path) -> Resident {
+    let out = command(home, "hang", &["daemon", "start"])
+        .env("FAKE_TURNS_LOG", home.join("turns.log"))
+        .env("SEI_TEST_PROTOCOLS", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    Resident(home.to_owned())
+}
+
+fn protocols(home: &Path, args: &[&str]) -> (Value, String) {
+    let out = sei(
+        home,
+        "hang",
+        &[&["daemon", "protocols", "--json"], args].concat(),
+    );
+    let now = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    (now, text(&out.stderr))
+}
+
+fn state(home: &Path, version: &str) -> String {
+    let (now, said) = protocols(home, &[]);
+    let all = now["protocols"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{said}"));
+    let one = all.iter().find(|one| {
+        format!(
+            "{}@{}",
+            one["protocol"].as_str().unwrap(),
+            one["version"].as_str().unwrap()
+        ) == version
+    });
+    let one = one.unwrap();
+    format!("{} {}", one["state"].as_str().unwrap(), one["default"])
+}
+
+/// What the client gets until the connection ends, and whether that was a proper end.
+fn rest(mut stream: UnixStream) -> (String, bool) {
+    let mut said = Vec::new();
+    let _ = stream.read_to_end(&mut said);
+    let said = text(&said);
+    let whole = said.ends_with("0\r\n\r\n");
+    (said, whole)
+}
+
+#[test]
+fn a_version_of_the_protocol_takes_over_and_is_taken_out_while_all_work_goes_on() {
+    let (dir, _repo, project) = space();
+    let home = dir.path();
+    let up = tested(home);
+    let place = bot(home, "reader", &project);
+    let versions = |version: Option<&str>| {
+        let mut input = json!({ "threadId": "system:x", "runId": "r", "messages": [],
+            "forwardedProps": { "sei": { "version": "1.0", "kind": "query", "operation": "bot.list" } } });
+        if let Some(version) = version {
+            input["protocolVersion"] = json!(version);
+        }
+        let reply = run(home, &input);
+        match reply.status {
+            200 => reply.events()[0]["protocolVersion"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            status => status.to_string(),
+        }
+    };
+    assert_eq!(state(home, "ag-ui@1.0"), "available true");
+    assert_eq!(state(home, "ag-ui@1.2"), "failed false");
+    assert_eq!(
+        [
+            versions(None),
+            versions(Some("1.1")),
+            versions(Some("1.0")),
+            versions(Some("2.0"))
+        ],
+        ["1.0", "1.1", "1.0", "400"]
+    );
+    // One that does not get ready changes nothing.
+    let (_, said) = protocols(home, &["use", "ag-ui@1.2"]);
+    assert!(said.contains("made to fail"), "{said}");
+    assert_eq!(versions(None), "1.0");
+
+    // What is being told stays as it is while another one takes over.
+    let watch = json!({ "threadId": "system:x", "runId": "r", "messages": [], "protocolVersion": "1.0",
+        "forwardedProps": { "sei": { "version": "1.0", "kind": "observe", "operation": "feed.watch" } } });
+    let turn = json!({ "threadId": "@reader", "runId": "r", "protocolVersion": "1.0",
+        "messages": [{ "id": "m1", "role": "user", "content": "fake:hang please" }] });
+    let running = asking(home, "POST", "/ag-ui", JSON, &turn.to_string());
+    wait_for("the turn to run", || place.join("turns.log.sent").exists());
+    protocols(home, &["use", "ag-ui@1.1"]);
+    assert_eq!(
+        (versions(None), state(home, "ag-ui@1.1")),
+        ("1.1".into(), "available true".into())
+    );
+    let watching = asking(home, "POST", "/ag-ui", JSON, &watch.to_string());
+    std::thread::sleep(Duration::from_secs(2));
+
+    // To stop the old one ends what is only watched, and waits for the turn.
+    let (now, said) = protocols(home, &["stop", "ag-ui@1.0"]);
+    assert_eq!(now["in_use"], 1, "{said}");
+    let (said, whole) = rest(watching);
+    assert!(said.contains("RUN_STARTED") && !whole, "{said}");
+    assert_eq!(
+        versions(Some("1.0")),
+        "1.1",
+        "nothing new goes to the old one"
+    );
+    // Taken out for good, the turn is not told any further. It goes on all the same.
+    protocols(home, &["withdraw", "ag-ui@1.0"]);
+    let (said, whole) = rest(running);
+    assert!(
+        said.contains("RUN_STARTED") && !said.contains("RUN_FINISHED") && !whole,
+        "{said}"
+    );
+    let queue = || {
+        let list = operate(
+            home,
+            "query",
+            "agent.queue_list",
+            "",
+            json!({ "target": "@reader" }),
+        );
+        list.events().pop().unwrap()["result"].to_string()
+    };
+    assert!(queue().contains("dispatched"), "{}", queue());
+
+    // Another protocol altogether does the same work, with nothing of it known elsewhere.
+    let plain = |body: Value| http(home, "POST", "/plain", JSON, &body.to_string());
+    let done = |id: &str| {
+        json!({ "to": "system", "do": { "version": "1.0", "kind": "command",
+        "operation": "bot.create", "operationId": id, "arguments": { "slug": "second",
+        "specialty": "Helps.", "harness": "codex" } } })
+    };
+    let made = plain(done("op-1")).events().pop().unwrap()["done"].clone();
+    assert!(made.is_object(), "{made}");
+    // The same command is the same one in any protocol, and another one under its name is refused.
+    let with = json!({ "slug": "second", "specialty": "Helps.", "harness": "codex" });
+    let again = operate(home, "command", "bot.create", "op-1", with);
+    assert_eq!(again.events().pop().unwrap()["result"], made);
+    let other = json!({ "slug": "third", "specialty": "Helps.", "harness": "codex" });
+    let other = operate(home, "command", "bot.create", "op-1", other);
+    assert_eq!(
+        (other.status, &other.json()["error"]["code"]),
+        (409, &json!("CONFLICT_IDEMPOTENCY"))
+    );
+    // What breaks in reading holds up nobody, and does nothing.
+    let broken = plain(json!({ "to": "@second", "id": "panics", "say": "x" }));
+    assert_eq!(broken.status, 500);
+    let slow = plain(json!({ "to": "@second", "id": "hangs", "say": "x" }));
+    assert_eq!(slow.status, 400);
+    assert_eq!(versions(None), "1.1");
+    let sent = operate(
+        home,
+        "query",
+        "agent.queue_list",
+        "",
+        json!({ "target": "@second" }),
+    );
+    assert!(
+        !sent.events().pop().unwrap()["result"]
+            .to_string()
+            .contains("que_")
+    );
+
+    // With the last one gone there is nothing to ask, but one can still see that.
+    protocols(home, &["withdraw", "plain@1.0"]);
+    protocols(home, &["withdraw", "ag-ui@1.1"]);
+    let sees = || http(home, "GET", "/ag-ui/capabilities", "", "").json()["custom"]["sei"].clone();
+    assert_eq!(
+        (&sees()["interactions"], &sees()["query"]),
+        (&json!([]), &json!([]))
+    );
+    assert_eq!(versions(None), "503");
+    assert_eq!(
+        http(home, "POST", "/ag-ui/capabilities", JSON, "{}").status,
+        405
+    );
+    // This machine still manages, stops and recovers everything, also after a restart.
+    assert!(sei(home, "hang", &["estop"]).status.success());
+    drop(up);
+    let _up = tested(home);
+    assert_eq!(versions(None), "503");
+    assert_eq!(state(home, "ag-ui@1.1"), "withdrawn false");
+    protocols(home, &["restore", "ag-ui@1.1"]);
+    assert_eq!(versions(None), "1.1");
+}

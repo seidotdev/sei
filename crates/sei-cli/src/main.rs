@@ -873,6 +873,13 @@ enum Daemon {
     },
     /// Report whether the service runs, and whether it can store what happens.
     Status,
+    /// Show or change the protocols that other applications can speak with this Space.
+    Protocols {
+        #[command(subcommand)]
+        action: Option<Protocols>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Copy the database, or check what is stored.
     Db {
         #[command(subcommand)]
@@ -892,6 +899,21 @@ enum Daemon {
         #[arg(long, value_name = "GENERATION")]
         replaces: Option<String>,
     },
+}
+
+/// A version is named like `ag-ui@1.0`.
+#[derive(Subcommand)]
+enum Protocols {
+    /// Use this version for applications that name none, from their next request on.
+    Use { protocol: String },
+    /// Give nothing new to this version, and end it once nothing uses it. Refused while a paired
+    /// device could not do without it.
+    Stop { protocol: String },
+    /// Take this version out at once, also from what uses it now. Work goes on, and this command
+    /// still reaches the Space.
+    Withdraw { protocol: String },
+    /// Have a version back that was stopped, withdrawn or failed.
+    Restore { protocol: String },
 }
 
 #[derive(Subcommand)]
@@ -1214,6 +1236,7 @@ fn main() -> ExitCode {
             Daemon::Upgrade { wait } => upgrade(&home, wait).await,
             Daemon::Status => status(&home).await.map_err(fail),
             Daemon::Db { action } => database(&home, action).await,
+            Daemon::Protocols { action, json } => protocols(&home, action, json).await,
         }
     });
     finish(result)
@@ -2420,6 +2443,62 @@ async fn status(home: &Path) -> Result<(), LinkError> {
     println!("Sei daemon running: {status}");
     for problem in status["storage"].as_array().into_iter().flatten() {
         println!("! {}", line(problem["text"].as_str().unwrap_or_default()));
+    }
+    Ok(())
+}
+
+async fn protocols(home: &Path, action: Option<Protocols>, json: bool) -> Result<(), (u8, String)> {
+    let (method, named) = match action {
+        None => ("protocol.list", None),
+        Some(Protocols::Use { protocol }) => ("protocol.use", Some(protocol)),
+        Some(Protocols::Stop { protocol }) => ("protocol.stop", Some(protocol)),
+        Some(Protocols::Withdraw { protocol }) => ("protocol.withdraw", Some(protocol)),
+        Some(Protocols::Restore { protocol }) => ("protocol.restore", Some(protocol)),
+    };
+    let (protocol, version) = match &named {
+        Some(named) => named
+            .split_once('@')
+            .ok_or_else(|| (2, "name a version, such as ag-ui@1.0".to_owned()))?,
+        None => ("", ""),
+    };
+    let params = json!({ "protocol": protocol, "version": version });
+    let now = (call(home, method, params, None).await).map_err(fail)?;
+    if json {
+        println!("{now}");
+        return Ok(());
+    }
+    for one in now["protocols"].as_array().into_iter().flatten() {
+        let text = |key: &str| line(one[key].as_str().unwrap_or_default());
+        let usual = if one["default"] == true {
+            "  default"
+        } else {
+            ""
+        };
+        let used = match one["in_use"].as_u64() {
+            Some(n @ 1..) => format!("  in use: {n}"),
+            _ => String::new(),
+        };
+        let why = one["why"].as_str().map(|why| format!("  {}", line(why)));
+        println!(
+            "{}@{}  {}{usual}{used}{}",
+            text("protocol"),
+            text("version"),
+            text("state"),
+            why.unwrap_or_default()
+        );
+    }
+    if now["in_use"].as_u64().is_some_and(|n| n > 0) {
+        println!("Something still uses it. It is gone once that has ended.");
+    }
+    let cut: Vec<_> = (now["cut_off"].as_array().into_iter().flatten())
+        .map(|label| line(label.as_str().unwrap_or_default()))
+        .collect();
+    if !cut.is_empty() {
+        println!(
+            "These devices have no way left that applications can use: {}. On this machine, all \
+             commands of `sei` still work.",
+            cut.join(", ")
+        );
     }
     Ok(())
 }

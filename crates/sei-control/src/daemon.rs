@@ -35,7 +35,6 @@ use tokio::{
 pub(crate) use race::candidates;
 pub(crate) use review::named as reviewer;
 mod accounts;
-mod agui;
 mod aside;
 mod attachments;
 mod attention;
@@ -50,6 +49,7 @@ mod feed;
 mod flows;
 mod guards;
 mod harnesses;
+mod interaction;
 pub(crate) use harnesses::prints;
 use harnesses::{Brought, Hold};
 mod hosts;
@@ -61,8 +61,11 @@ mod network;
 mod notices;
 mod observe;
 mod panels;
+#[cfg(debug_assertions)]
+mod plain;
 mod plugins;
 mod prompter;
+mod protocols;
 pub(crate) mod proxy;
 mod purge;
 mod queue;
@@ -238,6 +241,7 @@ struct Shared {
     parts: attachments::Parts,
     tools: tools::Tools,
     plugins: plugins::Plugins,
+    protocols: protocols::Protocols,
     flows: flows::Flows,
     guards: guards::Guards,
     requests: requests::Requests,
@@ -424,6 +428,11 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "daemon.start"
         | "daemon.stop"
         | "project.harness_env"
+        | "protocol.list"
+        | "protocol.restore"
+        | "protocol.stop"
+        | "protocol.use"
+        | "protocol.withdraw"
         | "provider.check"
         | "session.move"
         | "space.address"
@@ -480,6 +489,8 @@ fn harmless(method: &str) -> bool {
             | "feed.guesses"
             | "channel.list"
             | "tools.list"
+            | "protocol.list"
+            | "protocol.withdraw"
             | "plugin.list"
             | "plugin.calls"
             | "plugin.flows"
@@ -921,6 +932,7 @@ pub async fn run(
         parts: Default::default(),
         tools: Default::default(),
         plugins: Default::default(),
+        protocols: Default::default(),
         flows: Default::default(),
         guards: Default::default(),
         requests: Default::default(),
@@ -963,6 +975,8 @@ pub async fn run(
     let braking = tokio::spawn(brake(shared.clone(), floor));
     let observing = tokio::spawn(observe::run(shared.clone()));
     let waking = tokio::spawn(tasks::wake(shared.clone(), left));
+    let tests = shared.ambient.contains_key("SEI_TEST_PROTOCOLS");
+    (shared.protocols.start(&shared.path, tests).await).map_err(DaemonError::Io)?;
     let mut reachable = tokio::spawn(network::run(shared.clone()));
     let requests = match proxying {
         true => Some(proxy::listen(&home).map_err(DaemonError::Io)?),
@@ -1157,7 +1171,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
     let mut start = [0; 4];
     let first = async {
         tokio::io::AsyncReadExt::read_exact(&mut stream, &mut start).await?;
-        if agui::starts(start[0]) {
+        if interaction::starts(start[0]) {
             return Ok(None);
         }
         let mut whole = tokio::io::AsyncReadExt::chain(&start[..], &mut stream);
@@ -1167,7 +1181,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
     if let Ok(Ok(None)) = first {
         let (read, write) = stream.split();
         let read = tokio::io::AsyncReadExt::chain(&start[..], read);
-        agui::serve(tokio::io::join(read, write), shared, caller).await;
+        interaction::serve(tokio::io::join(read, write), shared, caller).await;
         return;
     }
     let Ok(Ok(Some(Some(Envelope::Request {
@@ -2933,6 +2947,11 @@ async fn handle(
         "tools.look" => tools::look(shared, params).await,
         "tools.approve" => tools::approve(shared, params).await,
         "tools.remove" => tools::remove(shared, params).await,
+        "protocol.list" => Ok(protocols::list(shared)),
+        "protocol.use" => protocols::choose(shared, params).await,
+        "protocol.stop" => protocols::stop(shared, params).await,
+        "protocol.withdraw" => protocols::withdraw(shared, params).await,
+        "protocol.restore" => protocols::restore(shared, params).await,
         "plugin.look" => plugins::look(shared, params).await,
         "plugin.decide" => plugins::decide(shared, params).await,
         "plugin.update" => plugins::update(shared, params).await,
@@ -4278,7 +4297,7 @@ mod tests {
     /// part of what it always had.
     #[test]
     fn every_operation_takes_a_right_of_its_own_kind() {
-        for operation in crate::agui::operations() {
+        for operation in crate::interaction::operations() {
             assert!(remote_right(operation).is_some(), "{operation}");
         }
         for (method, right) in [

@@ -450,17 +450,17 @@ fn load(home: &Path) -> io::Result<Approvals> {
 }
 
 /// Write to a fresh private file, then rename it into place.
-fn save(home: &Path, approvals: &Approvals) -> io::Result<()> {
-    let temp: PathBuf = home.join(format!(".{FILE}.{}.tmp", ulid::Ulid::generate()));
+pub(crate) fn save(home: &Path, name: &str, what: &impl Serialize) -> io::Result<()> {
+    let temp: PathBuf = home.join(format!(".{name}.{}.tmp", ulid::Ulid::generate()));
     let result = (|| {
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&temp)?;
-        file.write_all(&serde_json::to_vec_pretty(approvals).map_err(io::Error::other)?)?;
+        file.write_all(&serde_json::to_vec_pretty(what).map_err(io::Error::other)?)?;
         file.sync_all()?;
-        fs::rename(&temp, home.join(FILE))?;
+        fs::rename(&temp, home.join(name))?;
         fs::File::open(home)?.sync_all()
     })();
     if result.is_err() {
@@ -507,6 +507,6 @@ pub fn approve(
         config_sha256: current.config_sha256.clone(),
         sources: current.sources.clone(),
     });
-    save(home, &approvals)?;
+    save(home, FILE, &approvals)?;
     Ok(current)
 }
