@@ -152,10 +152,10 @@ mod linux {
 
     /// Left for everything else on the machine; half of a small one.
     const RESERVED: u64 = 4 << 30;
-    /// Raising one's own score needs no privilege. The user manager's address was only for
-    /// `systemd-run`.
-    const BECOME: &str =
-        "unset XDG_RUNTIME_DIR; { echo 300 >/proc/self/oom_score_adj; } 2>/dev/null; exec \"$@\"";
+    /// Raising one's own score needs no privilege, and some machines start Sei with a higher one,
+    /// which must stay. The user manager's address was only for `systemd-run`.
+    const BECOME: &str = "unset XDG_RUNTIME_DIR; { (read s </proc/self/oom_score_adj; \
+        test \"$s\" -ge 300) || echo 300 >/proc/self/oom_score_adj; } 2>/dev/null; exec \"$@\"";
 
     pub fn command(scope: &[String], program: &OsStr) -> Command {
         let mut command = Command::new("/usr/bin/env");
