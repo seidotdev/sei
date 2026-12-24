@@ -3,7 +3,10 @@
 //! daemon's, so another protocol changes none of them.
 use crate::ui::Drawn;
 use sei_link::{follow::Seen, rpc::Told};
-use sei_types::error::{ErrorCode, SeiError};
+use sei_types::{
+    error::{ErrorCode, SeiError},
+    store::ClientCall,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -72,9 +75,13 @@ pub(crate) struct Shown {
     pub wants: Option<Value>,
 }
 
-/// What the user says anew, the oldest first and never empty.
+/// What the user says anew, the oldest first. There is always something, or an answer.
 pub(crate) struct Say {
     pub news: Vec<Said>,
+    /// What became of what the agent asked for, as `tool.answer` takes it.
+    pub answers: Vec<Value>,
+    /// The tools that the application offers, as `agent.send` takes them.
+    pub offers: Option<Value>,
     /// What the application says of where the user writes, with a description of each.
     pub context: Vec<(String, String)>,
 }
@@ -98,6 +105,9 @@ pub(crate) enum Part {
 
 pub(crate) enum End<'a> {
     Done(Option<Value>),
+    /// The agent waits for what the client was asked for, by the IDs of the calls, or for answers
+    /// to these questions.
+    Waits(Vec<String>, Vec<ClientCall>, Option<Value>),
     Cancelled,
     Failed(&'a SeiError),
 }
@@ -110,6 +120,8 @@ pub(crate) trait Teller: Send + Sync {
     fn panel(&mut self, shown: Shown) -> String;
     /// Something for a panel that the client has.
     fn within_panel(&mut self, panel: &str, message: Value) -> String;
+    /// Tools for the client to use now. It is told of each of them once.
+    fn calls(&mut self, calls: &[ClientCall]) -> String;
     /// From now on, what comes of this input is told, and of no other.
     fn answers(&mut self, input: &str);
     /// All that is said in the Session is told, whoever asked. `input` is what it was at work on
@@ -271,6 +283,7 @@ const QUERIES: &[&str] = &[
     "session.recent",
     "space.address",
     "surface.list",
+    "tool.list",
     "tools.list",
     "trace.inspect",
     "usage.get",
@@ -443,6 +456,10 @@ const COMMANDS: &[&str] = &[
     "surface.close",
     "surface.open",
     "surface.resize",
+    "tool.allow",
+    "tool.answer",
+    "tool.settle",
+    "tool.take",
     "tools.add",
     "tools.approve",
     "tools.look",
@@ -493,7 +510,8 @@ pub(crate) fn capabilities(spoken: &[Value], may: impl Fn(&str) -> bool) -> Valu
             "documentationUrl": "https://sei.dev" },
         "transport": { "streaming": true, "websocket": false, "httpBinary": false,
             "pushNotifications": false, "resumable": false },
-        "tools": { "supported": !spoken.is_empty(), "clientProvided": false },
+        "tools": { "supported": !spoken.is_empty(), "clientProvided": true },
+        "humanInTheLoop": { "supported": true, "interrupts": true },
         "state": { "snapshots": false, "deltas": false, "persistentState": true },
         "reasoning": { "supported": true, "streaming": false },
         "multimodal": { "input": { "image": true, "audio": false, "video": false } },

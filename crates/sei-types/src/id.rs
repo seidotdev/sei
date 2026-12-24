@@ -128,6 +128,7 @@ define_entity_id!(FlowId, "flw_");
 define_entity_id!(ButtonId, "btn_");
 define_entity_id!(PanelId, "pnl_");
 define_entity_id!(DraftId, "dft_");
+define_entity_id!(EffectId, "eff_");
 define_entity_id!(HookId, "hok_");
 define_entity_id!(RequestId, "prq_");
 define_entity_id!(ChannelBindingId, "chn_");

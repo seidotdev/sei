@@ -5,6 +5,7 @@ mod blob_fs;
 mod bots;
 mod branch;
 mod budget;
+mod calls;
 mod census;
 mod channels;
 mod cold;

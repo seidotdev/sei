@@ -892,11 +892,49 @@ async fn converse(
         // The same as for one it may not see.
         Caller::Device(_) => error(ErrorCode::ScopeForbidden, "there is no such thread for you"),
     });
-    let session = session?.session_id;
+    let session = session?;
+    let elsewhere = session.provider.starts_with(sei_types::policy::AGENT);
+    let session = session.session_id;
     let mut params = json!({ "target": session, "background": true });
     // Before anything is taken in.
     view(shared, caller, "agent.send", &mut params).await?;
     let before = tip(&shared.store, session).await?;
+    if said.offers.is_some() && !elsewhere {
+        begun
+            .warnings
+            .push("the tools of the application are not used".into());
+    }
+    let offers = said.offers.filter(|_| elsewhere);
+    let gave = !said.answers.is_empty();
+    for answer in said.answers {
+        given(shared, caller, session, answer).await?;
+    }
+    if said.news.is_empty() {
+        let offer = offers.map(|offers| calls::offered(caller, &offers));
+        return match calls::go_on(shared, session, offer.transpose()?).await? {
+            Some(item) => {
+                queue::pump(shared, session);
+                let sent = json!({ "queue_item_id": item });
+                answered(shared, caller, session, &sent, before, begun).await
+            }
+            None => {
+                let (mut out, response) = begun.open(false);
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    let end = waits(&shared, caller, session, None, &mut out).await;
+                    match end {
+                        Ok(true) => {}
+                        Ok(false) => out.finish(End::Done(None)).await,
+                        Err(e) => out.finish(End::Failed(&e)).await,
+                    }
+                });
+                Ok(response)
+            }
+        };
+    }
+    if gave {
+        queue::pump(shared, session);
+    }
     let mut sent = None;
     let last = said.news.len() - 1;
     for (n, one) in said.news.into_iter().enumerate() {
@@ -911,6 +949,7 @@ async fn converse(
         params["content"] = json!(text);
         params["attach"] = json!(attach);
         params["panels"] = json!(models);
+        params["offers"] = json!(offers);
         // The same message again is the same input, over however many runs a client sends it.
         let key = Sha256::digest(json!(["ag-ui", thread, one.id]).to_string());
         let key = Some(HEXLOWER.encode(&key));
@@ -923,6 +962,75 @@ async fn converse(
     }
     let sent = sent.expect("the last one is in");
     answered(shared, caller, session, &sent, before, begun).await
+}
+
+/// Take what a client says of something that the agent of this Session asked for. One that has its
+/// answer already is only part of the conversation as the client repeats it.
+async fn given(
+    shared: &Arc<Shared>,
+    caller: Caller,
+    session: AgentId,
+    answer: Value,
+) -> Result<(), SeiError> {
+    use sei_store::CallStore;
+    let id = answer["call_id"].as_str().unwrap_or_default().parse();
+    let none = |_| error(ErrorCode::InvalidParams, "there is no such call");
+    let id: sei_types::id::EffectId = id.map_err(none)?;
+    let call = shared.store.client_call(id).await?;
+    if call.session != session {
+        return Err(error(ErrorCode::InvalidParams, "there is no such call"));
+    }
+    if call.over || call.settled() {
+        return Ok(());
+    }
+    ask(shared, caller, "tool.answer", answer, None).await?;
+    Ok(())
+}
+
+/// Tell what the agent waits for now, and hand this client what only it was asked for. `turn` is the
+/// one that asked. `false` if nothing is missing.
+async fn waits(
+    shared: &Arc<Shared>,
+    caller: Caller,
+    session: AgentId,
+    turn: Option<sei_types::id::PhysicalSessionId>,
+    out: &mut Out,
+) -> Result<bool, SeiError> {
+    use sei_store::CallStore;
+    let mut missing = shared.store.open_calls(session).await?;
+    missing.retain(|one| !one.settled() && turn.is_none_or(|turn| one.turn == turn));
+    // Nothing is handed to somebody who is not there.
+    if missing.is_empty() || out.to.is_closed() {
+        return Ok(false);
+    }
+    let (questions, tools): (Vec<_>, Vec<_>) = missing.into_iter().partition(|one| one.question);
+    let mut mine = Vec::new();
+    let mut waiting = Vec::new();
+    for one in tools {
+        // It is refused to whoever did not offer it, and the second time.
+        let taken = match turn {
+            Some(_) => {
+                let params = json!({ "call_id": one.id });
+                ask(shared, caller, "tool.take", params, None)
+                    .await
+                    .map(|_| ())
+            }
+            None => Err(error(ErrorCode::Conflict, "it is not for this device now")),
+        };
+        match taken {
+            Ok(()) => mine.push(one),
+            Err(e) => waiting.push(json!({ "callId": one.id, "name": one.name,
+                "state": one.state, "why": e.message })),
+        }
+    }
+    let text = out.teller.calls(&mine);
+    if !out.tell(text).await {
+        return Ok(true);
+    }
+    let ids = mine.iter().map(|one| one.id.to_string()).collect();
+    let result = json!({ "sessionId": session, "waiting": waiting });
+    out.finish(End::Waits(ids, questions, Some(result))).await;
+    Ok(true)
 }
 
 /// Tell what comes of a message that is in the queue. `before` is where the history ended then.
@@ -1056,6 +1164,15 @@ async fn tell(
     use sei_types::event::Outcome;
     let result = json!({ "sessionId": session, "queueItemId": item, "cursor": talk.cursor(),
         "input": entry.input_event_id });
+    if entry.outcome == Some(Outcome::Succeeded)
+        && let Some(turn) = entry.physical_session_id
+    {
+        match waits(&shared, caller, session, Some(turn), &mut out).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => return out.finish(End::Failed(&e)).await,
+        }
+    }
     match (entry.outcome, entry.status) {
         (Some(Outcome::Succeeded), _) => out.finish(End::Done(Some(result))).await,
         (Some(Outcome::Cancelled | Outcome::Interrupted), _)

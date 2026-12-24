@@ -433,14 +433,29 @@ pub(super) async fn along(
 pub(crate) struct Taker {
     shared: Arc<Shared>,
     session: AgentId,
+    /// The turn, and the message that it answers.
+    of: (
+        sei_types::id::PhysicalSessionId,
+        Option<sei_types::id::EventId>,
+    ),
 }
 
 impl Taker {
-    pub(super) fn new(shared: &Arc<Shared>, session: AgentId) -> Self {
+    pub(super) fn new(shared: &Arc<Shared>, session: &sei_types::store::DelegatedSession) -> Self {
         Self {
             shared: shared.clone(),
-            session,
+            session: session.session_id,
+            of: (session.physical_session_id, session.prompt_event_id),
         }
+    }
+
+    /// Keep what the agent asks of the application, which answers later.
+    pub(crate) async fn ask(
+        &self,
+        redactor: &Arc<sei_worker::stream::Redactor>,
+        params: &Value,
+    ) -> Result<Value, SeiError> {
+        calls::ask(&self.shared, self.session, self.of, redactor, params).await
     }
 
     /// Check what the agent sent as one activity, and keep it as the panels that it is now. A

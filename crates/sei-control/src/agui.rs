@@ -11,8 +11,8 @@ use ag_ui::{
     SseFormatter, ToolCall, ToolMessage, UserContent,
 };
 use sei_link::{follow::Seen, rpc::Told};
-use sei_types::error::SeiError;
-use sei_worker::harness::PANEL;
+use sei_types::{error::SeiError, store::ClientCall};
+use sei_worker::harness::{ASKS, PANEL};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -117,6 +117,23 @@ fn panels(
     })
 }
 
+/// Take out whether nothing may be changed with the tools that go with this message.
+fn only_reads(given: &mut Value) -> bool {
+    let of = given
+        .as_object_mut()
+        .and_then(|given| given.remove("tools"));
+    let Some(of) = of else {
+        return false;
+    };
+    if given
+        .as_object()
+        .is_some_and(|given| given.keys().all(|key| key == "version"))
+    {
+        *given = Value::Null;
+    }
+    of["readOnly"] == true
+}
+
 /// The operation in a request, or nothing if it is part of a conversation.
 fn operation(
     input: &RunAgentInput,
@@ -143,14 +160,19 @@ fn operation(
 }
 
 /// What the user says anew, and what the application says of it.
-fn say(input: &RunAgentInput, warnings: &mut Vec<String>) -> Result<Say, SeiError> {
+fn say(
+    input: &RunAgentInput,
+    read_only: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Say, SeiError> {
     let news = news(input);
-    if news.is_empty() {
-        return Err(invalid("the last message must be one of the user"));
+    let answers = answers(input);
+    if news.is_empty() && answers.is_empty() {
+        return Err(invalid(
+            "the last message must be one of the user, or answer what the agent asked for",
+        ));
     }
-    if !input.tools.is_empty() {
-        warnings.push("the tools of the application are not used".into());
-    }
+    let offers = (!input.tools.is_empty()).then(|| offers(input, read_only, warnings));
     let part = |part: &InputContent| match part {
         InputContent::Text(part) => Part::Text(part.text.clone()),
         InputContent::Image(media) | InputContent::Document(media) => match &media.source {
@@ -171,10 +193,55 @@ fn say(input: &RunAgentInput, warnings: &mut Vec<String>) -> Result<Say, SeiErro
     };
     Ok(Say {
         news: news.into_iter().map(said).collect(),
+        answers,
+        offers,
         context: (input.context.iter())
             .map(|context| (context.description.clone(), context.value.clone()))
             .collect(),
     })
+}
+
+/// The tools of the application, in the words of the daemon. What a standard client cannot say about
+/// one stands in `metadata.sei`.
+fn offers(input: &RunAgentInput, read_only: bool, warnings: &mut Vec<String>) -> Value {
+    const MORE: [&str; 5] = ["version", "account", "target", "group", "effect"];
+    let tool = |tool: &ag_ui::Tool| {
+        let mut one = json!({ "name": tool.name, "description": tool.description,
+            "parameters": tool.parameters });
+        let more = tool.metadata.as_ref().and_then(|m| m.get("sei"));
+        for (key, value) in more.and_then(Value::as_object).into_iter().flatten() {
+            match MORE.contains(&key.as_str()) {
+                true => one[key] = value.clone(),
+                false => warnings.push(format!("{key} of the tool {} is not known", tool.name)),
+            }
+        }
+        one
+    };
+    let tools: Vec<_> = input.tools.iter().map(tool).collect();
+    json!({ "tools": tools, "read_only": read_only })
+}
+
+/// What came back since the agent spoke last, for what Sei told this client to do. The results of
+/// other tools are history.
+fn answers(input: &RunAgentInput) -> Vec<Value> {
+    let ours = |id: &str| id.parse::<sei_types::id::EffectId>().is_ok();
+    let mut all: Vec<_> = (input.messages.iter().rev())
+        .take_while(|message| !matches!(message, Message::Assistant(_)))
+        .filter_map(|message| match message {
+            Message::Tool(result) if ours(result.tool_call_id.as_str()) => Some(json!({
+                "call_id": result.tool_call_id, "content": result.content, "error": result.error,
+                "status": if result.error.is_some() { "failed" } else { "done" } })),
+            _ => None,
+        })
+        .collect();
+    all.reverse();
+    all.extend(input.resume.iter().flatten().map(|one| {
+        json!({ "call_id": one.interrupt_id, "content": one.payload, "status": match one.status {
+            ag_ui::ResumeStatus::Resolved => "done",
+            _ => "refused",
+        } })
+    }));
+    all
 }
 
 /// A version of the protocol, as this Space speaks it.
@@ -185,12 +252,13 @@ impl Interaction for AgUi {
         let mut warnings = Vec::new();
         let input = read(self.0, body, &mut warnings)?;
         let mut given = input.forwarded_props["sei"].clone();
+        let read_only = only_reads(&mut given);
         let OfPanels { draws, models, act } = panels(&input, &mut given, &mut warnings)?;
         let asked = match act {
             Some(act) => Asked::Act(act),
             None => match operation(&input, &given, &mut warnings)? {
                 Some(asked) => Asked::Do(asked),
-                None => Asked::Say(say(&input, &mut warnings)?),
+                None => Asked::Say(say(&input, read_only, &mut warnings)?),
             },
         };
         let thread = input.thread_id.as_str().to_owned();
@@ -286,6 +354,17 @@ impl Teller for Telling {
         written([Event::activity_delta(panel, "a2ui-surface", add)])
     }
 
+    fn calls(&mut self, calls: &[ClientCall]) -> String {
+        written(calls.iter().flat_map(|call| {
+            let id = call.id.to_string();
+            [
+                Event::tool_call_start(id.clone(), call.name.clone()),
+                Event::tool_call_args(id.clone(), call.input.to_string()),
+                Event::tool_call_end(id),
+            ]
+        }))
+    }
+
     fn answers(&mut self, input: &str) {
         self.talk.from = Some(input.to_owned());
     }
@@ -320,6 +399,14 @@ impl Teller for Telling {
     fn end(&mut self, end: End) -> String {
         let (outcome, result) = match end {
             End::Done(result) => (ag_ui::RunOutcome::Success, result),
+            End::Waits(calls, questions, result) if questions.is_empty() => (
+                ag_ui::RunOutcome::success_with_pending_tool_calls(calls),
+                result,
+            ),
+            End::Waits(_, questions, result) => {
+                let interrupts = questions.into_iter().filter_map(question).collect();
+                (ag_ui::RunOutcome::Interrupt { interrupts }, result)
+            }
             End::Cancelled => (ag_ui::RunOutcome::Cancelled, None),
             End::Failed(e) => {
                 let mut event = ag_ui::RunErrorEvent::default();
@@ -344,12 +431,21 @@ impl Teller for Telling {
     }
 }
 
+/// A question of the agent, by the ID that answers it here.
+fn question(call: ClientCall) -> Option<ag_ui::Interrupt> {
+    let mut asks = call.about;
+    asks["id"] = json!(call.id);
+    // The call that it is about has another name here, or is not known.
+    asks.as_object_mut()?.remove("toolCallId");
+    serde_json::from_value(asks).ok()
+}
+
 /// The new messages of the user, the oldest first: those after all that was answered.
 fn news(input: &RunAgentInput) -> Vec<&ag_ui::UserMessage> {
     let mut found: Vec<_> = (input.messages.iter().rev())
         .map_while(|message| match message {
             Message::User(said) => Some(Some(said)),
-            Message::Assistant(_) | Message::Tool(_) => None,
+            Message::Assistant(_) => None,
             _ => Some(None),
         })
         .flatten()
@@ -568,6 +664,8 @@ impl Talk {
                 }
                 Vec::new()
             }
+            // The client gets what it is asked for itself.
+            "tool.call" if said["tool_name"] == ASKS && self.all.is_none() => Vec::new(),
             "tool.call" => {
                 let given = said["tool_call_id"].as_str().unwrap_or(id);
                 // A harness may count its calls anew.
@@ -703,6 +801,23 @@ mod tests {
 
     fn kinds(events: &[Value]) -> Vec<&str> {
         events.iter().map(|e| e["type"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn only_what_came_back_since_the_agent_spoke_last_is_an_answer() {
+        let old = "eff_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let new = "eff_01ARZ3NDEKTSV4RRFFQ69G5FAW";
+        let input = json!({ "threadId": "@scout", "runId": "r", "messages": [
+            { "id": "1", "role": "tool", "toolCallId": old, "content": "of a call that is purged" },
+            { "id": "2", "role": "assistant", "content": "thanks" },
+            { "id": "3", "role": "tool", "toolCallId": "theirs", "content": "of another tool" },
+            { "id": "4", "role": "tool", "toolCallId": new, "content": "it is on" }] });
+        let input: RunAgentInput = serde_json::from_value(input).unwrap();
+        let ids: Vec<_> = answers(&input)
+            .iter()
+            .map(|one| one["call_id"].clone())
+            .collect();
+        assert_eq!(ids, [json!(new)]);
     }
 
     #[test]

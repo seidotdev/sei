@@ -33,9 +33,16 @@ fn nudge(shared: &Shared, session: AgentId) {
 
 /// The same for every Session with an input waiting, such as after a restart or a rollback.
 pub(super) async fn pump_all(shared: &Arc<Shared>) {
-    match shared.store.waiting().await {
-        Ok(sessions) => sessions.into_iter().for_each(|s| pump(shared, s)),
-        Err(e) => eprintln!("sei: waiting inputs were not read: {}", e.message),
+    use sei_store::CallStore;
+    // The last answer for an agent can have come in just before the daemon left.
+    for sessions in [
+        shared.store.waiting().await,
+        shared.store.answered_calls().await,
+    ] {
+        match sessions {
+            Ok(sessions) => sessions.into_iter().for_each(|s| pump(shared, s)),
+            Err(e) => eprintln!("sei: waiting inputs were not read: {}", e.message),
+        }
     }
 }
 
@@ -48,12 +55,19 @@ async fn advance(shared: &Arc<Shared>, session: AgentId) -> Result<(), SeiError>
         {
             return Ok(());
         }
-        let queue = shared.store.queue(session).await?;
-        let Some(next) = queue
-            .into_iter()
-            .find(|e| e.status == QueueItemStatus::Pending)
-        else {
+        // Each answer calls this again.
+        if calls::hold(shared, session).await? {
             return Ok(());
+        }
+        let queue = shared.store.queue(session).await?;
+        let next = queue
+            .into_iter()
+            .find(|e| e.status == QueueItemStatus::Pending);
+        let Some(next) = next else {
+            match calls::go_on(shared, session, None).await? {
+                Some(_) => continue,
+                None => return Ok(()),
+            }
         };
         // Everything that can be refused is refused before the input counts as sent.
         let ready = match ready(shared, session, &next).await {
@@ -155,6 +169,10 @@ pub(super) async fn send_with(
     }
     if in_panel.is_none() && harness.starts_with(sei_types::policy::AGENT) {
         in_panel = drafts::along(shared, session, &params["panels"]).await?;
+    }
+    if harness.starts_with(sei_types::policy::AGENT) && !params["offers"].is_null() {
+        let tools = calls::offered(shared.caller, &params["offers"])?;
+        in_panel.get_or_insert_with(|| json!({}))["tools"] = tools;
     }
     let mut attach = attachments::asked(params)?;
     if let Some(what) = in_panel {

@@ -40,6 +40,7 @@ mod attachments;
 mod attention;
 mod bots;
 mod branch;
+mod calls;
 mod channels;
 mod checks;
 mod corpus;
@@ -354,6 +355,9 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         "panel.draft" | "panel.edit" | "panel.clear" | "panel.close" | "panel.move" => {
             (WorkspaceWrite, About::Each)
         }
+        "tool.list" => (WorkspaceRead, About::Session("target")),
+        // The same for the conversation that a call is of.
+        "tool.take" | "tool.answer" | "tool.allow" | "tool.settle" => (WorkspaceWrite, About::Each),
         // More than to fill it in: it lets all of that go to somebody else.
         "panel.allow" => (GateApprove, About::Session("target")),
         // What became of the work, for whoever may see all of it.
@@ -1861,7 +1865,7 @@ async fn one_turn(
         .project
         .map(|project| tools::Desk::new(shared, session, project));
     if place.choice.provider.starts_with(sei_types::policy::AGENT) {
-        host.panels = Some(Taker::new(shared, session.session_id));
+        host.panels = Some(Taker::new(shared, session));
     }
     let there = shared.elsewhere(session, &place.cwd).await?;
     host.there = there.as_ref();
@@ -2182,6 +2186,7 @@ async fn run_turn(
         None => provider.as_str(),
     };
     let mut again = false;
+    let mut answered = false;
     loop {
         if let Some(mut loaded) = slot.take() {
             // A loaded process keeps the variables it was started with and its own thread.
@@ -2273,6 +2278,13 @@ async fn run_turn(
                  `sei_editor_tool` lists and uses them.\n\n{told}",
                 names.join(", ")
             );
+        }
+        // They are given once, so this is the last that is asked before the agent gets them.
+        if elsewhere && !std::mem::replace(&mut answered, true) {
+            let along = calls::along(shared, session.session_id, &mut attached).await;
+            if let Err(e) = along {
+                return not_sent(&e.message);
+            }
         }
         // Names travel over the link; the values only in the Worker's environment, or for a
         // server that an editor lends, in the Worker's memory.
@@ -3065,6 +3077,11 @@ async fn handle(
         "panel.close" => drafts::close(shared, params).await,
         "panel.move" => drafts::change(shared, params).await,
         "panel.allow" => drafts::allow(shared, params).await,
+        "tool.list" => calls::list(shared, params).await,
+        "tool.take" => calls::take(shared, params).await,
+        "tool.answer" => calls::answer(shared, params).await,
+        "tool.allow" => calls::allow(shared, params).await,
+        "tool.settle" => calls::settle(shared, params).await,
         "plugin.restore" => plugins::restore(shared, params).await,
         "plugin.clear" => plugins::clear(shared, params).await,
         "channel.connect" => channels::connect(shared, params).await,

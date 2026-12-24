@@ -215,6 +215,14 @@ async fn decide(view: &View, params: &Value, key: String) -> Result<Value, SeiEr
             json!({ "target": session, "interactive": params["interactive"] }),
         ),
         "stop" => ("session.stop", json!({ "session_id": session })),
+        "decline" => (
+            "tool.answer",
+            json!({ "call_id": id, "status": "refused", "error": "the user declined" }),
+        ),
+        "done" | "not_done" => (
+            "tool.settle",
+            json!({ "call_id": id, "done": choice == "done" }),
+        ),
         "hand_back" => (
             "agent.hand_back",
             json!({ "target": card.work_item_id, "held_ref": id }),

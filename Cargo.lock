@@ -3725,6 +3725,7 @@ dependencies = [
  "hyper-util",
  "image",
  "jiff 1.1.1",
+ "jsonschema",
  "lettre",
  "mail-parser",
  "nix 0.31.4",

@@ -85,7 +85,7 @@ fn answer(mut stream: TcpStream, agent: &Mutex<Agent>) {
     let (thread, run) = (&input["threadId"], &input["runId"]);
     let id = |what: &str| format!("{what}-{}", run.as_str().unwrap());
     let start = json!({ "type": "RUN_STARTED", "threadId": thread, "runId": run, "protocolVersion": "1.0" });
-    let finish = json!({ "type": "RUN_FINISHED", "threadId": thread, "runId": run,
+    let mut finish = json!({ "type": "RUN_FINISHED", "threadId": thread, "runId": run,
         "outcome": { "type": "success" } });
     let part =
         |text: &str| json!({ "type": "TEXT_MESSAGE_CONTENT", "messageId": id("m"), "delta": text });
@@ -124,6 +124,23 @@ fn answer(mut stream: TcpStream, agent: &Mutex<Agent>) {
             "content": "high at noon", "role": "tool" }),
         );
         tell(json!({ "type": "STATE_SNAPSHOT", "snapshot": { "page": 3 } }));
+    }
+    // What it is to ask of the application stands in the message.
+    let script: Value = serde_json::from_str(&said).unwrap_or_default();
+    for (n, call) in script["calls"].as_array().into_iter().flatten().enumerate() {
+        let (call_id, given) = (id(&format!("c{n}")), call[1].to_string());
+        tell(
+            json!({ "type": "TOOL_CALL_START", "toolCallId": call_id, "toolCallName": call[0],
+            "parentMessageId": id("m") }),
+        );
+        let (first, rest) = given.split_at(1);
+        for delta in [first, rest] {
+            tell(json!({ "type": "TOOL_CALL_ARGS", "toolCallId": call_id, "delta": delta }));
+        }
+        tell(json!({ "type": "TOOL_CALL_END", "toolCallId": call_id }));
+    }
+    if script["asks"].is_array() {
+        finish["outcome"] = json!({ "type": "interrupt", "interrupts": script["asks"] });
     }
     let panel = match said.as_str() {
         "make a form" => Some(form("Which branch?", false)),
@@ -828,4 +845,315 @@ fn what_devices_fill_in_is_one_draft_that_goes_out_as_it_is_shown_and_only_with_
     done(home, &["bot", "send", "scout", "hello"]);
     let got = &last()["forwardedProps"]["sei"]["a2ui"]["a2uiRendererDataModel"];
     assert_eq!(got, &Value::Null);
+}
+
+/// What an agent asks of the application the user writes in: tools that it offered, and questions.
+/// Each is for one device, once, and the agent goes on when it has all answers.
+#[test]
+fn what_an_agent_somewhere_else_asks_of_the_application_is_done_once_and_answered_together() {
+    let (dir, _repo, _project) = space();
+    let home = dir.path();
+    let agent = Arc::<Mutex<Agent>>::default();
+    let port = serve(&agent);
+    let last = || agent.lock().unwrap().asked.last().unwrap().clone();
+    let count = || agent.lock().unwrap().asked.len();
+    // The devices find it at the same place after a restart.
+    let at = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let at = at.unwrap();
+    let config = format!(
+        "listen = \"{at}\"\n[[credentials]]\nname = \"scout\"\nkind = \"ag-ui\"\nurl = \"http://127.0.0.1:{port}/talk\"\n\
+         auth = \"env://AGENT_KEY\"\n"
+    );
+    fs::write(home.join("space/config.toml"), config).unwrap();
+    let start = || {
+        let mut start = command(home, "hang", &["daemon", "start"]);
+        let start = start.env("AGENT_KEY", KEY).env("SEI_TEST_LOOPBACK", "1");
+        let out = start.env("SEI_TEST_PROTOCOLS", "1").output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        Resident(home.to_owned())
+    };
+    let up = start();
+    let bot = ["bot", "create", "scout", "--specialty", "Knows the sea."];
+    done(home, &[&bot[..], &["--harness", "agent/scout"]].concat());
+
+    let on = json!({ "type": "object", "properties": { "on": { "type": "boolean" } }, "required": ["on"] });
+    let more = json!({ "version": "1", "account": "home", "target": "desk", "group": "lamps" });
+    let lamp = json!({ "name": "lamp", "description": "Switch the lamp", "parameters": on,
+        "metadata": { "sei": more } });
+    let look = json!({ "name": "look", "description": "Look at the desk", "parameters": { "type": "object" },
+        "metadata": { "sei": { "effect": "read" } } });
+    let tools = json!([lamp, look]);
+    let asks_for = |id: &str, what: &Value| {
+        json!({ "threadId": "@scout", "runId": "r", "tools": tools,
+            "messages": [{ "id": id, "role": "user", "content": what.to_string() }] })
+    };
+    let answers = |results: &[(&str, Value)]| {
+        let calls: Vec<_> = results
+            .iter()
+            .map(|(id, _)| {
+                json!({ "id": id, "type": "function", "function": { "name": "lamp", "arguments": "{}" } })
+            })
+            .collect();
+        let mut messages = vec![
+            json!({ "id": "m0", "role": "user", "content": "before" }),
+            json!({ "id": "m0-a", "role": "assistant", "content": "half and whole", "toolCalls": calls }),
+        ];
+        messages.extend(results.iter().map(|(id, content)| {
+            json!({ "id": format!("a-{id}"), "role": "tool", "toolCallId": id, "content": content })
+        }));
+        json!({ "threadId": "@scout", "runId": "r", "messages": messages })
+    };
+    let resumes = |entries: Value| json!({ "threadId": "@scout", "runId": "r", "messages": [], "resume": entries });
+    let open = || -> Vec<Value> {
+        let list = done(home, &["tool", "list", "@scout", "--json"]);
+        let list: Value = serde_json::from_str(&list).unwrap();
+        list["calls"].as_array().unwrap().clone()
+    };
+    let id_of = |call: &Value| call["id"].as_str().unwrap().to_owned();
+    let of = |events: &[Value], kind: &str, field: &str| -> Vec<String> {
+        let of = events.iter().filter(|event| event["type"] == kind);
+        of.map(|event| event[field].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let results = |input: &Value| -> Vec<Value> {
+        let all = input["messages"].as_array().unwrap().iter();
+        all.filter(|m| m["role"] == "tool").cloned().collect()
+    };
+    let resume_queue = || done(home, &["session", "queue", "resume", "@scout"]);
+
+    let runtime = deck::runtime();
+    let rights = "workspace.read,workspace.write,gate.approve";
+    let (a, _a) = runtime.block_on(deck::device(&remote::invite(home, &["--allow", rights])));
+    let (b, _b) = runtime.block_on(deck::device(&remote::invite(home, &["--allow", rights])));
+    let few = remote::invite(home, &["--allow", "workspace.read,workspace.write"]);
+    let (few, _few) = runtime.block_on(deck::device(&few));
+    let tell = |client: &sei_client::Client, input: &Value| -> Vec<Value> {
+        let (status, said) = runtime.block_on(deck::ask(client, input)).unwrap();
+        assert_eq!(status, 200, "{said}");
+        said.split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect()
+    };
+    let does = |client: &sei_client::Client, what: &str, with: Value| {
+        runtime.block_on(deck::does(client, "command", what, with))
+    };
+    let conflict = |got: Result<Value, (u16, String)>| assert_eq!(got.unwrap_err().0, 409);
+
+    // Only what was offered and fits is asked for, of the one who offered it.
+    let four = json!({ "calls": [["lamp", { "on": true }], ["look", {}], ["door", {}], ["lamp", { "on": "x" }]] });
+    let events = tell(&a, &asks_for("m1", &four));
+    let ids = of(&events, "TOOL_CALL_START", "toolCallId");
+    assert_eq!(
+        of(&events, "TOOL_CALL_START", "toolCallName"),
+        ["lamp", "look"]
+    );
+    assert_eq!(
+        of(&events, "TOOL_CALL_ARGS", "delta"),
+        ["{\"on\":true}", "{}"]
+    );
+    let end = events.last().unwrap();
+    assert_eq!(
+        end["outcome"],
+        json!({ "type": "success", "pendingToolCallIds": ids })
+    );
+    let offered = last()["tools"].clone();
+    assert_eq!(
+        (&offered[0]["name"], &offered[1]["name"]),
+        (&json!("lamp"), &json!("look"))
+    );
+    // It is there once, whoever asks for it.
+    conflict(does(&b, "tool.take", json!({ "call_id": ids[0] })));
+    conflict(does(&a, "tool.take", json!({ "call_id": ids[0] })));
+
+    // What the user says next waits for the answers, and goes with them.
+    std::thread::scope(|scope| {
+        let next = scope.spawn(|| run(home, &["bot", "send", "scout", "wait your turn"]));
+        let list = || done(home, &["session", "queue", "list", "@scout"]);
+        wait_for("the message", || list().contains("wait your turn"));
+        let events = tell(&a, &answers(&[(&ids[0], json!("it is on"))]));
+        let waiting = &events.last().unwrap()["result"]["waiting"];
+        assert_eq!(
+            (&waiting[0]["callId"], &waiting[0]["state"]),
+            (&json!(ids[1]), &json!("sending"))
+        );
+        assert_eq!((count(), waiting.as_array().unwrap().len()), (1, 1));
+        let picture = json!([{ "type": "text", "text": "a desk" },
+            { "type": "image", "source": { "type": "data", "value": "iVBORw0KGgo=", "mimeType": "image/png" } }]);
+        let both = [(&*ids[0], json!("it is off")), (&*ids[1], picture.clone())];
+        let events = tell(&a, &answers(&both));
+        assert_eq!(events.last().unwrap()["type"], "RUN_FINISHED", "{events:?}");
+        assert!(next.join().unwrap().0);
+        let got = results(&last());
+        assert_eq!((count(), got.len()), (2, 4));
+        assert_eq!(got[0]["content"], "it is on", "the first answer counts");
+        assert_eq!(got[1]["content"], picture);
+        assert!(got[0]["toolCallId"].as_str().unwrap().starts_with("c0-"));
+        assert!(
+            got[2]["error"]
+                .as_str()
+                .unwrap()
+                .contains("nobody offered a tool called door")
+        );
+        assert!(got[3]["error"].as_str().unwrap().contains("does not fit"));
+        let said = last()["messages"].as_array().unwrap().last().unwrap()["content"].clone();
+        assert_eq!(said, "wait your turn");
+        // All of it once more is only what was said before.
+        tell(&a, &answers(&both));
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(count(), 2);
+    });
+
+    // One that nobody knows the end of stays where it is, until the user says it.
+    let one = json!({ "calls": [["lamp", { "on": true }]] });
+    let events = tell(&a, &asks_for("m2", &one));
+    let lost = of(&events, "TOOL_CALL_START", "toolCallId").remove(0);
+    let lost_it = json!({ "call_id": lost, "status": "unknown", "error": "the app was closed" });
+    does(&a, "tool.answer", lost_it).unwrap();
+    conflict(does(&b, "tool.take", json!({ "call_id": lost })));
+    let feed = done(home, &["feed", "list"]);
+    assert!(feed.contains("what became of lamp"), "{feed}");
+    assert_eq!(count(), 3);
+    done(home, &["tool", "settle", &lost, "--not-done"]);
+    wait_for("the agent to go on", || count() == 4);
+    let error = results(&last()).last().unwrap()["error"].clone();
+    assert!(error.as_str().unwrap().contains("not done"), "{error}");
+    wait_for("its answer", || open().is_empty());
+
+    // Whoever offered it is gone before it was handed over. Another one may do it, if the user
+    // says so and if it is the very same thing.
+    let slow = json!({ "calls": [["lamp", { "on": true }]], "note": "take a while" });
+    let gone = runtime.block_on(async {
+        let input = asks_for("m3", &slow);
+        tokio::time::timeout(Duration::from_secs(2), deck::ask(&a, &input)).await
+    });
+    assert!(gone.is_err());
+    wait_for("the call", || !open().is_empty());
+    let call = open().remove(0);
+    assert_eq!(call["state"], "pending");
+    let call_id = id_of(&call);
+    let mut own = more.clone();
+    own["name"] = json!("lamp");
+    own["description"] = json!("Switch the lamp");
+    own["parameters"] = on.clone();
+    let mut other = own.clone();
+    other["account"] = json!("work");
+    let take = |tool: &Value| json!({ "call_id": call_id, "tool": tool });
+    conflict(does(&b, "tool.take", take(&own)));
+    let devices = remote::devices(home);
+    let b_id = devices[1]["id"].as_str().unwrap();
+    done(home, &["tool", "allow", &call_id, "--device", b_id]);
+    drop(up);
+    let up = start();
+    let there = || {
+        let look = deck::input("query", "bot.list", &json!({}));
+        runtime.block_on(deck::ask(&b, &look)).is_ok()
+    };
+    wait_for("the device to be back", there);
+    conflict(does(&b, "tool.take", take(&other)));
+    conflict(does(&b, "tool.take", json!({ "call_id": call_id })));
+    let taken = does(&b, "tool.take", take(&own)).unwrap();
+    assert_eq!(taken["input"], json!({ "on": true }));
+    conflict(does(&a, "tool.take", json!({ "call_id": call_id })));
+    let by_a = json!({ "call_id": call_id, "status": "done", "content": "made up" });
+    conflict(does(&a, "tool.answer", by_a));
+    let asked = count();
+    let by_b = json!({ "call_id": call_id, "status": "done", "content": "b did it" });
+    does(&b, "tool.answer", by_b).unwrap();
+    wait_for("the agent to go on", || count() == asked + 1);
+    assert_eq!(results(&last()).last().unwrap()["content"], "b did it");
+    wait_for("its answer", || open().is_empty());
+
+    // Questions are answered by who may decide, each by itself, in whatever version is in use then.
+    let form = json!({ "type": "object", "required": ["ok"] });
+    let asks = json!({ "calls": [["look", {}]], "asks": [
+        { "id": "q1", "reason": "confirm", "message": "Really?", "responseSchema": form },
+        { "id": "q2", "reason": "confirm", "message": "And this?" }] });
+    let events = tell(&a, &asks_for("m4", &asks));
+    let look = of(&events, "TOOL_CALL_START", "toolCallId").remove(0);
+    let outcome = &events.last().unwrap()["outcome"];
+    assert_eq!(
+        (&outcome["type"], &outcome["interrupts"][1]["message"]),
+        (&json!("interrupt"), &json!("And this?"))
+    );
+    let (q1, q2) = (
+        id_of(&outcome["interrupts"][0]),
+        id_of(&outcome["interrupts"][1]),
+    );
+    let asked = count();
+    let yes = json!([{ "interruptId": q1, "status": "resolved", "payload": { "ok": true } }]);
+    let status = |client, input: &Value| runtime.block_on(deck::ask(client, input)).unwrap().0;
+    assert_eq!(status(&few, &resumes(yes.clone())), 403);
+    let unfit = json!([{ "interruptId": q1, "status": "resolved", "payload": {} }]);
+    assert_eq!(status(&a, &resumes(unfit)), 400);
+    let as_a_tool = json!({ "call_id": q1, "status": "done", "content": { "ok": true } });
+    assert_eq!(
+        does(&few, "tool.answer", as_a_tool).unwrap_err().0,
+        403,
+        "that it is called an answer of a tool changes nothing"
+    );
+    done(home, &["daemon", "protocols", "use", "ag-ui@1.1"]);
+    done(home, &["daemon", "protocols", "withdraw", "ag-ui@1.0"]);
+    tell(&a, &resumes(yes.clone()));
+    tell(&a, &answers(&[(&look, json!("a desk"))]));
+    assert_eq!(count(), asked, "it does not go on before it has all");
+    done(home, &["tool", "answer", &q2, "--refuse", "no"]);
+    wait_for("the agent to go on", || count() == asked + 1);
+    let resume = last()["resume"].clone();
+    assert_eq!(
+        resume,
+        json!([{ "interruptId": "q1", "status": "resolved", "payload": { "ok": true } },
+            { "interruptId": "q2", "status": "cancelled" }])
+    );
+    assert_eq!(results(&last()).last().unwrap()["content"], "a desk");
+    tell(&a, &resumes(yes));
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(count(), asked + 1);
+
+    // Nobody is asked for anything by a turn that failed after all, or for what nobody offered.
+    let late = json!({ "calls": [["lamp", { "on": true }]], "note": "fail late" });
+    let nothing = json!({ "calls": [["door", {}]] });
+    for (id, what, why) in [
+        ("m5", late, "it was not saved"),
+        ("m6", nothing, "nobody offered a tool called door"),
+    ] {
+        let events = tell(&a, &asks_for(id, &what));
+        assert!(of(&events, "TOOL_CALL_START", "toolCallId").is_empty());
+        let end = events.last().unwrap();
+        assert!(
+            end["type"] == "RUN_ERROR" && end["message"].as_str().unwrap().contains(why),
+            "{end}"
+        );
+        assert!(open().is_empty());
+        resume_queue();
+    }
+
+    // A device that may not decide is not handed what changes something, and can have nothing but
+    // what reads offered in the first place.
+    let mut reads = asks_for("m7", &json!({ "say": "hello" }));
+    reads["forwardedProps"] = json!({ "sei": { "version": "1.0", "tools": { "readOnly": true } } });
+    tell(&a, &reads);
+    let offered = last()["tools"].clone();
+    assert_eq!(offered.as_array().unwrap().len(), 1, "{offered}");
+    assert_eq!(offered[0]["name"], "look");
+    let events = tell(&few, &asks_for("m8", &one));
+    assert!(of(&events, "TOOL_CALL_START", "toolCallId").is_empty());
+    let why = events.last().unwrap()["result"]["waiting"][0].clone();
+    assert!(
+        why["why"].as_str().unwrap().contains("may not decide"),
+        "{why}"
+    );
+    let call = id_of(&open()[0]);
+    let allowed = does(&few, "tool.allow", json!({ "call_id": call }));
+    assert_eq!(allowed.unwrap_err().0, 403);
+    let feed = done(home, &["feed", "list"]);
+    assert!(feed.contains("waits for lamp"), "{feed}");
+
+    // Nothing is handed over while everything is stopped, and nothing secret is kept.
+    done(home, &["tool", "allow", &call]);
+    done(home, &["estop"]);
+    let why = refused(home, &["tool", "take", &call]);
+    assert!(why.contains("stop"), "{why}");
+    assert_eq!(open()[0]["state"], "pending");
+    drop(up);
 }

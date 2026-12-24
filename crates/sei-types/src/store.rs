@@ -2327,7 +2327,10 @@ impl FeedCard {
     /// What a device needs access to for this card. `None` is the whole Space.
     pub fn target(&self) -> Option<crate::schema::GrantTarget> {
         use crate::schema::GrantTarget::{Agent, Project};
-        let about_session = matches!(self.kind.as_str(), "gate" | "queue" | "background");
+        let about_session = matches!(
+            self.kind.as_str(),
+            "gate" | "queue" | "background" | "client_call"
+        );
         match (&self.session_id, &self.project_id) {
             (Some(session), _) if about_session => session.parse().ok().map(Agent),
             (_, Some(project)) => project.parse().ok().map(Project),
@@ -3960,6 +3963,159 @@ pub struct PanelButton {
     pub button: serde_json::Value,
     /// Who was shown it. Nothing stands for the Space's own machine.
     pub device: Option<crate::id::DeviceId>,
+}
+
+/// Something that an agent elsewhere asks the application of the user for.
+#[derive(Clone, Debug)]
+pub struct NewCall {
+    /// What the agent calls it.
+    pub call: String,
+    /// A question to the user, and not a tool.
+    pub question: bool,
+    pub name: String,
+    /// The tool as it was offered, or the question.
+    pub about: Value,
+    pub input: Value,
+    /// Nobody can do this, for this reason. The agent hears of it with the other answers.
+    pub refused: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ClientCall {
+    pub id: crate::id::EffectId,
+    pub session: AgentId,
+    /// All that one turn asked for goes back together.
+    pub set: crate::id::EffectId,
+    pub turn: PhysicalSessionId,
+    #[serde(skip)]
+    pub call: String,
+    pub question: bool,
+    pub name: String,
+    pub input: Value,
+    pub about: Value,
+    /// A device, or `local`.
+    pub offered_by: String,
+    /// Those that may take it over.
+    pub allowed: Vec<String>,
+    /// `pending`, `sending` once a device has it, `sent` once it was done, `failed`, `dropped` or
+    /// `withdrawn` if nobody does it, or `unknown`.
+    pub state: String,
+    pub by: Option<String>,
+    pub reason: Option<String>,
+    #[serde(skip)]
+    pub answer: Option<Value>,
+    /// It went back to the agent, or nobody waits for it any more.
+    pub over: bool,
+    pub created_at: String,
+}
+
+impl ClientCall {
+    pub fn settled(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "sent" | "failed" | "dropped" | "withdrawn"
+        )
+    }
+}
+
+/// What became of one.
+#[derive(Clone, Debug)]
+pub enum CallAnswer {
+    Done(Value),
+    /// Why, and what there is of it.
+    Failed(String, Option<Value>),
+    Refused(String),
+    Unknown(String),
+}
+
+impl CallAnswer {
+    pub fn state(&self) -> &'static str {
+        match self {
+            Self::Done(_) => "sent",
+            Self::Failed(..) => "failed",
+            Self::Refused(_) => "dropped",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+
+    pub fn why(&self) -> Option<&str> {
+        match self {
+            Self::Done(_) => None,
+            Self::Failed(why, _) | Self::Refused(why) | Self::Unknown(why) => Some(why),
+        }
+    }
+
+    pub fn given(&self) -> Option<&Value> {
+        match self {
+            Self::Done(given) | Self::Failed(_, Some(given)) => Some(given),
+            _ => None,
+        }
+    }
+}
+
+/// Why a call would not be done twice if it is sent once more.
+#[derive(Clone, Debug)]
+pub enum CallProof {
+    /// The device or a plugin says so, which proves nothing.
+    Said,
+    /// The target was asked: it knows the call by `key`, with these contents and for this account.
+    /// Until then it drops a second one, and what comes later it refuses.
+    Target {
+        key: crate::id::EffectId,
+        request_sha256: String,
+        account: String,
+        until: String,
+    },
+}
+
+#[allow(async_fn_in_trait)]
+pub trait CallStore {
+    /// Keep all that a turn asked for. The same turn gets the same again.
+    async fn ask_client(
+        &self,
+        session: AgentId,
+        turn: PhysicalSessionId,
+        offered_by: Option<crate::id::DeviceId>,
+        asked: Vec<NewCall>,
+    ) -> StoreResult<Vec<ClientCall>>;
+    /// What the last turn asked for, until all of it goes back.
+    async fn open_calls(&self, session: AgentId) -> StoreResult<Vec<ClientCall>>;
+    async fn client_call(&self, id: crate::id::EffectId) -> StoreResult<ClientCall>;
+    /// The message that a turn answers, unless it was erased.
+    async fn prompt_of(&self, turn: PhysicalSessionId) -> StoreResult<Option<EventId>>;
+    /// Let another device take it over, as long as nobody has it.
+    async fn allow_call(
+        &self,
+        id: crate::id::EffectId,
+        device: Option<crate::id::DeviceId>,
+    ) -> StoreResult<ClientCall>;
+    /// Hand it to one device, once. `with` is the tool as that device has it.
+    async fn take_call(
+        &self,
+        id: crate::id::EffectId,
+        device: Option<crate::id::DeviceId>,
+        with: Option<Value>,
+        approves: bool,
+    ) -> StoreResult<ClientCall>;
+    async fn answer_call(
+        &self,
+        id: crate::id::EffectId,
+        device: Option<crate::id::DeviceId>,
+        approves: bool,
+        given: CallAnswer,
+    ) -> StoreResult<ClientCall>;
+    /// The user says whether one that was handed over was done.
+    async fn settle_call(&self, id: crate::id::EffectId, done: bool) -> StoreResult<ClientCall>;
+    /// Send one again that nobody knows the end of, if the proof covers it.
+    async fn repeat_call(
+        &self,
+        id: crate::id::EffectId,
+        proof: CallProof,
+    ) -> StoreResult<ClientCall>;
+    /// Take all answers of the last turn, if there are all of them. They are given once.
+    async fn close_calls(&self, session: AgentId) -> StoreResult<Option<Vec<ClientCall>>>;
+    /// The Sessions whose answers are all there and did not go back yet.
+    async fn answered_calls(&self) -> StoreResult<Vec<AgentId>>;
 }
 
 #[allow(async_fn_in_trait)]

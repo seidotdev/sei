@@ -135,7 +135,7 @@ curl --unix-socket ~/.sei/daemon.sock http://sei/ag-ui -H 'Content-Type: applica
 - **Name the version you speak** in `protocolVersion`. `interactions` in `/ag-ui/capabilities` lists those that this Space speaks now. You get that version, or another one with the same first number. Without a version you get the default one.
 - **Limits:** a request holds 4 MiB at most, nested up to 120 levels deep.
 - **When your client disconnects,** only the watching ends. The Bot works on.
-- **Texts, images and documents** can be parts of a message if their data is in it. A part that is only an address is left out, and so are the tools of your application. The event `dev.sei.warnings` names what was left out.
+- **Texts, images and documents** can be parts of a message if their data is in it. A part that is only an address is left out. The tools of your application go to [an agent somewhere else](#tools-of-your-application) only. The event `dev.sei.warnings` names what was left out.
 
 A request that is not valid, or that you may not make, gets an HTTP status and starts nothing. Once the answer has begun, a failure is a `RUN_ERROR` event. Success is only what ends with `RUN_FINISHED` and its outcome: an answer that stops without one was cut off.
 
@@ -226,6 +226,40 @@ Once it was sent or cleared, a draft is over. Sei then refuses edits that still 
 **A panel stays in the version of A2UI in which it was first shown.** `panel.move` has a panel of a plugin described in another one (`to`, such as `a2ui@1.0`), if all of its data comes out the same. What was filled in stays, and buttons that were shown before do nothing any more.
 
 [An agent somewhere else](../cli/commands.md#bots-that-run-somewhere-else) can make panels too. They come with the turn that made them, and with `session.follow`, which first shows those that are open.
+
+### Tools of your application
+
+An agent that [runs somewhere else](../cli/commands.md#bots-that-run-somewhere-else) can use tools that your application has, and ask the user something. Sei passes that on and does none of it itself. Other Bots do not get these tools, and `dev.sei.warnings` says so.
+
+Offer the tools with each message, in `tools`, as AG-UI has them. What AG-UI has no field for stands in `metadata.sei`:
+
+```json
+{ "name": "add_event", "description": "Add an event to the calendar", "parameters": { "type": "object" },
+  "metadata": { "sei": { "effect": "write", "version": "2", "account": "ann@example.com", "target": "Work", "group": "calendar" } } }
+```
+
+| Field | What it says |
+|---|---|
+| `effect` | `read` if the tool changes nothing. Without it, Sei takes the tool for one that may change anything |
+| `account`, `target`, `version` | For whom and where it does something, and which version of it |
+| `group` | Another device with the same group may take a call over, if all other fields and the description are the same too |
+
+With `"tools": { "readOnly": true }` in `forwardedProps.sei`, only tools with the effect `read` go along.
+
+1. **Use a tool only for a `TOOL_CALL_START` whose ID is in `pendingToolCallIds`** of the end of the run. Sei tells it after the agent is done, so its input is final. The call is now for this device alone: it is never handed out again, also if your application stops. Write down its ID before you begin.
+2. **Send what it gave** as a message with the role `tool` and that `toolCallId`, in the next run. Put why it did not work in `error`. Pictures and documents can be parts of it if their data is in it.
+3. **Answer questions in `resume`.** The run then ended with the outcome `interrupt`. Each question can be answered from another device, with the right to approve.
+4. **The agent goes on once it has all answers.** Until then the run ends with a `result` that has the calls still `waiting` and why. New messages of the user wait too, and then go along.
+
+If your application does not know whether something was done, say so with the command `tool.answer` and the status `unknown`. It stays open until the user says what happened. Do not do it again: Sei refuses an equal call as long as nobody knows the end of the first one.
+
+| Operation | What it does |
+|---|---|
+| `tool.list` with `target` | What the agent of this Bot waits for |
+| `tool.take` with `call_id`, and `tool` with your own description of it | Take a call for this device that nobody has yet |
+| `tool.answer` with `call_id`, `status` and `content` or `error` | `status` is `done`, `failed`, `refused` or `unknown` |
+| `tool.allow` with `call_id` and `device_id` | Let a device take over a tool of the same group, or use one that changes something without the right to approve |
+| `tool.settle` with `call_id` and `done` | The user says whether a call was done that never got its answer |
 
 ### From another machine
 

@@ -18,6 +18,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 # Exact: the same picture must give the same bytes in every version of Sei.
 image = { version = "=0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jiff = "1.0.3"
+jsonschema = { version = "0.61.2", default-features = false }
 nix = { version = "0.31", features = ["dir", "feature", "fs", "net", "signal", "user"] }
 ring = "0.17"
 rutis = "0.25.2"

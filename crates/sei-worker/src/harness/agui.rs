@@ -8,7 +8,8 @@ use super::{
 };
 use crate::proxy::Class;
 use ag_ui::{
-    Event, InputContent, InputContentSource, MediaInputContent, Message, MessageId, RunAgentInput,
+    Event, InputContent, InputContentSource, MediaInputContent, Message, MessageId, ResumeEntry,
+    RunAgentInput, Tool, ToolCallId, ToolContent, ToolMessage,
     client::{
         AbortHandle, Error, MessageChangeKind, RunEnd, Thread, ThreadSnapshot, Transport,
         TransportStream, Update,
@@ -44,6 +45,8 @@ const MAX_INPUT: usize = 64 * 1024;
 
 /// How a tool is called that shows a panel. Only Sei itself names one like this.
 pub const PANEL: &str = "sei.panel";
+/// The same for one that asks something of the application.
+pub const ASKS: &str = "sei.asks";
 /// The kind of activity that a panel is.
 const ACTIVITY: &str = "a2ui-surface";
 const OPERATIONS: &str = "a2ui_operations";
@@ -68,6 +71,39 @@ struct Panels {
     /// What is filled in in the panels that want that with every message.
     #[serde(default)]
     models: Value,
+    #[serde(default)]
+    tools: Offer,
+    /// What the application answered to what the last turn asked of it.
+    #[serde(default)]
+    answers: Vec<Answer>,
+    #[serde(default)]
+    resume: Vec<ResumeEntry>,
+    /// The message only says so once more.
+    #[serde(default)]
+    alone: bool,
+}
+
+/// The tools of the application, which it uses itself.
+#[derive(Default, Deserialize)]
+struct Offer {
+    #[serde(default)]
+    tools: Vec<Tool>,
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    call: ToolCallId,
+    content: ToolContent,
+    error: Option<String>,
+}
+
+/// Whether an agent can be given this as what a tool gave.
+pub fn fits_answer(content: &Value) -> Result<(), String> {
+    if content.is_null() {
+        return Ok(());
+    }
+    let fits: Result<ToolContent, _> = serde_json::from_value(content.clone());
+    (fits.map(|_| ())).map_err(|e| format!("content is a text, or parts as AG-UI has them: {e}"))
 }
 
 #[derive(Clone, Deserialize)]
@@ -324,8 +360,9 @@ impl Session {
         let gone = || Undelivered::NotSent("the conversation with the agent is over".into());
         // What was done in a panel is not said once more in words, unless the agent knows nothing
         // of what came before.
-        let alone =
-            panels.did.is_some() && prompt == spec.prompt && spec.resume_thread_id.is_some();
+        let alone = (panels.did.is_some() || panels.alone)
+            && prompt == spec.prompt
+            && spec.resume_thread_id.is_some();
         let turn = Turn {
             id: id.clone(),
             message: (!alone).then_some(message),
@@ -513,11 +550,86 @@ impl Talk {
         }
     }
 
-    async fn answer(&mut self, turn: Turn) -> TurnEnd {
+    /// Put what the application answered into the conversation. Gives what its questions got, if
+    /// the agent waits for that. One that begins anew hears of it in words.
+    fn answered(&mut self, turn: &mut Turn) -> Vec<ResumeEntry> {
+        let waits = self.thread.unanswered_tool_calls();
+        for (n, one) in turn.panels.answers.drain(..).enumerate() {
+            if !waits.contains(&one.call) {
+                continue;
+            }
+            let answer = Message::Tool(ToolMessage {
+                id: format!("{}-answer-{n}", turn.id).into(),
+                tool_call_id: one.call,
+                content: one.content,
+                error: one.error,
+                ..Default::default()
+            });
+            if let Err(e) = self.thread.push_message(answer) {
+                eprintln!("sei: an answer did not go to the agent: {e}");
+            }
+        }
+        let asked = |one: &ResumeEntry| {
+            let asked = self.thread.interrupts().iter();
+            asked.clone().any(|asks| asks.id == one.interrupt_id)
+        };
+        turn.panels.resume.drain(..).filter(asked).collect()
+    }
+
+    /// Have the daemon keep what the agent asked of the application.
+    async fn asks(&mut self, out: &mpsc::Sender<Out>, news: &News) -> Result<Frame, String> {
+        let interrupts = self.thread.interrupts();
+        let about: Vec<_> = (interrupts.iter())
+            .filter_map(|asks| asks.tool_call_id.clone())
+            .collect();
+        let open = self.thread.unanswered_tool_calls();
+        let calls = self.thread.messages().iter().flat_map(|message| {
+            let calls = match message {
+                Message::Assistant(said) => said.tool_calls.as_deref(),
+                _ => None,
+            };
+            calls.unwrap_or_default().iter()
+        });
+        // A call that a question is about is answered with the question.
+        let calls: Vec<_> = calls
+            .filter(|call| open.contains(&call.id) && !about.contains(&call.id))
+            .map(|call| {
+                json!({ "id": call.id, "name": call.function.name,
+                    "arguments": call.function.arguments })
+            })
+            .collect();
+        let params = json!({ "calls": calls, "interrupts": interrupts });
+        if params.to_string().len() > MAX_PANEL {
+            return Err("the agent asked for too much at once".into());
+        }
+        let (answer, told) = oneshot::channel();
+        let tool = ASKS.to_owned();
+        let asked = Out::Diary {
+            tool,
+            params,
+            answer,
+        };
+        let _ = out.send(asked).await;
+        let gone = "Sei did not take what the agent asked for".to_owned();
+        let told = told.await.map_err(|_| gone)??;
+        let kept: Value = serde_json::from_str(&told).unwrap_or_default();
+        Ok(Frame::Used {
+            id: format!("{}-asks", news.turn),
+            name: ASKS.into(),
+            input: json!({ "calls": kept["calls"] }),
+            output: kept["said"].as_str().unwrap_or_default().into(),
+            failed: false,
+        })
+    }
+
+    async fn answer(&mut self, mut turn: Turn) -> TurnEnd {
         let before = drawn(self.thread.messages());
         let along = self.along(&turn.panels);
         self.thread.set_forwarded_props(along);
-        let (end, mut news) = self.run_one(&turn.id, turn.message, turn.heard).await;
+        self.thread
+            .set_tools(std::mem::take(&mut turn.panels.tools.tools));
+        let resume = self.answered(&mut turn);
+        let (mut end, mut news) = (self.run_one(&turn.id, turn.message, resume, turn.heard)).await;
         // How each panel stands at the end, in their order. What comes between is not shown by
         // itself.
         let changed: Vec<_> = {
@@ -533,6 +645,17 @@ impl Talk {
             let frame = self.show((id, panel), &turn.out, &mut news).await;
             let _ = self.said.send(frame).await;
         }
+        // Only now: up to its very end a call can still change, or fail with all the rest.
+        let waits =
+            !self.thread.unanswered_tool_calls().is_empty() || !self.thread.interrupts().is_empty();
+        if end == TurnEnd::Completed && waits {
+            match self.asks(&turn.out, &news).await {
+                Ok(frame) => {
+                    let _ = self.said.send(frame).await;
+                }
+                Err(reason) => end = TurnEnd::Failed { reason },
+            }
+        }
         end
     }
 
@@ -540,6 +663,7 @@ impl Talk {
         &mut self,
         turn: &str,
         message: Option<Message>,
+        resume: Vec<ResumeEntry>,
         heard: oneshot::Sender<Result<(), Undelivered>>,
     ) -> (TurnEnd, News) {
         let mut news = News {
@@ -562,9 +686,11 @@ impl Talk {
             }
         });
         *self.heard.lock().unwrap() = Some(heard);
-        let run = match message {
-            Some(message) => self.thread.send_message(message),
-            None => self.thread.run(),
+        let run = match (message, resume.is_empty()) {
+            (Some(message), true) => self.thread.send_message(message),
+            (None, true) => self.thread.run(),
+            (message, false) => (message.map_or(Ok(()), |m| self.thread.push_message(m)))
+                .and_then(|()| self.thread.resume_many(resume)),
         };
         let mut run = match run {
             Ok(run) => run,
@@ -647,18 +773,10 @@ fn judge(end: Option<RunEnd>, reported: bool) -> TurnEnd {
                 short(&message, 1000)
             ),
         },
-        Some(RunEnd::Interrupted { interrupts }) => {
-            let asks = interrupts.iter().find_map(|asks| asks.message.as_deref());
-            TurnEnd::Failed {
-                reason: format!(
-                    "the agent waits for a decision, which cannot be given here: {}",
-                    short(asks.unwrap_or("it did not say about what"), 1000)
-                ),
-            }
+        // What it waits for is asked next.
+        Some(RunEnd::Interrupted { .. } | RunEnd::SuccessWithPendingToolCalls { .. }) => {
+            TurnEnd::Completed
         }
-        Some(RunEnd::SuccessWithPendingToolCalls { .. }) => TurnEnd::Failed {
-            reason: "the agent waits for a tool that it was not given".into(),
-        },
         Some(RunEnd::Cancelled) => TurnEnd::Interrupted,
         Some(RunEnd::Aborted) => unknown(
             "Sei stopped listening. There is no way to tell whether the agent stopped as well",

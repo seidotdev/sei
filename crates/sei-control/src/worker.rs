@@ -1357,6 +1357,12 @@ impl<'a> TurnHost<'a> {
                         };
                         panels.take(redactor, asked).await
                     }
+                    Some(sei_worker::harness::ASKS) => {
+                        let (Some(panels), Some(redactor)) = (&self.panels, &self.bot) else {
+                            return Err(invalid("no such tool"));
+                        };
+                        panels.ask(redactor, asked).await
+                    }
                     Some("sei_find_results") => {
                         let derived = self.derived.ok_or_else(|| invalid("no such tool"))?;
                         let project = match &self.bot {

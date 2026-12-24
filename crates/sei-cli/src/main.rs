@@ -19,6 +19,7 @@ mod request;
 mod results;
 mod tasks;
 mod terminal;
+mod tool;
 mod trace;
 mod worker;
 use clap::{Parser, Subcommand};
@@ -100,6 +101,11 @@ enum Command_ {
     Results {
         #[command(subcommand)]
         action: results::Results,
+    },
+    /// See and answer what an agent that runs somewhere else asked for.
+    Tool {
+        #[command(subcommand)]
+        action: tool::Tool,
     },
     /// Create and use specialists that answer you and suggest work.
     Bot {
@@ -1000,6 +1006,7 @@ fn main() -> ExitCode {
             Command_::Provider { action } => return provider(&home, action).await,
             Command_::Outbound { action } => return outbound(&home, action).await.map_err(fail),
             Command_::Project { action } => return project(&home, action).await.map_err(fail),
+            Command_::Tool { action } => return tool::tool(&home, action).await.map_err(fail),
             Command_::Results { action } => {
                 return results::results(&home, action).await.map_err(fail);
             }

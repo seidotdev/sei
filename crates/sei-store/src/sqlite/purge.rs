@@ -520,6 +520,8 @@ pub(super) fn invalidate_bindings(tx: &Transaction<'_>, agents: &[AgentId]) -> R
             "UPDATE agents SET active_physical_session_id=NULL WHERE id=?",
             [agent.to_string()],
         )?;
+        // The thread that waits for answers is gone.
+        super::calls::withdraw(tx, &agent.to_string(), "what asked for it was taken back")?;
     }
     Ok(())
 }
@@ -748,6 +750,7 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
                     super::results::forget(tx, &agent, &turn)?;
                     super::memory::forget(tx, &agent, Some(&turn))?;
                     super::panels::forget(tx, &agent, Some(&turn))?;
+                    super::calls::forget(tx, &agent, &turn)?;
                 }
                 let changed = tx.execute(
                     "UPDATE timeline_events SET codec=254,payload_json='{}' WHERE id=? AND codec<>254

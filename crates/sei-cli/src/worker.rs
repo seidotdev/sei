@@ -104,7 +104,7 @@ impl At {
     }
 }
 
-fn invalid(why: impl Into<String>) -> LinkError {
+pub(super) fn invalid(why: impl Into<String>) -> LinkError {
     io::Error::new(io::ErrorKind::InvalidInput, why.into()).into()
 }
 

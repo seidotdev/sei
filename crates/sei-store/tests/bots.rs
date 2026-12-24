@@ -1,19 +1,19 @@
 //! Bots: where they may work, what they may start without asking, and what a pause stops.
 use futures_lite::future::block_on;
 use sei_store::{
-    AttentionStore, BotStore, BranchStore, ChannelStore, CheckStore, DutyStore, EffectStore,
-    FailureStore, FeedStore, FlowStore, HostStore, LimitStore, LinkStore, MemoryStore, NoteStore,
-    PanelStore, PluginStore, ProjectStore, PurgeStore, QueueStore, RaceStore, RequestStore,
-    ResultStore, ReviewStore, SearchIndex, SessionStore, StopStore, TakeoverStore, TaskStore,
-    TimelineStore, WorkspaceStore,
+    AttentionStore, BotStore, BranchStore, CallStore, ChannelStore, CheckStore, DeviceStore,
+    DutyStore, EffectStore, FailureStore, FeedStore, FlowStore, HostStore, LimitStore, LinkStore,
+    MemoryStore, NoteStore, PanelStore, PluginStore, ProjectStore, PurgeStore, QueueStore,
+    RaceStore, RequestStore, ResultStore, ReviewStore, SearchIndex, SessionStore, StopStore,
+    TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
     sqlite::{SearchDb, StorePool},
 };
 use sei_types::{
     error::{ErrorCode, SeiError},
     event::Outcome,
     id::{
-        AgentId, ButtonId, ChannelBindingId, ConnectorId, DeviceId, DraftId, EventId, ProjectId,
-        QueueItemId, WorkItemId, WorkspaceId,
+        AgentId, ButtonId, ChannelBindingId, ConnectorId, DeviceId, DraftId, EffectId, EventId,
+        ProjectId, QueueItemId, WorkItemId, WorkspaceId,
     },
     limit::{Reached, Window},
     memory::{Memory, MemoryChange, NewNote, Note},
@@ -21,16 +21,17 @@ use sei_types::{
         ActorKind, BotRole, CheckoutKind, DiaryChannel, ProjectKind, TrustRole, WorkItemKind,
     },
     store::{
-        BotChange, BotDraft, BotView, ChannelDraft, ChannelEvent, Choice, ConflictSide, CutPoint,
-        DelegatedSession, DiaryQuery, DraftChange, DraftEdit, DraftView, DueFlow, EffectClaim,
-        EffectIntent, EventFact, FailureNote, FeedCard, Finding, GateAnswer, GateAnswered,
-        Incoming, InputOrigin, Judged, Lane, Maker, Most, NewEvent, NewFinding, NextPart, NextStep,
-        PanelButton, PanelContent, PanelView, PartFact, PluginContent, ProjectRegistration,
-        Proposal, Proposed, PurgeRequest, PurgeTarget, QueueInput, RaceStart, ResultPage, Review,
-        RoundEnd, Rule, RunRequest, RunStarted, Schedule, SessionDelegation, SessionResumption,
-        SessionRewind, Shared, SharedResult, SliceReader, Stepped, StopScope, StoppedTurn,
-        StoreCaller, Subject, Takeover, Timing, Trial, TurnSettlement, Verdict, VerificationFact,
-        When, Wording, WorkItemChange, WorkItemDraft, WorkspaceCreate,
+        BotChange, BotDraft, BotView, CallAnswer, CallProof, ChannelDraft, ChannelEvent, Choice,
+        ConflictSide, CutPoint, DelegatedSession, DiaryQuery, DraftChange, DraftEdit, DraftView,
+        DueFlow, EffectClaim, EffectIntent, EventFact, FailureNote, FeedCard, Finding, GateAnswer,
+        GateAnswered, Incoming, InputOrigin, Judged, Lane, Maker, Most, NewCall, NewEvent,
+        NewFinding, NextPart, NextStep, PanelButton, PanelContent, PanelView, PartFact,
+        PluginContent, ProjectRegistration, Proposal, Proposed, PurgeRequest, PurgeTarget,
+        QueueInput, RaceStart, ResultPage, Review, RoundEnd, Rule, RunRequest, RunStarted,
+        Schedule, SessionDelegation, SessionResumption, SessionRewind, Shared, SharedResult,
+        SliceReader, Stepped, StopScope, StoppedTurn, StoreCaller, Subject, Takeover, Timing,
+        Trial, TurnSettlement, Verdict, VerificationFact, When, Wording, WorkItemChange,
+        WorkItemDraft, WorkspaceCreate,
     },
 };
 use serde_json::{Value, json};
@@ -6486,4 +6487,355 @@ fn a_check_that_only_fails_stops_and_asks_for_a_person() {
     s.found(&[]);
     assert!(card().is_none());
     assert_eq!(its_time(), 1);
+}
+
+/// Pair a device that may do anything.
+fn paired(s: &Space, n: char) -> DeviceId {
+    let id: DeviceId = format!("dev_01ARZ3NDEKTSV4RRFFQ69G5FA{n}").parse().unwrap();
+    let whole = json!([{ "permission": "workspace.write",
+        "target": { "space": block_on(s.pool.space_id()).unwrap() } }]);
+    let device = serde_json::from_value(json!({ "id": id,
+        "host_id": block_on(s.pool.init_space()).unwrap().host_id, "member_id": "owner",
+        "label": "d", "device_kind": "cli", "noise_public_key": n, "role": "owner",
+        "scopes_json": whole, "paired_via": "cli_token", "created_at": "now" }));
+    block_on(s.pool.pair_device(device.unwrap())).unwrap();
+    id
+}
+
+/// A tool as a device offers it.
+fn offered(account: &str, group: Option<&str>, effect: &str) -> Value {
+    json!({ "name": "book", "description": "Book a room", "parameters": {}, "version": "1",
+        "account": account, "target": "rooms", "group": group, "effect": effect })
+}
+
+fn wants(call: &str, about: &Value, room: u32) -> NewCall {
+    NewCall {
+        call: call.into(),
+        question: false,
+        name: "book".into(),
+        about: about.clone(),
+        input: json!({ "room": room }),
+        refused: None,
+    }
+}
+
+#[test]
+fn a_tool_of_the_application_goes_to_one_device_once_and_all_answers_go_back_together() {
+    let s = space();
+    let bot = s.create(&draft("scout", &[s.a])).unwrap().id;
+    let (phone, laptop) = (paired(&s, 'V'), paired(&s, 'W'));
+    let mut turns = (0..).map(|n| {
+        format!("psn_01ARZ3NDEKTSV4RRFFQ69G5F{n:02}")
+            .parse()
+            .unwrap()
+    });
+    let mut ask = |by, asked: &[NewCall]| {
+        block_on(
+            s.pool
+                .ask_client(bot, turns.next().unwrap(), by, asked.to_vec()),
+        )
+    };
+    let take = |id: EffectId, by: Option<DeviceId>, with: Option<&Value>, may: bool| {
+        block_on(s.pool.take_call(id, by, with.cloned(), may)).map_err(|e| e.message)
+    };
+    let answer = |id: EffectId, by: Option<DeviceId>, may: bool, given: CallAnswer| {
+        block_on(s.pool.answer_call(id, by, may, given)).map_err(|e| e.message)
+    };
+    let close = || block_on(s.pool.close_calls(bot)).unwrap();
+    let ready = || block_on(s.pool.answered_calls()).unwrap() == [bot];
+    let done = |text: &str| CallAnswer::Done(json!(text));
+
+    // Two tools and two questions in one turn.
+    let mine = offered("work", Some("rooms"), "write");
+    let local = offered("work", None, "read");
+    let question = |id: &str, until: Option<&str>| NewCall {
+        call: id.into(),
+        question: true,
+        name: "approval".into(),
+        about: json!({ "message": "Go on?", "expiresAt": until }),
+        input: Value::Null,
+        refused: None,
+    };
+    let late = "2020-01-01T00:00:00Z";
+    let asked = [
+        wants("c1", &mine, 1),
+        wants("c2", &local, 2),
+        question("i1", None),
+        question("i2", Some(late)),
+    ];
+    let set = ask(Some(phone), &asked).unwrap();
+    let ids: Vec<EffectId> = set.iter().map(|one| one.id).collect();
+    assert!(
+        set.iter()
+            .all(|one| one.set == ids[0] && one.state == "pending")
+    );
+    assert!(
+        ask(Some(phone), &asked).is_err(),
+        "the last ones are still open"
+    );
+    assert_eq!(s.cards().len(), 4);
+
+    // Another device: only if the user lets it, and only with the very same tool.
+    let other = offered("home", Some("rooms"), "write");
+    let why = take(ids[0], Some(laptop), Some(&mine), true).unwrap_err();
+    assert!(why.contains("sei tool allow"), "{why}");
+    let allow = |id, to| block_on(s.pool.allow_call(id, to)).map_err(|e| e.message);
+    allow(ids[0], Some(laptop)).unwrap();
+    for with in [Some(&other), None] {
+        let why = take(ids[0], Some(laptop), with, true).unwrap_err();
+        assert!(why.contains("not the one"), "{why}");
+    }
+    allow(ids[1], Some(laptop)).unwrap();
+    let why = take(ids[1], Some(laptop), Some(&local), true).unwrap_err();
+    assert!(why.contains("only the device"), "{why}");
+    // What changes something needs who may decide, and the device may have changed since.
+    let why = take(ids[0], Some(phone), Some(&mine), false).unwrap_err();
+    assert!(why.contains("may not decide"), "{why}");
+    assert!(take(ids[0], Some(phone), Some(&other), true).is_err());
+    // Both at once: one has it.
+    let both = std::thread::scope(|scope| {
+        let (id, mine, take) = (ids[0], &mine, &take);
+        let one = |by| scope.spawn(move || take(id, Some(by), Some(mine), true).is_ok());
+        [one(phone), one(laptop)].map(|one| one.join().unwrap())
+    });
+    assert_eq!(both.iter().filter(|got| **got).count(), 1);
+    let (has, not) = if both[0] {
+        (phone, laptop)
+    } else {
+        (laptop, phone)
+    };
+    for by in [has, not] {
+        assert!(take(ids[0], Some(by), Some(&mine), true).is_err());
+        assert!(allow(ids[0], Some(by)).is_err(), "it stays where it is");
+    }
+    // Only that device says what became of it. A question needs somebody who may decide.
+    assert!(answer(ids[0], Some(not), true, done("no")).is_err());
+    let refuse = || CallAnswer::Refused("no".into());
+    assert!(answer(ids[0], Some(has), true, refuse()).is_err());
+    assert!(answer(ids[1], Some(phone), true, done("not taken")).is_err());
+    assert!(answer(ids[2], Some(phone), false, done("yes")).is_err());
+    assert!(
+        answer(ids[3], Some(phone), true, done("yes"))
+            .unwrap_err()
+            .contains("too late")
+    );
+    answer(ids[3], Some(phone), true, refuse()).unwrap();
+    answer(ids[2], Some(laptop), true, done("yes")).unwrap();
+    assert!(
+        answer(ids[2], Some(phone), true, done("yes")).is_err(),
+        "it was answered"
+    );
+    answer(ids[1], Some(laptop), false, refuse()).unwrap();
+    assert!(close().is_none() && !ready(), "one is missing");
+    answer(ids[0], Some(has), true, done("booked")).unwrap();
+    // The same again changes nothing, and another one is refused.
+    answer(ids[0], Some(has), true, done("booked")).unwrap();
+    assert!(answer(ids[0], Some(has), true, done("other")).is_err());
+    assert!(ready());
+    let back = close().unwrap();
+    let states: Vec<_> = back.iter().map(|one| (&*one.call, &*one.state)).collect();
+    let expected = [
+        ("c1", "sent"),
+        ("c2", "dropped"),
+        ("i1", "sent"),
+        ("i2", "dropped"),
+    ];
+    assert_eq!(states, expected);
+    assert_eq!(back[0].answer, Some(json!("booked")));
+    assert!(close().is_none() && !ready(), "they go back once");
+    assert!(s.cards().is_empty());
+
+    // A stop holds back what nobody has yet.
+    let one = ask(None, &[wants("c1", &mine, 7)]).unwrap()[0].id;
+    let stop = block_on(s.pool.stop(&StoreCaller::Host, "stop", StopScope::Space)).unwrap();
+    assert!(
+        take(one, None, None, true)
+            .unwrap_err()
+            .contains("emergency")
+    );
+    block_on((s.pool).release(&StoreCaller::Host, "go", StopScope::Space, &stop.at, &[])).unwrap();
+    take(one, None, None, true).unwrap();
+
+    // Nobody knows what became of it: what does the same waits, whatever it is called.
+    answer(
+        one,
+        None,
+        true,
+        CallAnswer::Unknown("the app closed".into()),
+    )
+    .unwrap();
+    assert!(close().is_none(), "nothing goes on before that is clear");
+    let second = s.create(&draft("other", &[s.a])).unwrap().id;
+    let turn = "psn_01ARZ3NDEKTSV4RRFFQ69G5F99".parse().unwrap();
+    let asked = vec![wants("c9", &mine, 7), wants("c10", &mine, 8)];
+    let again = block_on(s.pool.ask_client(second, turn, None, asked)).unwrap();
+    let why = take(again[0].id, None, None, true).unwrap_err();
+    assert!(why.contains(&one.to_string()), "{why}");
+    take(again[1].id, None, None, true).unwrap();
+    assert!(allow(one, Some(phone)).is_err(), "nobody else gets it");
+    assert_eq!(
+        block_on(s.pool.settle_call(one, true)).unwrap().state,
+        "sent"
+    );
+    assert!(
+        block_on(s.pool.settle_call(one, false)).is_err(),
+        "it was said"
+    );
+    take(again[0].id, None, None, true).unwrap();
+    assert_eq!(close().unwrap().len(), 1);
+    assert_eq!(
+        block_on(s.pool.unsettled_effects()).unwrap(),
+        [],
+        "Sei itself sends none of them"
+    );
+    let state = |id| block_on(s.pool.client_call(id)).unwrap().state;
+    assert_eq!(
+        state(again[0].id),
+        "sending",
+        "a restart says nothing about it"
+    );
+}
+
+#[test]
+fn a_purge_leaves_nothing_of_a_call_but_that_nobody_knows_its_end() {
+    let s = space();
+    let bot = s.create(&draft("scout", &[s.a])).unwrap().id;
+    let other = s.create(&draft("other", &[s.a])).unwrap().id;
+    let mine = offered("ann@example.com", None, "write");
+    let first = s.turn(bot, "one", true);
+    let second = s.turn(other, "two", true);
+    let asked = vec![wants("call-one", &mine, 1), wants("call-two", &mine, 2)];
+    let set = block_on(
+        s.pool
+            .ask_client(bot, first.physical_session_id, None, asked),
+    )
+    .unwrap();
+    let [lost, waits] = [set[0].id, set[1].id];
+    let take = |id| block_on(s.pool.take_call(id, None, None, true)).map_err(|e| e.message);
+    take(lost).unwrap();
+    let why = CallAnswer::Unknown("ann closed the app".into());
+    block_on(s.pool.answer_call(lost, None, true, why)).unwrap();
+    s.end(&first, Outcome::Succeeded);
+    s.erase(&first);
+
+    let all = "SELECT group_concat(state||destination||payload_json||coalesce(last_error,'')||coalesce(receipt_json,''))
+        FROM effect_receipts";
+    let left: String = s.db().query_row(all, [], |r| r.get(0)).unwrap();
+    for word in ["ann", "room", "book", "call-"] {
+        assert!(!left.contains(word), "{word}: {left}");
+    }
+    assert!(s.cards().is_empty() && block_on(s.pool.open_calls(bot)).unwrap().is_empty());
+    assert!(take(waits).is_err(), "it went with the rest");
+    let state = "SELECT state FROM effect_receipts WHERE id=?1";
+    let state: String = (s.db().query_row(state, [waits.to_string()], |r| r.get(0))).unwrap();
+    assert_eq!(state, "withdrawn");
+    // What does the same is still held back, and the user can still say what happened.
+    let asked = vec![wants("c1", &mine, 1)];
+    let same = block_on(
+        s.pool
+            .ask_client(other, second.physical_session_id, None, asked),
+    )
+    .unwrap();
+    assert!(take(same[0].id).unwrap_err().contains(&lost.to_string()));
+    block_on(s.pool.settle_call(lost, false)).unwrap();
+    take(same[0].id).unwrap();
+}
+
+/// Something outside that drops what it knows, as long as it knows it.
+struct Target {
+    now: jiff::Timestamp,
+    /// What it did, and until when it knows that.
+    did: Vec<(EffectId, jiff::Timestamp)>,
+}
+
+impl Target {
+    const KNOWS: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
+
+    fn take(&mut self, key: EffectId, until: Option<jiff::Timestamp>) {
+        // It refuses what comes too late, so nothing is done after it forgot.
+        if until.is_some_and(|until| self.now >= until) {
+            return;
+        }
+        if !(self.did.iter()).any(|(id, until)| *id == key && self.now < *until) {
+            self.did.push((key, self.now + Self::KNOWS));
+        }
+    }
+}
+
+#[test]
+fn a_lost_call_is_sent_again_only_if_the_target_itself_keeps_it_from_being_done_twice() {
+    let s = space();
+    let bot = s.create(&draft("scout", &[s.a])).unwrap().id;
+    let phone = paired(&s, 'V');
+    let mine = offered("work", None, "write");
+    let turn = "psn_01ARZ3NDEKTSV4RRFFQ69G5F01".parse().unwrap();
+    let asked = vec![wants("c1", &mine, 1)];
+    let id = block_on(s.pool.ask_client(bot, turn, Some(phone), asked)).unwrap()[0].id;
+    block_on(s.pool.take_call(id, Some(phone), None, true)).unwrap();
+    let mut target = Target {
+        now: jiff::Timestamp::now(),
+        did: Vec::new(),
+    };
+    target.take(id, None);
+    let until = target.did[0].1;
+    let request: String = (s.db())
+        .query_row(
+            "SELECT request_sha256 FROM effect_receipts WHERE id=?",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let proof =
+        |key: EffectId, request: &str, account: &str, until: jiff::Timestamp| CallProof::Target {
+            key,
+            request_sha256: request.into(),
+            account: account.into(),
+            until: until.to_string(),
+        };
+    let good = proof(id, &request, "work", until);
+    let lost = || {
+        let lost = CallAnswer::Unknown("no receipt".into());
+        block_on(s.pool.answer_call(id, Some(phone), true, lost)).unwrap();
+    };
+    let again = |proof: &CallProof| {
+        block_on(s.pool.repeat_call(id, proof.clone()))
+            .map(|one| one.state)
+            .map_err(|e| e.message)
+    };
+    assert!(again(&good).is_err(), "it is not lost");
+    lost();
+    let elsewhere: EffectId = "eff_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap();
+    let past = target.now - Target::KNOWS;
+    for (bad, why) in [
+        (CallProof::Said, "nothing proves"),
+        (proof(elsewhere, &request, "work", until), "same one"),
+        (proof(id, "0", "work", until), "same one"),
+        (proof(id, &request, "home", until), "another account"),
+        (proof(id, &request, "work", past), "does not remember"),
+    ] {
+        let said = again(&bad).unwrap_err();
+        assert!(said.contains(why), "{said}");
+    }
+    // Within its time a second one is dropped; what is under way for too long is refused there.
+    assert_eq!(again(&good).unwrap(), "sending");
+    assert!(again(&good).is_err(), "one at a time");
+    target.take(id, Some(until));
+    target.now = until;
+    target.take(id, Some(until));
+    assert_eq!(target.did.len(), 1, "it was done once");
+    // Not for ever, and not for a device that lost its access.
+    lost();
+    let revoke = sei_types::schema::RevocationReason::LostDevice;
+    assert_eq!(again(&good).unwrap(), "sending");
+    lost();
+    assert!(again(&good).unwrap_err().contains("often enough"));
+    s.db()
+        .execute(
+            "UPDATE effect_receipts SET attempts=1 WHERE id=?",
+            [id.to_string()],
+        )
+        .unwrap();
+    block_on(s.pool.revoke_device(phone, revoke)).unwrap();
+    assert!(again(&good).unwrap_err().contains("no access"));
+    assert_eq!(block_on(s.pool.client_call(id)).unwrap().state, "unknown");
 }

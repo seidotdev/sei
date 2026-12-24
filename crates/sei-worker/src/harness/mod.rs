@@ -6,7 +6,7 @@ mod capture;
 mod claude;
 mod codex;
 mod diary;
-pub use agui::PANEL;
+pub use agui::{ASKS, PANEL, fits_answer};
 pub use diary::SHARED;
 pub mod installer;
 mod lines;

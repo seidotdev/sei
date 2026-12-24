@@ -7,7 +7,7 @@ use crate::{
     ui::{Drawn, Interface, NOTHING, Refusal, Scene, Taken, Up},
 };
 use sei_link::{follow::Seen, rpc::Told};
-use sei_types::error::SeiError;
+use sei_types::{error::SeiError, store::ClientCall};
 use serde_json::{Value, json};
 
 pub(super) struct Plain;
@@ -40,6 +40,8 @@ impl Interaction for Plain {
                     parts: vec![Part::Text(text)],
                 }],
                 context: Vec::new(),
+                answers: Vec::new(),
+                offers: None,
             }),
             _ => return Err(invalid("either say or do something")),
         };
@@ -163,6 +165,10 @@ impl Teller for Tells {
         String::new()
     }
 
+    fn calls(&mut self, _: &[ClientCall]) -> String {
+        String::new()
+    }
+
     fn answers(&mut self, input: &str) {
         self.mine = Some((input.to_owned(), false));
     }
@@ -199,6 +205,7 @@ impl Teller for Tells {
     fn end(&mut self, end: End) -> String {
         line(&match end {
             End::Done(result) => json!({ "done": result }),
+            End::Waits(calls, questions, _) => json!({ "waits": calls.len() + questions.len() }),
             End::Cancelled => json!({ "cancelled": true }),
             End::Failed(e) => json!({ "failed": e.message }),
         })
