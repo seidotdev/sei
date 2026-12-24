@@ -7249,12 +7249,14 @@ fn a_bot_has_paused_work_tried_again_once_and_only_while_the_user_lets_it() {
     assert_eq!(fail(one, "no net"), 1);
     refused(one, "tried again already");
     let answer = |id| block_on(s.pool.resolve_flow(id, &card(id).version, true));
+    let was = card(one).version;
     answer(one).unwrap();
     assert_eq!(
         fail(one, "no net"),
         5,
         "the user's own try goes on as before"
     );
+    assert_ne!(card(one).version, was, "an answer to it is used up");
     refused(one, "tried again already");
     assert_eq!(may(bot), [two, three]);
     // A step that succeeded makes it new.

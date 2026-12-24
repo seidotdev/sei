@@ -370,6 +370,7 @@ fn nothing_that_lasts_keeps_a_device_from_stopping_everything() {
             "data": b64(b"while :; do echo flood-flood-flood; done\r") });
         does(&mine, "command", "surface.input", with).await.unwrap();
         // Nobody reads any of these.
+        let began = Instant::now();
         let large = events(home, &done, "tool.result").await.pop().unwrap();
         let what = json!({ "agent_id": done, "event_id": large });
         let mut unread = Vec::new();
@@ -390,7 +391,9 @@ fn nothing_that_lasts_keeps_a_device_from_stopping_everything() {
             }
         };
         assert_eq!(refused, 429);
-        assert!((4..=7).contains(&watching.len()), "{}", watching.len());
+        // A connection that nobody reads for five seconds is closed, which makes room.
+        let most = if began.elapsed().as_secs() < 5 { 7 } else { 8 };
+        assert!((4..=most).contains(&watching.len()), "{}", watching.len());
         // It still commands.
         let start = Instant::now();
         let stop = does(&mine, "command", "estop.trigger", json!({ "wait": false })).await;
