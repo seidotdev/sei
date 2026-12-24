@@ -532,7 +532,9 @@ fn one_run_watches_many_things_and_the_end_of_one_is_not_the_end_of_all() {
         |name: &str| json!({ "operation": "session.attach", "arguments": { "target": name } });
     allow(home, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let feed = json!({ "operation": "feed.watch", "arguments": { "cards": true } });
-    let all = json!({ "resources": [feed, session("@left"), session("@right")] });
+    // The last one did not ask for the cards, and does not get them.
+    let plain = json!({ "operation": "feed.watch" });
+    let all = json!({ "resources": [feed, session("@left"), session("@right"), plain] });
     let watching = Watching::new(home, "watch", all);
     let heard = |n: usize, text: &str| {
         let events = watching.of("dev.sei.agent.event");
