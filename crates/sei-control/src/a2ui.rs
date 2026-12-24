@@ -52,7 +52,8 @@ fn processor(options: ValidateOptions) -> MessageProcessor {
     let mut all = MessageProcessor::with_options(options).accepting_version(A2uiVersion::V1_0);
     let basic = SchemaBundle::for_version(A2uiVersion::V1_0).expect("the official schemas");
     let own = SchemaBundle {
-        catalog: serde_json::from_str(include_str!("a2ui/catalog-1.json")).expect("a catalog"),
+        catalog: serde_json::from_str(include_str!("../../../conformance/a2ui-1.0/catalog-1.json"))
+            .expect("a catalog"),
         ..basic.clone()
     };
     for (id, bundle) in [(BASIC, basic), (SEI, own)] {

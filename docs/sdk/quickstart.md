@@ -230,7 +230,7 @@ The panel comes as an `ACTIVITY_SNAPSHOT`. Its `content` has the messages of A2U
    { "version": "1.0", "action": { "name": "send", "surfaceId": "…", "sourceComponentId": "ok",
        "timestamp": "2026-12-24T06:25:00Z", "context": { "branch": "dev" } } }
    ```
-- **There are two catalogs.** The basic one of A2UI has all that plugins need. With `https://sei.dev/a2ui/catalogs/v1/catalog.json` your client can draw a diff and an approval in its own way. It is in `crates/sei-control/src/a2ui/catalog-1.json`, and nothing has to be loaded from that address.
+- **There are two catalogs.** The basic one of A2UI has all that plugins need. With `https://sei.dev/a2ui/catalogs/v1/catalog.json` your client can draw a diff and an approval in its own way. It is in `conformance/a2ui-1.0/catalog-1.json`, and nothing has to be loaded from that address.
 - **Test your client** with the cases in `conformance/a2ui-1.0`.
 
 **Keep what the user fills in.** Sei keeps it for all devices of the user until it is sent, also over a restart. No agent and no plugin gets it by that.
