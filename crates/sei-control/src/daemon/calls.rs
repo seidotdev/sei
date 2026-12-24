@@ -256,6 +256,7 @@ pub(super) async fn go_on(
             offer_of(shared, asked).await?
         }
     };
+    let key = format!("calls:{}", first.set);
     let (_, redactor) = approved_env(shared, None, &Value::Null).await?;
     let said: Vec<_> = open.iter().map(spelled).collect();
     let said = format!("The application answered.\n{}", said.join("\n"));
@@ -264,7 +265,7 @@ pub(super) async fn go_on(
         attach: vec![Attach::Upload {
             upload: attachments::done(shared, by, &what).await?,
         }],
-        idempotency_key: format!("calls:{}", first.set),
+        idempotency_key: key.clone(),
         session_id: session,
         content: redactor.all(&said).text,
         pass_env: Vec::new(),
@@ -276,14 +277,18 @@ pub(super) async fn go_on(
         turn: None,
         attended: false,
     };
-    let sent = shared.store.enqueue(&input).await?;
-    Ok(Some(sent.queue_item_id))
+    match shared.store.enqueue(&input).await {
+        Ok(sent) => Ok(Some(sent.queue_item_id)),
+        // The last answer and the one who gave it both come here. One of them was first.
+        Err(e) if e.code == ErrorCode::ConflictIdempotency => shared.store.queued_as(&key).await,
+        Err(e) => Err(e),
+    }
 }
 
 /// Put all answers with the message that goes to the agent now. They are gone here after that.
 pub(super) async fn along(
     shared: &Shared,
-    session: AgentId,
+    (session, turn): (AgentId, PhysicalSessionId),
     attached: &mut [Value],
 ) -> Result<(), SeiError> {
     let at = attached
@@ -300,7 +305,7 @@ pub(super) async fn along(
             "the agent waits for answers to what it asked; see `sei tool list`",
         ));
     }
-    let Some(all) = shared.store.close_calls(session).await? else {
+    let Some(all) = shared.store.close_calls(session, turn).await? else {
         return Ok(());
     };
     let (_, redactor) = approved_env(shared, None, &Value::Null).await?;

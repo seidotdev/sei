@@ -27,3 +27,4 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       - run: cargo install wasm-bindgen-cli --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')" --locked
       - run: bash scripts/check-web.sh
+      - run: bash scripts/check-example.sh

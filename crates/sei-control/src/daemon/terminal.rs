@@ -129,8 +129,10 @@ pub(super) async fn list(view: &View) -> Result<Value, SeiError> {
         if let Caller::Device(device) = view.caller {
             let project = view.shared.store.workspace(surface.workspace_id).await?;
             let target = GrantTarget::Project(project.project_id);
-            if !sees(view, device, target).await? {
-                continue;
+            match may(view, device, Permission::TerminalRead, target, false).await {
+                Ok(()) => {}
+                Err(e) if e.code == ErrorCode::ScopeForbidden => continue,
+                Err(e) => return Err(e),
             }
         }
         surfaces.push(surface);

@@ -48,7 +48,11 @@ pub(super) async fn cards(view: &View) -> Result<Vec<FeedCard>, SeiError> {
 }
 
 pub(super) async fn list(view: &View, params: &Value) -> Result<Value, SeiError> {
-    let mut cards = cards(view).await?;
+    listed(cards(view).await?, params)
+}
+
+/// The cards as a client asked for them.
+pub(super) fn listed(mut cards: Vec<FeedCard>, params: &Value) -> Result<Value, SeiError> {
     let needs_you = cards.iter().filter(|card| card.needs_you).count();
     match params["filter"].as_str() {
         None | Some("all") => {}

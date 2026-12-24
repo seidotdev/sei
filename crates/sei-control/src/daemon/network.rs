@@ -604,6 +604,8 @@ async fn owner(shared: &Shared) -> Result<String, SeiError> {
 
 /// Invite one device. Another device can only give what it has itself, and only while it has it.
 pub(super) async fn invite(shared: &View, params: &Value) -> Result<Value, SeiError> {
+    let known = ["allow", "scope", "label", "relay", "worker", "preset"];
+    knows(params, &known)?;
     let by = match shared.caller {
         Caller::Local(_) => None,
         Caller::Device(id) => Some(id),
@@ -772,7 +774,14 @@ fn grants(space: sei_types::id::SpaceId, params: &Value) -> Result<Vec<DeviceGra
 /// Give a paired device other access than it has. Its connection ends, and it finds the new
 /// access when it comes back.
 pub(super) async fn set_access(view: &View, params: &Value) -> Result<Value, SeiError> {
+    knows(params, &["device_id", "allow", "scope"])?;
     let id = device_id(params)?;
+    if params["allow"].is_null() {
+        return Err(error(
+            ErrorCode::InvalidParams,
+            "allow is required: all that this device may do from now on",
+        ));
+    }
     let grants = grants(view.store.space_id().await?, params)?;
     let by = match view.caller {
         Caller::Local(_) => None,

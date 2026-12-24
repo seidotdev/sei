@@ -98,27 +98,44 @@ impl Pace {
     }
 }
 
-/// Tell a client what is worth a notice, until it leaves.
-pub(super) async fn watch(stream: &mut UnixStream, view: &View, id: String) -> bool {
+/// Tell a client what is worth a notice, until it leaves. One that shows the feed itself also gets
+/// the `cards`, at first and each time that they changed.
+pub(super) async fn watch(
+    stream: &mut UnixStream,
+    view: &View,
+    id: String,
+    params: &Value,
+) -> bool {
     let (read, mut write) = stream.split();
     let mut pace = Pace::default();
     let here = matches!(view.caller, Caller::Local(_));
     let mut closing = view.closing.subscribe();
+    let mut shown = None;
     loop {
         let looked = async {
             view.still_allowed().await?;
             let cards = feed::cards(view).await?;
             let mode = view.store.presence().await?;
-            Ok::<_, SeiError>((cards, mode, !view.store.stops().await?.is_empty()))
+            let list = match params["cards"] == true {
+                true => Some(feed::listed(cards.clone(), params)?),
+                false => None,
+            };
+            let stopped = !view.store.stops().await?.is_empty();
+            Ok::<_, SeiError>((cards, mode, stopped, list))
         };
-        let (cards, mode, stopped) = match looked.await {
+        let (cards, mode, stopped, list) = match looked.await {
             Ok(looked) => looked,
             Err(e) => return reply(&mut write, id, Err(e)).await.is_ok(),
         };
         let now = tokio::time::Instant::now();
-        for data in pace.next(now, mode, here, stopped, &cards) {
+        let notices = pace.next(now, mode, here, stopped, &cards);
+        let changed = list.filter(|list| shown.as_ref() != Some(list));
+        shown = changed.clone().or(shown);
+        let told = (changed.into_iter().map(|list| ("feed.cards", list)))
+            .chain(notices.into_iter().map(|notice| ("feed.notice", notice)));
+        for (topic, data) in told {
             let frame = crate::live::Frame {
-                topic: "feed.notice",
+                topic,
                 position: sei_types::envelope::Position::Live {
                     ephemeral: Default::default(),
                 },

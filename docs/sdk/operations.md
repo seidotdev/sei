@@ -1,0 +1,353 @@
+# Operations
+
+What a client can ask of a Space, by name. The [libraries](quickstart.md) take these names in `call`, and any [client for AG-UI](quickstart.md#operations-of-sei) in `forwardedProps.sei`.
+
+- **Ask your Space what you may use.** `/ag-ui/capabilities` lists the operations that this device has the right to, in the version of Sei that runs there.
+- **The right** is the one that a [paired device](../cli/commands.md#rights-of-a-device) needs. With `*` it needs it for the whole Space, and not only for a project or a Session.
+- **`?` marks what you can leave out.** All other arguments are needed. Sei does not know an argument that is not listed here.
+- **An answer is JSON.** It can have fields that this page does not name, and gets more of them in time. Ignore those that you do not know.
+- **IDs say what they are of:** `prj_` a project, `agt_` a Session or a Bot, `wrk_` a Task or a Goal, `wks_` a workspace, `gat_` an approval, `cpk_` a checkpoint, `evt_` an entry of the history, `srf_` a terminal, `dev_` a device.
+- **What can change something needs an ID of its own,** so that it is done once: see [Requests that change something](quickstart.md#requests-that-change-something).
+- **What starts work answers when the turn is over.** With `"background": true` it answers as soon as the work was accepted.
+- **A path is one on the machine of the Space.** `pass_env`, and what erases history, work only there, through its [own socket](quickstart.md#clients-for-ag-ui).
+- **What cannot be seen from a name:** a duration such as `every` is text, as `"30m"`. `bind`, `unbind`, `allow`, `scope`, `depends_on` and `events` are lists. `matches` has a text for each path, as `{"branch": "main"}`. `earlier` is `[["question", "answer"]]`, `off` is `true`, `tail` is a number of lines, and `env` of `tools.add` names [credentials](../cli/commands.md), never their values.
+- **Times** are in UTC, such as `2026-12-24T06:25:00Z`. Costs are in millionths of a US dollar.
+
+## What the main answers have
+
+| Operation | In the answer |
+|---|---|
+| `project.list` | A list of `project_id`, `path` |
+| `project.register` | `project_id`, `root_path` |
+| `workspace.create` | `workspace` with `workspace_id`, `root_path`, `branch` |
+| `session.list` | A list of `session_id`, `title`, `status`, `project_id`, `provider`. It has no Bots |
+| `session.exec`, `session.resume`, `work_item.run_again` | `session` with `session_id`, and once the turn is over `outcome` with `message` and `changed_files` |
+| `agent.send` | `queue_item_id`, `status` |
+| `agent.queue_list` | `items`, each with `queue_item_id`, `status`, `content`, `outcome`. `needs_review` marks one whose end nobody knows, and `reason` says why |
+| `agent.ask` | `answer`, in the `result` of the run |
+| `bot.list` | A list of `id`, `slug`, `title`, `projects`, and `paused_at` if it is paused |
+| `work_item.create` | `work_item_id` |
+| `work_item.board` | A list of `id`, `title`, `lifecycle`, `runs`, each run with `run_id`, `outcome` |
+| `result.list` | A list of `result`, `task`, `title`, `summary`, `state` |
+| `feed.list` | `cards`, and how many `needs_you` |
+| `gate.list` | A list of `gate_id`, `title`, `status`, `session_id`, `requests`, each request with `what`, `tool`, `params` |
+| `estop.status` | `stops`, each with `at`, `scope`, `turns` |
+| `diary.read` | `entries`, each with `seq`, `id`, `kind`, `text`; `more`, and `before_seq` for the next page |
+| `diary.search` | A list of `agent_id`, `event_id`, `date`, `excerpt` |
+| `surface.open`, `surface.list` | `surface`, or a list `surfaces`, with `id`, `workspace_id`, `name` |
+| `checkpoint.list` | A list of `id`, `kind`, `captured_at` |
+| `usage.get` | `models`, each with `provider`, `model`, `input_tokens`, `output_tokens`, `cost_microusd` |
+| `tool.list` | `calls`, each with `id`, `name`, `input`, `state`, `by` |
+| `device.list` | `devices`, each with `id`, `label`, `scopes_json` (its rights, each a `permission` and a `target`), `last_seen_at`, `revoked_at` |
+| `space.address` | `link`, `paths` with `direct` and `relay` |
+
+An operation that was refused ends with [an error](quickstart.md#operations-of-sei).
+
+## Projects
+
+| Operation | Kind | Right | Arguments | What it does |
+|---|---|---|---|---|
+| `project.list` | query | `workspace.read` |  | The projects, each with `project_id` and `path` |
+| `project.register` | command | `workspace.manage` * | `path` | Add the folder `path` on the machine of the Space. Gives the `project_id` |
+| `project.remove` | command | `workspace.manage` * | `project_id` | Take a project off the list. Its files and history stay |
+| `project.restore` | command | `workspace.manage` * | `project_id` | Put it back |
+| `project.inspect` | query | `workspace.manage` * | `project_id` | The project's own configuration, its `config_sha256` and whether you approved it |
+| `project.approve_config` | command | `workspace.manage` * | `project_id`, `config_sha256` | Approve exactly that configuration |
+| `project.harness_env` | command | `system.control` * | `project_id`, `allow?` | The names of the variables that coding CLIs may receive. `allow` replaces the list |
+| `project.outbound` | command | `workspace.manage` * | `project_id`, `allow?` | The credentials that Sessions in a sandbox may use, such as `llm:work:m1`. `allow` replaces the list |
+| `project.results` | command | `workspace.manage` * | `project_id`, `share?`, `read?` | Whether results of its Tasks are shared with other projects, and whether its Tasks see theirs |
+| `project.apply` | command | `workspace.manage` * | `project_id`, `line?`, `commit?` | Without `commit`, look at what was delivered and is not in the folder yet. With the `commit` of that answer, bring it in |
+
+## Bots
+
+| Operation | Kind | Right | Arguments | What it does |
+|---|---|---|---|---|
+| `bot.list` | query | `workspace.read` * | `bot?` | All Bots, or one. `choice` is what it runs on, `dispatch` what it may start by itself |
+| `bot.create` | command | `automation.manage` * | `slug`, `specialty`, `title?`, `harness?`, `model?`, `projects?` | Make a specialist. `projects` are IDs |
+| `bot.change` | command | `automation.manage` * | `bot`, `change`, … | `change` is one of the rows below |
+| `bot.memory` | query | `automation.manage` * | `bot`, `version?`, `history?` | What a Bot keeps in mind, now or in an earlier `version` |
+| `bot.change_memory` | command | `automation.manage` * | `bot`, `change`, … | `change` is one of the rows below |
+| `bot.tidy_memory` | command | `automation.manage` * | `bot` | Let its model put the notes in order now |
+
+| `bot.change` with `change` | More arguments | What it does |
+|---|---|---|
+| `choose` | `harness`, `model?` | Run it on this coding CLI |
+| `projects` | `bind?`, `unbind?` | The projects that it works for |
+| `allow_dispatch` | `project_id`, `max_open`, `days` | Let it start Tasks there by itself, at most so many at a time and for so long |
+| `propose_first` | `project_id` | It only suggests again |
+| `read_task` | `task_id`, `allow` | Whether it may read the history of this Task |
+| `restore` | `grant_id` | Give back what an emergency stop suspended |
+| `pause`, `resume` | | Stop all that it leads, or go on |
+
+| `bot.change_memory` with `change` | More arguments | What it does |
+|---|---|---|
+| `specialty` | `text` | What it is there for |
+| `add` | `text`, `project_id?` | One more note |
+| `import` | `text`, `file`, `project_id?` | A note for each paragraph of a text. `file` says where it is from |
+| `correct` | `note`, `text` | Other words for the note with this number |
+| `forget` | `note` | Without it from now on |
+| `restore` | `version` | All as it was then |
+
+## Tasks and Goals
+
+| Operation | Kind | Right | Arguments | What it does |
+|---|---|---|---|---|
+| `work_item.board` | query | `workspace.read` * | `work_item_id?` | All Tasks and Goals, or one, with their `runs` |
+| `work_item.goals` | query | `workspace.read` * |  | The Goals that are open, with how far they are |
+| `work_item.create` | command | `automation.manage` * | `project_id`, `title`, … | Make a Task. See [below](#a-new-task) |
+| `work_item.edit` | command | `automation.manage` * | `work_item_id`, `title?`, `objective?`, `done_when?`, `ongoing?`, `verify?`, `repair_attempts?` | Change its text. A run that is under way keeps the old one |
+| `work_item.update` | command | `automation.manage` * | `work_item_id`, `depends_on?`, `not_depends_on?`, `goal_id?`, `max_open?`, `max_drafts?`, `budget?`, `share_results?` | Change what it waits for, belongs to or may cost |
+| `work_item.copy` | command | `automation.manage` * | `work_item_id`, `title?`, `draft?` | New work with the same text |
+| `work_item.run_again` | command | `automation.manage` * | `work_item_id`, `harness?`, `model?`, `workspace_id?`, `on?`, `sandbox?`, `pass_env?`, `fresh_context?`, `reviewed?`, `background?` | Start it, for the first time or again. `on` names another Task whose files it goes on with. `fresh_context` says why the conversation starts anew |
+| `run.retry` | command | `automation.manage` * | `run_id`, `pass_env?`, `background?` | Try a run that failed once more, exactly as it was |
+| `work_item.schedule` | command | `automation.manage` * | `work_item_id`, and one of `cron`, `every`, `at`, `on` or `off` | Run it by itself. `zone?` goes with `cron` and `at`; `events` and `matches` go with `on`, a channel. `harness?`, `model?`, `workspace_id?` and `pass_env?` are for its runs |
+| `work_item.approve` | command | `automation.manage` * | `work_item_id` | Approve a draft or a suggestion, which then starts |
+| `work_item.allow` | command | `automation.manage` * | `work_item_id`, `days?` | Let a check suggest work by itself for so many days |
+| `work_item.complete` | command | `automation.manage` * | `work_item_id` | Accept what it delivered |
+| `work_item.cancel` | command | `automation.manage` * | `work_item_id` | End it without a result |
+| `work_item.end` | command | `automation.manage` * | `work_item_id` | End a Goal that goes on until you end it |
+| `work_item.look` | command | `automation.manage` * | `work_item_id` | Say that you looked at a Goal that stands still |
+| `work_item.lead` | command | `automation.manage` * | `work_item_id`, `bot`, `seen?` | Give it to another Bot. Without `seen`, only look at what would move. With the `seen` of that answer, do it |
+| `work_item.deliver` | command | `automation.manage` * | `work_item_id`, `to?` | Deliver the checked result to the main line, or to the branch `to` |
+| `work_item.failures` | query | `automation.manage` * | `work_item_id` | What the next run is told about earlier failures |
+| `work_item.note_failure` | command | `automation.manage` * | `work_item_id`, `failure_id`, `ignored?`, `says?` | Correct one of them, or leave it out |
+| `work_item.submit` | command | `automation.manage` * | `program`, `project_id`, `title`, `objective?`, `done_when?` | Hand in a draft in the name of a program |
+| `work_item.submitted` | query | `automation.manage` * | `program`, `work_item_id` | What became of it |
+| `result.list` | query | `workspace.read` * | `project_id` | What Tasks found and handed in |
+| `result.judge` | command | `automation.manage` * | `result`, `holds` | Say whether a result holds |
+| `review.get` | query | `workspace.read` * | `work_item_id` | The independent review of a Task |
+| `review.start` | command | `automation.manage` * | `work_item_id`, `with?` | Have it reviewed, by `with` such as `claude` or `claude:opus` |
+| `race.start` | command | `automation.manage` * | `work_item_id`, `with`, `from?`, `include?`, `fails_now?`, `auto_pick?`, `repair_attempts?`, `sandbox?`, `pass_env?` | Let several candidates do one Task. `with` is a list such as `["codex", "claude:opus"]` |
+| `race.get` | query | `workspace.read` * | `work_item_id` | The candidates side by side, and the `version` that a choice is for |
+| `race.pick` | command | `automation.manage` * | `work_item_id`, `version`, `stop_others?` | Take this candidate. `work_item_id` is that of the candidate |
+| `race.unpick` | command | `automation.manage` * | `work_item_id` | Take the choice back |
+| `race.auto_pick` | command | `automation.manage` * | `work_item_id`, `on` | Pick by itself if exactly one is good |
+
+### A new Task
+
+`work_item.create` takes `project_id`, `title` and any of these:
+
+| Argument | What it is |
+|---|---|
+| `kind` | `task`, `goal`, or `check` for something that is looked at again and again. A check needs `read`, a list such as `["tickets:/open"]` |
+| `objective`, `done_when` | What is to be done, and when it is done |
+| `verify`, `repair_attempts` | The command that decides whether it is done, and how often it may be repaired |
+| `goal_id`, `parent_id`, `depends_on` | The Goal it belongs to, the Task it is a part of, and the Tasks it waits for |
+| `budget` | `{"maxUsdPerTaskEstimated": 5, "maxTokensPerTask": 200000}`, or one of the two |
+| `draft`, `ongoing`, `notify` | Only a draft; a Goal that goes on until you end it; a card when it is done |
+| `review`, `no_review` | An independent review is needed; you need not accept it yourself |
+| `from_task_id` | The Task that it came out of |
+
+## Sessions and messages
+
+`target` is the ID or the title of a Session, or a Bot such as `@sei`. Only a Session can be the `target` of `session.resume`, `agent.switch_provider`, `agent.fork`, `agent.rewind` and `agent.export_native`.
+
+| Operation | Kind | Right | Arguments | What it does |
+|---|---|---|---|---|
+| `session.list` | query | `workspace.read` | `copied?` | The Sessions, newest first. `copied` also lists those of an opened copy |
+| `agent.get` | query | `workspace.read` | `target` | One Session, with its `turn`, its `context` and its `inputs` |
+| `session.recent` | query | `automation.manage` * | `cwd` | The last Session in a folder. Only for a program on the machine of the Space |
+| `session.exec` | command | `automation.manage` * | `project_id` or `workspace_id`, `prompt`, `harness?`, `model?`, `attach?`, `verify?`, `repair_attempts?`, `pass_env?`, `background?` | Start a Session |
+| `session.resume` | command | `automation.manage` * | `target`, `prompt`, `harness?`, `model?`, `attach?`, `rebuild?`, `verify?`, `repair_attempts?`, `pass_env?`, `background?` | Go on with a Session that is not at work. `rebuild` starts the conversation of the CLI anew from the history |
+| `agent.send` | command | `workspace.write` * | `target`, `content`, `attach?`, `urgency?`, `turn?`, `pass_env?` | Put a message in the queue. `urgency` is `queued`, or `steer` for guidance to the `turn` under way. `attach` lists `{"upload": …}`, or `{"event": …, "n": …}` for a file that went with an earlier message |
+| `agent.queue_list` | query | `workspace.read` | `target`, `queue_item_id?`, `wait?` | What waits, and what became of a message. With `wait`, the answer comes when that message is over |
+| `agent.queue_move` | command | `workspace.write` * | `queue_item_id`, `first` or `before` | Move a message to the front, or before another one |
+| `agent.queue_recall` | command | `workspace.write` | `queue_item_id` | Take a message back that was not sent yet |
+| `agent.queue_resume` | command | `workspace.write` * | `target`, `reviewed?`, `discard?` | Send on after a stop. `reviewed` names the message whose end nobody knows and that you looked at; `discard` drops all that waits |
+| `agent.steer` | command | `workspace.write` * | `queue_item_id`, `turn?` | Make a waiting message guidance for the turn under way |
+| `session.stop` | command | `workspace.write` | `session_id` | Stop the turn and what it left in the background. Takes a full ID |
+| `agent.ask` | observe | `workspace.write` * | `target`, `mode`, `question`, `earlier?`, `harness?`, `model?` | Ask in private. `mode` is `ephemeral` for a Bot, or `btw` beside any Session. Nothing is kept. `earlier` lists pairs of a question and its answer |
+| `agent.switch_provider` | command | `workspace.write` * | `target`, `harness`, `model?` | Go on with another coding CLI from the next turn on. For a Bot, use `bot.change` with `choose` |
+| `agent.fork` | command | `workspace.write` | `target`, `at_seq`, `code?` | A new Session with the history up to there, and with the files as they were if `code` |
+| `agent.rewind` | command | `workspace.write` | `target`, `at_seq?`, `preview?`, `mode?`, `undo?`, `path_version?`, `last_seq?` | Take a conversation back. `mode` is `chat`, `code` or `both`. Ask with `preview` first, and send its `path_version` and `last_seq` with the real one |
+| `agent.takeover` | command | `workspace.write` | `target` | Take a Task away from its Bot |
+| `agent.hand_back` | command | `workspace.write` | `target`, `held_ref` | Give it back |
+| `agent.holder` | query | `workspace.read` | `target` | Whether you hold it, and the `held_ref` |
+| `session.link` | command | `automation.manage` * | `session_id`, `other?`, `on?` | Let two Sessions send each other messages, or list those that can |
+| `session.move` | command | `system.control` * | `session_id`, `worker` | Move a Session to another machine |
+| `agent.export_native` | command | `system.control` * | `target`, `to`, `out?`, `dry_run?` | Write the conversation as a file of another coding CLI, on the machine of the Space |
+| `agent.import_native` | command | `system.control` * | `from`, `path`, `project_id`, `workspace_id?`, `bot?` | Take in a conversation of a coding CLI |
+| `usage.get` | query | `workspace.read` | `target?`, `provider?`, `by?` | What was used. `by` is `model`, `day`, `goal` or `purpose` |
+| `account.list` | query | `workspace.read` * |  | The accounts of coding CLIs, and when their limits end |
+| `account.rotate` | command | `access.manage` * | `harness` | Go on with the next account |
+| `account.reopen` | command | `access.manage` * | `harness`, `account?` | Use an account again before its limit ends |
+
+## What waits for you
+
+| Operation | Kind | Right | Arguments | What it does |
+|---|---|---|---|---|
+| `feed.list` | query | `workspace.read` | `filter?`, `limit?` | The cards. `filter` is `needs-you` or `all`. See [below](#answer-a-card) |
+| `feed.watch` | observe | `workspace.read` | `cards?`, `filter?`, `limit?` | With `"cards": true`, the same as `feed.list` in `dev.sei.feed.cards`, now and each time that it changed. `dev.sei.feed.notice` tells what is worth a notice, also without `cards` |
+| `feed.respond` | command | `gate.approve` | `card_id`, `version`, `choice`, `note?` | Answer a card |
+| `gate.list` | query | `workspace.read` * | `gate_id?`, `pending?` | What agents asked to do, or asked you |
+| `gate.resolve` | command | `gate.approve` | `gate_id`, `answer`, `note?` | `answer` is `approve` or `deny`, or for two Goals that contradict each other the ID of the one that goes on, or `both`. The answer to a question goes in `note` |
+| `feed.guesses` | query | `automation.manage` * |  | How often an optional guess would have been right |
+| `attention.get` | query | `workspace.read` * |  | Whether you are away, and what happened meanwhile |
+| `attention.set_mode` | command | `access.manage` * | `mode`, `budget_microusd?`, `max_workers?` | `active`, or `afk` with what may be used while you are away |
+| `estop.trigger` | command | `workspace.write` * | `goal_id?`, `wait?` | Stop everything, or one Goal. With `"wait": false` it answers as soon as the stop is in force |
+| `estop.status` | query | `workspace.read` * |  | The stops in force, and [the state of each turn](quickstart.md#terminals-and-files) |
+| `estop.release` | command | `access.manage` * | `at`, `goal_id?`, `restore?` | End the stop that you looked at, which `at` names. `restore` lists the permissions that come back |
+
+### Answer a card
+
+A card has a `card_id`, a `title`, a `kind`, whether it `needs_you`, and its `options`. Show the `label` of each option and send its `id` as `choice`. An option with `refused` cannot be chosen, and says why. Send the `version` of the card that you showed: if it has changed since, you get `409`, and the user has to look again. Every `kind` can be answered like this, also one that your client does not know.
+
+## History
+
+| Operation | Kind | Right | Arguments | What it does |
+|---|---|---|---|---|
+| `session.attach` | observe | `workspace.read` | `target`, `cursor?`, `input?`, `follow?` | Everything that a Session does, as Sei has it. `cursor` goes on where you were. It ends with what is there now, or with `"follow": true` when the turn under way is over. In `watch` it goes on |
+| `session.follow` | observe | `workspace.read` | `target`, `cursor?`, `input?` | The same as a [conversation](quickstart.md#operations-of-sei) |
+| `watch` | observe | `workspace.read` | `resources` | Several of `feed.watch`, `session.attach` and `panel.open` [in one](quickstart.md#operations-of-sei) |
+| `diary.read` | query | `workspace.read` | `agent_id`, `query?`, `after_seq?`, `before_seq?`, `date_from?`, `date_to?`, `limit?` | Entries of one Session, newest first |
+| `diary.event_payload` | query | `workspace.read` | `agent_id`, `event_id`, and one of `offset`, `tail` or `grep` | A part of one entry: from a byte on, its last lines, or the lines with a text |
+| `diary.search` | query | `workspace.read` | `query`, `agent_id?`, `from?`, `to?`, `limit?` | Search all Sessions, or one |
+| `debug.replay` | query | `workspace.read` | `target` | Whether the history still gives the same outcomes |
+| `trace.inspect` | query | `workspace.read` * | `of`, `limit?` | What a Session, a run or a Task spent its time on |
+| `corpus.export` | command | `system.control` * | `format`, `project_id?`, `out` | Write conversations as examples. `format` is `sft`, `dpo` or `eval`, `out` a new folder on the machine of the Space |
+| `agent.purge` | command | `history.purge` * | `target`, `step`, … | Erase a Session for good, [in three steps](#erase-something-for-good) |
+| `diary.erase_event` | command | `history.purge` * | `event_id`, `step`, … | The same for one entry |
+
+### Erase something for good
+
+1. `"step": "review"` changes nothing. It gives the `scope` with all that would be erased, and its `scope_sha256`.
+2. `"step": "allow"` with that `scope_sha256` gives a permission with an `id`, for 15 minutes. `vendor_transcripts` also erases what the coding CLI keeps itself.
+3. `"step": "run"` with the `scope_sha256`, and the `id` as `grant`, erases it. Send the same again until `finished` is true.
+
+This works only on the machine of the Space itself. The last two need `"interactive": true`, which says that a person looked at the scope and decided. `shared` also erases what other Sessions took over from this one.
+
+## Files and terminals
+
+| Operation | Kind | Right | Arguments | What it does |
+|---|---|---|---|---|
+| `file.open` | query | `workspace.read` | `agent_id`, `event_id`, `attachment?` | Open a file [to read it](quickstart.md#terminals-and-files) |
+| `file.start` | command | `workspace.write` | `name`, `byte_length`, `sha256` | Announce a file that you send |
+| `file.status` | query | `workspace.write` | `resource_id` | How much of it is there |
+| `file.commit` | command | `workspace.write` | `resource_id` | Check it, and get its `upload` |
+| `file.cancel` | command | `workspace.write` | `resource_id` | Drop it |
+| `attachment.put` | command | `workspace.write` | `name`, `offset`, `data`, `last`, `part?` | Send a file in pieces without `PUT`. `data` is Base64. The first answer gives the `part` for the next pieces |
+| `surface.list` | query | `terminal.read` |  | The terminals that are open |
+| `surface.open` | command | `terminal.write` * | `workspace_id`, `name?`, `keep?`, `pass_env?` | Open one. `keep` leaves it open when the workspace is settled. With `session` instead of `workspace_id` it is the own screen of a coding CLI, only on the machine of the Space |
+| `surface.follow` | observe | `terminal.read` | `surface_id`, `cols?`, `rows?` | See it, and get what you type with |
+| `surface.input` | command | `terminal.write` | `surface_id`, `generation`, `seq`, `data` | [Type](quickstart.md#terminals-and-files). Also takes `workspace.write` for the whole Space |
+| `surface.resize` | command | `terminal.write` * | `surface_id`, `cols`, `rows` | Set its size |
+| `surface.close` | command | `terminal.write` * | `surface_id` | End it |
+
+## Workspaces and checkpoints
+
+| Operation | Kind | Right | Arguments | What it does |
+|---|---|---|---|---|
+| `workspace.create` | command | `workspace.manage` * | `project_id`, `title?`, `checkout?`, `base?`, `repos?`, `worker?` | `checkout` is `local`, `worktree`, `sandbox`, `dir` or `task_folder`; `worker` goes with `sandbox` |
+| `workspace.sandbox` | query | `workspace.manage` * | `workspace_id` | What a Session in this sandbox can reach |
+| `workspace.settle` | command | `workspace.manage` * | `workspace_id` | End what runs there |
+| `workspace.archive` | command | `workspace.manage` * | `workspace_id`, `reason`, `force?` | Remove its own checkout. Without `force`, only if nothing is lost, which `losses` names |
+| `workspace.inspect_hooks` | query | `workspace.manage` * | `workspace_id` | The commands that its configuration runs, and whether you approved them |
+| `workspace.approve_hooks` | command | `workspace.manage` * | `workspace_id`, `config_sha256` | Approve exactly those |
+| `checkpoint.list` | query | `workspace.read` | `workspace_id` | The snapshots of its files |
+| `checkpoint.diff` | query | `workspace.read` * | `from`, `to?` | What changed between two of them, or up to now |
+| `checkpoint.create` | command | `workspace.manage` * | `workspace_id`, `agent_id?`, `note?` | Take one now |
+| `checkpoint.rollback` | command | `workspace.manage` * | `checkpoint_id` | Put the files back. What is there now is kept as another checkpoint |
+
+## Panels and tools of your application
+
+| Operation | Kind | Right | Arguments | What it does |
+|---|---|---|---|---|
+| `panel.open` | query | `workspace.read` | `plugin_id` and `panel`, or `from` and `to?`, or `gate_id`, or `panel_id` | [Show a panel](quickstart.md#panels) |
+| `panel.list` | query | `workspace.read` | `target` | The open panels of an agent |
+| `panel.edit` | command | `workspace.write` | `panel_id`, `changes`, `draft_id` or `revision`, `settles?` | Keep what the user filled in |
+| `panel.draft` | query | `workspace.write` | `panel_id` | All of that as JSON |
+| `panel.clear` | command | `workspace.write` | `panel_id`, `draft_id?` | Take it out |
+| `panel.move` | command | `workspace.write` | `panel_id`, `revision`, `to` | Describe it in another version, such as `a2ui@1.0` |
+| `panel.allow` | command | `gate.approve` | `target`, `panel_id`, `allow`, `to` | Let an agent get all of its data with each message |
+| `panel.close` | command | `workspace.write` | `panel_id` | Close it |
+| `tool.list` | query | `workspace.read` | `target` | [What an agent waits for](quickstart.md#tools-of-your-application) |
+| `tool.take` | command | `workspace.write` | `call_id`, `tool?` | Take a call for this device |
+| `tool.answer` | command | `workspace.write` | `call_id`, `status`, `content?`, `error?` | `status` is `done`, `failed`, `refused` or `unknown` |
+| `tool.allow` | command | `workspace.write` | `call_id`, `device_id?` | Let another device carry it out |
+| `tool.settle` | command | `workspace.write` | `call_id`, `done` | Say whether a call was done that never got its answer |
+
+## Shared tool servers
+
+| Operation | Kind | Right | Arguments | What it does |
+|---|---|---|---|---|
+| `tools.list` | query | `system.control` * |  | The MCP servers that Sei runs for all agents |
+| `tools.add` | command | `system.control` * | `name`, `projects`, `command` or `credential`, `env?` | Add one. `command` is a list |
+| `tools.look` | command | `system.control` * | `server` | What it offers now, and the `seen` that an approval is for |
+| `tools.approve` | command | `system.control` * | `server`, `seen`, `tools?` | Approve all of it, or the `tools` named |
+| `tools.remove` | command | `system.control` * | `server` | Remove it |
+
+## Channels
+
+| Operation | Kind | Right | Arguments | What it does |
+|---|---|---|---|---|
+| `channel.list` | query | `automation.manage` * |  | The channels and their threads |
+| `channel.connect` | command | `automation.manage` * | `credential`, `project_id`, `bot?`, `allow?` | Connect one. `allow` lists the senders whose Tasks need no sandbox |
+| `channel.remove` | command | `automation.manage` * | `channel_id` | Disconnect it |
+| `channel.messages` | query | `automation.manage` * | `thread_id` | What Sei sent in a thread, and what became of it |
+| `channel.events` | query | `automation.manage` * | `channel_id` | The last 50 events that came in, and what each one became |
+| `channel.reply` | command | `automation.manage` * | `thread_id`, `text` | Send a reply |
+| `channel.cancel` | command | `automation.manage` * | `message_id` | Take back what was not sent yet |
+| `outbound.list` | query | `automation.manage` * |  | What was sent out and is not known to have arrived |
+| `outbound.settle` | command | `automation.manage` * | `operation_id`, `arrived` | Say whether it did |
+
+## Plugins
+
+[Plugins](../plugins/write.md) belong to one project.
+
+| Operation | Kind | Right | Arguments | What it does |
+|---|---|---|---|---|
+| `plugin.list` | query | `plugin.manage` * | `project_id` | What is installed, chosen and decided |
+| `plugin.look` | command | `plugin.manage` * | `path`, `project_id` | What a package on the machine of the Space asks for, and its `digest` |
+| `plugin.decide` | command | `plugin.manage` * | `path`, `project_id`, `digest`, `approve` | Install exactly that package, or refuse it |
+| `plugin.update` | command | `plugin.manage` * | `path`, `project_id` | Take a newer one that asks for nothing new |
+| `plugin.refuse` | command | `plugin.manage` * | `project_id`, `digest` | Refuse a version that is installed |
+| `plugin.follow` | command | `plugin.manage` * | `plugin_id`, `on` | Whether updates that ask for nothing new are taken |
+| `plugin.remove` | command | `plugin.manage` * | `plugin_id` | Remove it. Its notes are kept |
+| `plugin.bind` | command | `plugin.manage` * | `plugin_id`, `capability`, `version`, `instead?` | Use this plugin for something that it offers |
+| `plugin.unbind` | command | `plugin.manage` * | `project_id`, `capability`, `version` | Use none |
+| `plugin.calls` | query | `plugin.manage` * | `project_id` | What was called, by whom, and how it ended |
+| `plugin.on` | command | `plugin.manage` * | `plugin_id`, `workflow`, `version`, `channel_id`, `events`, `matches?`, `starts?` | Start one of its workflows for events of a channel. `starts` lets it start Tasks |
+| `plugin.off` | command | `plugin.manage` * | `rule_id` | End that |
+| `plugin.flows` | query | `plugin.manage` * | `project_id` | These rules, and the workflows under way |
+| `plugin.hook` | command | `plugin.manage` * | `plugin_id`, `hook` | Ask it before something is sent out |
+| `plugin.unhook` | command | `plugin.manage` * | `hook_id` | No longer |
+| `plugin.hooks` | query | `plugin.manage` * | `project_id` | What is asked |
+| `plugin.allow` | command | `plugin.manage` * | `plugin_id`, `request`, `credential`, `matches?` | Let it make a request to an outside service |
+| `plugin.disallow` | command | `plugin.manage` * | `permission_id` | No longer |
+| `plugin.requests` | query | `plugin.manage` * | `project_id` | What is allowed, and what was sent |
+| `plugin.panels` | query | `workspace.read` * |  | The panels that can be shown |
+| `plugin.panel` | query | `workspace.read` * | `plugin_id`, `panel` | One panel as plain JSON, for a client without A2UI |
+| `plugin.press` | command | `workspace.write` * | `button_id`, `fields?` | Press a button of that |
+| `plugin.kept` | query | `plugin.manage` * | `project_id` | Notes of plugins that were removed |
+| `plugin.restore` | command | `plugin.manage` * | `plugin_id`, `from` | Give them to a plugin that is installed |
+| `plugin.clear` | command | `plugin.manage` * | `plugin_id` | Delete the notes of a plugin |
+
+## Devices, machines and the Space
+
+| Operation | Kind | Right | Arguments | What it does |
+|---|---|---|---|---|
+| `device.list` | query | `access.manage` * |  | The paired devices, also those that were shut out, and what each may do. `last_transport` is `local`, `lan`, `tailscale`, `ssh` or `e2ee_relay` |
+| `device.pair_create` | command | `access.delegate` | `allow?`, `scope?`, `label?`, `relay?`, `worker?` | An invitation as a `link`, which works once for 5 minutes. `allow` lists [rights](../cli/commands.md#rights-of-a-device), or is `["all"]`; `scope` lists projects and Sessions. `worker` invites a machine that runs Sessions |
+| `device.set_access` | command | `access.manage` * | `device_id`, `allow`, `scope?` | Give it other rights |
+| `device.revoke` | command | `access.manage` * | `device_id`, `reason?` | Shut it out. `reason` can be `lost_device` |
+| `space.address` | query | `system.control` * |  | How devices reach this Space |
+| `space.set_relay` | command | `system.control` * | `url` | Use another relay |
+| `worker.list` | query | `system.control` * |  | The machines that run Sessions |
+| `worker.drain` | command | `system.control` * | `worker`, `undo?` | Give one no more turns |
+| `worker.remove` | command | `system.control` * | `worker`, `force?` | Let it go |
+| `provider.list` | query | `daemon.read` * |  | The coding CLIs and whether they are installed |
+| `provider.check_updates` | query | `daemon.manage` * |  | Whether there are newer ones |
+| `provider.install` | command | `daemon.manage` * | `name` | Install one |
+| `provider.update` | command | `daemon.manage` * | `name` | Update it |
+| `provider.check` | command | `system.control` * | `harness`, `project_id?` | Try out whether Sei can control it |
+| `protocol.list` | query | `system.control` * |  | The versions of protocols that this Space speaks |
+| `protocol.use` | command | `system.control` * | `protocol`, `version` | The one for clients that name none |
+| `protocol.stop` | command | `system.control` * | `protocol`, `version` | Give nothing new to it |
+| `protocol.withdraw` | command | `system.control` * | `protocol`, `version` | Take it out at once |
+| `protocol.restore` | command | `system.control` * | `protocol`, `version` | Have it back |
+| `daemon.status` | query | `daemon.read` * |  | Whether it is offline, and what is wrong with its storage |
+| `daemon.db_verify` | query | `system.control` * |  | Whether the database and the files are whole |
+| `daemon.db_backup` | command | `system.control` * | `path` | Copy the database to a new file on the machine of the Space |
+| `daemon.start` | command | `system.control` * | `generation`, `offline?` | Keep the daemon running, or take it off the public network |
+| `daemon.stop` | command | `system.control` * | `generation` | Stop it. `generation` is the `launch_generation` of `daemon.status` |
+| `session.ping` | query | `daemon.read` * |  | Nothing. Tells whether the Space is there |

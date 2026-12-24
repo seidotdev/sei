@@ -320,16 +320,23 @@ fn what_is_not_a_run_is_refused_before_one_starts() {
     refused(with("protocolVersion", json!("2.0")), 400);
     assert!(refused(with("messages", json!([])), 400).contains("last message"));
     // A thread of the system never ends up in a conversation, nor does an operation.
-    refused(with("threadId", json!("system:projects")), 400);
     let said = json!([{ "id": "m", "role": "user", "content": "hello" }]);
+    let mut input = good.clone();
+    input["threadId"] = json!("system:projects");
+    input["messages"] = said.clone();
+    refused(run(home, &input), 400);
     let mut asked = json!({ "version": "1.0", "kind": "query", "operation": "project.list" });
     let mut input = good.clone();
     input["messages"] = said.clone();
     input["forwardedProps"] = json!({ "sei": asked });
     refused(run(home, &input), 400);
     refused(operate(home, "query", "project.invent", "", json!({})), 400);
-    refused(operate(home, "query", "session.stop", "", json!({})), 400);
-    refused(operate(home, "command", "session.stop", "", json!({})), 400);
+    // A command is one, with an ID of its own, or it is not done.
+    let away = json!({ "mode": "afk" });
+    for kind in ["query", "observe", "command"] {
+        let reply = operate(home, kind, "attention.set_mode", "", away.clone());
+        refused(reply, 400);
+    }
     asked["version"] = json!("2.0");
     input["messages"] = json!([]);
     input["threadId"] = json!("system:projects");
@@ -523,7 +530,9 @@ fn one_run_watches_many_things_and_the_end_of_one_is_not_the_end_of_all() {
     }
     let session =
         |name: &str| json!({ "operation": "session.attach", "arguments": { "target": name } });
-    let all = json!({ "resources": [{ "operation": "feed.watch" }, session("@left"), session("@right")] });
+    allow(home, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let feed = json!({ "operation": "feed.watch", "arguments": { "cards": true } });
+    let all = json!({ "resources": [feed, session("@left"), session("@right")] });
     let watching = Watching::new(home, "watch", all);
     let heard = |n: usize, text: &str| {
         let events = watching.of("dev.sei.agent.event");
@@ -543,6 +552,39 @@ fn one_run_watches_many_things_and_the_end_of_one_is_not_the_end_of_all() {
         });
     }
     assert_eq!((heard(1, "right asks"), heard(2, "left asks")), (0, 0));
+    // The feed as it is now, and again each time that it changed.
+    let needs = || {
+        let lists = watching.of("dev.sei.feed.cards");
+        let last = &lists.last()?["value"];
+        assert_eq!(last["resource"], 0);
+        last["data"]["needs_you"].as_u64()
+    };
+    wait_for("the empty feed", || needs() == Some(0));
+    let task = tasks::create(home, &project, &["Release fake:ask"]);
+    assert_eq!(tasks::run(home, &task, &[]).0, 3);
+    wait_for("the question", || needs() == Some(1));
+    let gate = sei(home, "hang", &["gate", "list", "--json"]);
+    let gate: Value = serde_json::from_slice(&gate.stdout).unwrap();
+    let id = gate[0]["gate_id"].as_str().unwrap();
+    let odd = json!({ "gate_id": id, "answer": "maybe" });
+    assert_eq!(
+        operate(home, "command", "gate.resolve", "g", odd).status,
+        400
+    );
+    let deny = sei(home, "hang", &["gate", "deny", id]);
+    assert!(deny.status.success(), "{}", text(&deny.stderr));
+    let denied = || {
+        let lists = watching.of("dev.sei.feed.cards");
+        !lists.last().unwrap().to_string().contains(id)
+    };
+    wait_for("the answer", denied);
+    let lists = watching.of("dev.sei.feed.cards").len();
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(
+        watching.of("dev.sei.feed.cards").len(),
+        lists,
+        "nothing new"
+    );
     let refused = |with: Value| operate(home, "observe", "watch", "", with).status;
     assert_eq!(refused(json!({ "resources": [] })), 400);
     assert_eq!(

@@ -845,7 +845,7 @@ Sei takes events over plain HTTP at that address and offers nothing else there. 
 |---|---|
 | `sei estop [space\|goal <goal-id>] [--json]` | Stop the whole Space, or one Goal and its Tasks. Each turn that was running is listed as stopped, suspended, not seen to stop, or with an unknown end. The command exits `1` unless all of them are known to have stopped. Asking again changes nothing |
 | `sei estop --status [--json]` | Show the stops in force, the turns and outside actions they found, and the permissions they suspended |
-| `sei estop [space\|goal <goal-id>] --release --at <time> [--restore <id>,<id>]` | End a stop, from a terminal. Give the time that `--status` shows, so that you release the stop you looked at and not a newer one |
+| `sei estop [space\|goal <goal-id>] --release --at <time> [--restore <id>,<id>]` | End a stop, from a terminal or from a device with the right `access.manage`. Give the time that `--status` shows, so that you release the stop you looked at and not a newer one |
 
 While a stop is in force:
 

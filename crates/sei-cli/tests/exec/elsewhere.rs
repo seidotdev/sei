@@ -9,17 +9,17 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const KEY: &str = "synth-agent-key-77aa";
+pub(super) const KEY: &str = "synth-agent-key-77aa";
 
 #[derive(Default)]
-struct Agent {
+pub(super) struct Agent {
     /// Each request as it came.
     asked: Vec<Value>,
     /// Whether the last connection was closed by the other side.
     left: bool,
 }
 
-fn serve(agent: &Arc<Mutex<Agent>>) -> u16 {
+pub(super) fn serve(agent: &Arc<Mutex<Agent>>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let agent = Arc::clone(agent);
@@ -983,6 +983,8 @@ fn what_an_agent_somewhere_else_asks_of_the_application_is_done_once_and_answere
         let both = [(&*ids[0], json!("it is off")), (&*ids[1], picture.clone())];
         let events = tell(&a, &answers(&both));
         assert_eq!(events.last().unwrap()["type"], "RUN_FINISHED", "{events:?}");
+        let reply = of(&events, "TEXT_MESSAGE_CONTENT", "delta").concat();
+        assert!(!reply.is_empty());
         assert!(next.join().unwrap().0);
         let got = results(&last());
         assert_eq!((count(), got.len()), (2, 4));
@@ -999,7 +1001,8 @@ fn what_an_agent_somewhere_else_asks_of_the_application_is_done_once_and_answere
         let said = last()["messages"].as_array().unwrap().last().unwrap()["content"].clone();
         assert_eq!(said, "wait your turn");
         // All of it once more is only what was said before.
-        tell(&a, &answers(&both));
+        let events = tell(&a, &answers(&both));
+        assert_eq!(of(&events, "TEXT_MESSAGE_CONTENT", "delta").concat(), reply);
         std::thread::sleep(Duration::from_secs(1));
         assert_eq!(count(), 2);
     });
@@ -1076,6 +1079,8 @@ fn what_an_agent_somewhere_else_asks_of_the_application_is_done_once_and_answere
         (&outcome["type"], &outcome["interrupts"][1]["message"]),
         (&json!("interrupt"), &json!("And this?"))
     );
+    let end = &events.last().unwrap()["result"];
+    assert_eq!(end["pendingToolCallIds"], json!([look]));
     let (q1, q2) = (
         id_of(&outcome["interrupts"][0]),
         id_of(&outcome["interrupts"][1]),

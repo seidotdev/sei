@@ -926,6 +926,21 @@ impl QueueStore for StorePool {
             .map_err(Into::into)
     }
 
+    async fn queued_as(&self, key: &str) -> StoreResult<Option<QueueItemId>> {
+        let (pool, key) = (self.clone(), key.to_owned());
+        let find = move |db: &rusqlite::Connection| {
+            let mut found = db.prepare_cached(
+                "SELECT response_json->>'$.queue_item_id' FROM rpc_idempotency_receipts
+                 WHERE kind='rpc' AND method=? AND idempotency_key=? AND response_json IS NOT NULL",
+            )?;
+            let found: Option<String> = found.query_row([METHOD, &key], |r| r.get(0)).optional()?;
+            Ok(found.and_then(|id| id.parse().ok()))
+        };
+        blocking::unblock(move || pool.read(find))
+            .await
+            .map_err(Into::into)
+    }
+
     async fn recall(&self, item: QueueItemId) -> StoreResult<QueueEntry> {
         self.queued(move |tx| recall(tx, item)).await
     }

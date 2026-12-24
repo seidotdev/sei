@@ -622,8 +622,10 @@ pub(super) async fn answer(
         Some("approve") => (true, None),
         Some("deny") => (false, None),
         // Between two Goals. The store knows whether the gate asks that.
-        Some(goal) => (true, Some(goal.to_owned())),
-        None => return Err(invalid("answer is approve or deny")),
+        Some(goal) if goal == "both" || goal.parse::<WorkItemId>().is_ok() => {
+            (true, Some(goal.to_owned()))
+        }
+        _ => return Err(invalid("answer is approve or deny")),
     };
     let mut answer = GateAnswer {
         // Without a key a second answer still finds the gate closed.

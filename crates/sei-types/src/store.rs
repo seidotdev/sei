@@ -1336,6 +1336,8 @@ pub trait QueueStore {
     /// Inputs that are waiting, running or need a review, in order.
     async fn queue(&self, session: AgentId) -> StoreResult<Vec<QueueEntry>>;
     async fn queue_item(&self, item: crate::id::QueueItemId) -> StoreResult<QueueEntry>;
+    /// The input that was sent with this key.
+    async fn queued_as(&self, key: &str) -> StoreResult<Option<crate::id::QueueItemId>>;
     /// Withdraw an input that was not dispatched. A dispatched one is returned as it is.
     async fn recall(&self, item: crate::id::QueueItemId) -> StoreResult<QueueEntry>;
     /// Put a waiting input directly before another one, or last.
@@ -4113,7 +4115,16 @@ pub trait CallStore {
         proof: CallProof,
     ) -> StoreResult<ClientCall>;
     /// Take all answers of the last turn, if there are all of them. They are given once.
-    async fn close_calls(&self, session: AgentId) -> StoreResult<Option<Vec<ClientCall>>>;
+    async fn close_calls(
+        &self,
+        session: AgentId,
+        turn: PhysicalSessionId,
+    ) -> StoreResult<Option<Vec<ClientCall>>>;
+    /// The message that the answer to a call went to the agent with.
+    async fn went_with(
+        &self,
+        own: crate::id::EffectId,
+    ) -> StoreResult<Option<crate::id::QueueItemId>>;
     /// The Sessions whose answers are all there and did not go back yet.
     async fn answered_calls(&self) -> StoreResult<Vec<AgentId>>;
 }

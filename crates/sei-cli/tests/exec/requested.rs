@@ -1081,6 +1081,9 @@ fn any_client_draws_a_panel_and_another_way_to_describe_it_changes_nothing_else(
         second["activityType"], "sei-summary",
         "it stays what it began as"
     );
+    let both = json!({ "1.0": draws["1.0"], "2.0": true });
+    let same = open("1.1", &both, &panel);
+    assert_eq!(same["content"]["sei"]["interface"], "a2ui@1.0");
     let second = open("1.0", &draws, &panel);
     assert_eq!(second["content"]["sei"]["interface"], "a2ui@1.0");
     assert_eq!(second["content"]["sei"]["instanceId"], of["instanceId"]);

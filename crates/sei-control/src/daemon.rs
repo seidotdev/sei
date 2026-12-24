@@ -378,7 +378,7 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "gate.list" | "checkpoint.diff" => (WorkspaceRead, About::Space),
         "project.list" => (WorkspaceRead, About::Each),
         "checkpoint.list" => (WorkspaceRead, About::Workspace),
-        "surface.list" => (WorkspaceRead, About::Each),
+        "surface.list" => (TerminalRead, About::Each),
         "surface.attach" | "surface.follow" => (TerminalRead, About::Workspace),
         "surface.open" | "surface.input" | "surface.resize" | "surface.close" => {
             (TerminalWrite, About::Workspace)
@@ -577,6 +577,23 @@ fn runs(method: &str, permission: Permission) -> bool {
     )
 }
 
+/// Refuse what nobody would look at. Somebody who misspells an argument would get something else
+/// than they meant, and not hear of it.
+fn knows(params: &Value, known: &[&str]) -> Result<(), SeiError> {
+    let given = params.as_object().into_iter().flatten();
+    let mut other = given.filter(|(name, value)| !value.is_null() && !known.contains(&&***name));
+    match other.next() {
+        None => Ok(()),
+        Some((name, _)) => Err(error(
+            ErrorCode::InvalidParams,
+            &format!(
+                "there is no argument {name}; there are {}",
+                known.join(", ")
+            ),
+        )),
+    }
+}
+
 /// Whether a device and all that let it in have this right for anything at all.
 fn somewhere(chain: &[Vec<sei_types::schema::DeviceGrant>], permission: Permission) -> bool {
     let has = |grants: &Vec<sei_types::schema::DeviceGrant>| {
@@ -631,6 +648,15 @@ async fn view(
             "this uses credentials or folders of the Space's own machine, so it is only done there",
         ));
     }
+    let about = match about {
+        // Without a Session it is about all of them.
+        About::Session(key)
+            if params[key].is_null() && matches!(method, "diary.search" | "usage.get") =>
+        {
+            About::Space
+        }
+        about => about,
+    };
     let target = match about {
         About::Each => {
             // Refuses a device without any access left. What it asks about is checked one by one.
@@ -672,9 +698,11 @@ async fn view(
         }
         About::Workspace => {
             let project = terminal::project(shared, params).await;
-            // The same as for one it may not see.
-            let project =
-                project.map_err(|_| forbidden("this device has no access to that workspace"))?;
+            let project = project.map_err(|e| match e.code {
+                ErrorCode::InvalidParams => e,
+                // The same as for one it may not see.
+                _ => forbidden("this device has no access to that workspace"),
+            })?;
             GrantTarget::Project(project)
         }
     };
@@ -1356,7 +1384,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
                 .await,
             ),
             "session.attach" => Some(attach(&mut stream, &view, id.clone(), &params).await),
-            "feed.watch" => Some(notices::watch(&mut stream, &view, id.clone()).await),
+            "feed.watch" => Some(notices::watch(&mut stream, &view, id.clone(), &params).await),
             "plugin.call" => Some(plugins::call(&mut stream, &shared, id.clone(), &params).await),
             "agent.ask" => Some(aside::ask(&mut stream, &view, id.clone(), &params).await),
             "diary.event_body" => Some(body(&mut stream, &view, id.clone(), &params).await),
@@ -2323,7 +2351,8 @@ async fn run_turn(
         }
         // They are given once, so this is the last that is asked before the agent gets them.
         if elsewhere && !std::mem::replace(&mut answered, true) {
-            let along = calls::along(shared, session.session_id, &mut attached).await;
+            let turn = (session.session_id, session.physical_session_id);
+            let along = calls::along(shared, turn, &mut attached).await;
             if let Err(e) = along {
                 return not_sent(&e.message);
             }
@@ -3468,7 +3497,12 @@ fn workspace_id(params: &Value) -> Result<WorkspaceId, SeiError> {
     params["workspace_id"]
         .as_str()
         .and_then(|id| id.parse().ok())
-        .ok_or_else(|| error(ErrorCode::InvalidParams, "workspace_id is required"))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::InvalidParams,
+                "workspace_id has to be the full ID of a workspace",
+            )
+        })
 }
 
 /// The project's approved names among `requested`, refused before anything is created, and
@@ -4465,5 +4499,40 @@ mod tests {
         for method in ["mcp_temporary.attach", "nothing"] {
             assert!(remote_right(method).is_none(), "{method}");
         }
+    }
+
+    #[test]
+    fn the_public_page_tells_what_right_each_operation_takes() {
+        let page = include_str!("../../../docs/sdk/operations.md");
+        let mut told = std::collections::BTreeMap::new();
+        for line in page.lines() {
+            let mut cells = line.split('|').map(str::trim).skip(1);
+            let (name, kind, right) = (cells.next(), cells.next(), cells.next());
+            if let (Some(name), Some("query" | "command" | "observe")) = (name, kind) {
+                told.insert(name.trim_matches('`').to_owned(), right.unwrap_or_default());
+            }
+        }
+        let mut wrong = Vec::new();
+        for operation in crate::interaction::operations() {
+            let method = crate::interaction::asks_for(operation);
+            let (permission, about) = remote_right(method).unwrap();
+            // What is of this seam alone is checked for each thing that it shows.
+            let all = matches!(about, About::Space) && method == operation;
+            let named = json!(permission);
+            let star = if all || runs(method, permission) {
+                " *"
+            } else {
+                ""
+            };
+            let right = format!("`{}`{star}", named.as_str().unwrap());
+            if told.get(operation) != Some(&right.as_str()) {
+                wrong.push(format!("{operation} = {right}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "the page has to say:\n{}",
+            wrong.join("\n")
+        );
     }
 }

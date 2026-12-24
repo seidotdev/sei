@@ -7,7 +7,7 @@ use super::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 use sei_types::{
-    id::{AgentId, EffectId, PhysicalSessionId},
+    id::{AgentId, EffectId, PhysicalSessionId, QueueItemId},
     store::{CallAnswer, CallProof, CallStore, ClientCall, FeedCard, NewCall, StoreResult},
 };
 use serde_json::{Value, json};
@@ -351,14 +351,24 @@ fn again(tx: &Transaction<'_>, own: EffectId, proof: &CallProof) -> Result<Clien
 }
 
 /// Everything that was asked goes back now. After this, nothing of it is open.
-fn close(tx: &Transaction<'_>, session: &str) -> Result<Option<Vec<ClientCall>>> {
+/// They go to the agent in `turn`, with the message that this turn is for.
+fn close(
+    tx: &Transaction<'_>,
+    session: &str,
+    turn: PhysicalSessionId,
+) -> Result<Option<Vec<ClientCall>>> {
     let all = open(tx, session)?;
     if all.is_empty() || !all.iter().all(ClientCall::settled) {
         return Ok(None);
     }
     tx.execute(
-        &format!("UPDATE effect_receipts SET payload_json=json_set(payload_json,'$.over',{NOW}),receipt_json=NULL WHERE agent_id=? AND {OPEN}"),
-        [session],
+        &format!(
+            "UPDATE effect_receipts SET receipt_json=NULL,payload_json=json_set(payload_json,'$.over',{NOW},'$.with',
+               (SELECT q.id FROM agent_queue_items q JOIN timeline_events e ON e.id=q.input_event_id
+                WHERE q.agent_id=?1 AND e.physical_session_id=?2))
+             WHERE agent_id=?1 AND {OPEN}"
+        ),
+        (session, turn.to_string()),
     )?;
     Ok(Some(all))
 }
@@ -516,8 +526,25 @@ impl CallStore for StorePool {
         self.queued(move |tx| again(tx, own, &proof)).await
     }
 
-    async fn close_calls(&self, session: AgentId) -> StoreResult<Option<Vec<ClientCall>>> {
-        self.queued(move |tx| close(tx, &session.to_string())).await
+    async fn close_calls(
+        &self,
+        session: AgentId,
+        turn: PhysicalSessionId,
+    ) -> StoreResult<Option<Vec<ClientCall>>> {
+        self.queued(move |tx| close(tx, &session.to_string(), turn))
+            .await
+    }
+
+    async fn went_with(&self, own: EffectId) -> StoreResult<Option<QueueItemId>> {
+        self.reading(move |db| {
+            let with: Option<String> = db.query_row(
+                "SELECT payload_json->>'$.with' FROM effect_receipts WHERE id=?",
+                [own.to_string()],
+                |r| r.get(0),
+            )?;
+            with.as_deref().map(id).transpose()
+        })
+        .await
     }
 
     async fn answered_calls(&self) -> StoreResult<Vec<AgentId>> {

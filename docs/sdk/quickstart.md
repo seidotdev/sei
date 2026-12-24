@@ -30,6 +30,8 @@ Give a request that changes something a key, from `newKey()` or `new_key()`. Whe
 
 An error from the Space has one of the protocol's codes, such as `SCOPE_FORBIDDEN` or `CARD_CLOSED`. Treat a code that you do not know as a refusal. After `DEVICE_REVOKED`, pair again.
 
+When a device loses a right or is revoked, all its connections end at once, so a request that was on its way fails with `HOST_UNREACHABLE`. Ask once more: the next answer says what the device may still do.
+
 ### Panels of plugins
 
 `plugin.panels` lists what [plugins have to show](../plugins/write.md#show-something). `plugin.panel` opens one, and gives each button a `button_id` and `changes`, which says whether it can change something. `plugin.press` presses it, with `fields` for what the user typed or chose.
@@ -56,8 +58,8 @@ const sei = new SeiClient(localStorage.space, {
   changed: (space) => (localStorage.space = space),
 });
 
-const [session] = await sei.call("session.list");
-const target = session.session_id;
+// A Bot by its name, or a Session by its ID from `session.list`.
+const target = "@sei";
 await sei.call("agent.send", { target, content: "Run the tests again" }, { key: newKey() });
 
 for await (const seen of sei.follow(target)) {
@@ -70,6 +72,8 @@ for await (const seen of sei.follow(target)) {
 - **Name the page's address.** A Space refuses web pages that connect to it directly, except those in `web_origins` in its [`config.toml`](../cli/commands.md#spaces--pairing). A page that comes through the relay needs no entry.
 - **Use the relay for an `https` page.** Browsers do not let such a page connect to a plain address on your network.
 - **If your bundler moves the file `core_bg.wasm`,** call `load(url)` with its new address first.
+- **In Node 22 or newer,** give it the file: `await load(await readFile(new URL(import.meta.resolve("@sei_dev/sdk/core.wasm"))))`.
+- **The library finds the way itself,** first directly and then through the relay. You cannot choose it. `device.list` shows in `last_transport` which one was used.
 
 ## Rust
 
@@ -137,7 +141,7 @@ curl --unix-socket ~/.sei/daemon.sock http://sei/ag-ui -H 'Content-Type: applica
 - **When your client disconnects,** only the watching ends. The Bot works on.
 - **Texts, images and documents** can be parts of a message if their data is in it. A part that is only an address is left out. The tools of your application go to [an agent somewhere else](#tools-of-your-application) only. The event `dev.sei.warnings` names what was left out.
 
-A request that is not valid, or that you may not make, gets an HTTP status and starts nothing. Once the answer has begun, a failure is a `RUN_ERROR` event. Success is only what ends with `RUN_FINISHED` and its outcome: an answer that stops without one was cut off.
+A request that is not valid, or that you may not make, gets an HTTP status and starts nothing. The body says why, as `{"error": {"code": "SCOPE_FORBIDDEN", "message": "…", "retryable": false}}`. Once the answer has begun, a failure is a `RUN_ERROR` event. Success is only what ends with `RUN_FINISHED` and its outcome: an answer that stops without one was cut off. `runAgent()` of `@ag-ui/client` does not throw in either case, so use its `onRunErrorEvent` and check that `onRunFinishedEvent` came.
 
 ### Operations of Sei
 
@@ -148,29 +152,53 @@ The same address does what the libraries do with `call`. Use a thread whose name
   "forwardedProps": { "sei": { "version": "1.0", "kind": "query", "operation": "project.list", "arguments": {} } } }
 ```
 
-`/ag-ui/capabilities` lists the operations that you may use, by kind. Their arguments and results are those of `call`.
+The answer is a stream of server-sent events, as for a message:
+
+```text
+data: {"type":"RUN_STARTED","threadId":"system:projects","runId":"run-2"}
+
+data: {"type":"RUN_FINISHED","threadId":"system:projects","runId":"run-2","outcome":{"type":"success"},"result":[{"project_id":"prj_…","path":"/home/ann/garden"}]}
+```
+
+A command has its `operationId` next to `operation`:
+
+```json
+{ "sei": { "version": "1.0", "kind": "command", "operation": "project.register", "operationId": "3f0c…",
+    "arguments": { "path": "/home/ann/garden" } } }
+```
+
+`/ag-ui/capabilities` lists the operations that you may use, by kind, in `custom.sei`:
+
+```json
+{ "custom": { "sei": { "versions": ["1.0"], "interactions": [{ "protocol": "ag-ui", "version": "1.0", "panels": ["a2ui@1.0"] }],
+    "query": ["project.list"], "command": ["project.register"], "observe": ["watch"], "device": "dev_…" } } }
+```
+
+Look there first: an operation that this Space does not know, or a version that it does not speak, is refused with `INVALID_PARAMS`, as wrong arguments are. `device` is the ID of your own device. [Operations](operations.md) has all of them with their arguments, which are those of `call`.
 
 | `kind` | What it does | Where the answer is |
 |---|---|---|
 | `query` | Reads something, and changes nothing | `result` of `RUN_FINISHED` |
 | `command` | Changes something, once for each `operationId`. Send the same one again when you lost the answer | `result` of `RUN_FINISHED` |
-| `observe` | Tells what happens until you disconnect, or answers a private question | `CUSTOM` events with names that start with `dev.sei.` |
+| `observe` | Tells what happens until you disconnect. `session.attach` ends by itself if nothing is under way, and `agent.ask` answers a private question in `result` | `CUSTOM` events with names that start with `dev.sei.`. `session.follow` gives the events of a conversation |
 
 No model has a part in a query, in a command or in watching. Sei refuses an operation that it does not know, and never treats it as something you said.
 
 **Commands.** Sei keeps the answer to an `operationId` with its database, so a restart changes nothing. The same ID with another operation or other arguments is refused with `409`. If Sei was killed while it carried a command out, sending it again either gives its answer, does it for the first time, or says that nobody knows how far it came. Then look at how things stand, and use a new ID if it still has to be done.
 
-**Watch many things over one connection.** The operation `watch` takes a list of up to 256 `resources`, each with the `operation` `feed.watch` or `session.attach` and its `arguments`:
+**Watch many things over one connection.** The operation `watch` takes a list of up to 256 `resources`, each with the `operation` `feed.watch`, `session.attach` or [`panel.open`](#panels) and its `arguments`:
 
 ```json
 { "kind": "observe", "operation": "watch", "version": "1.0", "arguments": { "resources": [
-    { "operation": "feed.watch" },
+    { "operation": "feed.watch", "arguments": { "cards": true } },
     { "operation": "session.attach", "arguments": { "target": "@sei" } } ] } }
 ```
 
 The `resource` in the value of each event is the place in your list, from `0`. `dev.sei.resource.ended` says that one of them ended and why; the others go on. To go on where you were, give each one the last `cursor` that you got for it. `dev.sei.stream.reset` says that its history changed and comes from the start again.
 
-**Show a Session as a conversation.** The operation `session.follow` with a `target` gives what was said as one `MESSAGES_SNAPSHOT`, and then the same text and tool events as a turn of your own. A message has the same `id` in both, so your client shows it once. `dev.sei.reached` has a `cursor` and an `input`: send both to go on from there instead of from the start.
+**Show what waits for the user.** `feed.watch` with `"cards": true` gives all cards as `feed.list` does, in `dev.sei.feed.cards`: now, and each time that they changed.
+
+**Show a Session as a conversation.** The operation `session.follow` with a `target` gives what was said as one `MESSAGES_SNAPSHOT`, and then the same text and tool events as a turn of your own. What the Bot says has the same `id` in both, so your client shows it once. What the user said has the ID there that `result.input` of its run gave, and not the one that your client made up. `dev.sei.reached` has a `cursor` and an `input`: send both to go on from there instead of from the start.
 
 ### Panels
 
@@ -196,7 +224,12 @@ The panel comes as an `ACTIVITY_SNAPSHOT`. Its `content` has the messages of A2U
 
 - **Show the `source` outside of the panel.** Whoever made the panel has no say in that.
 - **If Sei cannot describe it for your client,** the type is `sei-summary` and there is only the `summary`. Draw that as text.
-- **Send what the user did** in a request without messages: `{ "sei": { "version": "1.0", "a2ui": { "instanceId": "…", "revision": 3, "message": { … } } } }`, where `message` is the `action` of A2UI as your client made it. It counts once, for all devices. If the panel has changed since, you get `409`: open it again and let the user look.
+- **Send what the user did** in a request without messages: `{ "sei": { "version": "1.0", "a2ui": { "instanceId": "…", "revision": 3, "message": { … } } } }`, where `message` is the `action` of A2UI as your client made it, as below. Use the `threadId` of the conversation that the panel is from, or any one that starts with `system:`. It counts once, for all devices. If the panel has changed since, you get `409`: open it again and let the user look.
+
+   ```json
+   { "version": "1.0", "action": { "name": "send", "surfaceId": "…", "sourceComponentId": "ok",
+       "timestamp": "2026-12-24T06:25:00Z", "context": { "branch": "dev" } } }
+   ```
 - **There are two catalogs.** The basic one of A2UI has all that plugins need. With `https://sei.dev/a2ui/catalogs/v1/catalog.json` your client can draw a diff and an approval in its own way. It is in `crates/sei-control/src/a2ui/catalog-1.json`, and nothing has to be loaded from that address.
 - **Test your client** with the cases in `conformance/a2ui-1.0`.
 
@@ -246,10 +279,10 @@ Offer the tools with each message, in `tools`, as AG-UI has them. What AG-UI has
 
 With `"tools": { "readOnly": true }` in `forwardedProps.sei`, only tools with the effect `read` go along.
 
-1. **Use a tool only for a `TOOL_CALL_START` whose ID is in `pendingToolCallIds`** of the end of the run. Sei tells it after the agent is done, so its input is final. The call is now for this device alone: it is never handed out again, also if your application stops. Write down its ID before you begin.
+1. **Use a tool only for a `TOOL_CALL_START` whose ID is in `pendingToolCallIds`** of the end of the run. Sei tells it after the agent is done, so its input is final. The call is now for this device alone: it is never handed out again, also if your application stops. Write down its ID before you begin. If the run ended with a question too, AG-UI has no such field, and the IDs are in `result.pendingToolCallIds` of the event `RUN_FINISHED`. `runAgent()` of `@ag-ui/client` does not give them then, so read them in `onRunFinishedEvent`. After a crash, `tool.list` shows the calls that are for your device, with `state` `sending` and your ID in `by`.
 2. **Send what it gave** as a message with the role `tool` and that `toolCallId`, in the next run. Put why it did not work in `error`. Pictures and documents can be parts of it if their data is in it.
-3. **Answer questions in `resume`.** The run then ended with the outcome `interrupt`. Each question can be answered from another device, with the right to approve.
-4. **The agent goes on once it has all answers.** Until then the run ends with a `result` that has the calls still `waiting` and why. New messages of the user wait too, and then go along.
+3. **Answer questions in `resume`.** The run then ended with the outcome `interrupt`. Each question can be answered from another device, with the right to approve. `@ag-ui/client` then still keeps it and refuses to go on: empty its `pendingInterrupts` before the next run.
+4. **The agent goes on once it has all answers.** Until then a run with answers ends with a `result` that has the calls still `waiting` and why. A new message of the user waits too, its run stays open, and it then goes along with the answers. If you lost the reply to an answer, send the answer again: you get what the agent said to it.
 
 If your application does not know whether something was done, say so with the command `tool.answer` and the status `unknown`. It stays open until the user says what happened. Do not do it again: Sei refuses an equal call as long as nobody knows the end of the first one.
 
@@ -292,11 +325,23 @@ curl --unix-socket ~/.sei/daemon.sock http://sei/resources/<resource_id> -H 'Ran
 2. `PUT /resources/<resource_id>` sends a piece of at most 4 MiB, with `Content-Range: bytes 0-4194303/<byte_length>`. After a lost connection, the query `file.status` says how much is there, and you go on from that byte.
 3. `file.commit` checks that it is the file you announced, and gives the `upload` that goes into `attach` of `agent.send`. `file.cancel` drops it.
 
+```json
+{ "target": "@sei", "content": "What is wrong here?", "attach": [{ "upload": "upl_…" }] }
+```
+
+- **A picture is kept as a smaller PNG or JPEG,** so it is another file than yours. Compare what you get back with the `sha256` of `file.open`.
+- **You can send up to 20 MB.** A text with more than 256 KB is refused by `file.commit`, so check that before you send it.
+- **To open it again** you need the `event_id` of the message. `session.follow` tells it as the `id` of what the user said.
+
 A `resource_id` works for ten minutes, and only for the device that got it. Sei checks its rights again while the file is on its way. If it loses them, the answer is cut off before `Content-Length` is reached, so check the length or the `sha256`.
 
-**Stop everything.** The command `estop.trigger` with `"wait": false` answers as soon as the [emergency stop](../cli/commands.md#emergency-stop) is in force. The query `estop.status` then shows which turns are still. Use it with an `operationId`, and send it again until you have an answer.
+**Stop everything.** The command `estop.trigger` with `"wait": false` answers as soon as the [emergency stop](../cli/commands.md#emergency-stop) is in force. Use it with an `operationId`, and send it again until you have an answer.
 
-A device can observe and transfer 8 things at once. Use `watch` for more. Commands do not count, so there is always room for a stop. The libraries give each request that is on its way a connection of its own, so a big file does not hold back a key or a stop.
+1. **Watch it.** The query `estop.status` has the `state` of each turn that ran: `stopped`, `frozen` (it did not answer and was suspended), `unconfirmed` (not known to be still yet), or `unknown` (nobody knows how it ended, which stays so for an agent somewhere else).
+2. **End the stop** with `estop.release`, and with the `at` that you showed the user. The device needs the right `access.manage`.
+3. **Let the conversations go on.** A Bot or a Session that was stopped keeps new messages and answers `QUEUE_PAUSED`. Do not send them again with a new `id`, or it is asked twice. `agent.queue_list` with its `target` shows all that waits, and `needs_review` marks the message that was cut off. Show all of that to the user: `agent.queue_resume` with `target`, and the `queue_item_id` of the marked one in `reviewed`, sends on everything that waits. With `"discard": true` it drops it instead.
+
+A device can observe and transfer 8 things at once. The next one gets `RATE_LIMITED`. Use `watch` for more. Commands do not count, so there is always room for a stop. The libraries give each request that is on its way a connection of its own, so a big file does not hold back a key or a stop.
 
 ### From another machine
 
@@ -334,6 +379,10 @@ scripts/pack-native.sh out aarch64-apple-ios        # out/sei-client-0.1.0.tar.g
 ```
 
 Install the first one with `npm install ./sei_dev-sdk-0.1.0.tgz`. The second one has the Swift and Kotlin source, and a library for each Rust target you name.
+
+## A whole application
+
+[`examples/web`](../../examples/web) does everything on this page with one user and two devices, in plain JavaScript: pairing, Bots, messages, approvals, panels, tools, terminals, files, an emergency stop and shutting a device out. `scripts/check-example.sh` runs it with a real daemon and test agents.
 
 ## Not in the libraries yet
 

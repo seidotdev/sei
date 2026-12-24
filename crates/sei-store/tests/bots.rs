@@ -6541,7 +6541,8 @@ fn a_tool_of_the_application_goes_to_one_device_once_and_all_answers_go_back_tog
     let answer = |id: EffectId, by: Option<DeviceId>, may: bool, given: CallAnswer| {
         block_on(s.pool.answer_call(id, by, may, given)).map_err(|e| e.message)
     };
-    let close = || block_on(s.pool.close_calls(bot)).unwrap();
+    let turn = "psn_01ARZ3NDEKTSV4RRFFQ69G5F98".parse().unwrap();
+    let close = || block_on(s.pool.close_calls(bot, turn)).unwrap();
     let ready = || block_on(s.pool.answered_calls()).unwrap() == [bot];
     let done = |text: &str| CallAnswer::Done(json!(text));
 

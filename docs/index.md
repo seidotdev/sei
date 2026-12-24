@@ -34,4 +34,5 @@
 - **[Extensions (MCP, Skills, ACP & Plugins)](./plugins/overview.md)** — Extend Sei with standard MCP servers, `SKILL.md` skills, webhooks, `sei acp`, and plugins.
 - **[Write a Plugin](./plugins/write.md)** — Make a package that Sei runs in a sandbox, in any language.
 - **[SDK Quickstart](./sdk/quickstart.md)** — Automate and integrate with Sei from Rust, Swift, Kotlin, Web/WASM, or `sei --json`.
+- **[Operations](./sdk/operations.md)** — Everything that a client can ask of a Space, with its arguments.
 - **[Troubleshooting](./troubleshooting/index.md)** — Diagnose connection issues and understand why a trigger did not run.

@@ -192,6 +192,8 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
         }
         let said: Value = serde_json::from_slice(&said).unwrap();
         let sei = &said["custom"]["sei"];
+        let known = remote::devices(home);
+        assert!(known.iter().any(|one| one["id"] == sei["device"]), "{sei}");
         ["query", "command", "observe"]
             .iter()
             .flat_map(|kind| sei[kind].as_array().unwrap())
@@ -199,6 +201,7 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
             .collect()
     };
     let forbidden = || Err((403, "SCOPE_FORBIDDEN".to_owned()));
+    let invalid = || Err((400, "INVALID_PARAMS".to_owned()));
     let named = |list: &Value| -> Vec<String> {
         let all = list["projects"].as_array().or(list.as_array()).unwrap();
         (all.iter())
@@ -215,9 +218,12 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
         assert!(!seen.to_string().contains("other"), "{seen}");
         let old = part.call("project.list", json!({}), None).await.unwrap();
         assert_eq!(named(&old), [project.as_str()], "the older way in");
-        for what in ["work_item.board", "device.list"] {
+        for what in ["work_item.board", "device.list", "usage.get"] {
             assert_eq!(does(&part, "query", what, json!({})).await, forbidden());
         }
+        let words = json!({ "query": "something" });
+        let all = does(&part, "query", "diary.search", words.clone()).await;
+        assert_eq!(all, forbidden());
 
         agui::bot(home, "hidden", &private);
         let refused = async |name: &str| {
@@ -236,6 +242,7 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
             ("gate.resolve", true),
             ("project.list", true),
             ("surface.open", false),
+            ("surface.list", false),
             ("agent.send", false),
             ("device.list", false),
             ("device.pair_create", false),
@@ -264,7 +271,7 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
             ("device.revoke", json!({ "device_id": fewer })),
             (
                 "surface.open",
-                json!({ "workspace_id": "wsp_01ARZ3NDEKTSV4RRFFQ69G5FAV" }),
+                json!({ "workspace_id": "wks_01ARZ3NDEKTSV4RRFFQ69G5FAV" }),
             ),
         ] {
             let answer = does(&few, "command", what, with.clone()).await;
@@ -322,6 +329,26 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
             does(&full, "command", "device.pair_create", purge).await,
             forbidden()
         );
+        // Whoever misspells an argument, or leaves one out, neither gives nor loses a right.
+        let own = id(2);
+        for (what, with) in [
+            ("device.pair_create", json!({ "alow": ["workspace.read"] })),
+            ("device.set_access", json!({ "device_id": own })),
+            (
+                "device.set_access",
+                json!({ "device_id": own, "allow": ["workspace.read"], "scopes": [] }),
+            ),
+            (
+                "bot.create",
+                json!({ "slug": "b", "specialty": "Helps.", "project_ids": [] }),
+            ),
+            ("bot.create", json!({ "slug": "b" })),
+            ("surface.open", json!({})),
+        ] {
+            let answer = does(&full, "command", what, with).await;
+            assert_eq!(answer, invalid(), "{what}");
+        }
+        assert!(can(&full).await.iter().any(|one| one == "work_item.create"));
         let with = json!({ "allow": ["workspace.read", "terminal.read"], "label": "second" });
         let made = does(&full, "command", "device.pair_create", with)
             .await
@@ -333,6 +360,10 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
                 .map(|l| named(&l).len()),
             Ok(3)
         );
+        for (what, with) in [("diary.search", words), ("usage.get", json!({}))] {
+            let found = does(&full, "query", what, with).await;
+            assert!(found.is_ok(), "{what}: {found:?}");
+        }
         let board = does(&full, "query", "work_item.board", json!({})).await;
         assert!(board.is_ok(), "{board:?}");
         let withdraw = ["daemon", "protocols", "withdraw"];

@@ -538,6 +538,7 @@ pub(crate) fn bootstrap(spoken: &[Value]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     /// What the daemon answers and this entrance does not offer.
     const APART: &[&str] = &[
@@ -555,6 +556,25 @@ mod tests {
         "plugin.call",
         "session.hello",
     ];
+
+    #[test]
+    fn the_public_page_names_every_operation_and_its_kind() {
+        let page = include_str!("../../../docs/sdk/operations.md");
+        let told: BTreeSet<_> = (page.lines())
+            .filter_map(|line| line.strip_prefix("| `")?.split_once("` | "))
+            .filter_map(|(name, rest)| Some((rest.split_once(" |")?.0, name)))
+            .filter(|(kind, _)| ["query", "command", "observe"].contains(kind))
+            .collect();
+        let all = [
+            ("query", QUERIES),
+            ("command", COMMANDS),
+            ("observe", OBSERVATIONS),
+        ];
+        let there = all
+            .iter()
+            .flat_map(|(kind, all)| all.iter().map(|name| (*kind, *name)));
+        assert_eq!(told, there.collect());
+    }
 
     #[test]
     fn every_method_is_offered_or_left_out_on_purpose() {

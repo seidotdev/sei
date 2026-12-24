@@ -407,6 +407,8 @@ mod queue {
             a,
             "a retry is the same input"
         );
+        assert_eq!(block_on(pool.queued_as("a")).unwrap(), Some(a));
+        assert_eq!(block_on(pool.queued_as("z")).unwrap(), None);
         let changed = block_on(pool.enqueue(&input(&first, "a", "changed", me()))).unwrap_err();
         assert_eq!(changed.code, ErrorCode::ConflictIdempotency);
         assert!(next(&pool, &first).is_none(), "the Session is busy");

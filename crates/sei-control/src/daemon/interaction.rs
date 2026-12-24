@@ -138,7 +138,10 @@ async fn answer(
                 _ => false,
             };
             let spoken = shared.protocols.spoken();
-            let can = crate::interaction::capabilities(&spoken, may);
+            let mut can = crate::interaction::capabilities(&spoken, may);
+            if let Caller::Device(id) = caller {
+                can["custom"]["sei"]["device"] = json!(id);
+            }
             return json_body(StatusCode::OK, &can);
         }
         "/ag-ui/capabilities" => {
@@ -912,6 +915,7 @@ async fn converse(
     (said, models): (Say, Option<Value>),
     mut begun: Begun,
 ) -> Result<Response<Body>, SeiError> {
+    use sei_store::CallStore;
     let target = with(thread);
     let session = (listener(&shared.store, target).await).map_err(|e| match caller {
         Caller::Local(_) => e,
@@ -932,12 +936,20 @@ async fn converse(
     }
     let offers = said.offers.filter(|_| elsewhere);
     let gave = !said.answers.is_empty();
+    let mut known = None;
     for answer in said.answers {
-        given(shared, caller, session, answer).await?;
+        known = Some(given(shared, caller, session, answer).await?);
     }
     if said.news.is_empty() {
         let offer = offers.map(|offers| calls::offered(caller, &offers));
-        return match calls::go_on(shared, session, offer.transpose()?).await? {
+        let mut sent = calls::go_on(shared, session, offer.transpose()?).await?;
+        // They went to the agent before, and what it said to that is told again.
+        if let (None, Some(call)) = (sent, known)
+            && shared.store.open_calls(session).await?.is_empty()
+        {
+            sent = shared.store.went_with(call).await?;
+        }
+        return match sent {
             Some(item) => {
                 queue::pump(shared, session);
                 let sent = json!({ "queue_item_id": item });
@@ -997,7 +1009,7 @@ async fn given(
     caller: Caller,
     session: AgentId,
     answer: Value,
-) -> Result<(), SeiError> {
+) -> Result<sei_types::id::EffectId, SeiError> {
     use sei_store::CallStore;
     let id = answer["call_id"].as_str().unwrap_or_default().parse();
     let none = |_| error(ErrorCode::InvalidParams, "there is no such call");
@@ -1006,11 +1018,10 @@ async fn given(
     if call.session != session {
         return Err(error(ErrorCode::InvalidParams, "there is no such call"));
     }
-    if call.over || call.settled() {
-        return Ok(());
+    if !call.over && !call.settled() {
+        ask(shared, caller, "tool.answer", answer, None).await?;
     }
-    ask(shared, caller, "tool.answer", answer, None).await?;
-    Ok(())
+    Ok(id)
 }
 
 /// Tell what the agent waits for now, and hand this client what only it was asked for. `turn` is the
@@ -1053,8 +1064,12 @@ async fn waits(
     if !out.tell(text).await {
         return Ok(true);
     }
-    let ids = mine.iter().map(|one| one.id.to_string()).collect();
-    let result = json!({ "sessionId": session, "waiting": waiting });
+    let ids: Vec<_> = mine.iter().map(|one| one.id.to_string()).collect();
+    let mut result = json!({ "sessionId": session, "waiting": waiting });
+    if !questions.is_empty() {
+        // An end with questions has no field for the calls.
+        result["pendingToolCallIds"] = json!(ids);
+    }
     out.finish(End::Waits(ids, questions, Some(result))).await;
     Ok(true)
 }

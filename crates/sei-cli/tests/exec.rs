@@ -4727,6 +4727,9 @@ mod mcp;
 #[path = "exec/offline.rs"]
 mod offline;
 
+#[path = "exec/outside.rs"]
+mod outside;
+
 #[path = "exec/plugins.rs"]
 mod plugins;
 

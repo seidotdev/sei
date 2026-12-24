@@ -69,6 +69,11 @@ pub(super) async fn create(
     key: Option<String>,
 ) -> Result<Value, SeiError> {
     let key = key.ok_or_else(|| invalid("bot.create needs an idempotency key"))?;
+    let known = ["slug", "specialty", "title", "harness", "model", "projects"];
+    knows(params, &known)?;
+    if let Some(name) = known[..2].iter().find(|name| !params[**name].is_string()) {
+        return Err(invalid(&format!("{name} is required")));
+    }
     let (_, redactor) = approved_env(shared, None, &Value::Null).await?;
     let text = |name: &str| clean_prompt(params[name].as_str().unwrap_or_default(), &redactor);
     let slug = params["slug"].as_str().unwrap_or_default().to_owned();
@@ -101,7 +106,8 @@ pub(super) async fn change(
     key: Option<String>,
 ) -> Result<Value, SeiError> {
     let key = key.ok_or_else(|| invalid("bot.change needs an idempotency key"))?;
-    let bot = one(shared, params["bot"].as_str().unwrap_or_default()).await?;
+    let bot = (params["bot"].as_str()).ok_or_else(|| invalid("bot is required"))?;
+    let bot = one(shared, bot).await?;
     let number = |name: &str| {
         let given = params[name].as_u64().and_then(|n| u32::try_from(n).ok());
         given.ok_or_else(|| invalid(&format!("{name} is a whole number")))
