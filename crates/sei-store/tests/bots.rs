@@ -7315,6 +7315,15 @@ fn a_bot_has_paused_work_tried_again_once_and_only_while_the_user_lets_it() {
 
     // Without its plugin nothing can go on, and asking for that uses nothing up.
     allow("once more", bot, s.a).unwrap();
+    // One that went on for too long gets its one try too, and pauses again at once.
+    let long = paused("4", "no net");
+    let steps = "UPDATE plugin_flows SET revision=200 WHERE id=?";
+    s.db().execute(steps, [long.to_string()]).unwrap();
+    assert_eq!(retry(long).refused, None);
+    assert!(step(&due(long).unwrap(), &next));
+    assert_eq!(phase(long), "paused");
+    refused(long, "tried again already");
+    block_on(s.pool.resolve_flow(long, &card(long).version, false)).unwrap();
     assert_eq!(may(bot).len(), 3);
     let option = |id| card(id).options.remove(0);
     assert!(option(two).id == "retry" && option(two).refused.is_none());
