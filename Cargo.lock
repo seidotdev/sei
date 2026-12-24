@@ -910,9 +910,9 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "claude-codes"
-version = "2.1.352"
+version = "2.1.358"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2975633aa37913719610b0e2d4707b3a37605126a1692233ad1d80c2b14530b"
+checksum = "9e20a3c0d44b742d9041c60b5c27bcabd6fd46d9852be0670755f07622ac1ed5"
 dependencies = [
  "chrono",
  "serde",
@@ -3784,9 +3784,9 @@ dependencies = [
 
 [[package]]
 name = "sei-claude-agent-sdk"
-version = "1.0.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00129b156ffbb45ae4a5f8abeb5ba0e1a97165d3cf750b595a03bdd02a89484c"
+checksum = "be62931b414012c36daaa955c25796ae4010a4241edb820e26f34451cf9d4f54"
 dependencies = [
  "aes-gcm",
  "async-trait",

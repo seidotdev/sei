@@ -18,7 +18,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 jiff = "1.0.3"
 nix = { version = "0.31", features = ["dir", "fs", "signal"] }
-sei-claude-agent-sdk = "1.0.0"
+sei-claude-agent-sdk = "3.0.0"
 sei-codex-app-server-client = "1.1.0"
 sei-link = { path = "../sei-link" }
 sei-plugin = { path = "../sei-plugin" }
