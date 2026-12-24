@@ -48,8 +48,9 @@ export class SeiClient {
   call(method: string, params?: object, options?: { key?: string }): Promise<any>;
   /**
    * The `fetch` to give to an AG-UI client: it sends one request, such as `POST /ag-ui`, to this
-   * Space over a verified connection of its own, whatever host the address names. It never sends
-   * a request twice.
+   * Space over a verified connection, whatever host the address names. It never sends a request
+   * twice. Requests made at the same time never wait for each other: each has a connection to
+   * itself until its answer was read to the end.
    */
   fetch: typeof fetch;
   /**

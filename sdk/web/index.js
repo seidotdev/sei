@@ -7,6 +7,9 @@ const HANDSHAKE = 5000;
 const RESEND = 1000;
 /** Better addresses start this much earlier. */
 const HEAD_START = 250;
+/** How long a connection for HTTP is used again. The Space lets go of it later. */
+const KEPT = 15000;
+const MOST_KEPT = 4;
 /** How often a request with a key is asked again after its connection was lost. */
 const TRIES = 5;
 
@@ -196,7 +199,11 @@ class Said {
     do {
       let left = length ?? parseInt(await this.#line(), 16);
       if (!(left >= 0)) throw gone("the answer makes no sense");
-      if (chunked && left === 0) return;
+      if (chunked && left === 0) {
+        // What may follow is of no use, but it has an end.
+        while (await this.#line());
+        return;
+      }
       while (left > 0) {
         const some = await this.#some(left);
         left -= some.length;
@@ -206,6 +213,7 @@ class Said {
     } while (chunked);
   }
 
+  /** `close` gets whether the answer was read to its end, so that another one can follow. */
   async answer(close) {
     const status = Number((await this.#line()).split(" ")[1]);
     const headers = new Headers();
@@ -216,20 +224,21 @@ class Said {
     const chunked = headers.get("transfer-encoding") === "chunked";
     const pieces = this.#body(chunked ? undefined : Number(headers.get("content-length") ?? 0));
     const body = new ReadableStream({
-      async pull(to) {
+      pull: async (to) => {
         try {
           const { done, value } = await pieces.next();
           if (!done) return to.enqueue(value);
           to.close();
+          close(headers.get("connection") !== "close" && !this.#held.length);
         } catch (e) {
           to.error(e);
+          close(false);
         }
-        close();
       },
-      cancel: close,
+      cancel: () => close(false),
     });
     const empty = status === 204 || status === 304;
-    if (empty) close();
+    if (empty) close(false);
     return new Response(empty ? null : body, { status, headers });
   }
 }
@@ -240,6 +249,7 @@ export class SeiClient {
   #changed;
   #link;
   #waiting = new Map();
+  #kept = [];
 
   /** `changed` gets the text to keep from then on, when the Space can be found elsewhere. */
   constructor(known, { changed = () => {} } = {}) {
@@ -317,8 +327,9 @@ export class SeiClient {
 
   /**
    * The `fetch` to give to an AG-UI client: it sends one request, such as `POST /ag-ui`, to this
-   * Space over a verified connection of its own, whatever host the address names. It never sends
-   * a request twice.
+   * Space over a verified connection, whatever host the address names. It never sends a request
+   * twice. Requests made at the same time never wait for each other: each has a connection to
+   * itself until its answer was read to the end.
    */
   fetch = async (input, init = {}) => {
     if (input instanceof Request) {
@@ -335,51 +346,81 @@ export class SeiClient {
     if (kind && !headers.has("content-type")) headers.set("content-type", kind);
     const body = new Uint8Array(await sent.arrayBuffer());
     headers.set("host", "sei");
-    headers.set("connection", "close");
     headers.set("content-length", String(body.length));
     const method = (init.method ?? "GET").toUpperCase();
     if (!/^[A-Z]+$/.test(method)) throw new TypeError("this is no HTTP method");
     const lines = [...headers].map(([name, value]) => `${name}: ${value}\r\n`).join("");
     const head = `${method} ${pathname}${search} HTTP/1.1\r\n${lines}\r\n`;
 
+    const line = this.#line() ?? (await this.#dial());
+    const stop = () => line.end(signal.reason);
+    signal?.addEventListener("abort", stop);
+    const close = (again) => {
+      signal?.removeEventListener("abort", stop);
+      if (!again || this.#kept.length >= MOST_KEPT) return line.end();
+      line.since = Date.now();
+      this.#kept.push(line);
+      const later = setTimeout(() => {
+        // Not if it was used meanwhile.
+        if (!this.#kept.includes(line) || Date.now() - line.since < KEPT) return;
+        this.#kept.splice(this.#kept.indexOf(line), 1);
+        line.end();
+      }, KEPT);
+      // It keeps no program running.
+      later.unref?.();
+    };
+    const said = new Said(() => line.more());
+    try {
+      signal?.throwIfAborted();
+      line.send(new TextEncoder().encode(head));
+      line.send(body);
+      return await said.answer(close);
+    } catch (e) {
+      close(false);
+      throw e;
+    }
+  };
+
+  /** A connection that can be used again. */
+  #line() {
+    for (let line; (line = this.#kept.pop()); ) {
+      if (!line.why && !line.pieces.length && Date.now() - line.since < KEPT) return line;
+      line.end();
+    }
+  }
+
+  /** A new connection for HTTP. */
+  async #dial() {
     // This also learns where the Space is from now on.
     await this.#open();
-    const pieces = [];
-    let why;
-    let wake = () => {};
+    const line = {
+      pieces: [],
+      wake: () => {},
+      async more() {
+        while (!this.pieces.length && !this.why) await new Promise((said) => (this.wake = said));
+        if (this.why?.aborted || !this.pieces.length) throw this.why.reason;
+        return this.pieces.shift();
+      },
+      send(bytes) {
+        made(() => link.send(bytes));
+        wire.flush();
+      },
+      /** `reason` is why somebody gave up on it. */
+      end(reason) {
+        this.why ??= { aborted: reason !== undefined, reason: reason ?? gone("it was closed") };
+        wire.close();
+        this.wake();
+      },
+    };
     let link;
     const wire = await connect(
       this.#known,
       () => (link = Link.http(this.#known)),
-      () => (pieces.push(link.bytes()), wake()),
-      (e) => ((why ??= e), wake()),
+      () => (line.pieces.push(link.bytes()), line.wake()),
+      (reason) => ((line.why ??= { reason }), line.wake()),
     ).then(([, wire]) => wire);
-    const stop = () => {
-      why ??= signal.reason;
-      wire.close();
-      wake();
-    };
-    signal?.addEventListener("abort", stop);
-    const close = () => {
-      signal?.removeEventListener("abort", stop);
-      wire.close();
-    };
-    const said = new Said(async () => {
-      while (!pieces.length && !why) await new Promise((said) => (wake = said));
-      if (signal?.aborted || !pieces.length) throw why;
-      return pieces.shift();
-    });
-    try {
-      signal?.throwIfAborted();
-      made(() => link.send(new TextEncoder().encode(head)));
-      made(() => link.send(body));
-      wire.flush();
-      return await said.answer(close);
-    } catch (e) {
-      close();
-      throw e;
-    }
-  };
+    return line;
+  }
 
   /**
    * See what a Session did and does, until it has nothing more to do, also while the connection
@@ -428,6 +469,7 @@ export class SeiClient {
 
   /** Close the connection for requests. The next request opens one again. */
   async close() {
+    for (const line of this.#kept.splice(0)) line.end();
     const open = await this.#link?.catch(() => {});
     open?.wire.close();
     this.#lost(Object.assign(gone("the connection was closed"), { passes: false }));

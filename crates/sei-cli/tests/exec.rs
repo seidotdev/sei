@@ -4718,6 +4718,9 @@ mod failures;
 #[path = "exec/feed.rs"]
 mod feed;
 
+#[path = "exec/files.rs"]
+mod files;
+
 #[path = "exec/mcp.rs"]
 mod mcp;
 

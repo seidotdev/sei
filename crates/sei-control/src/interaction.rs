@@ -257,6 +257,8 @@ const QUERIES: &[&str] = &[
     "estop.status",
     "feed.guesses",
     "feed.list",
+    "file.open",
+    "file.status",
     "gate.list",
     "outbound.list",
     "panel.draft",
@@ -301,6 +303,7 @@ const OBSERVATIONS: &[&str] = &[
     "feed.watch",
     "session.attach",
     "session.follow",
+    "surface.follow",
     "watch",
 ];
 
@@ -321,6 +324,8 @@ pub(crate) fn is_noted(command: &str) -> bool {
 }
 
 const NOTED: &[&str] = &[
+    // Known by its number, for as long as anything can come twice. Nobody keeps what is typed.
+    "surface.input",
     "panel.edit",
     "agent.fork",
     "agent.import_native",
@@ -401,6 +406,9 @@ const COMMANDS: &[&str] = &[
     "estop.release",
     "estop.trigger",
     "feed.respond",
+    "file.cancel",
+    "file.commit",
+    "file.start",
     "gate.resolve",
     "outbound.settle",
     "panel.allow",
@@ -454,6 +462,7 @@ const COMMANDS: &[&str] = &[
     "session.stop",
     "space.set_relay",
     "surface.close",
+    "surface.input",
     "surface.open",
     "surface.resize",
     "tool.allow",

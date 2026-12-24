@@ -118,7 +118,7 @@ fn a_deck_works_through_a_relay_that_learns_nothing_and_never_in_the_open() {
             // A client that only just started, each time.
             let client = Client::new(dir.path(), Some("work"));
             // It learns where the Space is, and must not go there.
-            does(&client, "query", "bot.list", json!({})).await.unwrap();
+            client.call("bot.list", json!({}), None).await.unwrap();
             fs::write(&known, &away).unwrap();
             let message = json!([{ "id": format!("m{n}"), "role": "user", "content": word }]);
             let input = json!({ "threadId": "@reader", "runId": "r", "messages": message });
@@ -126,6 +126,17 @@ fn a_deck_works_through_a_relay_that_learns_nothing_and_never_in_the_open() {
             assert_eq!(status, 200, "{said}");
             assert!(said.contains("RUN_FINISHED"), "{said}");
             told.push_str(&said);
+            // A connection that is free again is used again.
+            let connections = || {
+                let heard = heard.lock().unwrap();
+                heard.windows(8).filter(|w| *w == b"GET /v1/").count()
+            };
+            fs::write(&known, &away).unwrap();
+            let before = connections();
+            for _ in 0..5 {
+                does(&client, "query", "bot.list", json!({})).await.unwrap();
+            }
+            assert!(connections() < before + 5);
         }
         let last = &remote::devices(home)[0]["last_transport"];
         assert_eq!(last, "e2ee_relay");
@@ -153,6 +164,10 @@ fn a_deck_works_through_a_relay_that_learns_nothing_and_never_in_the_open() {
         // Back on the first network it learned where the Space is, and goes there again.
         let client = Client::new(dir.path(), Some("work"));
         does(&client, "query", "bot.list", json!({})).await.unwrap();
+        // It can name what it means, as on the command line.
+        let named = |name: &str| does(&client, "query", "panel.list", json!({ "target": name }));
+        assert!(named("@reader").await.is_ok());
+        assert_eq!(named("@nobody").await.unwrap_err().0, 403);
         assert_ne!(remote::devices(home)[0]["last_transport"], "e2ee_relay");
     });
 }
@@ -203,6 +218,15 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
         for what in ["work_item.board", "device.list"] {
             assert_eq!(does(&part, "query", what, json!({})).await, forbidden());
         }
+
+        agui::bot(home, "hidden", &private);
+        let refused = async |name: &str| {
+            let look = input("query", "panel.list", &json!({ "target": name }));
+            ask(&part, &look).await.unwrap()
+        };
+        let (status, said) = refused("@hidden").await;
+        assert_eq!((status, said), refused("@nobody").await);
+        assert_eq!(status, 403);
 
         // Only what was named.
         let allow = "workspace.read,gate.approve";
@@ -323,15 +347,13 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
         assert_eq!(remote::run(home, &["device", "revoke", &id(2)]).0, 0);
         while let Some(Ok(_)) = piece(&mut watched).await {}
         for client in [&full, &second] {
-            let late = ask(
-                client,
-                &input(
-                    "command",
-                    "project.remove",
-                    &json!({ "project_id": private }),
-                ),
-            )
-            .await;
+            let remove = json!({ "project_id": private });
+            let remove = input("command", "project.remove", &remove);
+            let mut late = ask(client, &remove).await;
+            // The connection it kept is just being closed: send the same again, as documented.
+            if matches!(late, Err(Error::Unreachable { .. })) {
+                late = ask(client, &remove).await;
+            }
             let refused =
                 matches!(&late, Err(Error::Refused { code, .. }) if code == "DEVICE_REVOKED");
             assert!(refused, "{late:?}");

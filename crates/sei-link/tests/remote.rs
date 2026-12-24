@@ -8,7 +8,10 @@ use sei_link::{
 };
 use sei_types::{error::ErrorCode, schema::DeviceKind};
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{
     WebSocketStream, accept_async,
@@ -233,7 +236,8 @@ async fn lan_listener_rejects_plaintext_http_and_forged_origin_dns_rebinding() {
         said.starts_with("HTTP/1.1 200 ") && said.ends_with("{\"a\":1}"),
         "{said}"
     );
-    let run = format!("content-length: 90000\r\n\r\n{}", " ".repeat(90_000));
+    // As much as a request may hold: it hears why, and not that its connection was reset.
+    let run = format!("content-length: {}\r\n\r\n{}", 4 << 20, " ".repeat(4 << 20));
     let said = plain("POST /ag-ui", &run).await;
     assert!(
         said.starts_with("HTTP/1.1 401 ") && said.contains("pair this device"),
@@ -288,6 +292,37 @@ async fn path_selector_falls_back_from_unreachable_lan_to_e2ee_relay_with_diagno
     // Nothing goes to a relay that was not switched on.
     let (made, probes) = remote::dial(&without, &me, &key, &Greeting::default()).await;
     assert!(made.is_err() && probes.len() == 1);
+}
+
+/// Without another way, a network that takes longer than usual is waited for.
+#[tokio::test]
+async fn a_slow_network_is_still_a_way_to_the_space() {
+    let host = Identity::generate().unwrap();
+    let key = host.public();
+    let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let paths = Paths {
+        direct: vec![format!("ws://{}", slow.local_addr().unwrap())],
+        relay: None,
+    };
+    let host = Arc::new(host);
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = slow.accept().await.unwrap();
+            let host = host.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                let Ok(ws) = accept_async(stream).await else {
+                    return;
+                };
+                let caller = remote::greet(ws, &host).await.unwrap();
+                let _held = caller.admit(Standing::Paired).await.unwrap();
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    let me = Identity::generate().unwrap();
+    let (made, probes) = remote::dial(&paths, &me, &key, &Greeting::default()).await;
+    assert!(made.is_ok() && probes.len() == 1, "{probes:?}");
 }
 
 /// A device that asks for much and reads nothing holds nobody up, least of all its own revocation.

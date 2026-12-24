@@ -31,7 +31,7 @@ use tokio_tungstenite::{
 /// Anything larger is not one of ours.
 pub const MAX_FRAME: usize = 70 * 1024;
 const PER_ADDRESS: usize = 32;
-const PER_SPACE: usize = 16;
+const PER_SPACE: usize = 64;
 /// Connections that have not said what they want.
 const UNKNOWN: usize = 512;
 const FIRST: Duration = Duration::from_secs(5);

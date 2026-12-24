@@ -156,8 +156,8 @@ async fn in_the_open(stream: &mut TcpStream, about: &Value) -> io::Result<bool> 
     );
     stream.write_all(answer.as_bytes()).await?;
     stream.shutdown().await?;
-    // Closing with something unread would take the answer away again.
-    let mut rest = (&mut *stream).take(64 << 10);
+    // Closing with something unread would take the answer away again. A request has 4 MiB at most.
+    let mut rest = (&mut *stream).take(5 << 20);
     let _ = timeout(RESEND, tokio::io::copy(&mut rest, &mut tokio::io::sink())).await;
     Ok(true)
 }
@@ -581,17 +581,31 @@ pub fn network(ip: IpAddr) -> DeviceTransport {
     }
 }
 
+type Dialled = (
+    Result<(Wire<Outgoing>, Standing, DeviceTransport), LinkError>,
+    Vec<Probe>,
+);
+
 /// Reach the Space by the best way that works. The better ones start first, and none waits for
 /// another to give up. Returns how each one tried went.
-pub async fn dial(
+pub async fn dial(paths: &Paths, me: &Identity, host: &PublicKey, greeting: &Greeting) -> Dialled {
+    let (made, probes) = dial_once(paths, me, host, greeting, false).await;
+    let slow = late().to_string();
+    let certain = matches!(&made, Ok(_) | Err(LinkError::Refused(_)));
+    if certain || probes.iter().all(|probe| probe.result != slow) {
+        return (made, probes);
+    }
+    // There is no better way, and the network may only be slow.
+    dial_once(paths, me, host, greeting, true).await
+}
+
+async fn dial_once(
     paths: &Paths,
     me: &Identity,
     host: &PublicKey,
     greeting: &Greeting,
-) -> (
-    Result<(Wire<Outgoing>, Standing, DeviceTransport), LinkError>,
-    Vec<Probe>,
-) {
+    patient: bool,
+) -> Dialled {
     let mut tries: FuturesUnordered<_> = (paths.addresses())
         .map(|(url, relay)| async move {
             let path = match relay {
@@ -599,12 +613,13 @@ pub async fn dial(
                 false => through(&url),
             };
             let (head_start, patience) = match path {
-                DeviceTransport::Lan => (0, 350),
-                DeviceTransport::Tailscale => (150, 800),
-                _ => (400, 5000),
+                DeviceTransport::Lan => (0, Duration::from_millis(350)),
+                DeviceTransport::Tailscale => (150, Duration::from_millis(800)),
+                _ => (400, HANDSHAKE),
             };
+            let patience = if patient { HANDSHAKE } else { patience };
             tokio::time::sleep(Duration::from_millis(head_start)).await;
-            let reached = timeout(Duration::from_millis(patience), open(&url)).await;
+            let reached = timeout(patience, open(&url)).await;
             let made = match reached {
                 Ok(Ok(ws)) => call(ws, me, host, greeting).await,
                 Ok(Err(e)) => Err(e),

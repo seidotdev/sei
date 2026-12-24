@@ -16,7 +16,7 @@ fn plain(dir: &Path, args: &[&str]) -> Command {
 }
 
 /// A resident daemon that gives its terminals the plain shell.
-fn start(dir: &Path) -> Resident {
+pub(super) fn start(dir: &Path) -> Resident {
     done(plain(dir, &["daemon", "start"]));
     Resident(dir.to_owned())
 }
@@ -27,7 +27,7 @@ fn done(mut command: Command) -> String {
     text(&out.stdout).trim().to_owned()
 }
 
-fn workspace(dir: &Path, project: &str) -> String {
+pub(super) fn workspace(dir: &Path, project: &str) -> String {
     let made = done(plain(dir, &["workspace", "new", project]));
     let made: serde_json::Value = serde_json::from_str(&made).unwrap();
     let workspace = made["workspace"]["workspace_id"].as_str();

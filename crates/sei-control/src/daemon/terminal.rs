@@ -2,12 +2,14 @@
 //! none of it is stored.
 use super::*;
 use crate::terminal::{Wanted, ending};
+use data_encoding::BASE64;
 use sei_link::terminal::{Said, fit, parse};
 use sei_types::{
     id::{WorkspaceId, WorkspaceSurfaceId},
     schema::WorkspaceSurface,
 };
 use sei_worker::sandbox::Sandbox;
+use sha2::{Digest, Sha256};
 
 fn surface_id(params: &Value) -> Result<WorkspaceSurfaceId, SeiError> {
     (params["surface_id"].as_str())
@@ -184,40 +186,45 @@ pub(super) async fn close(view: &View, params: &Value) -> Result<Value, SeiError
     Ok(json!({}))
 }
 
+/// A terminal that somebody wants to see, its project, and a connection to its host.
+async fn shown(
+    view: &View,
+    params: &Value,
+) -> Result<(WorkspaceSurface, ProjectId, UnixStream), SeiError> {
+    let surface = open_one(view, params)?;
+    let project = project(view, params).await?;
+    let host = view.workspaces.terminals.view(surface.id).await;
+    let host = host.map_err(|_| error(ErrorCode::Conflict, "the terminal just ended"))?;
+    Ok((surface, project, host))
+}
+
+async fn may_type(view: &View, project: ProjectId) -> Result<(), SeiError> {
+    let Caller::Device(device) = view.caller else {
+        return Ok(());
+    };
+    let target = GrantTarget::Project(project);
+    let may = may(view, device, Permission::TerminalWrite, target, true).await;
+    may.map_err(|e| match e.code {
+        ErrorCode::ScopeForbidden => error(
+            e.code,
+            "this device may only watch: to type takes terminal.write and workspace.write \
+             for the whole Space, because terminals are not confined to their project",
+        ),
+        _ => e,
+    })
+}
+
 /// Carry a terminal over this connection, which is used for nothing else afterwards. Every key
 /// is checked: a caller that may only watch, or no longer type, ends it by trying.
 pub(super) async fn attach(stream: &mut UnixStream, view: &View, id: String, params: &Value) {
-    let prepared = async {
-        let surface = open_one(view, params)?;
-        let project = project(view, params).await?;
-        let host = view.workspaces.terminals.view(surface.id).await;
-        let host = host.map_err(|_| error(ErrorCode::Conflict, "the terminal just ended"))?;
-        Ok((surface, project, host))
-    };
-    let (surface, project, host) = match prepared.await {
-        Ok(prepared) => prepared,
+    let (surface, project, host) = match shown(view, params).await {
+        Ok(shown) => shown,
         Err(e) => {
             let _ = reply(stream, id, Err(e)).await;
             return;
         }
     };
-    let may_type = async || match view.caller {
-        Caller::Local(_) => Ok(()),
-        Caller::Device(device) => {
-            let target = GrantTarget::Project(project);
-            (may(view, device, Permission::TerminalWrite, target, true).await).map_err(|e| match e
-                .code
-            {
-                ErrorCode::ScopeForbidden => error(
-                    e.code,
-                    "this device may only watch: to type takes terminal.write and workspace.write \
-                         for the whole Space, because terminals are not confined to their project",
-                ),
-                _ => e,
-            })
-        }
-    };
-    let types = may_type().await.is_ok();
+    let types = may_type(view, project).await.is_ok();
     let (mut from_host, mut to_host) = host.into_split();
     let (mut read, mut write) = stream.split();
     let attached = Envelope::Event {
@@ -237,7 +244,7 @@ pub(super) async fn attach(stream: &mut UnixStream, view: &View, id: String, par
     let typed = async {
         while let Ok(Some(body)) = frame::read_body(&mut read).await {
             let wrong = match parse(surface.id, &body) {
-                Some(Said::Data(_) | Said::Resize(..)) => may_type().await.err(),
+                Some(Said::Data(_) | Said::Resize(..)) => may_type(view, project).await.err(),
                 Some(Said::Leave) => None,
                 _ => Some(error(
                     ErrorCode::ScopeForbidden,
@@ -284,4 +291,209 @@ pub(super) async fn attach(stream: &mut UnixStream, view: &View, id: String, par
         over = shown => over,
     };
     let _ = reply(&mut write, id, over).await;
+}
+
+/// How many inputs may be ahead of one that is still on its way, and how many of the last ones are
+/// known again.
+const AHEAD: u64 = 64;
+const INPUT: usize = 64 * 1024;
+/// How long an input waits for the one before it, or for the terminal to take it. A refusal after
+/// that still comes as one, not within an answer.
+const LATE: Duration = Duration::from_secs(3);
+
+/// Whoever follows a terminal and types into it with requests of their own. It ends with what
+/// they follow, so nothing that comes later is typed blindly into a terminal that went on.
+pub(super) struct Typing {
+    surface: WorkspaceSurfaceId,
+    caller: Caller,
+    /// The number of the input that comes next.
+    next: tokio::sync::watch::Sender<u64>,
+    line: tokio::sync::Mutex<Line>,
+}
+
+struct Line {
+    to: Option<tokio::net::unix::OwnedWriteHalf>,
+    lately: std::collections::VecDeque<[u8; 32]>,
+}
+
+/// Takes it off the list however its follower ends.
+struct Listed<'a>(&'a Shared, String);
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        self.0.typing.lock().unwrap().remove(&self.1);
+    }
+}
+
+/// Tell what a terminal shows, piece by piece, until it or the client ends. What is typed comes
+/// with `surface.input`.
+pub(super) async fn follow(
+    stream: &mut UnixStream,
+    view: &View,
+    id: String,
+    params: &Value,
+) -> bool {
+    let (surface, project, host) = match shown(view, params).await {
+        Ok(shown) => shown,
+        Err(e) => return reply(stream, id, Err(e)).await.is_ok(),
+    };
+    let types = may_type(view, project).await.is_ok();
+    let (mut from_host, mut to_host) = host.into_split();
+    if types && let Some((cols, rows)) = size(params) {
+        let _ = frame::write_body(&mut to_host, &Said::Resize(cols, rows).frame(surface.id)).await;
+    }
+    let generation = uuid::Uuid::new_v4().to_string();
+    let typing = Arc::new(Typing {
+        surface: surface.id,
+        caller: view.caller,
+        next: tokio::sync::watch::Sender::new(1),
+        line: tokio::sync::Mutex::new(Line {
+            to: Some(to_host),
+            lately: Default::default(),
+        }),
+    });
+    let listed = types.then(|| {
+        let mut all = view.typing.lock().unwrap();
+        all.insert(generation.clone(), typing.clone());
+        Listed(view, generation.clone())
+    });
+    let (read, mut write) = stream.split();
+    let mut closing = view.closing.subscribe();
+    let attached = json!({ "surface": surface, "input": types.then_some(generation) });
+    let told = async {
+        if (notice(&mut write, &id, "surface.attached", attached).await).is_err() {
+            return None;
+        }
+        let mut seq = 0_u64;
+        loop {
+            let body = tokio::select! {
+                biased;
+                () = closed(&read) => return None,
+                () = async { let _ = closing.wait_for(|c| *c).await; } => {
+                    return Some(Err(shutting_down()));
+                }
+                body = frame::read_body(&mut from_host) => body,
+            };
+            let Ok(Some(body)) = body else {
+                // How it ended is the last thing that it would have said.
+                return Some(Err(error(
+                    ErrorCode::Conflict,
+                    "the view of this terminal was lost; follow it again if it is still open",
+                )));
+            };
+            if let Some(how) = ending(&body) {
+                return Some(Ok(how));
+            }
+            if let Err(e) = view.still_allowed().await {
+                return Some(Err(e));
+            }
+            let mut data = match parse(surface.id, &body) {
+                Some(Said::Data(bytes)) => json!({ "data": BASE64.encode(bytes) }),
+                Some(Said::Redraw(bytes)) => {
+                    json!({ "data": BASE64.encode(bytes), "redraw": true })
+                }
+                Some(Said::Resize(cols, rows)) => json!({ "cols": cols, "rows": rows }),
+                _ => continue,
+            };
+            seq += 1;
+            data["seq"] = json!(seq);
+            data["surface_id"] = json!(surface.id);
+            if (notice(&mut write, &id, "surface.output", data).await).is_err() {
+                return None;
+            }
+        }
+    };
+    let over = told.await;
+    drop(listed);
+    // Also for an input that waits for one before it.
+    typing.line.lock().await.to = None;
+    match over {
+        Some(over) => reply(&mut write, id, over).await.is_ok(),
+        None => false,
+    }
+}
+
+/// Type into a terminal that this caller follows. Each input has the next number, and is typed
+/// once and in that order, however often and in whatever order it arrives.
+pub(super) async fn input(view: &View, params: &Value) -> Result<Value, SeiError> {
+    let conflict = |message: &str| error(ErrorCode::Conflict, message);
+    let surface = open_one(view, params)?;
+    let seq = params["seq"].as_u64().filter(|seq| *seq > 0);
+    let bytes = (params["data"].as_str()).and_then(|data| BASE64.decode(data.as_bytes()).ok());
+    let (Some(generation), Some(seq), Some(bytes)) = (params["generation"].as_str(), seq, bytes)
+    else {
+        return Err(error(
+            ErrorCode::InvalidParams,
+            "an input has the generation that `surface.follow` gave, a seq from 1 and data in \
+             Base64",
+        ));
+    };
+    if bytes.is_empty() || bytes.len() > INPUT {
+        return Err(error(
+            ErrorCode::InvalidParams,
+            "one input has 1 to 65536 bytes",
+        ));
+    }
+    let project = (view.shared.store.workspace(surface.workspace_id).await?).project_id;
+    may_type(view, project).await?;
+    let gone = || {
+        conflict(
+            "the view that this was typed in has ended, so nothing is typed now; follow the \
+             terminal again and see what it shows",
+        )
+    };
+    let typing = view.typing.lock().unwrap().get(generation).cloned();
+    let typing = typing
+        .filter(|typing| typing.surface == surface.id && typing.caller == view.caller)
+        .ok_or_else(gone)?;
+    let mut next = typing.next.subscribe();
+    let expected = *next.borrow();
+    if seq >= expected.saturating_add(AHEAD) {
+        return Err(conflict(&format!(
+            "input {expected} comes next, and this is too far ahead"
+        )));
+    }
+    let before = tokio::time::timeout(LATE, async {
+        let _ = next.wait_for(|next| *next >= seq).await;
+    });
+    if before.await.is_err() {
+        let missing = *typing.next.borrow();
+        return Err(conflict(&format!(
+            "input {missing} did not arrive, so {seq} was not typed; send both again"
+        )));
+    }
+    let mut line = typing.line.lock().await;
+    let at = *typing.next.borrow();
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    if seq < at {
+        let back = usize::try_from(at - seq).unwrap_or(usize::MAX);
+        let known = (line.lately.len().checked_sub(back)).map(|i| line.lately[i]);
+        return match known {
+            Some(known) if known == digest => Ok(json!({ "acknowledged": at - 1 })),
+            Some(_) => Err(conflict(&format!(
+                "something else was typed as input {seq}"
+            ))),
+            None => Err(conflict(&format!(
+                "input {seq} is too old to say what was typed with it"
+            ))),
+        };
+    }
+    // It may have waited, and the device may have been revoked meanwhile.
+    may_type(view, project).await?;
+    let to = line.to.as_mut().ok_or_else(gone)?;
+    let frame = Said::Data(&bytes).frame(surface.id);
+    let written = tokio::time::timeout(LATE, frame::write_body(to, &frame)).await;
+    if !matches!(written, Ok(Ok(()))) {
+        // Half of it may be there, so nothing can follow it.
+        line.to = None;
+        return Err(conflict(
+            "the terminal took no more input, and nobody knows how much of this was typed",
+        ));
+    }
+    if line.lately.len() as u64 == AHEAD {
+        line.lately.pop_front();
+    }
+    line.lately.push_back(digest);
+    typing.next.send_replace(seq + 1);
+    Ok(json!({ "acknowledged": seq }))
 }

@@ -59,6 +59,21 @@ assert.match(await listed.text(), /^data: \{"type":"RUN_STARTED"[^]*"RUN_FINISHE
 const refused = await run("query", "tools.list");
 assert.equal(refused.status, 403);
 assert.equal((await refused.json()).error.code, "SCOPE_FORBIDDEN");
+// A connection whose answer was read to its end carries the next request, and no other does.
+const opened = [];
+const Socket = globalThis.WebSocket;
+globalThis.WebSocket = class extends Socket {
+  constructor(url) {
+    super(url);
+    opened.push(url);
+  }
+};
+for (let i = 0; i < 5; i++) assert.equal((await run("query", "project.list")).status, 200);
+const before = opened.length;
+for (let i = 0; i < 5; i++) await (await run("query", "project.list")).text();
+assert(opened.length - before <= 1, `${opened.length - before} more`);
+const answers = await Promise.all([1, 2, 3].map(() => run("query", "project.list")));
+for (const answer of answers) assert.match(await answer.text(), /RUN_FINISHED/);
 const stop = new AbortController();
 const watching = (await run("observe", "feed.watch", { signal: stop.signal })).body.getReader();
 assert(!(await watching.read()).done);

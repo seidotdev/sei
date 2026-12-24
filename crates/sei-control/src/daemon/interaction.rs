@@ -33,7 +33,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-type Body = UnsyncBoxBody<Bytes, io::Error>;
+pub(super) type Body = UnsyncBoxBody<Bytes, io::Error>;
 
 /// What one request may hold, like a frame.
 const MOST: usize = frame::MAX_FRAME as usize;
@@ -47,6 +47,9 @@ const QUIET: Duration = Duration::from_secs(15);
 const SOON: Duration = Duration::from_secs(5);
 /// The same for what has no answer but only something to tell, perhaps much later.
 const QUICK: Duration = Duration::from_secs(1);
+
+/// How long a connection may wait for its next request. Clients let go of theirs earlier.
+const IDLE: Duration = Duration::from_secs(30);
 
 /// Whether a connection that starts with this byte speaks HTTP. The length of a frame starts
 /// with a zero.
@@ -67,7 +70,7 @@ pub(super) async fn serve(
     });
     let serving = hyper::server::conn::http1::Builder::new()
         .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(HELLO)
+        .header_read_timeout(IDLE)
         .serve_connection(TokioIo::new(stream), service);
     tokio::pin!(serving);
     tokio::select! {
@@ -78,7 +81,7 @@ pub(super) async fn serve(
     let _ = serving.await;
 }
 
-fn json_body(status: StatusCode, body: &Value) -> Response<Body> {
+pub(super) fn json_body(status: StatusCode, body: &Value) -> Response<Body> {
     let mut answer = Response::new(
         Full::from(body.to_string())
             .map_err(|never| match never {})
@@ -90,7 +93,7 @@ fn json_body(status: StatusCode, body: &Value) -> Response<Body> {
     answer
 }
 
-fn refused(e: &SeiError) -> Response<Body> {
+pub(super) fn refused(e: &SeiError) -> Response<Body> {
     use ErrorCode::*;
     let status = match e.code {
         InvalidParams => StatusCode::BAD_REQUEST,
@@ -143,9 +146,16 @@ async fn answer(
         }
         _ => {}
     }
+    if let Some(id) = request.uri().path().strip_prefix("/resources/") {
+        let id = id.to_owned();
+        return files::serve(shared, caller, &id, request).await;
+    }
     let protocol = request.uri().path()[1..].to_owned();
     if !shared.protocols.known(&protocol) {
-        return told(StatusCode::NOT_FOUND, "there is only /ag-ui here");
+        return told(
+            StatusCode::NOT_FOUND,
+            "there is only /ag-ui and /resources here",
+        );
     }
     if !post {
         return told(StatusCode::METHOD_NOT_ALLOWED, "use POST for a run");
@@ -182,6 +192,7 @@ async fn answer(
             teller,
             warnings: input.warnings,
             draws: input.draws,
+            long: None,
         };
         let models = input.models;
         match input.asked {
@@ -232,6 +243,8 @@ struct Begun {
     teller: Box<dyn Teller>,
     warnings: Vec<String>,
     draws: Option<Draws>,
+    /// Held by what a client watches.
+    long: Option<files::Long>,
 }
 
 /// Where an answer goes.
@@ -245,20 +258,27 @@ struct Out {
     draws: Option<Draws>,
     /// The panels that are open have to be told yet.
     due: bool,
+    _long: Option<files::Long>,
 }
 
 impl Begun {
     /// Start an answer. What goes wrong from now on ends with an event, not with a status.
     fn open(self, watched: bool) -> (Out, Response<Body>) {
+        self.with_room(watched, 64)
+    }
+
+    /// `room` is how much may wait for a client that reads slowly.
+    fn with_room(self, watched: bool, room: usize) -> (Out, Response<Body>) {
         let Self {
             held,
             mut teller,
             warnings,
             draws,
+            long,
         } = self;
-        let (to, from) = mpsc::channel::<Bytes>(64);
+        let (to, from) = mpsc::channel::<Bytes>(room);
         let first = teller.start(warnings);
-        to.try_send(first.into()).expect("the first of 64");
+        to.try_send(first.into()).expect("there is room for one");
         let ended = Arc::new(AtomicBool::new(false));
         let whole = ended.clone();
         let body = futures_util::stream::unfold(Some(from), move |from| {
@@ -289,6 +309,7 @@ impl Begun {
             ended,
             draws,
             due: false,
+            _long: long,
         };
         (out, answer)
     }
@@ -443,8 +464,11 @@ async fn operate(
     shared: &Arc<Shared>,
     caller: Caller,
     asked: Operation,
-    begun: Begun,
+    mut begun: Begun,
 ) -> Result<Response<Body>, SeiError> {
+    if asked.kind == Kind::Observe {
+        begun.long = Some(files::Long::new(shared, caller)?);
+    }
     let params = Value::Object(asked.arguments);
     let method = asked.operation;
     match method.as_str() {
@@ -477,7 +501,9 @@ async fn operate(
             Ok((Piece::End(Err(e)), _)) => return Err(e),
             soon => soon.ok(),
         };
-        let (mut out, response) = begun.open(asked.kind == Kind::Observe);
+        // What a terminal shows is made anew for whoever falls behind, so little has to wait.
+        let room = if method == "surface.follow" { 1 } else { 64 };
+        let (mut out, response) = begun.with_room(asked.kind == Kind::Observe, room);
         tokio::spawn(async move {
             let first = match soon {
                 Some(first) => Some(first),

@@ -92,7 +92,7 @@ pub(super) async fn trigger(
     view.store.stop(&StoreCaller::Host, &key, scope).await?;
     let shared = view.shared.clone();
     // It goes on if the one who asked is gone.
-    let reached = tokio::spawn(async move {
+    let reaching = tokio::spawn(async move {
         let until = tokio::time::Instant::now() + REACH;
         loop {
             let left = enforce(&shared).await?;
@@ -108,7 +108,10 @@ pub(super) async fn trigger(
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
-    reached.await.map_err(internal)??;
+    // It is in force already. How far it came is in `estop.status`.
+    if params["wait"] != false {
+        reaching.await.map_err(internal)??;
+    }
     let mut stops = status(view).await?;
     let stops = stops["stops"].as_array_mut().expect("a list");
     let mine = stops.iter().position(|stop| match scope {

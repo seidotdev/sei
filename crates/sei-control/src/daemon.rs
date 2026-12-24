@@ -47,6 +47,7 @@ mod corpus;
 mod deliveries;
 mod estop;
 mod feed;
+mod files;
 mod flows;
 mod guards;
 mod harnesses;
@@ -243,6 +244,11 @@ struct Shared {
     channels: channels::Channels,
     loans: Arc<lent::Loans>,
     parts: attachments::Parts,
+    files: files::Files,
+    /// Who types into which terminal, by the generation they were given.
+    typing: Mutex<std::collections::HashMap<String, Arc<terminal::Typing>>>,
+    /// How many things each device has going on that last.
+    lasting: Mutex<std::collections::HashMap<DeviceId, usize>>,
     tools: tools::Tools,
     plugins: plugins::Plugins,
     protocols: protocols::Protocols,
@@ -270,8 +276,11 @@ impl Shared {
     }
 }
 
+/// The ID of no Session.
+const NOBODY: &str = "agt_00000000000000000000000000";
+
 /// Who sends a connection's requests.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Caller {
     /// Somebody on this machine, by the user ID that the kernel gives.
     Local(u32),
@@ -332,13 +341,17 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         "feed.respond" | "gate.resolve" => (GateApprove, About::Each),
         "estop.release" => (AccessManage, About::Space),
         // By itself it does nothing. The message that it goes with is checked.
-        "attachment.put" => (WorkspaceWrite, About::Each),
+        "attachment.put" | "file.start" | "file.status" | "file.commit" | "file.cancel" => {
+            (WorkspaceWrite, About::Each)
+        }
         "session.attach" | "agent.get" | "agent.queue_list" | "usage.get" | "debug.replay" => {
             (WorkspaceRead, About::Session("target"))
         }
-        "diary.read" | "diary.event_payload" | "diary.event_body" | "diary.search" => {
-            (WorkspaceRead, About::Session("agent_id"))
-        }
+        "diary.read"
+        | "diary.event_payload"
+        | "diary.event_body"
+        | "diary.search"
+        | "file.open" => (WorkspaceRead, About::Session("agent_id")),
         "agent.send"
         | "agent.queue_resume"
         | "agent.switch_provider"
@@ -366,8 +379,10 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         "project.list" => (WorkspaceRead, About::Each),
         "checkpoint.list" => (WorkspaceRead, About::Workspace),
         "surface.list" => (WorkspaceRead, About::Each),
-        "surface.attach" => (TerminalRead, About::Workspace),
-        "surface.open" | "surface.resize" | "surface.close" => (TerminalWrite, About::Workspace),
+        "surface.attach" | "surface.follow" => (TerminalRead, About::Workspace),
+        "surface.open" | "surface.input" | "surface.resize" | "surface.close" => {
+            (TerminalWrite, About::Workspace)
+        }
         "agent.queue_recall" | "agent.queue_move" | "agent.steer" => (WorkspaceWrite, About::Input),
         "checkpoint.create"
         | "checkpoint.rollback"
@@ -616,11 +631,6 @@ async fn view(
             "this uses credentials or folders of the Space's own machine, so it is only done there",
         ));
     }
-    let session = |key: &str| {
-        (params[key].as_str().and_then(|id| id.parse().ok()))
-            .map(GrantTarget::Agent)
-            .ok_or_else(|| error(ErrorCode::InvalidParams, "a full Session ID is required"))
-    };
     let target = match about {
         About::Each => {
             // Refuses a device without any access left. What it asks about is checked one by one.
@@ -632,7 +642,25 @@ async fn view(
             return Ok(view(shared.store.clone()));
         }
         About::Space => GrantTarget::Space(shared.store.space_id().await?),
-        About::Session(key) => session(key)?,
+        About::Session(key) => {
+            let target = params[key].as_str().unwrap_or_default().to_owned();
+            let id = match target.parse::<AgentId>() {
+                Ok(id) => id,
+                Err(_) if target.is_empty() => {
+                    return Err(error(
+                        ErrorCode::InvalidParams,
+                        &format!("{key} is required"),
+                    ));
+                }
+                // The device hears the same of a name that it may not see as of one that nobody has.
+                Err(_) => match listener(&shared.store, &target).await {
+                    Ok(found) => found.session_id,
+                    Err(_) => NOBODY.parse().expect("a Session ID"),
+                },
+            };
+            params[key] = json!(id);
+            GrantTarget::Agent(id)
+        }
         About::Input => {
             let item = (params["queue_item_id"].as_str()).and_then(|id| id.parse().ok());
             let item =
@@ -665,6 +693,9 @@ async fn view(
              nor use a terminal, because neither is confined to its project yet. It can read, stop \
              and recall",
         ),
+        ErrorCode::ScopeForbidden if matches!(about, About::Session(_)) => {
+            forbidden("there is no such Session, or this device may not do that with it")
+        }
         _ => e,
     })?;
     Ok(view)
@@ -943,6 +974,9 @@ pub async fn run(
         channels: Default::default(),
         loans: Default::default(),
         parts: Default::default(),
+        files: Default::default(),
+        typing: Default::default(),
+        lasting: Default::default(),
         tools: Default::default(),
         plugins: Default::default(),
         protocols: Default::default(),
@@ -1280,7 +1314,12 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
         // Watching changes nothing, so it holds nothing up.
         let watching = matches!(
             method.as_str(),
-            "session.attach" | "diary.event_body" | "surface.attach" | "agent.ask" | "feed.watch"
+            "session.attach"
+                | "diary.event_body"
+                | "surface.attach"
+                | "surface.follow"
+                | "agent.ask"
+                | "feed.watch"
         ) || params["wait"] == true;
         let admitted = match admit(&shared, &method) {
             Ok(request) => {
@@ -1321,6 +1360,9 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
             "plugin.call" => Some(plugins::call(&mut stream, &shared, id.clone(), &params).await),
             "agent.ask" => Some(aside::ask(&mut stream, &view, id.clone(), &params).await),
             "diary.event_body" => Some(body(&mut stream, &view, id.clone(), &params).await),
+            "surface.follow" => {
+                Some(terminal::follow(&mut stream, &view, id.clone(), &params).await)
+            }
             "surface.attach" => {
                 terminal::attach(&mut stream, &view, id, &params).await;
                 return;
@@ -2834,6 +2876,11 @@ async fn handle(
         }
         "agent.send" => queue::send(shared, params, key).await,
         "attachment.put" => attachments::put(shared, params).await,
+        "file.open" => files::open(shared, params).await,
+        "file.start" => files::start(shared, params),
+        "file.status" => files::status(shared, params),
+        "file.commit" => files::commit(shared, params).await,
+        "file.cancel" => files::cancel(shared, params),
         "mcp_temporary.attach" => lent::attach(shared, params),
         "mcp_temporary.renew" => lent::renew(shared, params),
         "mcp_temporary.detach" => Ok(lent::detach(shared, params)),
@@ -2937,6 +2984,7 @@ async fn handle(
         "session.move" => hosts::move_session(shared, params).await,
         "surface.open" => terminal::open(shared, params).await,
         "surface.list" => terminal::list(shared).await,
+        "surface.input" => terminal::input(shared, params).await,
         "surface.resize" => terminal::resize(shared, params).await,
         "surface.close" => terminal::close(shared, params).await,
         "device.revoke" => network::revoke(shared, params).await,

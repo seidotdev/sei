@@ -5,6 +5,8 @@
 #[cfg(feature = "uniffi")]
 mod ffi;
 
+use http_body_util::Full;
+use hyper::client::conn::http1::SendRequest;
 pub use hyper::{
     body::{Bytes, Incoming},
     http,
@@ -26,6 +28,7 @@ use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
 };
 use tokio::sync::mpsc;
 
@@ -111,7 +114,16 @@ pub fn forget(dir: &Path, name: &str) -> Result<(), Error> {
 pub struct Client {
     to: Arc<To>,
     idle: Arc<Mutex<Vec<Connection>>>,
+    http: Arc<Mutex<Vec<Kept>>>,
 }
+
+/// A connection whose last answer was read to its end, and when that was. A machine that slept
+/// counts too, so this is the time of day.
+type Kept = (SendRequest<Full<Bytes>>, SystemTime);
+
+/// How long one is used again. The Space lets go of it later.
+const KEPT: Duration = Duration::from_secs(15);
+const MOST_KEPT: usize = 4;
 
 struct To {
     dir: PathBuf,
@@ -129,6 +141,7 @@ impl Client {
         Self {
             to: Arc::new(to),
             idle: Arc::default(),
+            http: Arc::default(),
         }
     }
 
@@ -186,26 +199,65 @@ impl Client {
 
     /// Send one HTTP request to the Space, such as `POST /ag-ui`, and get the answer as it comes.
     /// It is sent once: whether a request whose connection was lost was carried out is not known.
+    /// Requests made at the same time never wait for each other: each has a connection to itself
+    /// until its answer was read to the end.
     pub async fn http(
         &self,
         request: http::Request<Bytes>,
     ) -> Result<http::Response<Incoming>, Error> {
         use hyper::header::{HOST, HeaderValue};
+        let mut request = request.map(Full::new);
+        (request.headers_mut()).insert(HOST, HeaderValue::from_static("sei"));
+        let lost = |e: hyper::Error| Error::Unreachable { why: e.to_string() };
+        while let Some(mut to) = self.kept() {
+            match to.try_send_request(request).await {
+                Ok(answer) => {
+                    self.keep(to);
+                    return Ok(answer);
+                }
+                // It was closed meanwhile, so nothing of this was sent.
+                Err(mut e) => match e.take_message() {
+                    Some(unsent) => request = unsent,
+                    None => return Err(lost(e.into_error())),
+                },
+            }
+        }
         // This also learns where the Space is from now on.
         if self.idle.lock().unwrap().is_empty() {
             let greeted = self.to.connect().await?;
             self.idle.lock().unwrap().push(greeted);
         }
         let stream = self.to.open().await?;
-        let lost = |e: hyper::Error| Error::Unreachable { why: e.to_string() };
         let stream = hyper_util::rt::TokioIo::new(stream);
         let made = hyper::client::conn::http1::handshake(stream).await;
         let (mut to, connection) = made.map_err(lost)?;
         tokio::spawn(connection);
-        let mut request = request.map(http_body_util::Full::new);
-        let headers = request.headers_mut();
-        headers.insert(HOST, HeaderValue::from_static("sei"));
-        to.send_request(request).await.map_err(lost)
+        let answer = to.send_request(request).await.map_err(lost)?;
+        self.keep(to);
+        Ok(answer)
+    }
+
+    fn kept(&self) -> Option<SendRequest<Full<Bytes>>> {
+        let mut kept = self.http.lock().unwrap();
+        // Before that, or in a future that the clock was turned back from, it is of no use.
+        kept.retain(|(to, since)| !to.is_closed() && since.elapsed().is_ok_and(|age| age < KEPT));
+        kept.pop().map(|(to, _)| to)
+    }
+
+    /// Use a connection again once its answer was read to the end. One that is dropped before
+    /// that closes it.
+    fn keep(&self, mut to: SendRequest<Full<Bytes>>) {
+        let all = Arc::downgrade(&self.http);
+        tokio::spawn(async move {
+            if to.ready().await.is_ok()
+                && let Some(all) = all.upgrade()
+            {
+                let mut all = all.lock().unwrap();
+                if all.len() < MOST_KEPT {
+                    all.push((to, SystemTime::now()));
+                }
+            }
+        });
     }
 
     /// See what a Session did and does, until it has nothing more to do. `cursor` is where an

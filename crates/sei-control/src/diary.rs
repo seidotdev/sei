@@ -11,7 +11,7 @@ use sei_types::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::num::NonZeroU32;
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncSeek};
 
 /// Most text of one event a single answer holds.
 const MOST: usize = 16 * 1024;
@@ -152,7 +152,7 @@ pub async fn event_payload(
     Ok(answer)
 }
 
-fn event_id(params: &Value) -> Result<EventId, SeiError> {
+pub(crate) fn event_id(params: &Value) -> Result<EventId, SeiError> {
     text(params, "event_id")?
         .and_then(|id| id.parse().ok())
         .ok_or_else(|| invalid("event_id is required"))
@@ -203,35 +203,56 @@ pub(crate) fn bounded(kind: &Value, payload: &Value) -> Value {
     less
 }
 
-/// All that an event says, from `offset` on, as large as it is.
+/// What a file or a text can be read from, at any place.
+pub(crate) trait Source: AsyncRead + AsyncSeek + Send + Unpin {}
+impl<T: AsyncRead + AsyncSeek + Send + Unpin> Source for T {}
+
+/// All of something that is stored, with what it takes to know it again.
+pub(crate) struct Whole {
+    pub from: Box<dyn Source>,
+    pub byte_length: u64,
+    pub sha256: String,
+}
+
+/// All that an event says, as large as it is.
+pub(crate) async fn whole(store: &StorePool, params: &Value) -> Result<Whole, SeiError> {
+    let found = still_there(store, params).await?;
+    let payload = &found["payload_json"];
+    Ok(match payload["blob_sha256"].as_str() {
+        Some(sha256) => {
+            let digest =
+                crate::checkpoint::unhex(sha256).map_err(|_| invalid("the event is damaged"))?;
+            let (file, byte_length) = (store.open_blob(&digest).await?)
+                .ok_or_else(|| invalid("the event's full output is gone"))?;
+            Whole {
+                from: Box::new(tokio::fs::File::from_std(file)),
+                byte_length,
+                sha256: sha256.to_owned(),
+            }
+        }
+        None => {
+            let text = said(&found["kind"], payload).into_bytes();
+            Whole {
+                byte_length: text.len() as u64,
+                sha256: data_encoding::HEXLOWER.encode(&Sha256::digest(&text)),
+                from: Box::new(std::io::Cursor::new(text)),
+            }
+        }
+    })
+}
+
+/// The same from `offset` on, in pieces that are confirmed.
 pub(crate) async fn event_body(
     store: &StorePool,
     params: &Value,
-) -> Result<Sending<Box<dyn AsyncRead + Send + Unpin>>, SeiError> {
-    let found = still_there(store, params).await?;
+) -> Result<Sending<Box<dyn Source>>, SeiError> {
     let offset = number(params, "offset")?.unwrap_or(0).unsigned_abs();
-    let payload = &found["payload_json"];
-    let (from, byte_length, sha256): (Box<dyn AsyncRead + Send + Unpin>, _, _) =
-        match payload["blob_sha256"].as_str() {
-            Some(sha256) => {
-                let digest = crate::checkpoint::unhex(sha256)
-                    .map_err(|_| invalid("the event is damaged"))?;
-                let (file, length) = (store.open_blob(&digest).await?)
-                    .ok_or_else(|| invalid("the event's full output is gone"))?;
-                let file = tokio::fs::File::from_std(file);
-                (Box::new(file), length, sha256.to_owned())
-            }
-            None => {
-                let text = said(&found["kind"], payload).into_bytes();
-                let sha256 = data_encoding::HEXLOWER.encode(&Sha256::digest(&text));
-                let length = text.len() as u64;
-                (Box::new(std::io::Cursor::new(text)), length, sha256)
-            }
-        };
-    if offset > byte_length {
+    let whole = whole(store, params).await?;
+    if offset > whole.byte_length {
         return Err(invalid("offset is behind the end"));
     }
-    Sending::new(from, byte_length, sha256, offset).map_err(|e| invalid(&e.to_string()))
+    Sending::new(whole.from, whole.byte_length, whole.sha256, offset)
+        .map_err(|e| invalid(&e.to_string()))
 }
 
 /// The event that `params` name, as long as it is there and may be read.

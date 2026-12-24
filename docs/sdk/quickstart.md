@@ -261,6 +261,43 @@ If your application does not know whether something was done, say so with the co
 | `tool.allow` with `call_id` and `device_id` | Let a device take over a tool of the same group, or use one that changes something without the right to approve |
 | `tool.settle` with `call_id` and `done` | The user says whether a call was done that never got its answer |
 
+### Terminals and files
+
+**See a terminal** that is open in a project, with the observation `surface.follow` and its `surface_id`. `surface.list` shows them. A device needs the right `terminal.read`.
+
+- **`dev.sei.surface.attached`** comes first. Its `input` is what you type with, or `null` if you may only watch.
+- **`dev.sei.surface.output`** has the bytes in `data`, in Base64, and counts them up in `seq`. With `redraw`, clear your screen first: the bytes draw all of it again. That is how it starts, and how it goes on if you read too slowly to get everything. With `cols` and `rows` instead, somebody made the window another size.
+- **The end of the run** says how the terminal ended. If the run is cut off without an end, the terminal may still be open.
+
+**Type** with the command `surface.input`. It takes the rights `terminal.write` and `workspace.write` for the whole Space, as [on the command line](../cli/commands.md#rights-of-a-device).
+
+```json
+{ "surface_id": "srf_…", "generation": "<input of surface.attached>", "seq": 1, "data": "bHMK" }
+```
+
+- **Number each input**, from `1`. Sei types each number once and in that order, also if they arrive twice or in another order. You can send the next one before the last one is answered.
+- **Send the same one again** if you got no answer, with the same number and the same bytes. Join keys that are typed while an answer is on its way into one input: that is faster over a slow network.
+- **`409` says that it was not typed**, or that nobody knows how much of it was. Then look at the screen first.
+- **What you type belongs to the view you typed it in.** When you follow the terminal again you get a new `input`, and the old one types nothing any more.
+
+**Read a file.** The query `file.open` opens the full content of an event, with the same `agent_id` and `event_id` as in [`sei diary`](../cli/commands.md). With `attachment` it opens a file that went with that message, counted from `0`. It answers with a `resource_id`, `byte_length` and `sha256`. Then get it, all at once or in parts:
+
+```bash
+curl --unix-socket ~/.sei/daemon.sock http://sei/resources/<resource_id> -H 'Range: bytes=1048576-'
+```
+
+**Send a file**, to attach it to a message. The [same kinds and sizes](../cli/commands.md#files-with-a-message) are taken as on the command line:
+
+1. `file.start` with `name`, `byte_length` and the `sha256` of all of it gives a `resource_id`.
+2. `PUT /resources/<resource_id>` sends a piece of at most 4 MiB, with `Content-Range: bytes 0-4194303/<byte_length>`. After a lost connection, the query `file.status` says how much is there, and you go on from that byte.
+3. `file.commit` checks that it is the file you announced, and gives the `upload` that goes into `attach` of `agent.send`. `file.cancel` drops it.
+
+A `resource_id` works for ten minutes, and only for the device that got it. Sei checks its rights again while the file is on its way. If it loses them, the answer is cut off before `Content-Length` is reached, so check the length or the `sha256`.
+
+**Stop everything.** The command `estop.trigger` with `"wait": false` answers as soon as the [emergency stop](../cli/commands.md#emergency-stop) is in force. The query `estop.status` then shows which turns are still. Use it with an `operationId`, and send it again until you have an answer.
+
+A device can observe and transfer 8 things at once. Use `watch` for more. Commands do not count, so there is always room for a stop. The libraries give each request that is on its way a connection of its own, so a big file does not hold back a key or a stop.
+
 ### From another machine
 
 Pair your application with the library for a [web page](#web-page) or for [Rust](#rust), Swift and Kotlin. Then let your AG-UI client send its requests through it. They go over the same verified connection as everything else, also through a relay, which can read none of it. The host in the address does not matter.
@@ -300,7 +337,7 @@ Install the first one with `npm install ./sei_dev-sdk-0.1.0.tgz`. The second one
 
 ## Not in the libraries yet
 
-Terminals, and the full text of very large events, are only in the command line: `sei terminal` and `sei diary`.
+There are no functions of their own for terminals, files and panels. Use them with `http` (`fetch` in a web page), as [above](#terminals-and-files).
 
 ## Scripts
 

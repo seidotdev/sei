@@ -19,6 +19,7 @@ The first two need the daemon to listen on a private address of its machine. It 
 ### Fast Staggered Probing & Live Upgrades
 
 - **No waiting for timeouts**: Sei probes paths with staggered timing so switching to cellular data connects immediately instead of stalling while LAN times out.
+- **Slow networks**: If no path answers quickly, Sei tries them all again and gives each one five seconds.
 - **Automatic upgrade & fallback (planned)**: When you walk back onto home or office Wi-Fi, Sei automatically detects the network change and upgrades your active connection from Relay back to **LAN** without dropping your session. When you leave Wi-Fi, it falls back seamlessly to **Tailscale** or **Relay**.
 - **Visible path badge (planned)**: Your app's status pill always shows the live active path (`LAN`, `Tailscale`, or `Relay`).
 

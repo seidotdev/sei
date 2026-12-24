@@ -11,7 +11,7 @@ use sei_types::{id::DeviceId, store::Attach};
 use std::{collections::HashMap, io::Cursor, time::Instant};
 
 /// One file as it is handed over.
-const WHOLE: usize = 20 << 20;
+pub(super) const WHOLE: usize = 20 << 20;
 const TEXT: usize = 256 << 10;
 /// Small enough that a message can have a few of them.
 const PICTURE: usize = 600 << 10;
@@ -54,7 +54,7 @@ pub(super) async fn put(shared: &View, params: &Value) -> Result<Value, SeiError
         .decode(piece.as_bytes())
         .map_err(|_| invalid("data must be Base64"))?;
     let named = params["part"].as_str().map(str::to_owned);
-    let (part, whole) = {
+    let whole = {
         let mut parts = shared.parts.0.lock().unwrap();
         parts.retain(|_, part| part.since.elapsed() < PATIENCE);
         let id = match named {
@@ -90,15 +90,28 @@ pub(super) async fn put(shared: &View, params: &Value) -> Result<Value, SeiError
         if params["last"] != true {
             return Ok(json!({ "part": id, "received": part.data.len() }));
         }
-        (id.clone(), parts.remove(&id).expect("just written").data)
+        parts.remove(&id).expect("just written").data
     };
+    keep(shared, &name(params)?, whole).await
+}
+
+pub(super) fn name(params: &Value) -> Result<String, SeiError> {
     let name: String = (params["name"].as_str().unwrap_or_default().chars())
         .filter(|c| !c.is_control() && !['"', '<', '>'].contains(c))
         .take(120)
         .collect();
-    if name.trim().is_empty() {
-        return Err(invalid("name is required"));
+    match name.trim().is_empty() {
+        true => Err(invalid("name is required")),
+        false => Ok(name),
     }
+}
+
+/// Keep a file that came in full, for a message of the same caller.
+pub(super) async fn keep(shared: &View, name: &str, whole: Vec<u8>) -> Result<Value, SeiError> {
+    let device = match shared.caller {
+        Caller::Local(_) => None,
+        Caller::Device(id) => Some(id),
+    };
     let (data, media_type, redacted) = match image::guess_format(&whole) {
         Ok(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif) => {
             let seen = tokio::task::spawn_blocking(move || picture(&whole)).await;
@@ -133,9 +146,8 @@ pub(super) async fn put(shared: &View, params: &Value) -> Result<Value, SeiError
     let blob = data_encoding::HEXLOWER.encode(&blob);
     let bytes = data.len() as i64;
     let upload = (shared.store)
-        .keep_upload(device, &name, media_type, bytes, &blob)
+        .keep_upload(device, name, media_type, bytes, &blob)
         .await?;
-    drop(part);
     Ok(
         json!({ "upload": upload, "name": name, "media_type": media_type, "bytes": bytes,
         "redacted": redacted }),
