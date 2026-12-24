@@ -2,7 +2,21 @@
 import kotlinx.coroutines.runBlocking
 import uniffi.sei_client.*
 
+/** Read the example of a notice. */
+fun notices() {
+    val of = java.io.File(System.getenv("PUSH_EXAMPLE")).readLines().associate { it.substringBefore(' ') to it.substringAfter(' ') }
+    fun text(name: String) =
+        java.util.Base64.getEncoder().encodeToString(of[name]!!.chunked(2).map { it.toInt(16).toByte() }.toByteArray())
+    fun open(key: String, registration: String) =
+        openNotice(key, text("space_signing_public"), registration, text("sealed"))
+    val (key, registration) = Pair(text("push_private"), of["registration"]!!)
+    check(open(key, registration) == of["text"]) { "it reads something else" }
+    check(runCatching { open(newPushKey().privateKey, registration) }.isFailure) { "another phone read it" }
+    check(runCatching { open(key, "another") }.isFailure) { "it is for any registration" }
+}
+
 fun main(args: Array<String>) = runBlocking {
+    notices()
     val (dir, link, session) = args
     pair(dir, link, "work", "app", DeviceKind.ANDROID)
     check(paired(dir) == listOf("work")) { "it was not remembered" }

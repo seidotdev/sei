@@ -25,6 +25,7 @@
 
 - **[Multi-Machine Setup](./multi-machine/overview.md)** — Grow seamlessly from one computer to a multi-machine fleet of remote Workers and switch Spaces with one tap.
 - **[Relay & Self-Hosting](./relay.md)** — Connect across firewalls without port forwarding using the free zero-account relay or your own 100% open-source self-hosted `sei-relay`.
+- **[Notices on Your Phone](./push.md)** — Let a gateway wake your phone without letting it read anything.
 
 ---
 

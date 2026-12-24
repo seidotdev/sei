@@ -3,9 +3,9 @@ use futures_lite::future::block_on;
 use sei_store::{
     AttentionStore, BotStore, BranchStore, CallStore, ChannelStore, CheckStore, DeviceStore,
     DutyStore, EffectStore, FailureStore, FeedStore, FlowStore, HostStore, LimitStore, LinkStore,
-    MemoryStore, NoteStore, PanelStore, PluginStore, ProjectStore, PurgeStore, QueueStore,
-    RaceStore, RequestStore, ResultStore, ReviewStore, SearchIndex, SessionStore, StopStore,
-    TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
+    MemoryStore, NoteStore, PanelStore, PluginStore, ProjectStore, PurgeStore, PushStore,
+    QueueStore, RaceStore, RequestStore, ResultStore, ReviewStore, SearchIndex, SessionStore,
+    StopStore, TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
     sqlite::{SearchDb, StorePool},
 };
 use sei_types::{
@@ -27,11 +27,11 @@ use sei_types::{
         GateAnswered, Incoming, InputOrigin, Judged, Lane, Maker, Most, NewCall, NewEvent,
         NewFinding, NextPart, NextStep, PanelButton, PanelContent, PanelView, PartFact,
         PluginContent, ProjectRegistration, Proposal, Proposed, PurgeRequest, PurgeTarget,
-        QueueInput, RaceStart, ResultPage, Review, RoundEnd, Rule, RunRequest, RunStarted,
-        Schedule, SessionDelegation, SessionResumption, SessionRewind, Shared, SharedResult,
-        SliceReader, Stepped, StopScope, StoppedTurn, StoreCaller, Subject, Takeover, Timing,
-        Trial, TurnSettlement, Verdict, VerificationFact, When, Wording, WorkItemChange,
-        WorkItemDraft, WorkspaceCreate,
+        PushRegistration, PushState, QueueInput, RaceStart, ResultPage, Review, RoundEnd, Rule,
+        RunRequest, RunStarted, Schedule, SessionDelegation, SessionResumption, SessionRewind,
+        Shared, SharedResult, SliceReader, Stepped, StopScope, StoppedTurn, StoreCaller, Subject,
+        Takeover, Timing, Trial, TurnSettlement, Verdict, VerificationFact, When, Wording,
+        WorkItemChange, WorkItemDraft, WorkspaceCreate,
     },
 };
 use serde_json::{Value, json};
@@ -6839,4 +6839,75 @@ fn a_lost_call_is_sent_again_only_if_the_target_itself_keeps_it_from_being_done_
     block_on(s.pool.revoke_device(phone, revoke)).unwrap();
     assert!(again(&good).unwrap_err().contains("no access"));
     assert_eq!(block_on(s.pool.client_call(id)).unwrap().state, "unknown");
+}
+
+#[test]
+fn a_phone_has_one_registration_that_ends_with_its_access() {
+    let s = space();
+    let (phone, other) = (paired(&s, 'V'), paired(&s, 'W'));
+    let begin = |id: &str, device| {
+        let new = PushRegistration {
+            id: id.into(),
+            device_id: device,
+            provider: sei_types::push::Provider::Fcm,
+            gateway: "https://push.example".into(),
+            space_key: "k".into(),
+            salt: "s".into(),
+            push_key: "p".into(),
+            state: PushState::Pending,
+            told: None,
+            since: String::new(),
+            age_seconds: 0,
+        };
+        block_on(s.pool.push_begin(new)).map_err(|e| e.code)
+    };
+    let next = |id: &str, of| block_on(s.pool.push_next(id, of)).unwrap();
+    let states = || -> Vec<_> {
+        let all = block_on(s.pool.push_registrations()).unwrap();
+        let mut all: Vec<_> = (all.into_iter()).map(|one| (one.id, one.state)).collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    };
+    let is = |id: &str, state| (id.to_owned(), state);
+    use PushState::{Active, Pending, Retired};
+    begin("a", phone).unwrap();
+    begin("b", other).unwrap();
+    // Nothing goes out before the phone agreed, and it agrees once.
+    assert_eq!(next("a", Active), None);
+    assert_eq!(next("a", Pending), Some(1));
+    assert!(block_on(s.pool.push_confirmed("a")).unwrap());
+    assert!(!block_on(s.pool.push_confirmed("a")).unwrap());
+    assert_eq!((next("a", Active), next("a", Active)), (Some(2), Some(3)));
+    block_on(s.pool.push_told("a", &json!({ "stopped": true }))).unwrap();
+
+    // A new one takes its place at once, also before it is confirmed.
+    begin("c", phone).unwrap();
+    assert_eq!(
+        states(),
+        [is("a", Retired), is("b", Pending), is("c", Pending)]
+    );
+    assert_eq!((next("a", Active), next("a", Retired)), (None, Some(4)));
+    block_on(s.pool.push_told("a", &json!({ "stopped": true }))).unwrap();
+    let all = block_on(s.pool.push_registrations()).unwrap();
+    assert!(
+        all.iter().all(|one| one.told.is_none()),
+        "it told once more"
+    );
+
+    // However it loses its access: also one that waits to be confirmed ends.
+    assert!(block_on(s.pool.push_confirmed("b")).unwrap());
+    for device in [phone, other] {
+        let revoke = sei_types::schema::RevocationReason::LostDevice;
+        block_on(s.pool.revoke_device(device, revoke)).unwrap();
+    }
+    assert!(
+        states().iter().all(|one| one.1 == Retired),
+        "{:?}",
+        states()
+    );
+    assert!(!block_on(s.pool.push_confirmed("c")).unwrap());
+    assert_eq!(begin("d", phone), Err(ErrorCode::DeviceRevoked));
+    assert!(!block_on(s.pool.push_retire(phone)).unwrap());
+    block_on(s.pool.push_forget("a")).unwrap();
+    assert_eq!(states().len(), 2);
 }

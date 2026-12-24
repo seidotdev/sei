@@ -18,6 +18,16 @@ if grep -Eq '(^|[[:space:]])(rusqlite|tokio|nix|sei-(store|control|worker|proxy|
     exit 1
 fi
 
+# Whoever runs one of these runs nothing of a Space with it, and neither of them needs the other.
+for alone in sei-relay sei-push; do
+    tree=$(cargo tree --locked -p "$alone" -e normal --target all | tail -n +2)
+    if grep -Eq '(^|[[:space:]])sei-(store|control|worker|proxy|cli|relay|push) v[0-9]' <<< "$tree"; then
+        echo "$alone must stay a program of its own" >&2
+        echo "$tree" >&2
+        exit 1
+    fi
+done
+
 # Check declared dependencies, including optional and target-specific edges.
 cargo metadata --locked --format-version 1 | python3 -c '
 import json, sys

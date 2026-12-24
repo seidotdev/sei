@@ -32,15 +32,22 @@ tempfile = "3"
 tokio = { version = "1", features = ["io-std", "rt-multi-thread", "signal", "time"] }
 
 [dev-dependencies]
+bytes = "1"
 # An independent client: only the tests use it.
 ag-ui = { version = "1.0.0", features = ["client", "sse"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body-util = "0.1"
+hyper = { version = "1", features = ["http2", "server"] }
+hyper-util = { version = "0.1", features = ["http2", "server", "tokio"] }
 sei-client = { path = "../sei-client" }
+sei-push = { path = "../sei-push" }
 sei-relay = { path = "../sei-relay" }
 sei-store = { path = "../sei-store" }
 nix = { version = "0.31", features = ["process", "signal"] }
 ring = "0.17"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rusqlite = "0.41.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1", features = ["rt", "macros", "net", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

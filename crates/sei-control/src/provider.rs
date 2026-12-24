@@ -53,6 +53,7 @@ pub struct Config {
     /// Give that a public address with Tailscale Funnel, on this port of it.
     pub funnel: Option<u16>,
     pub relay: Option<Relay>,
+    pub push: Option<Push>,
     /// Credentials that only the daemon ever has. Harnesses ask it to make their requests.
     pub credentials: Vec<sei_proxy::Credential>,
     pub sandbox: Sandboxes,
@@ -164,6 +165,15 @@ pub struct Relay {
     pub public_endpoint: Option<String>,
 }
 
+/// Who brings notices to phones that are asleep. Nobody does unless one is named: there is no
+/// public one that would be used by itself.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Push {
+    /// The address of a `sei-push`, such as `https://push.example.com`.
+    pub gateway: url::Url,
+}
+
 impl Config {
     pub fn read(home: &Path) -> io::Result<Self> {
         let path = home.join("config.toml");
@@ -228,6 +238,16 @@ impl Config {
         {
             if !url.starts_with("ws://") && !url.starts_with("wss://") {
                 return Err(invalid("relay: an endpoint starts with wss:// or ws://"));
+            }
+        }
+        if let Some(Push { gateway }) = &config.push {
+            // Tests have theirs on this machine. A release has no such door.
+            let plain = cfg!(debug_assertions) && gateway.scheme() == "http";
+            let bare = gateway.query().is_none() && gateway.fragment().is_none();
+            if !(gateway.scheme() == "https" || plain) || !bare || !gateway.username().is_empty() {
+                return Err(invalid(
+                    "push: gateway is an address that starts with https://",
+                ));
             }
         }
         for (i, credential) in config.credentials.iter().enumerate() {

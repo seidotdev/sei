@@ -1,9 +1,52 @@
 // An application in Swift: pair, ask, be refused, and follow. Prints the events it saw as JSON.
+import CryptoKit
 import Foundation
+
+/// Read the example of a notice, with the package and with nothing but Apple's own library.
+func notices() throws {
+    let path = ProcessInfo.processInfo.environment["PUSH_EXAMPLE"]!
+    var of: [String: String] = [:]
+    for line in try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n") {
+        let parts = line.split(separator: " ", maxSplits: 1)
+        of[String(parts[0])] = String(parts[1])
+    }
+    func bytes(_ name: String) -> Data {
+        let hex = Array(of[name]!)
+        return Data(stride(from: 0, to: hex.count, by: 2).map { UInt8(String(hex[$0..<$0 + 2]), radix: 16)! })
+    }
+    let (key, space, sealed) = (bytes("push_private"), bytes("space_signing_public"), bytes("sealed"))
+    let (registration, text) = (of["registration"]!, of["text"]!)
+    func open(_ key: Data, _ registration: String) throws -> String {
+        try openNotice(
+            privateKey: key.base64EncodedString(), spaceKey: space.base64EncodedString(),
+            registration: registration, sealed: sealed.base64EncodedString())
+    }
+    guard try open(key, registration) == text else { fatalError("it reads something else") }
+    let other = try newPushKey()
+    guard Data(base64Encoded: other.publicKey)!.count == 32,
+        (try? open(Data(base64Encoded: other.privateKey)!, registration)) == nil,
+        (try? open(key, "another")) == nil
+    else { fatalError("it is not only for this phone") }
+
+    let phone = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: key)
+    var opener = try HPKE.Recipient(
+        privateKey: phone, ciphersuite: .Curve25519_SHA256_ChachaPoly,
+        info: Data("sei-push-v1".utf8), encapsulatedKey: sealed.prefix(32))
+    let plain = try opener.open(sealed.dropFirst(32), authenticating: Data(registration.utf8))
+    let length = Int(plain[64]) << 8 | Int(plain[65])
+    let said = plain[66..<66 + length]
+    let signed = Data("sei-push-notice-v1\0".utf8) + phone.publicKey.rawRepresentation
+        + Data((registration + "\0").utf8) + said
+    let signer = try Curve25519.Signing.PublicKey(rawRepresentation: space)
+    guard plain.count == 2048, String(decoding: said, as: UTF8.self) == text,
+        signer.isValidSignature(plain.prefix(64), for: signed)
+    else { fatalError("the page about notices describes something else") }
+}
 
 @main
 struct App {
     static func main() async throws {
+        try notices()
         let (dir, link, session) = (CommandLine.arguments[1], CommandLine.arguments[2], CommandLine.arguments[3])
         try await pair(dir: dir, link: link, name: "work", label: "app", kind: .ios)
         guard try paired(dir: dir) == ["work"] else { fatalError("it was not remembered") }

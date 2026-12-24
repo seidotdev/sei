@@ -14,13 +14,36 @@ const TOGETHER: Duration = Duration::from_secs(90);
 const QUIET: Duration = Duration::from_secs(30 * 60);
 const NAMED: usize = 3;
 
+/// What is worth a notice now. Its text is made when it goes out.
+pub(super) enum Notice {
+    Stopped,
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Notice {
+    /// What it says, as the cards are now. None if nobody has to hear of it any more.
+    pub(super) fn told(&self, cards: &[FeedCard], stopped: bool) -> Option<Value> {
+        let open = |id: &String| cards.iter().find(|card| card.card_id == *id);
+        match self {
+            Self::Stopped => stopped.then(|| json!({ "kind": "stopped" })),
+            Self::One(id) => open(id).map(one),
+            Self::Many(ids) => {
+                let cards: Vec<_> = ids.iter().filter_map(open).collect();
+                (!cards.is_empty()).then(|| many(&cards))
+            }
+        }
+    }
+}
+
 #[derive(Default)]
-struct Pace {
+pub(super) struct Pace {
     /// The version of each card that somebody was told about, or that waits to be told.
     known: HashMap<String, String>,
     /// Since when each of them waits.
     waiting: BTreeMap<String, tokio::time::Instant>,
-    told: Vec<tokio::time::Instant>,
+    /// Those that were told one by one, and when.
+    told: Vec<(String, tokio::time::Instant)>,
     stopped: bool,
 }
 
@@ -36,18 +59,48 @@ fn many(cards: &[&FeedCard]) -> Value {
 }
 
 impl Pace {
+    /// One that goes on where another daemon stopped.
+    pub(super) fn from(kept: &Value) -> Self {
+        let known = serde_json::from_value(kept["known"].clone());
+        Self {
+            known: known.unwrap_or_default(),
+            stopped: kept["stopped"] == true,
+            ..Self::default()
+        }
+    }
+
+    /// What was told, without what still waits.
+    pub(super) fn kept(&self) -> Value {
+        let known: BTreeMap<_, _> = (self.known.iter())
+            .filter(|(id, _)| !self.waiting.contains_key(*id))
+            .collect();
+        json!({ "known": known, "stopped": self.stopped })
+    }
+
+    /// This one did not get out, so it is due again.
+    pub(super) fn undo(&mut self, notice: &Notice) {
+        match notice {
+            Notice::Stopped => self.stopped = false,
+            Notice::One(id) => {
+                self.known.remove(id);
+                self.told.retain(|(told, _)| told != id);
+            }
+            Notice::Many(ids) => ids.iter().for_each(|id| drop(self.known.remove(id))),
+        }
+    }
+
     /// What to say `now`. `here` is a listener on the Space's own machine.
-    fn next(
+    pub(super) fn due(
         &mut self,
         now: tokio::time::Instant,
         mode: Presence,
         here: bool,
         stopped: bool,
         cards: &[FeedCard],
-    ) -> Vec<Value> {
+    ) -> Vec<Notice> {
         let mut said = Vec::new();
         if stopped && !self.stopped {
-            said.push(json!({ "kind": "stopped" }));
+            said.push(Notice::Stopped);
         }
         self.stopped = stopped;
         let open: HashMap<&str, &FeedCard> = cards
@@ -68,7 +121,7 @@ impl Pace {
                 .insert(card.card_id.clone(), card.version.clone());
             if card.urgent() {
                 self.waiting.remove(&card.card_id);
-                said.push(one(card));
+                said.push(Notice::One(card.card_id.clone()));
             } else {
                 self.waiting.entry(card.card_id.clone()).or_insert(now);
             }
@@ -76,10 +129,11 @@ impl Pace {
         let Some(first) = self.waiting.values().min().copied() else {
             return said;
         };
-        let waiting: Vec<&FeedCard> = (cards.iter())
+        let waiting: Vec<String> = (cards.iter())
             .filter(|card| self.waiting.contains_key(&card.card_id))
+            .map(|card| card.card_id.clone())
             .collect();
-        self.told.retain(|at| now.duration_since(*at) < MINUTE);
+        self.told.retain(|(_, at)| now.duration_since(*at) < MINUTE);
         let late = |limit| now.duration_since(first) >= limit;
         let calm = self.told.len() + waiting.len() <= EACH;
         match mode {
@@ -87,14 +141,28 @@ impl Pace {
             Presence::Active if !here => return said,
             Presence::Quiet if !late(QUIET) => return said,
             Presence::Active | Presence::Away if calm => {
-                self.told.extend(waiting.iter().map(|_| now));
-                said.extend(waiting.iter().map(|card| one(card)));
+                self.told.extend(waiting.iter().map(|id| (id.clone(), now)));
+                said.extend(waiting.into_iter().map(Notice::One));
             }
             Presence::Active | Presence::Away if !late(TOGETHER) => return said,
-            _ => said.push(many(&waiting)),
+            _ => said.push(Notice::Many(waiting)),
         }
         self.waiting.clear();
         said
+    }
+
+    fn next(
+        &mut self,
+        now: tokio::time::Instant,
+        mode: Presence,
+        here: bool,
+        stopped: bool,
+        cards: &[FeedCard],
+    ) -> Vec<Value> {
+        let due = self.due(now, mode, here, stopped, cards);
+        (due.iter())
+            .filter_map(|notice| notice.told(cards, stopped))
+            .collect()
     }
 }
 
@@ -228,5 +296,44 @@ mod tests {
         assert!(pace.next(at(1901), Quiet, true, true, &cards).is_empty());
         cards.pop();
         assert!(pace.next(at(4000), Quiet, true, true, &cards).is_empty());
+    }
+
+    #[test]
+    fn what_did_not_get_out_is_due_again_and_what_did_is_not_even_for_another_daemon() {
+        let now = tokio::time::Instant::now();
+        let later = now + Duration::from_secs(1);
+        let mut cards = vec![card("a", "gate", false), card("b", "gate", false)];
+        let mut pace = Pace::default();
+        let due = pace.due(now, Presence::Away, false, true, &cards);
+        assert_eq!(due.len(), 3);
+        // The first of them went out.
+        due[1..].iter().for_each(|notice| pace.undo(notice));
+        let kept = pace.kept();
+        for mut pace in [pace, Pace::from(&kept)] {
+            let again = pace.due(later, Presence::Away, false, true, &cards);
+            assert_eq!(again.len(), 2);
+            again.iter().for_each(|notice| pace.undo(notice));
+            due[..1].iter().for_each(|notice| pace.undo(notice));
+            assert_eq!(
+                pace.due(later, Presence::Away, false, true, &cards).len(),
+                3
+            );
+        }
+        // What waits to be told as one still does for the next daemon.
+        let mut pace = Pace::default();
+        assert!(
+            pace.due(now, Presence::Quiet, false, false, &cards)
+                .is_empty()
+        );
+        assert_eq!(pace.kept()["known"], json!({}));
+
+        // Answered while it waited behind others, nobody has to hear of it.
+        let many = Notice::Many(vec!["a".into(), "b".into()]);
+        cards.remove(0);
+        assert!(due[1].told(&cards, true).is_none());
+        assert!(due[2].told(&cards, true).is_some());
+        assert_eq!(many.told(&cards, true).unwrap()["count"], 1);
+        assert!(many.told(&[], true).is_none());
+        assert!(due[0].told(&cards, false).is_none());
     }
 }

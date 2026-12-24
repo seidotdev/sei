@@ -632,6 +632,9 @@ fn without_login(url: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) use system::CLOSE;
+
+#[cfg(target_os = "macos")]
 mod system {
     use super::{Needs, OsString, Path, PathBuf, REACH, Sandbox, io};
 
@@ -641,6 +644,16 @@ mod system {
         ("/bin/chmod", "u+rwX"),
     ];
 
+    /// Another thread may start a program between the moment a file is opened and the moment it
+    /// is marked as not for others: macOS has no single call for both. So nothing but the three
+    /// that are meant is passed on.
+    macro_rules! close {
+        () => {
+            "for f in /dev/fd/*; do f=${f##*/}; [ \"$f\" -gt 2 ] && eval \"exec $f>&-\"; done; "
+        };
+    }
+    pub const CLOSE: &str = close!();
+
     /// Start the program with a second process beside it, in a group of its own. When the
     /// program is gone, that ends all that was started here, also what left the program's group:
     /// macOS lets a process signal exactly those in its own sandbox. Without that limit it would
@@ -649,10 +662,13 @@ mod system {
     pub const START: [&str; 4] = [
         "/bin/sh",
         "-c",
-        "if [ \"$PPID\" -le 1 ] || kill -0 \"$PPID\" 2>/dev/null; then \
+        concat!(
+            close!(),
+            "if [ \"$PPID\" -le 1 ] || kill -0 \"$PPID\" 2>/dev/null; then \
          echo 'this sandbox does not hold: a program in it can reach others' >&2; exit 126; fi; \
          p=$$; (set -m; (trap '' HUP INT TERM; while kill -0 $p; do /bin/sleep 1; done; \
-         kill -KILL -1) </dev/null >/dev/null 2>&1 &); exec \"$@\"",
+         kill -KILL -1) </dev/null >/dev/null 2>&1 &); exec \"$@\""
+        ),
         "sh",
     ];
 
@@ -864,6 +880,23 @@ mod tests {
         assert_eq!(code(Some(system::PROFILE)), Some(0));
         assert_eq!(code(Some(&open)), Some(126));
         assert_eq!(code(None), Some(126));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_that_slipped_through_is_closed_and_errors_are_still_heard() {
+        let script = format!(
+            "exec 9</dev/null 60</dev/null; {} echo heard >&2; \
+             for n in 9 60; do (: <&$n) 2>/dev/null && echo $n; done; :",
+            system::CLOSE
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output();
+        let out = out.unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "heard\n");
+        assert!(system::START[2].starts_with(system::CLOSE));
     }
 
     #[test]

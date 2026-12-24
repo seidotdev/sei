@@ -4730,6 +4730,9 @@ mod offline;
 #[path = "exec/outside.rs"]
 mod outside;
 
+#[path = "exec/phone.rs"]
+mod phone;
+
 #[path = "exec/plugins.rs"]
 mod plugins;
 

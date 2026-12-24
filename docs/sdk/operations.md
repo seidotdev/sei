@@ -330,6 +330,10 @@ This works only on the machine of the Space itself. The last two need `"interact
 | `device.pair_create` | command | `access.delegate` | `allow?`, `scope?`, `label?`, `relay?`, `worker?` | An invitation as a `link`, which works once for 5 minutes. `allow` lists [rights](../cli/commands.md#rights-of-a-device), or is `["all"]`; `scope` lists projects and Sessions. `worker` invites a machine that runs Sessions |
 | `device.set_access` | command | `access.manage` * | `device_id`, `allow`, `scope?` | Give it other rights |
 | `device.revoke` | command | `access.manage` * | `device_id`, `reason?` | Shut it out. `reason` can be `lost_device` |
+| `push.status` | query | `workspace.read` |  | Which devices get [notices while they sleep](../push.md), and in `off` why none are sent. A device only sees itself |
+| `push.register` | command | `workspace.read` | `provider`, `token`, `push_key` | Only for the calling device: begin to send it notices. `provider` is `apns` or `fcm` |
+| `push.confirm` | command | `workspace.read` | `challenge` | Give back what came to the phone |
+| `push.unregister` | command | `workspace.read` | `device_id?` | Send this device no more. On the Space's machine, name one |
 | `space.address` | query | `system.control` * |  | How devices reach this Space |
 | `space.set_relay` | command | `system.control` * | `url` | Use another relay |
 | `worker.list` | query | `system.control` * |  | The machines that run Sessions |

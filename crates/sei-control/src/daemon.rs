@@ -71,6 +71,7 @@ mod prompter;
 mod protocols;
 pub(crate) mod proxy;
 mod purge;
+mod push;
 mod queue;
 mod race;
 mod requests;
@@ -240,6 +241,7 @@ struct Shared {
     /// Serializes read-modify-write of the recent-conversation file.
     recent: Mutex<()>,
     network: network::Network,
+    push: Option<push::Push>,
     proxy: proxy::Proxy,
     channels: channels::Channels,
     loans: Arc<lent::Loans>,
@@ -334,6 +336,10 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         "bot.list" | "estop.status" => (WorkspaceRead, About::Space),
         "estop.trigger" => (WorkspaceWrite, About::Space),
         "feed.list" | "feed.watch" => (WorkspaceRead, About::Each),
+        // A phone gets what it could list, and only ever speaks for itself.
+        "push.register" | "push.confirm" | "push.status" | "push.unregister" => {
+            (WorkspaceRead, About::Each)
+        }
         "attention.get" => (WorkspaceRead, About::Space),
         "attention.set_mode" => (AccessManage, About::Space),
         "account.list" | "trace.inspect" => (WorkspaceRead, About::Space),
@@ -514,6 +520,7 @@ fn harmless(method: &str) -> bool {
             | "gate.list"
             | "feed.list"
             | "attention.get"
+            | "push.status"
             | "account.list"
             | "feed.guesses"
             | "channel.list"
@@ -930,6 +937,11 @@ pub async fn run(
     let archive_after = secs("SEI_ARCHIVE_SECS", DAY * days);
     let (admitted, mut devices) = tokio::sync::mpsc::unbounded_channel();
     let network = network::Network::new(&config, admitted);
+    let loopback = cfg!(debug_assertions) && ambient.contains_key("SEI_TEST_LOOPBACK");
+    let push = (config.push.as_ref())
+        .map(|of| push::Push::new(&of.gateway, offline.clone(), loopback))
+        .transpose()
+        .map_err(DaemonError::Io)?;
     let mut workspaces = crate::workspace::Workspaces::new(home.clone(), store.clone());
     workspaces.terminals.window = window;
     // Looked at before anybody can connect: a daemon that has nothing to wake leaves with its
@@ -998,6 +1010,7 @@ pub async fn run(
         ambient,
         recent: Mutex::default(),
         network,
+        push,
         proxy,
         channels: Default::default(),
         loans: Default::default(),
@@ -1049,6 +1062,7 @@ pub async fn run(
     let sweeping = tokio::spawn(sweep(shared.clone()));
     let braking = tokio::spawn(brake(shared.clone(), floor));
     let observing = tokio::spawn(observe::run(shared.clone()));
+    let telling = tokio::spawn(push::run(shared.clone()));
     let waking = tokio::spawn(tasks::wake(shared.clone(), left));
     let tests = shared.ambient.contains_key("SEI_TEST_PROTOCOLS");
     (shared.protocols.start(&shared.path, tests).await).map_err(DaemonError::Io)?;
@@ -1098,6 +1112,7 @@ pub async fn run(
     sweeping.abort();
     braking.abort();
     observing.abort();
+    telling.abort();
     waking.abort();
     let settled = tokio::time::timeout(crate::worker::STOP_GRACE * 2, async {
         loop {
@@ -3114,6 +3129,10 @@ async fn handle(
         "attention.get" => attention::get(shared).await,
         "attention.set_mode" => attention::set(shared, params).await,
         "feed.respond" => feed::respond(shared, params, key).await,
+        "push.register" => push::register(shared, params).await,
+        "push.confirm" => push::confirm(shared, params).await,
+        "push.status" => push::status(shared).await,
+        "push.unregister" => push::unregister(shared, params).await,
         "tools.add" => tools::add(shared, params).await,
         "tools.list" => Ok(json!({ "servers": tools::all(shared).await? })),
         "tools.look" => tools::look(shared, params).await,

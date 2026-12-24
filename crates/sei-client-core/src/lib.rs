@@ -8,6 +8,9 @@ pub mod link;
 pub mod live;
 pub mod notice;
 pub mod offer;
+/// A web page is not woken by Apple or Google.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod push;
 pub mod rpc;
 #[cfg(target_arch = "wasm32")]
 mod web;

@@ -1535,6 +1535,50 @@ pub trait DeviceStore {
     ) -> StoreResult<Vec<AgentId>>;
 }
 
+/// Where a phone stands with the push gateway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushState {
+    /// The phone has not given back what was sent to it.
+    Pending,
+    Active,
+    /// It is over, and the gateway has to be told.
+    Retired,
+}
+
+/// A phone that agreed to get notices, or did.
+#[derive(Clone, Debug)]
+pub struct PushRegistration {
+    /// What the gateway calls it.
+    pub id: String,
+    pub device_id: crate::id::DeviceId,
+    pub provider: crate::push::Provider,
+    pub gateway: String,
+    pub space_key: String,
+    pub salt: String,
+    pub push_key: String,
+    pub state: PushState,
+    /// What it was told of already.
+    pub told: Option<Value>,
+    pub since: String,
+    pub age_seconds: i64,
+}
+
+pub trait PushStore {
+    async fn push_registrations(&self) -> StoreResult<Vec<PushRegistration>>;
+    /// It takes the place of what the device had. A device without access gets none.
+    async fn push_begin(&self, new: PushRegistration) -> StoreResult<()>;
+    /// The number of the next request for it, if it still is in that state.
+    async fn push_next(&self, id: &str, of: PushState) -> StoreResult<Option<i64>>;
+    /// Whether it counts from now on.
+    async fn push_confirmed(&self, id: &str) -> StoreResult<bool>;
+    async fn push_told(&self, id: &str, told: &Value) -> StoreResult<()>;
+    /// Whether the device had one.
+    async fn push_retire(&self, device: crate::id::DeviceId) -> StoreResult<bool>;
+    /// The gateway does not know it any more either.
+    async fn push_forget(&self, id: &str) -> StoreResult<()>;
+}
+
 /// Workspaces and the checkouts they use.
 pub trait WorkspaceStore {
     /// The workspace an earlier call with this key created, if any. Different parameters

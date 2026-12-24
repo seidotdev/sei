@@ -11,12 +11,12 @@ pub use hyper::{
     body::{Bytes, Incoming},
     http,
 };
-pub use sei_client_core::follow::Seen;
 use sei_client_core::{
     backoff,
     follow::{Follow, Next},
     rpc::Heard,
 };
+pub use sei_client_core::{follow::Seen, push};
 use sei_link::{
     local::{self, Connection, LinkError},
     offer::Offer,

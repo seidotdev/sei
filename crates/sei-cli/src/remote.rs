@@ -66,6 +66,8 @@ pub enum Device {
         #[arg(long, value_delimiter = ',', value_name = "ID,...")]
         scope: Option<Vec<String>>,
     },
+    /// Send no more notices to a phone. Its application can ask for them again.
+    Mute { device_id: String },
     /// End a device's access at once, and that of every device it let in. Work that runs goes on;
     /// what it sent that still waits is paused.
     Revoke {
@@ -188,6 +190,7 @@ pub async fn device(home: &Path, action: Device) -> Result<(), LinkError> {
         }
         Device::List { json: as_json } => {
             let found = crate::call(home, "device.list", json!({}), None).await?;
+            let push = crate::call(home, "push.status", json!({}), None).await?;
             if as_json {
                 println!("{found}");
                 return Ok(());
@@ -209,13 +212,16 @@ pub async fn device(home: &Path, action: Device) -> Result<(), LinkError> {
                     _ if grants.iter().any(whole) => format!("whole Space: {}", rights.join(",")),
                     _ => format!("limited: {}", rights.join(",")),
                 };
+                let gets = (push["registrations"].as_array().into_iter().flatten())
+                    .any(|one| one["device_id"] == device["id"] && one["state"] == "active");
                 println!(
-                    "{}  {}  {}  {access}  last seen {} ({})",
+                    "{}  {}  {}  {access}  last seen {} ({}){}",
                     text("id"),
                     text("label"),
                     text("device_kind"),
                     text("last_seen_at"),
                     text("last_transport"),
+                    if gets { "  gets notices" } else { "" },
                 );
             }
         }
@@ -230,6 +236,14 @@ pub async fn device(home: &Path, action: Device) -> Result<(), LinkError> {
                 "{device_id} has just that from now on: {}.",
                 allow.join(", ")
             );
+        }
+        Device::Mute { device_id } => {
+            let params = json!({ "device_id": device_id });
+            let done = crate::call(home, "push.unregister", params, None).await?;
+            match done["ended"] == true {
+                true => println!("{device_id} gets no more notices until it asks for them again."),
+                false => println!("{device_id} gets no notices."),
+            }
         }
         Device::Revoke { device_id, reason } => {
             let reason = reason.and_then(|reason| reason.to_possible_value());

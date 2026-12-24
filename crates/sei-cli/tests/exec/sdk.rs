@@ -302,6 +302,12 @@ fn a_web_page_does_the_same_with_the_package_made_for_it() {
     seen_by(node);
 }
 
+/// A notice for a phone, which the applications below have to open.
+const PUSH_EXAMPLE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../conformance/push-1.0/example.txt"
+);
+
 /// `SEI_SWIFT_APP` is `sdk.swift` built with the package for Swift; see `scripts/check-swift.sh`.
 #[test]
 fn an_application_in_swift_uses_the_package_made_for_it() {
@@ -311,7 +317,7 @@ fn an_application_in_swift_uses_the_package_made_for_it() {
     };
     let device = tempfile::tempdir().unwrap();
     let mut swift = Command::new(app);
-    swift.arg(device.path());
+    swift.arg(device.path()).env("PUSH_EXAMPLE", PUSH_EXAMPLE);
     seen_by(swift);
 }
 
@@ -325,6 +331,6 @@ fn an_application_in_kotlin_uses_the_package_made_for_it() {
     };
     let device = tempfile::tempdir().unwrap();
     let mut kotlin = Command::new(app);
-    kotlin.arg(device.path());
+    kotlin.arg(device.path()).env("PUSH_EXAMPLE", PUSH_EXAMPLE);
     seen_by(kotlin);
 }

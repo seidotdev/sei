@@ -85,6 +85,13 @@ impl Egress {
         })
     }
 
+    /// For an address that the user named, which may be in a private network. Never for one that
+    /// comes from anybody else.
+    pub fn named(mut self) -> Self {
+        self.closed.clear();
+        self
+    }
+
     pub fn offline(&self) -> bool {
         self.offline.load(Ordering::Relaxed)
     }

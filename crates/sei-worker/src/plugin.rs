@@ -114,7 +114,7 @@ mod system {
         let mut line: Vec<OsString> = [
             "/bin/sh",
             "-c",
-            &format!("{FIRST} exec \"$@\""),
+            &format!("{FIRST} {} exec \"$@\"", crate::sandbox::CLOSE),
             "sh",
             "/usr/bin/sandbox-exec",
         ]

@@ -96,7 +96,7 @@ impl Network {
     }
 
     /// The Space's keys. They are made with the first invitation, not before.
-    async fn host(&self, home: &Path) -> io::Result<&Host> {
+    pub(super) async fn host(&self, home: &Path) -> io::Result<&Host> {
         self.host
             .get_or_try_init(|| async { Host::open(home) })
             .await
@@ -804,7 +804,7 @@ pub(super) async fn set_access(view: &View, params: &Value) -> Result<Value, Sei
     Ok(json!({ "device_id": id, "access": grants }))
 }
 
-fn device_id(params: &Value) -> Result<DeviceId, SeiError> {
+pub(super) fn device_id(params: &Value) -> Result<DeviceId, SeiError> {
     (params["device_id"].as_str())
         .and_then(|id| id.parse().ok())
         .ok_or_else(|| error(ErrorCode::InvalidParams, "a full device ID is required"))

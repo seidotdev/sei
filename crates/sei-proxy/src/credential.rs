@@ -350,7 +350,7 @@ pub struct Secret {
 }
 
 impl Secret {
-    fn new(header: HeaderName, mut value: HeaderValue, shown: &str) -> Self {
+    pub fn new(header: HeaderName, mut value: HeaderValue, shown: &str) -> Self {
         value.set_sensitive(true);
         Self {
             header,

@@ -62,7 +62,7 @@ pub(super) async fn device(link: &str) -> (Client, tempfile::TempDir) {
 }
 
 /// Everything that goes over a connection to `to`, in both directions and as it is.
-async fn tap(to: String) -> (String, Arc<Mutex<Vec<u8>>>) {
+pub(super) async fn tap(to: String) -> (String, Arc<Mutex<Vec<u8>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
     let heard = Arc::new(Mutex::new(Vec::new()));

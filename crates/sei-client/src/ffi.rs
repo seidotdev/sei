@@ -54,6 +54,39 @@ fn new_key() -> String {
     crate::new_key()
 }
 
+/// A key that notices for this phone are sealed for, and nothing else.
+#[derive(uniffi::Record)]
+pub struct SeiPushKey {
+    /// It stays on the phone, for the part of the application that shows notices.
+    pub private_key: String,
+    /// It goes to the Space as `push_key`.
+    pub public_key: String,
+}
+
+fn local(e: sei_client_core::Error) -> Error {
+    Error::Local { why: e.to_string() }
+}
+
+#[uniffi::export]
+fn new_push_key() -> Result<SeiPushKey, Error> {
+    let made = crate::push::new_key().map_err(local)?;
+    Ok(SeiPushKey {
+        private_key: made.private,
+        public_key: made.public,
+    })
+}
+
+/// The JSON in a notice, if it is for this phone and from the Space with `space_key`.
+#[uniffi::export]
+fn open_notice(
+    private_key: String,
+    space_key: String,
+    registration: String,
+    sealed: String,
+) -> Result<String, Error> {
+    crate::push::open(&private_key, &space_key, &registration, &sealed).map_err(local)
+}
+
 /// Answer the invitation `link`, and remember the Space in `dir` as `name`.
 #[uniffi::export(async_runtime = "tokio")]
 async fn pair(

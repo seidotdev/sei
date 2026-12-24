@@ -694,6 +694,7 @@ Tasks of one project that failed for the same reason are listed together and cou
 | `sei mode [active\|quiet\|afk] [--json]` | Say whether you are there, or show it |
 | `sei mode afk [--budget-usd <USD>] [--max-workers <N>]` | Say that you are away, and what may be used up until you are back |
 | `sei feed watch [--json]` | Print a line whenever something is worth interrupting you for, on this machine or on a paired device, until you end it. Use it to feed your own notifications |
+| `sei device mute <device-id>` | Send no more [notices to a phone](../push.md). Its application can ask for them again |
 
 | Mode | What `sei feed watch` tells you |
 |---|---|
