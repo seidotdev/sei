@@ -296,6 +296,9 @@ const QUERIES: &[&str] = &[
     "work_item.submitted",
     "worker.list",
     "workspace.inspect_hooks",
+    "workspace.list_files",
+    "workspace.open_file",
+    "workspace.previews",
     "workspace.sandbox",
 ];
 

@@ -47,6 +47,67 @@ async fn message(ws: &mut Ws) -> Message {
         .unwrap()
 }
 
+/// The library is all that an application has: nothing else in it may set up the encryption. The
+/// test starts itself again, since what a process trusts is told to it from outside.
+#[tokio::test]
+#[expect(deprecated)]
+async fn a_relay_is_reached_over_tls_by_this_library_alone_if_its_name_is_vouched_for() {
+    const AT: &str = "SEI_TEST_RELAY";
+    if let Ok(url) = std::env::var(AT) {
+        let said = remote::open(&url).await.map(drop);
+        println!(
+            "said: {}",
+            said.map_or_else(|e| e.to_string(), |()| "in".into())
+        );
+        return;
+    }
+    let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+    let key = made.signing_key.serialize_der().try_into().unwrap();
+    let with = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(with)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![made.cert.der().clone()], key)
+        .unwrap();
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("wss://localhost:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            if let Ok(stream) = tls.accept(stream).await {
+                let _ = accept_async(stream).await;
+            }
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let vouched = dir.path().join("ca.pem");
+    std::fs::write(&vouched, made.cert.pem()).unwrap();
+    for (file, expected) in [
+        (Some(&vouched), "said: in"),
+        (None, "certificate"),
+        // As on a phone: no file says what it trusts. That is no reason to give up.
+        (Some(&dir.path().join("none")), "certificate"),
+    ] {
+        let mut again = tokio::process::Command::new(std::env::current_exe().unwrap());
+        again.args([
+            "--exact",
+            "--nocapture",
+            "a_relay_is_reached_over_tls_by_this_library_alone_if_its_name_is_vouched_for",
+        ]);
+        again
+            .env(AT, &url)
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR");
+        if let Some(file) = file {
+            again.env("SSL_CERT_FILE", file);
+        }
+        let out = again.output().await.unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(expected), "{file:?}: {said}");
+    }
+}
+
 /// The invitation's token is in the first message, which can be lost or sent again by anybody.
 /// So the Space only counts whoever goes on to prove that it holds the key right now.
 #[tokio::test]

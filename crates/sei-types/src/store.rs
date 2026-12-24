@@ -1180,6 +1180,10 @@ pub trait SessionStore {
         session: &DelegatedSession,
         events: Vec<NewEvent>,
     ) -> StoreResult<()>;
+
+    /// Record that nobody saw how the commands ended that went on without a turn, because nothing
+    /// is left that would say so: for `of`, or else for every Session except those in `kept`.
+    async fn lose_commands(&self, of: Option<AgentId>, kept: Vec<AgentId>) -> StoreResult<()>;
 }
 
 /// One input to queue. `content` is stored and later sent exactly as it is here.

@@ -102,7 +102,22 @@ while let Some((seen, _cursor)) = following.next().await? {
 
 `Client::new("~/.sei", None)`, with the full path, uses the Space on this machine. No pairing is needed there. It does not start Sei: use `sei daemon start`.
 
-The library needs macOS, iOS, Linux or Android. It has no build for Windows yet.
+The library works on macOS, iOS, Linux, Android and Windows. On Windows, a Space runs somewhere else: Sei itself does not run there yet.
+
+### Pages of a service
+
+A workspace can start services from the project's approved configuration, such as a development server. `workspace.previews` lists those that run and have a `previewUrl`. On another device, the library brings such a page to you:
+
+```rust
+let page = sei.preview("wks_…", 5173).await?;
+println!("http://127.0.0.1:{}", page.port());
+```
+
+In Swift and Kotlin, `preview(workspace:port:)` gives the same. The connection goes through the encrypted one to the Space.
+
+- **It lasts as long as you keep `page`.** Until then, every program on this device can open it.
+- **It takes the right `terminal.write`** for the project, because nobody knows what the page lets you do.
+- **Web applications cannot do this:** a browser gives them no port to listen on.
 
 ## Swift and Kotlin
 
@@ -119,7 +134,11 @@ while let seen = try await following.next() {
 }
 ```
 
-`dir` is a folder of your application, such as Application Support. The key is in a file there, and not in the system's keychain. Parameters and results are JSON text. Kotlin has the same names, as `suspend` functions.
+`dir` is a folder of your application, such as Application Support. The key is in a file there that only its owner can read.
+
+**To keep the key in the system's keychain**, write a `SeiVault` with `load` and `save`, which keep one text. Then use `SeiKept(vault: yours)` instead of the folder: it has `pair`, and `client(space:)` gives you the `SeiClient`. In Rust these are `Vault` and `Kept`.
+
+Parameters and results are JSON text. Kotlin has the same names, as `suspend` functions.
 
 ## Clients for AG-UI
 
@@ -318,6 +337,13 @@ If your application does not know whether something was done, say so with the co
 ```bash
 curl --unix-socket ~/.sei/daemon.sock http://sei/resources/<resource_id> -H 'Range: bytes=1048576-'
 ```
+
+**Look into a workspace** with the query `workspace.list_files`, its `workspace_id` and a `path` below its folder, or none for the folder itself. `workspace.open_file` opens a file there, and you get it as above.
+
+- **You see the files as they are now.** If one changes while you read it, the next request gets `409`: open it again. In a workspace on another machine, you see them as they were when its last turn ended.
+- **What Git ignores is not shown,** because that is where keys are kept. In a folder without Git you see everything.
+- **Known secrets of the project are cut out of a text.** A file that is no text and has one in it is refused.
+- **Links are listed but never followed,** and a file may have 8 MB.
 
 **Send a file**, to attach it to a message. The [same kinds and sizes](../cli/commands.md#files-with-a-message) are taken as on the command line:
 

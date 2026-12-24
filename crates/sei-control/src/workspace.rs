@@ -149,6 +149,17 @@ fn repo_name(root: &str) -> String {
         .map_or_else(|| "repo".into(), |n| n.to_string_lossy().into_owned())
 }
 
+fn previews_of(services: &[sei_worker::hooks::Service], running: &[String]) -> Vec<Value> {
+    let running = services.iter().filter(|s| running.contains(&s.name));
+    running
+        .filter_map(|s| {
+            let (url, port) = s.preview()?;
+            Some(json!({ "service": s.name, "url": url, "port": port,
+                "auto_open": s.auto_open_preview }))
+        })
+        .collect()
+}
+
 impl Workspaces {
     pub fn new(home: PathBuf, store: StorePool) -> Self {
         Self {
@@ -429,15 +440,7 @@ impl Workspaces {
                         .await
                         .map_err(io_error)?;
                     started = config.services.iter().map(|s| s.name.clone()).collect();
-                    previews = config
-                        .services
-                        .iter()
-                        .filter_map(|s| {
-                            s.preview().map(|url| {
-                                serde_json::json!({ "service": s.name, "url": url, "auto_open": s.auto_open_preview })
-                            })
-                        })
-                        .collect();
+                    previews = previews_of(&config.services, &started);
                 }
                 HookState::Ran {
                     hooks,
@@ -447,6 +450,18 @@ impl Workspaces {
             }
         };
         Ok((paths, hooks))
+    }
+
+    /// The previews of the approved services that run in a workspace.
+    pub async fn previews(&self, id: WorkspaceId) -> Result<Vec<Value>, SeiError> {
+        let workspace = self.store.workspace(id).await?;
+        let running = self.running.names(&id.to_string()).await;
+        if running.is_empty() {
+            return Ok(Vec::new());
+        }
+        let project = self.store.project(workspace.project_id).await?;
+        let config = self.hooks_for(&project, &workspace.root_path).await?;
+        Ok(config.map_or(Vec::new(), |config| previews_of(&config.services, &running)))
     }
 
     /// A checkout with nothing but `commit` in it, to try something out. No Session ever works

@@ -19,6 +19,17 @@ jobs:
       - run: cargo check --locked -p sei-client-core --target wasm32-unknown-unknown
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked -p sei-client --features bindgen -- -D warnings
+      # The library for applications on phones and on Windows, which nothing else here builds.
+      - run: sudo apt-get install -y gcc-mingw-w64-x86-64
+      - run: rustup target add aarch64-linux-android x86_64-pc-windows-gnu
+      - run: cargo check --locked -p sei-client --features uniffi --target x86_64-pc-windows-gnu
+      - run: |
+          tools=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          export CC_aarch64_linux_android=$tools/aarch64-linux-android24-clang
+          export AR_aarch64_linux_android=$tools/llvm-ar
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC_aarch64_linux_android
+          cargo rustc --locked -p sei-client --lib --features uniffi \
+              --target aarch64-linux-android --crate-type cdylib
       - run: cargo test --locked --workspace
       - run: cargo test --locked -p sei-store --lib search_db_fts5_p95 -- --ignored
       - run: python3 scripts/check-write-budget.py
@@ -29,3 +40,18 @@ jobs:
       - run: cargo install wasm-bindgen-cli --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')" --locked
       - run: bash scripts/check-web.sh
       - run: bash scripts/check-example.sh
+      - run: |
+          mkdir jars
+          maven=https://repo1.maven.org/maven2
+          curl -fsSL -o jars/jna.jar $maven/net/java/dev/jna/jna/5.17.0/jna-5.17.0.jar
+          curl -fsSL -o jars/coroutines.jar $maven/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.10.2/kotlinx-coroutines-core-jvm-1.10.2.jar
+          KOTLIN_JARS=jars bash scripts/check-kotlin.sh
+
+  apple:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: rustup target add aarch64-apple-ios
+      - run: cargo rustc --locked -p sei-client --lib --features uniffi --target aarch64-apple-ios --crate-type staticlib
+      - run: bash scripts/check-swift.sh

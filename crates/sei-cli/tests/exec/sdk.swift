@@ -43,6 +43,35 @@ func notices() throws {
     else { fatalError("the page about notices describes something else") }
 }
 
+/// Where this application keeps its secrets: not in a file.
+final class Memory: SeiVault, @unchecked Sendable {
+    struct Locked: Swift.Error {}
+    var text: String?
+    var broken = false
+    func load() throws -> String? { text }
+    func save(text: String) throws {
+        if broken { throw Locked() }
+        self.text = text
+    }
+}
+
+func kept(_ session: String) async throws {
+    let link = ProcessInfo.processInfo.environment["SECOND_LINK"]!
+    let memory = Memory()
+    memory.broken = true
+    do {
+        try await SeiKept(vault: memory).pair(link: link, name: "mine", label: "app", kind: .ios)
+        fatalError("nothing was kept")
+    } catch {}
+    memory.broken = false
+    try await SeiKept(vault: memory).pair(link: link, name: "mine", label: "app", kind: .ios)
+    let again = SeiKept(vault: memory)
+    guard try again.paired() == ["mine"] else { fatalError("it was not in the vault") }
+    let waits = try await again.client(space: "mine").call(
+        method: "agent.queue_list", params: #"{ "target": "\#(session)" }"#, key: nil)
+    guard waits.contains("items") else { fatalError(waits) }
+}
+
 @main
 struct App {
     static func main() async throws {
@@ -50,6 +79,7 @@ struct App {
         let (dir, link, session) = (CommandLine.arguments[1], CommandLine.arguments[2], CommandLine.arguments[3])
         try await pair(dir: dir, link: link, name: "work", label: "app", kind: .ios)
         guard try paired(dir: dir) == ["work"] else { fatalError("it was not remembered") }
+        try await kept(session)
         let client = SeiClient(dir: dir, space: "work")
         do {
             _ = try await client.call(method: "project.add", params: "{}", key: nil)

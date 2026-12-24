@@ -1271,7 +1271,7 @@ impl Approvals {
         match decision {
             Decision::Allow => true,
             Decision::Deny => false,
-            // shortcut: `Ask` is refused like `FailClosed` until approval cards reach a person.
+            // `Ask` is refused for now too: a Task shows it on a card, and goes on once that is approved.
             Decision::Ask | Decision::FailClosed => {
                 // A subagent's request is nobody's to approve here.
                 let exact = target.filter(|_| !subagent).and_then(|_| exact());

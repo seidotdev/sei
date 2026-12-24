@@ -17,14 +17,19 @@ use sei_types::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{io, net::IpAddr, sync::Mutex, time::Duration};
+use std::{
+    io,
+    net::IpAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpStream, UnixStream},
+    net::TcpStream,
     time::{Instant, timeout},
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream,
+    Connector, MaybeTlsStream, WebSocketStream,
     tungstenite::{
         self, Message,
         handshake::server::{ErrorResponse, Request, Response},
@@ -176,8 +181,27 @@ fn named(host: &str, names: &[String]) -> bool {
 
 /// Open a WebSocket, for a client or towards a relay.
 pub async fn open(url: &str) -> Result<WebSocketStream<Outgoing>, LinkError> {
-    let made = tokio_tungstenite::connect_async_with_config(url, Some(limits()), true).await;
+    let tls = url.starts_with("wss:").then(trust).transpose()?;
+    let made =
+        tokio_tungstenite::connect_async_tls_with_config(url, Some(limits()), true, tls).await;
     made.map(|(ws, _)| ws).map_err(lost)
+}
+
+/// What this machine trusts, and the usual authorities: a phone does not tell a library which it
+/// trusts. Which cryptography is used must not depend on what else is in the application.
+#[expect(deprecated)]
+fn trust() -> Result<Connector, LinkError> {
+    let mut roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    let with = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(with)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| LinkError::Unreachable(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Connector::Rustls(Arc::new(config)))
 }
 
 async fn next<S: AsyncRead + AsyncWrite + Unpin>(
@@ -348,11 +372,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     /// own socket, in frames or HTTP, until either ends or `end` gives the last frame to send, if any.
     pub async fn carry(
         self,
-        local: UnixStream,
+        local: impl AsyncRead + AsyncWrite,
         end: impl Future<Output = Vec<u8>>,
     ) -> Result<(), LinkError> {
         let (sink, mut stream) = self.ws.split();
-        let (mut read, mut write) = local.into_split();
+        let (mut read, mut write) = tokio::io::split(local);
         // Never held across an await: each direction has its own counter in it.
         let secure = Mutex::new(self.secure);
         let inward = async {

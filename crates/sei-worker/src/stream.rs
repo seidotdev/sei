@@ -108,6 +108,23 @@ impl Redactor {
     }
 }
 
+impl Redactor {
+    /// A file as it may be shown. Without text there is nowhere to cut a secret out, so a file
+    /// like that with one in it is not shown.
+    pub fn file(self: &Arc<Self>, bytes: Vec<u8>) -> Option<Vec<u8>> {
+        match String::from_utf8(bytes) {
+            Ok(text) => Some(self.all(&text).text.into_bytes()),
+            Err(e) => {
+                let bytes = e.into_bytes();
+                let holds = |secret: &String| {
+                    (bytes.windows(secret.len())).any(|part| part == secret.as_bytes())
+                };
+                (!self.secrets.iter().any(holds)).then_some(bytes)
+            }
+        }
+    }
+}
+
 /// Longest text kept of one field of a tool's input.
 const MAX_FIELD: usize = 16 * 1024;
 

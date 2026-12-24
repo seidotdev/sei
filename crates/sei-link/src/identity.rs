@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs, io,
     io::{Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
 
@@ -60,15 +59,33 @@ impl Host {
     }
 }
 
+/// How a file is opened that only this user may read. On Windows, a folder in the user's profile
+/// already keeps others out.
+pub(crate) fn private(options: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::OFlag;
+        use std::os::unix::fs::OpenOptionsExt;
+        (options.mode(0o600)).custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits());
+    }
+    options
+}
+
+#[cfg(unix)]
+fn mine_alone(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_file() && meta.mode() & 0o077 == 0 && meta.uid() == nix::unistd::geteuid().as_raw()
+}
+
+#[cfg(windows)]
+fn mine_alone(meta: &fs::Metadata) -> bool {
+    meta.is_file()
+}
+
 /// Refuses a link, and a file that anybody else can read or that is somebody else's.
 pub fn read_private<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits() | nix::fcntl::OFlag::O_NONBLOCK.bits())
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.uid() != nix::unistd::geteuid().as_raw()
-    {
+    let mut file = private(fs::OpenOptions::new().read(true)).open(path)?;
+    if !mine_alone(&file.metadata()?) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -87,18 +104,18 @@ pub fn read_private<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
 pub fn write_private(path: &Path, value: &impl Serialize, replace: bool) -> io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", ulid::Ulid::generate()));
     let written = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut file = private(fs::OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
         file.write_all(&serde_json::to_vec_pretty(value)?)?;
         file.sync_all()?;
         match replace {
             true => fs::rename(&tmp, path),
             false => fs::hard_link(&tmp, path),
         }?;
-        fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()
+        // Windows opens no folder as a file, and keeps the name by itself.
+        match cfg!(unix) {
+            true => fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all(),
+            false => Ok(()),
+        }
     })();
     let _ = fs::remove_file(&tmp);
     written

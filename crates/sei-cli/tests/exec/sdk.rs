@@ -1,12 +1,27 @@
 //! The client library against a real daemon, over a network that fails.
 use super::*;
-use sei_client::{Client, DeviceKind, Error, Seen};
+use sei_client::{Client, DeviceKind, Error, Kept, Seen};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// What an application has of its own to keep secrets in.
+#[derive(Clone, Default)]
+struct Vault(Arc<std::sync::Mutex<Option<String>>>);
+
+impl sei_client::Vault for Vault {
+    fn load(&self) -> std::io::Result<Option<String>> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+
+    fn save(&self, text: &str) -> std::io::Result<()> {
+        *self.0.lock().unwrap() = Some(text.to_owned());
+        Ok(())
+    }
+}
 
 const PASS_ON: u8 = 0;
 /// Break the connection once the Space answers, so the answer is lost.
@@ -143,6 +158,31 @@ fn a_client_goes_on_over_a_network_that_fails_and_nothing_happens_twice() {
             }
         }
         assert!(!rest.is_empty() && rest == all[shown..], "{rest:?} {all:?}");
+        // An application that keeps its secrets elsewhere has them there, and in no file.
+        let vault = Vault::default();
+        let kept = Kept::new(vault.clone());
+        let link = remote::invite(dir.path(), &[]);
+        let again = async || kept.pair(&link, "mine", "app", DeviceKind::Ios).await;
+        again().await.unwrap();
+        assert!(matches!(again().await, Err(Error::Local { .. })));
+        // Another start of it finds the Space again.
+        let kept = Kept::new(vault.clone());
+        assert_eq!(kept.paired().unwrap(), ["mine"]);
+        let list = json!({ "target": session });
+        let client = kept.client("mine");
+        let list = client.call("agent.queue_list", list, None);
+        assert!(list.await.unwrap()["items"].is_array());
+        assert!(
+            vault
+                .0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .contains("space_id")
+        );
+        kept.forget("mine").unwrap();
+        assert_eq!(kept.paired().unwrap(), [""; 0]);
         // Without a key nobody can know, so it is not asked again. What was refused stays so.
         let refused = client.call("project.add", json!({}), None).await;
         let Err(Error::Refused { code, .. }) = refused else {
@@ -280,6 +320,8 @@ fn seen_by(mut command: Command) {
     let _daemon = resident(dir.path(), &log);
     let session = busy(dir.path(), &project, "migrate the db", &log);
     let link = remote::invite(dir.path(), &[]);
+    // Only the applications that keep their secrets themselves use the second one.
+    command.env("SECOND_LINK", remote::invite(dir.path(), &[]));
     let out = command.args([&link, &session]).output().unwrap();
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{said}");

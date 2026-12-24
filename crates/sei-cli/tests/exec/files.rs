@@ -427,3 +427,204 @@ fn nothing_that_lasts_keeps_a_device_from_stopping_everything() {
     });
     let _ = client.wait();
 }
+
+#[test]
+fn a_device_sees_the_files_of_a_workspace_and_not_what_git_ignores_or_its_secrets() {
+    let (dir, repo, project) = space();
+    let home = dir.path();
+    remote::configure(home, Some(&remote::relay()));
+    allow(home, &project, &["FAKE_CODEX", "PREVIEW_KEY"]);
+    let secret = "sk-a-secret-of-this-project";
+    fs::create_dir(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/main.rs"),
+        format!("let key = \"{secret}\";\n"),
+    )
+    .unwrap();
+    fs::write(repo.join("blob"), [&[0xff, 0], secret.as_bytes()].concat()).unwrap();
+    fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+    fs::write(repo.join(".env"), "TOKEN=x\n").unwrap();
+    std::os::unix::fs::symlink("/etc", repo.join("out")).unwrap();
+    let out = command(home, "hang", &["daemon", "start"])
+        .env("PREVIEW_KEY", secret)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let _up = Resident(home.to_owned());
+    let workspace = terminal::workspace(home, &project);
+    let (_, other) = another(home);
+    runtime().block_on(async {
+        let (mine, _mine) = device(&remote::invite(home, &["--scope", &project])).await;
+        let (stranger, _theirs) = device(&remote::invite(home, &["--scope", &other])).await;
+        let at = |path: &str| json!({ "workspace_id": workspace, "path": path });
+        let list = async |path| does(&mine, "query", "workspace.list_files", at(path)).await;
+        let open = async |path| does(&mine, "query", "workspace.open_file", at(path)).await;
+        let there = list(".").await.unwrap();
+        let there = there["entries"].as_array().unwrap().iter();
+        let there: Vec<_> = there
+            .map(|e| (e["name"].as_str(), e["kind"].as_str()))
+            .collect();
+        let is = |name, kind| there.contains(&(Some(name), Some(kind)));
+        assert!(is("src", "folder") && is("out", "link") && is(".gitignore", "file"));
+        assert!(
+            !there
+                .iter()
+                .any(|(name, _)| [Some(".env"), Some(".git")].contains(name))
+        );
+        let inside = list("src").await.unwrap();
+        assert_eq!(inside["entries"][0]["name"], "main.rs");
+
+        let file = open("src/main.rs").await.unwrap();
+        let id = file["resource_id"].as_str().unwrap();
+        let (status, _, got) = sends(&mine, "GET", id, ("accept", "*/*"), b"").await;
+        let got = String::from_utf8(got).unwrap();
+        assert!(
+            status == 200 && got.starts_with("let key = ") && !got.contains(secret),
+            "{got}"
+        );
+        assert_eq!(
+            sends(&stranger, "GET", id, ("accept", "*/*"), b"").await.0,
+            409
+        );
+        // It is another file now, so no half of the old one is joined to a half of this one.
+        fs::write(repo.join("src/main.rs"), "changed\n").unwrap();
+        assert_eq!(sends(&mine, "GET", id, ("accept", "*/*"), b"").await.0, 409);
+
+        let no = Err((400, "INVALID_PARAMS".to_owned()));
+        for path in [
+            ".env",
+            "blob",
+            "../turns.log",
+            "/etc/passwd",
+            "out/passwd",
+            ".git/config",
+            "src",
+        ] {
+            assert_eq!(open(path).await, no, "{path}");
+        }
+        for path in ["out", "..", ".git", "nothing"] {
+            assert_eq!(list(path).await, no, "{path}");
+        }
+        for asked in ["workspace.list_files", "workspace.open_file"] {
+            let got = does(&stranger, "query", asked, at("src")).await;
+            assert_eq!(got, forbidden(), "{asked}");
+        }
+    });
+}
+
+/// A second project, which has nothing to do with the first.
+fn another(home: &Path) -> (PathBuf, String) {
+    let repo = home.join("another");
+    git_repo(&repo);
+    let id = add(home, &repo);
+    (repo, id)
+}
+
+#[test]
+fn a_device_opens_the_page_of_an_approved_service_and_of_nothing_else() {
+    let (dir, repo, project) = space();
+    let home = dir.path();
+    remote::configure(home, Some(&remote::relay()));
+    let free = || {
+        let there = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        there.local_addr().unwrap().port()
+    };
+    let (port, hidden) = (free(), free());
+    let serves = |port| format!("exec python3 -m http.server {port} --bind 127.0.0.1");
+    let services = json!({ "services": [
+        { "name": "web", "cmd": serves(port), "previewUrl": format!("http://localhost:{port}/") },
+        { "name": "quiet", "cmd": serves(hidden) },
+    ] });
+    fs::write(repo.join("sei.json"), services.to_string()).unwrap();
+    fs::write(repo.join("page"), "x".repeat(300_000)).unwrap();
+    let _up = resident(home, &home.join("turns.log"));
+    let first = terminal::workspace(home, &project);
+    let mut approve = command(home, "hang", &["workspace", "approve-hooks", &first])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(approve.stdin.as_mut().unwrap(), b"y\n").unwrap();
+    assert!(approve.wait().unwrap().success());
+    let workspace = terminal::workspace(home, &project);
+    for port in [port, hidden] {
+        wait_for("the service", || {
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+        });
+    }
+    runtime().block_on(async {
+        let (mine, _mine) = device(&remote::invite(home, &["--relay"])).await;
+        let read = ["--scope", &project, "--allow", "workspace.read"];
+        let (less, _less) = device(&remote::invite(home, &read)).await;
+        let of = |workspace: &str| json!({ "workspace_id": workspace });
+        let told = does(&mine, "query", "workspace.previews", of(&workspace))
+            .await
+            .unwrap();
+        assert_eq!(told["previews"].as_array().unwrap().len(), 1);
+        assert_eq!(told["previews"][0]["port"], port);
+        // Nothing was started in this one.
+        let told = does(&mine, "query", "workspace.previews", of(&first))
+            .await
+            .unwrap();
+        assert_eq!(told["previews"], json!([]));
+
+        let refused = async |client: &Client, workspace: &str, port| match client
+            .preview(workspace, port)
+            .await
+        {
+            Err(sei_client::Error::Refused { code, .. }) => code,
+            Err(e) => panic!("{e}"),
+            Ok(_) => "none".into(),
+        };
+        assert_eq!(refused(&mine, &workspace, hidden).await, "INVALID_PARAMS");
+        assert_eq!(refused(&mine, &first, port).await, "INVALID_PARAMS");
+        assert_eq!(refused(&less, &workspace, port).await, "SCOPE_FORBIDDEN");
+
+        let page = mine.preview(&workspace, port).await.unwrap();
+        let at = page.port();
+        let get = async move || {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut browser = tokio::net::TcpStream::connect(("127.0.0.1", at))
+                .await
+                .ok()?;
+            let ask = b"GET /page HTTP/1.0\r\n\r\n";
+            browser.write_all(ask).await.ok()?;
+            let mut all = Vec::new();
+            let read = browser.read_to_end(&mut all);
+            tokio::time::timeout(Duration::from_secs(20), read)
+                .await
+                .ok()?
+                .ok()?;
+            Some(all)
+        };
+        let (one, two) = tokio::join!(get(), get());
+        for got in [one, two] {
+            let got = got.unwrap();
+            assert!(
+                got.starts_with(b"HTTP/1.0 200") && got.len() > 300_000,
+                "{}",
+                got.len()
+            );
+        }
+
+        // An open connection does not outlive the right to have it.
+        use tokio::io::AsyncReadExt;
+        let mut open = tokio::net::TcpStream::connect(("127.0.0.1", at))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for id in remote::devices(home) {
+            let id = id["id"].as_str().unwrap();
+            assert_eq!(remote::run(home, &["device", "revoke", id]).0, 0);
+        }
+        let over = tokio::time::timeout(Duration::from_secs(10), open.read_u8()).await;
+        assert!(over.expect("it was cut").is_err());
+        drop(page);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", at))
+                .await
+                .is_err()
+        );
+    });
+}

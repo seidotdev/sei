@@ -59,7 +59,7 @@ pub(super) fn starts(first: u8) -> bool {
 
 /// Serve one connection until it ends or the daemon does.
 pub(super) async fn serve(
-    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     shared: Arc<Shared>,
     caller: Caller,
 ) {
@@ -71,7 +71,8 @@ pub(super) async fn serve(
     let serving = hyper::server::conn::http1::Builder::new()
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(IDLE)
-        .serve_connection(TokioIo::new(stream), service);
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades();
     tokio::pin!(serving);
     tokio::select! {
         _ = &mut serving => return,
@@ -79,6 +80,26 @@ pub(super) async fn serve(
     }
     serving.as_mut().graceful_shutdown();
     let _ = serving.await;
+}
+
+/// All of a request's body, if it is no longer than `most` and comes in full. Of one that is longer,
+/// the rest is read and dropped, within reason: whoever is still sending when the connection
+/// closes finds it cut and not the answer.
+pub(super) async fn whole(mut body: Incoming, most: usize) -> Option<Bytes> {
+    if let Ok(all) = Limited::new(&mut body, most).collect().await {
+        return Some(all.to_bytes());
+    }
+    let rest = async {
+        let mut left = 4 * MOST;
+        while let Some(Ok(frame)) = body.frame().await {
+            left = left.saturating_sub(frame.data_ref().map_or(0, Bytes::len));
+            if left == 0 {
+                return;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(5), rest).await;
+    None
 }
 
 pub(super) fn json_body(status: StatusCode, body: &Value) -> Response<Body> {
@@ -153,11 +174,15 @@ async fn answer(
         let id = id.to_owned();
         return files::serve(shared, caller, &id, request).await;
     }
+    if let Some(place) = request.uri().path().strip_prefix("/previews/") {
+        let place = place.to_owned();
+        return previews::serve(shared, caller, &place, request).await;
+    }
     let protocol = request.uri().path()[1..].to_owned();
     if !shared.protocols.known(&protocol) {
         return told(
             StatusCode::NOT_FOUND,
-            "there is only /ag-ui and /resources here",
+            "there is only /ag-ui, /resources and /previews here",
         );
     }
     if !post {
@@ -182,14 +207,14 @@ async fn answer(
             "a run is told as text/event-stream",
         );
     }
-    let Ok(body) = Limited::new(request.into_body(), MOST).collect().await else {
+    let Some(body) = whole(request.into_body(), MOST).await else {
         return told(
             StatusCode::PAYLOAD_TOO_LARGE,
             "a request holds 4 MiB at most",
         );
     };
     let run = async {
-        let (held, input, teller) = read(shared, &protocol, body.to_bytes()).await?;
+        let (held, input, teller) = read(shared, &protocol, body).await?;
         let begun = Begun {
             held,
             teller,

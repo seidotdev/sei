@@ -125,9 +125,9 @@ If the earlier relay is gone already, run `sei space link` on the Space's machin
 
 ---
 
-## Previewing a Remote `localhost` (planned)
+## Previewing a Remote `localhost`
 
-From a paired app, you can open a dev server that runs on a remote Worker (`localhost:<port>`) over the same encrypted connection. You do not need an extra SSH tunnel. Only Owners and Members of the Space can open previews.
+An application on a paired device can open the page of a development server that a workspace runs on the Space's machine, over the same encrypted connection. You need no SSH tunnel. The service must be in the project's approved configuration with a `previewUrl`, and the device needs the right `terminal.write`. [Pages of a service](sdk/quickstart.md#pages-of-a-service) shows how an application does it.
 
 ---
 

@@ -67,6 +67,7 @@ mod panels;
 #[cfg(debug_assertions)]
 mod plain;
 mod plugins;
+mod previews;
 mod prompter;
 mod protocols;
 pub(crate) mod proxy;
@@ -383,12 +384,14 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         "work_item.board" | "work_item.goals" | "race.get" | "review.get" | "result.list"
         | "gate.list" | "checkpoint.diff" => (WorkspaceRead, About::Space),
         "project.list" => (WorkspaceRead, About::Each),
-        "checkpoint.list" => (WorkspaceRead, About::Workspace),
+        "checkpoint.list" | "workspace.list_files" | "workspace.open_file" => {
+            (WorkspaceRead, About::Workspace)
+        }
         "surface.list" => (TerminalRead, About::Each),
         "surface.attach" | "surface.follow" => (TerminalRead, About::Workspace),
-        "surface.open" | "surface.input" | "surface.resize" | "surface.close" => {
-            (TerminalWrite, About::Workspace)
-        }
+        // What a page there lets one do is not known, and a terminal reaches it anyway.
+        "surface.open" | "surface.input" | "surface.resize" | "surface.close"
+        | "workspace.previews" => (TerminalWrite, About::Workspace),
         "agent.queue_recall" | "agent.queue_move" | "agent.steer" => (WorkspaceWrite, About::Input),
         "checkpoint.create"
         | "checkpoint.rollback"
@@ -512,6 +515,8 @@ fn harmless(method: &str) -> bool {
             | "debug.replay"
             | "diary.search"
             | "checkpoint.list"
+            | "workspace.list_files"
+            | "workspace.open_file"
             | "work_item.board"
             | "race.get"
             | "review.get"
@@ -1051,6 +1056,7 @@ pub async fn run(
             .map_err(DaemonError::Init)?;
     }
     if shared.held.is_none() {
+        lose_commands(&shared, None, shared.slots.keys()).await;
         (shared.workspaces.terminals.adopt().await).map_err(DaemonError::Init)?;
         estop::enforce(&shared).await.map_err(DaemonError::Init)?;
     }
@@ -1269,8 +1275,8 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
     };
     let first: Result<io::Result<_>, _> = tokio::time::timeout(HELLO, first).await;
     if let Ok(Ok(None)) = first {
-        let (read, write) = stream.split();
-        let read = tokio::io::AsyncReadExt::chain(&start[..], read);
+        let (read, write) = stream.into_split();
+        let read = tokio::io::AsyncReadExt::chain(io::Cursor::new(start), read);
         interaction::serve(tokio::io::join(read, write), shared, caller).await;
         return;
     }
@@ -2111,6 +2117,8 @@ async fn one_turn(
         } else {
             unload(shared, loaded).await;
         }
+    } else {
+        lose_commands(shared, Some(session.session_id), Vec::new()).await;
     }
     let run = finished?;
     let report = report?;
@@ -2435,6 +2443,14 @@ async fn unload(shared: &Shared, loaded: Loaded) {
     let session = loaded.runtime.session.clone();
     let left = shut(shared, loaded).await;
     store_late(shared, &session, left).await;
+    lose_commands(shared, Some(session.session_id), Vec::new()).await;
+}
+
+/// Nothing is left that would say how the commands ended that a turn had left running.
+async fn lose_commands(shared: &Shared, of: Option<AgentId>, kept: Vec<AgentId>) {
+    if let Err(e) = shared.store.lose_commands(of, kept).await {
+        eprintln!("sei: commands whose process is gone still count as running: {e}");
+    }
 }
 
 async fn shut(shared: &Shared, loaded: Loaded) -> Vec<sei_types::store::NewEvent> {
@@ -2920,7 +2936,13 @@ async fn handle(
         }
         "agent.send" => queue::send(shared, params, key).await,
         "attachment.put" => attachments::put(shared, params).await,
-        "file.open" => files::open(shared, params).await,
+        "file.open" => files::open(shared, "file.open", params).await,
+        "workspace.previews" => {
+            let previews = shared.workspaces.previews(workspace_id(params)?).await?;
+            Ok(json!({ "previews": previews }))
+        }
+        "workspace.open_file" => files::open(shared, files::IN_WORKSPACE, params).await,
+        "workspace.list_files" => files::list(shared, params).await,
         "file.start" => files::start(shared, params),
         "file.status" => files::status(shared, params),
         "file.commit" => files::commit(shared, params).await,

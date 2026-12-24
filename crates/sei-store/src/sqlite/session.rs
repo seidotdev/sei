@@ -678,6 +678,64 @@ pub(super) fn settle_unseen(
     steps::settle(tx, session, physical, &end, step, None)
 }
 
+/// The commands that were last seen going on in a Session without a turn, each as the fact that
+/// nobody saw it end.
+fn open_commands(tx: &Transaction<'_>, of: Option<AgentId>) -> Result<Vec<(AgentId, NewEvent)>> {
+    let later = OBSERVED.replace("e.", "l.");
+    let mut open = tx.prepare(&format!(
+        "SELECT a.id,e.physical_session_id,{OBSERVED}->>'$.tool_call_id',max(e.id),e.turn_id,e.subagent_key
+         FROM agents a JOIN timeline_events e ON e.physical_session_id=a.active_physical_session_id
+         WHERE a.deleted_at IS NULL AND a.status<>'running' AND (?1 IS NULL OR a.id=?1)
+           AND e.kind='execution.observed' AND e.codec=0
+           AND {OBSERVED}->>'$.scope'='tool' AND {OBSERVED}->>'$.phase'='progress'
+           AND NOT EXISTS(SELECT 1 FROM timeline_events l WHERE l.physical_session_id=e.physical_session_id
+             AND l.kind='execution.observed' AND l.codec=0 AND l.seq>e.seq AND {later}->>'$.scope'='tool'
+             AND {later}->>'$.phase'<>'progress' AND {later}->>'$.tool_call_id'={OBSERVED}->>'$.tool_call_id')
+         GROUP BY a.id,{OBSERVED}->>'$.tool_call_id'"
+    ))?;
+    let rows = open.query_map([of.map(|id| id.to_string())], |r| {
+        let of: (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        let seen: (String, Option<String>, Option<String>) = (r.get(3)?, r.get(4)?, r.get(5)?);
+        Ok((of, seen))
+    })?;
+    rows.map(|row| {
+        let ((session, physical, tool_call_id), (seen, turn_id, subagent_key)) = row?;
+        let lost = NewEvent {
+            id: new_id("evt_"),
+            channel: DiaryChannel::Cli,
+            subagent_key,
+            acts_for_role: TrustRole::Owner,
+            turn_id,
+            causation_event_id: seen.parse().ok(),
+            trace_id: None,
+            physical_session_id: physical.parse().ok(),
+            raw_event_id: None,
+            actor_kind: ActorKind::System,
+            is_state_block: false,
+            content: EventContent::ExecutionObserved(
+                Observation {
+                    subject: Subject::Tool { tool_call_id },
+                    phase: Phase::ObservationLost,
+                    capture: Capture {
+                        source: Source::Host,
+                        completeness: Completeness::Unknown,
+                        losses: Vec::new(),
+                    },
+                    outcome: Some(Outcome::Unknown),
+                    reason: Some("the process that ran it is gone".into()),
+                    content_blocks: Vec::new(),
+                }
+                .try_into()
+                .map_err(|_| StoreError::InvalidEvent)?,
+            ),
+            occurred_at: jiff::Timestamp::now().to_string(),
+        };
+        let session = session.parse().map_err(|_| StoreError::Reconcile)?;
+        Ok((session, lost))
+    })
+    .collect()
+}
+
 fn settle(
     tx: &Transaction<'_>,
     session: AgentId,
@@ -1107,6 +1165,22 @@ impl SessionStore for StorePool {
                     return Ok(());
                 }
                 append(tx, head(tx, agent)?, fresh).map(drop)
+            })
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    async fn lose_commands(&self, of: Option<AgentId>, kept: Vec<AgentId>) -> StoreResult<()> {
+        let writer = self.writer.clone();
+        blocking::unblock(move || {
+            writer.transaction(None, move |tx| {
+                for (session, call) in open_commands(tx, of)? {
+                    if !kept.contains(&session) {
+                        append(tx, head(tx, session)?, vec![call])?;
+                    }
+                }
+                Ok(())
             })
         })
         .await

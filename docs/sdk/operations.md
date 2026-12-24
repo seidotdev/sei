@@ -20,6 +20,8 @@ What a client can ask of a Space, by name. The [libraries](quickstart.md) take t
 | `project.list` | A list of `project_id`, `path` |
 | `project.register` | `project_id`, `root_path` |
 | `workspace.create` | `workspace` with `workspace_id`, `root_path`, `branch` |
+| `workspace.list_files` | `entries`, each with `name`, `kind` (`file`, `folder`, `link` or `other`) and `byte_length`, and in `more` how many of them are not in it |
+| `workspace.previews` | `previews`, each with `service`, `url`, `port`, `auto_open` |
 | `session.list` | A list of `session_id`, `title`, `status`, `project_id`, `provider`. It has no Bots |
 | `session.exec`, `session.resume`, `work_item.run_again` | `session` with `session_id`, and once the turn is over `outcome` with `message` and `changed_files` |
 | `agent.send` | `queue_item_id`, `status` |
@@ -239,6 +241,9 @@ This works only on the machine of the Space itself. The last two need `"interact
 |---|---|---|---|---|
 | `workspace.create` | command | `workspace.manage` * | `project_id`, `title?`, `checkout?`, `base?`, `repos?`, `worker?` | `checkout` is `local`, `worktree`, `sandbox`, `dir` or `task_folder`; `worker` goes with `sandbox` |
 | `workspace.sandbox` | query | `workspace.manage` * | `workspace_id` | What a Session in this sandbox can reach |
+| `workspace.list_files` | query | `workspace.read` | `workspace_id`, `path?` | What is in one folder of it: see [below the terminals](quickstart.md#terminals-and-files) |
+| `workspace.open_file` | query | `workspace.read` | `workspace_id`, `path` | Open a file of it to read it |
+| `workspace.previews` | query | `terminal.write` | `workspace_id` | The pages of [the services that run there](quickstart.md#pages-of-a-service) |
 | `workspace.settle` | command | `workspace.manage` * | `workspace_id` | End what runs there |
 | `workspace.archive` | command | `workspace.manage` * | `workspace_id`, `reason`, `force?` | Remove its own checkout. Without `force`, only if nothing is lost, which `losses` names |
 | `workspace.inspect_hooks` | query | `workspace.manage` * | `workspace_id` | The commands that its configuration runs, and whether you approved them |

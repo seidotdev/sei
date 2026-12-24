@@ -1,46 +1,17 @@
 # Install Sei
 
-Sei ships as a single command-line binary (`sei`) for your development machines and native desktop and mobile apps for controlling your agents anywhere.
+Sei is one command-line program, `sei`, for macOS and Linux.
 
-## 1. Install the `sei` CLI
+> There is no released version yet, so for now you build it yourself. An installer, Homebrew, a version for Windows, and apps for desktops and phones are planned.
 
-### macOS & Linux
+## Build it
 
-```bash
-curl -fsSL https://sei.dev/install.sh | sh
-```
-
-Or with Homebrew:
+You need Git and [Rust](https://rustup.rs). On Linux, also install `bubblewrap`: Sei uses it for its [sandboxes](../cli/commands.md#sandboxes).
 
 ```bash
-brew install seidotdev/tap/sei
-```
-
-### Windows
-
-```powershell
-winget install Seidotdev.Sei
-```
-
-Verify the installation:
-
-```bash
+cargo install --locked --git https://github.com/seidotdev/sei sei-cli
 sei --version
 ```
-
-## 2. Install the Native App
-
-Install the Sei app on the devices where you want to plan, monitor, and approve work:
-
-| Platform | Package |
-|---|---|
-| macOS | `Sei.app` (Apple Silicon & Intel) |
-| Windows | `Sei.exe` |
-| Linux | `Sei.appimg` |
-| iOS | `Sei.ipa` (App Store / TestFlight) |
-| Android | `Sei.apk` |
-
-All five apps connect to your local or remote `sei daemon` over end-to-end encrypted connections and stay in sync automatically.
 
 ## Next Step
 

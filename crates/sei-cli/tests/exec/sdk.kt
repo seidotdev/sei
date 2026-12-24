@@ -15,11 +15,36 @@ fun notices() {
     check(runCatching { open(key, "another") }.isFailure) { "it is for any registration" }
 }
 
+/** Where this application keeps its secrets: not in a file. */
+class Memory : SeiVault {
+    var text: String? = null
+    var broken = false
+    override fun load() = text
+    override fun save(text: String) {
+        if (broken) throw IllegalStateException("locked")
+        this.text = text
+    }
+}
+
+suspend fun kept(session: String) {
+    val link = System.getenv("SECOND_LINK")
+    val memory = Memory()
+    memory.broken = true
+    check(runCatching { SeiKept(memory).pair(link, "mine", "app", DeviceKind.ANDROID) }.isFailure) { "nothing was kept" }
+    memory.broken = false
+    SeiKept(memory).pair(link, "mine", "app", DeviceKind.ANDROID)
+    val again = SeiKept(memory)
+    check(again.paired() == listOf("mine")) { "it was not in the vault" }
+    val waits = again.client("mine").call("agent.queue_list", """{ "target": "$session" }""", null)
+    check("items" in waits) { waits }
+}
+
 fun main(args: Array<String>) = runBlocking {
     notices()
     val (dir, link, session) = args
     pair(dir, link, "work", "app", DeviceKind.ANDROID)
     check(paired(dir) == listOf("work")) { "it was not remembered" }
+    kept(session)
     SeiClient(dir, "work").use { client ->
         try {
             client.call("project.add", "{}", null)

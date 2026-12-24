@@ -62,7 +62,7 @@ A device that you pair without `--allow` can read and search Sessions, follow th
 | `workspace.read` | Read projects, Sessions, Tasks and the Feed | yes |
 | `workspace.write` | Prompt, steer and stop Sessions | yes |
 | `gate.approve` | Answer cards and approvals | yes |
-| `terminal.read`, `terminal.write` | Watch terminals; open them and type in them | yes |
+| `terminal.read`, `terminal.write` | Watch terminals; open them, type in them and open the pages of a workspace's own services | yes |
 | `daemon.read`, `daemon.manage` | See the daemon's status; install and update coding CLIs | yes, for the whole Space |
 | `access.manage` | List and revoke devices, take rights away from them, end an emergency stop | yes, for the whole Space |
 | `workspace.manage` | Add and remove projects, create workspaces, approve repository hooks, take and restore snapshots | no |

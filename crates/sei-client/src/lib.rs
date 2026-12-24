@@ -5,32 +5,35 @@
 #[cfg(feature = "uniffi")]
 mod ffi;
 
-use http_body_util::Full;
-use hyper::client::conn::http1::SendRequest;
+use http_body_util::{BodyExt, Full};
 pub use hyper::{
     body::{Bytes, Incoming},
     http,
 };
+use hyper::{client::conn::http1::SendRequest, upgrade::Upgraded};
+use hyper_util::rt::TokioIo;
 use sei_client_core::{
     backoff,
     follow::{Follow, Next},
     rpc::Heard,
 };
 pub use sei_client_core::{follow::Seen, push};
+pub use sei_link::spaces::Vault;
 use sei_link::{
     local::{self, Connection, LinkError},
     offer::Offer,
-    spaces, uds,
+    spaces,
 };
 use sei_types::error::ErrorCode;
 pub use sei_types::schema::DeviceKind;
 use serde_json::Value;
 use std::{
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
-use tokio::sync::mpsc;
+use tokio::{io::copy_bidirectional, net::TcpListener, sync::mpsc, task::JoinSet};
 
 #[cfg(feature = "uniffi")]
 uniffi::setup_scaffolding!();
@@ -114,30 +117,73 @@ pub fn forget(dir: &Path, name: &str) -> Result<(), Error> {
 pub struct Client {
     to: Arc<To>,
     idle: Arc<Mutex<Vec<Connection>>>,
-    http: Arc<Mutex<Vec<Kept>>>,
+    http: Arc<Mutex<Vec<Idle>>>,
 }
 
 /// A connection whose last answer was read to its end, and when that was. A machine that slept
 /// counts too, so this is the time of day.
-type Kept = (SendRequest<Full<Bytes>>, SystemTime);
+type Idle = (SendRequest<Full<Bytes>>, SystemTime);
 
 /// How long one is used again. The Space lets go of it later.
 const KEPT: Duration = Duration::from_secs(15);
 const MOST_KEPT: usize = 4;
 
-struct To {
-    dir: PathBuf,
-    space: Option<String>,
+enum To {
+    /// The one that the folder itself holds, on this machine.
+    Here(PathBuf),
+    In(PathBuf, String),
+    Kept(Arc<spaces::Kept>, String),
+}
+
+/// The Spaces of an application that keeps them, and the keys for them, itself.
+#[derive(Clone)]
+pub struct Kept(Arc<spaces::Kept>);
+
+impl Kept {
+    /// Only one of these at a time may use the same vault.
+    pub fn new(vault: impl Vault + 'static) -> Self {
+        Self(Arc::new(spaces::Kept::new(vault)))
+    }
+
+    /// As [`pair`] does.
+    pub async fn pair(
+        &self,
+        link: &str,
+        name: &str,
+        label: &str,
+        kind: DeviceKind,
+    ) -> Result<(), Error> {
+        Ok(spaces::pair(&*self.0, &Offer::parse(link)?, name, label, kind).await?)
+    }
+
+    pub fn paired(&self) -> Result<Vec<String>, Error> {
+        Ok((spaces::list(&*self.0)?.into_iter())
+            .map(|s| s.name)
+            .collect())
+    }
+
+    /// As [`forget`] does.
+    pub fn forget(&self, name: &str) -> Result<(), Error> {
+        Ok(spaces::remove(&*self.0, name)?)
+    }
+
+    pub fn client(&self, space: &str) -> Client {
+        Client::to(To::Kept(self.0.clone(), space.to_owned()))
+    }
 }
 
 impl Client {
     /// The Space called `space` in `dir`, or else the one that `dir` itself holds on this
     /// machine. Nothing is connected yet.
     pub fn new(dir: impl Into<PathBuf>, space: Option<&str>) -> Self {
-        let to = To {
-            dir: dir.into(),
-            space: space.map(str::to_owned),
-        };
+        let dir = dir.into();
+        Self::to(match space {
+            Some(name) => To::In(dir, name.to_owned()),
+            None => To::Here(dir),
+        })
+    }
+
+    fn to(to: To) -> Self {
         Self {
             to: Arc::new(to),
             idle: Arc::default(),
@@ -222,19 +268,83 @@ impl Client {
                 },
             }
         }
+        let mut to = self.dial().await?;
+        let answer = to.send_request(request).await.map_err(lost)?;
+        self.keep(to);
+        Ok(answer)
+    }
+
+    /// A new connection for HTTP.
+    async fn dial(&self) -> Result<SendRequest<Full<Bytes>>, Error> {
         // This also learns where the Space is from now on.
         if self.idle.lock().unwrap().is_empty() {
             let greeted = self.to.connect().await?;
             self.idle.lock().unwrap().push(greeted);
         }
-        let stream = self.to.open().await?;
-        let stream = hyper_util::rt::TokioIo::new(stream);
+        let stream = TokioIo::new(self.to.open().await?);
         let made = hyper::client::conn::http1::handshake(stream).await;
-        let (mut to, connection) = made.map_err(lost)?;
-        tokio::spawn(connection);
+        let (to, connection) = made.map_err(|e| Error::Unreachable { why: e.to_string() })?;
+        tokio::spawn(connection.with_upgrades());
+        Ok(to)
+    }
+
+    /// Have the page that a service of a workspace shows at `port` of the Space's machine on this
+    /// one, for a browser here. `workspace.previews` says which there are. Every program on this
+    /// device can open it until this is dropped. Must be called on a Tokio runtime.
+    pub async fn preview(&self, workspace: &str, port: u16) -> Result<Preview, Error> {
+        // So that a refusal is known now and not in the browser.
+        drop(self.tunnel(workspace, port).await?);
+        let here = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
+        let local = |e: std::io::Error| Error::Local { why: e.to_string() };
+        let here = here.map_err(local)?;
+        let at = here.local_addr().map_err(local)?.port();
+        let (client, workspace) = (self.clone(), workspace.to_owned());
+        let task = tokio::spawn(async move {
+            // What goes on over them ends with this.
+            let mut open = JoinSet::new();
+            loop {
+                tokio::select! {
+                    came = here.accept() => {
+                        let Ok((mut browser, _)) = came else { return };
+                        let (client, workspace) = (client.clone(), workspace.clone());
+                        open.spawn(async move {
+                            if let Ok(mut there) = client.tunnel(&workspace, port).await {
+                                let _ = copy_bidirectional(&mut browser, &mut there).await;
+                            }
+                        });
+                    }
+                    Some(_) = open.join_next() => {}
+                }
+            }
+        });
+        Ok(Preview {
+            port: at,
+            task: task.abort_handle(),
+        })
+    }
+
+    async fn tunnel(&self, workspace: &str, port: u16) -> Result<TokioIo<Upgraded>, Error> {
+        let mut to = self.dial().await?;
+        let lost = |e: hyper::Error| Error::Unreachable { why: e.to_string() };
+        let request = http::Request::get(format!("/previews/{workspace}/{port}"))
+            .header("host", "sei")
+            .header("connection", "upgrade")
+            .header("upgrade", "sei-preview")
+            .body(Full::default())
+            .map_err(|e| Error::Local { why: e.to_string() })?;
         let answer = to.send_request(request).await.map_err(lost)?;
-        self.keep(to);
-        Ok(answer)
+        if answer.status() == http::StatusCode::SWITCHING_PROTOCOLS {
+            let there = hyper::upgrade::on(answer).await.map_err(lost)?;
+            return Ok(TokioIo::new(there));
+        }
+        let said = answer.into_body().collect().await.map_err(lost)?.to_bytes();
+        let said: Value = serde_json::from_slice(&said).unwrap_or_default();
+        Err(match serde_json::from_value(said["error"].clone()) {
+            Ok(refused) => LinkError::Refused(refused).into(),
+            Err(_) => Error::Unreachable {
+                why: "the Space answered something else".into(),
+            },
+        })
     }
 
     fn kept(&self) -> Option<SendRequest<Full<Bytes>>> {
@@ -274,9 +384,10 @@ impl Client {
 
 impl To {
     async fn connect(&self) -> Result<Connection, LinkError> {
-        match &self.space {
-            Some(name) => spaces::connect(&self.dir, name).await,
-            None => (local::connect(&self.dir, false, None).await?).ok_or_else(|| {
+        match self {
+            Self::In(dir, name) => spaces::connect(dir.as_path(), name).await,
+            Self::Kept(kept, name) => spaces::connect(&**kept, name).await,
+            Self::Here(dir) => (local::connect(dir, false, None).await?).ok_or_else(|| {
                 LinkError::Unreachable("it is not running; start it with `sei daemon start`".into())
             }),
         }
@@ -285,10 +396,11 @@ impl To {
 
 impl To {
     /// A connection on which nothing was said yet.
-    async fn open(&self) -> Result<tokio::net::UnixStream, LinkError> {
-        match &self.space {
-            Some(name) => spaces::join(&self.dir, name).await,
-            None => Ok(tokio::net::UnixStream::connect(self.dir.join(uds::SOCKET)).await?),
+    async fn open(&self) -> Result<local::Near, LinkError> {
+        match self {
+            Self::In(dir, name) => spaces::join(dir.as_path(), name).await,
+            Self::Kept(kept, name) => spaces::join(&**kept, name).await,
+            Self::Here(dir) => local::open(dir).await,
         }
     }
 }
@@ -356,6 +468,24 @@ async fn attend(
                 }
             }
         }
+    }
+}
+
+/// A page of a service in the Space, at a port of this device for as long as this is there.
+pub struct Preview {
+    port: u16,
+    task: tokio::task::AbortHandle,
+}
+
+impl Preview {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 

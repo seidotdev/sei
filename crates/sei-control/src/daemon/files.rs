@@ -3,11 +3,16 @@
 //! use of it checks again what that caller may do.
 use super::*;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Limited};
+use http_body_util::BodyExt;
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
 use sei_store::AttachmentStore;
+use sei_types::store::WorkspaceView;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    time::Instant,
+};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// How long one can be used without asking for it again.
@@ -33,7 +38,7 @@ struct File {
 
 enum What {
     /// The request that it was opened with.
-    Out(Value),
+    Out(&'static str, Value),
     In {
         name: String,
         data: Vec<u8>,
@@ -87,7 +92,7 @@ impl Files {
     fn take(&self, caller: Caller, id: &str) -> Result<File, SeiError> {
         self.with(caller, id, |file| match file.what {
             What::In { .. } => Ok(()),
-            What::Out(_) => Err(invalid("that file is one to read")),
+            What::Out(..) => Err(invalid("that file is one to read")),
         })?;
         self.0.lock().unwrap().remove(id).ok_or_else(gone)
     }
@@ -109,7 +114,14 @@ fn named(params: &Value) -> Result<&str, SeiError> {
 }
 
 /// What is in the file that `params` name.
-async fn source(view: &View, params: &Value) -> Result<crate::diary::Whole, SeiError> {
+async fn source(
+    view: &View,
+    method: &str,
+    params: &Value,
+) -> Result<crate::diary::Whole, SeiError> {
+    if method == IN_WORKSPACE {
+        return in_workspace(view, params).await;
+    }
     if params["attachment"].is_null() {
         return crate::diary::whole(&view.store, params).await;
     }
@@ -132,14 +144,105 @@ async fn source(view: &View, params: &Value) -> Result<crate::diary::Whole, SeiE
     })
 }
 
-pub(super) async fn open(view: &View, params: &Value) -> Result<Value, SeiError> {
-    let whole = source(view, params).await?;
+/// Opens a file of a workspace instead of one that is stored.
+pub(super) const IN_WORKSPACE: &str = "workspace.open_file";
+
+/// Most entries of one folder that are told.
+const ENTRIES: usize = 2000;
+
+/// The folder of the workspace that `params` name, and what they ask for in it.
+async fn place(view: &View, params: &Value) -> Result<(WorkspaceView, String), SeiError> {
+    let workspace = view.store.workspace(workspace_id(params)?).await?;
+    match &params["path"] {
+        Value::Null => Ok((workspace, ".".to_owned())),
+        Value::String(path) if Path::new(path).is_relative() => Ok((workspace, path.clone())),
+        _ => Err(invalid("path is one below the workspace's folder")),
+    }
+}
+
+/// Look into a workspace. What Git ignores there is not shown, just as no snapshot and no diff has
+/// it: that is where people keep keys, and what tools leave behind.
+async fn look<T: Send + 'static>(
+    workspace: &WorkspaceView,
+    look: impl FnOnce(&Path, &sei_worker::files::Workspace) -> Result<T, SeiError> + Send + 'static,
+) -> Result<T, SeiError> {
+    let root = PathBuf::from(&workspace.root_path);
+    let looking = tokio::task::spawn_blocking(move || {
+        let open = sei_worker::files::Workspace::open(&root);
+        let open =
+            open.map_err(|_| error(ErrorCode::Conflict, "the workspace's folder is gone"))?;
+        look(&root, &open)
+    });
+    looking.await.map_err(internal)?
+}
+
+fn refused(why: sei_worker::files::Refused) -> SeiError {
+    use sei_worker::files::Refused;
+    match why {
+        Refused::Outside => invalid("path is one below the workspace's folder"),
+        Refused::Denied(why) => invalid(&why),
+    }
+}
+
+/// Which of `paths` Git leaves out. A plain folder has no such rule.
+fn left_out(root: &Path, paths: &[String]) -> Result<Vec<String>, SeiError> {
+    if sei_worker::checkpoint::toplevel(root).is_err() {
+        return Ok(Vec::new());
+    }
+    sei_worker::checkpoint::ignored(root, paths).map_err(internal)
+}
+
+/// The files and folders in one folder of a workspace.
+pub(super) async fn list(view: &View, params: &Value) -> Result<Value, SeiError> {
+    let (workspace, path) = place(view, params).await?;
+    let mut entries = look(&workspace, move |root, open| {
+        let mut entries = open.entries(&path).map_err(refused)?;
+        let whole = |name: &str| Path::new(&path).join(name).to_string_lossy().into_owned();
+        let paths: Vec<_> = entries.iter().map(|entry| whole(&entry.name)).collect();
+        let hidden: HashSet<_> = left_out(root, &paths)?.into_iter().collect();
+        entries.retain(|entry| !hidden.contains(&whole(&entry.name)));
+        Ok(entries)
+    })
+    .await?;
+    let more = entries.len().saturating_sub(ENTRIES);
+    entries.truncate(ENTRIES);
+    Ok(json!({ "entries": entries, "more": more }))
+}
+
+async fn in_workspace(view: &View, params: &Value) -> Result<crate::diary::Whole, SeiError> {
+    let (workspace, path) = place(view, params).await?;
+    let project = workspace.project_id;
+    let bytes = look(&workspace, move |root, open| {
+        let bytes = open.bytes(&path).map_err(refused)?;
+        if !left_out(root, &[path])?.is_empty() {
+            return Err(invalid("Git ignores that file, so it is not shown"));
+        }
+        Ok(bytes)
+    })
+    .await?;
+    let (_, redactor) = approved_env(&view.shared, project, &Value::Null).await?;
+    let bytes = (redactor.file(bytes))
+        .ok_or_else(|| invalid("a secret of this project is in that file, so it is not shown"))?;
+    Ok(crate::diary::Whole {
+        byte_length: bytes.len() as u64,
+        sha256: data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes)),
+        from: Box::new(io::Cursor::new(bytes)),
+    })
+}
+
+/// Open what `method`, a request to open a file, names.
+pub(super) async fn open(
+    view: &View,
+    method: &'static str,
+    params: &Value,
+) -> Result<Value, SeiError> {
+    let whole = source(view, method, params).await?;
     let file = File {
         caller: view.caller,
         until: Instant::now() + LIFE,
         byte_length: whole.byte_length,
         sha256: whole.sha256.clone(),
-        what: What::Out(params.clone()),
+        what: What::Out(method, params.clone()),
     };
     let id = view.files.add(file)?;
     Ok(
@@ -176,7 +279,7 @@ pub(super) fn status(view: &View, params: &Value) -> Result<Value, SeiError> {
     (view.files).with(view.caller, named(params)?, |file| match &file.what {
         What::In { data, .. } => Ok(json!({ "received": data.len(),
             "byte_length": file.byte_length })),
-        What::Out(_) => Err(invalid("that file is one to read")),
+        What::Out(..) => Err(invalid("that file is one to read")),
     })
 }
 
@@ -261,12 +364,12 @@ async fn get(
     request: &Request<Incoming>,
 ) -> Result<Answer, SeiError> {
     let long = Long::new(shared, caller)?;
-    let (mut params, known) = (shared.files).with(caller, id, |file| match &file.what {
-        What::Out(params) => Ok((params.clone(), file.sha256.clone())),
+    let (method, mut params, known) = (shared.files).with(caller, id, |file| match &file.what {
+        What::Out(method, params) => Ok((*method, params.clone(), file.sha256.clone())),
         What::In { .. } => Err(invalid("that file is one to write")),
     })?;
-    let view = view(shared, caller, "file.open", &mut params).await?;
-    let mut whole = source(&view, &params).await?;
+    let view = view(shared, caller, method, &mut params).await?;
+    let mut whole = source(&view, method, &params).await?;
     if whole.sha256 != known {
         return Err(gone());
     }
@@ -301,7 +404,10 @@ async fn get(
                 // It may have been erased since, or the device revoked.
                 let still = async {
                     view.still_allowed().await?;
-                    crate::diary::still_there(&view.store, &params).await
+                    if params["workspace_id"].is_null() {
+                        crate::diary::still_there(&view.store, &params).await?;
+                    }
+                    Ok::<_, SeiError>(())
                 };
                 still.await.map_err(|e| io::Error::other(e.message))?;
                 trusted = 0;
@@ -362,9 +468,8 @@ async fn put(
             "a piece says `Content-Range: bytes first-last/whole`",
         ));
     };
-    let piece = Limited::new(request.into_body(), PIECE).collect().await;
-    let piece = piece.map_err(|_| invalid("a piece has 4 MiB at most, and comes in full"))?;
-    let piece = piece.to_bytes();
+    let piece = (interaction::whole(request.into_body(), PIECE).await)
+        .ok_or_else(|| invalid("a piece has 4 MiB at most, and comes in full"))?;
     if last.checked_sub(first).map(|n| n + 1) != Some(piece.len() as u64) {
         return Err(invalid("a piece is as long as its Content-Range says"));
     }
@@ -449,9 +554,9 @@ fn files_to_read_make_room_and_ones_that_come_in_do_not() {
         })
     };
     let [one, other] = [1, 2].map(Caller::Local);
-    let theirs = add(other, What::Out(Value::Null)).unwrap();
+    let theirs = add(other, What::Out("", Value::Null)).unwrap();
     let ids: Vec<_> = (0..=READING)
-        .map(|_| add(one, What::Out(Value::Null)).unwrap())
+        .map(|_| add(one, What::Out("", Value::Null)).unwrap())
         .collect();
     let there = |caller, id: &str| files.with(caller, id, |_| Ok(())).is_ok();
     assert!(!there(one, &ids[0]) && there(one, &ids[1]) && there(one, &ids[READING]));

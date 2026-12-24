@@ -10,7 +10,8 @@ workspace = true
 [dependencies]
 data-encoding = "2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-nix = { version = "0.31", features = ["fs", "user"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 sei-client-core = { path = "../sei-client-core" }
 sei-crypto = { path = "../sei-crypto" }
 sei-types = { path = "../sei-types" }
@@ -18,12 +19,18 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 ulid = { workspace = true, features = ["std"] }
+webpki-roots = "1"
 yamux = "0.14"
 zstd = { version = "0.13", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", features = ["fs", "user"] }
+
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "net", "time", "rt", "macros"] }
+tokio = { version = "1", features = ["io-util", "net", "time", "rt", "macros", "process"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

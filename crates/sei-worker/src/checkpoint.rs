@@ -93,6 +93,34 @@ pub fn toplevel(dir: &Path) -> io::Result<PathBuf> {
     Ok(text(git(dir, &[], &["rev-parse", "--show-toplevel"])?).into())
 }
 
+/// Which of `paths` below `dir` Git leaves out of everything it records.
+pub fn ignored(dir: &Path, paths: &[String]) -> io::Result<Vec<String>> {
+    use std::io::Write;
+    let mut asked = crate::process::git(dir)?
+        .args(["check-ignore", "-z", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let mut input = asked.stdin.take().expect("just piped");
+    // From a thread of its own: Git answers before it has read everything.
+    let all = paths.join("\0");
+    let told = std::thread::spawn(move || input.write_all(all.as_bytes()));
+    let out = asked.wait_with_output()?;
+    let _ = told.join();
+    // It ends with 1 where it ignores none of them.
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        return Err(io::Error::other(text(out.stderr)));
+    }
+    let names = out
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty());
+    Ok(names
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect())
+}
+
 /// True while another Git process holds the user's index lock.
 pub fn index_locked(repo: &Path) -> io::Result<bool> {
     let lock = text(git(

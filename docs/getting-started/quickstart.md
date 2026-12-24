@@ -12,7 +12,7 @@ This starts Sei on this machine, ready to run coding agents. It keeps running un
 
 ## 2. Connect a Coding Agent
 
-Open the Sei app (or run `sei agents setup`) to detect the coding CLIs already installed on your machine — such as Claude Code, Codex, or OpenCode — or install one with a single click.
+Run `sei provider list` to see which coding CLIs Sei finds on your machine, such as Claude Code, Codex or OpenCode. The Sei apps, which will install one with a single click, are planned.
 
 Sei uses your existing CLI accounts and leaves your personal CLI configuration files untouched.
 

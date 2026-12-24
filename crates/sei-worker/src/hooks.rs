@@ -65,8 +65,8 @@ pub struct Service {
 
 impl Service {
     /// The preview address, only when it is plain HTTP(S) on this machine's loopback: a
-    /// repository cannot point the Deck's browser at another host.
-    pub fn preview(&self) -> Option<&str> {
+    /// repository cannot point the Deck's browser at another host. With it comes its port.
+    pub fn preview(&self) -> Option<(&str, u16)> {
         let url = self.preview_url.as_deref()?;
         let rest = url
             .strip_prefix("http://")
@@ -78,10 +78,9 @@ impl Service {
             }
             _ => (authority, None),
         };
-        if let Some(port) = port {
-            port.parse::<u16>().ok()?;
-        }
-        matches!(host, "localhost" | "127.0.0.1" | "[::1]").then_some(url)
+        let usual = if url.starts_with("http:") { 80 } else { 443 };
+        let port = port.map_or(Ok(usual), str::parse).ok()?;
+        matches!(host, "localhost" | "127.0.0.1" | "[::1]").then_some((url, port))
     }
 }
 
@@ -222,6 +221,13 @@ impl Running {
         Ok(())
     }
 
+    /// What was started in a workspace and not stopped since.
+    pub async fn names(&self, workspace: &str) -> Vec<String> {
+        let groups = self.groups.lock().await;
+        let there = groups.get(workspace).into_iter().flatten();
+        there.map(|tracked| tracked.name.clone()).collect()
+    }
+
     /// Stop a workspace's processes: only those marked stop-on-settle, or all of them.
     pub async fn stop(&self, workspace: &str, settle_only: bool) -> Vec<String> {
         let stopping: Vec<Tracked> = {
@@ -298,6 +304,7 @@ mod preview_tests {
                 stop_on_settle: false,
             }
             .preview()
+            .map(|(url, _)| url)
             .is_some()
         };
         for ok in [

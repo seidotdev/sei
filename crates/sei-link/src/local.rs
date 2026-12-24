@@ -1,9 +1,11 @@
 //! Find the local daemon for one Space directory, starting it on demand.
+#[cfg(unix)]
+use crate::uds;
 use crate::{
     blob::{self, Taken, Taking},
     frame,
+    identity::private,
     terminal::{self, Said},
-    uds,
 };
 use sei_client_core::rpc::{self, Heard, Told};
 use sei_types::{
@@ -15,15 +17,27 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs, io,
-    os::{
-        fd::AsFd,
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    },
     path::{Path, PathBuf},
     process::Child,
     time::Duration,
 };
-use tokio::{net::UnixStream, sync::mpsc, time::Instant};
+use tokio::sync::mpsc;
+#[cfg(unix)]
+use tokio::{net::UnixStream, time::Instant};
+
+/// A connection within this machine.
+#[cfg(unix)]
+pub type Near = UnixStream;
+#[cfg(windows)]
+pub type Near = tokio::io::DuplexStream;
+
+/// Both ends of a new one.
+pub(crate) fn near() -> io::Result<(Near, Near)> {
+    #[cfg(unix)]
+    return UnixStream::pair();
+    #[cfg(windows)]
+    return Ok(tokio::io::duplex(256 * 1024));
+}
 
 pub use sei_client_core::rpc::PROTOCOL_VERSION;
 // Measured cold start: 31 ms median, 271 ms worst over 20 launches including first-time
@@ -87,7 +101,7 @@ impl LinkError {
 
 /// A connection that completed `session.hello`.
 pub struct Connection {
-    stream: UnixStream,
+    stream: Near,
     next: u64,
     /// The `session.ready` result.
     pub ready: Value,
@@ -99,8 +113,10 @@ pub struct Connection {
 
 /// Leave only once the daemon has taken note. An on-demand daemon has then decided whether it
 /// exits, and the next command does not catch it, and its older environment, on the way out.
+#[cfg(unix)]
 impl Drop for Connection {
     fn drop(&mut self) {
+        use std::os::fd::AsFd;
         let Ok(fd) = self.stream.as_fd().try_clone_to_owned() else {
             return;
         };
@@ -113,7 +129,7 @@ impl Drop for Connection {
 }
 
 impl Connection {
-    fn over(stream: UnixStream) -> Self {
+    fn over(stream: Near) -> Self {
         Self {
             stream,
             next: 0,
@@ -132,7 +148,7 @@ impl Connection {
     }
 
     /// Greet a Space on another machine over `stream`, which leads to it.
-    pub(crate) async fn greet(stream: UnixStream) -> Result<Self, LinkError> {
+    pub(crate) async fn greet(stream: Near) -> Result<Self, LinkError> {
         let mut connection = Self::over(stream);
         connection.ready = connection.hello(false).await?;
         Ok(connection)
@@ -267,7 +283,7 @@ impl Connection {
         let (cols, rows) = size.unzip();
         let params = json!({ "surface_id": surface, "cols": cols, "rows": rows });
         let id = self.ask("surface.attach", params, None).await?;
-        let (mut read, mut write) = self.stream.split();
+        let (mut read, mut write) = tokio::io::split(&mut self.stream);
         let saying = async {
             while let Some(said) = say.recv().await {
                 // Why it does not go on, if so, is what comes from there.
@@ -304,13 +320,8 @@ impl Connection {
         let mut part = to.as_os_str().to_owned();
         part.push(".part");
         let part = PathBuf::from(part);
-        let mut file = fs::File::options()
-            .read(true)
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(&part)?;
+        let mut file =
+            private(fs::File::options().read(true).append(true).create(true)).open(&part)?;
         let mut hash = Sha256::new();
         let offset = io::copy(&mut file, &mut hash)?;
         let params = json!({ "agent_id": agent, "event_id": event, "offset": offset });
@@ -397,15 +408,27 @@ fn answer(
     })
 }
 
+/// A connection to the daemon that runs, on which nothing was said yet.
+pub async fn open(home: &Path) -> Result<Near, LinkError> {
+    #[cfg(unix)]
+    return Ok(UnixStream::connect(home.join(uds::SOCKET)).await?);
+    #[cfg(windows)]
+    return Err(connect(home, false, None)
+        .await
+        .err()
+        .unwrap_or_else(closed));
+}
+
 /// Create the Space directory as a private directory.
 pub fn prepare_home(home: &Path) -> io::Result<PathBuf> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(home.join("run"))?;
+    let mut dir = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+    dir.recursive(true).create(home.join("run"))?;
     home.canonicalize()
 }
 
+#[cfg(unix)]
 enum Probe {
     Ready(Connection),
     Missing,
@@ -413,6 +436,7 @@ enum Probe {
     Leaving,
 }
 
+#[cfg(unix)]
 async fn probe(home: &Path, keep_alive: bool, patience: Duration) -> Result<Probe, LinkError> {
     let stream = match UnixStream::connect(home.join(uds::SOCKET)).await {
         Ok(stream) => stream,
@@ -452,6 +476,7 @@ async fn probe(home: &Path, keep_alive: bool, patience: Duration) -> Result<Prob
         Err(e) => return Err(e),
     }
     // A path alias or a moved socket must not reach another Space.
+    use std::os::unix::fs::MetadataExt;
     let meta = fs::metadata(home)?;
     if connection.ready["home"] != json!({ "dev": meta.dev(), "ino": meta.ino() }) {
         return Err(LinkError::WrongSpace);
@@ -475,9 +500,18 @@ pub async fn connect(
     keep_alive: bool,
     start: Option<&'static Launcher>,
 ) -> Result<Option<Connection>, LinkError> {
-    connect_holding(home, keep_alive, start, None).await
+    #[cfg(unix)]
+    return connect_holding(home, keep_alive, start, None).await;
+    #[cfg(windows)]
+    {
+        let _ = (home, keep_alive, start);
+        Err(LinkError::Unreachable(
+            "a Space does not run on Windows itself; pair with one on another machine".into(),
+        ))
+    }
 }
 
+#[cfg(unix)]
 /// Have the daemon `successor` starts take over from the one that runs now, or `None` when no
 /// daemon runs. Work gets `wait` to end first; what still runs then goes on under the new one.
 /// Until that has the Space, the old one can go on as before, and does if anything fails.
@@ -510,6 +544,7 @@ pub async fn replace(
     Ok(Some((status, new.expect("started"))))
 }
 
+#[cfg(unix)]
 /// For a daemon that replaces the one of launch `generation`: put its endpoint in that one's
 /// place, where requests queue from then on, and have the other leave.
 pub async fn take_over(
@@ -539,6 +574,7 @@ pub async fn take_over(
     }
 }
 
+#[cfg(unix)]
 async fn connect_holding(
     home: &Path,
     keep_alive: bool,
@@ -594,16 +630,11 @@ async fn connect_holding(
     }
 }
 
+#[cfg(unix)]
 async fn start_lock(home: &Path, deadline: Instant) -> Result<fs::File, LinkError> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-        .open(home.join("run/start.lock"))?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    let file = private(&mut options).open(home.join("run/start.lock"))?;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
@@ -620,9 +651,10 @@ async fn start_lock(home: &Path, deadline: Instant) -> Result<fs::File, LinkErro
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
 
     /// The next request, less the parts that belong to one connection.
     async fn asked(stream: &mut UnixStream) -> (String, Value) {

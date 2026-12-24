@@ -18,7 +18,7 @@ use sei_types::{
 use serde_json::json;
 
 /// How long a lead has.
-// shortcut: a guess, as no Bot runs yet; measure how long they take once they do.
+// shortcut: a guess; measure how long they take in real use before it is changed.
 const TIME: i64 = 30 * 60 * 1000;
 const AFTER: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now',(30<<deliveries)||' seconds')";
 /// Woken as often as it gets, and still not taken.

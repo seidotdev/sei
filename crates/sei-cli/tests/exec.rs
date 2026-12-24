@@ -2248,6 +2248,43 @@ fn a_command_left_running_keeps_its_process_until_it_ends_or_is_stopped() {
 }
 
 #[test]
+fn a_command_whose_worker_was_killed_does_not_count_as_running_for_ever() {
+    let (dir, _repo, project) = space();
+    let home = dir.path();
+    allow(home, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = home.join("turns.log");
+    let up = quick_idle(home, &log);
+    let phases = |nth: i64| {
+        let (_, _, events) = session_stream(home, nth);
+        let of = events
+            .iter()
+            .filter(|(_, p, _)| p["tool_call_id"] == "b1" && p["scope"] == "tool");
+        of.map(|(_, p, _)| p["phase"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let kill = |pid| nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).unwrap();
+    let leave = |nth: usize| {
+        turn(home, &["exec", "--project", &project, "fake:leave it"]);
+        assert_eq!(phases(nth as i64), ["progress"]);
+        daemon_of(codexes(&log)[nth])
+    };
+    // While the daemon looks on.
+    kill(leave(0));
+    wait_for("the daemon to notice", || phases(0).len() == 2);
+    assert_eq!(phases(0), ["progress", "observation_lost"]);
+    // Together with the daemon, so that only the next one can know it.
+    let worker = leave(1);
+    let daemon = daemon_of(worker.as_raw().into());
+    kill(daemon);
+    kill(worker);
+    wait_for("the lock to free", || daemon_gone(home));
+    drop(up);
+    let _up = quick_idle(home, &log);
+    assert_eq!(phases(1), ["progress", "observation_lost"]);
+    assert_eq!(phases(0).len(), 2, "said once");
+}
+
+#[test]
 fn a_lost_thread_is_explained_and_rebuilt_only_when_asked() {
     let (dir, _repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);

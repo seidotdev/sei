@@ -1,5 +1,5 @@
 //! The same for Swift and Kotlin, where JSON is text.
-use crate::{Client, DeviceKind, Error, Following, Incoming, Seen, http};
+use crate::{Client, DeviceKind, Error, Following, Incoming, Kept, Seen, Vault, http};
 use http_body_util::BodyExt;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
@@ -111,6 +111,71 @@ fn forget(dir: String, name: String) -> Result<(), Error> {
     crate::forget(&PathBuf::from(dir), &name)
 }
 
+/// Where the application keeps secrets, such as the keychain. The text holds the keys of this
+/// device, and is to be kept as it is.
+#[uniffi::export(with_foreign)]
+pub trait SeiVault: Send + Sync {
+    fn load(&self) -> Result<Option<String>, Error>;
+    /// In place of what was there. It must be safe when this returns.
+    fn save(&self, text: String) -> Result<(), Error>;
+}
+
+/// What the application threw that it did not declare.
+impl From<uniffi::UnexpectedUniFFICallbackError> for Error {
+    fn from(e: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Local { why: e.reason }
+    }
+}
+
+struct Foreign(Arc<dyn SeiVault>);
+
+impl Vault for Foreign {
+    fn load(&self) -> std::io::Result<Option<String>> {
+        self.0.load().map_err(std::io::Error::other)
+    }
+
+    fn save(&self, text: &str) -> std::io::Result<()> {
+        self.0.save(text.to_owned()).map_err(std::io::Error::other)
+    }
+}
+
+/// The Spaces of an application that keeps them itself, in place of a folder. Only one of these
+/// at a time may use the same vault.
+#[derive(uniffi::Object)]
+pub struct SeiKept(Kept);
+
+#[uniffi::export(async_runtime = "tokio")]
+impl SeiKept {
+    #[uniffi::constructor]
+    pub fn new(vault: Arc<dyn SeiVault>) -> Self {
+        Self(Kept::new(Foreign(vault)))
+    }
+
+    /// Answer the invitation `link`, and remember the Space as `name`.
+    pub async fn pair(
+        &self,
+        link: String,
+        name: String,
+        label: String,
+        kind: DeviceKind,
+    ) -> Result<(), Error> {
+        self.0.pair(&link, &name, &label, kind).await
+    }
+
+    pub fn paired(&self) -> Result<Vec<String>, Error> {
+        self.0.paired()
+    }
+
+    /// The Space goes on knowing this device until that is revoked there.
+    pub fn forget(&self, name: String) -> Result<(), Error> {
+        self.0.forget(&name)
+    }
+
+    pub fn client(&self, space: String) -> Arc<SeiClient> {
+        Arc::new(SeiClient(self.0.client(&space)))
+    }
+}
+
 /// One Space.
 #[derive(uniffi::Object)]
 pub struct SeiClient(Client);
@@ -154,9 +219,28 @@ impl SeiClient {
         Ok(Arc::new(SeiAnswer { head, body }))
     }
 
+    /// Have the page that a service of a workspace shows at `port` of the Space's machine at a
+    /// port of this one. Every application on this device can open it until this is let go.
+    pub async fn preview(&self, workspace: String, port: u16) -> Result<Arc<SeiPreview>, Error> {
+        Ok(Arc::new(SeiPreview(
+            self.0.preview(&workspace, port).await?,
+        )))
+    }
+
     /// See what a Session did and does, until it has nothing more to do.
     pub async fn follow(&self, session: String, cursor: Option<String>) -> Arc<SeiFollowing> {
         Arc::new(SeiFollowing(self.0.follow(&session, cursor)))
+    }
+}
+
+/// A page of the Space's machine at `http://127.0.0.1:<port>`, for as long as this is there.
+#[derive(uniffi::Object)]
+pub struct SeiPreview(crate::Preview);
+
+#[uniffi::export]
+impl SeiPreview {
+    pub fn port(&self) -> u16 {
+        self.0.port()
     }
 }
 
