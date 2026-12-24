@@ -640,7 +640,7 @@ fn what_devices_fill_in_is_one_draft_that_goes_out_as_it_is_shown_and_only_with_
     );
     let draft = put["draft_id"].as_str().unwrap();
     wait_for("what was filled in", || {
-        other.of("ACTIVITY_SNAPSHOT").last().map(&branch) == Some(json!("dev"))
+        other.of("ACTIVITY_SNAPSHOT").last().map(branch) == Some(json!("dev"))
     });
     let seen = other.of("ACTIVITY_SNAPSHOT").pop().unwrap();
     assert_eq!(seen["content"]["sei"]["draft"]["id"], draft);

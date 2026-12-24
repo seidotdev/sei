@@ -64,8 +64,17 @@ fn sh(command: impl Into<String>) -> Value {
     json!({ "sh": command.into() })
 }
 
+/// Whoever starts Sei may have a file open that everything it starts gets too.
+#[cfg(target_os = "linux")]
+fn left_open() {
+    let file = fs::File::open("/etc/hostname").unwrap();
+    nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_DUPFD(142)).unwrap();
+}
+
 #[test]
 fn sandbox_member_and_unknown_never_mount_host_cli_oauth_dirs_and_route_via_proxy() {
+    #[cfg(target_os = "linux")]
+    left_open();
     let (dir, project, _log, service, _up) = ready();
     let home = &dir.path().canonicalize().unwrap();
     for (name, value) in [("user.name", "t"), ("user.email", "t@t")] {
@@ -119,8 +128,10 @@ fn sandbox_member_and_unknown_never_mount_host_cli_oauth_dirs_and_route_via_prox
     let guest = "python3 -c 'import socket; socket.socket(40, socket.SOCK_STREAM)'";
     let ring = "python3 -c 'import ctypes, sys; c = ctypes.CDLL(None, use_errno=True); \
                 c.syscall(425, 1, None); sys.exit(ctypes.get_errno() == 38)'";
+    // What the one that runs this has open: Python passes nothing on to its commands.
+    let left = "test -e /proc/$PPID/fd/142";
     let mut hidden = match cfg!(target_os = "linux") {
-        true => vec![guest, ring],
+        true => vec![guest, ring, left],
         false => vec![],
     };
     // Under WSL, unless that is switched off: the drives and the programs of Windows.

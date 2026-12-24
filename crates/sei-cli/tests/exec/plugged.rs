@@ -135,6 +135,8 @@ const FILES: &str = match cfg!(target_os = "macos") {
 
 #[test]
 fn a_plugin_reaches_its_own_files_and_those_it_was_given_and_nothing_else() {
+    #[cfg(target_os = "linux")]
+    super::left_open();
     let p = Plugged::new();
     let one = p.install("ci", &[("ci.check", "read")], &[], true);
     p.s.done(&["plugin", "bind", &one, "ci.check"]);

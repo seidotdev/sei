@@ -943,6 +943,10 @@ enum Db {
 }
 
 fn main() -> ExitCode {
+    // Whoever started Sei may have files open that no agent or plugin it starts may reach.
+    // On macOS a sandbox closes them as it starts.
+    #[cfg(target_os = "linux")]
+    close_fds::CloseFdsBuilder::new().cloexecfrom(3);
     let args: Vec<String> = std::env::args().collect();
     if request::wanted(&args) {
         let request = request::Request::parse_from(&args);

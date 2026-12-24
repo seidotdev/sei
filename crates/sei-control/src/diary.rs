@@ -102,8 +102,8 @@ pub async fn read(
         subagent_key: None,
         after_seq: number(params, "after_seq")?,
         before_seq: number(params, "before_seq")?,
-        from_unix_seconds: day(params, "date_from")?.map(&start).transpose()?,
-        until_unix_seconds: after_last.map(&start).transpose()?,
+        from_unix_seconds: day(params, "date_from")?.map(start).transpose()?,
+        until_unix_seconds: after_last.map(start).transpose()?,
         words,
     };
     let limit = number(params, "limit")?.unwrap_or(20).clamp(1, 100);
