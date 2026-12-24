@@ -1065,8 +1065,8 @@ mod tests {
         assert!(SearchDb::open(&pool, "Mars/Olympus").is_err());
     }
 
-    /// M0 Gate #4.
     #[test]
+    #[ignore = "it measures time, so it has to run alone, as CI does"]
     fn search_db_fts5_p95_under_20ms_on_10k_mixed_cjk_english_entries() {
         let (dir, pool) = setup();
         let words = [
