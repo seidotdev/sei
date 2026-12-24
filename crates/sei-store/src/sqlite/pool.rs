@@ -3,6 +3,8 @@ use rusqlite::Connection;
 use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
 };
 
 pub(super) fn private_file(path: &Path) -> Result<File> {
@@ -51,12 +53,73 @@ pub(super) fn copy(src: &Connection, to: &Path, check: impl Fn() -> Result<()>) 
     Ok(())
 }
 
+/// How many connections for reading are open at once. To open one costs more than most reads.
+const READERS: usize = 8;
+/// How long a read waits for one of them. It gets its own after that, so nothing can stand still
+/// for good. That must stay rare: many that each open one make all of them slower.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+thread_local! {
+    /// How many readers this thread has. A read inside of another one must not wait for it.
+    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Default)]
+struct Readers {
+    /// Those that nobody uses, and how many are in use.
+    state: Mutex<(Vec<Connection>, usize)>,
+    back: Condvar,
+}
+
+/// Goes back when it is dropped.
+struct Reader {
+    /// `None` until its user has opened it.
+    db: Option<Connection>,
+    of: Arc<Readers>,
+}
+
+impl Readers {
+    fn lend(self: &Arc<Self>) -> Reader {
+        let state = self.state.lock().unwrap();
+        let inside = HELD.get() > 0;
+        let busy = |(idle, used): &mut (Vec<Connection>, usize)| {
+            !inside && idle.is_empty() && *used >= READERS
+        };
+        let mut state = (self.back.wait_timeout_while(state, PATIENCE, busy))
+            .unwrap()
+            .0;
+        state.1 += 1;
+        HELD.set(HELD.get() + 1);
+        Reader {
+            db: state.0.pop(),
+            of: Arc::clone(self),
+        }
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        HELD.set(HELD.get() - 1);
+        let usable = |db: &Connection| db.is_autocommit() && !std::thread::panicking();
+        let db = self.db.take().filter(usable);
+        let Ok(mut state) = self.of.state.lock() else {
+            return;
+        };
+        state.1 -= 1;
+        if state.0.len() + state.1 < READERS {
+            state.0.extend(db);
+        }
+        drop(state);
+        self.of.back.notify_one();
+    }
+}
+
 #[derive(Clone)]
 pub struct StorePool {
     pub(super) path: PathBuf,
     pub(super) writer: super::writer::Handle,
     pub(super) retry_source: Option<(String, std::sync::Arc<dyn super::RetryEvidenceSource>)>,
-    readers: std::sync::Arc<std::sync::Mutex<Vec<Connection>>>,
+    readers: Arc<Readers>,
     pub(super) purge_lock: std::sync::Arc<std::sync::Mutex<()>>,
     accounts: std::sync::Arc<std::sync::OnceLock<Accounts>>,
     /// Serializes mirror writes, and holds the last event each Bot's mirror includes.
@@ -207,25 +270,17 @@ impl StorePool {
 
     pub(super) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.writer.health.check()?;
-        let cached = self.readers.lock().unwrap().pop();
-        let reader = match cached {
-            Some(db) => db,
-            None => {
-                let db = migrate::read_only(&self.path)?;
-                migrate::configure(&db, false)?;
-                db
-            }
-        };
-        let _active = self.writer.maintenance.reading();
-        let allowed = (self.writer.acting).map_or(Ok(()), |acting| acting.check(&reader));
-        let result = allowed.and_then(|()| f(&reader));
-        self.writer.health.check()?;
-        if reader.is_autocommit() {
-            let mut cache = self.readers.lock().unwrap();
-            if cache.len() < 4 {
-                cache.push(reader);
-            }
+        let mut reader = self.readers.lend();
+        if reader.db.is_none() {
+            let db = migrate::read_only(&self.path)?;
+            migrate::configure(&db, false)?;
+            reader.db = Some(db);
         }
+        let db = reader.db.as_ref().expect("it was just opened");
+        let _active = self.writer.maintenance.reading();
+        let allowed = (self.writer.acting).map_or(Ok(()), |acting| acting.check(db));
+        let result = allowed.and_then(|()| f(db));
+        self.writer.health.check()?;
         result
     }
 
@@ -469,5 +524,27 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert_eq!(full, 1, "macOS needs fullfsync for ordinary commits");
         }
+    }
+
+    #[test]
+    fn many_reads_share_a_few_connections_and_one_inside_another_never_waits_for_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = StorePool::open(&dir.path().join("space")).unwrap();
+        let one = |db: &Connection| Ok(db.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?);
+        let started = std::time::Instant::now();
+        std::thread::scope(|all| {
+            for _ in 0..4 * READERS {
+                all.spawn(|| {
+                    let both = pool.read(|db| {
+                        std::thread::sleep(Duration::from_millis(10));
+                        Ok(one(db)? + pool.read(one)?)
+                    });
+                    assert_eq!(both.unwrap(), 2);
+                });
+            }
+        });
+        assert!(started.elapsed() < PATIENCE);
+        let state = pool.readers.state.lock().unwrap();
+        assert!((1..=READERS).contains(&state.0.len()) && state.1 == 0);
     }
 }

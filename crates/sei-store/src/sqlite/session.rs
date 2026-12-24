@@ -365,9 +365,8 @@ fn switch(
         choose(tx, session, choice)?;
         receipt(tx, &caller, key, SWITCH, &digest, choice)?;
     }
-    (list(tx, "session")?.into_iter())
-        .find(|s| s.session_id == session)
-        .ok_or(StoreError::Conflict)
+    let found = list(tx, "kind='session' AND id=?", &session.to_string())?.pop();
+    found.ok_or(StoreError::Conflict)
 }
 
 /// Open a new vendor session on a Session at rest and mark it running. Its input is still to
@@ -541,15 +540,16 @@ pub(super) fn progress(
 /// What was observed, in the event `e`. The queue wraps the end of the turns that it started.
 pub(super) const OBSERVED: &str = "coalesce(e.payload_json->'$.observation',e.payload_json)";
 
-fn list(db: &rusqlite::Connection, kind: &str) -> Result<Vec<SessionSummary>> {
-    let mut query = db.prepare(
+/// `which` says what is compared with `value`.
+fn list(db: &rusqlite::Connection, which: &str, value: &str) -> Result<Vec<SessionSummary>> {
+    let mut query = db.prepare_cached(&format!(
         "SELECT id,title,status,project_id,workspace_id,updated_at,
            (SELECT provider FROM physical_sessions p WHERE p.agent_id=agents.id ORDER BY ordinal DESC LIMIT 1),
            model_config_json,CASE kind WHEN 'bot' THEN slug END
          FROM agents
-         WHERE kind=? AND deleted_at IS NULL ORDER BY updated_at DESC, id DESC",
-    )?;
-    let rows = query.query_map([kind], |r| {
+         WHERE {which} AND deleted_at IS NULL ORDER BY updated_at DESC, id DESC"
+    ))?;
+    let rows = query.query_map([value], |r| {
         let text = |i: usize| r.get::<_, Option<String>>(i);
         Ok((
             r.get::<_, String>(0)?,
@@ -1186,12 +1186,29 @@ impl SessionStore for StorePool {
 
     async fn list_sessions(&self) -> StoreResult<Vec<SessionSummary>> {
         let pool = self.clone();
-        blocking::unblock(move || pool.read(|db| list(db, "session")))
+        blocking::unblock(move || pool.read(|db| list(db, "kind=?", "session")))
             .await
             .map_err(Into::into)
     }
 
-    async fn conversations(&self) -> StoreResult<Vec<SessionSummary>> {
-        self.reading(|db| list(db, "bot")).await
+    async fn find(&self, target: &str, bots: bool) -> StoreResult<Vec<SessionSummary>> {
+        let target = target.to_owned();
+        self.reading(move |db| {
+            if target.parse::<AgentId>().is_ok() {
+                let kinds = match bots {
+                    true => "id=? AND kind IN ('session','bot')",
+                    false => "id=? AND kind='session'",
+                };
+                return list(db, kinds, &target);
+            }
+            if let Some(slug) = target.strip_prefix('@').filter(|_| bots) {
+                let found = list(db, "slug=? AND kind='bot'", slug)?;
+                if !found.is_empty() {
+                    return Ok(found);
+                }
+            }
+            list(db, "title=? AND kind='session'", &target)
+        })
+        .await
     }
 }

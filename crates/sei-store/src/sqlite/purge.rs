@@ -821,6 +821,18 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
         }
     }
     super::attachments::forget(tx, manifest.scope.blobs())?;
+    // Answers to commands are kept for a day, and some say what a Session is about.
+    for reader in manifest.scope.readers() {
+        tx.execute(
+            &format!(
+                "UPDATE rpc_idempotency_receipts SET response_json=NULL
+                 WHERE kind='rpc' AND state='completed' AND instr(response_json,?)>0
+                   AND json_type(response_json,'$.{}') IS NOT NULL",
+                super::commands::TOLD
+            ),
+            [reader.to_string()],
+        )?;
+    }
     tx.execute(
         "UPDATE rpc_idempotency_receipts SET response_json=? WHERE kind='purge_outbox' AND idempotency_key=? AND response_json IS NULL",
         (String::from_utf8(manifest.encode()?).map_err(|_| StoreError::Reconcile)?, &manifest.idempotency_key),
@@ -1249,6 +1261,15 @@ impl StorePool {
                 }
             }
             super::mirror::rebuild(self, manifest.scope.readers())?;
+            // What the next request to an agent somewhere else would repeat. Without it, it gets
+            // what is left of the history.
+            for reader in manifest.scope.readers() {
+                let kept = home.join("bots").join(reader.to_string()).join("agui");
+                match fs::remove_dir_all(kept) {
+                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                }
+            }
         }
         let live = self.live_objects()?;
         // An object stays for its other holders. This purge no longer depends on it.

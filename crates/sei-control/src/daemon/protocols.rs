@@ -47,6 +47,19 @@ const TEST: &[Built] = &[
         sample: SAMPLE,
     },
     Built {
+        protocol: "ag-ui",
+        version: "1.3",
+        make: || Ok(Arc::new(AgUi("1.3"))),
+        // It is made, and then does not understand what it has to.
+        sample: "{}",
+    },
+    Built {
+        protocol: "ag-ui",
+        version: "2.0",
+        make: || Ok(Arc::new(AgUi("2.0"))),
+        sample: SAMPLE,
+    },
+    Built {
         protocol: "plain",
         version: "1.0",
         make: || Ok(Arc::new(super::plain::Plain)),
@@ -191,6 +204,7 @@ impl Protocols {
     pub(super) async fn start(&self, space: &Path, _tests: bool) -> io::Result<()> {
         let saved = load(space)?;
         *self.usual.lock().unwrap() = saved.usual;
+        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
         let mut built = BUILT.to_vec();
         #[cfg(debug_assertions)]
         if _tests {

@@ -355,7 +355,7 @@ pub(super) fn outbound(db: &rusqlite::Connection, id: &str) -> Result<Vec<Outbou
 
 pub(super) fn outbound_now(
     db: &rusqlite::Connection,
-    id: &str,
+    id: Option<&str>,
     session: AgentId,
 ) -> Result<Vec<OutboundGrant>> {
     let turn: Option<String> = db
@@ -384,7 +384,13 @@ pub(super) fn outbound_now(
         let origin = super::queue::origin(device, uid, host, sender.as_deref())?;
         super::authorization::input_origin(db, session, origin)?;
     }
-    listed(db, id, OUTBOUND)
+    match id {
+        Some(project) => listed(db, project, OUTBOUND),
+        None => Ok(super::bots::stands_for(db, &session.to_string())?
+            .map(|agent| OutboundGrant::agent(&agent))
+            .into_iter()
+            .collect()),
+    }
 }
 
 fn set_harness_env(
@@ -514,10 +520,11 @@ impl ProjectStore for StorePool {
 
     async fn outbound_now(
         &self,
-        id: ProjectId,
+        id: Option<ProjectId>,
         session: AgentId,
     ) -> StoreResult<Vec<OutboundGrant>> {
-        self.reading(move |db| outbound_now(db, &id.to_string(), session))
+        let id = id.map(|id| id.to_string());
+        self.reading(move |db| outbound_now(db, id.as_deref(), session))
             .await
     }
 

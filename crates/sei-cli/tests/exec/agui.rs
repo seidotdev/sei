@@ -355,8 +355,272 @@ fn what_is_not_a_run_is_refused_before_one_starts() {
     assert!(reply.status == 409 || told.contains("RUN_ERROR"), "{told}");
 }
 
+/// What is told on a connection that stays open. Dropped, the client is gone.
+pub(super) struct Watching(UnixStream, Arc<Mutex<Vec<Value>>>);
+
+impl Watching {
+    pub(super) fn new(home: &Path, operation: &str, with: Value) -> Self {
+        let sei = json!({ "version": "1.0", "kind": "observe", "operation": operation, "arguments": with });
+        let input = json!({ "threadId": "system:watch", "runId": "w", "messages": [],
+            "forwardedProps": { "sei": sei } });
+        let stream = asking(home, "POST", "/ag-ui", JSON, &input.to_string());
+        let told = Arc::<Mutex<Vec<Value>>>::default();
+        let (from, to) = (stream.try_clone().unwrap(), Arc::clone(&told));
+        std::thread::spawn(move || {
+            for line in std::io::BufRead::lines(std::io::BufReader::new(from)).map_while(Result::ok)
+            {
+                assert!(!line.contains("\"error\":{"), "{line}");
+                if let Some(event) = line.strip_prefix("data: ") {
+                    to.lock()
+                        .unwrap()
+                        .push(serde_json::from_str(event).unwrap());
+                }
+            }
+        });
+        Self(stream, told)
+    }
+
+    fn told(&self) -> Vec<Value> {
+        self.1.lock().unwrap().clone()
+    }
+
+    pub(super) fn of(&self, kind: &str) -> Vec<Value> {
+        let of = |event: &Value| event["type"] == kind || event["name"] == kind;
+        self.told().into_iter().filter(of).collect()
+    }
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+#[test]
+fn whoever_looks_sees_every_message_once_and_goes_on_where_it_was() {
+    let (dir, _repo, project) = space();
+    let home = dir.path();
+    let _up = resident(home, &home.join("turns.log"));
+    let place = bot(home, "reader", &project);
+    let turns = || {
+        let sent = fs::read_to_string(place.join("turns.log.sent")).unwrap_or_default();
+        sent.matches("prompt:").count()
+    };
+    // The IDs of what a turn said, as the client that asked was told them.
+    let ask = |n: usize| -> Vec<Value> {
+        let message =
+            json!([{ "id": format!("m{n}"), "role": "user", "content": format!("question {n}") }]);
+        let input = json!({ "threadId": "@reader", "runId": format!("r{n}"), "messages": message });
+        let events = run(home, &input).events();
+        assert_eq!(events.last().unwrap()["type"], "RUN_FINISHED", "{events:?}");
+        let start = |e: &&Value| e["type"] == "TEXT_MESSAGE_START";
+        events
+            .iter()
+            .filter(start)
+            .map(|e| e["messageId"].clone())
+            .collect()
+    };
+    let mut answers = ask(1);
+    answers.extend(ask(2));
+
+    // The past comes at once, with the same names as it had then.
+    let first = Watching::new(home, "session.follow", json!({ "target": "@reader" }));
+    wait_for("the past", || !first.of("dev.sei.reached").is_empty());
+    let past = first.of("MESSAGES_SNAPSHOT").remove(0)["messages"].clone();
+    let past = past.as_array().unwrap();
+    let of = |role: &str| -> Vec<Value> {
+        let of = past.iter().filter(|m| m["role"] == role);
+        of.map(|m| m["id"].clone()).collect()
+    };
+    assert_eq!(of("assistant"), answers, "{past:?}");
+    assert_eq!(of("user").len(), 2);
+    assert!(
+        past.to_vec()
+            .iter()
+            .any(|m| m["content"].as_str().unwrap().contains("question 1"))
+    );
+
+    // Then what happens, turn after turn, also what another client asks for.
+    for n in 3..=4 {
+        answers = ask(n);
+        wait_for("what it said", || {
+            let ends = first.of("TEXT_MESSAGE_END");
+            answers
+                .iter()
+                .all(|id| ends.iter().any(|end| end["messageId"] == *id))
+        });
+    }
+    let said = |watching: &Watching, id: &Value| -> String {
+        let parts = watching.of("TEXT_MESSAGE_CONTENT");
+        let parts = parts.iter().filter(|part| part["messageId"] == *id);
+        parts.map(|part| part["delta"].as_str().unwrap()).collect()
+    };
+    assert_eq!(said(&first, &answers[0]), "done");
+    let starts = first.of("TEXT_MESSAGE_START");
+    let asked: Vec<_> = starts.iter().filter(|e| e["role"] == "user").collect();
+    assert_eq!(asked.len(), 2, "{starts:?}");
+    assert!(said(&first, &asked[0]["messageId"]).contains("question 3"));
+    assert_eq!(first.of("MESSAGES_SNAPSHOT").len(), 1);
+
+    // It loses the connection. From where it was there is only what it does not know yet.
+    let reached = first.of("dev.sei.reached").pop().unwrap()["value"].clone();
+    drop(first);
+    answers = ask(5);
+    let again =
+        json!({ "target": "@reader", "cursor": reached["cursor"], "input": reached["input"] });
+    let second = Watching::new(home, "session.follow", again.clone());
+    wait_for("what was missed", || said(&second, &answers[0]) == "done");
+    let told = json!(second.told()).to_string();
+    assert!(
+        second.of("MESSAGES_SNAPSHOT").is_empty() && !told.contains("question 4"),
+        "{told}"
+    );
+    let observe = |with: Value| operate(home, "observe", "session.follow", "", with).status;
+    assert_eq!(
+        observe(json!({ "target": "@reader", "cursor": reached["cursor"] })),
+        400
+    );
+    // A place in one conversation is none in another.
+    bot(home, "other", &project);
+    let message = json!([{ "id": "m1", "role": "user", "content": "hello" }]);
+    run(
+        home,
+        &json!({ "threadId": "@other", "runId": "r", "messages": message }),
+    );
+    let mut elsewhere = again;
+    elsewhere["target"] = json!("@other");
+    assert_eq!(observe(elsewhere), 409);
+    assert_eq!(turns(), 5, "to look is not to ask");
+}
+
+#[test]
+fn one_run_watches_many_things_and_the_end_of_one_is_not_the_end_of_all() {
+    let (dir, _repo, project) = space();
+    let home = dir.path();
+    let _up = resident(home, &home.join("turns.log"));
+    for name in ["left", "right"] {
+        bot(home, name, &project);
+    }
+    let session =
+        |name: &str| json!({ "operation": "session.attach", "arguments": { "target": name } });
+    let all = json!({ "resources": [{ "operation": "feed.watch" }, session("@left"), session("@right")] });
+    let watching = Watching::new(home, "watch", all);
+    let heard = |n: usize, text: &str| {
+        let events = watching.of("dev.sei.agent.event");
+        let of = events.iter().filter(|e| e["value"]["resource"] == n);
+        of.filter(|e| e.to_string().contains(text)).count()
+    };
+    for n in 1..=2 {
+        for name in ["left", "right"] {
+            let message = json!([{ "id": format!("m{n}"), "role": "user", "content": format!("{name} asks {n}") }]);
+            run(
+                home,
+                &json!({ "threadId": format!("@{name}"), "runId": "r", "messages": message }),
+            );
+        }
+        wait_for("both to be told", || {
+            heard(1, &format!("left asks {n}")) == 1 && heard(2, &format!("right asks {n}")) == 1
+        });
+    }
+    assert_eq!((heard(1, "right asks"), heard(2, "left asks")), (0, 0));
+    let refused = |with: Value| operate(home, "observe", "watch", "", with).status;
+    assert_eq!(refused(json!({ "resources": [] })), 400);
+    assert_eq!(
+        refused(json!({ "resources": [{ "operation": "session.stop" }] })),
+        400
+    );
+    let many: Vec<Value> = (0..300).map(|_| session("@left")).collect();
+    assert_eq!(refused(json!({ "resources": many })), 400);
+    let none = json!({ "resources": [session("@nobody")] });
+    assert!((400..500).contains(&refused(none)));
+}
+
+#[test]
+fn a_command_sent_again_is_done_once_also_when_the_daemon_was_killed_in_between() {
+    let (dir, _repo, project) = space();
+    let home = dir.path();
+    let mut up = Some(resident(home, &home.join("turns.log")));
+    // One that keeps no receipt by itself.
+    let results = |id: &str, share: Value| {
+        let with = json!({ "project_id": project, "share": share });
+        operate(home, "command", "project.results", id, with)
+    };
+    let shares = |reply: &Reply| reply.events().last().unwrap()["result"]["share"].clone();
+    assert_eq!(shares(&results("op-1", json!(true))), true);
+    assert_eq!(shares(&results("op-2", json!(false))), false);
+    // The answer is that of then, and nothing is set back.
+    assert_eq!(shares(&results("op-1", json!(true))), true);
+    assert_eq!(shares(&results("op-3", Value::Null)), false);
+    assert_eq!(results("op-1", json!(false)).status, 409);
+    let other = json!({ "project_id": project });
+    assert_eq!(
+        operate(home, "command", "project.remove", "op-1", other).status,
+        409
+    );
+    assert_eq!(
+        shares(&results("op-4", Value::Null)),
+        false,
+        "it is still there"
+    );
+    // What was refused was not done, so its ID is not used up.
+    let nobody = json!({ "project_id": "prj_nobody" });
+    let odd = || operate(home, "command", "project.results", "op-5", nobody.clone());
+    assert_eq!((odd().status, odd().status), (400, 400));
+    let result = "nothing that is there";
+    let gone = json!({ "result": result, "holds": true });
+    let judge = || operate(home, "command", "result.judge", "op-6", gone.clone());
+    let (first, second) = (judge(), judge());
+    assert!(first.status >= 400, "{}", text(&first.body));
+    assert_eq!(text(&first.body), text(&second.body));
+
+    // Killed at different moments, there is one Task for each ID, or none and then it is made.
+    for n in 0..6u64 {
+        let with = json!({ "project_id": project, "kind": "task", "title": format!("task {n}"),
+            "objective": "it is done" });
+        let sei = json!({ "version": "1.0", "kind": "command", "operation": "work_item.create",
+            "operationId": format!("make-{n}"), "arguments": with });
+        let input = json!({ "threadId": "system:tasks", "runId": "r", "messages": [],
+            "forwardedProps": { "sei": sei } });
+        let cut = asking(home, "POST", "/ag-ui", JSON, &input.to_string());
+        std::thread::sleep(Duration::from_millis(n * 3));
+        signal(daemon_pid(home), nix::sys::signal::Signal::SIGKILL);
+        drop(cut);
+        std::mem::forget(up.take());
+        up = Some(resident(home, &home.join("turns.log")));
+        let again = operate(
+            home,
+            "command",
+            "work_item.create",
+            &format!("make-{n}"),
+            with,
+        );
+        assert_eq!(again.events().last().unwrap()["type"], "RUN_FINISHED");
+        let board = super::sei(home, "hang", &["tasks", "board", "--json"]);
+        assert_eq!(
+            text(&board.stdout)
+                .matches(&format!("\"task {n}\""))
+                .count(),
+            1
+        );
+    }
+
+    // What is taken back is given back once, and is kept nowhere after that.
+    bot(home, "reader", &project);
+    let say = |id: &str, what: &str| {
+        let with = json!({ "target": "@reader", "content": what, "background": true });
+        let sent = operate(home, "command", "agent.send", id, with);
+        sent.events().pop().unwrap()["result"]["queue_item_id"].clone()
+    };
+    say("busy", "fake:hang");
+    let item = json!({ "queue_item_id": say("waits", "never mind") });
+    let recall = || operate(home, "command", "agent.queue_recall", "back", item.clone());
+    assert!(text(&recall().body).contains("never mind"));
+    assert_eq!(recall().status, 409);
+    drop(up);
+}
+
 /// A daemon that also has the protocols which are only there for tests.
-fn tested(home: &Path) -> Resident {
+pub(super) fn tested(home: &Path) -> Resident {
     let out = command(home, "hang", &["daemon", "start"])
         .env("FAKE_TURNS_LOG", home.join("turns.log"))
         .env("SEI_TEST_PROTOCOLS", "1")
@@ -424,14 +688,16 @@ fn a_version_of_the_protocol_takes_over_and_is_taken_out_while_all_work_goes_on(
     };
     assert_eq!(state(home, "ag-ui@1.0"), "available true");
     assert_eq!(state(home, "ag-ui@1.2"), "failed false");
+    assert_eq!(state(home, "ag-ui@1.3"), "failed false");
     assert_eq!(
         [
             versions(None),
             versions(Some("1.1")),
             versions(Some("1.0")),
-            versions(Some("2.0"))
+            versions(Some("2.0")),
+            versions(Some("3.0"))
         ],
-        ["1.0", "1.1", "1.0", "400"]
+        ["1.0", "1.1", "1.0", "2.0", "400"]
     );
     // One that does not get ready changes nothing.
     let (_, said) = protocols(home, &["use", "ag-ui@1.2"]);
@@ -507,6 +773,14 @@ fn a_version_of_the_protocol_takes_over_and_is_taken_out_while_all_work_goes_on(
     let slow = plain(json!({ "to": "@second", "id": "hangs", "say": "x" }));
     assert_eq!(slow.status, 400);
     assert_eq!(versions(None), "1.1");
+    // One that says more than a client could take ends there, and the turn stays as it was.
+    let huge = plain(json!({ "to": "@second", "id": "huge", "say": "hello" }));
+    assert!(huge.body.len() < 1 << 20);
+    let end = huge.events().pop().unwrap();
+    assert!(
+        end["failed"].as_str().unwrap().contains("too large"),
+        "{end}"
+    );
     let sent = operate(
         home,
         "query",
@@ -514,14 +788,12 @@ fn a_version_of_the_protocol_takes_over_and_is_taken_out_while_all_work_goes_on(
         "",
         json!({ "target": "@second" }),
     );
-    assert!(
-        !sent.events().pop().unwrap()["result"]
-            .to_string()
-            .contains("que_")
-    );
+    let sent = sent.events().pop().unwrap()["result"].to_string();
+    assert!(!sent.contains("que_"), "{sent}");
 
     // With the last one gone there is nothing to ask, but one can still see that.
     protocols(home, &["withdraw", "plain@1.0"]);
+    protocols(home, &["withdraw", "ag-ui@2.0"]);
     protocols(home, &["withdraw", "ag-ui@1.1"]);
     let sees = || http(home, "GET", "/ag-ui/capabilities", "", "").json()["custom"]["sei"].clone();
     assert_eq!(
@@ -536,9 +808,12 @@ fn a_version_of_the_protocol_takes_over_and_is_taken_out_while_all_work_goes_on(
     // This machine still manages, stops and recovers everything, also after a restart.
     assert!(sei(home, "hang", &["estop"]).status.success());
     drop(up);
-    let _up = tested(home);
+    let up = tested(home);
     assert_eq!(versions(None), "503");
     assert_eq!(state(home, "ag-ui@1.1"), "withdrawn false");
     protocols(home, &["restore", "ag-ui@1.1"]);
     assert_eq!(versions(None), "1.1");
+    drop(up);
+    let _up = tested(home);
+    assert_eq!(versions(None), "1.1", "it is back for good");
 }

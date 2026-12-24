@@ -555,6 +555,30 @@ A Bot notes what you tell it for later: a preference, a decision, a correction. 
 
 Only you can create a Bot, change it or its notes, resume it, ask it in private or answer its suggestions: an agent that runs one of these commands is refused.
 
+### Bots that run somewhere else
+
+A Bot can stand for an agent on another server that speaks [AG-UI](https://docs.ag-ui.com) 1.0. Name the server in `config.toml` in the Space directory, restart the daemon and create the Bot:
+
+```toml
+[[credentials]]
+name = "tides"
+kind = "ag-ui"
+url = "https://agents.example.com/tides"    # the exact address that takes the requests
+auth = "op://Work/tides/key"
+```
+
+```sh
+sei bot create tides --specialty "Knows the sea." --harness agent/tides
+sei bot send tides "When is high water in Lisbon?"
+```
+
+- **It only gets what you say in this conversation,** with the images you attach. It is not told about your projects, Tasks or notes, and gets none of Sei's tools. It can have no project, so it cannot lead a Task or a Goal. What it runs on is fixed: for another agent, create another Bot.
+- **What it answers is only text to Sei.** It starts nothing. Tools that it used over there show in the history, as it told them.
+- **A turn is over when the agent says so.** A failure that it reports within 5 seconds after that still counts as a failure.
+- **If the answer breaks off,** nobody knows what the agent did. Sei keeps what came, never sends the message again, and holds the conversation until you have looked: `sei session queue list <bot>`, then `sei session queue resume <bot> --reviewed <queue-id>`.
+- **`sei stop` ends only the listening.** AG-UI has no way to stop an agent or to ask whether it stopped.
+- **Its own costs are not in `sei usage`,** because the protocol does not have to report them.
+
 ## Goals and dependencies
 
 | Command | Description |

@@ -43,7 +43,15 @@ impl OutboundGrant {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// To talk to an agent of the configuration. Nobody gives it: a Bot is made for its agent.
+    pub fn agent(name: &str) -> Self {
+        Self(format!("agent:{name}:talk"))
+    }
 }
+
+/// Names an agent of the configuration where a harness is named.
+pub const AGENT: &str = "agent/";
 
 /// Where a credential is kept. It is never the credential itself: anything else is refused, and
 /// the refusal does not repeat it.

@@ -3,7 +3,7 @@
 //! the same caller, so there is one place that decides what the caller may do.
 use super::{protocols::Using, *};
 use crate::interaction::{
-    Asked as What, End, Kind, Operation, Part, Request as Input, Say, Teller,
+    Asked as What, End, Kind, Operation, Part, Request as Input, Say, Teller, asks_for,
 };
 use bytes::Bytes;
 use data_encoding::HEXLOWER;
@@ -15,11 +15,15 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use sei_link::{
-    follow::{Follow, Next},
+    follow::{Follow, Next, Seen},
     rpc::Told,
 };
 use sei_store::{DeviceStore as _, QueueStore as _};
-use sei_types::{envelope::Position, id::QueueItemId, schema::QueueItemStatus};
+use sei_types::{
+    envelope::Position,
+    id::{EventId, QueueItemId},
+    schema::QueueItemStatus,
+};
 use sha2::{Digest, Sha256};
 use std::{
     convert::Infallible,
@@ -124,7 +128,7 @@ async fn answer(
                 },
             };
             // Somewhere at least. Each one is checked again, for what it is about.
-            let may = |operation: &str| match (&access, remote_right(operation)) {
+            let may = |operation: &str| match (&access, remote_right(asks_for(operation))) {
                 (None, _) => true,
                 (Some(chain), Some((permission, _))) => somewhere(chain, permission),
                 _ => false,
@@ -347,7 +351,7 @@ async fn ask(
 ) -> Result<Value, SeiError> {
     let _request = admit(shared, method)?;
     let view = view(shared, caller, method, &mut params).await?;
-    handle(&view, method, &params, key).await
+    carry_out(&view, method, &params, key).await
 }
 
 /// A request whose answer comes in pieces, on a connection of its own.
@@ -453,6 +457,11 @@ async fn operate(
 ) -> Result<Response<Body>, SeiError> {
     let params = Value::Object(asked.arguments);
     let method = asked.operation;
+    match method.as_str() {
+        "session.follow" => return observe(shared, caller, params, begun).await,
+        "watch" => return watch(shared, caller, params, begun).await,
+        _ => {}
+    }
     if asked.kind == Kind::Observe || streams(&method, &params) {
         // Refused before anything starts, however long the first piece takes.
         view(shared, caller, &method, &mut params.clone()).await?;
@@ -475,7 +484,7 @@ async fn operate(
             loop {
                 match piece {
                     Piece::Told(told) => {
-                        let text = (out.teller).notice(&told.topic, told.cursor, told.data);
+                        let text = out.teller.notice(told, None);
                         if !out.tell(text).await {
                             return;
                         }
@@ -523,6 +532,249 @@ fn streams(method: &str, params: &Value) -> bool {
         method,
         "session.exec" | "session.resume" | "work_item.run_again" | "run.retry"
     ) || (method == "agent.queue_list" && params["wait"] == true)
+}
+
+/// Tell one Session whole: what was said so far, and then what is said, turn after turn, until the
+/// client goes. It only looks: nothing it is told is done again.
+async fn observe(
+    shared: &Arc<Shared>,
+    caller: Caller,
+    mut params: Value,
+    begun: Begun,
+) -> Result<Response<Body>, SeiError> {
+    view(shared, caller, "session.attach", &mut params).await?;
+    let target = params["target"].as_str().unwrap_or_default();
+    let session = listener(&shared.store, target).await?.session_id;
+    let cursor = params["cursor"].as_str().map(str::to_owned);
+    let input = params["input"].as_str().map(str::to_owned);
+    if cursor.is_some() != input.is_some_and(|input| input.parse::<EventId>().is_ok()) {
+        return Err(error(
+            ErrorCode::InvalidParams,
+            "`cursor` and `input` go together, as they were told last",
+        ));
+    }
+    if let Some(cursor) = &cursor {
+        check_cursor(&shared.store, session, cursor).await?;
+    }
+    let (mut out, response) = begun.open(true);
+    out.teller.all(params["input"].as_str().map(str::to_owned));
+    let mut talk = Follow::new(&session.to_string(), cursor);
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let mut changed = shared.queues.subscribe();
+        let end = async {
+            loop {
+                let seen = place(&shared, session).await?;
+                if !follow(&shared, caller, &mut talk, &mut out).await? {
+                    return Ok(());
+                }
+                let more = stirred(&shared, session, seen, &mut changed);
+                match patiently(&out, more).await {
+                    Some(more) => more?,
+                    None => return Ok(()),
+                }
+            }
+        };
+        let end: Result<(), SeiError> = end.await;
+        if let Err(e) = end {
+            out.finish(End::Failed(&e)).await;
+        }
+    });
+    Ok(response)
+}
+
+/// How long nothing may be heard of a Session before it is looked at anyway.
+const LOOK: Duration = Duration::from_secs(5);
+
+/// Only a few Sessions are looked at at once, however many are watched, so that everything else
+/// goes on meanwhile.
+static LOOKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// How a Session stands now, to see later whether anything happened.
+async fn place(shared: &Shared, session: AgentId) -> Result<Option<String>, SeiError> {
+    let _turn = LOOKS.acquire().await;
+    Ok(shared.store.place(session).await?)
+}
+
+/// Wait until a Session does not stand any more as it was `seen` before all of it was told.
+async fn stirred(
+    shared: &Shared,
+    session: AgentId,
+    seen: Option<String>,
+    changed: &mut tokio::sync::watch::Receiver<()>,
+) -> Result<(), SeiError> {
+    let mut leaving = shared.leaving.subscribe();
+    loop {
+        // Many things happen at once when a turn starts or ends.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        changed.mark_unchanged();
+        if shared.live.lock().unwrap().contains_key(&session) {
+            return Ok(());
+        }
+        if place(shared, session).await? != seen {
+            return Ok(());
+        }
+        tokio::select! {
+            _ = changed.changed() => {}
+            () = tokio::time::sleep(LOOK) => {}
+            () = crate::worker::left(&mut leaving) => return Err(moved_on()),
+        }
+    }
+}
+
+/// How many resources one run may watch.
+const RESOURCES: usize = 256;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resource {
+    operation: String,
+    #[serde(default)]
+    arguments: serde_json::Map<String, Value>,
+}
+
+/// Watch many things in one run, so that a client needs one connection for all it shows. Each
+/// notice says which of them it is of, and one that ends does not end the others.
+async fn watch(
+    shared: &Arc<Shared>,
+    caller: Caller,
+    mut params: Value,
+    begun: Begun,
+) -> Result<Response<Body>, SeiError> {
+    let resources: Vec<Resource> = serde_json::from_value(params["resources"].take())
+        .map_err(|e| error(ErrorCode::InvalidParams, &format!("resources: {e}")))?;
+    if !(1..=RESOURCES).contains(&resources.len()) {
+        return Err(error(
+            ErrorCode::InvalidParams,
+            &format!("resources has 1 to {RESOURCES} entries"),
+        ));
+    }
+    let mut watched = tokio::task::JoinSet::new();
+    let (to, mut from) = mpsc::channel(64);
+    for (n, resource) in resources.into_iter().enumerate() {
+        let mut params = Value::Object(resource.arguments);
+        let session = match resource.operation.as_str() {
+            "feed.watch" => None,
+            "session.attach" => {
+                view(shared, caller, "session.attach", &mut params).await?;
+                let target = params["target"].as_str().unwrap_or_default();
+                Some(listener(&shared.store, target).await?.session_id)
+            }
+            _ => {
+                return Err(error(
+                    ErrorCode::InvalidParams,
+                    "a resource is feed.watch or session.attach",
+                ));
+            }
+        };
+        if session.is_none() {
+            view(shared, caller, &resource.operation, &mut params).await?;
+        }
+        let (shared, to) = (shared.clone(), to.clone());
+        watched.spawn(async move {
+            let ended = watch_one(&shared, caller, session, params, n, &to).await;
+            let data = match ended {
+                Ok(()) => return,
+                Err(e) => json!({ "error": e }),
+            };
+            let topic = "resource.ended".into();
+            let _ = (to.send((
+                n,
+                Told {
+                    topic,
+                    cursor: None,
+                    data,
+                },
+            )))
+            .await;
+        });
+    }
+    drop(to);
+    let (mut out, response) = begun.open(true);
+    tokio::spawn(async move {
+        // They end with this.
+        let _watched = watched;
+        while let Some(told) = patiently(&out, from.recv()).await {
+            let Some((n, told)) = told else {
+                return out.finish(End::Done(None)).await;
+            };
+            let text = out.teller.notice(told, Some(n));
+            if !out.tell(text).await {
+                return;
+            }
+        }
+    });
+    Ok(response)
+}
+
+/// Tell all of one resource, until it cannot be told any more or nobody listens.
+async fn watch_one(
+    shared: &Arc<Shared>,
+    caller: Caller,
+    session: Option<AgentId>,
+    mut params: Value,
+    n: usize,
+    to: &mpsc::Sender<(usize, Told)>,
+) -> Result<(), SeiError> {
+    let method = match session {
+        Some(_) => "session.attach",
+        None => "feed.watch",
+    };
+    let mut changed = shared.queues.subscribe();
+    loop {
+        if session.is_some() {
+            params["follow"] = json!(true);
+        }
+        let seen = match session {
+            Some(session) => place(shared, session).await?,
+            None => None,
+        };
+        // Until it has something to say, which is when most of the looking is done. The feed can be
+        // quiet for long.
+        let turn = match session {
+            Some(_) => Some(LOOKS.acquire().await),
+            None => None,
+        };
+        let mut answers = Asked::new(shared, caller, method, params.clone(), None).await?;
+        let mut piece = answers.next().await;
+        drop(turn);
+        let end = loop {
+            match piece {
+                Piece::End(end) => break end,
+                Piece::Told(told) => {
+                    if to.send((n, told)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            piece = answers.next().await;
+        };
+        // Nothing is held for a Session while nothing happens in it.
+        drop(answers);
+        let Some(session) = session else {
+            return end.map(|_| ());
+        };
+        match end {
+            Ok(result) => {
+                params["cursor"] = result["cursor"].clone();
+                stirred(shared, session, seen, &mut changed).await?;
+            }
+            // Its history changed, and comes from the start again.
+            Err(e) if e.code == ErrorCode::ResyncRequired => {
+                params["cursor"] = Value::Null;
+                let topic = "stream.reset".into();
+                let told = Told {
+                    topic,
+                    cursor: None,
+                    data: json!({}),
+                };
+                if to.send((n, told)).await.is_err() {
+                    return Ok(());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Whom a thread is with. A client that knows nothing of Sei makes up its threads, and all of
@@ -697,7 +949,8 @@ async fn tell(
         Err(e) => return out.finish(End::Failed(&e)).await,
     };
     use sei_types::event::Outcome;
-    let result = json!({ "sessionId": session, "queueItemId": item, "cursor": talk.cursor() });
+    let result = json!({ "sessionId": session, "queueItemId": item, "cursor": talk.cursor(),
+        "input": entry.input_event_id });
     match (entry.outcome, entry.status) {
         (Some(Outcome::Succeeded), _) => out.finish(End::Done(Some(result))).await,
         (Some(Outcome::Cancelled | Outcome::Interrupted), _)
@@ -732,10 +985,20 @@ async fn follow(
                 None => return Ok(false),
                 Some(Piece::End(end)) => break end,
                 Some(Piece::Told(told)) => {
+                    let before = talk.cursor().map(str::to_owned);
                     let seen = talk.told(told);
+                    let there = matches!(seen, Some(Seen::CaughtUp));
                     let text = seen.map(|seen| out.teller.seen(seen));
                     if !out.tell(text.unwrap_or_default()).await {
                         return Ok(false);
+                    }
+                    if (there || talk.cursor() != before.as_deref())
+                        && let Some(cursor) = talk.cursor()
+                    {
+                        let text = out.teller.reached(cursor);
+                        if !out.tell(text).await {
+                            return Ok(false);
+                        }
                     }
                 }
             }

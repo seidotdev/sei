@@ -156,7 +156,21 @@ The same address does what the libraries do with `call`. Use a thread whose name
 | `command` | Changes something, once for each `operationId`. Send the same one again when you lost the answer | `result` of `RUN_FINISHED` |
 | `observe` | Tells what happens until you disconnect, or answers a private question | `CUSTOM` events with names that start with `dev.sei.` |
 
-No model has a part in a query or a command. Sei refuses an operation that it does not know, and never treats it as something you said.
+No model has a part in a query, in a command or in watching. Sei refuses an operation that it does not know, and never treats it as something you said.
+
+**Commands.** Sei keeps the answer to an `operationId` with its database, so a restart changes nothing. The same ID with another operation or other arguments is refused with `409`. If Sei was killed while it carried a command out, sending it again either gives its answer, does it for the first time, or says that nobody knows how far it came. Then look at how things stand, and use a new ID if it still has to be done.
+
+**Watch many things over one connection.** The operation `watch` takes a list of up to 256 `resources`, each with the `operation` `feed.watch` or `session.attach` and its `arguments`:
+
+```json
+{ "kind": "observe", "operation": "watch", "version": "1.0", "arguments": { "resources": [
+    { "operation": "feed.watch" },
+    { "operation": "session.attach", "arguments": { "target": "@sei" } } ] } }
+```
+
+The `resource` in the value of each event is the place in your list, from `0`. `dev.sei.resource.ended` says that one of them ended and why; the others go on. To go on where you were, give each one the last `cursor` that you got for it. `dev.sei.stream.reset` says that its history changed and comes from the start again.
+
+**Show a Session as a conversation.** The operation `session.follow` with a `target` gives what was said as one `MESSAGES_SNAPSHOT`, and then the same text and tool events as a turn of your own. A message has the same `id` in both, so your client shows it once. `dev.sei.reached` has a `cursor` and an `input`: send both to go on from there instead of from the start.
 
 ### From another machine
 
@@ -181,6 +195,10 @@ A request is sent once. If its connection is lost, send the same one again, with
 The device can do what it was [given](../cli/commands.md#rights-of-a-device), and `/ag-ui/capabilities` lists only that. When its rights change, its answers are cut off, and it can connect again at once.
 
 Without pairing, a machine on your network can only ask for `/ag-ui/capabilities`, and learns no more than the versions and how to pair. A run is refused with `401`. There is no way around the verified connection.
+
+### Talk with an agent somewhere else
+
+It works the other way round too: a Bot can stand for an agent that runs on another server and speaks AG-UI 1.0. See [Bots that run somewhere else](../cli/commands.md#bots-that-run-somewhere-else).
 
 ## Build the packages
 

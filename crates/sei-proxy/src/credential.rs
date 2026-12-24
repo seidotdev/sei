@@ -36,6 +36,9 @@ pub enum Kind {
     /// tells. The daemon alone uses these as well.
     Github,
     Webhook,
+    /// An agent that speaks AG-UI, for a Bot that stands for it.
+    #[serde(rename = "ag-ui")]
+    AgUi,
     /// For a server of tools: with an address it is there, without one its program gets this.
     Mcp,
 }
@@ -266,11 +269,13 @@ impl Credential {
             return Err("api is not set for the harness claude or codex");
         }
         if let Some(header) = &self.header
-            && (!matches!(self.kind, Kind::Llm | Kind::Service | Kind::Mcp)
-                || header.parse::<HeaderName>().is_err())
+            && (!matches!(
+                self.kind,
+                Kind::Llm | Kind::Service | Kind::Mcp | Kind::AgUi
+            ) || header.parse::<HeaderName>().is_err())
         {
             return Err(
-                "header names the HTTP header of a model provider, a service or a server of tools",
+                "header names the HTTP header of a model provider, a service, an agent or a server of tools",
             );
         }
         Ok(())

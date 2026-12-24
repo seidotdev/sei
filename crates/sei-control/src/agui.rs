@@ -9,7 +9,7 @@ use ag_ui::{
     AssistantMessage, Event, InputContent, InputContentSource, Message, RunAgentInput,
     SseFormatter, ToolCall, ToolMessage, UserContent,
 };
-use sei_link::follow::Seen;
+use sei_link::{follow::Seen, rpc::Told};
 use sei_types::error::SeiError;
 use serde_json::{Value, json};
 use std::{
@@ -145,20 +145,38 @@ impl Teller for Telling {
         written(std::iter::once(Event::RunStarted(started)).chain(warned))
     }
 
-    fn notice(&mut self, topic: &str, cursor: Option<String>, data: Value) -> String {
-        let mut value = json!({ "data": data });
-        if let Some(cursor) = cursor {
+    fn notice(&mut self, told: Told, resource: Option<usize>) -> String {
+        let mut value = json!({ "data": told.data });
+        if let Some(cursor) = told.cursor {
             value["cursor"] = json!(cursor);
         }
-        written([Event::custom(format!("dev.sei.{topic}"), value)])
+        if let Some(resource) = resource {
+            value["resource"] = json!(resource);
+        }
+        written([Event::custom(format!("dev.sei.{}", told.topic), value)])
     }
 
     fn answers(&mut self, input: &str) {
         self.talk.from = Some(input.to_owned());
     }
 
+    fn all(&mut self, input: Option<String>) {
+        self.talk.all = Some(input.is_none());
+        self.talk.from = input;
+    }
+
     fn seen(&mut self, seen: Seen) -> String {
         written(self.talk.take(seen))
+    }
+
+    fn reached(&mut self, cursor: &str) -> String {
+        match (self.talk.all, &self.talk.from) {
+            (Some(false), Some(input)) => {
+                let at = json!({ "cursor": cursor, "input": input });
+                written([Event::custom("dev.sei.reached", at)])
+            }
+            _ => String::new(),
+        }
     }
 
     fn again(&mut self) {
@@ -214,11 +232,36 @@ struct Open {
     stray: bool,
 }
 
+/// How much of the past is given to a client that sees all of a Session, in bytes of text. All of
+/// it is in the history.
+const HISTORY: usize = 4 * 1024 * 1024;
+
+fn weight(message: &Message) -> usize {
+    match message {
+        Message::Assistant(said) => {
+            let calls = said.tool_calls.iter().flatten();
+            let calls: usize = calls.map(|call| call.function.arguments.len()).sum();
+            said.content.as_ref().map_or(0, String::len) + calls
+        }
+        Message::Tool(result) => result.content.to_text().len(),
+        Message::User(said) => match &said.content {
+            UserContent::Text(text) => text.len(),
+            UserContent::Parts(_) => 0,
+        },
+        _ => 0,
+    }
+}
+
 /// Tells one turn in standard events, from what a follower of its Session gets.
 struct Talk {
     /// The input that the turn answers. What comes of another one is not told.
     from: Option<String>,
     mine: bool,
+    /// Everything is told, whichever input it answers. True while what is told is still the past,
+    /// which comes at once.
+    all: Option<bool>,
+    /// About how much text `known` has, if everything is told. The oldest is let go.
+    held: usize,
     open: BTreeMap<String, Open>,
     told: HashSet<String>,
     /// What each call of a tool is named here.
@@ -236,6 +279,8 @@ impl Talk {
         Self {
             from: None,
             mine: false,
+            all: None,
+            held: 0,
             open: BTreeMap::new(),
             told: HashSet::new(),
             calls: HashMap::new(),
@@ -245,12 +290,23 @@ impl Talk {
 
     fn take(&mut self, seen: Seen) -> Vec<Event> {
         match seen {
-            Seen::Event { event, block } => self.event(&event, block),
+            Seen::Event { event, block } => {
+                let events = self.event(&event, block);
+                // Of the past, only how the conversation stands is told.
+                match self.all {
+                    Some(true) => Vec::new(),
+                    _ => events,
+                }
+            }
             Seen::Text {
                 block,
                 text,
                 replace,
             } => self.text(block, text, replace),
+            Seen::CaughtUp if self.all == Some(true) => {
+                self.all = Some(false);
+                vec![Event::messages_snapshot(self.known.clone())]
+            }
             _ => Vec::new(),
         }
     }
@@ -258,6 +314,32 @@ impl Talk {
     /// The history changed. It comes from the start again; what was told is not told twice.
     fn again(&mut self) {
         self.mine = false;
+        if self.all.is_some() {
+            self.all = Some(true);
+            self.known.clear();
+            self.calls.clear();
+            self.open.clear();
+            self.held = 0;
+        }
+    }
+
+    /// Keep a message as the client has it, with about as much text as `size`.
+    fn keep(&mut self, message: Message, size: usize) {
+        self.known.push(message);
+        self.held += size;
+        if self.all.is_none() || self.held <= HISTORY {
+            return;
+        }
+        let mut gone = 0;
+        for message in &self.known {
+            // A result says nothing without its call.
+            if self.held <= HISTORY / 2 && !matches!(message, Message::Tool(_)) {
+                break;
+            }
+            self.held = self.held.saturating_sub(weight(message));
+            gone += 1;
+        }
+        self.known.drain(..gone);
     }
 
     /// Nothing more comes, so nothing stays open.
@@ -274,7 +356,7 @@ impl Talk {
     }
 
     fn text(&mut self, block: String, text: String, replace: bool) -> Vec<Event> {
-        if !self.mine || text.is_empty() {
+        if !(self.mine || self.all.is_some()) || text.is_empty() {
             return Vec::new();
         }
         let id = self.id(&block);
@@ -306,13 +388,28 @@ impl Talk {
         let (Some(id), Some(kind)) = (event["id"].as_str(), event["kind"].as_str()) else {
             return Vec::new();
         };
-        if kind == "message.user" {
-            self.mine = self.from.as_deref() == Some(id);
-        }
-        if !self.mine || !self.told.insert(id.to_owned()) {
-            return Vec::new();
-        }
         let said = &event["payload_json"];
+        match self.all {
+            None => {
+                if kind == "message.user" {
+                    self.mine = self.from.as_deref() == Some(id);
+                }
+                if !self.mine || !self.told.insert(id.to_owned()) {
+                    return Vec::new();
+                }
+            }
+            Some(_) if kind == "message.user" => {
+                self.from = Some(id.to_owned());
+                let text = said["text"].as_str().unwrap_or_default();
+                self.keep(Message::user(id, text.to_owned()), text.len());
+                return vec![
+                    Event::text_message_start(id, ag_ui::TextMessageRole::User),
+                    Event::text_message_content(id, text),
+                    Event::text_message_end(id),
+                ];
+            }
+            Some(_) => {}
+        }
         match kind {
             "message.assistant" => self.answer(id, event, block),
             "message.thinking" => match said["text"].as_str() {
@@ -338,11 +435,14 @@ impl Talk {
                     Some(text) => text.to_owned(),
                     None => said["input"].to_string(),
                 };
-                self.known.push(Message::Assistant(AssistantMessage {
+                let message = Message::Assistant(AssistantMessage {
                     id: call.into(),
                     tool_calls: Some(vec![ToolCall::new(call, tool, with.clone())]),
                     ..Default::default()
-                }));
+                });
+                let call = call.to_owned();
+                let (call, tool) = (call.as_str(), tool.to_owned());
+                self.keep(message, with.len());
                 vec![
                     Event::tool_call_start(call, tool),
                     Event::tool_call_args(call, with),
@@ -357,13 +457,15 @@ impl Talk {
                 let blocks = said["content_blocks"].as_array().into_iter().flatten();
                 let text: Vec<&str> = blocks.filter_map(|block| block["text"].as_str()).collect();
                 let text = text.join("\n");
-                self.known.push(Message::Tool(ToolMessage {
+                let call = call.clone();
+                let message = Message::Tool(ToolMessage {
                     id: id.into(),
                     tool_call_id: call.as_str().into(),
                     content: text.clone().into(),
                     ..Default::default()
-                }));
-                vec![Event::tool_call_result(id, call.as_str(), text)]
+                });
+                self.keep(message, text.len());
+                vec![Event::tool_call_result(id, call, text)]
             }
             _ => Vec::new(),
         }
@@ -375,7 +477,7 @@ impl Talk {
             .as_str()
             .and_then(sei_link::live::block_of);
         let id = live.map_or_else(|| id.to_owned(), |block| self.id(block));
-        self.known.push(Message::assistant(id.as_str(), text));
+        self.keep(Message::assistant(id.as_str(), text), text.len());
         let mut events = Vec::new();
         let open = match block.and_then(|block| self.open.remove(&block)) {
             Some(open) => open,
@@ -551,5 +653,28 @@ mod tests {
         told(&mut talk, vec![live("m2", 0, 0, "cut o")]);
         assert_eq!(talk.end().len(), 1);
         assert!(talk.end().is_empty());
+    }
+
+    #[test]
+    fn a_long_past_is_given_from_a_message_that_stands_for_itself() {
+        let mut talk = follower();
+        (talk.all, talk.from) = (Some(true), None);
+        let half = "x".repeat(HISTORY / 4);
+        for n in 0..8 {
+            let call = json!({ "tool_call_id": format!("c{n}"), "tool_name": "sh", "input": {} });
+            let result =
+                json!({ "tool_call_id": format!("c{n}"), "content_blocks": [{ "text": half }] });
+            let past = vec![
+                fact(&format!("evt_c{n}"), 2 * n + 1, "tool.call", call),
+                fact(&format!("evt_r{n}"), 2 * n + 2, "tool.result", result),
+            ];
+            assert!(told(&mut talk, past).is_empty(), "the past comes as one");
+        }
+        let shown = json!(talk.0.take(Seen::CaughtUp));
+        let messages = &shown[0]["messages"];
+        let messages = messages.as_array().unwrap();
+        assert!(json!(messages).to_string().len() < 2 * HISTORY);
+        assert_eq!(messages[0]["role"], "assistant", "a result needs its call");
+        assert_eq!(messages.last().unwrap()["role"], "tool");
     }
 }

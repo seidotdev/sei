@@ -55,7 +55,7 @@ pub(super) fn prune_expired_receipts(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut delete = tx.prepare_cached(
         "DELETE FROM rpc_idempotency_receipts WHERE seq=? AND kind IN ('rpc','webhook_replay')
-         AND state='completed' AND julianday(expires_at)<=julianday('now')",
+         AND (state='completed' OR (kind='rpc' AND response_json IS NOT NULL)) AND julianday(expires_at)<=julianday('now')",
     )?;
     for (_, id) in &page {
         delete.execute([id])?;

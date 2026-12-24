@@ -3,7 +3,7 @@
 use crate::interaction::{
     Asked, End, Interaction, Operation, Part, Request, Said, Say, Teller, invalid,
 };
-use sei_link::follow::Seen;
+use sei_link::{follow::Seen, rpc::Told};
 use sei_types::error::SeiError;
 use serde_json::{Value, json};
 
@@ -27,6 +27,7 @@ impl Interaction for Plain {
             "hangs" => std::thread::sleep(std::time::Duration::from_secs(8)),
             _ => {}
         }
+        let huge = asks.id == "huge";
         let mut warnings = Vec::new();
         let asked = match (asks.r#do, asks.say) {
             (Some(what), None) => Asked::Do(Operation::read(what, &mut warnings)?),
@@ -44,12 +45,13 @@ impl Interaction for Plain {
             asked,
             warnings,
         };
-        Ok((request, Box::new(Tells { mine: None })))
+        Ok((request, Box::new(Tells { mine: None, huge })))
     }
 }
 
 struct Tells {
     mine: Option<(String, bool)>,
+    huge: bool,
 }
 
 fn line(what: &Value) -> String {
@@ -61,13 +63,15 @@ impl Teller for Tells {
         line(&json!({ "start": true }))
     }
 
-    fn notice(&mut self, topic: &str, _: Option<String>, data: Value) -> String {
-        line(&json!({ "topic": topic, "data": data }))
+    fn notice(&mut self, told: Told, _: Option<usize>) -> String {
+        line(&json!({ "topic": told.topic, "data": told.data }))
     }
 
     fn answers(&mut self, input: &str) {
         self.mine = Some((input.to_owned(), false));
     }
+
+    fn all(&mut self, _: Option<String>) {}
 
     fn seen(&mut self, seen: Seen) -> String {
         let (Seen::Event { event, .. }, Some((input, mine))) = (seen, &mut self.mine) else {
@@ -75,11 +79,18 @@ impl Teller for Tells {
         };
         match event["kind"].as_str() {
             Some("message.user") => *mine = event["id"] == **input,
+            Some("message.assistant") if *mine && self.huge => {
+                return line(&json!({ "said": "x".repeat(17 << 20) }));
+            }
             Some("message.assistant") if *mine => {
                 return line(&json!({ "said": event["payload_json"]["text"] }));
             }
             _ => {}
         }
+        String::new()
+    }
+
+    fn reached(&mut self, _: &str) -> String {
         String::new()
     }
 

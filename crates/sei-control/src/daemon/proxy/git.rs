@@ -77,7 +77,10 @@ pub(super) async fn pass(
     let (repo, end, what) =
         found.ok_or_else(|| Denied::scope("only a fetch or a push can be made here"))?;
     let held = allowed(shared, lease, what).await?;
-    let project = shared.store.project(held.project).await;
+    let of = held
+        .project
+        .ok_or_else(|| Denied::scope("no project may do this"))?;
+    let project = shared.store.project(of).await;
     let project = project.map_err(|_| Denied::scope("the project is not there any more"))?;
     let base = credential.url.as_str().trim_end_matches('/');
     let at = format!("{base}{repo}");
@@ -89,7 +92,7 @@ pub(super) async fn pass(
     }
     *current.lock().unwrap() = Some((lease.to_owned(), what.clone()));
     if end == PUSH {
-        return push(shared, credential, held, at, request.into_body()).await;
+        return push(shared, credential, held, of, at, request.into_body()).await;
     }
     let url = format!("{at}{end}").parse();
     let url = url.map_err(|_| Denied::scope("the address is not valid"))?;
@@ -111,6 +114,7 @@ async fn push(
     shared: &Arc<Shared>,
     credential: &Credential,
     held: super::Held,
+    project: sei_types::id::ProjectId,
     at: String,
     mut body: Incoming,
 ) -> Result<Response<through::Body>, Denied> {
@@ -137,7 +141,7 @@ async fn push(
         ));
     }
     let wish = Wish {
-        project_id: held.project,
+        project_id: project,
         agent_id: held.session,
         // The commit is how it is found again at the host.
         operation_id: format!("push:{}:{}", push.new, ulid::Ulid::generate()),
@@ -150,7 +154,7 @@ async fn push(
         "from": push.old, "commit": push.new });
     // First, so that nobody is asked to approve what comes to nothing. It holds for this push
     // only: the next one is asked about again.
-    let (id, project) = (wish.operation_id.clone(), held.project);
+    let id = wish.operation_id.clone();
     let agreed = guards::cleared(shared, project, Act::Push, &id, &what).await;
     let agreed = agreed.map_err(Denied::scope)?;
     let intent = match shared.store.permit(&wish).await.map_err(failed)? {

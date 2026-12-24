@@ -47,6 +47,8 @@ pub enum Class {
     Svc,
     /// The host of the project's own repository.
     Git,
+    /// An agent somewhere else that a Bot stands for.
+    Agent,
 }
 
 /// What stands for one credential.

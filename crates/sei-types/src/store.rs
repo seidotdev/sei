@@ -723,10 +723,11 @@ pub trait ProjectStore {
         grants: Vec<crate::policy::OutboundGrant>,
     ) -> StoreResult<Vec<crate::policy::OutboundGrant>>;
     /// The same list for a request that `session` makes right now. It is refused unless one of
-    /// its turns runs and whoever asked for that turn still may.
+    /// its turns runs and whoever asked for that turn still may. Without a project it is what a Bot
+    /// may do by itself.
     async fn outbound_now(
         &self,
-        id: crate::id::ProjectId,
+        id: Option<crate::id::ProjectId>,
         session: crate::id::AgentId,
     ) -> StoreResult<Vec<crate::policy::OutboundGrant>>;
 }
@@ -1170,8 +1171,8 @@ pub trait SessionStore {
     ) -> StoreResult<Option<bool>>;
     /// Delegated Sessions, most recently active first.
     async fn list_sessions(&self) -> StoreResult<Vec<SessionSummary>>;
-    /// The Bots, each as the one conversation it is.
-    async fn conversations(&self) -> StoreResult<Vec<SessionSummary>>;
+    /// Those with this full ID or exact title; with `bots`, also a Bot by its ID or as `@slug`.
+    async fn find(&self, target: &str, bots: bool) -> StoreResult<Vec<SessionSummary>>;
 
     /// Record facts about work a turn left running, after that turn was settled.
     async fn append_late(
@@ -2556,6 +2557,36 @@ pub trait LimitStore {
     async fn rotate_account(&self, harness: &str) -> StoreResult<Account>;
     /// Somebody says that this account works again.
     async fn reopen_account(&self, harness: &str, account: Account) -> StoreResult<bool>;
+}
+
+/// How a command stands that was sent with an ID.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Begun {
+    /// It was never sent before, and is noted as begun now.
+    New,
+    /// It was done, and this was the answer, unless that could not be kept.
+    Done(Option<Value>),
+    /// It is being done right now.
+    Going,
+    /// It was begun by a daemon that is gone, and nothing says how far it came.
+    Lost,
+}
+
+/// The receipts of commands that have none of their own.
+pub trait CommandStore {
+    /// Note that `by` wants this done, before it is. The same ID with other content is refused.
+    /// `run` stands for this start of the daemon.
+    async fn begin(
+        &self,
+        by: &str,
+        key: &str,
+        method: &str,
+        params: &Value,
+        run: &str,
+    ) -> StoreResult<Begun>;
+    /// It was done, with this answer if it may be kept. `None` if it was refused, so that it can
+    /// be sent again.
+    async fn ended(&self, by: &str, key: &str, told: Option<Option<&Value>>) -> StoreResult<()>;
 }
 
 pub trait FeedStore {

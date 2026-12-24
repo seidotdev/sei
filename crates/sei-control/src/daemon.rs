@@ -788,9 +788,7 @@ pub async fn run(
     let hosts = Arc::<crate::remote::Hosts>::default();
     for (mut loaded, leases) in crate::worker::rejoin(&home, &hosts, window * 5).await {
         let of = loaded.runtime.session.session_id;
-        if let Some(project) = loaded.runtime.project {
-            loaded.runtime.leases = proxy.resume(of, project, leases);
-        }
+        loaded.runtime.leases = proxy.resume(of, loaded.runtime.project, leases);
         match serde_json::from_value::<Kept>(loaded.runtime.context.clone()) {
             Ok(kept) => joined.push((loaded, kept)),
             Err(e) => {
@@ -1322,7 +1320,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
             Some(false) => return,
             None => {}
         }
-        let result = handle(&view, &method, &params, idempotency_key).await;
+        let result = carry_out(&view, &method, &params, idempotency_key).await;
         let stop = method == "daemon.stop" && result.is_ok();
         if reply(&mut stream, id, result).await.is_err() {
             return;
@@ -2055,7 +2053,9 @@ async fn run_turn(
     };
     let mut claimed = false;
     let mut told = prompt.to_owned();
-    if place.project.is_none() {
+    // It is told what the user says, and nothing of Sei's own.
+    let elsewhere = place.choice.provider.starts_with(sei_types::policy::AGENT);
+    if place.project.is_none() && !elsewhere {
         use sei_store::BotStore;
         match (shared.store.remind(session.physical_session_id, prompt)).await {
             Ok(Some(open)) => told = format!("{open}\n\n{prompt}"),
@@ -2103,6 +2103,12 @@ async fn run_turn(
     };
     wanted.retain(|c| c.harness.is_none() || Some(&c.name) == account.as_ref());
     host.account = Some(account.clone());
+    if elsewhere {
+        match shared.proxy.agent(&place.choice.provider) {
+            Some(agent) => wanted.push(agent),
+            None => return not_sent("config.toml has no such agent any more"),
+        }
+    }
     wanted.sort_by(|a, b| a.name.cmp(&b.name));
     let mut cwd = place.cwd.clone();
     let mut program = place.program.to_string_lossy().into_owned();
@@ -2132,21 +2138,28 @@ async fn run_turn(
     let brought = Brought::new(&place.requested, Some(cwd.clone().into()));
     // As it is now, which can be another one than when this was asked for.
     let ready = || harnesses::ready(shared, place.project, provider, hold.clone(), &brought);
-    let chain = match ready().await {
-        Ok(chain) => chain,
-        Err(why) => return not_sent(&why),
+    // It does no work here, so there is nothing to try out.
+    let chain = match elsewhere {
+        true => None,
+        false => match ready().await {
+            Ok(chain) => Some(chain),
+            Err(why) => return not_sent(&why),
+        },
     };
-    program = chain.program.to_string_lossy().into_owned();
-    let print = Some(chain.print);
+    if let Some(chain) = &chain {
+        program = chain.program.to_string_lossy().into_owned();
+    }
+    let print = chain.as_ref().map(|chain| chain.print.clone());
     host.tried = (print.clone().filter(|_| signed_in)).map(|print| crate::worker::Tried {
         harness: provider.clone(),
         print,
     });
-    let launch = provider
-        .starts_with(harnesses::PLUGIN)
-        .then_some(&chain.launch);
+    let launch = (chain.as_ref())
+        .filter(|_| provider.starts_with(harnesses::PLUGIN))
+        .map(|chain| &chain.launch);
     let engine = match launch {
         Some(_) => "acp",
+        None if elsewhere => "ag_ui",
         None => provider.as_str(),
     };
     let mut again = false;
@@ -2174,12 +2187,8 @@ async fn run_turn(
                 Ok(values) => values,
                 Err(reason) => return not_sent(&reason),
             };
-            let (leases, given) = match place.project {
-                Some(project) => {
-                    (shared.proxy).lease(&shared.path, session.session_id, project, &wanted)?
-                }
-                None => Default::default(),
-            };
+            let (leases, given) =
+                (shared.proxy).lease(&shared.path, session.session_id, place.project, &wanted)?;
             let provider = place.choice.provider.clone();
             let mut started = match host.there {
                 Some(there) => {
@@ -2566,6 +2575,61 @@ impl Drop for Departure {
             life.stop_if_unused(*self.0.workspaces.terminals.count.borrow());
         });
     }
+}
+
+/// Do what is asked, and a command with an ID only once: sent again, it gets the first answer. A
+/// daemon that ended in the middle cannot say how far it came, so it says that.
+async fn carry_out(
+    view: &View,
+    method: &str,
+    params: &Value,
+    key: Option<String>,
+) -> Result<Value, SeiError> {
+    use sei_types::store::{Begun, CommandStore};
+    let key = match key {
+        Some(key) if crate::interaction::is_noted(method) => key,
+        key => return handle(view, method, params, key).await,
+    };
+    let by = match view.caller {
+        Caller::Local(_) => "host".to_owned(),
+        Caller::Device(id) => id.to_string(),
+    };
+    let refused = |why: &str| Err(error(ErrorCode::Conflict, why));
+    let store = &view.shared.store;
+    match (store.begin(&by, &key, method, params, &view.generation)).await? {
+        Begun::New => {}
+        Begun::Done(Some(told)) => return Ok(told),
+        Begun::Done(None) => {
+            return refused("this was done already, and its answer was only given once");
+        }
+        Begun::Going => return refused("this is being done right now"),
+        Begun::Lost => {
+            return refused(
+                "Sei ended while it did this, so nobody knows how far it came; look at how it \
+                 stands, and send it with a new ID if it still has to be done",
+            );
+        }
+    }
+    let result = handle(view, method, params, Some(key.clone())).await;
+    let told = match &result {
+        // One lets somebody in, and the other gives back a text that is kept nowhere any more.
+        Ok(_) if matches!(method, "device.pair_create" | "agent.queue_recall") => Some(None),
+        Ok(told) => Some(Some(told)),
+        // Nobody knows what came of these.
+        Err(e)
+            if matches!(
+                e.code,
+                ErrorCode::Internal | ErrorCode::StorageOutcomeUnknown
+            ) =>
+        {
+            return result;
+        }
+        Err(_) => None,
+    };
+    if let Err(e) = store.ended(&by, &key, told).await {
+        eprintln!("sei: what came of a command was not kept: {}", e.message);
+    }
+    result
 }
 
 async fn handle(
@@ -3786,29 +3850,7 @@ async fn resolve(
     store: &StorePool,
     target: &str,
 ) -> Result<sei_types::store::SessionSummary, SeiError> {
-    // shortcut: scans every Session; add an indexed lookup by ID and name once lists grow large.
-    let sessions = store.list_sessions().await?;
-    if let Ok(id) = target.parse::<AgentId>() {
-        return sessions
-            .into_iter()
-            .find(|s| s.session_id == id)
-            .ok_or_else(|| error(ErrorCode::InvalidParams, "no such Session"));
-    }
-    let mut named: Vec<_> = sessions.into_iter().filter(|s| s.title == target).collect();
-    match named.len() {
-        0 => Err(error(
-            ErrorCode::InvalidParams,
-            "no Session has that ID or name",
-        )),
-        1 => Ok(named.remove(0)),
-        _ => Err(SeiError {
-            details: Some(json!({ "candidates": named })),
-            ..error(
-                ErrorCode::InvalidParams,
-                "several Sessions have that name; use a full Session ID",
-            )
-        }),
-    }
+    only(store.find(target, false).await?, target)
 }
 
 /// Like [`resolve`], and a Bot too, by its ID or as `@slug`.
@@ -3816,15 +3858,30 @@ async fn listener(
     store: &StorePool,
     target: &str,
 ) -> Result<sei_types::store::SessionSummary, SeiError> {
-    let id = target.parse::<AgentId>().ok();
-    if let Some(slug) = target.strip_prefix('@').or(id.map(|_| "")) {
-        let mut bots = store.conversations().await?.into_iter();
-        let found = bots.find(|b| Some(b.session_id) == id || b.bot.as_deref() == Some(slug));
-        if let Some(found) = found {
-            return Ok(found);
+    only(store.find(target, true).await?, target)
+}
+
+fn only(
+    mut found: Vec<sei_types::store::SessionSummary>,
+    target: &str,
+) -> Result<sei_types::store::SessionSummary, SeiError> {
+    match found.len() {
+        0 if target.parse::<AgentId>().is_ok() => {
+            Err(error(ErrorCode::InvalidParams, "no such Session"))
         }
+        0 => Err(error(
+            ErrorCode::InvalidParams,
+            "no Session has that ID or name",
+        )),
+        1 => Ok(found.remove(0)),
+        _ => Err(SeiError {
+            details: Some(json!({ "candidates": found })),
+            ..error(
+                ErrorCode::InvalidParams,
+                "several Sessions have that name; use a full Session ID",
+            )
+        }),
     }
-    resolve(store, target).await
 }
 
 const CANNOT_CONTINUE: &str = "the Session is running, or its harness can no longer continue \
@@ -4298,7 +4355,10 @@ mod tests {
     #[test]
     fn every_operation_takes_a_right_of_its_own_kind() {
         for operation in crate::interaction::operations() {
-            assert!(remote_right(operation).is_some(), "{operation}");
+            assert!(
+                remote_right(crate::interaction::asks_for(operation)).is_some(),
+                "{operation}"
+            );
         }
         for (method, right) in [
             ("project.register", Permission::WorkspaceManage),

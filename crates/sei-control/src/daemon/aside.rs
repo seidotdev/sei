@@ -306,8 +306,9 @@ async fn choice(
     }
     if let Some(bot) = bot {
         let none = "choose what this Bot runs on first, with `sei bot set --harness`";
-        let choice = bot.choice.clone();
-        return choice.ok_or_else(|| error(ErrorCode::Conflict, none));
+        let choice = (bot.choice.clone()).ok_or_else(|| error(ErrorCode::Conflict, none))?;
+        bots::contained(&choice.provider)?;
+        return Ok(choice);
     }
     if bots::contained(&target.next.provider).is_ok() {
         return Ok(target.next.clone());

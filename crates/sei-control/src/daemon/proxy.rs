@@ -60,7 +60,8 @@ const LINGER: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 struct Held {
     session: AgentId,
-    project: ProjectId,
+    /// `None` for a Bot's.
+    project: Option<ProjectId>,
     credential: String,
     /// What pays in its place, for a model.
     using: Option<String>,
@@ -103,6 +104,7 @@ fn class(kind: Kind) -> Option<(Class, &'static str)> {
         Kind::Llm => Some((Class::Llm, "llm")),
         Kind::Service => Some((Class::Svc, "svc")),
         Kind::Git => Some((Class::Git, "git")),
+        Kind::AgUi => Some((Class::Agent, "agent")),
         // No Worker gets these.
         Kind::Telegram
         | Kind::Slack
@@ -142,7 +144,9 @@ impl Proxy {
                 return Err(shape(grant));
             };
             let kept = (self.credentials.iter())
-                .find(|c| c.name == name && class(c.kind).is_some_and(|(_, k)| k == kind));
+                .find(|c| c.name == name && class(c.kind).is_some_and(|(_, k)| k == kind))
+                // No project has one: a Bot is made for it.
+                .filter(|c| c.kind != Kind::AgUi);
             if kept.is_none() {
                 return Err(error(
                     ErrorCode::InvalidParams,
@@ -224,6 +228,12 @@ impl Proxy {
         all
     }
 
+    /// The agent somewhere else that a Bot stands for.
+    pub fn agent(&self, harness: &str) -> Option<&Credential> {
+        let name = harness.strip_prefix(sei_types::policy::AGENT)?;
+        (self.credentials.iter()).find(|c| c.kind == Kind::AgUi && c.name == name)
+    }
+
     /// The credentials for models, for whoever chooses between them.
     pub fn lanes(&self) -> Vec<Lane> {
         let models = self.credentials.iter().filter(|c| c.kind == Kind::Llm);
@@ -282,7 +292,7 @@ impl Proxy {
         &self,
         home: &Path,
         session: AgentId,
-        project: ProjectId,
+        project: Option<ProjectId>,
         wanted: &[&Credential],
     ) -> Result<(Leases, Option<super::Variable>), SeiError> {
         if wanted.is_empty() {
@@ -321,7 +331,7 @@ impl Proxy {
     pub fn resume(
         &self,
         session: AgentId,
-        project: ProjectId,
+        project: Option<ProjectId>,
         hashes: BTreeMap<String, String>,
     ) -> Leases {
         let mut registry = self.registry.lock().unwrap();
@@ -624,7 +634,10 @@ impl Proxy {
         let answer = sent.map_err(|refused| match refused {
             Refused::Address(why) => Denied(StatusCode::FORBIDDEN, "SSRF_BLOCKED", why.into()),
             Refused::Elsewhere => Denied(StatusCode::FORBIDDEN, "SSRF_BLOCKED", ELSEWHERE.into()),
-            Refused::Unreached(why) => unavailable(format!("{name} was not reached: {why}")),
+            Refused::Unreached(why) => {
+                let why = format!("{name} was not reached: {why}");
+                Denied(StatusCode::BAD_GATEWAY, "UNREACHED", why)
+            }
             Refused::Lost(why) => unavailable(format!("{name} gave no usable answer: {why}")),
         })?;
         if answer.status() == StatusCode::UNAUTHORIZED {
@@ -953,6 +966,7 @@ async fn pass(
         )
     })?;
     let body = body.to_bytes();
+    let mut rest = rest;
     let what = match credential.kind {
         Kind::Llm => {
             #[derive(serde::Deserialize)]
@@ -967,6 +981,15 @@ async fn pass(
             let asked: Asked = serde_json::from_slice(&body)
                 .map_err(|_| Denied::scope("the request names no model"))?;
             format!("llm:{name}:{}", asked.model)
+        }
+        Kind::AgUi => {
+            if head.method != Method::POST || rest != "/" {
+                return Err(Denied::scope("an agent can only be talked to here"));
+            }
+            if !credential.url.path().ends_with('/') {
+                rest.clear();
+            }
+            OutboundGrant::agent(name).as_str().to_owned()
         }
         _ => {
             if head.method != Method::GET || !body.is_empty() || !plain_path(&rest) {

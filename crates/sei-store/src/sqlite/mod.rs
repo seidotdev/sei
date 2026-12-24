@@ -8,6 +8,7 @@ mod budget;
 mod census;
 mod channels;
 mod cold;
+mod commands;
 mod corpus;
 mod deliveries;
 mod devices;

@@ -8,7 +8,7 @@ use super::{
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{AgentId, PhysicalSessionId, ProjectId, WorkItemId},
-    policy::DiaryReadGrant,
+    policy::{AGENT, DiaryReadGrant},
     sanitize::canonical_content_sha256,
     store::{
         BotChange, BotDraft, BotStore, BotView, Choice, DispatchGrant, Finding, Proposal, Proposed,
@@ -198,6 +198,23 @@ fn reads(db: &Connection, bot: &str) -> Result<Vec<WorkItemId>> {
         .collect()
 }
 
+/// The agent somewhere else that this Bot stands for, by its name in the configuration.
+pub(super) fn stands_for(db: &Connection, bot: &str) -> Result<Option<String>> {
+    let choice: Option<Option<String>> = db
+        .query_row(
+            "SELECT json_extract(model_config_json,'$.provider') FROM agents WHERE id=? AND kind='bot'",
+            [bot],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let choice = choice.flatten();
+    Ok(choice.and_then(|provider| Some(provider.strip_prefix(AGENT)?.to_owned())))
+}
+
+const ONLY_TALKS: StoreError = StoreError::CannotRun(
+    "an agent that runs somewhere else is only talked to, so its Bot works in no project",
+);
+
 fn slug_ok(slug: &str) -> bool {
     (1..=40).contains(&slug.len())
         && !slug.starts_with('-')
@@ -237,6 +254,10 @@ fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &BotDraft) -> Result<
         return Err(StoreError::CannotRun(
             "a Bot has this name already; a Bot is the same one everywhere, so add projects to it with `sei bot set --bind`",
         ));
+    }
+    let elsewhere = |choice: &Choice| choice.provider.starts_with(AGENT);
+    if !new.projects.is_empty() && new.choice.as_ref().is_some_and(elsewhere) {
+        return Err(ONLY_TALKS);
     }
     let id: AgentId = new_id("agt_");
     let id = id.to_string();
@@ -327,6 +348,13 @@ fn change(
             if choice.provider.trim().is_empty() {
                 return Err(StoreError::InvalidEvent);
             }
+            // What was said so far would go to somebody it was not meant for.
+            let agent = |choice: &Choice| choice.provider.strip_prefix(AGENT).map(str::to_owned);
+            if agent(choice) != before.choice.as_ref().and_then(agent) {
+                return Err(StoreError::CannotRun(
+                    "a Bot for an agent that runs somewhere else is made for that one; create another Bot",
+                ));
+            }
             tx.execute(
                 &format!("UPDATE agents SET model_config_json=?,updated_at={NOW} WHERE id=?"),
                 (serde_json::to_string(choice)?, &id),
@@ -343,6 +371,9 @@ fn change(
                     "DELETE FROM bot_projects WHERE bot_id=? AND project_id=?",
                     (&id, project.to_string()),
                 )?;
+            }
+            if !to.is_empty() && stands_for(tx, &id)?.is_some() {
+                return Err(ONLY_TALKS);
             }
             for project in to {
                 bind(tx, &id, *project)?;

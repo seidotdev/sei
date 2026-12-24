@@ -4,6 +4,7 @@ use crate::cancel;
 use sei_store::{BotStore, TaskStore};
 use sei_types::{
     id::WorkItemId,
+    policy::AGENT,
     schema::BotRole,
     store::{BotChange, BotDraft, BotView, DelegatedSession, Proposed},
 };
@@ -24,7 +25,10 @@ fn chosen(params: &Value) -> Result<Option<Choice>, SeiError> {
     let model = model(params)?;
     match params["harness"].as_str() {
         Some(harness) => {
-            let provider = contained(harness)?.to_owned();
+            let provider = runs_on(harness)?.to_owned();
+            if model.is_some() && provider.starts_with(AGENT) {
+                return Err(invalid("the agent chooses its model itself"));
+            }
             Ok(Some(Choice { provider, model }))
         }
         None if model.is_some() => Err(invalid("a model needs the harness it is for")),
@@ -39,6 +43,14 @@ pub(super) fn contained(harness: &str) -> Result<&str, SeiError> {
         _ => Err(invalid(
             "a Bot runs on codex or claude, which can work without tools of their own",
         )),
+    }
+}
+
+/// The same, or an agent somewhere else, which is only talked to.
+fn runs_on(harness: &str) -> Result<&str, SeiError> {
+    match harness.strip_prefix(AGENT) {
+        Some(name) if !name.is_empty() => Ok(harness),
+        _ => contained(harness),
     }
 }
 
@@ -214,10 +226,30 @@ pub(super) async fn ready(
             ));
         }
     };
-    contained(&choice.provider)?;
-    let (instructions, told) = memory::instructions(shared, &bot, preamble(&bot)).await?;
+    let elsewhere = runs_on(&choice.provider)?.starts_with(AGENT);
+    let (instructions, told) = match elsewhere {
+        true => (None, None),
+        false => {
+            let (role, told) = memory::instructions(shared, &bot, preamble(&bot)).await?;
+            (Some(role), Some(told))
+        }
+    };
     let (requested, redactor) = approved_env(shared, None, params).await?;
-    let (program, _) = prepare(shared, None, &choice.provider, false, params).await?;
+    let program = match (elsewhere, shared.proxy.agent(&choice.provider)) {
+        // The Worker talks to it by itself.
+        (true, Some(_)) => std::env::current_exe().map_err(internal)?,
+        (true, None) => {
+            let name = &choice.provider[AGENT.len()..];
+            return Err(invalid(&format!(
+                "config.toml has no credential {name:?} with kind = \"ag-ui\""
+            )));
+        }
+        _ => {
+            prepare(shared, None, &choice.provider, false, params)
+                .await?
+                .0
+        }
+    };
     let cwd = shared
         .path
         .join("bots")
@@ -236,8 +268,8 @@ pub(super) async fn ready(
             requested,
             choice,
             program,
-            instructions: Some(instructions),
-            told: Some(told),
+            instructions,
+            told,
             allow: Vec::new(),
         },
         redactor,

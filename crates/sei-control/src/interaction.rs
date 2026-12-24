@@ -1,7 +1,7 @@
 //! The seam between the daemon and the protocols that clients speak. A protocol reads what a client
 //! asks for and writes what it is told. Connections, rights, receipts and the work itself are the
 //! daemon's, so another protocol changes none of them.
-use sei_link::follow::Seen;
+use sei_link::{follow::Seen, rpc::Told};
 use sei_types::error::{ErrorCode, SeiError};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -61,11 +61,16 @@ pub(crate) enum End<'a> {
 /// Writes the answer to one request, as `text/event-stream`. Nothing comes after `end`.
 pub(crate) trait Teller: Send + Sync {
     fn start(&mut self, warnings: Vec<String>) -> String;
-    /// Something that is only told: what is observed.
-    fn notice(&mut self, topic: &str, cursor: Option<String>, data: Value) -> String;
+    /// Something that is only told: what is observed, and of which of the resources asked for.
+    fn notice(&mut self, told: Told, resource: Option<usize>) -> String;
     /// From now on, what comes of this input is told, and of no other.
     fn answers(&mut self, input: &str);
+    /// All that is said in the Session is told, whoever asked. `input` is what it was at work on
+    /// where this goes on; without one it comes from its start.
+    fn all(&mut self, input: Option<String>);
     fn seen(&mut self, seen: Seen) -> String;
+    /// All up to here was told. One that sees everything can go on from here another time.
+    fn reached(&mut self, cursor: &str) -> String;
     /// The history changed, and comes from its start again.
     fn again(&mut self);
     fn end(&mut self, end: End) -> String;
@@ -225,7 +230,69 @@ const QUERIES: &[&str] = &[
     "workspace.sandbox",
 ];
 
-const OBSERVATIONS: &[&str] = &["agent.ask", "feed.watch", "session.attach"];
+const OBSERVATIONS: &[&str] = &[
+    "agent.ask",
+    "feed.watch",
+    "session.attach",
+    "session.follow",
+    "watch",
+];
+
+/// The request of the daemon that an operation of this seam alone comes down to.
+pub(crate) fn asks_for(operation: &str) -> &str {
+    match operation {
+        "session.follow" => "session.attach",
+        "watch" => "feed.watch",
+        _ => operation,
+    }
+}
+
+/// Whether a command, sent again with its ID, needs somebody to note that it was carried out.
+/// The others note it with what they change, or it makes no difference.
+pub(crate) fn is_noted(command: &str) -> bool {
+    COMMANDS.contains(&command) && !NOTED.contains(&command)
+}
+
+const NOTED: &[&str] = &[
+    "agent.fork",
+    "agent.import_native",
+    "agent.rewind",
+    "agent.send",
+    "agent.switch_provider",
+    "bot.change",
+    "bot.change_memory",
+    "bot.create",
+    "channel.reply",
+    "daemon.start",
+    "daemon.stop",
+    "estop.release",
+    "estop.trigger",
+    "feed.respond",
+    "gate.resolve",
+    "project.register",
+    "race.pick",
+    "race.start",
+    "race.unpick",
+    "run.retry",
+    "session.exec",
+    "session.resume",
+    "work_item.allow",
+    "work_item.approve",
+    "work_item.cancel",
+    "work_item.complete",
+    "work_item.copy",
+    "work_item.create",
+    "work_item.deliver",
+    "work_item.edit",
+    "work_item.end",
+    "work_item.lead",
+    "work_item.look",
+    "work_item.run_again",
+    "work_item.schedule",
+    "work_item.submit",
+    "work_item.update",
+    "workspace.create",
+];
 
 const COMMANDS: &[&str] = &[
     "account.reopen",
@@ -427,6 +494,8 @@ mod tests {
         for all in [QUERIES, OBSERVATIONS, COMMANDS] {
             assert!(all.is_sorted(), "{all:?}");
             for name in all {
+                // Those of this seam alone come down to one of the daemon's.
+                let name = asks_for(name);
                 assert!(source.contains(&format!("\"{name}\"")), "{name}");
             }
         }

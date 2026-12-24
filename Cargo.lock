@@ -3601,11 +3601,15 @@ dependencies = [
 name = "sei-worker"
 version = "0.1.0"
 dependencies = [
+ "ag-ui",
  "agent-client-protocol",
  "async-trait",
  "data-encoding",
  "futures-util",
  "git-cow",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "jiff 1.1.1",
  "nix 0.31.4",
  "portable-pty",

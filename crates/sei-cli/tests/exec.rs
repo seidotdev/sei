@@ -4641,6 +4641,9 @@ fn mid_stream_failure_reconciles_effects_before_any_continuation() {
 #[path = "exec/acp.rs"]
 mod acp;
 
+#[path = "exec/elsewhere.rs"]
+mod elsewhere;
+
 #[path = "exec/agui.rs"]
 mod agui;
 

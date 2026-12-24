@@ -1,6 +1,7 @@
 //! Vendor harnesses. Each has a driver that translates its protocol; what a turn is, when it
 //! ends, and what becomes of its process is decided here, once for all of them.
 mod acp;
+mod agui;
 mod capture;
 mod claude;
 mod codex;
@@ -259,6 +260,8 @@ pub enum Engine {
     OpenCode,
     /// The same for one that a plugin made known. [`TurnSpec::launch`] says how it starts.
     Acp,
+    /// An agent somewhere else, over AG-UI. Nothing starts here.
+    AgUi,
 }
 
 /// How to start a harness that a plugin made known. What stands in braces in it is filled in.
@@ -418,6 +421,7 @@ enum Session {
     Claude(claude::Session),
     Pi(pi::Session),
     Acp(acp::Session),
+    AgUi(agui::Session),
 }
 
 enum Frame {
@@ -425,6 +429,7 @@ enum Frame {
     Claude(serde_json::Value),
     Pi(serde_json::Value),
     Acp(Box<acp::Event>),
+    AgUi(agui::Frame),
 }
 
 impl Session {
@@ -434,6 +439,7 @@ impl Session {
             Self::Claude(s) => s.thread_id(),
             Self::Pi(s) => s.thread_id(),
             Self::Acp(s) => s.thread_id(),
+            Self::AgUi(s) => s.thread_id(),
         }
     }
 
@@ -444,6 +450,7 @@ impl Session {
             Self::Claude(s) => s.send(prompt, images).await,
             Self::Pi(s) => s.send(prompt, images).await,
             Self::Acp(s) => s.send(prompt, images).await,
+            Self::AgUi(s) => s.send(prompt, images).await,
         }
     }
 
@@ -464,6 +471,7 @@ impl Session {
             Self::Claude(s) => s.next().await.map(Frame::Claude),
             Self::Pi(s) => s.next().await.map(Frame::Pi),
             Self::Acp(s) => s.next().await.map(|event| Frame::Acp(Box::new(event))),
+            Self::AgUi(s) => s.next().await.map(Frame::AgUi),
         }
     }
 
@@ -479,6 +487,7 @@ impl Session {
             (Self::Claude(s), Frame::Claude(frame)) => s.observe(&frame, capture, outcome),
             (Self::Pi(s), Frame::Pi(frame)) => s.observe(&frame, capture, outcome),
             (Self::Acp(s), Frame::Acp(event)) => s.observe(*event, capture, outcome),
+            (Self::AgUi(s), Frame::AgUi(frame)) => s.observe(frame, capture, outcome),
             _ => None,
         }
     }
@@ -490,6 +499,7 @@ impl Session {
             Self::Claude(s) => s.interrupt(),
             Self::Pi(s) => s.interrupt(),
             Self::Acp(s) => s.interrupt(),
+            Self::AgUi(s) => s.interrupt(),
         }
     }
 
@@ -518,7 +528,8 @@ impl Session {
 
 /// One loaded vendor process with its thread. It serves turn after turn until stopped.
 pub struct Runtime {
-    guard: Guard,
+    /// `None` for one that has no process here.
+    guard: Option<Guard>,
     session: Session,
     capture: Capture,
     approvals: Arc<Approvals>,
@@ -529,6 +540,18 @@ impl Runtime {
     /// Start the vendor and open its thread. Nothing of the process is left when this fails.
     async fn start(spec: &TurnSpec) -> Result<Self, (NotSent, io::Error)> {
         let approvals = Arc::new(Approvals::new(spec.policy.clone(), spec.cwd.clone()));
+        if spec.engine == Engine::AgUi {
+            let thread = spec.resume_thread_id.clone();
+            let thread = thread.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let (session, opened) = agui::Session::open(spec, thread)?;
+            return Ok(Self {
+                guard: None,
+                session: Session::AgUi(session),
+                capture: Capture::new("the agent"),
+                approvals,
+                opened,
+            });
+        }
         if spec.delegates && !matches!(spec.engine, Engine::Codex | Engine::Claude) {
             let why = "a Bot runs on codex or claude, whose own tools can be turned off";
             return Err(unavailable(io::Error::other(why)));
@@ -551,6 +574,7 @@ impl Runtime {
                 setup.arguments(&thread, spec)
             }
             Engine::OpenCode | Engine::Acp => acp::arguments(spec).map_err(unavailable)?,
+            Engine::AgUi => unreachable!("it has no process"),
         };
         env.extend(spec.env.iter().cloned());
         let services = (spec.proxy.iter()).flat_map(|p| p.services().chain(p.git()));
@@ -585,10 +609,11 @@ impl Runtime {
                     };
                     (Session::Acp(s), vendor, opened)
                 }),
+            Engine::AgUi => unreachable!("it has no process"),
         };
         match opened {
             Ok((session, vendor, mut opened)) => Ok(Self {
-                guard,
+                guard: Some(guard),
                 session,
                 capture: Capture::new(vendor),
                 approvals,
@@ -637,7 +662,9 @@ impl Runtime {
         let lost = self.capture.late();
         // Closing stdin asks the vendor to leave.
         drop(self.session);
-        stop(self.guard).await;
+        if let Some(guard) = self.guard {
+            stop(guard).await;
+        }
         lost
     }
 
@@ -1052,10 +1079,13 @@ fn leave(spec: &mut TurnSpec) -> Option<String> {
 /// the new one lacks is handed over like what the old one missed.
 async fn open(spec: &mut TurnSpec) -> Result<Runtime, (NotSent, io::Error)> {
     let started = Runtime::start(spec).await;
-    if spec.returning_to.is_none() {
+    // What was said is in Sei's history, so a conversation with an agent can always begin anew.
+    let elsewhere = spec.engine == Engine::AgUi;
+    if spec.returning_to.is_none() && !elsewhere {
         return started;
     }
     match started {
+        Ok(loaded) if elsewhere => return Ok(loaded),
         Ok(loaded) if loaded.opened.account_ref == spec.returning_to => return Ok(loaded),
         Ok(other) => drop(other.stop().await),
         Err((NotSent::ThreadGone | NotSent::HistoryChanged, _)) => {}

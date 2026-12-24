@@ -146,6 +146,28 @@ fn readable_segments(db: &rusqlite::Connection, agent: AgentId) -> Result<Vec<Fr
 
 impl StorePool {
     /// The event at one position of a history, unless it is archived.
+    /// Changes with all that a client could be shown of this Session: a new event, a rewind, a
+    /// purge. `None` once it is gone.
+    pub async fn place(&self, agent: AgentId) -> Result<Option<String>> {
+        let pool = self.clone();
+        blocking::unblock(move || {
+            let head = pool.read(|db| {
+                let head = format!(
+                    "SELECT head_segment_id||'.'||path_version||'.'||{} FROM agents a
+                     WHERE id=? AND deleted_at IS NULL",
+                    super::seal::end_of("a.head_segment_id")
+                );
+                let mut head = db.prepare_cached(&head)?;
+                Ok(head
+                    .query_row([agent.to_string()], |r| r.get::<_, String>(0))
+                    .optional()?)
+            })?;
+            let version = pool.history_version()?;
+            Ok(head.map(|head| format!("{version}.{head}")))
+        })
+        .await
+    }
+
     pub async fn event_at(
         &self,
         agent: AgentId,

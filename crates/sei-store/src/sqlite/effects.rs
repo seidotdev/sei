@@ -108,7 +108,7 @@ pub(super) fn digest(action: &str, destination: &str, payload: &Value) -> Result
 
 fn permit(tx: &Transaction<'_>, wish: &Wish) -> Result<Permit> {
     let agent = wish.agent_id.to_string();
-    let grants = project::outbound_now(tx, &wish.project_id.to_string(), wish.agent_id)?;
+    let grants = project::outbound_now(tx, Some(&wish.project_id.to_string()), wish.agent_id)?;
     let digest = digest(&wish.action, &wish.destination, &wish.payload)?;
     let open: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM effect_receipts WHERE request_sha256=? AND state IN ('pending','sending','unknown'))",

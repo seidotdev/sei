@@ -162,7 +162,7 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
     let (dir, _repo, project) = space();
     let home = dir.path();
     remote::configure(home, None);
-    let _up = resident(home, &home.join("turns.log"));
+    let _up = agui::tested(home);
     let other = home.join("other");
     git_repo(&other);
     let private = add(home, &other);
@@ -311,6 +311,10 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
         );
         let board = does(&full, "query", "work_item.board", json!({})).await;
         assert!(board.is_ok(), "{board:?}");
+        let withdraw = ["daemon", "protocols", "withdraw"];
+        for version in ["ag-ui@2.0", "ag-ui@1.1"] {
+            remote::run(home, &[&withdraw[..], &[version]].concat());
+        }
         let mut watched = watch(&second).await;
         // Nothing else speaks what they speak, so it is not simply stopped.
         let (code, _, said) = remote::run(home, &["daemon", "protocols", "stop", "ag-ui@1.0"]);
@@ -334,5 +338,12 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
         }
         let list = remote::devices(home);
         assert!(list[3]["revoked_at"].is_string() && list[1]["revoked_at"].is_null());
+        // To take it out needs no other way in, and says whom that leaves without one.
+        let (code, said, _) = remote::run(home, &[&withdraw[..], &["ag-ui@1.0"]].concat());
+        let left = list[1]["label"].as_str().unwrap();
+        assert!(
+            code == 0 && said.contains("no way left") && said.contains(left),
+            "{said}"
+        );
     });
 }

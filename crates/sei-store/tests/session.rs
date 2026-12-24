@@ -812,6 +812,60 @@ mod queue {
     }
 
     #[test]
+    fn a_command_sent_again_gets_its_first_answer_and_what_is_purged_is_not_in_it() {
+        use sei_store::CommandStore;
+        use sei_types::store::Begun;
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, first) = open(&dir.path().join("space"));
+        end(&pool, &first, Outcome::Succeeded, Some("u1"));
+        let begin = |by: &str, key: &str, n: i64, run: &str| {
+            block_on(pool.begin(by, key, "session.stop", &json!({ "n": n }), run))
+        };
+        let ended = |key: &str, told| block_on(pool.ended("host", key, told)).unwrap();
+        assert_eq!(begin("host", "a", 1, "up1").unwrap(), Begun::New);
+        assert_eq!(begin("host", "a", 1, "up1").unwrap(), Begun::Going);
+        // The daemon that began it is gone.
+        assert_eq!(begin("host", "a", 1, "up2").unwrap(), Begun::Lost);
+        let answer = json!({ "of": first.session_id, "title": "a private matter" });
+        ended("a", Some(Some(&answer)));
+        // What was told once stays, whatever comes late.
+        ended("a", None);
+        assert_eq!(
+            begin("host", "a", 1, "up2").unwrap(),
+            Begun::Done(Some(answer.clone()))
+        );
+        for (n, method) in [(2, "session.stop"), (1, "session.move")] {
+            let other = block_on(pool.begin("host", "a", method, &json!({ "n": n }), "up2"));
+            assert_eq!(other.unwrap_err().code, ErrorCode::ConflictIdempotency);
+        }
+        // Also for a command that keeps its receipt with what it does, and the other way round.
+        let taken = block_on(pool.enqueue(&input(&first, "a", "look", me()))).unwrap_err();
+        assert_eq!(taken.code, ErrorCode::ConflictIdempotency);
+        // It belongs to who sent it, and one that was refused can be sent again.
+        assert_eq!(begin("another", "a", 1, "up2").unwrap(), Begun::New);
+        assert_eq!(begin("host", "b", 1, "up2").unwrap(), Begun::New);
+        ended("b", None);
+        assert_eq!(begin("host", "b", 1, "up2").unwrap(), Begun::New);
+        ended("b", Some(Some(&json!({ "of": "something else" }))));
+
+        let event = first.prompt_event_id.unwrap();
+        erase(&pool, &dir, first.session_id, event);
+        assert_eq!(begin("host", "a", 1, "up2").unwrap(), Begun::Done(None));
+        assert!(matches!(
+            begin("host", "b", 1, "up2").unwrap(),
+            Begun::Done(Some(_))
+        ));
+        let left: i64 = db(&dir)
+            .query_row(
+                "SELECT count(*) FROM rpc_idempotency_receipts WHERE instr(response_json,'private matter')>0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
     fn a_file_goes_with_what_its_owner_sends_and_no_more_once_it_was_purged() {
         use sei_store::{AttachmentStore, BlobStore, BranchStore};
         use sei_types::store::{Attach, CutPoint};
@@ -1119,7 +1173,7 @@ mod queue {
                 .unwrap();
             id.parse().unwrap()
         };
-        let now = || block_on(pool.outbound_now(project, first.session_id));
+        let now = || block_on(pool.outbound_now(Some(project), first.session_id));
         let grant: sei_types::policy::OutboundGrant =
             serde_json::from_value(json!("llm:work:m1")).unwrap();
         assert!(now().unwrap().is_empty());
