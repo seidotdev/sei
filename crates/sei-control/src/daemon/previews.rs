@@ -12,8 +12,6 @@ pub(super) const LIST: &str = "workspace.previews";
 const TUNNEL: &str = "sei-preview";
 /// A browser opens several for one page.
 static OPEN: Semaphore = Semaphore::const_new(64);
-/// How often it is asked again whether that is still allowed.
-const TRUST: Duration = Duration::from_secs(2);
 
 /// `GET /previews/{workspace}/{port}` with `Upgrade: sei-preview`.
 pub(super) async fn serve(
@@ -57,23 +55,14 @@ async fn open(
         })?,
     };
     let becomes = hyper::upgrade::on(&mut request);
-    let shared = shared.clone();
+    let mut closing = shared.closing.subscribe();
+    // A device whose rights change loses all its connections, and so this one.
     tokio::spawn(async move {
         let _place = place;
         let Ok(client) = becomes.await else { return };
         let mut client = TokioIo::new(client);
-        let mut closing = shared.closing.subscribe();
-        let still = async {
-            loop {
-                tokio::time::sleep(TRUST).await;
-                if allowed(&shared, caller, &workspace, port).await.is_err() {
-                    return;
-                }
-            }
-        };
         tokio::select! {
             _ = copy_bidirectional(&mut client, &mut service) => {}
-            () = still => {}
             _ = closing.wait_for(|closing| *closing) => {}
         }
     });

@@ -534,6 +534,8 @@ fn a_device_opens_the_page_of_an_approved_service_and_of_nothing_else() {
     let services = json!({ "services": [
         { "name": "web", "cmd": serves(port), "previewUrl": format!("http://localhost:{port}/") },
         { "name": "quiet", "cmd": serves(hidden) },
+        // It is over at once, and somebody else has the port that it names.
+        { "name": "over", "cmd": "true", "previewUrl": format!("http://localhost:{hidden}/") },
     ] });
     fs::write(repo.join("sei.json"), services.to_string()).unwrap();
     fs::write(repo.join("page"), "x".repeat(300_000)).unwrap();
@@ -615,7 +617,9 @@ fn a_device_opens_the_page_of_an_approved_service_and_of_nothing_else() {
         tokio::time::sleep(Duration::from_millis(500)).await;
         for id in remote::devices(home) {
             let id = id["id"].as_str().unwrap();
-            assert_eq!(remote::run(home, &["device", "revoke", id]).0, 0);
+            // The device stays connected: a revoked one would lose everything anyway.
+            let less = ["device", "access", id, "--allow", "workspace.read"];
+            assert_eq!(remote::run(home, &less).0, 0);
         }
         let over = tokio::time::timeout(Duration::from_secs(10), open.read_u8()).await;
         assert!(over.expect("it was cut").is_err());

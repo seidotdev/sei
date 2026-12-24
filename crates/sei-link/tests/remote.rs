@@ -57,7 +57,7 @@ async fn a_relay_is_reached_over_tls_by_this_library_alone_if_its_name_is_vouche
         let said = remote::open(&url).await.map(drop);
         println!(
             "said: {}",
-            said.map_or_else(|e| e.to_string(), |()| "in".into())
+            said.map_or_else(|e| e.to_string(), |()| "connected".into())
         );
         return;
     }
@@ -84,7 +84,7 @@ async fn a_relay_is_reached_over_tls_by_this_library_alone_if_its_name_is_vouche
     let vouched = dir.path().join("ca.pem");
     std::fs::write(&vouched, made.cert.pem()).unwrap();
     for (file, expected) in [
-        (Some(&vouched), "said: in"),
+        (Some(&vouched), "said: connected"),
         (None, "certificate"),
         // As on a phone: no file says what it trusts. That is no reason to give up.
         (Some(&dir.path().join("none")), "certificate"),

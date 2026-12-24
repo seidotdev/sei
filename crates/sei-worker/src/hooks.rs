@@ -221,11 +221,17 @@ impl Running {
         Ok(())
     }
 
-    /// What was started in a workspace and not stopped since.
+    /// What was started in a workspace and still runs. Another program may have the port of a
+    /// service that ended by itself.
     pub async fn names(&self, workspace: &str) -> Vec<String> {
         let groups = self.groups.lock().await;
-        let there = groups.get(workspace).into_iter().flatten();
-        there.map(|tracked| tracked.name.clone()).collect()
+        let mut names = Vec::new();
+        for tracked in groups.get(workspace).into_iter().flatten() {
+            if tracked.guard.is_needed().await {
+                names.push(tracked.name.clone());
+            }
+        }
+        names
     }
 
     /// Stop a workspace's processes: only those marked stop-on-settle, or all of them.

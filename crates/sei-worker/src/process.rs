@@ -328,6 +328,11 @@ impl Guard {
         self.group.as_raw() as u32
     }
 
+    /// Whether the group still has a member that runs.
+    pub async fn is_needed(&self) -> bool {
+        self.others().await.is_ok_and(|n| n > 0)
+    }
+
     /// Wait up to `leave` for the members to go by themselves, ask those left to stop, and
     /// kill whatever remains after `grace`.
     pub async fn stop(mut self, leave: Duration, grace: Duration) {

@@ -2212,7 +2212,7 @@ fn a_command_left_running_keeps_its_process_until_it_ends_or_is_stopped() {
     let (dir, _repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.path().join("turns.log");
-    let _daemon = quick_idle(dir.path(), &log);
+    let daemon = quick_idle(dir.path(), &log);
     let settled = |nth: i64| {
         let (_, _, events) = session_stream(dir.path(), nth);
         events
@@ -2228,6 +2228,14 @@ fn a_command_left_running_keeps_its_process_until_it_ends_or_is_stopped() {
     let codex = codexes(&log)[0];
     // Several idle periods pass and no client is connected.
     std::thread::sleep(std::time::Duration::from_secs(4));
+    assert!(alive(codex));
+    assert_eq!(settled(0), ["progress"]);
+    // The next daemon takes it over, and does not say that it is lost.
+    kill_daemon(daemon_of(codex).as_raw().into());
+    wait_for("the lock to free", || daemon_gone(dir.path()));
+    drop(daemon);
+    let _daemon = quick_idle(dir.path(), &log);
+    std::thread::sleep(std::time::Duration::from_secs(2));
     assert!(alive(codex));
     assert_eq!(settled(0), ["progress"]);
     // Its result is recorded although no turn is running; then the process may go.
