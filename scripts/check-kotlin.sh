@@ -9,13 +9,13 @@ app=$(mktemp -d)
 trap 'rm -rf "$app"' EXIT
 bash scripts/pack-native.sh "$app"
 tar -C "$app" -xzf "$app"/sei-client-*.tar.gz
-kotlinc -nowarn -cp "$jars/jna.jar:$jars/coroutines.jar" -d "$app/app.jar" \
+kotlinc -nowarn -include-runtime -cp "$jars/jna.jar:$jars/coroutines.jar" -d "$app/app.jar" \
     "$app/kotlin/uniffi/sei_client/sei_client.kt" crates/sei-cli/tests/exec/sdk.kt
 library=$(dirname "$app"/lib/*/libsei_client.a)
 cat > "$app/app" <<EOF
 #!/bin/sh
 exec java -Djna.library.path="$library" \
-    -cp "$app/app.jar:$(dirname "$(dirname "$(command -v kotlinc)")")/lib/kotlin-stdlib.jar:$jars/jna.jar:$jars/coroutines.jar" SdkKt "\$@"
+    -cp "$app/app.jar:$jars/jna.jar:$jars/coroutines.jar" SdkKt "\$@"
 EOF
 chmod +x "$app/app"
 SEI_KOTLIN_APP=$app/app cargo test --locked -p sei-cli --test exec sdk::an_application_in_kotlin -- --nocapture
