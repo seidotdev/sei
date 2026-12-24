@@ -30,6 +30,9 @@ pub use sei_client_core::rpc::PROTOCOL_VERSION;
 // migration. The bound leaves room for slow disks and large upgrades.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(25);
+/// How long a daemon may take to greet before it is asked over another connection. macOS can
+/// leave one open that nobody holds, when the daemon is killed as the client connects.
+const GREETING: Duration = Duration::from_secs(1);
 /// How long a client that leaves waits for the daemon to notice.
 const DEPARTURE: Duration = Duration::from_secs(1);
 
@@ -410,7 +413,7 @@ enum Probe {
     Leaving,
 }
 
-async fn probe(home: &Path, keep_alive: bool) -> Result<Probe, LinkError> {
+async fn probe(home: &Path, keep_alive: bool, patience: Duration) -> Result<Probe, LinkError> {
     let stream = match UnixStream::connect(home.join(uds::SOCKET)).await {
         Ok(stream) => stream,
         Err(e)
@@ -426,8 +429,11 @@ async fn probe(home: &Path, keep_alive: bool) -> Result<Probe, LinkError> {
         Err(e) => return Err(LinkError::Unreachable(e.to_string())),
     };
     let mut connection = Connection::over(stream);
-    let greeted = connection.hello(keep_alive);
-    match greeted.await {
+    let greeted = tokio::time::timeout(patience, connection.hello(keep_alive)).await;
+    let Ok(greeted) = greeted else {
+        return Ok(Probe::Leaving);
+    };
+    match greeted {
         Ok(ready) => connection.ready = ready,
         Err(LinkError::Refused(e)) if e.code == ErrorCode::DaemonShuttingDown => {
             return Ok(Probe::Leaving);
@@ -549,8 +555,12 @@ async fn connect_holding(
     };
     let deadline = Instant::now() + START_TIMEOUT;
     let (mut lock, mut child) = started.unzip();
+    let mut patience = GREETING;
     loop {
-        match probe(&home, keep_alive).await? {
+        let probed = probe(&home, keep_alive, patience).await?;
+        // A daemon that is only slow is not asked over and over.
+        patience = START_TIMEOUT;
+        match probed {
             Probe::Ready(mut connection) => {
                 connection.launched = child;
                 connection.again = start.map(|start| (home, keep_alive, start));
@@ -743,6 +753,23 @@ mod tests {
         });
         drop(connection);
         assert!(noted.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_nobody_answers_is_given_up_for_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = prepare_home(dir.path()).unwrap();
+        let listener = tokio::net::UnixListener::bind(home.join(uds::SOCKET)).unwrap();
+        let daemon = async {
+            let (silent, _) = listener.accept().await.unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            greet(&mut stream, &home).await;
+            (silent, stream)
+        };
+        let client = async { connect(&home, false, None).await.unwrap() };
+        let both = async { tokio::join!(client, daemon) };
+        let both = tokio::time::timeout(START_TIMEOUT, both).await;
+        assert!(both.expect("it was asked again").0.is_some());
     }
 
     #[tokio::test]

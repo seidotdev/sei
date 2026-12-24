@@ -1,5 +1,5 @@
 use super::{Result, StoreError};
-use rusqlite::Transaction;
+use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
     event::{EventContent, StateKey},
     sanitize::canonical_content_sha256,
@@ -142,6 +142,29 @@ fn readable_segments(db: &rusqlite::Connection, agent: AgentId) -> Result<Vec<Fr
         stretch(from, end);
     }
     Ok(all)
+}
+
+impl StorePool {
+    /// The event at one position of a history, unless it is archived.
+    pub async fn event_at(
+        &self,
+        agent: AgentId,
+        segment: u64,
+        seq: u64,
+    ) -> Result<Option<sei_types::id::EventId>> {
+        let pool = self.clone();
+        blocking::unblock(move || {
+            pool.read(|db| {
+                let found = db.query_row(
+                    "SELECT id FROM timeline_events WHERE agent_id=? AND segment_id=? AND stream_seq=?",
+                    (agent.to_string(), segment.cast_signed(), seq.cast_signed()),
+                    |row| row.get::<_, String>(0),
+                );
+                (found.optional()?.map(|id| id.parse()).transpose()).map_err(|_| StoreError::InvalidEvent)
+            })
+        })
+        .await
+    }
 }
 
 impl TimelineStore for StorePool {

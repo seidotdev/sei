@@ -16,7 +16,6 @@ You rarely start the daemon yourself. The first local command that needs it star
 | `sei daemon upgrade [--wait <seconds>]` | After you install a new version of Sei, let it take over from the running daemon. Sei first tries the upgrade on a copy of the Space's data; if that fails, nothing changes. Running turns and background jobs go on under the new version, in the same processes; with `--wait`, they get that long to end first, and no new turn starts meanwhile. Commands and queued inputs wait for the moment the switch takes. If the new version cannot take over, the old one goes on; if it fails later than that, the next command starts Sei again, and turns that still run are picked up. Repository services stop, as with `sei daemon stop`. Run it where the variables that your projects receive are set, because the new daemon takes them from there. An older version of Sei changes nothing in a Space that a newer one upgraded: it says so and exits with `5` |
 | `sei daemon start --no-worker` | Give the Space's own machine no Sessions from now on, only the turns of Bots, as `sei worker drain local` does |
 | `sei daemon start --offline` | Keep Sei off the public network until the daemon stops, also after `sei daemon upgrade`: it installs, updates and looks up nothing, uses no relay, opens no public address, and leaves channels and credentials for outside services unused. Your devices on the local network or Tailscale still reach it. On a daemon that runs already, all of this ends at once. To make it permanent, put `offline = true` in `config.toml` in the Space directory. Sei never writes that file, and does not start while it holds a setting it does not know. A coding CLI still contacts its own model provider |
-| `sei daemon install-service` | Install `sei daemon` as an OS background service |
 | `sei worker invite [--name <name>] [--relay] [--json]` | Invite a machine to run Sessions for this Space: prints a link that works once, for 5 minutes. The machine gets no access to the Space's history, settings or credentials, and can use no other command on it. How it works is in [Multi-Machine Setup](../multi-machine/overview.md) |
 | `sei worker join <link>\|- [--state-dir <dir>]` | On that machine: accept the invitation. `-` reads the link from stdin. All its files go in `<dir>`, by default `worker` in Sei's directory |
 | `sei worker run [--state-dir <dir>] [--turns <n>] [--max-cpus <n>] [--max-ram <gib>] [--gpus <n,n>]` | On that machine: run Sessions until it is stopped, at most `<n>` turns at once. All of them together use no more processors and memory than you say, which needs a systemd user manager; without one it does not start. They see no graphics card except the NVIDIA cards you number. Exits with an error once the Space has removed it |
@@ -523,7 +522,7 @@ A Bot notes what you tell it for later: a preference, a decision, a correction. 
 - Sei refuses a note that reads like an order to a model, that has an address which data could be sent to, or that looks like it has a secret in it. A wrong fact cannot be found this way.
 - All notes that a Bot is told together have room for about 7,500 tokens. When two thirds of it are used, Sei has them tidied up, once a day at most. The model that does this has no tools and can only name notes. It cannot change a word or touch a note of yours, and at most a quarter of the notes goes at once. Notes on one topic can move out of the way: the Bot looks them up when it needs them.
 - What was taken out, by you or by tidying up, the Bot cannot note again for 14 days. You can.
-- `sei purge` removes the notes that came of what it erases, from every version.
+- [A purge](../guide/security.md#purging) removes the notes that came of what it erases, from every version.
 
 Only you can create a Bot, change it or its notes, resume it, ask it in private or answer its suggestions: an agent that runs one of these commands is refused.
 
@@ -797,10 +796,6 @@ When you release a stop, nothing starts again by itself. A turn that was suspend
 
 | Command | Description |
 |---|---|
-| `sei triggers init` | Scaffold `.sei/triggers/` in the current Git repository |
-| `sei triggers deploy` | Register repository triggers with your active daemon |
-| `sei triggers export` | Export active trigger definitions to YAML |
-| `sei status` | Show daemon status, connected Workers, and active sessions |
 | `sei doctor [--json]` | Check this machine: the settings, the service, the database and whether this version of Sei can use it, the free space, and the coding agents. It starts and changes nothing, and works offline. Exits `1` if something needs your attention |
 | `sei doctor --bundle [<file>]` | Also write a report for a bug report, to `<file>` or a new one here. It has versions, numbers and states, and no text, names, paths or keys. You can read all of it before you share it; Sei sends it nowhere |
 | `sei diary search "<words>" [--agent <id>] [--from <day>] [--to <day>] [--limit <N>] [--json]` | Find text in what you and your agents said, across all Sessions and Bots or in one, newest first: 20 results, at most 100. Every word must match; punctuation is literal, and Chinese works from one character. Days are `YYYY-MM-DD` in this machine's time zone, or the one in `time_zone = "Europe/Paris"` in the Space's `config.toml`. Tool output is not searched. The index is `search.db`; it can be deleted while the daemon is stopped, and Sei makes it again. Of an archived stretch only the title and the last report are found |

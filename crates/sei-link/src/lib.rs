@@ -9,4 +9,4 @@ pub mod streams;
 pub mod terminal;
 pub mod uds;
 
-pub use sei_client_core::{live, notice, offer, rpc};
+pub use sei_client_core::{follow, live, notice, offer, rpc};

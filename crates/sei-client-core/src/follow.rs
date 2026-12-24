@@ -1,6 +1,6 @@
 //! Following one Session over any number of connections: nothing twice, nothing left out.
+pub use crate::Error;
 use crate::{
-    Error,
     live::{Applied, LiveView, block_of},
     rpc::Told,
 };

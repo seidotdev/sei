@@ -5,16 +5,10 @@ Get from zero to a live coding session — controllable from both your desktop a
 ## 1. Start Sei on Your Computer
 
 ```bash
-sei daemon
+sei daemon start
 ```
 
-In single-machine mode, `sei daemon` starts both your control server and a local Worker automatically. Your machine is immediately ready to run coding agents.
-
-To keep Sei running automatically after reboot:
-
-```bash
-sei daemon install-service
-```
+This starts Sei on this machine, ready to run coding agents. It keeps running until `sei daemon stop` or a restart of the machine. Starting it with the machine is planned. Until then, add the command to what your system runs when you log in.
 
 ## 2. Connect a Coding Agent
 

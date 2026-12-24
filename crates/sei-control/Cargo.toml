@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+ag-ui = { version = "1.0.0", features = ["sse", "verify"] }
 bytes = "1"
 data-encoding = "2"
 http-body-util = "0.1"

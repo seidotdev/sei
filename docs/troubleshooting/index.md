@@ -22,7 +22,7 @@ This writes one JSON file. It has versions, numbers and states, such as how many
 
 Sei diagnoses connection issues step by step:
 
-1. **Daemon running?** Run `sei status` on your host computer to confirm `sei daemon` is active.
+1. **Daemon running?** Run `sei daemon status` on your host computer.
 2. **Device still paired?** Run `sei device list` and verify your phone or laptop has not been revoked.
 3. **Network path reachable?** Sei automatically tries LAN → Tailscale / direct IP → encrypted Relay. If direct paths are blocked by a corporate firewall, pair with `--relay`; `sei host ping <name>` shows how each path went (see [Relay Troubleshooting](../relay.md#troubleshooting)).
 4. **Clock skew?** Make sure automatic date & time is enabled on both devices, as encrypted handshakes reject large clock drift.
@@ -31,14 +31,9 @@ Sei diagnoses connection issues step by step:
 
 ## Why Did My Trigger Not Run?
 
-Open **Tasks › Triggered › Event Log** (or run `sei triggers logs`) to inspect every incoming event. When an event arrives but does not start a run, Sei classifies it under one of four clear reasons:
-
-| Reason | What it means & how to fix |
-|---|---|
-| **Disabled** | Repository triggers start disabled by default for safety. Enable the trigger in **Tasks › Triggered** or with `sei triggers enable <name>`. |
-| **Filter Mismatch** | The event arrived, but its branch, label, author, or event type did not match the trigger's `on:` filter. |
-| **Missing Permission / Tool Grant** | The trigger requested a tool or external grant that has not been approved yet. Approve it in **Feed** or **Settings › Security**. |
-| **No Eligible Worker** | No online Worker matched the required repository, OS, or capability tags. Check `sei status` to bring a matching Worker online. |
+- **For an event:** run `sei channel events <channel-id>`. It lists the last 50 [events](../cli/commands.md#events) and says why nothing came of one. If the event is not in the list, the service did not reach Sei: check the address and the secret there.
+- **For a schedule:** run `sei tasks board`. It shows the next time of a Task, and what holds it up.
+- **For either:** `sei feed list` shows what waits for your approval, and `sei estop --status` whether you stopped everything.
 
 When sharing a link to a specific execution with a teammate, Sei uses opaque execution links (`/open/executions/<id>`) that open directly in their app if they have access to that Space.
 

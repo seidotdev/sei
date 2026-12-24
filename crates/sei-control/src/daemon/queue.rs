@@ -201,6 +201,33 @@ pub(super) async fn list(shared: &View, params: &Value) -> Result<Value, SeiErro
     Ok(json!(item(shared, params, Some(session)).await?))
 }
 
+/// Whether an input's own turn is still to come or under way, and nobody has to do anything first.
+pub(super) async fn waits(
+    shared: &Shared,
+    session: AgentId,
+    entry: &QueueEntry,
+) -> Result<bool, SeiError> {
+    Ok(match entry.status {
+        QueueItemStatus::Pending => true,
+        // Guidance has no turn of its own: read, refused, or its turn is over.
+        QueueItemStatus::Dispatched if entry.urgency == QueueItemUrgency::Steer => {
+            let over = shared
+                .store
+                .progress(session)
+                .await?
+                .is_none_or(|now| Some(now.turn) != entry.physical_session_id);
+            !over && matches!(entry.steer, None | Some(SteerState::HandedOver))
+        }
+        // Settled, a turn is live until what follows from it is decided too.
+        QueueItemStatus::Dispatched => {
+            entry.outcome.is_none()
+                || (shared.live.lock().unwrap().get(&session))
+                    .is_some_and(|t| Some(t.request) == entry.physical_session_id)
+        }
+        _ => false,
+    })
+}
+
 /// Answer once the input's own turn is settled, or once it needs somebody. The Session need
 /// not be idle then. Giving up the wait changes nothing.
 pub(super) async fn wait(
@@ -217,25 +244,7 @@ pub(super) async fn wait(
         loop {
             changed.mark_unchanged();
             let entry = item(shared, params, Some(session)).await?;
-            let waits = match entry.status {
-                QueueItemStatus::Pending => true,
-                // Guidance has no turn of its own: read, refused, or its turn is over.
-                QueueItemStatus::Dispatched if entry.urgency == QueueItemUrgency::Steer => {
-                    let over = shared
-                        .store
-                        .progress(session)
-                        .await?
-                        .is_none_or(|now| Some(now.turn) != entry.physical_session_id);
-                    !over && matches!(entry.steer, None | Some(SteerState::HandedOver))
-                }
-                // Settled, a turn is live until what follows from it is decided too.
-                QueueItemStatus::Dispatched => {
-                    entry.outcome.is_none()
-                        || (shared.live.lock().unwrap().get(&session))
-                            .is_some_and(|t| Some(t.request) == entry.physical_session_id)
-                }
-                _ => false,
-            };
+            let waits = waits(shared, session, &entry).await?;
             if !waits {
                 return Ok(json!(entry));
             }

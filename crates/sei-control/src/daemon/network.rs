@@ -259,7 +259,7 @@ pub(super) async fn run(shared: Arc<Shared>) {
                     let busy = busy.clone();
                     tokio::spawn(async move {
                         let _busy = busy;
-                        if let Ok(ws) = remote::accept(stream, &shared.network.names, &shared.network.origins).await {
+                        if let Ok(ws) = remote::accept(stream, &crate::agui::bootstrap(), &shared.network.names, &shared.network.origins).await {
                             let path = remote::network(ip);
                             let _ = let_in(&shared, ws, path, slot).await;
                         }

@@ -35,6 +35,7 @@ use tokio::{
 pub(crate) use race::candidates;
 pub(crate) use review::named as reviewer;
 mod accounts;
+mod agui;
 mod aside;
 mod attachments;
 mod attention;
@@ -1041,9 +1042,25 @@ async fn adopt(
 /// Answer one connection. `caller` comes from the kernel or a proven key; nothing a client says
 /// about itself counts.
 async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
-    let Ok(Ok(Some(Envelope::Request {
+    let mut start = [0; 4];
+    let first = async {
+        tokio::io::AsyncReadExt::read_exact(&mut stream, &mut start).await?;
+        if agui::starts(start[0]) {
+            return Ok(None);
+        }
+        let mut whole = tokio::io::AsyncReadExt::chain(&start[..], &mut stream);
+        frame::read(&mut whole).await.map(Some)
+    };
+    let first: Result<io::Result<_>, _> = tokio::time::timeout(HELLO, first).await;
+    if let Ok(Ok(None)) = first {
+        let (read, write) = stream.split();
+        let read = tokio::io::AsyncReadExt::chain(&start[..], read);
+        agui::serve(tokio::io::join(read, write), shared, caller).await;
+        return;
+    }
+    let Ok(Ok(Some(Some(Envelope::Request {
         id, method, params, ..
-    }))) = tokio::time::timeout(HELLO, frame::read(&mut stream)).await
+    })))) = first
     else {
         return;
     };

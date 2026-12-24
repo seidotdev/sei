@@ -58,7 +58,7 @@ Bot-initiated work, ambiguous or multi-task requests, and eyes-free voice comman
 
 - **Bound to Bot, project, scope, and model** — Every standing approval applies only to the specific Bot, single authorized project, action scope, and model you approved, so approving a shared specialist Bot on one project never grants automatic actions on another project.
 - **No silent trust transfer across models** — Switching a Bot to a different model automatically returns that scope to propose-first approval until you explicitly re-approve it.
-- **Instant fallback** — If you cancel a Task that the Bot suggested after its work was done, the standing approval for that project ends at once, and so does that of the [Goal check](./triggers.md#keep-watch-over-a-goal) it came from. `sei bot show` says why. Cancelling a Task before there is a result changes nothing.
+- **Instant fallback** — If you cancel a Task that the Bot suggested after its work was done, the standing approval for that project ends at once, and so does that of the [Goal check](./triggers.md#keep-watch-over-a-goal) it came from. `sei bot status` says why. Cancelling a Task before there is a result changes nothing.
 - **Suspended by an emergency stop** — An [emergency stop](../cli/commands.md#emergency-stop) for the whole Space suspends every standing approval. When you release the stop, you choose which approvals to restore.
 
 ### When a Bot Wakes Up

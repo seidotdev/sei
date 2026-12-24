@@ -8,6 +8,7 @@ Use a Space from your own application: pair with it, make requests, and follow a
 | Web page | `@sei_dev/sdk` | An npm package with WebAssembly, about 170 KB to download |
 | Swift | `sei_client.swift` | Generated source and a library to link |
 | Kotlin | `uniffi.sei_client` | Generated source and a library to load |
+| Any client for AG-UI 1.0 | [`POST /ag-ui`](#clients-for-ag-ui) | A standard protocol that needs no Sei library |
 | Script in any language | [`sei --json`](../cli/commands.md) or [`sei mcp serve`](../cli/commands.md) | The command line, with JSON |
 
 The packages are not in the public registries yet. [Build them](#build-the-packages) from a tag of this repository, and use the same version of Sei on both sides where you can.
@@ -115,6 +116,49 @@ while let seen = try await following.next() {
 ```
 
 `dir` is a folder of your application, such as Application Support. The key is in a file there, and not in the system's keychain. Parameters and results are JSON text. Kotlin has the same names, as `suspend` functions.
+
+## Clients for AG-UI
+
+[AG-UI](https://docs.ag-ui.com) is an open protocol between an agent and an application. A Space speaks version 1.0 of it, so an existing client can talk with your Bots. No Sei library is needed.
+
+A Space takes these requests on its own socket, `daemon.sock` in the Space directory, which only you can open:
+
+```bash
+curl --unix-socket ~/.sei/daemon.sock http://sei/ag-ui/capabilities
+curl --unix-socket ~/.sei/daemon.sock http://sei/ag-ui -H 'Content-Type: application/json' -d '{
+  "threadId": "@sei", "runId": "run-1", "protocolVersion": "1.0",
+  "messages": [{ "id": "m1", "role": "user", "content": "What is still open?" }] }'
+```
+
+- **`threadId` says who you talk with:** a Bot by its name, such as `@sei`, or the ID of a Bot or a Session. Any other text is a conversation with `@sei`.
+- **Send the history as your client does.** Sei takes the new messages of the user from the end of it. It knows a message by its `id` within the thread, so the same message is never asked twice. If you lost the answer, send the request again and you get that answer. Use a new `id` for other words.
+- **When your client disconnects,** only the watching ends. The Bot works on.
+- **Texts, images and documents** can be parts of a message if their data is in it. A part that is only an address is left out, and so are the tools of your application. The event `dev.sei.warnings` names what was left out.
+
+A request that is not valid, or that you may not make, gets an HTTP status and starts nothing. Once the answer has begun, a failure is a `RUN_ERROR` event. Success is only what ends with `RUN_FINISHED` and its outcome: an answer that stops without one was cut off.
+
+### Operations of Sei
+
+The same address does what the libraries do with `call`. Use a thread whose name starts with `system:`, no messages, and name the operation in `forwardedProps.sei`:
+
+```json
+{ "threadId": "system:projects", "runId": "run-2", "messages": [],
+  "forwardedProps": { "sei": { "version": "1.0", "kind": "query", "operation": "project.list", "arguments": {} } } }
+```
+
+`/ag-ui/capabilities` lists the operations that you may use, by kind. Their arguments and results are those of `call`.
+
+| `kind` | What it does | Where the answer is |
+|---|---|---|
+| `query` | Reads something, and changes nothing | `result` of `RUN_FINISHED` |
+| `command` | Changes something, once for each `operationId`. Send the same one again when you lost the answer | `result` of `RUN_FINISHED` |
+| `observe` | Tells what happens until you disconnect, or answers a private question | `CUSTOM` events with names that start with `dev.sei.` |
+
+No model has a part in a query or a command. Sei refuses an operation that it does not know, and never treats it as something you said.
+
+### From another machine
+
+Without pairing, a machine on your network can only ask for `/ag-ui/capabilities`, and learns no more than the versions and how to pair. A run is refused with `401`.
 
 ## Build the packages
 

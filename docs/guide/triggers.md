@@ -61,7 +61,7 @@ What comes of it is marked as written by somebody outside. It runs only in a san
 
 ### If a check keeps failing
 
-A page that does not answer, or an answer that makes no sense, is a failed look. After five in a row the check stops and asks for you in `sei feed list`, with the reason. Answer that card with `look`, or use `sei tasks look <check-id>`, to have it look once more. If that works, its times count again. Another schedule or another text does not start the count over.
+A page that does not answer, or an answer that makes no sense, is a failed look. After five in a row the check stops and asks for you in `sei feed list`, with the reason. Answer that card with `look`, or use `sei tasks run <check-id>`, to have it look once more. If that works, its times count again. Another schedule or another text does not start the count over.
 
 ### End the watch
 
@@ -80,7 +80,9 @@ A Goal that you made with `--ongoing` goes on until you end it. One without it e
 
 To control which events wake a Bot and which are only stored as context, see [When a Bot Wakes Up](./bots-and-sessions.md#when-a-bot-wakes-up).
 
-## Defining Triggers in Your Repository
+## Defining Triggers in Your Repository (planned)
+
+This is not built yet. Until then, use [events](../cli/commands.md#events) and [schedules](../cli/commands.md#scripting-mcp--acp).
 
 Initialize a starter trigger file in any Git repository:
 

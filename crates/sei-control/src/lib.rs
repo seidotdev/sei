@@ -1,4 +1,5 @@
 //! The `sei daemon` control plane.
+mod agui;
 mod bots;
 pub mod cancel;
 mod channels;

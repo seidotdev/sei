@@ -16,7 +16,7 @@
 
 - **[Feed & Tasks](./guide/feed-and-tasks.md)** — Answer agent questions and approvals in Feed; organize direct tasks, tracked issues, triggers, and long-running goals in Tasks.
 - **[Bots & Delegated Sessions](./guide/bots-and-sessions.md)** — Coordinate every request through Bots while inspecting, steering, or taking over their delegated Sessions.
-- **[Triggers & Automations](./guide/triggers.md)** — Run agents on schedules, pull requests, CI failures, Slack messages, or webhooks using `.sei/triggers/*.yml`.
+- **[Triggers & Automations](./guide/triggers.md)** — Run agents on schedules, pull requests, CI failures, Slack messages, or webhooks.
 - **[Security & Approvals](./guide/security.md)** — Understand how Sei protects credentials, keeps repository-supplied settings off until you approve them, and gates sensitive actions.
 
 ---

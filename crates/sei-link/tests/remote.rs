@@ -7,6 +7,7 @@ use sei_link::{
     remote::{self, Greeting, Pair, Standing},
 };
 use sei_types::{error::ErrorCode, schema::DeviceKind};
+use serde_json::json;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{
@@ -175,7 +176,9 @@ async fn lan_listener_rejects_plaintext_http_and_forged_origin_dns_rebinding() {
             let (stream, _) = listener.accept().await.unwrap();
             tokio::spawn(async move {
                 let origins = ["https://deck.test".into()];
-                let accepted = remote::accept(stream, &["home.test".into()], &origins).await;
+                let accepted =
+                    remote::accept(stream, &json!({ "a": 1 }), &["home.test".into()], &origins)
+                        .await;
                 accepted.is_ok()
             });
         }
@@ -211,12 +214,31 @@ async fn lan_listener_rejects_plaintext_http_and_forged_origin_dns_rebinding() {
         assert!(ask(remote::PATH, Some(("host", host))).await, "{host}");
     }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut plain = TcpStream::connect(at).await.unwrap();
-    let request = format!("GET {} HTTP/1.1\r\nhost: {at}\r\n\r\n", remote::PATH);
-    plain.write_all(request.as_bytes()).await.unwrap();
-    let mut said = String::new();
-    let _ = plain.read_to_string(&mut said).await;
+    let plain = async |start: &str, rest: &str| {
+        let mut plain = TcpStream::connect(at).await.unwrap();
+        // It may come in pieces.
+        plain.write_all(&start.as_bytes()[..3]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let rest = format!("{} HTTP/1.1\r\nhost: {at}\r\n{rest}", &start[3..]);
+        plain.write_all(rest.as_bytes()).await.unwrap();
+        let mut said = String::new();
+        let _ = plain.read_to_string(&mut said).await;
+        said
+    };
+    let said = plain(&format!("GET {}", remote::PATH), "\r\n").await;
     assert!(!said.contains(" 101 ") && !said.contains(" 200 "), "{said}");
+    // The standard entrance says what it is, and runs nothing for somebody it does not know.
+    let said = plain("GET /ag-ui/capabilities", "\r\n").await;
+    assert!(
+        said.starts_with("HTTP/1.1 200 ") && said.ends_with("{\"a\":1}"),
+        "{said}"
+    );
+    let run = format!("content-length: 90000\r\n\r\n{}", " ".repeat(90_000));
+    let said = plain("POST /ag-ui", &run).await;
+    assert!(
+        said.starts_with("HTTP/1.1 401 ") && said.contains("pair this device"),
+        "{said}"
+    );
 }
 
 /// A dead address costs a moment, and what went wrong on each way is told.

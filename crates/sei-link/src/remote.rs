@@ -19,7 +19,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{io, net::IpAddr, sync::Mutex, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, UnixStream},
     time::{Instant, timeout},
 };
@@ -77,12 +77,25 @@ fn late() -> LinkError {
 
 /// Take a network connection as a WebSocket. A web page always names its origin, so only the pages
 /// in `origins` can make one, and one that had its own name point here names that as the host.
+/// Who asks for the standard entrance in the open is told `about` it, and nothing more: a run
+/// goes through the verified connection.
 pub async fn accept(
-    stream: TcpStream,
+    mut stream: TcpStream,
+    about: &Value,
     names: &[String],
     origins: &[String],
 ) -> Result<WebSocketStream<TcpStream>, LinkError> {
     let _ = stream.set_nodelay(true);
+    if (timeout(HANDSHAKE, in_the_open(&mut stream, about))
+        .await
+        .map_err(|_| late())?)
+    .map_err(LinkError::Io)?
+    {
+        return Err(refused(
+            ErrorCode::Unauthorized,
+            "that was not a verified connection",
+        ));
+    }
     #[allow(clippy::result_large_err)] // The library's own signature.
     let check = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
         let headers = request.headers();
@@ -106,6 +119,47 @@ pub async fn accept(
     };
     let upgraded = tokio_tungstenite::accept_hdr_async_with_config(stream, check, Some(limits()));
     (timeout(HANDSHAKE, upgraded).await.map_err(|_| late())?).map_err(lost)
+}
+
+/// Answer a plain request for the standard entrance, and say whether it was one.
+async fn in_the_open(stream: &mut TcpStream, about: &Value) -> io::Result<bool> {
+    const ASKS: [&[u8]; 3] = [b"GET /ag-ui/capabilities ", b"POST /ag-ui ", b"GET /ag-ui "];
+    let mut start = [0; 24];
+    let found = loop {
+        let read = stream.peek(&mut start).await?;
+        let first = ASKS.iter().position(|ask| start[..read].starts_with(ask));
+        // More has to come only while it can still become one of them.
+        let open = ASKS
+            .iter()
+            .any(|ask| ask.len() > read && ask.starts_with(&start[..read]));
+        if first.is_some() || read == 0 || !open {
+            break first;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let Some(which) = found else {
+        return Ok(false);
+    };
+    let (status, body) = match which {
+        0 => ("200 OK", about.clone()),
+        _ => (
+            "401 Unauthorized",
+            json!({ "error": { "code": ErrorCode::Unauthorized,
+                "message": "pair this device first, and send runs through its connection" } }),
+        ),
+    };
+    let body = body.to_string();
+    let answer = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(answer.as_bytes()).await?;
+    stream.shutdown().await?;
+    // Closing with something unread would take the answer away again.
+    let mut rest = (&mut *stream).take(64 << 10);
+    let _ = timeout(RESEND, tokio::io::copy(&mut rest, &mut tokio::io::sink())).await;
+    Ok(true)
 }
 
 /// A bare address cannot be pointed elsewhere, unlike a name.
