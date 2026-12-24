@@ -522,8 +522,10 @@ impl Session {
                 capture.tool(id, tool, &item["arguments"]);
             }
             ("item/completed", Some("dynamicToolCall")) => {
+                let parts = item["contentItems"].as_array().into_iter().flatten();
+                let said: Vec<_> = parts.filter_map(|part| part["text"].as_str()).collect();
                 let done = Done {
-                    output: "",
+                    output: &said.join("\n"),
                     failed: item["success"] == false,
                     exit_code: None,
                 };

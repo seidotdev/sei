@@ -13,6 +13,8 @@ use std::collections::HashMap;
 const LISTED: u64 = 20;
 /// Cards with one cause that are listed one by one.
 const TOGETHER: usize = 20;
+/// Those of one workflow, because one answer to all that are listed settles them.
+const PAUSED_TOGETHER: usize = 100;
 /// An answer names at least this much of the version that it was given to.
 pub(super) const SEEN: usize = 8;
 
@@ -78,7 +80,7 @@ fn together(cards: Vec<FeedCard>, limit: usize) -> Vec<Value> {
     let mut found: Vec<Vec<FeedCard>> = Vec::new();
     let mut places = HashMap::new();
     for card in cards {
-        let cause = card.cause().map(|(a, b, c)| [a, b, c].map(str::to_owned));
+        let cause = card.cause().map(|cause| cause.map(str::to_owned));
         let place = match cause {
             Some(cause) => *places.entry(cause).or_insert(found.len()),
             None => found.len(),
@@ -90,8 +92,12 @@ fn together(cards: Vec<FeedCard>, limit: usize) -> Vec<Value> {
     }
     let shown = found.into_iter().take(limit).flat_map(|same| {
         let count = same.len();
+        let most = match same[0].kind.as_str() {
+            "workflow" => PAUSED_TOGETHER,
+            _ => TOGETHER,
+        };
         same.into_iter()
-            .take(TOGETHER)
+            .take(most)
             .enumerate()
             .map(move |(nth, card)| {
                 let (urgent, minutes) = (card.urgent(), card.minutes());
@@ -296,4 +302,42 @@ async fn about_task(
     let answered = store.answer_task(device(view), &key, task, &change, seen);
     let stuck = answered.await?;
     tasks::changed(view, task, &change, choice == "approve", stuck).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_paused_for_one_reason_is_one_thing_with_all_that_one_answer_can_settle() {
+        let card = |kind: &str, nth: usize, details: Value| FeedCard {
+            card_id: format!("{kind}{nth}"),
+            kind: kind.into(),
+            version: nth.to_string(),
+            needs_you: true,
+            title: "t".into(),
+            project_id: Some("p".into()),
+            work_item_id: None,
+            session_id: None,
+            lead: None,
+            options: Vec::new(),
+            details,
+            blocks: 0,
+            created_at: String::new(),
+        };
+        let work = |nth, plugin: &str, workflow: &str, why: &str| {
+            let of = json!({ "plugin_id": plugin, "workflow": workflow, "reason": why });
+            card("workflow", nth, of)
+        };
+        let mut all: Vec<_> = (0..103).map(|nth| work(nth, "a", "w", "why")).collect();
+        all.push(work(103, "b", "w", "why"));
+        all.push(work(104, "a", "v", "why"));
+        all.push(work(105, "a", "w", "other"));
+        all.extend((0..25).map(|nth| card("failed", nth, json!({ "reason": "why" }))));
+        let shown = together(all, 20);
+        let count = |of: &dyn Fn(&&Value) -> bool| shown.iter().filter(of).count();
+        assert_eq!(count(&|card| card["leads"] == true), 5);
+        assert_eq!(count(&|card| card["same_cause"] == 103), 100);
+        assert_eq!(count(&|card| card["same_cause"] == 25), 20);
+    }
 }

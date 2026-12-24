@@ -471,7 +471,8 @@ sei plugin off <rule-id>
 - **What begins it:** only events of a [channel](#events) of the same project, and only what the people did whom `--allow` names there. For everybody else it stays a suggested Task. However often something is told, there is one piece of work for it.
 - **Its Tasks:** there is at most one for each piece of work. It waits as a suggestion with its whole text until you approve it. With `--start` it starts by itself, always in a sandbox, and you still decide about what it delivers.
 - **Going on:** the plugin can have the same Task go on, also with another harness. Sei first makes sure that this one can take it. If not, the Task stays where it was and the plugin is told why. Pi and OpenCode need a model that you choose, so a plugin cannot change to them.
-- **Limits:** a Task that has run 10 times does not go on by itself. Neither does work that took 200 steps, or whose steps failed again and again. You get a card then, to try again or to end it.
+- **Limits:** a Task that has run 10 times does not go on by itself. Neither does work that took 200 steps, or whose steps failed again and again. You get a [card](#what-waits-for-you) then, to try again or to end it.
+- **Have a Bot try it:** `sei bot policy set <bot> --project <project-id> --allow-plugin-retry` lets a Bot have paused work of this project tried again without asking you. It is tried once and at once. If that fails too, the work is yours: no Bot can have it tried again until a step of it succeeded. Work that was paused while no step of it was due stays with you. A Bot sees which work is paused, but not why, because the reason may repeat what somebody wrote outside. It cannot end the work, say what became of a request, or change what a plugin may do. Nothing wakes it for this: it looks when it is awake anyway.
 
 #### Plugins that look at what leaves
 
@@ -546,7 +547,7 @@ Most of what a Bot suggests waits for you as a draft. It starts at once only if 
 | `sei bot memory import <bot> <file> [--project <project-id>]` | Take over a Markdown file, such as an existing `MEMORY.md`: one note for each heading, paragraph and list item, with the file, its digest and the line. The file is not changed, and Sei does not read it again |
 | `sei bot memory tidy <bot>` | Have the Bot's model name the notes that are double, over or only needed for one topic, and act on that |
 | `sei bot proposals list\|approve\|withdraw <bot> [<task-id>]` | List what waits for you, start one, or turn it down. What you turned down once is never started by the Bot itself later |
-| `sei bot policy get <bot>`, `sei bot policy set <bot> --project <project-id> --allow-dispatch [--max-open <N>] [--days <N>]` | Show or set what a Bot may start without asking: single Tasks of one project, on the model it has now, while no more than `--max-open` of them are open, 1 at first, for 30 days unless you say otherwise. `--propose-first` ends it, and so does cancelling a Task that the Bot suggested after its work was done |
+| `sei bot policy get <bot>`, `sei bot policy set <bot> --project <project-id> [--allow-dispatch [--max-open <N>]] [--allow-plugin-retry] [--days <N>]`, `sei bot policy set <bot> --project <project-id> --propose-first` | Show or set what a Bot may do in one project without asking, on the model it has now, for 30 days unless you say otherwise. With `--allow-dispatch` it starts single Tasks while no more than `--max-open` of them are open, 1 at first. With `--allow-plugin-retry` it has [paused work of plugins](#work-that-a-plugin-carries-on) tried again, each once. The two are separate permissions: neither includes the other, and giving one again leaves the other as it is. `--propose-first` withdraws both and lists what it withdrew. Cancelling a Task that the Bot suggested after its work was done ends only the first |
 | `sei bot pause <bot>`, `sei bot resume <bot>` | Stop a Bot and the Tasks that run for it. Each is listed as stopped or unconfirmed, and the command exits `1` if one is unconfirmed. Nothing starts for it until you resume it. Its Tasks stay, and `sei tasks run` goes on with one |
 
 A Task of its own that ends as it should wakes no model: it shows on the board and in `sei feed`. Tasks that a Bot started for one Goal, or as parts of one Task, count as a batch: their Bot is woken once, when all of them have ended. When a run that a Bot started fails, that Bot is woken at once. When you change or cancel a Task or a Goal, each Bot that leads it, waits for it or works towards it is told once that something changed. If a harness replaced a Bot's conversation by a summary, its next message comes with what is still open: approvals, running Tasks, actions whose result is unknown, and your last messages.
@@ -665,6 +666,8 @@ When no candidate is good, nothing starts again by itself. Go on with one of the
 
 Tasks of one project that failed for the same reason are listed together and count as one of the cards that you ask for. Each of them keeps its own choices and is answered by itself.
 
+Paused work is listed together in the same way if it is of the same workflow of the same installed plugin, and paused with exactly the same words. The first card says how many there are, and up to 100 are listed. With it comes one command that tries again all that are listed and can still go on. It names each of them with its version, so what was paused later, or changed since, is left alone. The next ones are listed once these are dealt with. To end work, answer for each one, or name with `--also` those that you mean.
+
 | Command | What it does |
 |---|---|
 | `sei feed list [--filter all\|needs-you] [--limit <N>] [--json]`, `sei needs-you [--json]` | List the cards with their version and choices, 20 unless you ask for more; the last line says how many are left out. The first line says about how many minutes of work wait for you, which is an estimate by the kind of card |
@@ -676,6 +679,7 @@ Tasks of one project that failed for the same reason are listed together and cou
 | `review` | A Task's last run was completed, or all of its parts are, and nobody accepted the result yet. If it needs a [review](#reviews), the card shows what that says, and asks for you once there is one | `accept`, `cancel` |
 | `failed` | A Task's last run failed, or nobody saw how it ended | `retry`, `cancel` |
 | `missed` | A Task did not run at a time of its [schedule](#scripting-mcp--acp). It only needs you if no other time follows | `run`, `cancel` |
+| `workflow` | [Work of a plugin](#work-that-a-plugin-carries-on) was paused, because its steps failed or it reached a limit. Trying it again is only possible on this machine | `retry`, `end` |
 | `queue` | Inputs wait in a Session that was paused | `resume` |
 | `held` | You took a Task over, and nothing happened in it for 30 minutes | `hand_back` |
 | `background` | A command that a turn left behind still runs an hour later | `stop` |

@@ -64,7 +64,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 
 | Operation | Kind | Right | Arguments | What it does |
 |---|---|---|---|---|
-| `bot.list` | query | `workspace.read` * | `bot?` | All Bots, or one. `choice` is what it runs on, `dispatch` what it may start by itself |
+| `bot.list` | query | `workspace.read` * | `bot?` | All Bots, or one. `choice` is what it runs on, `dispatch` where it may start Tasks by itself, `plugin_retry` where it may have paused work of plugins tried again |
 | `bot.create` | command | `automation.manage` * | `slug`, `specialty`, `title?`, `harness?`, `model?`, `projects?` | Make a specialist. `projects` are IDs |
 | `bot.change` | command | `automation.manage` * | `bot`, `change`, … | `change` is one of the rows below |
 | `bot.memory` | query | `automation.manage` * | `bot`, `version?`, `history?` | What a Bot keeps in mind, now or in an earlier `version` |
@@ -76,7 +76,8 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `choose` | `harness`, `model?` | Run it on this coding CLI |
 | `projects` | `bind?`, `unbind?` | The projects that it works for |
 | `allow_dispatch` | `project_id`, `max_open`, `days` | Let it start Tasks there by itself, at most so many at a time and for so long |
-| `propose_first` | `project_id` | It only suggests again |
+| `allow_plugin_retry` | `project_id`, `days` | Let it have each paused work of a plugin there tried again once, for so long |
+| `propose_first` | `project_id` | Withdraw both. It only suggests again |
 | `read_task` | `task_id`, `allow` | Whether it may read the history of this Task |
 | `restore` | `grant_id` | Give back what an emergency stop suspended |
 | `pause`, `resume` | | Stop all that it leads, or go on |

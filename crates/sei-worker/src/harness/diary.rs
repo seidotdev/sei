@@ -179,7 +179,8 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                     `waiting` is what Sei woke you for, with what was said in a Task's Session \
                     while the user had taken it over. One with `look_for` is a check: find out \
                     from this board whether its Goal needs something new, suggest only that, and \
-                    say in one sentence what you found.",
+                    say in one sentence what you found. `paused_workflows` is work of plugins that \
+                    failed and that you may have tried again with sei_retry_workflow.",
                 schema: schema(json!({}), &[]),
             },
             Tool {
@@ -241,6 +242,13 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                 schema: schema(json!({ "task": text("The Task's ID") }), &["task"]),
             },
             Tool {
+                name: "sei_retry_workflow",
+                description: "Have one piece of paused work of a plugin tried again. Only what \
+                    `paused_workflows` of sei_board lists, and once: if it fails again, the user \
+                    decides. Read the answer, because it may be refused.",
+                schema: schema(json!({ "flow": text("The work's ID") }), &["flow"]),
+            },
+            Tool {
                 name: "sei_report_conflict",
                 description: "Two Goals ask for things that contradict each other, so that Tasks \
                     of one would undo or prevent what the other wants. The user is asked which \
@@ -271,6 +279,8 @@ pub fn ours(name: &str) -> bool {
 pub fn instead_of_copy(name: &str) -> Option<&'static str> {
     match own_name(name) {
         "sei_find_results" => Some("results that other Tasks share"),
+        "sei_recall" => Some("notes of this Bot"),
+        "sei_board" => Some("the board as it was then"),
         name if name.starts_with("sei_diary_") => {
             Some("an earlier part of this Session's own history")
         }

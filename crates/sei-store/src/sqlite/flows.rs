@@ -1,7 +1,7 @@
 //! Work that plugins carry on from one event to the next. All that is needed to go on is here, so
 //! nothing of a plugin has to run meanwhile, and a restart changes nothing.
 use super::{
-    Result, StoreError, StorePool, channels, feed, graph,
+    Result, StoreError, StorePool, bots, channels, feed, graph,
     project::{NOW, new_id},
     requests, runs, schedule, session,
 };
@@ -9,12 +9,12 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 use sei_plugin::request::{Send, State};
 use sei_plugin::workflow::{Again, Asked, Ended, Event, Next, Task, Wait, Why};
 use sei_types::{
-    id::{FlowId, ProjectId, RuleId, WorkItemId},
+    id::{AgentId, FlowId, PhysicalSessionId, ProjectId, RuleId, WorkItemId},
     schema::WorkItemKind,
     store::{
         ChannelEvent, Choice, DueFlow, FeedCard, FlowStore, FlowView, Plugin, RequestBy,
-        RequestDraft, Rule, RuleView, Schedule, Stepped, StoreCaller, StoreResult, Timing,
-        WorkItemDraft,
+        RequestDraft, Retriable, Retried, Rule, RuleView, Schedule, Stepped, StoreCaller,
+        StoreResult, Timing, WorkItemDraft,
     },
 };
 use serde_json::{Value, json};
@@ -30,6 +30,9 @@ const TRIES: [i64; 4] = [1, 5, 30, 120];
 /// How much is kept of what came while it did not wait: events, and bytes.
 const HEARD: usize = 20;
 const BYTES: usize = 1 << 20;
+/// Why paused work cannot go on, whoever asks.
+const GONE: &str =
+    "nothing is there to carry it on: the plugin or its rule is gone, or you refused the version";
 /// A rule `r` whose plugin `p` is still there, and whose channel still is one of its project.
 const HOLDS: &str = "r.ended_at IS NULL AND p.removed_at IS NULL AND EXISTS(SELECT 1 FROM connectors c \
     WHERE c.id=r.connector_id AND c.filter_config_json->>'$.project'=p.project_id)";
@@ -133,7 +136,7 @@ fn add(tx: &Transaction<'_>, new: &Rule) -> Result<RuleView> {
 fn close(tx: &Transaction<'_>, flow: &str, phase: &str, note: &str) -> Result<()> {
     tx.execute(
         &format!(
-            "UPDATE plugin_flows SET phase=?,note=?,state_json=NULL,why_json=NULL,wait_json=NULL,heard_json='[]',due_at=NULL,
+            "UPDATE plugin_flows SET phase=?,note=?,state_json=NULL,why_json=NULL,wait_json=NULL,heard_json='[]',due_at=NULL,retried_by=NULL,
                revision=revision+1,updated_at={NOW} WHERE id=?"
         ),
         (phase, note, flow),
@@ -579,7 +582,7 @@ fn go(tx: &Transaction<'_>, project: ProjectId, flow: &Flow, next: &Next) -> Res
     };
     tx.execute(
         &format!(
-            "UPDATE plugin_flows SET phase=?1,state_json=?2,wait_json=?3,failures=0,note=NULL,revision=revision+1,updated_at={NOW},
+            "UPDATE plugin_flows SET phase=?1,state_json=?2,wait_json=?3,failures=0,retried_by=NULL,note=NULL,revision=revision+1,updated_at={NOW},
                heard_json=iif(?1='task' OR ?3->>'$.request' IS NOT NULL,heard_json,'[]'),why_json=iif(?1='ready',why_json,NULL),
                due_at=CASE ?1 WHEN 'ready' THEN {NOW} WHEN 'waiting' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||?4||' hours') END
              WHERE id=?5"
@@ -715,9 +718,13 @@ fn go_on(tx: &Transaction<'_>, flow: &Flow, again: &Again) -> Result<()> {
     soon(tx, task, again.harness.as_deref())
 }
 
-fn flows(db: &Connection, also: &str, of: &str, most: u32) -> Result<Vec<(FlowView, ProjectId)>> {
+/// One piece of work with its project, its plugin and how often it changed.
+type Of = (FlowView, ProjectId, String, i64);
+
+fn flows(db: &Connection, also: &str, of: &str, most: u32) -> Result<Vec<Of>> {
     let mut query = db.prepare(&format!(
-        "SELECT f.id,f.rule_id,r.workflow,f.began_by,f.phase,f.wait_json,f.due_at,f.work_item_id,f.note,f.updated_at,p.project_id
+        "SELECT f.id,f.rule_id,r.workflow,f.began_by,f.phase,f.wait_json,f.due_at,f.work_item_id,f.note,f.updated_at,p.project_id,
+           p.id,f.revision
          FROM {FROM} WHERE {also}=? ORDER BY f.id DESC LIMIT ?"
     ))?;
     let mut rows = query.query((of, most))?;
@@ -739,15 +746,24 @@ fn flows(db: &Connection, also: &str, of: &str, most: u32) -> Result<Vec<(FlowVi
             note: r.get(8)?,
             updated_at: r.get(9)?,
         };
-        all.push((view, parse(r.get(10)?)?));
+        all.push((view, parse(r.get(10)?)?, r.get(11)?, r.get(12)?));
     }
     Ok(all)
 }
 
 /// Those that need the user to go on.
 pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
-    let paused = flows(db, "f.phase", "paused", 100)?;
-    let card = |(flow, project): (FlowView, ProjectId)| FeedCard {
+    // All of them, so that the number that is shown is true. A rule has at most 50.
+    let paused = flows(db, "f.phase", "paused", u32::MAX)?;
+    let carried: std::collections::HashSet<String> = db
+        .prepare(&format!(
+            "SELECT id FROM plugin_flows WHERE phase='paused' AND {}",
+            carried()
+        ))?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let gone = |flow: FlowId| (!carried.contains(&flow.to_string())).then_some(GONE);
+    let card = |(flow, project, plugin, revision): Of| FeedCard {
         card_id: flow.id.to_string(),
         kind: "workflow".into(),
         version: String::new(),
@@ -758,38 +774,52 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
         session_id: None,
         lead: None,
         options: vec![
-            feed::option("retry", "Try the step again", None),
+            feed::option("retry", "Try the step again", gone(flow.id)),
             feed::option("end", "End it", None),
         ],
-        details: json!({ "reason": flow.note }),
+        // Paused once more, it is another card, also for the same reason.
+        details: json!({ "reason": flow.note, "plugin_id": plugin, "workflow": flow.workflow,
+            "revision": revision }),
         blocks: 0,
         created_at: flow.updated_at,
     };
     Ok(paused.into_iter().map(card).collect())
 }
 
+/// Whether something is there to carry on what is in `plugin_flows`.
+fn carried() -> String {
+    format!(
+        "coalesce((SELECT d.approved FROM plugin_decisions d WHERE d.digest=plugin_flows.digest AND d.project_id=
+             (SELECT p.project_id FROM plugin_rules r JOIN plugins p ON p.id=r.plugin_id WHERE r.id=rule_id)
+             ORDER BY d.id DESC LIMIT 1),1)=1
+         AND rule_id IN (SELECT r.id FROM plugin_rules r JOIN plugins p ON p.id=r.plugin_id WHERE {HOLDS})"
+    )
+}
+
 fn resolve(tx: &Transaction<'_>, flow: &str, go_on: bool) -> Result<()> {
-    if !go_on {
-        return close(tx, flow, "ended", "you ended it");
+    match go_on {
+        true => again(tx, flow, None),
+        false => close(tx, flow, "ended", "you ended it"),
     }
+}
+
+/// Have a paused one go on. For a Bot, by this permission, it is tried once: whatever fails next
+/// leaves it to the user.
+fn again(tx: &Transaction<'_>, flow: &str, grant: Option<&str>) -> Result<()> {
+    let failures = grant.map_or(0, |_| TRIES.len() as i64);
     let again = tx.execute(
         &format!(
-            "UPDATE plugin_flows SET failures=0,note=NULL,revision=revision+1,updated_at={NOW},
+            "UPDATE plugin_flows SET failures=?2,retried_by=coalesce(?3,retried_by),note=NULL,revision=revision+1,updated_at={NOW},
                phase=CASE WHEN why_json IS NOT NULL THEN 'ready' WHEN wait_json IS NOT NULL THEN 'waiting' ELSE 'task' END,
                due_at=CASE WHEN why_json IS NOT NULL THEN {NOW}
                  ELSE strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||(wait_json->>'$.hours')||' hours') END
-             WHERE id=? AND phase='paused' AND coalesce((SELECT d.approved FROM plugin_decisions d
-                 WHERE d.digest=plugin_flows.digest AND d.project_id=
-                   (SELECT p.project_id FROM plugin_rules r JOIN plugins p ON p.id=r.plugin_id WHERE r.id=rule_id)
-                 ORDER BY d.id DESC LIMIT 1),1)=1 AND rule_id IN
-               (SELECT r.id FROM plugin_rules r JOIN plugins p ON p.id=r.plugin_id WHERE {HOLDS})"
+             WHERE id=?1 AND phase='paused' AND {}",
+            carried()
         ),
-        [flow],
+        (flow, failures, grant),
     )?;
     if again == 0 {
-        return Err(StoreError::CannotRun(
-            "nothing is there to carry it on: the plugin or its rule is gone, or you refused the version",
-        ));
+        return Err(StoreError::CannotRun(GONE));
     }
     // What it waits for may have come while it was paused.
     let waits: Option<(String, String)> = tx
@@ -807,6 +837,89 @@ fn resolve(tx: &Transaction<'_>, flow: &str, go_on: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn retriable(db: &Connection, bot: &str, most: u32) -> Result<Vec<Retriable>> {
+    let mut query = db.prepare_cached(&format!(
+        "SELECT plugin_flows.id,p.id,r.workflow,p.project_id,plugin_flows.updated_at
+         FROM plugin_flows JOIN plugin_rules r ON r.id=rule_id JOIN plugins p ON p.id=r.plugin_id
+         WHERE phase='paused' AND why_json IS NOT NULL AND retried_by IS NULL AND {} ORDER BY plugin_flows.updated_at,plugin_flows.id",
+        carried()
+    ))?;
+    let mut rows = query.query([])?;
+    let mut may = std::collections::HashMap::new();
+    let mut all = Vec::new();
+    while let Some(r) = rows.next()?.filter(|_| all.len() < most as usize) {
+        let project: String = r.get(3)?;
+        let may = match may.get(&project) {
+            Some(may) => *may,
+            None => {
+                let granted = bots::may_retry(db, bot, &project)?.is_ok();
+                may.insert(project.clone(), granted);
+                granted
+            }
+        };
+        if may {
+            all.push(Retriable {
+                id: parse(r.get(0)?)?,
+                plugin: parse(r.get(1)?)?,
+                workflow: r.get(2)?,
+                project: parse(project)?,
+                paused_at: r.get(4)?,
+            });
+        }
+    }
+    Ok(all)
+}
+
+/// Everything is looked at again here, whatever the Bot was shown before.
+fn retry(tx: &Transaction<'_>, turn: &str, id: FlowId) -> Result<Retried> {
+    let bot = bots::speaking(tx, turn)?;
+    let flow = id.to_string();
+    let said = |grant_id, refused: Option<&str>| Retried {
+        flow_id: id,
+        grant_id,
+        refused: refused.map(str::to_owned),
+    };
+    let found: Option<(String, String, bool, bool)> = tx
+        .query_row(
+            &format!(
+                "SELECT p.project_id,f.phase,f.retried_by IS NOT NULL,f.why_json IS NOT NULL FROM {FROM} WHERE f.id=?"
+            ),
+            [&flow],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let mut its = None;
+    if let Some(found) = found
+        && bots::allows(tx, &bot, &found.0)?
+    {
+        its = Some(found);
+    }
+    let Some((project, phase, tried, step)) = its else {
+        let why = "there is no such work in a project of yours";
+        return Ok(said(None, Some(why)));
+    };
+    let grant = match bots::may_retry(tx, &bot, &project)? {
+        Ok(grant) => grant,
+        Err(why) => return Ok(said(None, Some(why))),
+    };
+    let why = match phase.as_str() {
+        _ if tried => Some(
+            "a Bot had it tried again already, and no step of it succeeded since, so it is for the user",
+        ),
+        "paused" if step => None,
+        "paused" => Some("no step of it failed, so there is nothing to try; the user decides"),
+        _ => Some("it is not paused now"),
+    };
+    if why.is_some() {
+        return Ok(said(Some(grant), why));
+    }
+    match again(tx, &flow, Some(&grant)) {
+        Ok(()) => Ok(said(Some(grant), None)),
+        Err(StoreError::CannotRun(why)) => Ok(said(Some(grant), Some(why))),
+        Err(e) => Err(e),
+    }
 }
 
 impl FlowStore for StorePool {
@@ -844,7 +957,7 @@ impl FlowStore for StorePool {
     async fn flows(&self, project: ProjectId, most: u32) -> StoreResult<Vec<FlowView>> {
         self.reading(move |db| {
             let all = flows(db, "p.project_id", &project.to_string(), most)?;
-            Ok(all.into_iter().map(|(flow, _)| flow).collect())
+            Ok(all.into_iter().map(|(flow, ..)| flow).collect())
         })
         .await
     }
@@ -865,5 +978,15 @@ impl FlowStore for StorePool {
             resolve(tx, &flow, go_on)
         })
         .await
+    }
+
+    async fn retriable_flows(&self, bot: AgentId, most: u32) -> StoreResult<Vec<Retriable>> {
+        self.reading(move |db| retriable(db, &bot.to_string(), most))
+            .await
+    }
+
+    async fn retry_flow(&self, turn: PhysicalSessionId, flow: FlowId) -> StoreResult<Retried> {
+        self.queued(move |tx| retry(tx, &turn.to_string(), flow))
+            .await
     }
 }

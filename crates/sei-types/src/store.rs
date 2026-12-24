@@ -2408,13 +2408,17 @@ impl FeedCard {
         }
     }
 
-    /// Those that failed in one project for the same reason are one thing to look at. Each is
-    /// still answered by itself.
-    pub fn cause(&self) -> Option<(&str, &str, &str)> {
-        let why = self.details["reason"]
-            .as_str()
-            .filter(|_| self.kind == "failed")?;
-        Some((&self.kind, self.project_id.as_deref()?, why))
+    /// Those that failed in one project for the same reason are one thing to look at, and so are
+    /// those that one workflow of an installed plugin left for the same reason. Each is still
+    /// answered by itself.
+    pub fn cause(&self) -> Option<[&str; 4]> {
+        let detail = |name: &str| self.details[name].as_str();
+        let (of, workflow) = match self.kind.as_str() {
+            "failed" => (self.project_id.as_deref()?, ""),
+            "workflow" => (detail("plugin_id")?, detail("workflow")?),
+            _ => return None,
+        };
+        Some([&self.kind, of, workflow, detail("reason")?])
     }
 }
 
@@ -3850,6 +3854,27 @@ pub struct FlowView {
     pub updated_at: String,
 }
 
+/// Paused work that a Bot may have tried again. Why it paused is not here, because that may repeat
+/// what somebody wrote outside.
+#[derive(Clone, Debug, Serialize)]
+pub struct Retriable {
+    pub id: crate::id::FlowId,
+    pub plugin: crate::id::PluginId,
+    pub workflow: String,
+    pub project: crate::id::ProjectId,
+    pub paused_at: String,
+}
+
+/// What came of a Bot asking for that.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Retried {
+    pub flow_id: crate::id::FlowId,
+    /// The permission that it asked by, if it has one.
+    pub grant_id: Option<String>,
+    /// Why it was not accepted. Nothing changed then, and it does not count.
+    pub refused: Option<String>,
+}
+
 /// A step that is due.
 #[derive(Clone, Debug)]
 pub struct DueFlow {
@@ -4272,6 +4297,14 @@ pub trait FlowStore {
         seen: &str,
         go_on: bool,
     ) -> StoreResult<()>;
+    /// The oldest of those that this Bot may have tried again now.
+    async fn retriable_flows(&self, bot: AgentId, most: u32) -> StoreResult<Vec<Retriable>>;
+    /// The Bot whose turn this is has a paused one tried again, once.
+    async fn retry_flow(
+        &self,
+        turn: PhysicalSessionId,
+        flow: crate::id::FlowId,
+    ) -> StoreResult<Retried>;
 }
 
 /// Chat services: what came from there, and what goes there.
@@ -4676,6 +4709,13 @@ pub enum BotChange {
         max_open: u32,
         days: u32,
     },
+    /// It may have each paused work of a plugin in this project tried again once, on the model it
+    /// has now.
+    AllowPluginRetry {
+        project_id: crate::id::ProjectId,
+        days: u32,
+    },
+    /// Ends both.
     ProposeFirst {
         project_id: crate::id::ProjectId,
     },
@@ -4698,7 +4738,9 @@ pub struct DispatchGrant {
     pub id: String,
     pub project_id: crate::id::ProjectId,
     pub model: String,
-    pub max_open: u32,
+    /// Only for starting Tasks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_open: Option<u32>,
     pub expires_at: String,
     /// Why it no longer holds, if it does not.
     pub revoked_reason: Option<String>,
@@ -4716,6 +4758,8 @@ pub struct BotView {
     pub projects: Vec<crate::id::ProjectId>,
     pub choice: Option<Choice>,
     pub dispatch: Vec<DispatchGrant>,
+    /// Where it may have paused work of plugins tried again.
+    pub plugin_retry: Vec<DispatchGrant>,
     /// Tasks it proposed that wait for an answer.
     pub proposals: Vec<crate::id::WorkItemId>,
     /// Tasks whose history it may read.

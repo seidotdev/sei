@@ -811,6 +811,146 @@ fn work_that_waits_goes_on_in_another_version_and_what_it_sent_is_not_sent_again
     );
 }
 
+#[test]
+fn work_paused_for_one_reason_is_one_card_and_a_bot_tries_it_again_once() {
+    let r = Requested::new();
+    assert!(r.author.sei(&["plugin", "key", "mine"]).status.success());
+    let pack = |version: &str, output: &str| {
+        r.package("ci", version, Some("mine"), |manifest, program| {
+            manifest["workflows"]["ci.again"]["once_for"] = json!("after");
+            *program =
+                format!("#!/bin/sh\nread -r call\necho '{{\"done\":{{\"output\":{output}}}}}'\n");
+        })
+    };
+    // It wants a Task to go on that there is not, so each step is refused.
+    let plugin = r.approve(&pack("1", r#"{"again":{"say":"Go on"},"state":1}"#));
+    let address = r.listens(&plugin);
+    for sha in ["c1", "c2", "c3"] {
+        let event = json!({ "ref": "refs/heads/main", "after": sha, "before": "c0",
+            "sender": { "login": "ann" }, "repository": { "full_name": "acme/api" } });
+        assert_eq!(
+            channels::post(&address, "push", sha, &event.to_string(), KEY),
+            202
+        );
+    }
+    let flows = || {
+        let all = ["plugin", "flows", "--project", &r.s.project, "--json"];
+        r.s.json(&all)["flows"].as_array().unwrap().clone()
+    };
+    let all_are = |phase: &str| flows().len() == 3 && flows().iter().all(|f| f["phase"] == phase);
+    wait_for("them to pause", || all_are("paused"));
+    let paused = || {
+        let all = r.s.json(&["feed", "list", "--json"])["cards"].take();
+        let mut all = all.as_array().unwrap().clone();
+        all.retain(|card| card["kind"] == "workflow");
+        all
+    };
+    let cards = paused();
+    assert!(cards.len() == 3 && cards.iter().all(|card| card["same_cause"] == 3));
+    let shown = r.s.done(&["feed", "list"]);
+    assert_eq!(shown.matches("no Task yet").count(), 1, "{shown}");
+    assert!(shown.contains("3 pieces of work were paused"), "{shown}");
+
+    // To start Tasks is another permission. Each is shown, and taken back by its ID.
+    let bot = [
+        "bot",
+        "create",
+        "@keeper",
+        "--specialty",
+        "CI",
+        "--harness",
+        "codex",
+    ];
+    r.s.done(&[&bot[..], &["--projects", &r.s.project]].concat());
+    let policy = |more: &[&str]| {
+        let set = ["bot", "policy", "set", "keeper", "--project", &r.s.project];
+        r.s.done(&[&set[..], more].concat())
+    };
+    let view = || r.s.json(&["bot", "status", "keeper", "--json"]);
+    let id = view()["id"].as_str().unwrap().to_owned();
+    let log =
+        r.s.dir
+            .path()
+            .join("space/bots")
+            .join(&id)
+            .join("turns.log.diary");
+    let ask = |tool: &str, given: &Value| -> Value {
+        let say = format!("fake:diary {tool} {given}");
+        r.s.done(&["bot", "send", "keeper", &say]);
+        let got: Value = serde_json::from_slice(&fs::read(&log).unwrap()).unwrap();
+        serde_json::from_str(got["contentItems"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    policy(&["--allow-dispatch"]);
+    let one = json!({ "flow": cards[0]["card_id"] });
+    let said = ask("sei_retry_workflow", &one);
+    assert_eq!(
+        (&said["state"], &said["grant_id"]),
+        (&json!("refused"), &Value::Null)
+    );
+    assert_eq!(ask("sei_board", &json!({}))["paused_workflows"], json!([]));
+    let said = policy(&["--allow-plugin-retry"]);
+    let grant = view()["plugin_retry"][0]["id"].as_str().unwrap().to_owned();
+    assert!(
+        said.contains("starts Tasks by itself") && said.contains(&grant),
+        "{said}"
+    );
+
+    // Why it paused may repeat what somebody wrote outside, so a Bot is not told.
+    let board = ask("sei_board", &json!({}))["paused_workflows"].take();
+    assert_eq!(board.as_array().unwrap().len(), 3);
+    assert!(!board.to_string().contains("no Task yet"), "{board}");
+    assert_eq!(
+        (&board[0]["plugin"], &board[0]["workflow"]),
+        (&json!(plugin), &json!("ci.again"))
+    );
+    let tries = || {
+        let calls = ["plugin", "calls", "--project", &r.s.project, "--json"];
+        r.s.done(&calls).matches("ci.again").count()
+    };
+    let before = tries();
+    let said = ask("sei_retry_workflow", &one);
+    assert_eq!(
+        (&said["state"], &said["grant_id"]),
+        (&json!("accepted"), &json!(grant))
+    );
+    wait_for("the one try", || tries() > before);
+    wait_for("it to pause again", || all_are("paused"));
+    assert_eq!(tries(), before + 1);
+    assert_eq!(ask("sei_retry_workflow", &one)["state"], "refused");
+    // Which Bot, by which permission, for what and with what answer: all in its history.
+    let kept: Vec<String> = facts(r.s.dir.path(), &id)
+        .into_iter()
+        .filter(|(kind, _)| kind == "tool.result")
+        .map(|(_, fact)| fact["content_blocks"][0]["text"].to_string())
+        .filter(|said| said.contains(one["flow"].as_str().unwrap()) && said.contains("state"))
+        .collect();
+    let with = |of: &str| kept.iter().filter(|said| said.contains(of)).count();
+    assert_eq!(
+        (with("accepted"), with("refused"), with(&grant)),
+        (1, 2, 2),
+        "{kept:?}"
+    );
+    let said = policy(&["--propose-first"]);
+    assert_eq!(said.matches("withdrawn: ").count(), 2, "{said}");
+    assert!(
+        said.contains(&grant) && said.contains("asks first"),
+        "{said}"
+    );
+
+    // The command that the list prints is the one answer to all of them.
+    assert_eq!(
+        r.approve(&pack("2", r#"{"done":"All good","state":null}"#)),
+        plugin
+    );
+    let shown = r.s.done(&["feed", "list"]);
+    let (_, all) = shown.split_once("try 3 again: sei ").expect(&shown);
+    let all: Vec<_> = all.lines().next().unwrap().split(' ').collect();
+    assert_eq!(r.s.done(&all).matches("done: retry").count(), 3);
+    wait_for("them to end", || all_are("done"));
+    assert!(paused().is_empty());
+    r.s.refused(&all);
+}
+
 /// Counts how often it was called.
 const COUNTS: &str = r#"#!/usr/bin/env python3
 import json, sys

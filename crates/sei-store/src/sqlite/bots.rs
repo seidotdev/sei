@@ -20,6 +20,10 @@ use serde_json::{Value, json};
 const CREATE: &str = "bot.create";
 const CHANGE: &str = "bot.change";
 const PROPOSE: &str = "bot.propose";
+/// What a Bot may do by itself in a project: start single Tasks, and have paused work of plugins
+/// tried again. One says nothing about the other.
+const START: &str = "leaf_task";
+const RETRY: &str = "plugin_retry";
 /// Suggestions of one Bot that may wait for an answer at the same time.
 const WAITING: i64 = 20;
 /// Longest a Bot may start work by itself before somebody has to say so again.
@@ -122,7 +126,8 @@ fn views(db: &Connection, only: Option<&str>) -> Result<Vec<BotView>> {
             Ok(BotView {
                 projects: scope(db, &id)?,
                 choice: choice(db, &id)?,
-                dispatch: grants(db, &id)?,
+                dispatch: grants(db, &id, START)?,
+                plugin_retry: grants(db, &id, RETRY)?,
                 proposals: proposals(db, &id)?,
                 reads: reads(db, &id)?,
                 id: id.parse().map_err(|_| StoreError::Reconcile)?,
@@ -142,17 +147,17 @@ fn view(db: &Connection, id: &str) -> Result<BotView> {
 }
 
 /// The latest say about each project, also when it holds no longer.
-fn grants(db: &Connection, bot: &str) -> Result<Vec<DispatchGrant>> {
+fn grants(db: &Connection, bot: &str, what: &str) -> Result<Vec<DispatchGrant>> {
     let mut query = db.prepare_cached(&format!(
         "SELECT id,project_id,model,policy_json->>'$.max_open',expires_at,
            coalesce(revoked_reason,CASE WHEN expires_at<={NOW} THEN 'expired' WHEN suspended_at IS NOT NULL THEN 'suspended' END)
-         FROM standing_grants g WHERE bot_id=? AND grant_kind='auto_dispatch' AND scope='leaf_task' AND rowid=(SELECT max(rowid)
-           FROM standing_grants o WHERE o.bot_id=g.bot_id AND o.project_id=g.project_id AND o.grant_kind='auto_dispatch' AND o.scope='leaf_task')
+         FROM standing_grants g WHERE bot_id=? AND grant_kind='auto_dispatch' AND scope=? AND rowid=(SELECT max(rowid)
+           FROM standing_grants o WHERE o.bot_id=g.bot_id AND o.project_id=g.project_id AND o.grant_kind='auto_dispatch' AND o.scope=g.scope)
          ORDER BY project_id"
     ))?;
-    type Row = (String, String, String, u32, String, Option<String>);
+    type Row = (String, String, String, Option<u32>, String, Option<String>);
     let rows: Vec<Row> = query
-        .query_map([bot], |r| {
+        .query_map([bot, what], |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -295,15 +300,74 @@ fn bind(tx: &Transaction<'_>, bot: &str, project: ProjectId) -> Result<()> {
     Ok(())
 }
 
-fn revoke(tx: &Transaction<'_>, bot: &str, project: &str, why: &str) -> Result<()> {
+fn revoke(tx: &Transaction<'_>, bot: &str, project: &str, what: &str, why: &str) -> Result<()> {
     tx.execute(
         &format!(
             "UPDATE standing_grants SET revoked_at={NOW},revoked_reason=?
-             WHERE bot_id=? AND project_id=? AND grant_kind='auto_dispatch' AND scope='leaf_task' AND revoked_at IS NULL"
+             WHERE bot_id=? AND project_id=? AND grant_kind='auto_dispatch' AND scope=? AND revoked_at IS NULL"
         ),
-        (why, bot, project),
+        (why, bot, project, what),
     )?;
     Ok(())
+}
+
+/// The user lets this Bot do one of the two in a project, in place of what was said before.
+fn grant(
+    tx: &Transaction<'_>,
+    by: &StoreCaller,
+    bot: &BotView,
+    project: &ProjectId,
+    days: u32,
+    (what, policy): (&str, Value),
+) -> Result<()> {
+    estop::refuse_new(tx, None)?;
+    let (id, project) = (bot.id.to_string(), project.to_string());
+    if !allows(tx, &id, &project)? {
+        return Err(StoreError::CannotRun(
+            "the Bot does not work in this project",
+        ));
+    }
+    if days == 0 || days > MOST_DAYS {
+        return Err(StoreError::CannotRun("it holds for 1 to 90 days"));
+    }
+    let choice = bot.choice.as_ref().ok_or(StoreError::CannotRun(
+        "choose what the Bot runs on first; the permission holds for that model only",
+    ))?;
+    let (member, device) = match by {
+        StoreCaller::Device { id, member_id } => (member_id.as_str(), Some(id.to_string())),
+        _ => (handoff::LOCAL_OWNER, None),
+    };
+    revoke(tx, &id, &project, what, "replaced")?;
+    tx.execute(
+        &format!("INSERT INTO standing_grants(id,bot_id,project_id,scope,model,grant_kind,policy_json,granted_by_member,granted_by_device,expires_at,created_at)
+         VALUES(?,?,?,?,?,'auto_dispatch',?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||?||' days'),{NOW})"),
+        (format!("grt_{}", ulid::Ulid::generate()), &id, &project, what, runs_on(choice),
+         policy.to_string(), member, device, days),
+    )?;
+    Ok(())
+}
+
+/// The permission by which this Bot may have paused work of plugins in a project tried again, or
+/// why it may not now.
+pub(super) fn may_retry(
+    db: &Connection,
+    bot: &str,
+    project: &str,
+) -> Result<std::result::Result<String, &'static str>> {
+    if estop::refuse_new(db, None).is_err() {
+        return Ok(Err("the user stopped everything"));
+    }
+    let model = choice(db, bot)?.map(|choice| runs_on(&choice));
+    let grant = db
+        .prepare_cached(&format!(
+            "SELECT g.id FROM standing_grants g JOIN agents b ON b.id=g.bot_id JOIN projects p ON p.id=g.project_id
+             WHERE g.bot_id=? AND g.project_id=? AND g.model=? AND g.grant_kind='auto_dispatch' AND g.scope='{RETRY}'
+               AND g.revoked_at IS NULL AND g.suspended_at IS NULL AND g.expires_at>{NOW} AND b.paused_at IS NULL AND {IN_SCOPE}
+             ORDER BY g.rowid DESC LIMIT 1"
+        ))?
+        .query_row((bot, project, model), |r| r.get(0))
+        .optional()?;
+    Ok(grant.ok_or("the user does not let you have work in this project tried again"))
 }
 
 /// The user turns down what came of `task`. If a Bot thought of it, nothing of the kind starts
@@ -384,35 +448,21 @@ fn change(
             max_open,
             days,
         } => {
-            estop::refuse_new(tx, None)?;
-            let project = project_id.to_string();
-            if !allows(tx, &id, &project)? {
+            if *max_open == 0 {
                 return Err(StoreError::CannotRun(
-                    "the Bot does not work in this project",
+                    "it needs a number of open Tasks of at least 1",
                 ));
             }
-            if *max_open == 0 || *days == 0 || *days > MOST_DAYS {
-                return Err(StoreError::CannotRun(
-                    "it needs a number of open Tasks of at least 1, for 1 to 90 days",
-                ));
-            }
-            let choice = before.choice.as_ref().ok_or(StoreError::CannotRun(
-                "choose what the Bot runs on first; the permission holds for that model only",
-            ))?;
-            let (member, device) = match by {
-                StoreCaller::Device { id, member_id } => (member_id.as_str(), Some(id.to_string())),
-                _ => (handoff::LOCAL_OWNER, None),
-            };
-            revoke(tx, &id, &project, "replaced")?;
-            tx.execute(
-                &format!("INSERT INTO standing_grants(id,bot_id,project_id,scope,model,grant_kind,policy_json,granted_by_member,granted_by_device,expires_at,created_at)
-                 VALUES(?,?,?,'leaf_task',?,'auto_dispatch',?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||?||' days'),{NOW})"),
-                (format!("grt_{}", ulid::Ulid::generate()), &id, &project, runs_on(choice),
-                 json!({ "max_open": max_open }).to_string(), member, device, days),
-            )?;
+            let policy = json!({ "max_open": max_open });
+            grant(tx, by, &before, project_id, *days, (START, policy))?;
+        }
+        BotChange::AllowPluginRetry { project_id, days } => {
+            grant(tx, by, &before, project_id, *days, (RETRY, json!({})))?;
         }
         BotChange::ProposeFirst { project_id } => {
-            revoke(tx, &id, &project_id.to_string(), "withdrawn")?;
+            for what in [START, RETRY] {
+                revoke(tx, &id, &project_id.to_string(), what, "withdrawn")?;
+            }
         }
         BotChange::ReadTask { task_id, allow } => {
             if before.role == sei_types::schema::BotRole::SpaceCoordinator {

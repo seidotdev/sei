@@ -13,7 +13,7 @@ use sei_types::{
     event::Outcome,
     id::{
         AgentId, ButtonId, ChannelBindingId, ConnectorId, DeviceId, DraftId, EffectId, EventId,
-        ProjectId, QueueItemId, WorkItemId, WorkspaceId,
+        FlowId, ProjectId, QueueItemId, WorkItemId, WorkspaceId,
     },
     limit::{Reached, Window},
     memory::{Memory, MemoryChange, NewNote, Note},
@@ -1063,9 +1063,13 @@ fn nothing_starts_by_itself_past_what_somebody_allowed() {
     };
     let elsewhere = project(&s.pool, "gamma");
     assert!(why(allow("where", bot, elsewhere, 1, 1)).contains("does not work in this project"));
-    for (open, days) in [(0, 1), (1, 0), (1, 91)] {
+    for (open, days, says) in [
+        (0, 1, "at least 1"),
+        (1, 0, "1 to 90 days"),
+        (1, 91, "1 to 90 days"),
+    ] {
         let key = format!("{open} {days}");
-        assert!(why(allow(&key, bot, s.a, open, days)).contains("at least 1"));
+        assert!(why(allow(&key, bot, s.a, open, days)).contains(says));
     }
     let vague = BotDraft {
         choice: None,
@@ -7103,4 +7107,235 @@ fn a_phone_has_one_registration_that_ends_with_its_access() {
     assert!(!block_on(s.pool.push_retire(phone)).unwrap());
     block_on(s.pool.push_forget("a")).unwrap();
     assert_eq!(states().len(), 2);
+}
+
+#[test]
+fn a_bot_has_paused_work_tried_again_once_and_only_while_the_user_lets_it() {
+    use sei_plugin::workflow::Next;
+    let s = space();
+    let bot = s.create(&draft("keeper", &[s.a])).unwrap().id;
+    let other = s.create(&draft("other", &[s.b])).unwrap().id;
+    let new = ChannelDraft {
+        kind: "github".into(),
+        credential: "own".into(),
+        project_id: s.a,
+        bot_id: None,
+        allow: vec!["ann".into()],
+    };
+    let channel = block_on(s.pool.connect_channel(&new)).unwrap().channel_id;
+    let channel: ConnectorId = channel.parse().unwrap();
+    let content = PluginContent {
+        package: "example/ci".into(),
+        source: "https://example.com/ci".into(),
+        publisher: Some("key".into()),
+        version: "1".into(),
+        digest: "1".repeat(64),
+        manifest: json!({ "workflows": { "ci.triage": { "version": 1, "about": "a", "once_for": "sha" } } }),
+        asks: Default::default(),
+    };
+    let plugin = block_on(s.pool.install_plugin(s.a, &content)).unwrap();
+    let rule = Rule {
+        plugin: plugin.id,
+        workflow: "ci.triage".into(),
+        version: 1,
+        channel,
+        kinds: vec!["push".into()],
+        says: Default::default(),
+        starts: false,
+    };
+    block_on(s.pool.add_rule(&rule)).unwrap();
+    let due = |id: FlowId| {
+        let all = block_on(s.pool.due_flows(50)).unwrap();
+        all.into_iter().find(|due| due.id == id)
+    };
+    let step = |due: &DueFlow, came: &Stepped| {
+        block_on(s.pool.step_flow(due.id, due.revision, came)).unwrap()
+    };
+    let phase = |id: FlowId| {
+        let all = block_on(s.pool.flows(s.a, 50)).unwrap();
+        all.into_iter().find(|flow| flow.id == id).unwrap().phase
+    };
+    // Until nothing tries it again by itself.
+    let fail = |id: FlowId, why: &str| {
+        let mut times = 0;
+        while let Some(now) = due(id) {
+            assert!(step(&now, &Stepped::Failed(why.into())));
+            times += 1;
+            let soon =
+                "UPDATE plugin_flows SET due_at='2020-01-01T00:00:00.000Z' WHERE phase='ready'";
+            s.db().execute(soon, []).unwrap();
+        }
+        assert_eq!(phase(id), "paused");
+        times
+    };
+    let begin = |sha: &str| {
+        let mut new = happens(sha, sha, "push");
+        new.body = json!({ "sha": sha });
+        block_on(s.pool.event(channel, &new)).unwrap();
+        block_on(s.pool.flows(s.a, 1)).unwrap()[0].id
+    };
+    let paused = |sha: &str, why: &str| {
+        let id = begin(sha);
+        assert_eq!(fail(id, why), 5);
+        id
+    };
+    let (one, two, three) = (
+        paused("1", "no net"),
+        paused("2", "no net"),
+        paused("3", "odd"),
+    );
+
+    // What is paused for one reason is one thing to look at, and each still has its own version.
+    let card = |id: FlowId| {
+        let mut all = s.cards().into_iter();
+        all.find(|card| card.card_id == id.to_string()).unwrap()
+    };
+    let cause = |id| card(id).cause().map(|cause| cause.map(str::to_owned));
+    assert!(cause(one).is_some() && cause(one) == cause(two) && cause(one) != cause(three));
+    assert_ne!(card(one).version, card(two).version);
+
+    let turn = s.turn(bot, "look", true);
+    let retry = |flow| block_on(s.pool.retry_flow(turn.physical_session_id, flow)).unwrap();
+    let may = |bot| {
+        let all = block_on(s.pool.retriable_flows(bot, 50)).unwrap();
+        all.into_iter().map(|flow| flow.id).collect::<Vec<_>>()
+    };
+    let refused = |flow, why: &str| {
+        let was = phase(flow);
+        let said = retry(flow).refused.unwrap();
+        assert!(said.contains(why), "{said}");
+        assert_eq!(phase(flow), was);
+    };
+    let allow = |key: &str, bot, project_id| {
+        s.change(
+            key,
+            bot,
+            BotChange::AllowPluginRetry {
+                project_id,
+                days: 30,
+            },
+        )
+    };
+    let start = |key: &str| {
+        let to = BotChange::AllowDispatch {
+            project_id: s.a,
+            max_open: 1,
+            days: 30,
+        };
+        s.change(key, bot, to).unwrap()
+    };
+    // To start Tasks is another permission, and neither replaces the other.
+    let dispatch = start("start").dispatch[0].id.clone();
+    refused(one, "does not let you");
+    assert!(may(bot).is_empty());
+    allow("before", bot, s.a).unwrap();
+    let view = allow("retry", bot, s.a).unwrap();
+    let grant = view.plugin_retry[0].id.clone();
+    assert_eq!(view.dispatch[0].id, dispatch);
+    assert_eq!(view.dispatch[0].revoked_reason, None);
+    assert!(why(allow("theirs", bot, s.b)).contains("does not work in this project"));
+    allow("b", other, s.b).unwrap();
+    assert_eq!(may(bot), [one, two, three], "the oldest first");
+    assert!(may(other).is_empty());
+    let theirs = s.turn(other, "their look", true);
+    let said = block_on(s.pool.retry_flow(theirs.physical_session_id, one)).unwrap();
+    assert!(said.refused.unwrap().contains("no such work") && said.grant_id.is_none());
+
+    // It is tried once. Then the user decides, and what the user does gives the Bot no new try.
+    let done = retry(one);
+    assert_eq!((done.grant_id, done.refused), (Some(grant.clone()), None));
+    assert_eq!(may(bot), [two, three]);
+    refused(one, "tried again already");
+    assert_eq!(fail(one, "no net"), 1);
+    refused(one, "tried again already");
+    let answer = |id| block_on(s.pool.resolve_flow(id, &card(id).version, true));
+    answer(one).unwrap();
+    assert_eq!(
+        fail(one, "no net"),
+        5,
+        "the user's own try goes on as before"
+    );
+    refused(one, "tried again already");
+    assert_eq!(may(bot), [two, three]);
+    // A step that succeeded makes it new.
+    answer(one).unwrap();
+    let wait =
+        json!({ "wait": { "on": ["push"], "match": { "sha": "9" }, "hours": 1 }, "state": 1 });
+    let next = Stepped::Next(plugin.generation, Box::new(Next::read(&wait).unwrap()));
+    assert!(step(&due(one).unwrap(), &next));
+    refused(one, "not paused now");
+    let late = "UPDATE plugin_flows SET due_at='2020-01-01T00:00:00.000Z' WHERE phase='waiting'";
+    s.db().execute(late, []).unwrap();
+    fail(one, "no net");
+    assert!(may(bot).contains(&one));
+
+    // What counts is what holds as it asks, not what it was shown.
+    let stop = block_on(s.pool.stop(&StoreCaller::Host, "stop", StopScope::Space)).unwrap();
+    refused(two, "stopped everything");
+    let go = (s.pool).release(&StoreCaller::Host, "go", StopScope::Space, &stop.at, &[]);
+    block_on(go).unwrap();
+    refused(two, "does not let you");
+    let restore = BotChange::Restore {
+        grant_id: grant.clone(),
+    };
+    s.change("restore", bot, restore).unwrap();
+    assert_eq!(may(bot).len(), 3);
+    let first = s.view(bot).choice.unwrap();
+    let mut another = first.clone();
+    another.model = Some("another".into());
+    s.change("model", bot, BotChange::Choose(another)).unwrap();
+    refused(two, "does not let you");
+    s.change("model back", bot, BotChange::Choose(first))
+        .unwrap();
+    refused(two, "does not let you");
+    allow("anew", bot, s.a).unwrap();
+    s.db()
+        .execute_batch(
+            "DROP TRIGGER trg_standing_grants_row_immutable;
+             UPDATE standing_grants SET expires_at='2020-01-01T00:00:00.000Z' WHERE revoked_at IS NULL",
+        )
+        .unwrap();
+    refused(two, "does not let you");
+    allow("later", bot, s.a).unwrap();
+    start("start later");
+    let ask = BotChange::ProposeFirst { project_id: s.a };
+    let view = s.change("ask", bot, ask).unwrap();
+    for held in [&view.dispatch[0], &view.plugin_retry[0]] {
+        assert_eq!(held.revoked_reason.as_deref(), Some("withdrawn"));
+    }
+    refused(two, "does not let you");
+    let bind = |key: &str, bind, unbind| s.change(key, bot, BotChange::Projects { bind, unbind });
+    allow("last", bot, s.a).unwrap();
+    bind("off", vec![], vec![s.a]).unwrap();
+    refused(two, "no such work");
+    bind("on", vec![s.a], vec![]).unwrap();
+    refused(two, "does not let you");
+
+    // Without its plugin nothing can go on, and asking for that uses nothing up.
+    allow("once more", bot, s.a).unwrap();
+    assert_eq!(may(bot).len(), 3);
+    let option = |id| card(id).options.remove(0);
+    assert!(option(two).id == "retry" && option(two).refused.is_none());
+    // Where no step failed there is none to try, and what to do about it is the user's to say.
+    let why_it_went = |to: &str| {
+        let set = format!("UPDATE plugin_flows SET why_json={to} WHERE id='{three}'");
+        s.db().execute(&set, []).unwrap();
+    };
+    let kept = "SELECT why_json FROM plugin_flows WHERE id=?";
+    let kept: String = (s.db())
+        .query_row(kept, [three.to_string()], |r| r.get(0))
+        .unwrap();
+    why_it_went("NULL");
+    assert!(!may(bot).contains(&three));
+    refused(three, "no step of it failed");
+    why_it_went(&format!("'{}'", kept.replace('\'', "''")));
+    block_on(s.pool.remove_plugin(plugin.id)).unwrap();
+    assert!(may(bot).is_empty());
+    let said = retry(two);
+    assert!(said.grant_id.is_some() && said.refused.unwrap().contains("nothing is there"));
+    let gone = option(two).refused.unwrap();
+    assert!(gone.contains("nothing is there"), "{gone}");
+    let used = "SELECT count(*) FROM plugin_flows WHERE retried_by IS NOT NULL";
+    let used: i64 = s.db().query_row(used, [], |r| r.get(0)).unwrap();
+    assert_eq!(used, 0);
 }

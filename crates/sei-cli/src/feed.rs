@@ -206,8 +206,9 @@ fn show(found: &Value) {
             text(found, "oldest_at")
         );
     }
-    for card in cards {
-        let version: String = text(card, "version").chars().take(8).collect();
+    let short = |card: &Value| text(card, "version").chars().take(8).collect::<String>();
+    for (nth, card) in cards.iter().enumerate() {
+        let version = short(card);
         let mark = match card["needs_you"] == true {
             _ if card["urgent"] == true => "!!",
             true => "! ",
@@ -291,6 +292,36 @@ fn show(found: &Value) {
         }
         if details["reworded"] == true {
             println!("    its text was changed after this run began");
+        }
+        // Paused for one reason, so one command answers exactly those that are listed.
+        let count = card["same_cause"].as_u64().unwrap_or(1);
+        let same = cards[nth + 1..].iter();
+        let same: Vec<_> = same.take_while(|card| card["leads"] == false).collect();
+        if card["kind"] == "workflow" && !same.is_empty() {
+            println!("    {count} pieces of work were paused for this reason");
+            let listed = same.len() as u64 + 1;
+            if listed < count {
+                println!("    {listed} of them are listed, and the next ones after these");
+            }
+            let retry = |option: &Value| option["id"] == "retry" && option["refused"].is_null();
+            let can = |card: &&Value| {
+                let options = card["options"].as_array();
+                options.is_some_and(|options| options.iter().any(retry))
+            };
+            let mut all = std::iter::once(card).chain(same).filter(can);
+            let first = all.next();
+            let also: Vec<_> = all
+                .map(|card| format!("{}@{}", text(card, "card_id"), short(card)))
+                .collect();
+            if let Some(first) = first.filter(|_| !also.is_empty()) {
+                println!(
+                    "    try {} again: sei feed respond {} retry --seen {} --also {}",
+                    also.len() + 1,
+                    text(first, "card_id"),
+                    short(first),
+                    also.join(",")
+                );
+            }
         }
         for option in card["options"].as_array().into_iter().flatten() {
             let refused = match option["refused"].as_str() {

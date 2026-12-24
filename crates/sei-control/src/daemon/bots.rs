@@ -122,6 +122,10 @@ pub(super) async fn change(
             max_open: number("max_open")?,
             days: number("days")?,
         },
+        Some("allow_plugin_retry") => BotChange::AllowPluginRetry {
+            project_id: project_id(params)?,
+            days: number("days")?,
+        },
         Some("propose_first") => BotChange::ProposeFirst {
             project_id: project_id(params)?,
         },

@@ -421,8 +421,13 @@ impl Capture {
             self.fact(Some(format!("{id}#partial")), frozen);
         }
         let stopped = format!("{} was stopped before it reported a result", self.vendor);
-        for (id, _) in std::mem::take(&mut self.tools) {
-            self.observed(unknown(&id, &stopped));
+        for (id, tool) in std::mem::take(&mut self.tools) {
+            // One of Sei's own may have done its work, and nothing else says what it was about.
+            let what = match super::diary::ours(&tool.name) {
+                true => format!("{stopped}: {} {}", tool.name, tool.input),
+                false => stopped.clone(),
+            };
+            self.observed(unknown(&id, &what.chars().take(500).collect::<String>()));
         }
         if stays {
             let new: Vec<String> = self
@@ -485,4 +490,30 @@ fn unknown(id: &str, reason: &str) -> Value {
     json!({ "scope": "tool", "tool_call_id": id, "phase": "observation_lost",
         "outcome": "unknown", "reason": reason,
         "capture": { "source": "harness", "completeness": "unknown" } })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_call_of_seis_own_says_what_it_was_about() {
+        let mut capture = Capture::new("Codex");
+        let asked = json!({ "flow": "flw_1" });
+        capture.tool("own", "mcp__sei__sei_retry_workflow", &asked);
+        capture.tool("other", "shell", &json!({ "command": "make" }));
+        capture.close(false);
+        let mut said = HashMap::new();
+        for out in capture.take() {
+            let Out::Facts(facts) = out else { continue };
+            for fact in facts {
+                let lost = &fact["content"]["payload_json"];
+                assert_eq!(lost["phase"], "observation_lost");
+                let why = lost["reason"].as_str().unwrap().to_owned();
+                said.insert(lost["tool_call_id"].as_str().unwrap().to_owned(), why);
+            }
+        }
+        assert!(said["own"].contains("sei_retry_workflow") && said["own"].contains("flw_1"));
+        assert!(!said["other"].contains("make"));
+    }
 }

@@ -2,7 +2,8 @@
 //! only suggests: what comes of a suggestion is decided after the turn, without it.
 use crate::interaction::invalid;
 use sei_store::{
-    BotStore, DutyStore, FeedStore, MemoryStore, ProjectStore, TaskStore, sqlite::StorePool,
+    BotStore, DutyStore, FeedStore, FlowStore, MemoryStore, ProjectStore, TaskStore,
+    sqlite::StorePool,
 };
 use sei_types::{
     error::SeiError,
@@ -17,7 +18,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-/// Most Tasks one look at the board shows, newest first.
+/// Most Tasks one look at the board shows, newest first, and most paused work of plugins, the
+/// oldest first.
 const MOST_TASKS: usize = 50;
 /// Most text of a run's report on the board, in bytes.
 const REPORT: usize = 2000;
@@ -50,7 +52,33 @@ pub async fn answer(
                 .await?;
             let woken = store.woken_for(session.physical_session_id).await?;
             board["waiting"] = json!(woken);
+            let paused = store.retriable_flows(bot.id, MOST_TASKS as u32).await?;
+            board["paused_workflows"] = json!(paused);
             Ok(board)
+        }
+        // The answer is kept with the call in the Bot's history, which is the record of it.
+        Some("sei_retry_workflow") => {
+            let flow = asked["flow"].as_str().and_then(|id| id.parse().ok());
+            let flow = flow.ok_or_else(|| {
+                invalid("name the work by its ID in `paused_workflows` of sei_board")
+            })?;
+            let turn = session.physical_session_id;
+            let came = store.retry_flow(turn, flow).await?;
+            let mut told = json!({ "flow_id": came.flow_id, "grant_id": came.grant_id });
+            match came.refused {
+                Some(why) => {
+                    told["state"] = json!("refused");
+                    told["why"] = json!(why);
+                }
+                None => {
+                    told["state"] = json!("accepted");
+                    told["note"] = json!(
+                        "Its step is tried once, after this turn, so nobody knows yet how it ends. \
+                         If it fails, the user decides."
+                    );
+                }
+            }
+            Ok(told)
         }
         Some("sei_continue_task") => {
             let task = asked["task"].as_str().and_then(|id| id.parse().ok());

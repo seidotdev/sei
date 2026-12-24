@@ -151,21 +151,26 @@ pub enum Policy {
         bot: String,
         permission: String,
     },
-    /// Let it start single Tasks of one project, or have it ask again.
+    /// Let it do things by itself in one project, or have it ask again. Each permission is given
+    /// by itself and holds for the model that the Bot has now.
     Set {
         bot: String,
         #[arg(long)]
         project: String,
-        /// Start Tasks without asking, on the model that the Bot has now.
+        /// Start single Tasks without asking.
         #[arg(
             long,
             conflicts_with = "propose_first",
-            required_unless_present = "propose_first"
+            required_unless_present_any = ["propose_first", "allow_plugin_retry"]
         )]
         allow_dispatch: bool,
+        /// Have paused work of a plugin tried again without asking, each once.
+        #[arg(long, conflicts_with = "propose_first")]
+        allow_plugin_retry: bool,
+        /// Withdraw both permissions for this project.
         #[arg(long)]
         propose_first: bool,
-        /// How many of its Tasks may be open there at once.
+        /// How many of its Tasks may be open there at once, with `--allow-dispatch`.
         #[arg(long, value_name = "N", default_value_t = 1)]
         max_open: u32,
         /// How long this holds.
@@ -436,17 +441,49 @@ pub async fn run(home: &Path, action: Bot) -> Done {
                 bot,
                 project,
                 allow_dispatch,
-                propose_first: _,
+                allow_plugin_retry,
+                propose_first,
                 max_open,
                 days,
             } => {
                 by_a_person().map_err(fail)?;
-                let params = match allow_dispatch {
-                    true => json!({ "change": "allow_dispatch", "project_id": project,
-                        "max_open": max_open, "days": days }),
-                    false => json!({ "change": "propose_first", "project_id": project }),
-                };
-                dispatch(&change(home, &bot, params).await?);
+                if propose_first {
+                    let before = find(home, &bot).await?;
+                    let params = json!({ "change": "propose_first", "project_id": project });
+                    dispatch(&change(home, &bot, params).await?);
+                    let mut none = true;
+                    for (kind, what) in [
+                        ("dispatch", "starting Tasks"),
+                        ("plugin_retry", "having paused work tried again"),
+                    ] {
+                        let held = all(&before[kind]).filter(|grant| {
+                            grant["project_id"] == project.as_str()
+                                && (grant["revoked_reason"].is_null()
+                                    || grant["revoked_reason"] == "suspended")
+                        });
+                        for grant in held {
+                            println!("withdrawn: {what}, {}", line(text(grant, "id")));
+                            none = false;
+                        }
+                    }
+                    if none {
+                        println!("nothing was withdrawn: it had no permission there");
+                    }
+                    return Ok(());
+                }
+                if allow_dispatch {
+                    let params = json!({ "change": "allow_dispatch", "project_id": project,
+                        "max_open": max_open, "days": days });
+                    let done = change(home, &bot, params).await?;
+                    if !allow_plugin_retry {
+                        dispatch(&done);
+                    }
+                }
+                if allow_plugin_retry {
+                    let params = json!({ "change": "allow_plugin_retry", "project_id": project,
+                        "days": days });
+                    dispatch(&change(home, &bot, params).await?);
+                }
             }
         },
     }
@@ -637,5 +674,20 @@ fn dispatch(bot: &Value) {
             },
         };
         println!("  {}  {may}", project.as_str().unwrap_or_default());
+        let retry = all(&bot["plugin_retry"]).find(|g| g["project_id"] == *project);
+        if let Some(retry) = retry {
+            let id = line(text(retry, "id"));
+            match retry["revoked_reason"].as_str() {
+                None => println!(
+                    "    has paused work of plugins tried again once by itself on {}, until {}: {id}",
+                    line(text(retry, "model")),
+                    text(retry, "expires_at")
+                ),
+                Some("suspended") => println!(
+                    "    an emergency stop suspended {id}, by which it had paused work tried again"
+                ),
+                Some(_) => {}
+            }
+        }
     }
 }

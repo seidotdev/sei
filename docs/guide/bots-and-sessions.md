@@ -56,9 +56,10 @@ For side and private questions, the model has no tools and can change nothing. S
 
 Bot-initiated work, ambiguous or multi-task requests, and eyes-free voice commands start in propose-first mode: they create draft tasks for your approval before acting. A clear single task you submit directly to **`@sei`** or a project Bot on screen dispatches right away with a summary that names the target project and what it runs on, and how to cancel it (external writes, pushes, and merges still require explicit approval). Over time, you can grant standing approval for specific scopes without handing over blanket autonomy:
 
+- **One thing at a time** — Starting single Tasks and trying [paused work of a plugin](../cli/commands.md#work-that-a-plugin-carries-on) again are two separate approvals. Neither includes the other.
 - **Bound to Bot, project, scope, and model** — Every standing approval applies only to the specific Bot, single authorized project, action scope, and model you approved, so approving a shared specialist Bot on one project never grants automatic actions on another project.
 - **No silent trust transfer across models** — Switching a Bot to a different model automatically returns that scope to propose-first approval until you explicitly re-approve it.
-- **Instant fallback** — If you cancel a Task that the Bot suggested after its work was done, the standing approval for that project ends at once, and so does that of the [Goal check](./triggers.md#keep-watch-over-a-goal) it came from. `sei bot status` says why. Cancelling a Task before there is a result changes nothing.
+- **Instant fallback** — If you cancel a Task that the Bot suggested after its work was done, the standing approval to start Tasks in that project ends at once, and so does that of the [Goal check](./triggers.md#keep-watch-over-a-goal) it came from. `sei bot status` says why. Cancelling a Task before there is a result changes nothing.
 - **Suspended by an emergency stop** — An [emergency stop](../cli/commands.md#emergency-stop) for the whole Space suspends every standing approval. When you release the stop, you choose which approvals to restore.
 
 ### When a Bot Wakes Up
