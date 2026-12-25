@@ -41,10 +41,13 @@ if a_bot:
     log = log or os.path.join(os.getcwd(), "turns.log")
 aside = a_bot and os.path.basename(os.getcwd()) == "aside"
 
+def given():
+    settings = next(a[11:] for a in sys.argv if a.startswith("--settings="))
+    return json.loads(settings if settings.startswith("{") else open(settings).read())
+
 def led():
     # Settings come before the environment.
-    settings = next(a[11:] for a in sys.argv if a.startswith("--settings="))
-    settings = json.loads(settings if settings.startswith("{") else open(settings).read())
+    settings = given()
     env = settings.get("env", {})
     if fake_trial.HERE in env.get("ANTHROPIC_BASE_URL", "") and not settings.get("disableAllHooks"):
         sys.exit("the user's hooks would run in a trial")
@@ -56,10 +59,10 @@ def of_the_user():
 
 def goes_by():
     # What was given comes with what the user set. Lists are joined, so none can be emptied.
-    settings = next(a[11:] for a in sys.argv if a.startswith("--settings="))
-    settings = json.loads(settings if settings.startswith("{") else open(settings).read())
-    for key, more in of_the_user().items():
-        settings[key] = dict(more, **settings.get(key, {}))
+    settings, more = given(), of_the_user()
+    managed = more.pop("managed", {})
+    for key in {**more, **managed}:
+        settings[key] = {**more.get(key, {}), **settings.get(key, {}), **managed.get(key, {})}
     return {"effective": settings}
 
 # Sei tries it out. Like the real one it does then what the model says.

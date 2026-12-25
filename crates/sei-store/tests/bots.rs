@@ -7423,3 +7423,107 @@ fn a_bot_has_paused_work_tried_again_once_and_only_while_the_user_lets_it() {
     let used: i64 = s.db().query_row(used, [], |r| r.get(0)).unwrap();
     assert_eq!(used, 0);
 }
+
+#[test]
+fn what_may_go_out_because_a_device_said_so_ends_with_the_access_of_that_device() {
+    use sei_types::schema::{DeviceGrant, GrantTarget, Permission, RevocationReason::LostDevice};
+    let s = space();
+    let whole = GrantTarget::Space(block_on(s.pool.space_id()).unwrap());
+    let (phone, laptop) = (paired(&s, 'V'), paired(&s, 'W'));
+    let of = |device| (s.pool).acting(device, Permission::WorkspaceWrite, whole, false);
+    let rights = [Permission::WorkspaceWrite, Permission::GateApprove];
+    let rights = rights.map(|permission| DeviceGrant {
+        permission,
+        target: whole,
+    });
+    block_on(s.pool.set_access(phone, rights.into(), None)).unwrap();
+    let list = |names: &[&str]| -> Vec<sei_types::policy::OutboundGrant> {
+        serde_json::from_value(json!(names)).unwrap()
+    };
+    let set = |pool: &StorePool, names: &[&str]| {
+        block_on(pool.set_outbound(&StoreCaller::Host, s.a, list(names))).unwrap();
+    };
+    // Whoever changes the list says nothing about what was in it already.
+    let quoted = "svc:repo:/open?of=\"é\"";
+    set(&s.pool, &["llm:work:m1"]);
+    set(&of(phone), &["llm:work:m1", "llm:work:m2", quoted]);
+    set(
+        &of(laptop),
+        &["llm:work:m1", "llm:work:m2", quoted, "llm:work:m3"],
+    );
+
+    let plugin = |n: &str| {
+        let request = json!({ "version": 1, "about": "a", "method": "POST",
+            "url": "https://ci.example.com/builds", "input": { "type": "object" }, "answer": { "id": "id" } });
+        let of = json!({ "requests": { "build": request, "test": request } });
+        block_on(s.pool.install_plugin(s.a, &packed(n, of)))
+            .unwrap()
+            .id
+    };
+    let plugin = plugin("1");
+    let allow = |pool: &StorePool, name| {
+        block_on(pool.allow_request(plugin, name, "ci", &Default::default())).unwrap();
+    };
+    allow(&of(phone), "build");
+    allow(&of(laptop), "test");
+
+    // Three answers wait in one thread. The first was put off after the phone approved it.
+    let channel = s.channel();
+    let task = block_on(s.pool.intake(channel, &message("1", "42", "Hello?")));
+    let task = task.unwrap().unwrap();
+    s.accept(task).unwrap();
+    let run = s.run_in(task, "r1", s.sandbox()).unwrap();
+    let gate = block_on(
+        s.pool
+            .draft_reply(run.session.physical_session_id, "Approved"),
+    )
+    .unwrap();
+    let answer = GateAnswer {
+        gate_id: gate,
+        approve: true,
+        note: None,
+        choice: None,
+        idempotency_key: "yes".into(),
+    };
+    let by = StoreCaller::Device {
+        id: phone,
+        member_id: "owner".into(),
+    };
+    block_on(s.pool.resolve_gate(&by, &answer)).unwrap();
+    let to = block_on(s.pool.threads()).unwrap()[0].thread_id.parse();
+    let to: ChannelBindingId = to.unwrap();
+    block_on(of(phone).reply("k1", to, "Written there")).unwrap();
+    block_on(of(laptop).reply("k2", to, "Written here")).unwrap();
+    let (first, text) = s.sends(channel);
+    assert_eq!(text, "Approved");
+    s.part_is(&first, PartFact::Later(0));
+
+    // An older copy hears of it from the record outside of it.
+    let home = s._dir.path().join("space");
+    let old = s._dir.path().join("old");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::set_permissions(&old, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    s.pool.backup(&old.join("sei.db")).unwrap();
+    let ready = block_on(s.pool.next_part(channel)).unwrap();
+    assert!(matches!(ready, NextPart::Send { .. }));
+    block_on(s.pool.revoke_device(phone, LostDevice)).unwrap();
+    std::fs::create_dir(old.join("revoked")).unwrap();
+    let record = format!("revoked/{phone}.json");
+    std::fs::copy(home.join(&record), old.join(&record)).unwrap();
+    for pool in [&s.pool, &StorePool::open(&old).unwrap()] {
+        let left = block_on(pool.outbound(s.a)).unwrap();
+        assert_eq!(left, list(&["llm:work:m1", "llm:work:m3"]));
+        let left = block_on(pool.plugin_requests(s.a)).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].request, "test");
+    }
+
+    // Nor does the one go that was about to. The one of the laptop does not wait for them.
+    assert!(!block_on(s.pool.claim_part(&first)).unwrap());
+    assert_eq!(s.sends(channel).1, "Written here");
+    let all = block_on(s.pool.messages(Some(to))).unwrap();
+    let states: Vec<_> = all.iter().map(|one| one.state.as_str()).collect();
+    assert_eq!(states, ["withdrawn", "withdrawn", "sending"]);
+    let why = all[0].parts[0].reason.as_deref().unwrap();
+    assert!(why.contains("no access any more"), "{why}");
+}

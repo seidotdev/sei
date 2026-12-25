@@ -341,7 +341,7 @@ pub(super) fn read<T>(
     selection: Selection,
     project: impl Fn(&Transaction<'_>, bool) -> Result<T>,
 ) -> Result<T> {
-    pool.read_loose(|conn| {
+    pool.read_in_own_transaction(|conn| {
         let tx = conn.unchecked_transaction()?;
         let seals = catalog(&tx, agent, selection)?;
         if seals.is_empty() {

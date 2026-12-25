@@ -11,7 +11,7 @@ use sei_plugin::{
     schema,
 };
 use sei_types::{
-    id::{PluginId, ProjectId, RequestId},
+    id::{DeviceId, PluginId, ProjectId, RequestId},
     store::{
         EffectFact, EffectView, FeedCard, PluginRequest, RequestBy, RequestDraft, RequestLeft,
         RequestPayload, RequestStore, StoreResult,
@@ -73,6 +73,7 @@ fn allow(
     request: &str,
     credential: &str,
     only: &BTreeMap<String, String>,
+    device: Option<DeviceId>,
 ) -> Result<PluginRequest> {
     let said: Option<Option<String>> = tx
         .query_row(
@@ -100,7 +101,7 @@ fn allow(
     )?;
     let id: RequestId = new_id("prq_");
     tx.execute(
-        &format!("INSERT INTO plugin_requests(id,plugin_id,request,credential,said_json,only_json,created_at) VALUES(?,?,?,?,?,?,{NOW})"),
+        &format!("INSERT INTO plugin_requests(id,plugin_id,request,credential,said_json,only_json,granted_by_device,created_at) VALUES(?,?,?,?,?,?,?,{NOW})"),
         (
             id.to_string(),
             plugin.to_string(),
@@ -108,6 +109,7 @@ fn allow(
             credential,
             said,
             serde_json::to_string(only)?,
+            device.map(|id| id.to_string()),
         ),
     )?;
     (some(tx, "q.id", &id.to_string())?.pop()).ok_or(StoreError::Reconcile)
@@ -307,7 +309,8 @@ impl RequestStore for StorePool {
     ) -> StoreResult<PluginRequest> {
         let (request, credential) = (request.to_owned(), credential.to_owned());
         let only = only.clone();
-        self.queued(move |tx| allow(tx, plugin, &request, &credential, &only))
+        let device = self.writer.acting.map(|acting| acting.device);
+        self.queued(move |tx| allow(tx, plugin, &request, &credential, &only, device))
             .await
     }
 

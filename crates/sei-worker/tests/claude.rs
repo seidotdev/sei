@@ -192,6 +192,24 @@ async fn a_command_that_cannot_be_read_runs_only_where_the_sandbox_holds_every_c
             false,
         ),
         (json!({ "permissions": { "deny": ["Bash(rm:*)"] } }), false),
+        (
+            json!({ "permissions": { "ask": ["mcp__notes__add"] } }),
+            true,
+        ),
+        (
+            json!({ "permissions": { "ask": ["Read(~/notes/**)"] } }),
+            false,
+        ),
+        (json!({ "permissions": { "ask": ["Edit"] } }), false),
+        (
+            json!({ "sandbox": { "filesystem": { "disabled": true } } }),
+            false,
+        ),
+        (json!({ "sandbox": { "limits": "network" } }), false),
+        (
+            json!({ "managed": { "sandbox": { "autoAllowBashIfSandboxed": false } } }),
+            false,
+        ),
         // Then it does say what is the matter.
         (json!({ "asks": { "blocked_path": "/elsewhere" } }), false),
         (

@@ -1218,7 +1218,7 @@ impl Approvals {
         self.state.lock().unwrap().turn = Some(id.to_owned());
     }
 
-    fn contained(&self, contained: bool) {
+    fn set_contained(&self, contained: bool) {
         self.state.lock().unwrap().contained = contained;
     }
 

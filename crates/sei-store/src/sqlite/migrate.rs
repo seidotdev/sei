@@ -282,7 +282,7 @@ pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
 }
 
 /// Each leads from one version to the next. One that was published is never changed.
-const LATER: [&str; 32] = [
+const LATER: [&str; 33] = [
     RUN_ENGINE,
     include_str!("../../migrations/0003_session_seals.sql"),
     include_str!("../../migrations/0004_governance_ledgers.sql"),
@@ -315,6 +315,7 @@ const LATER: [&str; 32] = [
     include_str!("../../migrations/0031_client_calls.sql"),
     include_str!("../../migrations/0032_push.sql"),
     include_str!("../../migrations/0033_plugin_retries.sql"),
+    include_str!("../../migrations/0034_request_devices.sql"),
 ];
 
 /// How many of [`LATER`] a database of this version has behind it. The first leads to version 3.

@@ -312,18 +312,6 @@ fn revoke(tx: &Transaction<'_>, bot: &str, project: &str, what: &str, why: &str)
     Ok(())
 }
 
-/// What this device allowed ends with it.
-pub(super) fn withdraw_of(tx: &Transaction<'_>, device: &str) -> Result<()> {
-    tx.execute(
-        &format!(
-            "UPDATE standing_grants SET revoked_at={NOW},revoked_reason='device_revoked'
-             WHERE granted_by_device=? AND revoked_at IS NULL"
-        ),
-        [device],
-    )?;
-    Ok(())
-}
-
 /// Who gives a permission, for its row: the member, and the device if it came from one.
 pub(super) fn giver(
     tx: &Transaction<'_>,

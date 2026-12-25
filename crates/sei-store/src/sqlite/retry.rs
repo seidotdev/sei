@@ -83,7 +83,7 @@ impl StorePool {
         else {
             return Ok(None);
         };
-        let space: Option<String> = self.read_loose(|db| {
+        let space: Option<String> = self.read_in_own_transaction(|db| {
             let tx=db.unchecked_transaction()?;
             super::authorization::authorize(&tx,caller,batch)?;
             Ok(tx.query_row("SELECT s.space_id FROM timeline_events i JOIN physical_sessions p ON p.id=i.physical_session_id

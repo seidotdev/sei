@@ -1,4 +1,4 @@
-use crate::sqlite::{Result, StoreError};
+use crate::sqlite::{Result, StoreError, project::NOW};
 use rusqlite::{Transaction, params};
 use sei_types::{
     id::DeviceId,
@@ -74,9 +74,26 @@ pub(in crate::sqlite) fn revoke(
              WHERE id=? AND revoked_at IS NULL",
             (serde_json::to_value(reason)?.as_str(), &id),
         )?;
-        crate::sqlite::bots::withdraw_of(tx, &id)?;
-        tx.execute("UPDATE agent_queue_items SET status='paused',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                    WHERE origin_device_id=? AND status='pending'", [id])?;
+        take_back(tx, &id)?;
+    }
+    Ok(())
+}
+
+/// What a device that has no access any more still had going: its inputs that wait are paused, and
+/// whatever may be done without asking because it said so is asked about again. Its answers in
+/// channels are looked at when they are about to go out.
+pub(in crate::sqlite) fn take_back(tx: &Transaction<'_>, device: &str) -> Result<()> {
+    for sql in [
+        "UPDATE agent_queue_items SET status='paused',updated_at={NOW} WHERE origin_device_id=?1 AND status='pending'",
+        "UPDATE standing_grants SET revoked_at={NOW},revoked_reason='device_revoked' WHERE granted_by_device=?1 AND revoked_at IS NULL",
+        "UPDATE plugin_requests SET ended_at={NOW} WHERE granted_by_device=?1 AND ended_at IS NULL",
+        "UPDATE projects SET updated_at={NOW},meta_json=json_set(meta_json,
+           '$.outbound',json((SELECT json_group_array(g.value) FROM json_each(meta_json,'$.outbound') g
+             WHERE NOT EXISTS(SELECT 1 FROM json_each(meta_json,'$.outbound_by') b WHERE b.key=g.value AND b.value=?1))),
+           '$.outbound_by',json((SELECT json_group_object(b.key,b.value) FROM json_each(meta_json,'$.outbound_by') b WHERE b.value<>?1)))
+         WHERE EXISTS(SELECT 1 FROM json_each(meta_json,'$.outbound_by') b WHERE b.value=?1)",
+    ] {
+        tx.execute(&sql.replace("{NOW}", NOW), [device])?;
     }
     Ok(())
 }

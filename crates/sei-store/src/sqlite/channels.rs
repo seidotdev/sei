@@ -473,6 +473,7 @@ fn thread(db: &Connection, id: &str) -> Result<Thread> {
     .ok_or(StoreError::CannotRun("there is no such thread"))
 }
 
+/// `grant` is the approved gate, or who wrote it: a device, or a `person` at the host.
 fn queue(tx: &Transaction<'_>, to: &str, text: &str, grant: &str) -> Result<String> {
     let (connector, kind, on) = thread(tx, to)?;
     if !on || kind == "webhook" {
@@ -582,11 +583,15 @@ fn draft(tx: &Transaction<'_>, turn: PhysicalSessionId, text: &str) -> Result<Ga
 /// The same message, by the start of the name of its parts.
 const SAME: &str = "substr(o.operation_id,1,31)=substr(e.operation_id,1,31)";
 
+/// The device that approved the part `e`, or wrote it itself, has no access any more.
+const REVOKED: &str = "EXISTS(SELECT 1 FROM paired_devices d WHERE d.revoked_at IS NOT NULL
+    AND d.id=coalesce((SELECT k.resolution_json->>'$.device_id' FROM gates k WHERE k.id=e.grant_ref),e.grant_ref))";
+
 /// A part `e` that may go out, by the time it was put off to at the latest. What was approved for a
 /// Task or a Goal that is stopped waits with it.
 fn may_go() -> String {
     format!(
-        "e.state='pending' AND NOT EXISTS(SELECT 1 FROM effect_receipts o
+        "e.state='pending' AND NOT {REVOKED} AND NOT EXISTS(SELECT 1 FROM effect_receipts o
         WHERE o.connector_id=e.connector_id AND o.channel_key=e.channel_key AND o.rowid<e.rowid AND o.state IN ('pending','sending'))
         AND NOT EXISTS(SELECT 1 FROM gates k JOIN work_items w ON w.id=k.work_item_id LEFT JOIN work_items g ON g.id=w.goal_id
           WHERE k.id=e.grant_ref AND ({}))",
@@ -603,6 +608,11 @@ fn next(tx: &Transaction<'_>, id: ConnectorId) -> Result<NextPart> {
     if halted(tx, id)? {
         return Ok(NextPart::None);
     }
+    tx.execute(
+        &format!("UPDATE effect_receipts AS e SET state='withdrawn',last_error='the device that sent or approved it has no access any more',updated_at={NOW}
+         WHERE e.connector_id=? AND e.state='pending' AND {REVOKED}"),
+        [id.to_string()],
+    )?;
     // Half an answer is not made whole by a part whose beginning may be missing.
     tx.execute(
         &format!("UPDATE effect_receipts AS e SET state='withdrawn',last_error='it is not certain that the part before it arrived',updated_at={NOW}
@@ -867,12 +877,14 @@ impl ChannelStore for StorePool {
 
     async fn reply(&self, key: &str, to: ChannelBindingId, text: &str) -> StoreResult<MessageView> {
         let (key, to, text) = (key.to_owned(), to.to_string(), text.to_owned());
+        let from = (self.writer.acting)
+            .map_or_else(|| "person".to_owned(), |acting| acting.device.to_string());
         self.queued(move |tx| {
             let digest = canonical_content_sha256(&json!([to, text]))?;
             let id = match session::prior_receipt(tx, "host", &key, REPLY, &digest)? {
                 Some(json) => serde_json::from_str(&json)?,
                 None => {
-                    let id = queue(tx, &to, &text, "person")?;
+                    let id = queue(tx, &to, &text, &from)?;
                     session::receipt(tx, "host", &key, REPLY, &digest, &id)?;
                     id
                 }

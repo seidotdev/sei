@@ -133,28 +133,37 @@ struct Pipe {
     approvals: Arc<Approvals>,
 }
 
-/// Our own question, which the SDK has no call for, about the settings Claude Code goes by.
+/// Our own question, since the SDK has no call for it yet, about the settings Claude Code goes by.
 const SETTINGS: &str = "sei-settings";
 
 /// Whether a command that Claude Code could not check beforehand is held by its sandbox like any
 /// other. A command that the user excepted runs outside of it, and one that the user wants to be
-/// asked about, or never run, could be hidden in what was not understood.
+/// asked about, or never run, could be hidden in what was not understood. So could a file that the
+/// user wants to be asked about; one that is never to be opened is closed by the sandbox itself.
 fn contained(settings: &Value) -> bool {
     let (sandbox, rules) = (&settings["sandbox"], &settings["permissions"]);
     let none = |list: &Value| list.is_null() || list.as_array().is_some_and(Vec::is_empty);
-    let of_commands = |list: &Value| {
+    let about = |list: &Value, tools: &[&str]| {
         (list.as_array().into_iter().flatten()).any(|rule| {
             let tool = rule.as_str().and_then(|rule| rule.split('(').next());
-            tool.is_none_or(|tool| tool == "Bash" || tool.contains('*'))
+            tool.is_none_or(|tool| tools.contains(&tool) || tool.contains('*'))
         })
     };
+    let files = ["Read", "Glob", "Grep", "LS", "NotebookRead"];
+    let limits = &sandbox["limits"];
     sandbox["enabled"] == true
+        && sandbox["autoAllowBashIfSandboxed"] == true
+        && matches!(
+            &sandbox["filesystem"]["disabled"],
+            Value::Null | Value::Bool(false)
+        )
+        && (limits.is_null() || limits == "all")
         && sandbox["failIfUnavailable"] == true
         && sandbox["enabledPlatforms"].is_null()
         && sandbox["allowUnsandboxedCommands"] == false
         && none(&sandbox["excludedCommands"])
-        && !of_commands(&rules["ask"])
-        && !of_commands(&rules["deny"])
+        && !about(&rules["ask"], &[&["Bash"][..], &files, &WRITES].concat())
+        && !about(&rules["deny"], &["Bash"])
 }
 
 fn broken(what: &str) -> sei_claude_agent_sdk::ClaudeSDKError {
@@ -229,7 +238,7 @@ impl Transport for Pipe {
             let answer = &frame["response"];
             if kind == "control_response" && answer["request_id"] == SETTINGS {
                 let settings = &answer["response"]["effective"];
-                self.approvals.contained(contained(settings));
+                self.approvals.set_contained(contained(settings));
                 continue;
             }
             if kind.starts_with("control_") {
@@ -776,8 +785,10 @@ fn results(frame: &Value, capture: &mut Capture, mut outcome: Option<&mut TurnOu
     }
 }
 
+const WRITES: [&str; 4] = ["Write", "Edit", "MultiEdit", "NotebookEdit"];
+
 fn writes(tool: &str) -> bool {
-    matches!(tool, "Write" | "Edit" | "MultiEdit" | "NotebookEdit")
+    WRITES.contains(&tool)
 }
 
 impl Approvals {

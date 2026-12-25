@@ -274,11 +274,14 @@ impl StorePool {
 
     /// All that `f` reads is of one moment, whatever is written meanwhile.
     pub(super) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        self.read_loose(|db| f(&*db.unchecked_transaction()?))
+        self.read_in_own_transaction(|db| f(&*db.unchecked_transaction()?))
     }
 
     /// Like `read`, for one that begins its own transaction.
-    pub(super) fn read_loose<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    pub(super) fn read_in_own_transaction<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
         self.writer.health.check()?;
         let mut reader = self.readers.lend();
         if reader.db.is_none() {
@@ -442,7 +445,7 @@ impl StorePool {
         };
         check()?;
         let tmp = tempfile::NamedTempFile::new_in(dir)?;
-        self.read_loose(|src| {
+        self.read_in_own_transaction(|src| {
             copy(src, tmp.path(), || {
                 check()?;
                 self.writer.maintenance.check_space()

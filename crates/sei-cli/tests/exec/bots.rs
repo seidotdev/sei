@@ -533,6 +533,11 @@ fn what_a_device_let_a_bot_start_ends_when_that_device_is_revoked() {
     let (dir, _repo, project) = space();
     let home = dir.path();
     remote::configure(home, None);
+    let config = home.join("space/config.toml");
+    let credential = "[[credentials]]\nname = \"work\"\nkind = \"llm\"\nharness = \"codex\"\n\
+        url = \"http://127.0.0.1:9\"\nauth = \"env://MODEL_KEY\"\n";
+    let with = fs::read_to_string(&config).unwrap() + credential;
+    fs::write(&config, with).unwrap();
     let _up = resident(home, &home.join("turns.log"));
     let new = ["bot", "create", "@scout", "--specialty", "Looks around."];
     let rest = ["--projects", &project, "--harness", "codex"];
@@ -545,9 +550,16 @@ fn what_a_device_let_a_bot_start_ends_when_that_device_is_revoked() {
         &[&policy[..], &["--allow-dispatch", "--allow-plugin-retry"]].concat(),
     );
     assert_eq!(code, 0, "{why}");
+    let list = ["project", "outbound", &project];
+    let more = [&list[..], &["--allow", "llm:work:m1"]].concat();
+    let (code, _, why) = remote::there(phone.path(), &more);
+    assert_eq!(code, 0, "{why}");
+    let listed = || remote::run(home, &list).1.contains("llm:work:m1");
+    assert!(listed());
     let status = || remote::run(home, &["bot", "status", "scout"]).1;
     assert!(!status().contains("asks first"), "{}", status());
     assert_eq!(remote::run(home, &["device", "revoke", &id]).0, 0);
+    assert!(!listed());
     let said = status();
     assert!(
         said.contains("asks first, because the device that let it start Tasks"),

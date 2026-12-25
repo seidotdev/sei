@@ -120,11 +120,7 @@ pub(super) fn recover(pool: &StorePool) -> Result<()> {
                     "UPDATE paired_devices SET revoked_at=?,revoked_reason=? WHERE id=?",
                     (&record.revoked_at, &record.reason, &record.device_id),
                 )?;
-                super::bots::withdraw_of(tx, &record.device_id)?;
-                tx.execute(
-                    "UPDATE agent_queue_items SET status='paused' WHERE origin_device_id=? AND status='pending'",
-                    [&record.device_id],
-                )?;
+                super::repos::topology::take_back(tx, &record.device_id)?;
             }
             set_frozen(tx, true)
         })?;

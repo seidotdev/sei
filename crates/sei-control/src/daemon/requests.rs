@@ -347,7 +347,7 @@ fn external(answer: &Map<String, Value>, status: u16) -> String {
 }
 
 /// The user allows one, with a credential that may go there.
-pub(super) async fn allow(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+pub(super) async fn allow(shared: &View, params: &Value) -> Result<Value, SeiError> {
     let plugin = plugins::plugin_of(params)?;
     let name = |of: &str| params[of].as_str().unwrap_or_default().to_owned();
     let (request, credential) = (name("request"), name("credential"));

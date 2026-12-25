@@ -875,7 +875,7 @@ pub(super) async fn messages(shared: &Shared, params: &Value) -> Result<Value, S
 }
 
 pub(super) async fn reply(
-    shared: &Shared,
+    shared: &View,
     params: &Value,
     key: Option<String>,
 ) -> Result<Value, SeiError> {

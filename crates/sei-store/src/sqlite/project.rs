@@ -11,6 +11,7 @@ use sei_types::{
     },
 };
 use serde_json::json;
+use std::collections::BTreeMap;
 
 const METHOD: &str = "project.register";
 pub(super) const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
@@ -312,12 +313,12 @@ fn restore(tx: &Transaction<'_>, caller: &StoreCaller, id: &str) -> Result<Regis
     load(tx, id)
 }
 
-/// A list that an Owner keeps for a project, empty if there is none.
-fn listed<T: serde::de::DeserializeOwned>(
+/// What an Owner keeps for a project under this name, empty if there is nothing.
+fn listed<T: serde::de::DeserializeOwned + Default>(
     db: &rusqlite::Connection,
     id: &str,
     key: &str,
-) -> Result<Vec<T>> {
+) -> Result<T> {
     let list: Option<Option<String>> = db
         .query_row(
             "SELECT json_extract(meta_json,'$.'||?) FROM projects WHERE id=? AND deleted_at IS NULL",
@@ -326,14 +327,14 @@ fn listed<T: serde::de::DeserializeOwned>(
         )
         .optional()?;
     let list = list.ok_or(StoreError::Conflict)?;
-    Ok(list.map_or(Ok(Vec::new()), |list| serde_json::from_str(&list))?)
+    Ok(list.map_or(Ok(T::default()), |list| serde_json::from_str(&list))?)
 }
 
-fn set_listed<T: serde::Serialize>(
+fn set_listed(
     tx: &Transaction<'_>,
     id: &str,
     key: &str,
-    list: &[T],
+    list: &impl serde::Serialize,
 ) -> Result<()> {
     let changed = tx.execute(
         &format!("UPDATE projects SET meta_json=json_set(coalesce(meta_json,'{{}}'),'$.'||?,json(?)),updated_at={NOW}
@@ -348,6 +349,8 @@ fn set_listed<T: serde::Serialize>(
 
 const HARNESS_ENV: &str = "harness_env";
 const OUTBOUND: &str = "outbound";
+/// Which device added an entry of that list. One that was added at the host is not in it.
+const OUTBOUND_BY: &str = "outbound_by";
 
 pub(super) fn outbound(db: &rusqlite::Connection, id: &str) -> Result<Vec<OutboundGrant>> {
     listed(db, id, OUTBOUND)
@@ -510,9 +513,19 @@ impl ProjectStore for StorePool {
         grants.sort();
         grants.dedup();
         let caller = caller.clone();
+        let device = self.writer.acting.map(|acting| acting.device.to_string());
         self.queued(move |tx| {
             authorize(tx, &caller)?;
-            set_listed(tx, &id.to_string(), OUTBOUND, &grants)?;
+            let id = id.to_string();
+            let before = outbound(tx, &id)?;
+            let mut by: BTreeMap<String, String> = listed(tx, &id, OUTBOUND_BY)?;
+            by.retain(|grant, _| grants.iter().any(|g| g.as_str() == grant));
+            if let Some(device) = device {
+                let new = grants.iter().filter(|grant| !before.contains(grant));
+                by.extend(new.map(|grant| (grant.as_str().to_owned(), device.clone())));
+            }
+            set_listed(tx, &id, OUTBOUND, &grants)?;
+            set_listed(tx, &id, OUTBOUND_BY, &by)?;
             Ok(grants.clone())
         })
         .await
