@@ -89,7 +89,7 @@ pub fn named(name: &str) -> Result<&'static Harness, SeiError> {
 pub struct Found {
     pub path: PathBuf,
     pub installed_version: Option<String>,
-    /// Whether an account is signed in. `None`: the CLI did not say.
+    /// Whether an account is signed in and can still be used. `None`: the CLI did not say.
     pub signed_in: Option<bool>,
     /// Why Sei cannot give it work, if it cannot.
     pub unusable: Option<String>,
@@ -151,6 +151,15 @@ pub(super) fn numbers(version: &str) -> Option<[u64; 3]> {
     parts.try_into().ok()
 }
 
+/// Whether a CLI that says somebody is signed in also says that this is over. Claude Code does
+/// so for a login that it cannot renew any more. A key or a gateway has no such date.
+fn expired(status: &[u8], now: jiff::Timestamp) -> bool {
+    let status: serde_json::Value = serde_json::from_slice(status).unwrap_or_default();
+    let until = status["loginExpiresAt"].as_str();
+    let until = until.and_then(|until| until.parse::<jiff::Timestamp>().ok());
+    status["authMethod"] == "claude.ai" && until.is_some_and(|until| until <= now)
+}
+
 /// The version `program` reports.
 pub async fn version(program: &Path) -> Result<String, String> {
     match ask(program, &["--version"]).await {
@@ -191,8 +200,9 @@ impl Harness {
             });
         }
         let (version, signed_in) = tokio::join!(version(&path), async {
-            match ask(&path, self.account?).await.ok()?.status.code()? {
-                0 => Some(true),
+            let said = ask(&path, self.account?).await.ok()?;
+            match said.status.code()? {
+                0 => Some(!expired(&said.stdout, jiff::Timestamp::now())),
                 1 => Some(false),
                 _ => None,
             }
@@ -372,6 +382,21 @@ mod tests {
         assert_eq!(codex.refuses("0.179.0-alpha.5.1"), None);
         assert_eq!(codex.refuses("1.0.0"), None);
         assert!(named("pi").unwrap().refuses("1.4.9").is_some());
+    }
+
+    #[test]
+    fn a_login_that_is_over_is_none_and_a_gateway_has_no_end() {
+        let now = "2026-12-24T12:00:00Z".parse().unwrap();
+        let over = |how: &str, until: &str| {
+            let said =
+                format!(r#"{{"loggedIn":true,"authMethod":"{how}","loginExpiresAt":{until}}}"#);
+            expired(said.as_bytes(), now)
+        };
+        assert!(over("claude.ai", r#""2026-12-24T03:12:36.000Z""#));
+        assert!(!over("claude.ai", r#""2026-12-26T03:12:36.000Z""#));
+        assert!(!over("claude.ai", "null"));
+        assert!(!over("oauth_token", r#""2026-12-24T03:12:36.000Z""#));
+        assert!(!expired(b"Logged in using ChatGPT", now));
     }
 
     #[test]

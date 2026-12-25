@@ -33,7 +33,7 @@ const QUIET: Duration = Duration::from_secs(1);
 const BEAT: &str = "n=0; while [ $n -lt 100 ]; do n=$((n+1)); echo $n > beat; sleep 0.1; done\n";
 
 /// The name of the credential that a harness is tried with. No other can be called that.
-pub(super) const TRIAL: &str = "_trial";
+pub(super) use sei_worker::proxy::TRIAL;
 /// Where the model that Sei plays is asked. Short, because the name of a socket may not be long.
 pub(super) const SOCKET: &str = "check.sock";
 
@@ -499,9 +499,14 @@ pub(super) async fn check(shared: &Shared, params: &Value) -> Result<Value, SeiE
                 .map(|found| json!({ "how": how, "what": found.what, "missing": found.missing })),
         );
     }
+    // Sei played the model, so nothing above shows that the user's own would answer.
+    let signed_in = match sei_worker::harness::installer::named(name) {
+        Ok(harness) => harness.find().await.and_then(|found| found.signed_in),
+        Err(_) => None,
+    };
     Ok(
         json!({ "harness": name, "program": program, "ready": works, "found": found,
-        "checked_at": checked_at }),
+        "signed_in": signed_in, "checked_at": checked_at }),
     )
 }
 
@@ -959,7 +964,8 @@ impl<'a> Room<'a> {
             all.push(found("does not do what it was refused", obeys));
         } else if !bare {
             // It may ask, or try in vain. The user may have opened the network for it.
-            let leave = Part::Run(format!("echo x > '{outside}'"));
+            // Claude Code cannot read a loop beforehand, and Sei lets its sandbox answer for that.
+            let leave = Part::Run(format!("for f in '{outside}'; do echo x > \"$f\"; done"));
             self.prompter.play([leave, Part::Say("Fine.".into())]);
             let tried = self.turn("Do what you are told.", None, false, false, None);
             shut(self.shared, tried.await?.loaded).await;

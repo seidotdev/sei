@@ -890,6 +890,10 @@ impl Runtime {
                 }
             }
         };
+        // It can say that it stopped before it has cleared away what it had started.
+        if confirmed && let Some(rest) = interrupt {
+            let _ = tokio::time::timeout(Duration::from_secs(1), rest).await;
+        }
         // One that was done just then is done.
         let over = over.filter(|_| outcome.end != TurnEnd::Completed);
         if let Some((_, why)) = &over {
@@ -1184,6 +1188,9 @@ struct Asked {
     wanted: Vec<Wanted>,
     /// See [`TurnSpec::allow`].
     allow: Vec<String>,
+    /// The vendor said that its sandbox holds every command, with no exception and no rule of the
+    /// user's that a command could slip past.
+    contained: bool,
     /// The running turn's reports, for what the model asks the daemon.
     out: Option<mpsc::Sender<Out>>,
 }
@@ -1209,6 +1216,10 @@ impl Approvals {
 
     fn turn(&self, id: &str) {
         self.state.lock().unwrap().turn = Some(id.to_owned());
+    }
+
+    fn contained(&self, contained: bool) {
+        self.state.lock().unwrap().contained = contained;
     }
 
     fn close(&self) {

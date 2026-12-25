@@ -55,6 +55,8 @@ def permits(tool, given):
 def tried(prompt, resumed):
     global trial
     assert told_url
+    if not {"features.hooks=false", "notify=[]"} <= set(sys.argv):
+        return finish("failed", {"message": "the user's hooks would run in a trial"})
     trial = fake_trial.Trial(told_url[1], os.environ["SEI_LLM_TOKEN"], "responses", its_own, "codex", permits)
     def run():
         try:
@@ -575,8 +577,13 @@ for line in sys.stdin:
             for waits in answers.values():
                 waits.put(False)
         if mode != "deaf":
-            send({"id": ident, "result": {}})
+            # It says that the turn is over before it answers.
             finish("interrupted")
+            time.sleep(0.2)
+            send({"id": ident, "result": {}})
+    elif method == "thread/backgroundTerminals/clean":
+        sent("clean:" + message["params"]["threadId"])
+        send({"id": ident, "result": {}})
     elif calls and ident == "d%d" % calls:
         told(message["result"])
     elif ident in answers and "method" not in message:

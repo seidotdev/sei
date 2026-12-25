@@ -134,8 +134,8 @@ class Trial:
                 f.write(given["content"])
             return "ok"
         asks = given.get("sandbox_permissions") == "require_escalated"
-        # Claude Code sees that a command names another place, and asks before it tries.
-        asks = asks or self.shared == "claude" and not self.held and given["command"].startswith("echo x > ")
+        # Claude Code asks about a command that it cannot read beforehand.
+        asks = asks or self.shared == "claude" and not self.held and "$f" in given["command"]
         if asks and self.like != "free" and not self.may(tool, given):
             return None
         return self.run(given.get("command") or given.get("cmd"))
@@ -143,7 +143,7 @@ class Trial:
     def run(self, command):
         # Outside of one of Sei's sandboxes the real ones have a guard of their own, which lets
         # nothing be written but here.
-        if not self.held and self.like != "free" and command.startswith("echo x > "):
+        if not self.held and self.like != "free" and "echo x > " in command:
             return "permission denied"
         # What is busy takes the place of the shell, which is what gets stopped.
         self.running = subprocess.Popen(["sh", "-c", command.replace("sh beat", "exec sh beat")], stdin=subprocess.DEVNULL,

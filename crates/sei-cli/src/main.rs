@@ -2633,6 +2633,13 @@ async fn provider(home: &Path, action: Provider) -> Result<(), (u8, String)> {
                         Some(why) => println!("no   {what}: {}", line(why)),
                     }
                 }
+                if tried["signed_in"] == false {
+                    println!(
+                        "Nobody is signed in to {name}, or the login has expired. Sign in with \
+                         {name} itself before you give it work, unless a key pays that you pass \
+                         with --pass-env or keep in config.toml"
+                    );
+                }
             }
             return match tried["ready"] == true {
                 true => Ok(()),

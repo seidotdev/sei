@@ -170,6 +170,60 @@ async fn a_command_outlives_the_reply_and_its_end_is_reported_when_it_comes() {
     );
 }
 
+/// Claude Code asks about every command that it cannot read beforehand, and nobody answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_cannot_be_read_runs_only_where_the_sandbox_holds_every_command() {
+    let cases = [
+        (json!({}), true),
+        (
+            json!({ "permissions": { "allow": ["Bash"], "deny": ["Read(./.env)"] } }),
+            true,
+        ),
+        (
+            json!({ "sandbox": { "excludedCommands": ["make"] } }),
+            false,
+        ),
+        (
+            json!({ "sandbox": { "enabledPlatforms": ["windows"] } }),
+            false,
+        ),
+        (
+            json!({ "permissions": { "ask": ["Bash(git push:*)"] } }),
+            false,
+        ),
+        (json!({ "permissions": { "deny": ["Bash(rm:*)"] } }), false),
+        // Then it does say what is the matter.
+        (json!({ "asks": { "blocked_path": "/elsewhere" } }), false),
+        (
+            json!({ "asks": { "matched_ask_rule": { "source": "session", "tool_name": "Bash" } } }),
+            false,
+        ),
+        (
+            json!({ "asks": { "input": { "command": "make", "dangerouslyDisableSandbox": true } } }),
+            false,
+        ),
+    ];
+    for (settings, runs) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(log(dir.path()) + ".settings", settings.to_string()).unwrap();
+        let mut runtime = None;
+        let (turn, _outs) = spec(dir.path(), "fake:unsure");
+        let outcome = run_turn(&mut runtime, turn, pending()).await.unwrap();
+        match runs {
+            true => assert_eq!(outcome.end, TurnEnd::Completed, "{settings}"),
+            false => assert!(
+                matches!(outcome.end, TurnEnd::Blocked { .. }),
+                "{settings}: {:?}",
+                outcome.end
+            ),
+        }
+        assert_eq!(dir.path().join("work/ran.txt").exists(), runs, "{settings}");
+        if let Some(runtime) = runtime {
+            runtime.stop().await;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_turn_leaves_the_session_usable_and_a_refused_request_ends_it() {
     let dir = tempfile::tempdir().unwrap();

@@ -33,9 +33,15 @@ pub fn arguments(spec: &TurnSpec) -> super::Program {
     let mut args = ["app-server", "--listen", "stdio://"]
         .map(String::from)
         .to_vec();
-    let Some(crate::proxy::Model { url, token, .. }) = spec.model_proxy() else {
+    let Some(model) = spec.model_proxy() else {
         return (args, Vec::new());
     };
+    let crate::proxy::Model {
+        url, token, trial, ..
+    } = model;
+    if trial {
+        args.extend(["-c", "features.hooks=false", "-c", "notify=[]"].map(String::from));
+    }
     let provider = format!(
         "model_providers.{PROVIDER}={{name=\"{PROVIDER}\",base_url=\"{url}\",env_key=\"{}\",wire_api=\"responses\"}}",
         super::TOKEN
@@ -646,8 +652,13 @@ impl Session {
     pub fn interrupt(&self, turn: &str) -> Boxed<()> {
         let connection = self.connection.clone();
         let params = json!({ "threadId": self.thread.thread_id(), "turnId": turn });
+        let thread = json!({ "threadId": self.thread.thread_id() });
         Box::pin(async move {
             let _ = connection.raw_request("turn/interrupt", Some(params)).await;
+            // It leaves commands running that it had put in the background, and says it stopped.
+            let _ = connection
+                .raw_request("thread/backgroundTerminals/clean", Some(thread))
+                .await;
         })
     }
 }

@@ -8,7 +8,7 @@ use super::{
     lines::{Lines, feed},
     unavailable,
 };
-use crate::policy::Access;
+use crate::policy::{Access, Decision};
 use sei_claude_agent_sdk::{
     CLIConnectionError, ClaudeAgentClient, ClaudeAgentOptions, PermissionResult, SdkMcpToolResult,
     SystemPromptPreset, ToolPermissionContext, Transport, async_tool, create_sdk_mcp_server,
@@ -48,7 +48,12 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> io::Result<super::Program> {
     // hold a permission then, so they do not go where every process can read them.
     let settings = match spec.model_proxy() {
         None => settings.to_string(),
-        Some(crate::proxy::Model { url, token, .. }) => {
+        Some(crate::proxy::Model {
+            url, token, trial, ..
+        }) => {
+            if trial {
+                settings["disableAllHooks"] = json!(true);
+            }
             settings["env"] = json!({ "ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": token });
             let path = std::env::temp_dir().join("claude-settings.json");
             let mut file = std::fs::OpenOptions::new();
@@ -125,6 +130,31 @@ struct Pipe {
     input: Option<mpsc::UnboundedSender<Vec<u8>>>,
     output: Option<Lines>,
     frames: Option<mpsc::UnboundedSender<Value>>,
+    approvals: Arc<Approvals>,
+}
+
+/// Our own question, which the SDK has no call for, about the settings Claude Code goes by.
+const SETTINGS: &str = "sei-settings";
+
+/// Whether a command that Claude Code could not check beforehand is held by its sandbox like any
+/// other. A command that the user excepted runs outside of it, and one that the user wants to be
+/// asked about, or never run, could be hidden in what was not understood.
+fn contained(settings: &Value) -> bool {
+    let (sandbox, rules) = (&settings["sandbox"], &settings["permissions"]);
+    let none = |list: &Value| list.is_null() || list.as_array().is_some_and(Vec::is_empty);
+    let of_commands = |list: &Value| {
+        (list.as_array().into_iter().flatten()).any(|rule| {
+            let tool = rule.as_str().and_then(|rule| rule.split('(').next());
+            tool.is_none_or(|tool| tool == "Bash" || tool.contains('*'))
+        })
+    };
+    sandbox["enabled"] == true
+        && sandbox["failIfUnavailable"] == true
+        && sandbox["enabledPlatforms"].is_null()
+        && sandbox["allowUnsandboxedCommands"] == false
+        && none(&sandbox["excludedCommands"])
+        && !of_commands(&rules["ask"])
+        && !of_commands(&rules["deny"])
 }
 
 fn broken(what: &str) -> sei_claude_agent_sdk::ClaudeSDKError {
@@ -132,7 +162,11 @@ fn broken(what: &str) -> sei_claude_agent_sdk::ClaudeSDKError {
 }
 
 impl Pipe {
-    fn new(mut child: Child, frames: mpsc::UnboundedSender<Value>) -> io::Result<Self> {
+    fn new(
+        mut child: Child,
+        frames: mpsc::UnboundedSender<Value>,
+        approvals: Arc<Approvals>,
+    ) -> io::Result<Self> {
         let (Some(stdin), Some(stdout), Some(mut stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -147,6 +181,7 @@ impl Pipe {
             input: Some(input),
             output: Some(Lines::new(stdout)),
             frames: Some(frames),
+            approvals,
         })
     }
 }
@@ -191,6 +226,12 @@ impl Transport for Pipe {
                 continue;
             };
             let kind = frame["type"].as_str().unwrap_or_default();
+            let answer = &frame["response"];
+            if kind == "control_response" && answer["request_id"] == SETTINGS {
+                let settings = &answer["response"]["effective"];
+                self.approvals.contained(contained(settings));
+                continue;
+            }
             if kind.starts_with("control_") {
                 return Ok(Some(line));
             }
@@ -214,6 +255,8 @@ impl Transport for Pipe {
 
 pub struct Session {
     client: Arc<ClaudeAgentClient>,
+    /// The same as the pipe's, which alone keeps it open.
+    input: Option<mpsc::WeakUnboundedSender<Vec<u8>>>,
     frames: mpsc::UnboundedReceiver<Value>,
     thread: String,
     /// The prompt being answered: the ID we gave its message, which its result names.
@@ -238,7 +281,11 @@ impl Session {
         approvals: Arc<Approvals>,
     ) -> Result<(Self, Opened), (NotSent, io::Error)> {
         let (tx, mut frames) = mpsc::unbounded_channel();
-        let pipe = Pipe::new(child, tx).map_err(unavailable)?;
+        let pipe = Pipe::new(child, tx, approvals.clone()).map_err(unavailable)?;
+        // Elsewhere it has nothing to ask for.
+        let asks = !spec.isolated() && !spec.delegates;
+        let input = pipe.input.as_ref().filter(|_| asks);
+        let input = input.map(mpsc::UnboundedSender::downgrade);
         let mut prompt = SystemPromptPreset::claude_code();
         if let Some(extra) = &spec.instructions {
             prompt = prompt.with_append(extra);
@@ -313,6 +360,7 @@ impl Session {
         Ok((
             Self {
                 client: Arc::new(client),
+                input,
                 frames,
                 thread,
                 prompt: None,
@@ -354,6 +402,13 @@ impl Session {
         let message = json!({ "type": "user", "uuid": id, "session_id": self.thread,
             "message": { "role": "user", "content": content }, "parent_tool_use_id": null });
         self.prompt = Some(id.clone());
+        // Asked before each prompt, since the user can change them. Without an answer nothing is
+        // taken for granted.
+        if let Some(input) = self.input.as_ref().and_then(|input| input.upgrade()) {
+            let ask = json!({ "type": "control_request", "request_id": SETTINGS,
+                "request": { "subtype": "get_settings" } });
+            let _ = input.send(format!("{ask}\n").into_bytes());
+        }
         let sent = self
             .client
             .query_stream(futures_util::stream::iter([message]))
@@ -726,6 +781,13 @@ fn writes(tool: &str) -> bool {
 }
 
 impl Approvals {
+    /// Whether a command of the running turn stays where it works, whatever it says.
+    fn holds(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        let denied = self.policy.decide(&self.cwd, Access::Write, true) == Decision::Deny;
+        state.open && state.contained && !denied
+    }
+
     /// Only what the sandbox and the workspace's own edits do not cover is asked for.
     fn tool(
         &self,
@@ -739,6 +801,18 @@ impl Approvals {
             return PermissionResult::deny(
                 "the turn ends here; an answer comes as the next prompt",
             );
+        }
+        // It asks about each command that it cannot read beforehand, such as one with a variable,
+        // and runs it in its sandbox all the same. What it names a reason or a place for is another
+        // matter.
+        if tool == "Bash"
+            && context.decision_reason_type.as_deref() == Some("other")
+            && context.blocked_path.is_none()
+            && context.matched_ask_rule.is_none()
+            && input.get("dangerouslyDisableSandbox") != Some(&Value::Bool(true))
+            && self.holds()
+        {
+            return PermissionResult::allow();
         }
         let text = |key: &str| input.get(key).and_then(Value::as_str);
         let at = |path: &str| self.cwd.join(path);

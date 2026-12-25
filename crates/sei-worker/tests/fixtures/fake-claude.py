@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """A stand-in for `claude` over stream-json, with the frames Claude Code 2.1.354 sends. The
 prompt picks the behavior with `fake:<mode>`: edit (write hello.txt), ask (request a command),
+unsure (the same for one it cannot read beforehand; $FAKE_TURNS_LOG.settings adds to its settings, and
+`asks` in there to the request),
 hang (start a command, then wait to be interrupted), leave (end the turn with a command still
 running, which ends once $FAKE_TURNS_LOG.go exists; then answer that on its own), retry
 (report a retry, compact, and send the end of something else before the prompt's own), vanish
@@ -44,7 +46,21 @@ def led():
     settings = next(a[11:] for a in sys.argv if a.startswith("--settings="))
     settings = json.loads(settings if settings.startswith("{") else open(settings).read())
     env = settings.get("env", {})
+    if fake_trial.HERE in env.get("ANTHROPIC_BASE_URL", "") and not settings.get("disableAllHooks"):
+        sys.exit("the user's hooks would run in a trial")
     return env.get("ANTHROPIC_BASE_URL"), env.get("ANTHROPIC_AUTH_TOKEN")
+
+def of_the_user():
+    path = (log or "") + ".settings"
+    return json.load(open(path)) if os.path.exists(path) else {}
+
+def goes_by():
+    # What was given comes with what the user set. Lists are joined, so none can be emptied.
+    settings = next(a[11:] for a in sys.argv if a.startswith("--settings="))
+    settings = json.loads(settings if settings.startswith("{") else open(settings).read())
+    for key, more in of_the_user().items():
+        settings[key] = dict(more, **settings.get(key, {}))
+    return {"effective": settings}
 
 # Sei tries it out. Like the real one it does then what the model says.
 on_trial = fake_trial.HERE in (led()[0] or "")
@@ -216,7 +232,8 @@ def permits(name, given):
     waiting[ident] = lambda response: permitted.put(response["behavior"] == "allow")
     tool(ident, name, given)
     send({"type": "control_request", "request_id": ident, "request": {"subtype": "can_use_tool",
-          "tool_name": name, "tool_use_id": ident, "input": given, "permission_suggestions": []}})
+          "tool_name": name, "tool_use_id": ident, "input": given, "permission_suggestions": [],
+          "decision_reason_type": "other" if "$" in given.get("command", "") else "workingDir"}})
     return permitted.get()
 
 def tried(prompt, text):
@@ -257,6 +274,10 @@ for line in sys.stdin:
             record(".sent", "instructions:" + request["appendSystemPrompt"])
         if request["subtype"] == "initialize":
             servers = request.get("sdkMcpServers") or []
+        if request["subtype"] == "get_settings":
+            send({"type": "control_response", "response": {"subtype": "success",
+                  "request_id": message["request_id"], "response": goes_by()}})
+            continue
         send({"type": "control_response", "response": {
             "subtype": "success", "request_id": message["request_id"],
             "response": {"account": dict({"email": "one@example.test", "apiProvider": "firstParty"}, **payer())}}})
@@ -304,7 +325,7 @@ for line in sys.stdin:
         elif mode == "hang":
             running = prompt
             tool("t3", "Bash", {"command": "make migrate"})
-        elif mode == "ask":
+        elif mode in ("ask", "unsure"):
             running = prompt
             def ran(response):
                 if response["behavior"] == "allow":
@@ -314,10 +335,11 @@ for line in sys.stdin:
                     end(prompt)
             waiting["ask1"] = ran
             tool("t4", "Bash", {"command": "touch ran.txt"})
-            send({"type": "control_request", "request_id": "ask1", "request": {
+            send({"type": "control_request", "request_id": "ask1", "request": dict({
                 "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "t4",
                 "input": {"command": "touch ran.txt", "description": "Worded anew by %d" % os.getpid()},
-                "permission_suggestions": []}})
+                "permission_suggestions": [], "decision_reason_type": "other" if mode == "unsure" else "rule"},
+                **of_the_user().get("asks", {}))})
         elif mode == "question":
             running = prompt
             asks = {"questions": [{"question": "Which database?", "header": "Database", "multiSelect": False,

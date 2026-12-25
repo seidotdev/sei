@@ -21,6 +21,9 @@ use tokio::{
 /// The variable that carries [`Given`]. A harness never sees it.
 pub const VARIABLE: &str = "SEI_PROXY";
 
+/// The name of the credential when Sei itself plays the model, to try a harness out.
+pub const TRIAL: &str = "_trial";
+
 /// How long a new daemon may take to listen where the last one did.
 const CHANGE: Duration = Duration::from_secs(15);
 
@@ -69,6 +72,8 @@ pub struct Model<'a> {
     pub url: String,
     pub token: &'a str,
     pub api: ModelApi,
+    /// Sei plays it. What the user has done at every turn, such as hooks, is not for that.
+    pub trial: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,6 +126,7 @@ impl Local {
             url: self.url("llm", name),
             token: &lease.token,
             api: lease.api?,
+            trial: name == TRIAL,
         })
     }
 

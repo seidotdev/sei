@@ -382,10 +382,12 @@ async fn external_retry_is_observed_and_cancel_targets_only_current_turn() {
         assert_eq!(progress[0]["phase"], "progress");
         assert!(progress[0]["reason"].as_str().unwrap().contains("retrying"));
         // One prompt whatever the vendor retried, and a stop that names this turn.
-        assert_eq!(
-            sent(dir.path()),
-            ["start", "prompt:create hello.txt", "interrupt:t1/u1"]
-        );
+        let mut expected = vec!["start", "prompt:create hello.txt", "interrupt:t1/u1"];
+        // Codex leaves what it had put in the background to run on, unless it is told.
+        if stays {
+            expected.push("clean:t1");
+        }
+        assert_eq!(sent(dir.path()), expected);
         // Without the vendor's word that it stopped, its process does not survive.
         assert_eq!(runtime.is_some(), stays, "{mode}");
         if let Some(runtime) = runtime {
@@ -601,7 +603,9 @@ async fn a_turn_ends_when_the_model_takes_too_long_and_a_tool_is_none_of_its_tim
         let outcome = run_turn(&mut runtime, spec, pending()).await.unwrap();
         assert!(runtime.is_none(), "{mode} left its process");
         // Asked to stop once, and nothing was sent again.
-        assert_eq!(sent(dir.path()).len(), 3, "{:?}", sent(dir.path()));
+        let mut sent = sent(dir.path());
+        sent.retain(|sent| !sent.starts_with("clean:"));
+        assert_eq!(sent.len(), 3, "{sent:?}");
         (outcome.cause, format!("{:?}", outcome.end))
     };
     // Whether the harness confirms it or not.
