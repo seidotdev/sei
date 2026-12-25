@@ -518,6 +518,27 @@ fn a_plugin_has_only_what_the_user_allowed_sent_and_never_sees_with_what() {
     assert_eq!(r.keeps(&[KEY]), "");
 }
 
+/// The device is known from its connection alone, so only this way shows that it is written down.
+#[test]
+fn what_a_device_let_a_plugin_send_ends_when_that_device_is_revoked() {
+    let r = Requested::new();
+    let plugin = r.install_for("ci");
+    let home = r.s.dir.path();
+    let (phone, id) = remote::paired(home, "phone", &["--allow", "all"]);
+    let allow = ["plugin", "allow", &plugin, "build", "--credential", "ci"];
+    let (code, _, why) = remote::there(phone.path(), &allow);
+    assert_eq!(code, 0, "{why}");
+    assert_eq!(r.build("main")["answer"]["output"]["state"], "done");
+    r.s.done(&["device", "revoke", &id]);
+    let told = r.build("main");
+    let why = told["refused"]["why"].as_str().unwrap();
+    assert!(why.contains("did not allow"), "{told}");
+    assert_eq!(r.service.asked(), 1);
+    // What the user allows at the machine does not depend on it.
+    r.allow(&plugin, &[]);
+    assert_eq!(r.build("main")["answer"]["output"]["state"], "done");
+}
+
 #[test]
 fn a_request_without_an_answer_is_looked_for_and_never_sent_again() {
     let r = Requested::new();

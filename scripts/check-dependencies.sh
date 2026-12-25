@@ -33,10 +33,10 @@ cargo metadata --locked --format-version 1 | python3 -c '
 import json, sys
 metadata = json.load(sys.stdin)
 packages = metadata["packages"]
-portable, = (p for p in packages if p["name"] == "transcript-ir")
+portable, = (p for p in packages if p["name"] == "sei-transcript-ir")
 if portable["id"] in metadata["workspace_members"]:
-    sys.exit("transcript-ir must be outside the workspace")
-users = [p["name"] for p in packages if any(d["name"] == "transcript-ir" for d in p["dependencies"])]
+    sys.exit("sei-transcript-ir must be outside the workspace")
+users = [p["name"] for p in packages if any(d["name"] == "sei-transcript-ir" for d in p["dependencies"])]
 if users != ["sei-types"]:
-    sys.exit(f"unexpected direct dependents of transcript-ir: {users}")
+    sys.exit(f"unexpected direct dependents of sei-transcript-ir: {users}")
 '

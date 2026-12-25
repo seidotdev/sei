@@ -3,6 +3,8 @@ name = "sei-crypto"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Pairing and encryption between a Sei Space and its devices"
 
 [dependencies]
 curve25519-dalek = { version = "5", default-features = false, features = ["zeroize"] }

@@ -1,14 +1,18 @@
 [package]
-name = "transcript-ir"
+name = "sei-transcript-ir"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-publish = false
+repository = "https://github.com/seidotdev/sei"
+description = "What a coding agent said and did, in one form for all of them. Ported from session-migrate"
 
 [package.metadata.upstream]
 repository = "https://github.com/xhluca/session-migrate"
 revision = "fefb719088dc0157b16f071065daa30434a0b980"
 path = "src/session_migrate/model.py"
+
+[lib]
+name = "transcript_ir"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

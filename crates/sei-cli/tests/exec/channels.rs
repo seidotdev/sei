@@ -420,6 +420,47 @@ pub fn ready() -> (tempfile::TempDir, String, Service) {
     (dir, project, service)
 }
 
+/// The device is known from its connection alone, so only this way shows that it is written down.
+#[test]
+fn an_answer_of_a_device_that_still_waits_does_not_go_out_after_it_is_revoked() {
+    let (dir, project, service) = ready();
+    let home = dir.path();
+    let config = home.join("space/config.toml");
+    let with = "listen = \"127.0.0.1:0\"\n".to_owned() + &fs::read_to_string(&config).unwrap();
+    fs::write(&config, with).unwrap();
+    done(home, &["daemon", "start"]);
+    let _up = Resident(home.to_owned());
+    let add = ["channel", "add", "team", "--project", &project];
+    done(home, &[&add[..], &["--allow", "1"]].concat());
+    service.says(1, 1, "Is it done?");
+    wait_for("the message", || cards(home).len() == 1);
+    let list = parsed(home, &["channel", "list", "--json"]);
+    let thread = list["threads"][0]["thread_id"].as_str().unwrap();
+    let (phone, id) = remote::paired(home, "phone", &["--allow", "all"]);
+    let answer = |text| remote::there(phone.path(), &["channel", "reply", thread, text]);
+    let (code, _, why) = answer("Yes");
+    assert_eq!(code, 0, "{why}");
+
+    service.next_answers(&[r#"{"ok":false,"parameters":{"retry_after":10}}"#]);
+    let reply = ["--host", "work", "channel", "reply", thread, "And more"];
+    let mut waits = command(phone.path(), "hang", &reply)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("it to be put off", || service.sent().len() == 2);
+    done(home, &["device", "revoke", &id]);
+    let _ = waits.wait();
+    done(home, &["channel", "reply", thread, "Bye"]);
+    let all = parsed(home, &["channel", "messages", "--json"]);
+    let mut all = all.as_array().unwrap().clone();
+    all.sort_by_key(|one| one["created_at"].as_str().unwrap().to_owned());
+    let states: Vec<_> = all.iter().map(|one| one["state"].clone()).collect();
+    assert_eq!(states, ["sent", "withdrawn", "sent"]);
+    assert!(all[1].to_string().contains("has no access any more"));
+    let sent: Vec<_> = service.sent().iter().map(|m| m["text"].clone()).collect();
+    assert_eq!(sent, ["Yes", "And more", "Bye"], "asked once, and put off");
+}
+
 #[test]
 fn a_telegram_message_starts_nothing_and_only_an_approved_answer_goes_out_once() {
     let (dir, project, service) = ready();

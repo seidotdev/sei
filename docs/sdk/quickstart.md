@@ -4,14 +4,14 @@ Use a Space from your own application: pair with it, make requests, and follow a
 
 | Your application | Use | What it is |
 |---|---|---|
-| Rust | `sei-client` | A crate in this repository |
-| Web page | `@sei_dev/sdk` | An npm package with WebAssembly, about 170 KB to download |
+| Rust | [`sei-client`](https://crates.io/crates/sei-client) | A crate |
+| Web page | [`@sei_dev/sdk`](https://www.npmjs.com/package/@sei_dev/sdk) | An npm package with WebAssembly, about 170 KB to download |
 | Swift | `sei_client.swift` | Generated source and a library to link |
 | Kotlin | `uniffi.sei_client` | Generated source and a library to load |
 | Any client for AG-UI 1.0 | [`POST /ag-ui`](#clients-for-ag-ui) | A standard protocol that needs no Sei library |
 | Script in any language | [`sei --json`](../cli/commands.md) or [`sei mcp serve`](../cli/commands.md) | The command line, with JSON |
 
-The packages are not in the public registries yet. [Build them](#build-the-packages) from a tag of this repository, and use the same version of Sei on both sides where you can.
+The library for Swift and Kotlin is not in a public registry yet: [build it](#build-the-packages) from this repository. Use the same version of Sei on both sides where you can.
 
 ## What each library does
 
@@ -46,6 +46,10 @@ Sei understands the current protocol version and the one before it. When a clien
 
 ## Web page
 
+```bash
+npm install @sei_dev/sdk
+```
+
 ```ts
 import { SeiClient, newKey, pair } from "@sei_dev/sdk";
 
@@ -77,9 +81,8 @@ for await (const seen of sei.follow(target)) {
 
 ## Rust
 
-```toml
-[dependencies]
-sei-client = { git = "https://github.com/seidotdev/sei", tag = "v0.1.0" }
+```bash
+cargo add sei-client
 ```
 
 ```rust
@@ -424,7 +427,7 @@ scripts/pack-web.sh out                             # out/sei_dev-sdk-0.1.0.tgz
 scripts/pack-native.sh out aarch64-apple-ios        # out/sei-client-0.1.0.tar.gz
 ```
 
-Install the first one with `npm install ./sei_dev-sdk-0.1.0.tgz`. The second one has the Swift and Kotlin source, and a library for each Rust target you name.
+Install the first one with `npm install ./sei_dev-sdk-0.1.0.tgz`, to try a change of your own. The second one has the Swift and Kotlin source, and a library for each Rust target you name.
 
 ## A whole application
 
