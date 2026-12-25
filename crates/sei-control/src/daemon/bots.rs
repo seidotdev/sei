@@ -98,7 +98,7 @@ pub(super) async fn one(shared: &Shared, name: &str) -> Result<BotView, SeiError
 }
 
 pub(super) async fn change(
-    shared: &Shared,
+    shared: &View,
     params: &Value,
     key: Option<String>,
 ) -> Result<Value, SeiError> {

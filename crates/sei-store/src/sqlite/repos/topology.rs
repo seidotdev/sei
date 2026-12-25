@@ -74,6 +74,7 @@ pub(in crate::sqlite) fn revoke(
              WHERE id=? AND revoked_at IS NULL",
             (serde_json::to_value(reason)?.as_str(), &id),
         )?;
+        crate::sqlite::bots::withdraw_of(tx, &id)?;
         tx.execute("UPDATE agent_queue_items SET status='paused',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
                     WHERE origin_device_id=? AND status='pending'", [id])?;
     }

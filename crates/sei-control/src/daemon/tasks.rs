@@ -227,7 +227,7 @@ pub(super) async fn submitted(shared: &Shared, params: &Value) -> Result<Value, 
 
 /// Decide about a Task or a Goal. Whoever waited for that is looked at again at once.
 pub(super) async fn change(
-    shared: &Arc<Shared>,
+    shared: &View,
     method: &str,
     params: &Value,
     key: Option<String>,

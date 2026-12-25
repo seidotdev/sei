@@ -328,6 +328,8 @@ This works only on the machine of the Space itself. The last two need `"interact
 | `plugin.restore` | command | `plugin.manage` * | `plugin_id`, `from` | Give them to a plugin that is installed |
 | `plugin.clear` | command | `plugin.manage` * | `plugin_id` | Delete the notes of a plugin |
 
+`plugin.decide`, `plugin.update`, `plugin.refuse` and `plugin.remove` first end what the version that goes was doing. Where something of it did not end in time, `not_seen_gone` in the answer says what. What you asked for is done all the same.
+
 ## Devices, machines and the Space
 
 | Operation | Kind | Right | Arguments | What it does |

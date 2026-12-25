@@ -3,13 +3,13 @@
 //! what to read, models without any tool, since others write there. All that comes of it is
 //! suggested. One round at a time, which is a duty of the lead.
 use super::{
-    Result, StoreError, StorePool, bots, duties, estop, feed, graph, handoff,
+    Result, StoreError, StorePool, bots, duties, estop, feed, graph,
     project::{NOW, new_id},
     runs::against,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
-    id::WorkItemId,
+    id::{DeviceId, WorkItemId},
     policy::OutboundGrant,
     sanitize::canonical_content_sha256,
     store::{
@@ -369,7 +369,12 @@ pub(super) fn approve_new(tx: &Transaction<'_>, check: &str, id: &str) -> Result
     }
 }
 
-pub(super) fn allow(tx: &Transaction<'_>, id: &str, days: Option<u32>) -> Result<()> {
+pub(super) fn allow(
+    tx: &Transaction<'_>,
+    id: &str,
+    days: Option<u32>,
+    device: Option<DeviceId>,
+) -> Result<()> {
     let refused = against(
         tx,
         id,
@@ -389,11 +394,12 @@ pub(super) fn allow(tx: &Transaction<'_>, id: &str, days: Option<u32>) -> Result
     }
     let check = of(tx, id)?;
     let choice = bots::choice(tx, &check.lead)?.ok_or(StoreError::Conflict)?;
+    let (member, device) = bots::giver(tx, device)?;
     tx.execute(
-        &format!("INSERT INTO standing_grants(id,bot_id,project_id,scope,model,grant_kind,policy_json,granted_by_member,expires_at,created_at)
-         VALUES(?,?,?,?,?,'auto_dispatch','{{}}',?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||?||' days'),{NOW})"),
+        &format!("INSERT INTO standing_grants(id,bot_id,project_id,scope,model,grant_kind,policy_json,granted_by_member,granted_by_device,expires_at,created_at)
+         VALUES(?,?,?,?,?,'auto_dispatch','{{}}',?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||?||' days'),{NOW})"),
         (format!("grt_{}", ulid::Ulid::generate()), &check.lead, &check.project, id,
-         bots::runs_on(&choice), handoff::LOCAL_OWNER, days),
+         bots::runs_on(&choice), member, device, days),
     )?;
     Ok(())
 }

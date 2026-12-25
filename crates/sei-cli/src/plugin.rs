@@ -251,6 +251,14 @@ fn lines(sign: &str, of: &Value) {
     }
 }
 
+/// Say so if something of a version that is out was told to end and was not seen gone.
+fn gone(done: &Value) -> Result<(), (u8, String)> {
+    match done["not_seen_gone"].as_str() {
+        Some(why) => Err((1, format!("but {}", line(why)))),
+        None => Ok(()),
+    }
+}
+
 fn signer(publisher: &Value) -> String {
     match publisher.as_str() {
         Some(key) => format!("signed with the key {key}"),
@@ -356,7 +364,7 @@ pub async fn run(home: PathBuf, action: Plugin) -> Result<(), (u8, String)> {
                     true => println!("{done}"),
                     false => println!("installed {} {}", text(&done, "id"), text(&done, "version")),
                 }
-                return Ok(());
+                return gone(&done);
             }
             if approve.is_none() && refuse.is_none() {
                 let found = ask("plugin.look", params).await?;
@@ -394,6 +402,7 @@ pub async fn run(home: PathBuf, action: Plugin) -> Result<(), (u8, String)> {
                     }
                 }
             }
+            return gone(&done);
         }
         Plugin::Trust { plugin, end } => {
             by_a_person().map_err(fail)?;
@@ -406,8 +415,9 @@ pub async fn run(home: PathBuf, action: Plugin) -> Result<(), (u8, String)> {
         Plugin::Refuse { digest, project } => {
             by_a_person().map_err(fail)?;
             let params = json!({ "digest": digest, "project_id": project });
-            ask("plugin.refuse", params).await?;
+            let done = ask("plugin.refuse", params).await?;
             println!("refused; {digest} never runs in this project again");
+            return gone(&done);
         }
         Plugin::List { project, json } => {
             let found = ask("plugin.list", json!({ "project_id": project })).await?;
@@ -458,9 +468,7 @@ pub async fn run(home: PathBuf, action: Plugin) -> Result<(), (u8, String)> {
             by_a_person().map_err(fail)?;
             let done = ask("plugin.remove", json!({ "plugin_id": plugin })).await?;
             println!("removed {plugin}");
-            if let Some(why) = done["not_seen_gone"].as_str() {
-                return Err((1, format!("but {}", line(why))));
-            }
+            return gone(&done);
         }
         Plugin::Bind {
             plugin,

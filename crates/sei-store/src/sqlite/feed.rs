@@ -616,7 +616,7 @@ impl FeedStore for StorePool {
     ) -> StoreResult<Vec<MutualWait>> {
         let (key, change, seen) = (key.to_owned(), change.clone(), seen.to_owned());
         let by = device.map_or("host".to_owned(), |device| device.to_string());
-        self.queued(move |tx| graph::change(tx, &by, &key, id, &change, Some(&seen)))
+        self.queued(move |tx| graph::change(tx, &by, device, &key, id, &change, Some(&seen)))
             .await
     }
 

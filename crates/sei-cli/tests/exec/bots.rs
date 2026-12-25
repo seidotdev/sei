@@ -527,6 +527,38 @@ fn a_bot_keeps_what_you_tell_it_and_you_see_and_change_all_of_it() {
     );
 }
 
+/// The device is known from its connection alone, so only this way shows that it is written down.
+#[test]
+fn what_a_device_let_a_bot_start_ends_when_that_device_is_revoked() {
+    let (dir, _repo, project) = space();
+    let home = dir.path();
+    remote::configure(home, None);
+    let _up = resident(home, &home.join("turns.log"));
+    let new = ["bot", "create", "@scout", "--specialty", "Looks around."];
+    let rest = ["--projects", &project, "--harness", "codex"];
+    let (code, _, why) = remote::run(home, &[&new[..], &rest].concat());
+    assert_eq!(code, 0, "{why}");
+    let (phone, id) = remote::paired(home, "phone", &["--allow", "all"]);
+    let policy = ["bot", "policy", "set", "scout", "--project", &project];
+    let (code, _, why) = remote::there(
+        phone.path(),
+        &[&policy[..], &["--allow-dispatch", "--allow-plugin-retry"]].concat(),
+    );
+    assert_eq!(code, 0, "{why}");
+    let status = || remote::run(home, &["bot", "status", "scout"]).1;
+    assert!(!status().contains("asks first"), "{}", status());
+    assert_eq!(remote::run(home, &["device", "revoke", &id]).0, 0);
+    let said = status();
+    assert!(
+        said.contains("asks first, because the device that let it start Tasks"),
+        "{said}"
+    );
+    assert!(
+        said.contains("because the device that allowed it"),
+        "{said}"
+    );
+}
+
 fn known_id(bot: &str) -> String {
     let bot: Value = serde_json::from_str(bot).unwrap();
     bot["id"].as_str().unwrap().to_owned()

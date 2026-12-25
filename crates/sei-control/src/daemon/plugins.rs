@@ -131,8 +131,8 @@ pub(super) async fn decide(shared: &Shared, params: &Value) -> Result<Value, Sei
         let _one = shared.plugins.changing.lock().await;
         let there = installed(shared, project).await?;
         shared.store.refuse_plugin(project, &new).await?;
-        drop_version(shared, &there, &new.digest).await?;
-        return Ok(json!({ "refused": new.digest }));
+        let left = drop_version(shared, &there, &new.digest).await?;
+        return Ok(json!({ "refused": new.digest, "not_seen_gone": left }));
     }
     // The digest is of what is in it. Who made it is not in there, and is approved as well.
     if params["publisher"].as_str() != new.publisher.as_deref() {
@@ -194,9 +194,10 @@ async fn place(
     tidy(shared).await?;
     // Its work was waiting for this, or goes on with it.
     shared.alarm.notify_one();
-    let done = done?;
-    ended.map_err(|why| invalid(&why))?;
-    Ok(json!(done))
+    let mut done = json!(done?);
+    // It is in place all the same.
+    done["not_seen_gone"] = json!(ended.err());
+    Ok(done)
 }
 
 /// The user never wants a version of before again.
@@ -206,8 +207,8 @@ pub(super) async fn refuse(shared: &Shared, params: &Value) -> Result<Value, Sei
     let project = super::project_id(params)?;
     let there = installed(shared, project).await?;
     shared.store.refuse_version(project, digest).await?;
-    drop_version(shared, &there, digest).await?;
-    Ok(json!({ "refused": digest }))
+    let left = drop_version(shared, &there, digest).await?;
+    Ok(json!({ "refused": digest, "not_seen_gone": left }))
 }
 
 pub(super) async fn follow(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
@@ -233,17 +234,25 @@ pub(super) async fn clear(shared: &Shared, params: &Value) -> Result<Value, SeiE
     Ok(json!({}))
 }
 
-/// End what this version does right now, and delete it if nothing needs it.
-async fn drop_version(shared: &Shared, of: &[PluginId], digest: &str) -> Result<(), SeiError> {
-    let ended = end_engines(shared, |(id, is)| of.contains(id) && is == digest).await;
+/// End what this version does right now, and delete it if nothing needs it. Returns why something
+/// of it was not seen gone.
+async fn drop_version(
+    shared: &Shared,
+    of: &[PluginId],
+    digest: &str,
+) -> Result<Option<String>, SeiError> {
+    let mut ended = end_engines(shared, |(id, is)| of.contains(id) && is == digest).await;
     let mut up = shared.plugins.up.lock().await;
-    for (_, one) in up.iter().filter(|((_, of), _)| of == digest) {
-        end(&one.fiber).await.map_err(|why| invalid(&why))?;
+    let all: Vec<_> = up.keys().filter(|(_, of)| of == digest).cloned().collect();
+    for id in all {
+        match end(&up[&id].fiber).await {
+            Ok(()) => drop(up.remove(&id)),
+            gone => ended = ended.and(gone),
+        }
     }
-    up.retain(|(_, of), _| of != digest);
     drop(up);
     tidy(shared).await?;
-    ended.map_err(|why| invalid(&why))
+    Ok(ended.err())
 }
 
 /// Those that the project has right now.

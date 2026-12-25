@@ -2626,18 +2626,20 @@ fn connector_channel_binding_dedupes_delivery_key_and_handles_chunked_effect_out
     let first = all[0].message_id.clone();
     assert_eq!(all[0].parts[1].operation_id, format!("{first}:2"));
 
-    // It waits as long as the Goal of its Task is stopped.
-    let halt = |at: Option<&str>| {
+    // It waits as long as its Task or the Goal of that is stopped.
+    let halt = |what: WorkItemId, at: Option<&str>| {
         let sql = "UPDATE work_items SET estop_at=?1 WHERE id=?2";
-        s.db().execute(sql, (at, goal.to_string())).unwrap();
+        s.db().execute(sql, (at, what.to_string())).unwrap();
     };
     let ready = block_on(s.pool.next_part(channel)).unwrap();
     assert!(matches!(ready, NextPart::Send { .. }));
     let claim = || block_on(s.pool.claim_part(&format!("{first}:1"))).unwrap();
-    halt(Some("2026-01-01T00:00:00.000Z"));
-    assert_eq!(s.part(channel), NextPart::None);
-    assert!(!claim(), "nor does one go that was about to");
-    halt(None);
+    for what in [goal, task] {
+        halt(what, Some("2026-01-01T00:00:00.000Z"));
+        assert_eq!(s.part(channel), NextPart::None);
+        assert!(!claim(), "nor does one go that was about to");
+        halt(what, None);
+    }
     let all = "UPDATE space_state SET estop_at=?";
     s.db().execute(all, ["2026-01-01T00:00:00.000Z"]).unwrap();
     assert!(!claim());
@@ -7107,6 +7109,77 @@ fn a_phone_has_one_registration_that_ends_with_its_access() {
     assert!(!block_on(s.pool.push_retire(phone)).unwrap());
     block_on(s.pool.push_forget("a")).unwrap();
     assert_eq!(states().len(), 2);
+}
+
+#[test]
+fn what_a_device_lets_a_bot_do_ends_with_the_access_of_that_device() {
+    use sei_types::schema::{GrantTarget, Permission, RevocationReason};
+    let s = space();
+    s.coordinator();
+    let bot = s.create(&draft("scout", &[s.a, s.b])).unwrap().id;
+    let whole = GrantTarget::Space(block_on(s.pool.space_id()).unwrap());
+    let (phone, laptop) = (paired(&s, 'V'), paired(&s, 'W'));
+    // As the daemon asks for it: the device is known from the request.
+    let of = |device| (s.pool).acting(device, Permission::WorkspaceWrite, whole, false);
+    let allow = |pool: &StorePool, key: &str, to: BotChange| {
+        block_on(pool.change_bot(&StoreCaller::Host, key, bot, &to)).unwrap()
+    };
+    let start = |project_id| BotChange::AllowDispatch {
+        project_id,
+        max_open: 1,
+        days: 30,
+    };
+    let retry = |project_id| BotChange::AllowPluginRetry {
+        project_id,
+        days: 30,
+    };
+    allow(&of(phone), "p1", start(s.a));
+    allow(&of(phone), "p2", retry(s.a));
+    allow(&of(laptop), "l1", start(s.b));
+    allow(&s.pool, "h1", retry(s.b));
+    let check = s.check(s.goal("Docs"), "Releases", &["svc:repo:/releases"]);
+    let yes = WorkItemChange::Allow { days: Some(30) };
+    let set = |pool: &StorePool, key: &str| {
+        block_on(pool.change_work_item(&StoreCaller::Host, key, check, &yes)).unwrap();
+    };
+    let starts = || view_of(&s, check).check.unwrap().starts_until.is_some();
+    set(&of(phone), "p3");
+    assert!(starts());
+
+    // One that an emergency stop suspended cannot be restored afterwards either.
+    let stop = block_on(s.pool.stop(&StoreCaller::Host, "stop", StopScope::Space)).unwrap();
+    let go = (s.pool).release(&StoreCaller::Host, "go", StopScope::Space, &stop.at, &[]);
+    block_on(go).unwrap();
+    block_on(s.pool.revoke_device(phone, RevocationReason::LostDevice)).unwrap();
+    let view = s.view(bot);
+    let said = |of: &[sei_types::store::DispatchGrant], project| {
+        let one = of.iter().find(|g| g.project_id == project).unwrap();
+        one.revoked_reason.clone().unwrap_or_default()
+    };
+    assert_eq!(said(&view.dispatch, s.a), "device_revoked");
+    assert_eq!(said(&view.plugin_retry, s.a), "device_revoked");
+    assert_eq!(said(&view.dispatch, s.b), "suspended");
+    assert_eq!(said(&view.plugin_retry, s.b), "suspended");
+    let restore = |key: &str, of: &[sei_types::store::DispatchGrant], project| {
+        let one = of.iter().find(|g| g.project_id == project).unwrap();
+        let grant_id = one.id.clone();
+        s.change(key, bot, BotChange::Restore { grant_id })
+    };
+    assert!(restore("r1", &view.dispatch, s.a).is_err());
+    restore("r2", &view.dispatch, s.b).unwrap();
+    assert_eq!(said(&s.view(bot).dispatch, s.b), "");
+
+    // What a check may start is a permission as well, and the user can give all of it anew.
+    let again = paired(&s, 'X');
+    set(&of(again), "x1");
+    assert!(starts());
+    block_on(s.pool.revoke_device(again, RevocationReason::LostDevice)).unwrap();
+    assert!(!starts());
+    set(&s.pool, "h2");
+    block_on(s.pool.revoke_device(laptop, RevocationReason::LostDevice)).unwrap();
+    assert!(starts(), "it was not a device that said so");
+    allow(&s.pool, "h3", start(s.a));
+    assert_eq!(said(&s.view(bot).dispatch, s.a), "");
 }
 
 #[test]

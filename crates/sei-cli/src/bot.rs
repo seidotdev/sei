@@ -655,6 +655,10 @@ fn dispatch(bot: &Value) {
         let mut last = all(&bot["dispatch"]).filter(|g| g["project_id"] == *project);
         last.any(|g| g["revoked_reason"] == "rejected")
     };
+    let without_device = |project: &Value| {
+        let mut last = all(&bot["dispatch"]).filter(|g| g["project_id"] == *project);
+        last.any(|g| g["revoked_reason"] == "device_revoked")
+    };
     for project in all(&bot["projects"]) {
         let grant = all(&bot["dispatch"])
             .find(|g| g["project_id"] == *project && g["revoked_reason"].is_null());
@@ -669,6 +673,10 @@ fn dispatch(bot: &Value) {
                 Some(id) => format!("asks first; an emergency stop suspended {id}"),
                 None if turned_down(project) => {
                     "asks first, because you turned down what came of one of its Tasks".into()
+                }
+                None if without_device(project) => {
+                    "asks first, because the device that let it start Tasks has no access any more"
+                        .into()
                 }
                 None => "asks first".into(),
             },
@@ -685,6 +693,9 @@ fn dispatch(bot: &Value) {
                 ),
                 Some("suspended") => println!(
                     "    an emergency stop suspended {id}, by which it had paused work tried again"
+                ),
+                Some("device_revoked") => println!(
+                    "    has no paused work tried again, because the device that allowed it has no access any more"
                 ),
                 Some(_) => {}
             }

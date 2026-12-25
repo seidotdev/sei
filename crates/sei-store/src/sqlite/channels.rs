@@ -583,11 +583,16 @@ fn draft(tx: &Transaction<'_>, turn: PhysicalSessionId, text: &str) -> Result<Ga
 const SAME: &str = "substr(o.operation_id,1,31)=substr(e.operation_id,1,31)";
 
 /// A part `e` that may go out, by the time it was put off to at the latest. What was approved for a
-/// Goal that is stopped waits with it.
-const FIRST: &str = "e.state='pending' AND NOT EXISTS(SELECT 1 FROM effect_receipts o
+/// Task or a Goal that is stopped waits with it.
+fn may_go() -> String {
+    format!(
+        "e.state='pending' AND NOT EXISTS(SELECT 1 FROM effect_receipts o
         WHERE o.connector_id=e.connector_id AND o.channel_key=e.channel_key AND o.rowid<e.rowid AND o.state IN ('pending','sending'))
-        AND NOT EXISTS(SELECT 1 FROM gates k JOIN work_items w ON w.id=k.work_item_id JOIN work_items g ON g.id=w.goal_id
-          WHERE k.id=e.grant_ref AND g.estop_at IS NOT NULL)";
+        AND NOT EXISTS(SELECT 1 FROM gates k JOIN work_items w ON w.id=k.work_item_id LEFT JOIN work_items g ON g.id=w.goal_id
+          WHERE k.id=e.grant_ref AND ({}))",
+        estop::OF_WORK
+    )
+}
 
 fn halted(tx: &Transaction<'_>, id: ConnectorId) -> Result<bool> {
     let stopped: bool = tx.query_row(&format!("SELECT {}", estop::SPACE), [], |r| r.get(0))?;
@@ -605,7 +610,7 @@ fn next(tx: &Transaction<'_>, id: ConnectorId) -> Result<NextPart> {
            AND EXISTS(SELECT 1 FROM effect_receipts o WHERE {SAME} AND o.rowid<e.rowid AND o.state IN ('failed','unknown','withdrawn'))"),
         [id.to_string()],
     )?;
-    let first = format!("e.connector_id=?1 AND {FIRST}");
+    let first = format!("e.connector_id=?1 AND {}", may_go());
     type Part = (String, String, String, Option<String>);
     let due: Option<Part> = tx
         .query_row(
@@ -645,7 +650,7 @@ fn claim(tx: &Transaction<'_>, operation: &str) -> Result<bool> {
         return Ok(false);
     }
     let taken = tx.execute(
-        &format!("UPDATE effect_receipts AS e SET state='sending',attempts=attempts+1,updated_at={NOW} WHERE operation_id=? AND {FIRST}"),
+        &format!("UPDATE effect_receipts AS e SET state='sending',attempts=attempts+1,updated_at={NOW} WHERE operation_id=? AND {}", may_go()),
         [operation],
     )?;
     Ok(taken == 1)

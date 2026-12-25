@@ -8,7 +8,7 @@ use super::{
 };
 use rusqlite::{Connection, Transaction};
 use sei_types::{
-    id::{AgentId, WorkItemId},
+    id::{AgentId, DeviceId, WorkItemId},
     sanitize::canonical_content_sha256,
     store::{CancelProgress, GoalView, MutualWait, StoreCaller, StoreResult, WorkItemChange},
 };
@@ -750,6 +750,7 @@ pub(super) fn close(tx: &Transaction<'_>, id: &str, how: &str) -> Result<()> {
 pub(super) fn change(
     tx: &Transaction<'_>,
     caller: &str,
+    device: Option<DeviceId>,
     key: &str,
     id: WorkItemId,
     change: &WorkItemChange,
@@ -807,7 +808,7 @@ pub(super) fn change(
                 duties::changed(tx, &id, "when it runs")?;
             }
             WorkItemChange::Look => patrols::look(tx, &id, "the user asked for it")?,
-            WorkItemChange::Allow { days } => patrols::allow(tx, &id, *days)?,
+            WorkItemChange::Allow { days } => patrols::allow(tx, &id, *days, device)?,
             WorkItemChange::End => {
                 patrols::end(tx, &id)?;
                 duties::changed(tx, &id, "it has ended, so nothing new is begun for it")?;
@@ -964,9 +965,10 @@ impl StorePool {
         to: &WorkItemChange,
     ) -> StoreResult<Vec<MutualWait>> {
         let (caller, key, to) = (caller.clone(), key.to_owned(), to.clone());
+        let device = self.writer.acting.map(|acting| acting.device);
         self.queued(move |tx| {
             let caller = session::caller_key(tx, &caller)?;
-            change(tx, &caller, &key, id, &to, None)
+            change(tx, &caller, device, &key, id, &to, None)
         })
         .await
     }

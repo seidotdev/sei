@@ -311,7 +311,10 @@ pub(in crate::sqlite) fn may_change(
     }
 }
 
-fn authority_of(tx: &Connection, id: sei_types::id::DeviceId) -> Result<(Authority<'_>, String)> {
+pub(super) fn authority_of(
+    tx: &Connection,
+    id: sei_types::id::DeviceId,
+) -> Result<(Authority<'_>, String)> {
     let member: String = tx
         .query_row(
             "SELECT member_id FROM paired_devices WHERE id=?",

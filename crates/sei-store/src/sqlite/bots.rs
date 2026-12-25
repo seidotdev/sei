@@ -1,13 +1,14 @@
 //! Bots: who they are, where they may work, and the Tasks they suggest. A Bot starts nothing by
 //! itself unless rules that the model has no say in allow exactly that.
 use super::{
-    Result, StoreError, StorePool, budget, diary, duties, estop, graph, handoff, memory, patrols,
+    Result, StoreError, StorePool, authorization, budget, diary, duties, estop, graph, handoff,
+    memory, patrols,
     project::{NOW, new_id, root_segment},
     race, session,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
-    id::{AgentId, PhysicalSessionId, ProjectId, WorkItemId},
+    id::{AgentId, DeviceId, PhysicalSessionId, ProjectId, WorkItemId},
     policy::{AGENT, DiaryReadGrant},
     sanitize::canonical_content_sha256,
     store::{
@@ -311,10 +312,33 @@ fn revoke(tx: &Transaction<'_>, bot: &str, project: &str, what: &str, why: &str)
     Ok(())
 }
 
+/// What this device allowed ends with it.
+pub(super) fn withdraw_of(tx: &Transaction<'_>, device: &str) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE standing_grants SET revoked_at={NOW},revoked_reason='device_revoked'
+             WHERE granted_by_device=? AND revoked_at IS NULL"
+        ),
+        [device],
+    )?;
+    Ok(())
+}
+
+/// Who gives a permission, for its row: the member, and the device if it came from one.
+pub(super) fn giver(
+    tx: &Transaction<'_>,
+    device: Option<DeviceId>,
+) -> Result<(String, Option<String>)> {
+    match device {
+        Some(id) => Ok((authorization::authority_of(tx, id)?.1, Some(id.to_string()))),
+        None => Ok((handoff::LOCAL_OWNER.into(), None)),
+    }
+}
+
 /// The user lets this Bot do one of the two in a project, in place of what was said before.
 fn grant(
     tx: &Transaction<'_>,
-    by: &StoreCaller,
+    device: Option<DeviceId>,
     bot: &BotView,
     project: &ProjectId,
     days: u32,
@@ -333,10 +357,7 @@ fn grant(
     let choice = bot.choice.as_ref().ok_or(StoreError::CannotRun(
         "choose what the Bot runs on first; the permission holds for that model only",
     ))?;
-    let (member, device) = match by {
-        StoreCaller::Device { id, member_id } => (member_id.as_str(), Some(id.to_string())),
-        _ => (handoff::LOCAL_OWNER, None),
-    };
+    let (member, device) = giver(tx, device)?;
     revoke(tx, &id, &project, what, "replaced")?;
     tx.execute(
         &format!("INSERT INTO standing_grants(id,bot_id,project_id,scope,model,grant_kind,policy_json,granted_by_member,granted_by_device,expires_at,created_at)
@@ -392,6 +413,7 @@ pub(super) fn turned_down(tx: &Transaction<'_>, task: &str) -> Result<()> {
 fn change(
     tx: &Transaction<'_>,
     by: &StoreCaller,
+    device: Option<DeviceId>,
     key: &str,
     bot: AgentId,
     change: &BotChange,
@@ -454,10 +476,10 @@ fn change(
                 ));
             }
             let policy = json!({ "max_open": max_open });
-            grant(tx, by, &before, project_id, *days, (START, policy))?;
+            grant(tx, device, &before, project_id, *days, (START, policy))?;
         }
         BotChange::AllowPluginRetry { project_id, days } => {
-            grant(tx, by, &before, project_id, *days, (RETRY, json!({})))?;
+            grant(tx, device, &before, project_id, *days, (RETRY, json!({})))?;
         }
         BotChange::ProposeFirst { project_id } => {
             for what in [START, RETRY] {
@@ -801,7 +823,11 @@ impl BotStore for StorePool {
         to: &BotChange,
     ) -> StoreResult<BotView> {
         let (caller, key, to) = (caller.clone(), key.to_owned(), to.clone());
-        self.queued(move |tx| change(tx, &caller, &key, bot, &to))
+        let device = match &caller {
+            StoreCaller::Device { id, .. } => Some(*id),
+            _ => self.writer.acting.map(|acting| acting.device),
+        };
+        self.queued(move |tx| change(tx, &caller, device, &key, bot, &to))
             .await
     }
 

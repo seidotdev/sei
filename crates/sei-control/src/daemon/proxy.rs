@@ -537,7 +537,7 @@ impl Proxy {
     ) -> Result<serde_json::Value, String> {
         let credential = self.credentials.iter().find(|c| c.name == name);
         let credential = credential.ok_or("it has no credential")?;
-        let kept = credential.secret(ambient).await?;
+        let kept = fetched(credential, ambient).await?;
         let said = self.lark(
             credential,
             &kept,
@@ -660,7 +660,7 @@ impl Proxy {
         if self.egress.offline() && matches!(credential.auth, AuthRef::OnePassword(_)) {
             return Err("this Space is offline, so 1Password is not asked".into());
         }
-        let kept = credential.secret(ambient).await?;
+        let kept = fetched(credential, ambient).await?;
         let secret = match &credential.oauth {
             Some(of) => self.token(credential, of, &kept, ambient).await?,
             None if credential.kind == Kind::Lark => {
@@ -679,6 +679,7 @@ impl Proxy {
             }
             None => kept,
         };
+        crate::log::hide(secret.texts().map(str::to_owned));
         secrets.insert(credential.name.clone(), secret.clone());
         Ok(secret)
     }
@@ -697,7 +698,7 @@ impl Proxy {
             format!("the login service of {name} gave no token: {why}")
         };
         let client = match credential.second() {
-            Some(client) => Some(client.secret(ambient).await?),
+            Some(client) => Some(fetched(&client, ambient).await?),
             None => None,
         };
         let (with, form) = kept.asks(of, client.as_ref())?;
@@ -746,6 +747,13 @@ impl Proxy {
         let from: Vec<&Secret> = std::iter::once(kept).chain(&client).collect();
         Ok(credential.carried(token)?.lasting(&from, until))
     }
+}
+
+/// Get a credential from where it is kept. From here on the log does not show it.
+async fn fetched(of: &Credential, ambient: &HashMap<String, String>) -> Result<Secret, String> {
+    let secret = of.secret(ambient).await?;
+    crate::log::hide(secret.texts().map(str::to_owned));
+    Ok(secret)
 }
 
 fn shape(grant: &OutboundGrant) -> SeiError {
@@ -1157,4 +1165,21 @@ async fn one_password_is_not_asked_while_offline() {
     offline.store(false, std::sync::atomic::Ordering::Relaxed);
     let why = proxy.unlock("x", &ambient).await.unwrap_err();
     assert!(why.contains("could not be started"), "{why}");
+
+    // What it hands over long after the daemon started is in no line of its log.
+    let bin = tempfile::tempdir().unwrap();
+    let op = bin.path().join("op");
+    std::fs::write(&op, "#!/bin/sh\nprintf synth-late-secret\n").unwrap();
+    let run = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(&op, run).unwrap();
+    let ambient = HashMap::from([("PATH".to_owned(), bin.path().display().to_string())]);
+    assert!(crate::log::clean("a synth-late-secret").contains("synth-late"));
+    // Also one that only gets a token from a login service, and none came.
+    let kept = r#"{"name":"y","kind":"service","url":"https://api.example.test","auth":"op://v/i/f",
+        "oauth":{"url":"https://login.example.test","client":"c","grant":"refresh_token","scope":"s"}}"#;
+    let all = vec![serde_json::from_str(kept).unwrap()];
+    let proxy = Proxy::new(all, &ambient, offline).unwrap();
+    let why = proxy.unlock("y", &ambient).await.unwrap_err();
+    assert!(why.contains("login service"), "{why}");
+    assert!(!crate::log::clean("a synth-late-secret").contains("synth-late"));
 }
