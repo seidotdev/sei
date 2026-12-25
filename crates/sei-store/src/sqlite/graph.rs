@@ -23,7 +23,7 @@ const TRIES: u32 = 256;
 pub(super) const UNDONE: &str = "w.kind='task' AND w.execution_mode<>'wake_bot' AND w.lifecycle NOT IN ('completed','archived') AND w.plan_status<>'rejected'";
 
 /// A Task that repeats and waits for its next time. It takes no place until then.
-const RESTS: &str = "(w.next_run_at IS NOT NULL OR w.trigger_kind='webhook') AND w.trigger_kind<>'once' AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL)";
+const RESTS: &str = "(w.next_run_at IS NOT NULL OR w.trigger_kind='webhook' OR w.trigger_config_json->>'$.stopped' IS NOT NULL) AND w.trigger_kind<>'none' AND w.trigger_kind<>'once' AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL)";
 
 /// Whether its next run finds no place in its Goal.
 pub(super) fn no_place() -> String {
@@ -762,6 +762,7 @@ pub(super) fn change(
         WorkItemChange::Cancel => "work_item.cancel",
         WorkItemChange::Seen => "work_item.seen",
         WorkItemChange::Schedule(_) => "work_item.schedule",
+        WorkItemChange::Resume => "work_item.resume",
         WorkItemChange::Look => "work_item.look",
         WorkItemChange::Allow { .. } => "work_item.allow",
         WorkItemChange::End => "work_item.end",
@@ -804,7 +805,11 @@ pub(super) fn change(
                         "the Task is closed",
                     )],
                 )?)?;
-                super::schedule::set(tx, &id, to.as_ref())?;
+                super::schedule::set(tx, &id, to.as_ref(), device)?;
+                duties::changed(tx, &id, "when it runs")?;
+            }
+            WorkItemChange::Resume => {
+                super::schedule::resume(tx, &id, device)?;
                 duties::changed(tx, &id, "when it runs")?;
             }
             WorkItemChange::Look => patrols::look(tx, &id, "the user asked for it")?,

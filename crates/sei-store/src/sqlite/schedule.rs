@@ -1,13 +1,18 @@
 //! When a Task runs by itself. A Task has one next time; those that passed without a run are merged
 //! into one note, so nothing is made up for twice however long the machine slept.
-use super::{Result, StoreError, attention, graph, limits, patrols, pool::Accounts, project::NOW};
+use super::{
+    Result, StoreError, attention, feed, graph, limits, patrols, pool::Accounts, project::NOW,
+};
 use croner::{
     Cron,
     parser::{CronParser, Seconds, Year},
 };
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension, Transaction};
-use sei_types::store::{ChannelEvent, DueRun, Missed, Most, Schedule, ScheduleView, Timing};
+use sei_types::{
+    id::DeviceId,
+    store::{CardOption, ChannelEvent, DueRun, Missed, Most, Schedule, ScheduleView, Timing},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -27,7 +32,16 @@ const HELD_BACK: SignedDuration = SignedDuration::from_secs(90);
 const TOLD: usize = 5;
 
 /// The Task `w` is not over with its last run.
-pub(super) const GOES_ON: &str = "(w.next_run_at IS NOT NULL OR w.trigger_kind='webhook')";
+pub(super) const GOES_ON: &str = "(w.next_run_at IS NOT NULL OR w.trigger_kind='webhook'
+    OR (w.trigger_kind<>'none' AND w.trigger_config_json->>'$.stopped' IS NOT NULL))";
+/// The Task `w` does not run by itself until somebody decides whether it still should.
+pub(super) const STOPPED: &str = "(w.lifecycle='open' AND w.trigger_kind<>'none' AND w.trigger_config_json->>'$.stopped' IS NOT NULL)";
+/// Stops all that the device `?1` had set. What was to happen then is kept, and nothing else.
+pub(super) const STOP_OF: &str = "UPDATE work_items SET next_run_at=NULL,updated_at={NOW},
+    event_match_key=CASE WHEN event_match_key LIKE 'con_%' THEN NULL ELSE event_match_key END,
+    trigger_config_json=json_set(json_remove(trigger_config_json,'$.events','$.waits'),'$.stopped',{NOW})
+  WHERE lifecycle='open' AND trigger_kind<>'none' AND trigger_config_json->>'$.by'=?1
+    AND trigger_config_json->>'$.stopped' IS NULL";
 /// What happened during a run, or while somebody talks to the Session, waits for the end of that.
 const FREE: &str = "(trigger_kind<>'webhook' OR (NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=work_items.id AND r.outcome IS NULL)
     AND NOT EXISTS(SELECT 1 FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
@@ -62,6 +76,12 @@ struct Kept {
     /// Since when there was no room for it, although its time had come.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     waits: Option<String>,
+    /// The device that set it, unless it was set at the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<DeviceId>,
+    /// Since when it waits for somebody to say that it goes on, because that device lost its access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stopped: Option<String>,
 }
 
 fn stamp(at: Timestamp) -> String {
@@ -147,7 +167,48 @@ impl Kept {
     }
 }
 
-pub(super) fn set(tx: &Transaction<'_>, task: &str, to: Option<&Schedule>) -> Result<()> {
+const OVER: &str = "that time is already over";
+
+/// What can be said to a schedule that was stopped, which is `kept`, and what it was.
+pub(super) fn stopped(kept: &str, cancel: &str) -> Result<(Vec<CardOption>, Value)> {
+    let kept: Kept = serde_json::from_str(kept)?;
+    let event = matches!(kept.schedule.when, Timing::Event { .. });
+    let refused = match kept.after(Timestamp::now()) {
+        Ok(None) if !event => Some(OVER),
+        Err(StoreError::CannotRun(why)) => Some(why),
+        next => next.map(|_| None)?,
+    };
+    let options = vec![
+        feed::option("resume", "Let it run by itself again", refused),
+        feed::option("off", "Take its schedule away", None),
+        feed::option("cancel", cancel, None),
+    ];
+    Ok((options, json!(kept.schedule)))
+}
+
+/// Why it was stopped, for a card.
+pub(super) const WHY: &str = "it does not run by itself any more, because the device that set when it does has no access any more";
+
+/// It goes on as it was before it was stopped, and `by` says so now.
+pub(super) fn resume(tx: &Transaction<'_>, task: &str, by: Option<DeviceId>) -> Result<()> {
+    let kept: Option<String> = tx
+        .query_row(
+            &format!("SELECT trigger_config_json FROM work_items w WHERE id=? AND {STOPPED}"),
+            [task],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let kept = kept.ok_or(StoreError::CannotRun("its schedule was not stopped"))?;
+    let kept: Kept = serde_json::from_str(&kept)?;
+    set(tx, task, Some(&kept.schedule), by)
+}
+
+pub(super) fn set(
+    tx: &Transaction<'_>,
+    task: &str,
+    to: Option<&Schedule>,
+    by: Option<DeviceId>,
+) -> Result<()> {
     let (check, before): (bool, Option<String>) = tx.query_row(
         "SELECT execution_mode='wake_bot',iif(trigger_kind='none',NULL,trigger_config_json) FROM work_items WHERE id=?",
         [task],
@@ -224,10 +285,12 @@ pub(super) fn set(tx: &Transaction<'_>, task: &str, to: Option<&Schedule>) -> Re
         missed: None,
         events: None,
         waits: None,
+        by,
+        stopped: None,
     };
     let next = kept.after(now)?;
     if next.is_none() && kind != "webhook" {
-        return Err(StoreError::CannotRun("that time is already over"));
+        return Err(StoreError::CannotRun(OVER));
     }
     kept.store(tx, task, next)?;
     tx.execute(
@@ -392,6 +455,8 @@ pub(super) fn wait(tx: &Transaction<'_>, task: &str, run: &Value) -> Result<()> 
         missed: None,
         events: None,
         waits: Some(stamp(now)),
+        by: None,
+        stopped: None,
     };
     kept.store(tx, task, Some(now))?;
     tx.execute(
@@ -640,6 +705,7 @@ pub(super) fn view(kept: Option<String>, next: Option<String>) -> Option<Schedul
         next_run_at: next,
         missed: kept.missed,
         waits_since: kept.waits,
+        stopped_at: kept.stopped,
     })
 }
 

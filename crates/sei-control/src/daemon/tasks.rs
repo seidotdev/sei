@@ -874,7 +874,7 @@ async fn scheduled(shared: &Arc<Shared>) -> Result<(), SeiError> {
 
 /// When a Task runs by itself, from what a client asked for.
 pub(super) async fn schedule(
-    shared: &Arc<Shared>,
+    shared: &View,
     params: &Value,
     key: Option<String>,
 ) -> Result<Value, SeiError> {

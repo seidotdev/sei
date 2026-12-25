@@ -556,6 +556,12 @@ fn what_a_device_let_a_bot_start_ends_when_that_device_is_revoked() {
     assert_eq!(code, 0, "{why}");
     let listed = || remote::run(home, &list).1.contains("llm:work:m1");
     assert!(listed());
+    let task = &tasks::create(home, &project, &["Nightly"]);
+    let hourly = ["tasks", "schedule", task, "--every", "1h"];
+    let (code, _, why) = remote::there(phone.path(), &hourly);
+    assert_eq!(code, 0, "{why}");
+    let board = || remote::run(home, &["tasks", "board"]).1;
+    assert!(board().contains("runs next at"), "{}", board());
     let status = || remote::run(home, &["bot", "status", "scout"]).1;
     assert!(!status().contains("asks first"), "{}", status());
     assert_eq!(remote::run(home, &["device", "revoke", &id]).0, 0);
@@ -569,6 +575,23 @@ fn what_a_device_let_a_bot_start_ends_when_that_device_is_revoked() {
         said.contains("because the device that allowed it"),
         "{said}"
     );
+
+    assert!(
+        board().contains("does not run by itself since"),
+        "{}",
+        board()
+    );
+    let cards = remote::run(home, &["needs-you", "--json"]).1;
+    let cards: Value = serde_json::from_str(&cards).unwrap();
+    let card = &cards["cards"][0];
+    assert_eq!(
+        (&card["kind"], &card["card_id"]),
+        (&json!("stopped"), &json!(task))
+    );
+    let seen = card["version"].as_str().unwrap();
+    let (code, _, why) = remote::run(home, &["feed", "respond", task, "resume", "--seen", seen]);
+    assert_eq!(code, 0, "{why}");
+    assert!(board().contains("runs next at"), "{}", board());
 }
 
 fn known_id(bot: &str) -> String {

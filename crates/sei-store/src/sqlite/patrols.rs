@@ -6,6 +6,7 @@ use super::{
     Result, StoreError, StorePool, bots, duties, estop, feed, graph,
     project::{NOW, new_id},
     runs::against,
+    schedule::{self, STOPPED},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -660,11 +661,37 @@ pub(super) fn view(db: &Connection, id: &str) -> Result<CheckView> {
     })
 }
 
-/// The checks that nobody looks for any more, because they only failed.
+/// The checks that nobody looks for any more, because they only failed, or whoever set when they
+/// look has no access any more.
 pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     let mut query = db.prepare_cached(&format!(
+        "SELECT w.id,w.title,w.project_id,w.owner_agent_id,w.updated_at,w.trigger_config_json FROM work_items w JOIN work_items g ON g.id=w.goal_id
+         WHERE w.execution_mode='wake_bot' AND g.lifecycle='open' AND {STOPPED}"
+    ))?;
+    let mut rows = query.query([])?;
+    let mut all = Vec::new();
+    while let Some(r) = rows.next()? {
+        let (id, kept): (String, String) = (r.get(0)?, r.get(5)?);
+        let (options, was) = schedule::stopped(&kept, "Cancel the check")?;
+        all.push(FeedCard {
+            card_id: id.clone(),
+            kind: "stopped".into(),
+            version: String::new(),
+            needs_you: true,
+            title: r.get(1)?,
+            project_id: r.get(2)?,
+            work_item_id: Some(id),
+            session_id: None,
+            lead: r.get(3)?,
+            options,
+            details: json!({ "reason": schedule::WHY, "schedule": was }),
+            blocks: 0,
+            created_at: r.get(4)?,
+        });
+    }
+    let mut query = db.prepare_cached(&format!(
         "SELECT w.id,w.title,w.project_id,w.owner_agent_id,w.updated_at,w.work_refs_json->>'$.why' FROM work_items w JOIN work_items g ON g.id=w.goal_id
-         WHERE w.execution_mode='wake_bot' AND w.lifecycle='open' AND g.lifecycle='open' AND w.work_refs_json->>'$.failed'>={FAILURES}
+         WHERE w.execution_mode='wake_bot' AND w.lifecycle='open' AND g.lifecycle='open' AND w.work_refs_json->>'$.failed'>={FAILURES} AND NOT {STOPPED}
            AND NOT EXISTS(SELECT 1 FROM coordination_duties WHERE work_item_id=w.id AND {OPEN})"
     ))?;
     let cards = query.query_map([], |r| {
@@ -689,7 +716,8 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
             created_at: r.get(4)?,
         })
     })?;
-    Ok(cards.collect::<rusqlite::Result<_>>()?)
+    all.extend(cards.collect::<rusqlite::Result<Vec<_>>>()?);
+    Ok(all)
 }
 
 /// How often checks came upon the work that `task` is for.

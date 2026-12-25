@@ -2016,6 +2016,8 @@ pub struct ScheduleView {
     pub missed: Option<Missed>,
     /// Its time has come, but there was no room for one more since then.
     pub waits_since: Option<String>,
+    /// Since then it does not run by itself: the device that set it has no access any more.
+    pub stopped_at: Option<String>,
 }
 
 /// A Task whose time has come.
@@ -2039,6 +2041,8 @@ pub enum WorkItemChange {
     Cancel,
     /// From now on it runs by itself, or not any more.
     Schedule(Option<Schedule>),
+    /// It runs by itself again as it did before that was stopped.
+    Resume,
     /// Of a check: look now.
     Look,
     /// Of a check: for so many days what it suggests from now on starts without being approved, or

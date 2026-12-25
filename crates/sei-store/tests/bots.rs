@@ -7527,3 +7527,110 @@ fn what_may_go_out_because_a_device_said_so_ends_with_the_access_of_that_device(
     let why = all[0].parts[0].reason.as_deref().unwrap();
     assert!(why.contains("no access any more"), "{why}");
 }
+
+#[test]
+fn what_runs_by_itself_because_a_device_said_so_stops_with_that_device_and_asks() {
+    use sei_types::schema::{GrantTarget, Permission, RevocationReason::LostDevice};
+    let s = space();
+    let place = s.place();
+    let whole = GrantTarget::Space(block_on(s.pool.space_id()).unwrap());
+    let (phone, laptop) = (paired(&s, 'V'), paired(&s, 'W'));
+    let of = |device| (s.pool).acting(device, Permission::WorkspaceWrite, whole, false);
+    let hourly = || Timing::Every { seconds: 3600 };
+    let set = |pool: &StorePool, key: &str, task, when| {
+        let run = json!({ "harness": "codex" });
+        let to = WorkItemChange::Schedule(Some(Schedule { when, run }));
+        block_on(pool.change_work_item(&StoreCaller::Host, key, task, &to)).unwrap();
+    };
+    let add = |key: &str| {
+        s.add(&WorkItemDraft {
+            no_review: true,
+            ..task(&s, key)
+        })
+    };
+    let plan = |task| {
+        let task = block_on(s.pool.work_items(Some(task))).unwrap().remove(0);
+        (task.lifecycle, task.schedule)
+    };
+    let next = |task| plan(task).1.unwrap().next_run_at;
+    let card = |task: WorkItemId| {
+        let id = task.to_string();
+        s.cards().into_iter().find(|card| card.card_id == id)
+    };
+    let answer = |key: &str, task, change| {
+        let seen = card(task).unwrap().version;
+        block_on((s.pool).answer_task(Some(laptop), key, task, &change, &seen)).map(|_| ())
+    };
+
+    let new = ChannelDraft {
+        kind: "github".into(),
+        credential: "repo".into(),
+        project_id: s.a,
+        bot_id: None,
+        allow: vec!["ann".into()],
+    };
+    let channel = block_on(s.pool.connect_channel(&new)).unwrap().channel_id;
+    let id: ConnectorId = channel.parse().unwrap();
+    let tell = |one: &str| block_on(s.pool.event(id, &happens(one, one, "push"))).unwrap();
+    let (builds, own, once) = (add("builds"), add("own"), add("once"));
+    let goal = s.goal("Docs");
+    let nightly = s.add(&WorkItemDraft {
+        goal_id: Some(goal),
+        no_review: true,
+        ..task(&s, "nightly")
+    });
+    let check = s.check(goal, "Guides", &[]);
+    set(&of(phone), "n", nightly, hourly());
+    set(&of(phone), "c", check, hourly());
+    let when = Timing::Event {
+        channel: channel.clone(),
+        kinds: vec![],
+        matches: Default::default(),
+    };
+    set(&of(phone), "b", builds, when);
+    let at = "2099-01-01T00:00:00Z".into();
+    set(&of(phone), "at", once, Timing::Once { at });
+    // Whoever set it last answers for it.
+    set(&of(phone), "o1", own, hourly());
+    set(&s.pool, "o2", own, Timing::Every { seconds: 7200 });
+    tell("1");
+    assert!(next(builds).is_some());
+    let run = s.run_at(nightly, "r1", place, None).unwrap();
+
+    block_on(s.pool.revoke_device(phone, LostDevice)).unwrap();
+    // The run that is under way ends as it would have, and does not take the question with it.
+    s.ran(run, Outcome::Succeeded);
+    tell("2");
+    assert!(next(own).is_some() && card(own).is_none());
+    for task in [nightly, builds, check] {
+        assert!(next(task).is_none() && plan(task).0 == "open");
+        assert!(plan(task).1.unwrap().stopped_at.is_some());
+        let card = card(task).unwrap();
+        assert_eq!((card.kind.as_str(), card.needs_you), ("stopped", true));
+        let options: Vec<_> = card.options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(options, ["resume", "off", "cancel"]);
+        assert!(card.options[0].refused.is_none());
+    }
+
+    let places = block_on(s.pool.goals()).unwrap()[0].open;
+    assert_eq!(places, 0, "it takes none while it rests");
+    let past = "UPDATE work_items SET trigger_config_json=replace(trigger_config_json,'2099','2020') WHERE id=?";
+    s.db().execute(past, [once.to_string()]).unwrap();
+    let late = card(once).unwrap().options.remove(0).refused.unwrap();
+    assert!(late.contains("already over"), "{late}");
+
+    // It goes on as it was, and from now on because the laptop said so.
+    answer("y1", nightly, WorkItemChange::Resume).unwrap();
+    answer("y2", builds, WorkItemChange::Resume).unwrap();
+    assert!(next(nightly).is_some() && card(nightly).is_none());
+    tell("3");
+    assert!(next(builds).is_some() && card(builds).is_none());
+    answer("y3", check, WorkItemChange::Schedule(None)).unwrap();
+    assert!(plan(check).1.is_none() && card(check).is_none());
+    block_on(s.pool.revoke_device(laptop, LostDevice)).unwrap();
+    assert!(next(nightly).is_none() && next(own).is_some());
+    let seen = card(nightly).unwrap().version;
+    let off = WorkItemChange::Schedule(None);
+    block_on(s.pool.answer_task(None, "z", nightly, &off, &seen)).unwrap();
+    assert_eq!(plan(nightly).0, "completed", "nothing is left to decide");
+}

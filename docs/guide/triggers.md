@@ -13,6 +13,8 @@ sei tasks schedule <task-id> --cron "0 3 * * 1-5"
 
 Every run goes on in the same Session, so the agent knows what it did last time. Sei starts one run at a time and never catches up with a pile of missed ones: after your laptop slept, it makes up for the last time if that was within ten minutes, and notes the rest. Sei has to be running at that time; it stays up while a Task is scheduled.
 
+If you set the schedule from a paired device and later revoke that device, the Task stops running by itself, and a card in `sei feed` asks whether it goes on. The same holds for Tasks that run when something happens, and for checks. A run that is under way is finished.
+
 ## Run a Task when something happens
 
 ```bash

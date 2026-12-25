@@ -668,7 +668,7 @@ fn soon(tx: &Transaction<'_>, task: &str, harness: Option<&str>) -> Result<()> {
     let at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(1);
     let run = json!({ "sandbox": true, "harness": harness });
     let when = Timing::Once { at: at.to_string() };
-    schedule::set(tx, task, Some(&Schedule { when, run }))
+    schedule::set(tx, task, Some(&Schedule { when, run }), None)
 }
 
 /// Have the Task go on where it is, or with what another harness gets of it. The daemon made sure

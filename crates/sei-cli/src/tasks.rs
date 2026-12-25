@@ -973,6 +973,11 @@ fn scheduled(schedule: &Value, mut tell: impl FnMut(String)) {
             None => tell(format!("runs next at {next}")),
         }
     }
+    if let Some(since) = schedule["stopped_at"].as_str() {
+        tell(format!(
+            "does not run by itself since {since}: the device that set when it does has no access any more; answer in `sei feed list`"
+        ));
+    }
     let missed = &schedule["missed"];
     if let Some(count) = missed["count"].as_u64() {
         let why = line(text(missed, "why"));

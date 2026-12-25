@@ -276,6 +276,8 @@ async fn about_task(
         "cancel" | "reject" => WorkItemChange::Cancel,
         "seen" => WorkItemChange::Seen,
         "look" => WorkItemChange::Look,
+        "resume" => WorkItemChange::Resume,
+        "off" => WorkItemChange::Schedule(None),
         "retry" => {
             let run = card.ok_or_else(closed)?.details["run_id"].clone();
             return tasks::retry(view, run, key).await;
@@ -295,8 +297,9 @@ async fn about_task(
         }
         _ => return Err(closed()),
     };
+    let runs = matches!(choice, "approve" | "resume");
     let store = match &card {
-        Some(card) => acting(view, card, choice == "approve").await?.store,
+        Some(card) => acting(view, card, runs).await?.store,
         None => view.store.clone(),
     };
     let answered = store.answer_task(device(view), &key, task, &change, seen);

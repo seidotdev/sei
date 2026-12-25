@@ -166,6 +166,8 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         race: Option<Value>,
         /// Its text was changed after its last run began.
         reworded: bool,
+        /// What was set for it, if that was stopped.
+        stopped: Option<String>,
     }
     // A Task that somebody took over, or that waits for an answer, asks for nothing else.
     let rows: Vec<Row> = db
@@ -175,7 +177,8 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                (SELECT s.result_json->>'$.reason' FROM run_steps s WHERE s.run_id=r.id ORDER BY s.rowid DESC LIMIT 1),
                EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id) AS split,
                CASE WHEN {missed} THEN w.trigger_config_json->>'$.missed.why' END,{goes_on},{holds_up},
-               iif({submitted},substr(w.event_match_key,5),NULL),w.plan_artifact_json->'$.asked',coalesce(r.task_revision<w.revision,0)
+               iif({submitted},substr(w.event_match_key,5),NULL),w.plan_artifact_json->'$.asked',coalesce(r.task_revision<w.revision,0),
+               iif({stopped},w.trigger_config_json,NULL)
              FROM work_items w LEFT JOIN runs r ON r.id=
                (SELECT id FROM runs l WHERE l.task_id=w.id ORDER BY l.admitted_at DESC,l.id DESC LIMIT 1)
              WHERE w.kind='task' AND w.execution_mode<>'wake_bot' AND (
@@ -187,13 +190,14 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                  OR (w.plan_status='ready' AND NOT {race} AND NOT {unpicked}
                    AND NOT EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.work_item_id=w.id)
                    AND NOT {held}
-                   AND CASE WHEN EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)
+                   AND ({stopped} OR CASE WHEN EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)
                      THEN NOT EXISTS(SELECT 1 FROM work_items w2 WHERE w2.parent_id=w.id AND {undone})
-                     ELSE coalesce(r.outcome,'') IN ('failed','faulted') OR (r.outcome='completed' AND NOT {goes_on}) OR {missed} END))))",
+                     ELSE coalesce(r.outcome,'') IN ('failed','faulted') OR (r.outcome='completed' AND NOT {goes_on}) OR {missed} END)))))",
             held = HELD.0,
             holds_up = HOLDS_UP,
             missed = MISSED,
             goes_on = super::schedule::GOES_ON,
+            stopped = super::schedule::STOPPED,
             from = channels::FROM,
             submitted = super::runs::SUBMITTED,
             undone = graph::UNDONE.replace("w.", "w2."),
@@ -222,6 +226,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 program: r.get(17)?,
                 race: r.get::<_, Option<String>>(18)?.and_then(|race| serde_json::from_str(&race).ok()),
                 reworded: r.get(19)?,
+                stopped: r.get(20)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -232,6 +237,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             Ok::<_, StoreError>(option("accept", "Accept what it delivered", why))
         };
         let review = review::current(db, &row.id)?;
+        let mut schedule = Value::Null;
         let (kind, needs_you, options) = if row.lifecycle == "completed" {
             ("done", false, vec![option("seen", "Seen", None)])
         } else if row.plan == "draft" {
@@ -241,6 +247,10 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 row.holds_up,
                 vec![start, option("reject", "Reject", None)],
             )
+        } else if let Some(kept) = &row.stopped {
+            let (options, was) = super::schedule::stopped(kept, "Cancel the Task")?;
+            schedule = was;
+            ("stopped", true, options)
         } else if row.missed.is_some() {
             let run = option("run", "Run it now", None);
             ("missed", !row.goes_on, vec![run, cancel])
@@ -253,6 +263,10 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         } else {
             let retry = option("retry", "Try the same again", None);
             ("failed", true, vec![retry, cancel])
+        };
+        let reason = match kind {
+            "stopped" => Some(super::schedule::WHY.into()),
+            _ => row.missed.or(row.reason),
         };
         let over_budget = kind == "failed" && budget::used_up(db, &row.id)?.is_some();
         let blocks = waiting_for(db, Some(&row.id))?;
@@ -272,7 +286,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             lead: row.lead,
             options,
             details: json!({ "objective": row.objective, "done_when": row.done_when,
-                "reworded": row.reworded, "refused_before": refused, "program": row.program, "race": row.race, "review": review, "run_id": row.run, "outcome": row.outcome, "reason": row.missed.or(row.reason), "over_budget": over_budget }),
+                "reworded": row.reworded, "refused_before": refused, "program": row.program, "race": row.race, "review": review, "run_id": row.run, "outcome": row.outcome, "reason": reason, "schedule": schedule, "over_budget": over_budget }),
             blocks,
             created_at: row.updated_at,
         })?);
