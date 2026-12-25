@@ -664,9 +664,13 @@ pub(super) fn view(db: &Connection, id: &str) -> Result<CheckView> {
 /// The checks that nobody looks for any more, because they only failed, or whoever set when they
 /// look has no access any more.
 pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
+    // It failed too often, and nobody is looking.
+    let given_up = format!(
+        "w.work_refs_json->>'$.failed'>={FAILURES} AND NOT EXISTS(SELECT 1 FROM coordination_duties WHERE work_item_id=w.id AND {OPEN})"
+    );
     let mut query = db.prepare_cached(&format!(
         "SELECT w.id,w.title,w.project_id,w.owner_agent_id,w.updated_at,w.trigger_config_json,
-           CASE WHEN w.work_refs_json->>'$.failed'>={FAILURES} AND NOT EXISTS(SELECT 1 FROM coordination_duties WHERE work_item_id=w.id AND {OPEN})
+           CASE WHEN {given_up}
              THEN coalesce(w.work_refs_json->>'$.why','nobody knows why') END
          FROM work_items w JOIN work_items g ON g.id=w.goal_id
          WHERE w.execution_mode='wake_bot' AND g.lifecycle='open' AND {STOPPED}"
@@ -699,8 +703,7 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     }
     let mut query = db.prepare_cached(&format!(
         "SELECT w.id,w.title,w.project_id,w.owner_agent_id,w.updated_at,w.work_refs_json->>'$.why' FROM work_items w JOIN work_items g ON g.id=w.goal_id
-         WHERE w.execution_mode='wake_bot' AND w.lifecycle='open' AND g.lifecycle='open' AND w.work_refs_json->>'$.failed'>={FAILURES} AND NOT {STOPPED}
-           AND NOT EXISTS(SELECT 1 FROM coordination_duties WHERE work_item_id=w.id AND {OPEN})"
+         WHERE w.execution_mode='wake_bot' AND w.lifecycle='open' AND g.lifecycle='open' AND {given_up} AND NOT {STOPPED}"
     ))?;
     let cards = query.query_map([], |r| {
         let id: String = r.get(0)?;

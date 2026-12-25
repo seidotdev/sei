@@ -84,7 +84,7 @@ One JSON object in each line, on standard input and output. Standard error is fo
 - Files that you write are gone after the call. A call can end at any time, and it is never made twice.
 - A line has at most 4 MB. Members that you do not know can be added, so pass over them.
 
-In Rust, `sei_plugin::serve` does all of this. Get it with `cargo add sei-plugin`.
+In Rust, `sei_plugin::serve` does all of this. Get it with `cargo add sei-plugin`. You need Rust 1.89 or newer.
 
 ## Work that goes on
 

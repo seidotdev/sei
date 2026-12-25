@@ -185,6 +185,7 @@ pub(super) fn stopped(kept: &str, cancel: &str) -> Result<(Vec<CardOption>, Valu
         feed::option("cancel", cancel, None),
     ];
     let mut was = json!(kept.schedule);
+    // It makes this another card than that of an earlier stop, whose answer must not count here.
     was["stopped_at"] = json!(kept.stopped);
     Ok((options, was))
 }

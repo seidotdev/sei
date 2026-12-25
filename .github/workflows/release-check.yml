@@ -28,7 +28,9 @@ jobs:
           oldest=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
           rustup toolchain install "$oldest" --profile minimal --no-self-update
           cargo "+$oldest" check --locked -p sei-client -p sei-plugin
-      # Each crate as others will get it, built from its own package. The one in vendor/ is not on crates.io yet.
+      # Each crate as others will get it, built from its own package. The one in vendor/ is outside the
+      # workspace, and the others need this version of it before crates.io has it.
+      - run: cargo publish --locked --dry-run --manifest-path vendor/transcript-ir/Cargo.toml
       - run: >-
           cargo publish --locked --workspace --dry-run
           --config 'patch.crates-io.sei-transcript-ir.path="vendor/transcript-ir"'

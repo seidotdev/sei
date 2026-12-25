@@ -5,7 +5,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - run: python3 scripts/check-public.py
@@ -19,7 +19,7 @@ jobs:
       - run: cargo check --locked -p sei-client-core --target wasm32-unknown-unknown
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked -p sei-client --features bindgen -- -D warnings
-      # The library for applications on phones and on Windows, which nothing else here builds.
+      # With `uniffi`, as applications on phones and on Windows use it. Nothing else here builds that for them.
       - run: sudo apt-get install -y gcc-mingw-w64-x86-64
       - run: rustup target add aarch64-linux-android x86_64-pc-windows-gnu
       - run: cargo check --locked -p sei-client --features uniffi --target x86_64-pc-windows-gnu
@@ -56,15 +56,15 @@ jobs:
         os: [windows-11-arm, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup update stable --no-self-update
-      - run: cargo test --locked --no-fail-fast -p sei-client -p sei-client-core -p sei-link -p sei-types
-      - run: cargo clippy --locked --all-targets -p sei-client -p sei-client-core -p sei-link -p sei-types -- -D warnings
+      - run: cargo test --locked --no-fail-fast -p sei-client -p sei-client-core -p sei-crypto -p sei-link -p sei-types
+      - run: cargo clippy --locked --all-targets -p sei-client -p sei-client-core -p sei-crypto -p sei-link -p sei-types -- -D warnings
 
   apple:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup update stable --no-self-update
       - run: rustup target add aarch64-apple-ios
       - run: cargo rustc --locked -p sei-client --lib --features uniffi --target aarch64-apple-ios --crate-type staticlib

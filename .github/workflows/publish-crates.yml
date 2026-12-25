@@ -1,10 +1,10 @@
 name: publish-crates
 
-# A published release puts its crates on crates.io, without a stored token. crates.io trusts exactly
-# this file and the environment `crates-io`: rename neither.
+# A release that is no pre-release puts its crates on crates.io, without a stored token. crates.io
+# trusts exactly this file and the environment `crates-io`: rename neither.
 on:
   release:
-    types: [published]
+    types: [released]
 
 permissions: {}
 

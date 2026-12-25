@@ -81,6 +81,8 @@ for await (const seen of sei.follow(target)) {
 
 ## Rust
 
+You need Rust 1.89 or newer.
+
 ```bash
 cargo add sei-client
 ```

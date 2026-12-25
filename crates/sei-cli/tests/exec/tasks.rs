@@ -183,12 +183,24 @@ fn a_task_has_one_run_at_a_time_and_one_nobody_saw_end_is_looked_at_first() {
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).unwrap();
     }
     wait_for("the daemon to be gone", || daemon_gone(dir));
+    // The next one takes devices as well.
+    super::remote::configure(dir, None);
     assert_eq!(ended(dir, &task), ["faulted", "cancelled"]);
     let given = sent(&log).len();
     let (code, _, said) = run(dir, &task, &["--no-wait"]);
     assert_eq!(code, 1);
     assert!(said.contains("--reviewed"), "{said}");
     assert_eq!(sent(&log).len(), given);
+
+    // A paired device is told that too, not only that it cannot try again from there.
+    let (device, _) = super::remote::paired(dir, "phone", &[]);
+    let (code, shown, said) = super::remote::there(device.path(), &["feed", "list", "--json"]);
+    assert_eq!(code, 0, "{said}");
+    let list: Value = serde_json::from_str(&shown).unwrap();
+    let retry = &list["cards"][0]["options"][0];
+    assert_eq!(retry["id"], "retry", "{shown}");
+    let why = retry["refused"].as_str().unwrap();
+    assert!(why.contains("--reviewed"), "{why}");
 }
 
 #[test]

@@ -10,11 +10,15 @@ crates=(sei-transcript-ir sei-plugin sei-crypto sei-types sei-client-core sei-li
 plain='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/sei-client/Cargo.toml)
 
+fit() {
+    [[ $1 =~ $plain ]] || { echo "name a version like 0.2.0, not '$1'" >&2; exit 1; }
+    # An application with 0.1.0 also takes any later 0.1 of its parts, which need not fit it.
+    [[ $1 != 0.1.* ]] || { echo "go on with 0.2.0: a 0.1 could break what uses 0.1.0" >&2; exit 1; }
+}
+
 case ${1-} in
 version)
-    [[ ${2-} =~ $plain ]] || { echo "name a version like 0.2.0" >&2; exit 1; }
-    # An application with 0.1.0 also takes any later 0.1 of its parts, which need not fit it.
-    [[ $2 != 0.1.* ]] || { echo "go on with 0.2.0: a 0.1 could break what uses 0.1.0" >&2; exit 1; }
+    fit "${2-}"
     OLD=$version NEW=$2 perl -pi -e 's/^version = "\Q$ENV{OLD}\E"/version = "$ENV{NEW}"/;
         s/(path = "[^"]*", version = "=?)\Q$ENV{OLD}\E"/$1$ENV{NEW}"/' crates/*/Cargo.toml vendor/*/Cargo.toml
     OLD=$version NEW=$2 perl -pi -e 's/"version": "\Q$ENV{OLD}\E"/"version": "$ENV{NEW}"/' sdk/web/package.json
@@ -24,7 +28,8 @@ version)
     ;;
 check)
     tag=${2-}
-    [[ ${tag#v} =~ $plain && $tag == v* ]] || { echo "a release is named like v0.2.0, not '$tag'" >&2; exit 1; }
+    [[ $tag == v* ]] || { echo "a release is named like v0.2.0, not '$tag'" >&2; exit 1; }
+    fit "${tag#v}"
     all=$(cargo metadata --locked --format-version 1 | jq -r '.packages[]
         | select(.source == null) | "\(.name) \(.version) \(if .publish == [] then "private" else "public" end)"')
     wrong=$(grep -v " ${tag#v} " <<< "$all" || true)

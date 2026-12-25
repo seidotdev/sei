@@ -1,10 +1,10 @@
 name: publish-npm
 
-# A published release puts the package for web pages on npm, without a stored token. npm trusts exactly
-# this file and the environment `npm`: rename neither.
+# A release that is no pre-release puts the package for web pages on npm, without a stored token. npm
+# trusts exactly this file and the environment `npm`: rename neither.
 on:
   release:
-    types: [published]
+    types: [released]
 
 permissions: {}
 
@@ -47,4 +47,12 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      - run: npm publish --access public ./*.tgz
+      # Another try after one whose upload arrived has nothing left to do. When npm does not answer, this fails.
+      - run: |
+          version=${GITHUB_REF_NAME#v}
+          there=$(npm view @sei_dev/sdk versions --json)
+          if jq -e --arg v "$version" 'index([$v])' <<< "$there" > /dev/null; then
+              echo "@sei_dev/sdk $version is there"
+          else
+              npm publish --access public ./*.tgz
+          fi

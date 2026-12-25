@@ -39,7 +39,8 @@ pub(super) async fn cards(view: &View) -> Result<Vec<FeedCard>, SeiError> {
         let here = "this can only be done on the Space's own machine";
         for option in cards.iter_mut().flat_map(|card| &mut card.options) {
             if option.id == "retry" {
-                option.refused = Some(here.into());
+                // What hinders it here as well says what to do.
+                option.refused.get_or_insert_with(|| here.into());
             }
         }
     }
