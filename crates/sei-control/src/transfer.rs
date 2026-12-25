@@ -770,11 +770,10 @@ pub async fn recover(home: &Path, code: &str) -> Result<(), SeiError> {
     pool.objects()?;
     // Turns that the lost host left running can no longer be asked about.
     pool.reconcile_sessions(&[]).await?;
-    for device in pool.devices().await? {
-        if device.revoked_at.is_none() {
-            pool.revoke_device(device.id, RevocationReason::Rotated)
-                .await?;
-        }
+    // Each takes along those that it let in.
+    while let Some(device) = (pool.devices().await?.into_iter()).find(|d| d.revoked_at.is_none()) {
+        pool.revoke_device(device.id, RevocationReason::Rotated)
+            .await?;
     }
     pool.take_over()?;
     // What may go on by itself is for a person to say again, one by one.

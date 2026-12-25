@@ -436,6 +436,19 @@ fn recovery_needs_the_code_and_the_last_state_and_ends_every_pairing() {
     let code = done(run(dir.path(), &["space", "recovery-code"]));
     let (device, _) = paired(dir.path(), "phone", &[]);
     done(there(device.path(), &["agents"]));
+    // One that lets another one in, which goes along with it.
+    let (full, _) = paired(dir.path(), "tablet", &["--allow", "all"]);
+    let made = done(there(
+        full.path(),
+        &["device", "pair", "--json", "--allow", "all"],
+    ));
+    let made: serde_json::Value = serde_json::from_str(&made).unwrap();
+    let guest = tempfile::tempdir().unwrap();
+    let link = made["link"].as_str().unwrap();
+    done(run(
+        guest.path(),
+        &["space", "add", link, "--name", "work", "--label", "guest"],
+    ));
     refused(recover(&code), "in use");
     stop(dir.path());
     refused(run(dir.path(), &["space", "recover"]), "--old-host-is-off");
@@ -462,11 +475,13 @@ fn recovery_needs_the_code_and_the_last_state_and_ends_every_pairing() {
     refused(recover(&code), "no recovery code");
     assert!(!home.join("host-identity.json").exists());
     let devices = done(run(dir.path(), &["device", "list"]));
-    let phone = devices.lines().find(|line| line.contains("phone"));
-    assert!(
-        phone.is_some_and(|line| line.contains("revoked")),
-        "{devices}"
-    );
+    for name in ["phone", "tablet", "guest"] {
+        let one = devices.lines().find(|line| line.contains(name));
+        assert!(
+            one.is_some_and(|line| line.contains("revoked")),
+            "{devices}"
+        );
+    }
     let (second, _) = paired(dir.path(), "new phone", &[]);
     assert_ne!(fs::read(home.join("host-identity.json")).unwrap(), before);
     assert_ne!(there(device.path(), &["agents"]).0, 0);

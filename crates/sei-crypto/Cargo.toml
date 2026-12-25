@@ -2,6 +2,7 @@
 name = "sei-crypto"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Pairing and encryption between a Sei Space and its devices"

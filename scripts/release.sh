@@ -13,6 +13,8 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/sei-client/Cargo.toml)
 case ${1-} in
 version)
     [[ ${2-} =~ $plain ]] || { echo "name a version like 0.2.0" >&2; exit 1; }
+    # An application with 0.1.0 also takes any later 0.1 of its parts, which need not fit it.
+    [[ $2 != 0.1.* ]] || { echo "go on with 0.2.0: a 0.1 could break what uses 0.1.0" >&2; exit 1; }
     OLD=$version NEW=$2 perl -pi -e 's/^version = "\Q$ENV{OLD}\E"/version = "$ENV{NEW}"/;
         s/(path = "[^"]*", version = "=?)\Q$ENV{OLD}\E"/$1$ENV{NEW}"/' crates/*/Cargo.toml vendor/*/Cargo.toml
     OLD=$version NEW=$2 perl -pi -e 's/"version": "\Q$ENV{OLD}\E"/"version": "$ENV{NEW}"/' sdk/web/package.json

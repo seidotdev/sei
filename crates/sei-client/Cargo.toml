@@ -2,6 +2,7 @@
 name = "sei-client"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Use a Sei Space from your own application"
@@ -22,9 +23,9 @@ workspace = true
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-sei-client-core = { path = "../sei-client-core", version = "0.1.0" }
-sei-link = { path = "../sei-link", version = "0.1.0" }
-sei-types = { path = "../sei-types", version = "0.1.0" }
+sei-client-core = { path = "../sei-client-core", version = "=0.1.0" }
+sei-link = { path = "../sei-link", version = "=0.1.0" }
+sei-types = { path = "../sei-types", version = "=0.1.0" }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }

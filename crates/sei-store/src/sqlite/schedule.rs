@@ -36,12 +36,13 @@ pub(super) const GOES_ON: &str = "(w.next_run_at IS NOT NULL OR w.trigger_kind='
     OR (w.trigger_kind<>'none' AND w.trigger_config_json->>'$.stopped' IS NOT NULL))";
 /// The Task `w` does not run by itself until somebody decides whether it still should.
 pub(super) const STOPPED: &str = "(w.lifecycle='open' AND w.trigger_kind<>'none' AND w.trigger_config_json->>'$.stopped' IS NOT NULL)";
-/// Stops all that the device `?1` had set. What was to happen then is kept, and nothing else.
+/// Stops all that the device `?1` had set and that would still come. What was to happen then is
+/// kept, and nothing else.
 pub(super) const STOP_OF: &str = "UPDATE work_items SET next_run_at=NULL,updated_at={NOW},
     event_match_key=CASE WHEN event_match_key LIKE 'con_%' THEN NULL ELSE event_match_key END,
     trigger_config_json=json_set(json_remove(trigger_config_json,'$.events','$.waits'),'$.stopped',{NOW})
   WHERE lifecycle='open' AND trigger_kind<>'none' AND trigger_config_json->>'$.by'=?1
-    AND trigger_config_json->>'$.stopped' IS NULL";
+    AND trigger_config_json->>'$.stopped' IS NULL AND (trigger_kind<>'once' OR next_run_at IS NOT NULL)";
 /// What happened during a run, or while somebody talks to the Session, waits for the end of that.
 const FREE: &str = "(trigger_kind<>'webhook' OR (NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=work_items.id AND r.outcome IS NULL)
     AND NOT EXISTS(SELECT 1 FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
@@ -183,7 +184,9 @@ pub(super) fn stopped(kept: &str, cancel: &str) -> Result<(Vec<CardOption>, Valu
         feed::option("off", "Take its schedule away", None),
         feed::option("cancel", cancel, None),
     ];
-    Ok((options, json!(kept.schedule)))
+    let mut was = json!(kept.schedule);
+    was["stopped_at"] = json!(kept.stopped);
+    Ok((options, was))
 }
 
 /// Why it was stopped, for a card.

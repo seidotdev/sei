@@ -5,6 +5,7 @@
   "license": "MIT",
   "repository": "github:seidotdev/sei",
   "type": "module",
+  "engines": { "node": ">=22" },
   "exports": {
     ".": {
       "types": "./index.d.ts",

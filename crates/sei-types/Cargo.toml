@@ -2,6 +2,7 @@
 name = "sei-types"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "The words of the Sei protocol: requests, answers, events and their rules"
@@ -10,7 +11,7 @@ description = "The words of the Sei protocol: requests, answers, events and thei
 workspace = true
 
 [dependencies]
-sei-plugin = { path = "../sei-plugin", version = "0.1.0" }
+sei-plugin = { path = "../sei-plugin", version = "=0.1.0" }
 transcript-ir = { package = "sei-transcript-ir", path = "../../vendor/transcript-ir", version = "=0.1.0" }
 serde.workspace = true
 serde_json.workspace = true

@@ -237,6 +237,8 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             Ok::<_, StoreError>(option("accept", "Accept what it delivered", why))
         };
         let review = review::current(db, &row.id)?;
+        let retry = option("retry", "Try the same again", None);
+        let failed = matches!(row.outcome.as_deref(), Some("failed" | "faulted"));
         let mut schedule = Value::Null;
         let (kind, needs_you, options) = if row.lifecycle == "completed" {
             ("done", false, vec![option("seen", "Seen", None)])
@@ -248,8 +250,11 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 vec![start, option("reject", "Reject", None)],
             )
         } else if let Some(kept) = &row.stopped {
-            let (options, was) = super::schedule::stopped(kept, "Cancel the Task")?;
+            let (mut options, was) = super::schedule::stopped(kept, "Cancel the Task")?;
             schedule = was;
+            if failed {
+                options.insert(0, retry);
+            }
             ("stopped", true, options)
         } else if row.missed.is_some() {
             let run = option("run", "Run it now", None);
@@ -261,10 +266,14 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 vec![accept(db)?, cancel],
             )
         } else {
-            let retry = option("retry", "Try the same again", None);
             ("failed", true, vec![retry, cancel])
         };
         let reason = match kind {
+            "stopped" if failed => Some(format!(
+                "{}. Its last run failed: {}",
+                super::schedule::WHY,
+                row.reason.as_deref().unwrap_or("nobody saw how it ended")
+            )),
             "stopped" => Some(super::schedule::WHY.into()),
             _ => row.missed.or(row.reason),
         };

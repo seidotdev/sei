@@ -1,4 +1,8 @@
-use crate::sqlite::{Result, StoreError, project::NOW, schedule::STOP_OF};
+use crate::sqlite::{
+    Result, StoreError,
+    project::NOW,
+    schedule::{STOP_OF, STOPPED},
+};
 use rusqlite::{Transaction, params};
 use sei_types::{
     id::DeviceId,
@@ -86,6 +90,11 @@ pub(in crate::sqlite) fn revoke(
 pub(in crate::sqlite) fn take_back(tx: &Transaction<'_>, device: &str) -> Result<()> {
     for sql in [
         STOP_OF,
+        // Nor does a check look once more because of what came up before.
+        &format!(
+            "UPDATE coordination_duties SET pending_recheck=0 WHERE duty_kind='patrol' AND pending_recheck=1
+               AND work_item_id IN (SELECT w.id FROM work_items w WHERE {STOPPED} AND w.trigger_config_json->>'$.by'=?1)"
+        ),
         "UPDATE agent_queue_items SET status='paused',updated_at={NOW} WHERE origin_device_id=?1 AND status='pending'",
         "UPDATE standing_grants SET revoked_at={NOW},revoked_reason='device_revoked' WHERE granted_by_device=?1 AND revoked_at IS NULL",
         "UPDATE plugin_requests SET ended_at={NOW} WHERE granted_by_device=?1 AND ended_at IS NULL",

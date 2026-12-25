@@ -5,6 +5,8 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
+# For the crates that are published, which others build with a compiler of their own.
+rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/seidotdev/sei"
 

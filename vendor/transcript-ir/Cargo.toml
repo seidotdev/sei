@@ -2,6 +2,7 @@
 name = "sei-transcript-ir"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/seidotdev/sei"
 description = "What a coding agent said and did, in one form for all of them. Ported from session-migrate"

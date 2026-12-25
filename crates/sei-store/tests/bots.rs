@@ -7572,14 +7572,15 @@ fn what_runs_by_itself_because_a_device_said_so_stops_with_that_device_and_asks(
     let channel = block_on(s.pool.connect_channel(&new)).unwrap().channel_id;
     let id: ConnectorId = channel.parse().unwrap();
     let tell = |one: &str| block_on(s.pool.event(id, &happens(one, one, "push"))).unwrap();
-    let (builds, own, once) = (add("builds"), add("own"), add("once"));
+    s.coordinator();
     let goal = s.goal("Docs");
+    let check = s.check(goal, "Guides", &["GUIDE.md"]);
+    let (builds, own, once) = (add("builds"), add("own"), add("once"));
     let nightly = s.add(&WorkItemDraft {
         goal_id: Some(goal),
         no_review: true,
         ..task(&s, "nightly")
     });
-    let check = s.check(goal, "Guides", &[]);
     set(&of(phone), "n", nightly, hourly());
     set(&of(phone), "c", check, hourly());
     let when = Timing::Event {
@@ -7595,9 +7596,24 @@ fn what_runs_by_itself_because_a_device_said_so_stops_with_that_device_and_asks(
     set(&s.pool, "o2", own, Timing::Every { seconds: 7200 });
     tell("1");
     assert!(next(builds).is_some());
+    // The only time of this one is over, so nothing is left to stop.
+    let gone = s.add(&task(&s, "gone"));
+    let at = "2099-01-01T00:00:00Z".into();
+    set(&of(phone), "at2", gone, Timing::Once { at });
+    let run = s.run_at(gone, "r0", place, None).unwrap();
+    s.ran(run, Outcome::Succeeded);
+    let past = "UPDATE work_items SET next_run_at=NULL,trigger_config_json=replace(trigger_config_json,'2099','2020') WHERE id=?";
+    s.db().execute(past, [gone.to_string()]).unwrap();
+    // More comes up during a look.
+    for key in ["l1", "l2"] {
+        s.set(key, check, WorkItemChange::Look).unwrap();
+    }
     let run = s.run_at(nightly, "r1", place, None).unwrap();
 
     block_on(s.pool.revoke_device(phone, LostDevice)).unwrap();
+    s.found(&[]);
+    assert_eq!(s.looked(check).state, "done", "and not once more");
+    assert_eq!(card(gone).unwrap().kind, "review");
     // The run that is under way ends as it would have, and does not take the question with it.
     s.ran(run, Outcome::Succeeded);
     tell("2");
@@ -7610,6 +7626,8 @@ fn what_runs_by_itself_because_a_device_said_so_stops_with_that_device_and_asks(
         let options: Vec<_> = card.options.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(options, ["resume", "off", "cancel"]);
         assert!(card.options[0].refused.is_none());
+        let since = &card.details["schedule"]["stopped_at"];
+        assert_eq!(*since, json!(plan(task).1.unwrap().stopped_at));
     }
 
     let places = block_on(s.pool.goals()).unwrap()[0].open;
@@ -7629,6 +7647,18 @@ fn what_runs_by_itself_because_a_device_said_so_stops_with_that_device_and_asks(
     assert!(plan(check).1.is_none() && card(check).is_none());
     block_on(s.pool.revoke_device(laptop, LostDevice)).unwrap();
     assert!(next(nightly).is_none() && next(own).is_some());
+    // That a run failed is said on the same card, and the earlier answer is not one to this.
+    let before = card(builds).unwrap().version;
+    let run = s.run_at(builds, "r2", place, None).unwrap();
+    s.ran(run, Outcome::Failed);
+    let failed = card(builds).unwrap();
+    assert_eq!(
+        (failed.kind.as_str(), failed.options[0].id.as_str()),
+        ("stopped", "retry")
+    );
+    let why = failed.details["reason"].as_str().unwrap();
+    assert!(why.ends_with("Its last run failed: test"), "{why}");
+    assert_ne!(failed.version, before);
     let seen = card(nightly).unwrap().version;
     let off = WorkItemChange::Schedule(None);
     block_on(s.pool.answer_task(None, "z", nightly, &off, &seen)).unwrap();
