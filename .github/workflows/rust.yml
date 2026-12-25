@@ -47,6 +47,20 @@ jobs:
           curl -fsSL -o jars/coroutines.jar $maven/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.10.2/kotlinx-coroutines-core-jvm-1.10.2.jar
           KOTLIN_JARS=jars bash scripts/check-kotlin.sh
 
+  # What an application on Windows is built with. Sei itself runs there in WSL 2, as on Linux.
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        # GitHub has Windows 11 only for ARM, and x64 only as Windows Server.
+        os: [windows-11-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: cargo test --locked --no-fail-fast -p sei-client -p sei-client-core -p sei-link -p sei-types
+      - run: cargo clippy --locked --all-targets -p sei-client -p sei-client-core -p sei-link -p sei-types -- -D warnings
+
   apple:
     runs-on: macos-latest
     steps:
