@@ -19,6 +19,11 @@ jobs:
       - run: cargo check --locked -p sei-client-core --target wasm32-unknown-unknown
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked -p sei-client --features bindgen -- -D warnings
+      # The oldest compiler that the crates name can build them.
+      - run: |
+          oldest=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$oldest" --profile minimal --no-self-update
+          cargo "+$oldest" check --locked -p sei-client -p sei-plugin
       # With `uniffi`, as applications on phones and on Windows use it. Nothing else here builds that for them.
       - run: sudo apt-get install -y gcc-mingw-w64-x86-64
       - run: rustup target add aarch64-linux-android x86_64-pc-windows-gnu
