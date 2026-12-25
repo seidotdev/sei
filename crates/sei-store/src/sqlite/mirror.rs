@@ -94,9 +94,8 @@ fn render(pool: &StorePool, agent: AgentId, day: Date, tz: &TimeZone) -> Result<
     let next = day.tomorrow().map_err(|_| StoreError::InvalidEvent)?;
     let (start, end) = (start_of(day, tz)?, start_of(next, tz)?);
     pool.read(|db| {
-        let tx = db.unchecked_transaction()?;
         let mut text = String::new();
-        let mut query = tx.prepare_cached(
+        let mut query = db.prepare_cached(
             "SELECT occurred_at,kind,json_extract(payload_json,'$.text') FROM agent_events
              WHERE agent_id=? AND subagent_key IS NULL AND codec=0
                AND kind IN ('message.user','message.assistant')
@@ -121,7 +120,7 @@ fn render(pool: &StorePool, agent: AgentId, day: Date, tz: &TimeZone) -> Result<
         }
         drop(rows);
         drop(query);
-        let mark = watermark(&tx)?;
+        let mark = watermark(db)?;
         Ok((text, mark))
     })
 }

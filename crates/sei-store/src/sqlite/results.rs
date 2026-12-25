@@ -620,8 +620,6 @@ impl ResultStore for StorePool {
         after: Option<String>,
     ) -> StoreResult<ResultPage> {
         self.reading(move |db| {
-            // One snapshot, so nothing is shown that was taken back in between.
-            let db = &*db.unchecked_transaction()?;
             let project = readable(db, turn, project)?.to_string();
             page(
                 db,
@@ -640,7 +638,6 @@ impl ResultStore for StorePool {
         result: String,
     ) -> StoreResult<SharedResult> {
         self.reading(move |db| {
-            let db = &*db.unchecked_transaction()?;
             let project = readable(db, turn, project)?.to_string();
             let board = Board::load(db, &project)?;
             let found = board.find(&result).ok_or(NONE)?;

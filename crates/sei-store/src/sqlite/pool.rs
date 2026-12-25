@@ -272,7 +272,13 @@ impl StorePool {
         migrate::rehearse(&home.canonicalize()?.join("sei.db"), scratch)
     }
 
+    /// All that `f` reads is of one moment, whatever is written meanwhile.
     pub(super) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.read_loose(|db| f(&*db.unchecked_transaction()?))
+    }
+
+    /// Like `read`, for one that begins its own transaction.
+    pub(super) fn read_loose<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.writer.health.check()?;
         let mut reader = self.readers.lend();
         if reader.db.is_none() {
@@ -436,7 +442,7 @@ impl StorePool {
         };
         check()?;
         let tmp = tempfile::NamedTempFile::new_in(dir)?;
-        self.read(|src| {
+        self.read_loose(|src| {
             copy(src, tmp.path(), || {
                 check()?;
                 self.writer.maintenance.check_space()
@@ -500,6 +506,26 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn what_is_written_during_a_read_is_not_seen_by_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = StorePool::open(&dir.path().join("space")).unwrap();
+        let write = |sql: &'static str| {
+            (pool.writer).transaction(None, move |tx| Ok(tx.execute_batch(sql)?))
+        };
+        write("CREATE TABLE noted(n)").unwrap();
+        let count = |db: &Connection| -> Result<i64> {
+            Ok(db.query_row("SELECT count(*) FROM noted", [], |r| r.get(0))?)
+        };
+        let seen = pool.read(|db| {
+            let before = count(db)?;
+            write("INSERT INTO noted VALUES(1)")?;
+            Ok((before, count(db)?))
+        });
+        assert_eq!(seen.unwrap(), (0, 0));
+        assert_eq!(pool.read(count).unwrap(), 1);
     }
 
     #[test]

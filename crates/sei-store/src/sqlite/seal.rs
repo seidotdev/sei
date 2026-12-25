@@ -344,10 +344,7 @@ impl StorePool {
 
     fn archive_one(&self, agent: AgentId, age: Duration) -> Result<()> {
         let home = self.path.parent().ok_or(StoreError::ForeignDatabase)?;
-        let pack = self.read(|db| {
-            let tx = db.unchecked_transaction()?;
-            pack(&tx, agent)
-        })?;
+        let pack = self.read(|db| pack(db, agent))?;
         let place = || {
             blob_fs::place_seal(home, &pack.seal.key, &pack.file)?;
             // What the reader will accept later, not what was meant to be written.

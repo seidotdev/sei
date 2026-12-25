@@ -155,12 +155,11 @@ impl SearchDb {
     fn apply_purges(&self) -> Result<()> {
         let done = Self::meta(&self.inner.writer.lock().unwrap(), "last_purge_seq")?;
         let deletes = self.inner.pool.read(|db| {
-            let tx = db.unchecked_transaction()?;
             let mut out = Vec::new();
-            for (order, scope) in applied_since(&tx, done.unsigned_abs())? {
+            for (order, scope) in applied_since(db, done.unsigned_abs())? {
                 let mut ranges = Vec::new();
                 if let PurgeScope::Event { event_id, .. } = &scope {
-                    let seq: Option<i64> = tx
+                    let seq: Option<i64> = db
                         .query_row(
                             "SELECT seq FROM timeline_events WHERE id=?",
                             [event_id.to_string()],
@@ -170,7 +169,7 @@ impl SearchDb {
                     ranges.extend(seq.map(|seq| (seq, seq, None)));
                 }
                 for PurgedSeal { seal_id, first_seq, last_seq, .. } in scope.seals() {
-                    let found: Option<(i64, i64)> = tx
+                    let found: Option<(i64, i64)> = db
                         .query_row(
                             "SELECT rowid,segment_id FROM session_seals WHERE seal_id=?",
                             [seal_id],
@@ -184,7 +183,7 @@ impl SearchDb {
                 }
                 if let PurgeScope::Session { ranges: hot, .. } = &scope {
                     for PurgedRange { segment, from, through } in hot {
-                        let found: Option<(Option<i64>, Option<i64>, i64)> = tx
+                        let found: Option<(Option<i64>, Option<i64>, i64)> = db
                             .query_row(
                                 "SELECT min(e.seq),max(e.seq),g.segment_id FROM segments g JOIN timeline_events e ON e.segment_id=g.segment_id
                                  WHERE g.segment_uuid=? AND e.stream_seq BETWEEN ? AND ? GROUP BY g.segment_id",
@@ -233,8 +232,7 @@ impl SearchDb {
         let zone = &self.inner.zone;
         self.inner.pool.read(|db| {
             // One snapshot: the purge mark and the rows it covers are read together.
-            let tx = db.unchecked_transaction()?;
-            let observed_purge = tx
+            let observed_purge = db
                 .query_row(
                     "SELECT coalesce(max(caller_key),'') FROM rpc_idempotency_receipts
                      WHERE kind='purge_outbox' AND caller_key LIKE 'purge/%' AND response_json IS NOT NULL",
@@ -246,7 +244,7 @@ impl SearchDb {
                 .unwrap_or(0);
             let mut rows = Vec::new();
             let mut last_event = after_event;
-            let mut events = tx.prepare_cached(
+            let mut events = db.prepare_cached(
                 "SELECT seq,agent_id,segment_id,acts_for_role,actor_kind,occurred_at,
                         CASE WHEN codec=0 AND subagent_key IS NULL AND kind IN ('message.user','message.assistant')
                              THEN json_extract(payload_json,'$.text') END
@@ -274,7 +272,7 @@ impl SearchDb {
             drop(scan);
             drop(events);
             let mut last_seal = after_seal;
-            let mut seals = tx.prepare_cached(
+            let mut seals = db.prepare_cached(
                 "SELECT rowid,agent_id,segment_id,sealed_at,title,coalesce(final_report_md,''),purged_at IS NULL,
                         first_seq,last_seq FROM session_seals WHERE rowid>? ORDER BY rowid LIMIT ?",
             )?;
@@ -302,7 +300,7 @@ impl SearchDb {
             drop(scan);
             drop(seals);
             let results = if event_count < BATCH && seal_count < BATCH {
-                Some(shared_results(&tx)?)
+                Some(shared_results(db)?)
             } else {
                 None
             };

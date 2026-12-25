@@ -39,7 +39,7 @@ pub(super) fn slice(
         query.task = Some(task);
     }
     // It goes back to the newest archive that was purged.
-    let purged: Option<i64> = pool.read(|db| {
+    let purged: Option<i64> = pool.read_loose(|db| {
         let tx = db.unchecked_transaction()?;
         let (_, reset) = scope(&tx, Reader::Slice(reader), query.source, query.task)?;
         Ok(tx.query_row(
@@ -143,7 +143,7 @@ fn read(
         return Err(StoreError::Forbidden);
     }
     let lower = query.after_seq.unwrap_or(0);
-    let ceilings = pool.read(|db|{
+    let ceilings = pool.read_loose(|db|{
         let tx=db.unchecked_transaction()?;
         let (_,reset)=scope(&tx,reader,query.source,query.task)?;
         let mut q=tx.prepare_cached("SELECT DISTINCT s.last_seq FROM agents a

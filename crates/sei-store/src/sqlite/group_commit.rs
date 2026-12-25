@@ -472,7 +472,7 @@ impl ControlStore for StorePool {
         let pool = self.clone();
         let caller = caller.clone();
         blocking::unblock(move || {
-            pool.read(|db| {
+            pool.read_loose(|db| {
                 let tx = db.unchecked_transaction()?;
                 super::authorization::read_diary_policy(&tx, &caller, reader)
             })
