@@ -283,7 +283,11 @@ auth = "env://MAIL_KEY"
         post.commands.clear();
         post.hang_up = true;
     }
-    wait_for("the next connection", asks);
+    // The last one may still ask once before it hears that it is over.
+    let anew = |c: &String| c.starts_with("EXAMINE ");
+    wait_for("the next connection", || {
+        post.lock().unwrap().commands.iter().any(anew) && asks()
+    });
     arrives("cyn@x.org", "5", "Subject: Something new", "Hello again");
     wait_for("the new one", || cards("proposal").len() == 2);
     assert_eq!(post.lock().unwrap().sent.len(), 3);

@@ -665,14 +665,22 @@ pub(super) fn view(db: &Connection, id: &str) -> Result<CheckView> {
 /// look has no access any more.
 pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     let mut query = db.prepare_cached(&format!(
-        "SELECT w.id,w.title,w.project_id,w.owner_agent_id,w.updated_at,w.trigger_config_json FROM work_items w JOIN work_items g ON g.id=w.goal_id
+        "SELECT w.id,w.title,w.project_id,w.owner_agent_id,w.updated_at,w.trigger_config_json,
+           CASE WHEN w.work_refs_json->>'$.failed'>={FAILURES} AND NOT EXISTS(SELECT 1 FROM coordination_duties WHERE work_item_id=w.id AND {OPEN})
+             THEN coalesce(w.work_refs_json->>'$.why','nobody knows why') END
+         FROM work_items w JOIN work_items g ON g.id=w.goal_id
          WHERE w.execution_mode='wake_bot' AND g.lifecycle='open' AND {STOPPED}"
     ))?;
     let mut rows = query.query([])?;
     let mut all = Vec::new();
     while let Some(r) = rows.next()? {
         let (id, kept): (String, String) = (r.get(0)?, r.get(5)?);
-        let (options, was) = schedule::stopped(&kept, "Cancel the check")?;
+        let (mut options, was) = schedule::stopped(&kept, "Cancel the check")?;
+        let mut reason = schedule::WHY.to_owned();
+        if let Some(why) = r.get::<_, Option<String>>(6)? {
+            options.insert(0, feed::option("look", "Look again now", None));
+            reason += &format!(". Before that it failed {FAILURES} times in a row: {why}");
+        }
         all.push(FeedCard {
             card_id: id.clone(),
             kind: "stopped".into(),
@@ -684,7 +692,7 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
             session_id: None,
             lead: r.get(3)?,
             options,
-            details: json!({ "reason": schedule::WHY, "schedule": was }),
+            details: json!({ "reason": reason, "schedule": was }),
             blocks: 0,
             created_at: r.get(4)?,
         });

@@ -6,4 +6,4 @@ Write a plugin for [Sei](https://github.com/seidotdev/sei) in Rust: what its man
 cargo add sei-plugin
 ```
 
-[Write a Plugin](https://github.com/seidotdev/sei/blob/main/docs/plugins/write.md) shows how, and [`examples`](https://github.com/seidotdev/sei/tree/main/crates/sei-plugin/examples) has whole ones. It needs Rust 1.89 or newer.
+[Write a Plugin](https://github.com/seidotdev/sei/blob/main/docs/plugins/write.md) shows how. [`examples/tiny`](https://github.com/seidotdev/sei/tree/main/crates/sei-plugin/examples/tiny) is a whole one, written in Python: Sei exchanges the same lines with a plugin in any language. This crate needs Rust 1.89 or newer.

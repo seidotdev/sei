@@ -477,6 +477,9 @@ fn at_rest(tx: &Transaction<'_>, agent: &str, req: &RunRequest) -> Result<()> {
     Ok(())
 }
 
+/// Why a run is not simply tried again.
+pub(super) const UNSEEN: &str = "nobody saw how this run ended; check what it left behind, then run the Task again with `--reviewed`";
+
 /// Give the Task back the definition that `run` was admitted with, if that run can be retried.
 fn retried(tx: &Transaction<'_>, id: &str, run: &str, task: &mut Runnable) -> Result<()> {
     type Row = (String, Option<String>, i64, String, String);
@@ -497,10 +500,7 @@ fn retried(tx: &Transaction<'_>, id: &str, run: &str, task: &mut Runnable) -> Re
     match outcome.as_deref() {
         Some("failed") => {}
         Some("faulted") => {
-            return Err(StoreError::CannotRun(
-                "nobody saw how this run ended; check what it left behind, then run the Task \
-                 again with `--reviewed`",
-            ));
+            return Err(StoreError::CannotRun(UNSEEN));
         }
         _ => {
             return Err(StoreError::CannotRun(

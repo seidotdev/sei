@@ -7632,6 +7632,15 @@ fn what_runs_by_itself_because_a_device_said_so_stops_with_that_device_and_asks(
 
     let places = block_on(s.pool.goals()).unwrap()[0].open;
     assert_eq!(places, 0, "it takes none while it rests");
+    // That a check only failed before is said there too, until somebody has it look again.
+    let gave_up = "UPDATE work_items SET work_refs_json=json_set(work_refs_json,'$.failed',5,'$.why','no such file') WHERE id=?";
+    s.db().execute(gave_up, [check.to_string()]).unwrap();
+    let tired = card(check).unwrap();
+    let why = tired.details["reason"].as_str().unwrap();
+    assert!(why.contains("5 times in a row: no such file"), "{why}");
+    assert_eq!(tired.options[0].id, "look");
+    answer("y0", check, WorkItemChange::Look).unwrap();
+    assert_eq!(card(check).unwrap().options[0].id, "resume");
     let past = "UPDATE work_items SET trigger_config_json=replace(trigger_config_json,'2099','2020') WHERE id=?";
     s.db().execute(past, [once.to_string()]).unwrap();
     let late = card(once).unwrap().options.remove(0).refused.unwrap();
@@ -7643,10 +7652,15 @@ fn what_runs_by_itself_because_a_device_said_so_stops_with_that_device_and_asks(
     assert!(next(nightly).is_some() && card(nightly).is_none());
     tell("3");
     assert!(next(builds).is_some() && card(builds).is_none());
-    answer("y3", check, WorkItemChange::Schedule(None)).unwrap();
-    assert!(plan(check).1.is_none() && card(check).is_none());
+    s.set("l3", check, WorkItemChange::Look).unwrap();
     block_on(s.pool.revoke_device(laptop, LostDevice)).unwrap();
     assert!(next(nightly).is_none() && next(own).is_some());
+    s.found(&[]);
+    assert_eq!(s.looked(check).state, "looking", "it was not the laptop's");
+    s.found(&[]);
+    let (seen, off) = (card(check).unwrap().version, WorkItemChange::Schedule(None));
+    block_on(s.pool.answer_task(None, "y3", check, &off, &seen)).unwrap();
+    assert!(plan(check).1.is_none() && card(check).is_none());
     // That a run failed is said on the same card, and the earlier answer is not one to this.
     let before = card(builds).unwrap().version;
     let run = s.run_at(builds, "r2", place, None).unwrap();
@@ -7659,8 +7673,21 @@ fn what_runs_by_itself_because_a_device_said_so_stops_with_that_device_and_asks(
     let why = failed.details["reason"].as_str().unwrap();
     assert!(why.ends_with("Its last run failed: test"), "{why}");
     assert_ne!(failed.version, before);
+    assert!(failed.options[0].refused.is_none() && !failed.urgent());
+    // It says what cannot simply be tried again, and what costs more the longer it waits.
+    let run = s.run_at(builds, "r3", place, None).unwrap();
+    s.ran(run, Outcome::Unknown);
+    let limit = "UPDATE work_items SET budget_json='{\"maxTokensPerTask\":0}' WHERE id=?";
+    s.db().execute(limit, [builds.to_string()]).unwrap();
+    let unseen = card(builds).unwrap();
+    let why = unseen.details["reason"].as_str().unwrap();
+    assert!(why.contains("Nobody saw how its last run ended"), "{why}");
+    let refused = unseen.options[0].refused.as_deref().unwrap();
+    assert!(
+        refused.contains("--reviewed") && unseen.urgent(),
+        "{refused}"
+    );
     let seen = card(nightly).unwrap().version;
-    let off = WorkItemChange::Schedule(None);
     block_on(s.pool.answer_task(None, "z", nightly, &off, &seen)).unwrap();
     assert_eq!(plan(nightly).0, "completed", "nothing is left to decide");
 }

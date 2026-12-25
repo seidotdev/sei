@@ -237,8 +237,10 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             Ok::<_, StoreError>(option("accept", "Accept what it delivered", why))
         };
         let review = review::current(db, &row.id)?;
-        let retry = option("retry", "Try the same again", None);
-        let failed = matches!(row.outcome.as_deref(), Some("failed" | "faulted"));
+        let unseen = row.outcome.as_deref() == Some("faulted");
+        let failed = unseen || row.outcome.as_deref() == Some("failed");
+        let refused = unseen.then_some(super::runs::UNSEEN);
+        let retry = option("retry", "Try the same again", refused);
         let mut schedule = Value::Null;
         let (kind, needs_you, options) = if row.lifecycle == "completed" {
             ("done", false, vec![option("seen", "Seen", None)])
@@ -269,15 +271,24 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             ("failed", true, vec![retry, cancel])
         };
         let reason = match kind {
-            "stopped" if failed => Some(format!(
-                "{}. Its last run failed: {}",
-                super::schedule::WHY,
-                row.reason.as_deref().unwrap_or("nobody saw how it ended")
-            )),
+            "stopped" if failed => {
+                let how = match unseen {
+                    true => "Nobody saw how its last run ended",
+                    false => "Its last run failed",
+                };
+                let why = row.reason.map(|why| format!(": {why}"));
+                Some(format!(
+                    "{}. {how}{}",
+                    super::schedule::WHY,
+                    why.unwrap_or_default()
+                ))
+            }
             "stopped" => Some(super::schedule::WHY.into()),
             _ => row.missed.or(row.reason),
         };
-        let over_budget = kind == "failed" && budget::used_up(db, &row.id)?.is_some();
+        let over_budget = failed
+            && matches!(kind, "failed" | "stopped")
+            && budget::used_up(db, &row.id)?.is_some();
         let blocks = waiting_for(db, Some(&row.id))?;
         let refused = match kind {
             "proposal" => super::patrols::refused_before(db, &row.id)?,

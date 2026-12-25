@@ -683,9 +683,9 @@ Paused work is listed together in the same way if it is of the same workflow of 
 |---|---|---|
 | `gate` | Something waits for an approval, or two Goals ask for things that contradict each other | `approve`, `deny`; for two Goals the one to keep, or `both` |
 | `review` | A Task's last run was completed, or all of its parts are, and nobody accepted the result yet. If it needs a [review](#reviews), the card shows what that says, and asks for you once there is one | `accept`, `cancel` |
-| `failed` | A Task's last run failed, or nobody saw how it ended | `retry`, `cancel` |
+| `failed` | A Task's last run failed, or nobody saw how it ended. If nobody saw it, `retry` is refused: check what the run left behind, then use `sei tasks run <task-id> --reviewed` | `retry`, `cancel` |
 | `missed` | A Task did not run at a time of its [schedule](#scripting-mcp--acp). It only needs you if no other time follows | `run`, `cancel` |
-| `stopped` | A Task or a check does not run by itself any more, because the device that set its schedule was revoked. `off` leaves it without one. If its last run failed, the card says so, and `retry` tries that again | `resume`, `off`, `cancel`, and `retry` after a failed run |
+| `stopped` | A Task or a check does not run by itself any more, because the device that set its schedule was revoked. `off` leaves it without one. If its last run failed, the card says so, and `retry` works as on a `failed` card. If the check failed 5 times in a row before, the card says that too, and `look` has it look once more | `resume`, `off`, `cancel`, and `retry` or `look` after it failed |
 | `workflow` | [Work of a plugin](#work-that-a-plugin-carries-on) was paused, because its steps failed or it reached a limit. Trying it again is only possible on this machine | `retry`, `end` |
 | `queue` | Inputs wait in a Session that was paused | `resume` |
 | `held` | You took a Task over, and nothing happened in it for 30 minutes | `hand_back` |

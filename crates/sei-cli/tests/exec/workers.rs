@@ -552,7 +552,15 @@ fn a_machine_with_another_version_gets_no_work() {
         assert!(said.is_err(), "{said:?}");
         let list = tokio::task::spawn_blocking({
             let home = home.to_owned();
-            move || worker(&home, "old")
+            // What it said has no answer, so nothing else tells when the service noted it.
+            move || {
+                let mut old = Value::Null;
+                wait_for("it to be noted", || {
+                    old = worker(&home, "old");
+                    !old.is_null()
+                });
+                old
+            }
         });
         list.await.unwrap()
     });
