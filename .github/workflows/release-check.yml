@@ -1,0 +1,29 @@
+name: release-check
+
+# Whether the tagged commit may be published: what is published cannot be taken back.
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update
+      - run: scripts/release.sh check "$GITHUB_REF_NAME"
+      - name: All tests passed for this commit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow rust.yml --event push --branch main \
+              --commit "$GITHUB_SHA" --status success --json databaseId --jq length)
+          [ "$passed" -gt 0 ] || { echo "::error::the tests of $GITHUB_SHA on main did not pass, or not yet. Run this again when they have"; exit 1; }
+      # Each crate as others will get it, built from its own package. The one in vendor/ is not on crates.io yet.
+      - run: >-
+          cargo publish --locked --workspace --dry-run
+          --config 'patch.crates-io.sei-transcript-ir.path="vendor/transcript-ir"'

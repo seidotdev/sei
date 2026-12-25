@@ -1,0 +1,33 @@
+name: publish-crates
+
+# A published release puts its crates on crates.io, without a stored token. crates.io trusts exactly
+# this file and the environment `crates-io`: rename neither.
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  check:
+    uses: ./.github/workflows/release-check.yml
+    permissions:
+      contents: read
+      actions: read
+
+  publish:
+    needs: check
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update
+      # Good for 30 minutes, and ended with this job.
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - run: scripts/release.sh crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

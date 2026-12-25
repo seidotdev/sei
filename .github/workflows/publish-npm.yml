@@ -1,0 +1,50 @@
+name: publish-npm
+
+# A published release puts the package for web pages on npm, without a stored token. npm trusts exactly
+# this file and the environment `npm`: rename neither.
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  check:
+    uses: ./.github/workflows/release-check.yml
+    permissions:
+      contents: read
+      actions: read
+
+  # Apart from the upload: what is built here runs code of others, and that must not see its rights.
+  pack:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo install wasm-bindgen-cli --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')" --locked
+      - run: bash scripts/pack-web.sh out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web
+          path: out/*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: pack
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: web
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: npm publish --access public ./*.tgz
