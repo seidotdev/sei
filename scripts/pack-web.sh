@@ -15,6 +15,6 @@ cargo rustc --locked -p sei-client-core --target wasm32-unknown-unknown --profil
     --crate-type cdylib
 wasm-bindgen --target web --remove-name-section --remove-producers-section --out-dir "$work" --out-name core \
     "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/web/sei_client_core.wasm"
-cp sdk/web/package.json sdk/web/index.js sdk/web/index.d.ts "$work"
+cp sdk/web/package.json sdk/web/README.md sdk/web/index.js sdk/web/index.d.ts "$work"
 cp LICENSE "$work"
 (cd "$work" && npm pack --silent --pack-destination "$out")
