@@ -358,6 +358,33 @@ fn a_lost_connection_is_waited_for_and_a_lost_machine_is_replaced() {
     assert_eq!(git(&["show", &format!("{aside}:count")]), "x\nx");
 }
 
+/// An address can lead to somebody else for a while, such as in another network.
+#[test]
+fn a_machine_waits_for_its_space_while_another_one_answers_there() {
+    let ((dir, ..), (other, ..)) = (space(), space());
+    let (home, other) = (dir.path(), other.path());
+    remote::configure(home, None);
+    fs::create_dir_all(home.join("vendor/bin")).unwrap();
+    fs::copy(
+        home.join("space/config.toml"),
+        other.join("space/config.toml"),
+    )
+    .unwrap();
+    let up = resident(home, &home.join("turns.log"));
+    let mut one = Machine::joined(home, "one");
+    one.start();
+    let log = one.dir.path().join("run.log");
+    let said = |what: &str| fs::read_to_string(&log).unwrap().matches(what).count();
+    wait_for("it to connect", || said("sei: connected") == 1);
+    drop(up);
+    let up = resident(other, &other.join("turns.log"));
+    remote::invite(other, &[]);
+    wait_for("it to see that", || said("is not the Space") > 0);
+    drop(up);
+    let _up = resident(home, &home.join("turns.log"));
+    wait_for("it to be back", || said("sei: connected") == 2);
+}
+
 #[test]
 fn a_session_moves_with_its_files_and_the_space_can_leave_all_sessions_to_others() {
     let (dir, project, _log, _service, up) = ready();

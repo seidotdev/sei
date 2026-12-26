@@ -206,15 +206,14 @@ async fn connect(machine: &Arc<Machine>) -> io::Error {
                     tokio::spawn(serve(machine.clone(), stream));
                 }
                 match space.closed().await {
-                    // That is over some day.
-                    LinkError::Refused(e) if e.code != ErrorCode::OfflineModeBlocked => {
+                    LinkError::Refused(e) if !over_some_day(e.code) => {
                         return no(e.to_string());
                     }
                     why if asks => crate::log!("sei: the connection ended: {why}"),
                     _ => {}
                 }
             }
-            Err(LinkError::Refused(e)) if e.code != ErrorCode::OfflineModeBlocked => {
+            Err(LinkError::Refused(e)) if !over_some_day(e.code) => {
                 return no(e.to_string());
             }
             Err(e) if !std::mem::replace(&mut said, true) => {
@@ -226,6 +225,15 @@ async fn connect(machine: &Arc<Machine>) -> io::Error {
         tokio::time::sleep(wait + wait * jitter / 512).await;
         wait = (wait * 2).min(Duration::from_secs(15));
     }
+}
+
+/// Whether nobody has to do anything here about a refusal: the Space is offline, or something else has
+/// its address for now.
+fn over_some_day(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::OfflineModeBlocked | ErrorCode::FingerprintMismatch
+    )
 }
 
 /// Let nothing here go on while the disk is nearly full, whether the Space is there or not.
