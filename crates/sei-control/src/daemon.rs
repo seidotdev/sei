@@ -939,7 +939,8 @@ pub async fn run(
         if joined.iter().any(|(l, _)| l.runtime.tmp() == Some(&path)) {
             continue;
         }
-        if let Err(e) = std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path)) {
+        let cleared = sei_worker::process::clear(&path).await;
+        if let Err(e) = cleared.or_else(|_| std::fs::remove_file(&path)) {
             crate::log!("sei: old temporary files were not removed: {e}");
         }
     }

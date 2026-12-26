@@ -2372,7 +2372,8 @@ fn launch_with(home: &Path, args: &[&str]) -> Result<Child, LinkError> {
     let ambient: std::collections::BTreeMap<String, String> = std::env::vars()
         .filter(|(k, _)| !sei_worker::process::BASE_ENV.contains(&k.as_str()))
         .collect();
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut command = Command::new(std::env::current_exe()?);
+    command
         .arg("--home")
         .arg(home)
         .args(["daemon", "run", "--env-stdin", "--host", "local"])
@@ -2383,8 +2384,12 @@ fn launch_with(home: &Path, args: &[&str]) -> Result<Child, LinkError> {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()?;
+        .process_group(0);
+    // A run's temporary directory goes with the run, and so does what uses it.
+    if std::env::var_os("SEI_CLI_RUN").is_some() {
+        command.env_remove("TMPDIR");
+    }
+    let mut child = command.spawn()?;
     let mut stdin = child.stdin.take().expect("piped");
     stdin.write_all(&serde_json::to_vec(&ambient).map_err(std::io::Error::from)?)?;
     Ok(child)

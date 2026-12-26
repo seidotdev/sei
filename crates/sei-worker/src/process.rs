@@ -405,6 +405,89 @@ pub fn is_there(pid: u32) -> bool {
         .is_ok_and(|pid| pid > 0 && kill(Pid::from_raw(pid), None) != Err(nix::errno::Errno::ESRCH))
 }
 
+/// Remove a temporary directory that this one command, Worker or check had to itself, and end
+/// what still uses it: a helper that moved to a session of its own is in no group that Sei knows.
+pub async fn clear(dir: &Path) -> io::Result<()> {
+    for look in 0..30 {
+        let found = using(dir).await?;
+        if found.is_empty() {
+            break;
+        }
+        let signal = match look {
+            0 => Some(Signal::SIGTERM),
+            20.. => Some(Signal::SIGKILL),
+            _ => None,
+        };
+        for pid in found {
+            let _ = kill(Pid::from_raw(pid), signal);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::fs::remove_dir_all(dir).await
+}
+
+/// The processes that were given `dir`, or a directory in it, as their temporary directory. Never
+/// this one.
+/// shortcut: macOS hides the environment of its own programs, so a detached `sleep` is not found.
+async fn using(dir: &Path) -> io::Result<Vec<i32>> {
+    // Every path is in "/" and in "".
+    if !dir.is_absolute() || dir.file_name().is_none() {
+        return Ok(Vec::new());
+    }
+    let own = std::process::id().cast_signed();
+    let mut found = given(dir).await?;
+    found.retain(|pid| *pid > 1 && *pid != own);
+    Ok(found)
+}
+
+#[cfg(target_os = "linux")]
+async fn given(dir: &Path) -> io::Result<Vec<i32>> {
+    use std::os::unix::ffi::OsStrExt;
+    let its = |pid: &i32| {
+        // It may be gone by now, or another user's.
+        let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+        (env.split(|b| *b == 0))
+            .filter_map(|pair| pair.strip_prefix(b"TMPDIR="))
+            .any(|tmp| Path::new(OsStr::from_bytes(tmp)).starts_with(dir))
+    };
+    Ok(std::fs::read_dir("/proc")?
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(its)
+        .collect())
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn given(dir: &Path) -> io::Result<Vec<i32>> {
+    async fn ps(more: &[&str]) -> io::Result<Vec<(i32, String)>> {
+        let out = Command::new("ps")
+            .args(["-A", "-ww", "-o", "pid=,command="])
+            .args(more)
+            .stdin(Stdio::null())
+            .output()
+            .await?;
+        if !out.status.success() {
+            return Err(io::Error::other("ps failed"));
+        }
+        let line = |line: &str| {
+            let (pid, command) = line.trim_start().split_once(' ')?;
+            Some((pid.parse().ok()?, command.to_owned()))
+        };
+        Ok((String::from_utf8_lossy(&out.stdout).lines())
+            .filter_map(line)
+            .collect())
+    }
+    // The environment follows the arguments, which may speak of the directory too.
+    let plain: std::collections::HashMap<_, _> = ps(&[]).await?.into_iter().collect();
+    let wanted = format!(" TMPDIR={}", dir.display());
+    let its = |(pid, all): (i32, String)| {
+        let env = all.strip_prefix(plain.get(&pid)?.as_str())?;
+        let after = env.split_once(&wanted)?.1;
+        (after.is_empty() || after.starts_with([' ', '/'])).then_some(pid)
+    };
+    Ok(ps(&["-E"]).await?.into_iter().filter_map(its).collect())
+}
+
 /// One line of the process table.
 #[derive(Clone, Copy)]
 struct Entry {
@@ -615,6 +698,56 @@ mod tests {
         // What it was given before does not stay.
         super::limit(&slice, None, None).unwrap();
         assert!(text(&run(of(&slice), hog).await).contains("survived"));
+    }
+
+    /// A helper that left its command for a session of its own, with `tmp` as its temporary
+    /// directory, and asks for no polite end. Not `sleep`: macOS shows nobody the environment of its own programs.
+    fn apart(tmp: &Path, mention: &Path) -> i32 {
+        let script = "import os, signal, time\n\
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)\n\
+            if os.fork(): os._exit(0)\n\
+            os.setsid()\n\
+            print(os.getpid(), flush=True)\n\
+            os.close(1)\n\
+            time.sleep(60)";
+        let out = std::process::Command::new("python3")
+            .args(["-c", script])
+            .arg(format!("TMPDIR={}", mention.display()))
+            .env("TMPDIR", tmp)
+            .stderr(Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn what_moved_to_a_session_of_its_own_ends_with_its_temporary_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let (own, other) = (path("a b"), path("a b2"));
+        std::fs::create_dir_all(own.join("in")).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let mut its = [apart(&own, &other), apart(&own.join("in"), &other)];
+        // One with a longer name, that only speaks of the directory.
+        let stays = apart(&other, &own);
+        let mut found = using(&own).await.unwrap();
+        its.sort();
+        found.sort();
+        assert_eq!(found, its);
+        // What names no directory of its own matches nothing, instead of everything.
+        for none in ["", "/", "a b", ".."] {
+            assert!(using(Path::new(none)).await.unwrap().is_empty(), "{none:?}");
+        }
+        clear(&own).await.unwrap();
+        assert!(!own.exists());
+        assert!(its.iter().all(|pid| !alive(*pid as u32)));
+        assert!(alive(stays as u32));
+        clear(&other).await.unwrap();
+        assert!(!alive(stays as u32));
     }
 
     #[tokio::test]

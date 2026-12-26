@@ -209,14 +209,22 @@ def pids(**more):
         with open(os.environ["FAKE_TURNS_LOG"] + ".pids", "w") as f:
             json.dump(dict(more, worker=os.getppid(), codex=os.getpid()), f)
 
+migration: subprocess.Popen
+
 def hang():
-    global tool
+    global migration
     # The running "migration": a tool process that outlives this one unless its group is stopped.
-    tool = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    migration = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=mode == "apart")
     if os.environ.get("TMPDIR"):
         open(os.path.join(os.environ["TMPDIR"], "scratch"), "w").close()
-    pids(tool=tool.pid)
+    helper = 0
+    if os.path.exists("helper"):
+        # As a password manager's command does: a helper in a session of its own, which stays.
+        code = "import os, time\nif os.fork(): os._exit(0)\nos.setsid()\nprint(os.getpid(), flush=True)\nos.close(1)\ntime.sleep(300)"
+        helper = int(subprocess.run([sys.executable, "-c", code], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL).stdout)
+    pids(tool=migration.pid, helper=helper)
     item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}}
     send(item("started", {"type": "commandExecution", "id": "c9", "command": "make migrate", "status": "inProgress"}))
     send({"method": "item/agentMessage/delta",
@@ -606,5 +614,5 @@ for line in sys.stdin:
 
 if mode == "apart":
     time.sleep(0.2)
-    tool.kill()
-    tool.wait()
+    migration.kill()
+    migration.wait()

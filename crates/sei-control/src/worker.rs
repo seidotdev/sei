@@ -588,7 +588,7 @@ impl Running {
         }
         // What is left here if this fails goes when the next daemon starts.
         if clean {
-            let _ = tokio::fs::remove_dir_all(tmp).await;
+            let _ = sei_worker::process::clear(&tmp).await;
         }
         while let Ok(frame) = frames.try_recv() {
             if let Envelope::Event { data, .. } = frame {

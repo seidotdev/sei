@@ -713,7 +713,7 @@ impl Machine {
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                     post.remove();
-                    let _ = tokio::fs::remove_dir_all(tmp).await;
+                    let _ = sei_worker::process::clear(&tmp).await;
                     // How it ended is not known.
                     tell.send_replace(Some(false));
                 });
@@ -784,7 +784,7 @@ impl Machine {
 async fn clean_up(mut child: Child, post: Post, tmp: PathBuf, tell: watch::Sender<Option<bool>>) {
     let well = child.wait().await.is_ok_and(|status| status.success());
     post.remove();
-    let _ = tokio::fs::remove_dir_all(tmp).await;
+    let _ = sei_worker::process::clear(&tmp).await;
     tell.send_replace(Some(well));
 }
 

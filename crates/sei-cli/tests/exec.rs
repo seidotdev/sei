@@ -2411,11 +2411,48 @@ fn daemon_pid(dir: &Path) -> u32 {
 }
 
 #[test]
+fn a_daemon_that_a_run_starts_does_not_share_the_temporary_directory_of_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().join("of-the-run");
+    fs::create_dir(&tmp).unwrap();
+    let out = command(dir.path(), "hang", &["daemon", "start"])
+        .env("SEI_CLI_RUN", "a-run")
+        .env("TMPDIR", &tmp)
+        .output()
+        .unwrap();
+    let _daemon = Resident(dir.path().to_owned());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pid = daemon_pid(dir.path()).to_string();
+    let ps = Command::new("ps").args(["eww", &pid]).output().unwrap();
+    let shown = String::from_utf8_lossy(&ps.stdout).into_owned();
+    assert!(shown.contains(" PATH="), "{shown}");
+    assert!(!shown.contains("of-the-run"), "{shown}");
+}
+
+#[test]
 fn daemon_sigterm_graceful_drain_flushes_partial_turn_and_checkpoints_wal() {
-    let (dir, _repo, project) = space();
+    let (dir, repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.path().join("turns.log");
+    fs::write(repo.join("helper"), "").unwrap();
+    // What a run left that no daemon saw the end of.
+    let old = (dir.path().join("space").canonicalize().unwrap()).join("run/tmp/old");
+    fs::create_dir_all(&old).unwrap();
+    let mut left = Command::new("python3")
+        .args(["-c", "import time; time.sleep(300)"])
+        .env("TMPDIR", &old)
+        .spawn()
+        .unwrap();
+    // Its environment can be seen once it is that program.
+    std::thread::sleep(Duration::from_millis(500));
     let _daemon = resident(dir.path(), &log);
+    let ended = left.try_wait().unwrap();
+    let _ = left.kill();
+    assert!(ended.is_some() && !old.exists());
     let (child, pids) = hanging_exec(dir.path(), &project, &log);
     // Its temporary files are in the Space and go with it.
     let scratch = || {
@@ -2428,7 +2465,8 @@ fn daemon_sigterm_graceful_drain_flushes_partial_turn_and_checkpoints_wal() {
     signal(daemon_pid(dir.path()), nix::sys::signal::Signal::SIGTERM);
     wait_for("the daemon to exit", || daemon_gone(dir.path()));
     assert!(started.elapsed() < Duration::from_secs(10));
-    for name in ["worker", "codex", "tool"] {
+    for name in ["worker", "codex", "tool", "helper"] {
+        assert!(pids[name].as_i64().unwrap() > 1);
         assert!(
             !alive(pids[name].as_i64().unwrap()),
             "{name} is still alive"
