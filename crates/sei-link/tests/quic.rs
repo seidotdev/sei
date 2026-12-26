@@ -520,12 +520,15 @@ async fn a_relay_of_an_older_version_is_not_used() {
 #[tokio::test]
 async fn a_relay_that_fails_at_first_is_not_given_up() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let early = listener.try_clone().unwrap();
+    // Each by itself: on Windows a copy does not take this over.
     listener.set_nonblocking(true).unwrap();
+    early.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let grant = Some(GRANT.into());
     let peer = device(NONE, Some(&Relay { url, grant })).await;
     let serves = async {
-        let early = tokio::net::TcpListener::from_std(listener.try_clone().unwrap()).unwrap();
+        let early = tokio::net::TcpListener::from_std(early).unwrap();
         while !matches!(peer.relay(), RelayState::Failed { .. }) {
             let Ok(came) = timeout(Duration::from_millis(20), early.accept()).await else {
                 continue;
