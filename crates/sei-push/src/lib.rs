@@ -156,6 +156,13 @@ fn no(status: StatusCode, why: &str) -> Answer {
     (status, json!({ "error": why }))
 }
 
+/// Refuses before the body is wanted, but reads it first: closing on bytes still unread resets the
+/// connection, and the client loses the answer.
+async fn refuse(request: Request<Incoming>, status: StatusCode, why: &str) -> Answer {
+    let _ = Limited::new(request.into_body(), LARGEST).collect().await;
+    no(status, why)
+}
+
 impl From<No> for Refusal {
     fn from(no: No) -> Self {
         Self(match no {
@@ -246,15 +253,15 @@ impl Gateway {
             .map_or(peer, |ip: IpAddr| ip.to_canonical());
         let from = block(from).to_string();
         if !self.limits.allow("request", from.clone(), PER_ADDRESS) {
-            return no(StatusCode::TOO_MANY_REQUESTS, "limited");
+            return refuse(request, StatusCode::TOO_MANY_REQUESTS, "limited").await;
         }
         if request.method() != Method::POST {
-            return no(StatusCode::NOT_FOUND, "not_found");
+            return refuse(request, StatusCode::NOT_FOUND, "not_found").await;
         }
         let signature = (request.headers().get(push::SIGNATURE))
             .and_then(|text| bytes::<SIGNATURE_LEN>(text.to_str().ok()?));
         let Some(signature) = signature else {
-            return no(StatusCode::UNAUTHORIZED, "unauthorized");
+            return refuse(request, StatusCode::UNAUTHORIZED, "unauthorized").await;
         };
         let body = match Limited::new(request.into_body(), LARGEST).collect().await {
             Ok(body) => body.to_bytes(),
