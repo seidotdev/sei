@@ -248,6 +248,8 @@ async fn the_owner_signs_in_once_and_no_device_has_to_do_anything_for_it() {
         Err(LinkError::Unreachable(why)) if why.contains("space-offline")
     ));
     far.peer.close().await;
+    let set = here(dir, "space.set_relay", json!({ "url": relay })).await;
+    assert!(matches!(set, Err(LinkError::Refused(e)) if e.message.contains("sei relay login")));
     let is = status(dir).await;
     let (_, space) = near.known.endpoint_keys().unwrap();
     assert_eq!(

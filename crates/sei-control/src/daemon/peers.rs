@@ -58,15 +58,16 @@ pub(super) fn is_old(url: &str) -> bool {
 }
 
 /// One chosen with `sei space set-relay` goes before the one in `config.toml`, and that before the
-/// official one, which needs a certificate.
+/// official one. Without a certificate the official one is none, whoever names it.
 fn choose(
     official: &str,
     chosen: Option<&str>,
     config: Option<&crate::provider::Relay>,
     certificate: Option<String>,
 ) -> Option<Meeting> {
+    let bare = |url: &str| url.trim_end_matches('/').to_owned();
+    let of_use = |url: &str| !is_old(url) && (certificate.is_some() || bare(url) != official);
     let at = |url: &str, public: &str| {
-        let bare = |url: &str| url.trim_end_matches('/').to_owned();
         let grant = certificate.clone().filter(|_| bare(url) == official);
         Meeting {
             ours: Relay {
@@ -76,10 +77,10 @@ fn choose(
             theirs: bare(public),
         }
     };
-    if let Some(url) = chosen.filter(|url| !is_old(url)) {
+    if let Some(url) = chosen.filter(|url| of_use(url)) {
         return Some(at(url, url));
     }
-    if let Some(relay) = config.filter(|relay| !is_old(&relay.endpoint)) {
+    if let Some(relay) = config.filter(|relay| of_use(&relay.endpoint)) {
         let public = (relay.public_endpoint.as_deref()).filter(|url| !is_old(url));
         return Some(at(&relay.endpoint, public.unwrap_or(&relay.endpoint)));
     }
@@ -580,7 +581,13 @@ pub(super) async fn set_relay(shared: &View, params: &Value) -> Result<Value, Se
     }
     let certificate = network.certificate(shared);
     let relay = choose(&network.official, Some(url), None, certificate);
-    let relay = relay.expect("one was given");
+    let signs_in = || {
+        error(
+            ErrorCode::Conflict,
+            "run `sei relay login` to use that relay",
+        )
+    };
+    let relay = relay.ok_or_else(signs_in)?;
     let now = network.meeting(shared);
     // A second connection with the Space's key would take the place of the first one.
     if now.is_none_or(|now| now.ours != relay.ours) {
@@ -633,8 +640,14 @@ mod tests {
         let official = is(OFFICIAL, true, OFFICIAL);
         assert_eq!(at(None, None, certificate()), official);
         assert_eq!(at(None, Some(&old), certificate()), official);
+        // Without a certificate it would only turn this Space away, also where the Owner chose it.
+        assert_eq!(at(Some(OFFICIAL), None, certificate()), official);
+        assert_eq!(at(Some(OFFICIAL), None, None), None);
+        let named = relay(&format!("{OFFICIAL}/"), None);
+        assert_eq!(at(None, Some(&named), None), None);
         let own_one = is("https://in.example", false, "https://out.example");
         assert_eq!(at(None, Some(&own), certificate()), own_one);
+        assert_eq!(at(Some(OFFICIAL), Some(&own), None), own_one);
         let chosen = is("https://it.example", false, "https://it.example");
         assert_eq!(
             at(Some("https://it.example"), Some(&own), certificate()),
