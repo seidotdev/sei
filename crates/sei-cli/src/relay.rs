@@ -69,7 +69,7 @@ pub async fn run(home: &Path, action: Relay) -> Result<(), LinkError> {
             let state = match text("state") {
                 "off" => "no relay is used",
                 "unused" => "not connected, because no device is paired",
-                "failed" => "not connected, because the relay does not answer",
+                "failed" => "not connected, because the relay does not answer:",
                 "refused" => "not connected, because the relay says",
                 state => state,
             };

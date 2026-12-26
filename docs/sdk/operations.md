@@ -41,7 +41,7 @@ What a client can ask of a Space, by name. The [libraries](quickstart.md) take t
 | `usage.get` | `models`, each with `provider`, `model`, `input_tokens`, `output_tokens`, `cost_microusd` |
 | `tool.list` | `calls`, each with `id`, `name`, `input`, `state`, `by` |
 | `device.list` | `devices`, each with `id`, `label`, `scopes_json` (its rights, each a `permission` and a `target`), `last_seen_at`, `revoked_at` |
-| `relay.status` | `relay`, its address, or nothing; `official`; `signed_in`; `state`: `off`, `unused` while no device is paired, `connecting`, `connected`, `refused` with `why`, or `failed`; `endpoint_id`, by which a relay's list of allowed Spaces knows this one |
+| `relay.status` | `relay`, its address, or nothing; `official`; `signed_in`; `state`: `off`, `unused` while no device is paired, `connecting`, `connected`, `refused` or `failed`, both with `why`; `endpoint_id`, by which a relay's list of allowed Spaces knows this one |
 | `relay.login` | `address`, `code` and `fingerprint` to show to the Owner, and `login`, `until`, `interval` for `relay.collect`. Never put the code into the address |
 | `space.address` | `link`, `paths` with `addresses` and `relay_url` |
 

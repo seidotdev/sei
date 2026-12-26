@@ -90,7 +90,10 @@ impl AccessControl for Door {
 
 /// A relay that knows itself by both names of this machine, and one of them.
 async fn relay(open: bool) -> (Server, Relay) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    relay_at(std::net::TcpListener::bind("127.0.0.1:0").unwrap(), open).await
+}
+
+async fn relay_at(listener: std::net::TcpListener, open: bool) -> (Server, Relay) {
     let port = listener.local_addr().unwrap().port();
     let names = ["127.0.0.1", "localhost"].map(|name| format!("http://{name}:{port}"));
     let mut config = RelayConfig::from_http_listener(listener).unwrap();
@@ -509,7 +512,37 @@ async fn a_relay_of_an_older_version_is_not_used() {
     let server = Server::spawn(all).await.unwrap();
     let url = format!("http://{}", server.http_addr().unwrap());
     let peer = device(None, Some(&Relay { url, grant: None })).await;
-    assert_eq!(peer.relay_answer().await, RelayState::Failed);
+    let said = peer.relay_answer().await;
+    assert!(matches!(said, RelayState::Failed { .. }), "{said:?}");
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_relay_that_fails_at_first_is_not_given_up() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let grant = Some(GRANT.into());
+    let peer = device(NONE, Some(&Relay { url, grant })).await;
+    let serves = async {
+        let early = tokio::net::TcpListener::from_std(listener.try_clone().unwrap()).unwrap();
+        while !matches!(peer.relay(), RelayState::Failed { .. }) {
+            let Ok(came) = timeout(Duration::from_millis(20), early.accept()).await else {
+                continue;
+            };
+            let (mut from, mut asks) = (came.unwrap().0, [0; 9]);
+            // It looks whether a relay is there, and then is cut off when it wants to use it.
+            if from.read_exact(&mut asks).await.is_ok() && &asks == b"GET /ping" {
+                let there = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                from.write_all(there).await.unwrap();
+                let _ = from.read_to_end(&mut Vec::new()).await;
+            }
+        }
+        relay_at(listener, false).await.0
+    };
+    let (said, server) = tokio::join!(peer.relay_answer(), serves);
+    assert_eq!(said, RelayState::Connected);
+    peer.close().await;
     server.shutdown().await.unwrap();
 }
 

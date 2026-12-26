@@ -242,13 +242,13 @@ pub(super) async fn status(shared: &View) -> Result<Value, SeiError> {
     } else {
         let now = match network.reached().await {
             Some(now) => now.peer.relay_answer().await,
-            None => RelayState::Failed,
+            None => RelayState::Failed("the Space opened no way to it".into()),
         };
         match now {
             RelayState::Connected => ("connected", None),
             RelayState::Refused(why) => ("refused", Some(why)),
             RelayState::Off | RelayState::Connecting => ("connecting", None),
-            RelayState::Failed => ("failed", None),
+            RelayState::Failed(why) => ("failed", Some(why)),
         }
     };
     Ok(

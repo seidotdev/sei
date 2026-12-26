@@ -444,7 +444,8 @@ pub async fn probe(
             RelayState::Connected => "lets this device in".into(),
             RelayState::Refused(why) => format!("does not let this device in: {why}"),
             RelayState::Off => "is in use by another `sei` on this computer".into(),
-            RelayState::Connecting | RelayState::Failed => "does not answer".into(),
+            RelayState::Failed(why) => format!("does not answer: {why}"),
+            RelayState::Connecting => "does not answer".into(),
         };
         probes.push(Probe {
             way: Way::Relay,

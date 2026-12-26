@@ -58,6 +58,8 @@ use tokio::{
 const MAX_STREAMS: u32 = 1024;
 /// For how much of [`DIAL`] to go on looking after the relay said no.
 const AFTER_REFUSAL: Duration = Duration::from_secs(3);
+/// How long a relay that failed may take to do better, before it counts as one that does not answer.
+const AFTER_FAILURE: Duration = Duration::from_secs(3);
 /// How long to leave one alone that could not take a connection just then.
 pub(crate) const PAUSE: Duration = Duration::from_millis(200);
 /// How long to look who answers at one address.
@@ -169,8 +171,8 @@ pub enum RelayState {
     Connected,
     /// It does not let this side in, and says why. That can change without anything done here.
     Refused(String),
-    /// It cannot be reached, or is no relay for this version.
-    Failed,
+    /// It cannot be reached, or is no relay for this version, for this reason. It is tried again.
+    Failed(String),
 }
 
 /// Where this side can be reached under one key, and from where it reaches others.
@@ -368,21 +370,34 @@ impl Peer {
         })
     }
 
-    /// Wait until the relay let this side in, or did not.
+    /// Wait until the relay let this side in, or did not. One that fails has a little time to do
+    /// better.
     pub async fn relay_answer(&self) -> RelayState {
         let mut told = self.endpoint().home_relay_status();
-        let settled = async {
-            loop {
-                match self.relay() {
-                    RelayState::Connecting if told.updated().await.is_ok() => {}
-                    // The peer was closed.
-                    RelayState::Connecting => return RelayState::Failed,
-                    settled => return settled,
-                }
-            }
-        };
         // One that fails every probe is never tried further.
-        (timeout(DIAL, settled).await).unwrap_or(RelayState::Failed)
+        let end = tokio::time::sleep(DIAL);
+        tokio::pin!(end);
+        let mut failed = None;
+        loop {
+            match self.relay() {
+                RelayState::Connecting => {}
+                RelayState::Failed(why) => {
+                    if failed.replace(why).is_none() {
+                        let soon = tokio::time::Instant::now() + AFTER_FAILURE;
+                        let sooner = end.deadline().min(soon);
+                        end.as_mut().reset(sooner);
+                    }
+                }
+                settled => return settled,
+            }
+            let closed = tokio::select! {
+                told = told.updated() => told.is_err(),
+                () = &mut end => true,
+            };
+            if closed {
+                return RelayState::Failed(failed.unwrap_or_else(|| "no answer in time".into()));
+            }
+        }
     }
 
     /// The connection to `host` that there is, or a new one as [`Peer::dial`] makes it. One that cannot
@@ -661,6 +676,11 @@ fn config(relay: &Relay) -> Result<RelayConfig, LinkError> {
     })
 }
 
+/// What somebody else said, on its way to a terminal.
+fn plain(said: &str) -> String {
+    said.chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
 fn state(relay: &RelayUrl, told: &[endpoint::RelayStatus]) -> RelayState {
     let Some(status) = told.iter().find(|status| status.url() == relay) else {
         return RelayState::Connecting;
@@ -668,10 +688,9 @@ fn state(relay: &RelayUrl, told: &[endpoint::RelayStatus]) -> RelayState {
     if status.is_connected() {
         RelayState::Connected
     } else if let Some(why) = status.auth_denied_reason() {
-        // Its words, on their way to a terminal.
-        RelayState::Refused(why.chars().filter(|c| !c.is_control()).take(200).collect())
-    } else if status.last_error().is_some() {
-        RelayState::Failed
+        RelayState::Refused(plain(why))
+    } else if let Some(why) = status.last_error() {
+        RelayState::Failed(plain(&format!("{why:#}")))
     } else {
         RelayState::Connecting
     }

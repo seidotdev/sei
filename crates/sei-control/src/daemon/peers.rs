@@ -635,6 +635,7 @@ mod tests {
         let at = |chosen, config, certificate| {
             choose(OFFICIAL, chosen, config, certificate)
                 .map(|at| (at.ours.url, at.ours.grant.is_some(), at.theirs))
+            RelayState::Failed(why) => Some(format!("does not answer: {why}")),
         };
         let is = |ours: &str, shows, theirs: &str| Some((ours.into(), shows, theirs.into()));
         assert_eq!(at(None, None, None), None);
