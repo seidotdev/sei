@@ -813,6 +813,11 @@ impl Approvals {
                 "the turn ends here; an answer comes as the next prompt",
             );
         }
+        // A running command wants to connect. It fails like in any sandbox without a network, and
+        // goes on: a startup file of the user's shell can do this in every command.
+        if tool == "SandboxNetworkAccess" {
+            return PermissionResult::deny("commands have no network here");
+        }
         // It asks about each command that it cannot read beforehand, such as one with a variable,
         // and runs it in its sandbox all the same. What it names a reason or a place for is another
         // matter.

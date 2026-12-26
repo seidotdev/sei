@@ -242,6 +242,18 @@ async fn a_command_that_cannot_be_read_runs_only_where_the_sandbox_holds_every_c
     }
 }
 
+/// A shell's startup file can connect somewhere, and then every command does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_wants_the_network_does_not_get_it_and_the_turn_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = None;
+    let (turn, _outs) = spec(dir.path(), "fake:connect");
+    let outcome = run_turn(&mut runtime, turn, pending()).await.unwrap();
+    assert_eq!(outcome.end, TurnEnd::Completed);
+    assert!(sent(dir.path()).contains(&"answer:deny".to_owned()));
+    runtime.unwrap().stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_turn_leaves_the_session_usable_and_a_refused_request_ends_it() {
     let dir = tempfile::tempdir().unwrap();

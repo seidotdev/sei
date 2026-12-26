@@ -343,6 +343,16 @@ for line in sys.stdin:
                 "input": {"command": "touch ran.txt", "description": "Worded anew by %d" % os.getpid()},
                 "permission_suggestions": [], "decision_reason_type": "other" if mode == "unsure" else "rule"},
                 **of_the_user().get("asks", {}))})
+        elif mode == "connect":
+            running = prompt
+            tool("t4", "Bash", {"command": "make"})
+            def without(response, prompt=prompt):
+                answer("t4", response["behavior"])
+                end(prompt)
+            waiting["ask1"] = without
+            send({"type": "control_request", "request_id": "ask1", "request": {
+                "subtype": "can_use_tool", "tool_name": "SandboxNetworkAccess", "tool_use_id": "t9",
+                "input": {"host": "vault.example.test"}, "permission_suggestions": []}})
         elif mode == "question":
             running = prompt
             asks = {"questions": [{"question": "Which database?", "header": "Database", "multiSelect": False,

@@ -363,6 +363,8 @@ A coding CLI gets work only after Sei saw it do all that it has to, the way it i
 
 Claude Code and Codex edit files in the workspace and run commands in their own sandboxes without asking. In `sei exec` and `sei -p` nobody can answer, so a turn that needs more ends there with exit code `3`.
 
+A command that tries to reach the network there fails to connect, and the turn goes on. That includes what your shell's startup files do, such as reading a password from a vault. Your own settings of Claude Code and Codex can open the network for commands.
+
 Claude Code also asks about a command that it cannot read beforehand, such as one with a variable. Sei allows it, because Claude Code's sandbox holds it like any other. Sei does not do that when your own Claude Code settings make the sandbox leave a gap: with `excludedCommands` or `enabledPlatforms`, or with `ask` or `deny` rules for commands, which such a command could slip past. The turn then ends as above.
 
 ### Tools that your agents share
