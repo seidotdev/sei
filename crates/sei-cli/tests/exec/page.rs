@@ -152,32 +152,28 @@ fn a_web_page_follows_a_session_over_a_network_that_fails_and_nothing_happens_tw
     assert_eq!(waiting(dir, &used.session).len(), 1);
     assert_eq!(told["events"], json!(sdk::history(dir, &used.session)));
 
-    // What only a link gives was gone before it came with its own.
-    let its = its(&used, &told);
-    let begins = ["came for now", "left", "came"];
-    assert!(its.windows(3).any(|some| some == begins), "{its:?}");
+    // To pair, then with what a link gives, and then with its own.
+    let (came, _) = its(&used, &told);
+    assert!(came.starts_with(&["link", "link", "own"]), "{came:?}");
 }
 
-/// When the device was at the relay that a script told of, which is never twice at once: the relay
-/// would leave one of them without a word.
-fn its(used: &Used, told: &Value) -> Vec<&'static str> {
+/// What the device that a script told of showed the relay each time it came, and how often it left.
+fn its(used: &Used, told: &Value) -> (Vec<&'static str>, usize) {
     let device = data_encoding::BASE64.decode(told["device"].as_str().unwrap().as_bytes());
     let device: [u8; 32] = device.unwrap().try_into().unwrap();
-    let its: Vec<_> = (used.seen.lock().unwrap().iter())
-        .filter_map(|seen| match seen {
-            Seen::Came(who, _) if *who != device => None,
-            Seen::Came(_, Some(Verified::Provisional { .. })) => Some("came for now"),
-            Seen::Came(_, Some(Verified::Device { .. })) => Some("came"),
-            Seen::Came(..) => Some("came with nothing"),
-            Seen::Left(who) => (*who == device).then_some("left"),
-        })
-        .collect();
-    let mut there = 0;
-    for one in &its {
-        there += if *one == "left" { -1 } else { 1 };
-        assert!(there <= 1, "{its:?}");
+    let (mut came, mut left) = (Vec::new(), 0);
+    for seen in used.seen.lock().unwrap().iter() {
+        match seen {
+            Seen::Left(who) if *who == device => left += 1,
+            Seen::Came(who, shown) if *who == device => came.push(match shown {
+                Some(Verified::Provisional { .. }) => "link",
+                Some(Verified::Device { .. }) => "own",
+                _ => "nothing",
+            }),
+            _ => {}
+        }
     }
-    its
+    (came, left)
 }
 
 /// `SEI_WEB_DRIVERS` names the WebDriver of each browser to try, such as `chromedriver geckodriver`.
@@ -194,11 +190,9 @@ fn tabs_of_one_browser_share_one_connection() {
         let link = remote::invite(used.dir.path(), &[]);
         let knows = json!({ "driver": driver, "link": link, "relay": used.relay });
         let told = node(&app, "tabs.mjs", include_str!("tabs.mjs"), &knows);
-        wait_for("the browser left the relay", || {
-            its(&used, &told).last() == Some(&"left")
-        });
-        // The last is for the tab that came when the others were gone.
-        let all = ["came for now", "left", "came", "left", "came", "left"];
-        assert_eq!(its(&used, &told), all, "{driver}");
+        // To pair, for the two tabs, and for the tab that came when both were gone.
+        let all = vec!["link", "own", "own"];
+        wait_for("the browser left", || its(&used, &told).1 == all.len());
+        assert_eq!(its(&used, &told).0, all, "{driver}");
     }
 }

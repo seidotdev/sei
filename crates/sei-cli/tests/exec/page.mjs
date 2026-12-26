@@ -10,14 +10,21 @@ await load(await readFile(fileURLToPath(import.meta.resolve("@sei_dev/sdk/core.w
 
 // What the page connects to.
 const opened = [];
-for (const name of ["WebSocket", "fetch"]) {
-  const real = globalThis[name];
-  globalThis[name] = new Proxy(real, {
-    construct: (_, args) => (opened.push(String(args[0])), new real(...args)),
-    apply: (_, self, args) => (opened.push(String(args[0].url ?? args[0])), real.apply(self, args)),
-  });
-}
-const sockets = () => opened.filter((url) => url.startsWith("ws")).length;
+const made = [];
+// While only one device is in use here, it must never be at a relay twice: that would leave one of
+// them without a word.
+let one = false;
+let twice = false;
+globalThis.WebSocket = class extends WebSocket {
+  constructor(...args) {
+    twice ||= one && made.some((earlier) => earlier.readyState < WebSocket.CLOSING);
+    super(...args);
+    opened.push(String(args[0]));
+    made.push(this);
+  }
+};
+const { fetch } = globalThis;
+globalThis.fetch = (what, ...more) => (opened.push(String(what.url ?? what)), fetch(what, ...more));
 
 // The way to the relay, which can fail.
 let mode = "pass";
@@ -88,14 +95,20 @@ const paired = await pair(link, { label: "page" });
 await refused(pair(link), "UNAUTHORIZED", false);
 const { grant, ...without } = JSON.parse(paired);
 assert(grant && !without.provisional);
+// What the version before this one kept.
+const old = new SeiClient(JSON.stringify({ ...without, endpoint: undefined }));
+await assert.rejects(old.call("device.list"), { code: "INVALID_PARAMS", message: /paired once more/ });
 // As after an address link.
 const provisional = read(links[1]).grant;
 let kept;
 const client = new SeiClient(JSON.stringify({ ...without, provisional }), {
   changed: (known) => (kept = known),
 });
+one = true;
+const early = made.length;
 assert.deepEqual((await client.call("agent.queue_list", { target: session })).items, []);
 assert.equal(JSON.parse(kept).grant, grant);
+assert.equal(made.length, early + 2, "it did not come again with what the Space gave it");
 const { devices } = await client.call("device.list");
 const { endpoint_id: device } = devices.find((device) => device.label === "page");
 
@@ -123,13 +136,13 @@ const forbidden = await run("query", "tools.list");
 assert.equal(forbidden.status, 403);
 assert.equal((await forbidden.json()).error.code, "SCOPE_FORBIDDEN");
 // All of it goes over the one connection, also what is asked at the same time or by another client.
-const before = sockets();
+const before = made.length;
 const answers = await Promise.all(Array.from({ length: 20 }, () => run("query", "project.list")));
 for (const answer of answers) assert.match(await answer.text(), /RUN_FINISHED/);
 const other = new SeiClient(kept);
 assert((await other.call("device.list")).devices.length);
 await other.close();
-assert.equal(sockets(), before);
+assert.equal(made.length, before);
 const stop = new AbortController();
 const watching = (await run("observe", "feed.watch", { signal: stop.signal })).body.getReader();
 assert(!(await watching.read()).done);
@@ -176,6 +189,8 @@ await refused(client.call("project.add"), "SCOPE_FORBIDDEN", false);
 
 // ---- A device that is shut out, or whose Space went elsewhere ----
 
+assert(!twice, "one device had two connections at once");
+one = false;
 const lost = new SeiClient(await pair(links[1], { label: "lost" }));
 const { devices: now } = await client.call("device.list");
 const out = now.find((device) => device.label === "lost");
