@@ -50,9 +50,7 @@ impl AccessControl for Guard {
         if *who.as_bytes() == self.space {
             return Access::Allow;
         }
-        let now = std::time::UNIX_EPOCH
-            .elapsed()
-            .map_or(0, |now| now.as_secs());
+        let now = super::relay::now();
         let shown = request.auth_token();
         let shown = shown.map(|grant| verify(&grant, who.as_bytes(), now, &[]));
         let why = match shown {

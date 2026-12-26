@@ -3,7 +3,7 @@
 //! certificate is ever written to the log.
 use super::*;
 use crate::interaction::invalid;
-use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+use data_encoding::HEXLOWER;
 use hyper::{Request, header};
 use hyper_util::rt::TokioIo;
 use sei_crypto::Signer;
@@ -19,7 +19,7 @@ const LONGEST: usize = 4096;
 /// However long the service says that a code works.
 const MOST: u64 = 60 * 60;
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     std::time::UNIX_EPOCH
         .elapsed()
         .map_or(0, |now| now.as_secs())
@@ -162,13 +162,6 @@ pub(super) async fn login(shared: &View) -> Result<Value, SeiError> {
     )
 }
 
-/// Whether this is a certificate for `space` in the format that is known here. The relay is who
-/// checks its signature: only that one has the key for it.
-fn certifies(certificate: &str, space: &[u8; 32]) -> bool {
-    let bytes = BASE64URL_NOPAD.decode(certificate.as_bytes());
-    bytes.is_ok_and(|bytes| bytes.len() == 114 && bytes[0] == 1 && bytes[18..50] == *space)
-}
-
 /// Wait until the Owner has confirmed the code that `login` gave, and use the relay from then on.
 /// The request says all there is to know, so another daemon can go on with it.
 pub(super) async fn collect(shared: &View, params: &Value) -> Result<Value, SeiError> {
@@ -206,7 +199,8 @@ pub(super) async fn collect(shared: &View, params: &Value) -> Result<Value, SeiE
         why = stopping(shared) => return Err(why),
     };
     let certificate = said["certificate"].as_str().unwrap_or_default();
-    if !certifies(certificate, &space.public()) {
+    // The relay is who checks its signature: only that one has the key for it.
+    if sei_relay_grant::space_of(certificate) != Some(space.public()) {
         return Err(unusable("what it gave is no certificate for this Space"));
     }
     write_private(&shared.path.join(peers::CERTIFICATE), &certificate, true).map_err(internal)?;

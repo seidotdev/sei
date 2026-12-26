@@ -5158,7 +5158,7 @@ dependencies = [
 [[package]]
 name = "sei-relay-grant"
 version = "0.1.0"
-source = "git+https://github.com/seidotdev/sei-relay?rev=cabd4fc#cabd4fc399658ab8890c3807331ed15bceffd032"
+source = "git+https://github.com/seidotdev/sei-relay?rev=db9441f#db9441fd7231c5db9adddb991760be968de9230c"
 dependencies = [
  "data-encoding",
  "ed25519-dalek",

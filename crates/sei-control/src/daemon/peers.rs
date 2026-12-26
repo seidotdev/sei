@@ -186,8 +186,7 @@ impl Network {
             return Ok(None);
         }
         let key = SigningKey::from_bytes(&self.host(&shared.path).await?.transport.private());
-        let now = std::time::UNIX_EPOCH.elapsed().map_err(io::Error::other)?;
-        let grant = sei_relay_grant::provisional_grant(&key, now.as_secs());
+        let grant = sei_relay_grant::provisional_grant(&key, super::relay::now());
         Ok(Some(grant))
     }
 
