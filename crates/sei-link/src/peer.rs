@@ -41,7 +41,7 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     fs, io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, Weak},
     time::{Duration, Instant, SystemTime},
@@ -129,6 +129,33 @@ pub enum Way {
     /// Directly, over the internet.
     Direct,
     Relay,
+}
+
+/// Whether an address belongs to this machine alone or to a private network.
+pub fn private(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || tailscale(v4.into())
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
+
+/// Whether an address is in the private network that Tailscale makes.
+fn tailscale(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64,
+        IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+/// What a direct connection to `ip` is called.
+pub(crate) fn way(ip: IpAddr) -> Way {
+    match ip {
+        _ if tailscale(ip) => Way::Tailscale,
+        _ if private(ip) => Way::Lan,
+        _ => Way::Direct,
+    }
 }
 
 /// A relay, and what lets this side in there.
@@ -726,7 +753,7 @@ impl Connection {
         let path =
             (paths.iter().find(|path| path.is_selected())).or_else(|| paths.iter().next())?;
         Some(match path.remote_addr() {
-            TransportAddr::Ip(at) => crate::remote::way(at.ip()),
+            TransportAddr::Ip(at) => way(at.ip()),
             _ => Way::Relay,
         })
     }

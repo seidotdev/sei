@@ -22,7 +22,8 @@
 
 //! A Space and its devices on real sockets, with a relay in this process.
 use iroh_relay::server::{
-    Access, AccessControl, ClientRequest, RelayConfig, RelayUrls, Server, ServerConfig,
+    Access, AccessControl, CertConfig, ClientRequest, RelayConfig, RelayUrls, Server, ServerConfig,
+    TlsConfig,
 };
 use sei_crypto::PublicKey;
 use sei_link::{
@@ -509,6 +510,66 @@ async fn a_relay_of_an_older_version_is_not_used() {
     let url = format!("http://{}", server.http_addr().unwrap());
     let peer = device(None, Some(&Relay { url, grant: None })).await;
     assert_eq!(peer.relay_answer().await, RelayState::Failed);
+    server.shutdown().await.unwrap();
+}
+
+/// The test starts itself again, since what a process trusts is told to it from outside.
+#[tokio::test]
+#[expect(deprecated)] // `ring` has no post-quantum key exchange, which is all it says.
+async fn a_relay_is_used_over_tls_only_if_its_name_is_vouched_for() {
+    const AT: &str = "SEI_TEST_RELAY";
+    if let Ok(url) = std::env::var(AT) {
+        let peer = device(NONE, Some(&Relay { url, grant: None })).await;
+        println!("\nsaid: {:?}", peer.relay_answer().await);
+        return;
+    }
+    let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+    let key = made.signing_key.serialize_der().try_into().unwrap();
+    let with = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(with)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![made.cert.der().clone()], key)
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "https://localhost:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let mut config = RelayConfig::new("127.0.0.1:0".parse::<SocketAddr>().unwrap());
+    let cert = CertConfig::Manual { server_config: tls };
+    config.tls = Some(TlsConfig::from_https_listener(listener, cert).unwrap());
+    config.relay_urls = Some(RelayUrls::new([url.parse().unwrap()]).unwrap());
+    let mut all = ServerConfig::default();
+    all.relay = Some(config);
+    let server = Server::spawn(all).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let vouched = dir.path().join("ca.pem");
+    std::fs::write(&vouched, made.cert.pem()).unwrap();
+    for (file, expected) in [
+        (Some(&vouched), "said: Connected"),
+        (None, "said: Failed"),
+        // As on a phone: no file says what it trusts. The usual authorities are left.
+        (Some(&dir.path().join("none")), "said: Failed"),
+    ] {
+        let mut again = tokio::process::Command::new(std::env::current_exe().unwrap());
+        again.args([
+            "--exact",
+            "--nocapture",
+            "a_relay_is_used_over_tls_only_if_its_name_is_vouched_for",
+        ]);
+        again
+            .env(AT, &url)
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR");
+        if let Some(file) = file {
+            again.env("SSL_CERT_FILE", file);
+        }
+        let out = again.output().await.unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(expected), "{file:?}: {said}");
+    }
     server.shutdown().await.unwrap();
 }
 

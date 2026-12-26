@@ -12,6 +12,7 @@ pub struct ProjectConfig {
     pub relay: Option<RelayConfig>,
 }
 
+/// Nothing reads it. A file that was approved with it must still be one.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelayConfig {

@@ -197,7 +197,7 @@ impl Stream {
 pub async fn pair(link: String, label: String) -> Result<String, String> {
     let offer = Offer::parse(&link).map_err(wrong)?;
     let known = Known::new("web", &offer).map_err(wrong)?;
-    let ask = offer.greeting(&label, DeviceKind::Web).pair;
+    let ask = offer.pair(&label, DeviceKind::Web);
     let ask = serde_json::to_vec(&ask).map_err(wrong)?;
     let ask = framed(&ask).map_err(thrown)?;
     let mut answer = enrol(&known, &ask).await?;

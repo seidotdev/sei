@@ -106,7 +106,7 @@ impl Phone {
     ) -> Result<Value, LinkError> {
         let over = self.dial(Protocol::Pair).await?;
         let mut stream = over.open(Class::Control).await?;
-        let ask = offer.greeting("phone", kind).pair.unwrap();
+        let ask = offer.pair("phone", kind);
         frame::write_body(&mut stream, &serde_json::to_vec(&ask).unwrap()).await?;
         let answer = frame::read_body(&mut stream).await?.expect("no answer");
         let answer: Value = serde_json::from_slice(&answer).unwrap();
@@ -278,6 +278,15 @@ async fn a_space_whose_port_is_taken_says_so_and_goes_on() {
     )
     .unwrap();
     let _daemon = resident(dir, &dir.join("turns.log"));
+    // Nobody could use an invitation now.
+    let refused = here(dir, "device.pair_create", json!({})).await;
+    let Err(LinkError::Refused(refused)) = refused else {
+        panic!("somebody was invited");
+    };
+    assert_eq!(refused.code, ErrorCode::Conflict);
+    assert!(refused.message.contains(&at.to_string()), "{refused:?}");
+    let other_way = json!({ "url": relay(None, None).0 });
+    here(dir, "space.set_relay", other_way).await.unwrap();
     let made = here(dir, "device.pair_create", json!({})).await.unwrap();
     let why = made["direct_error"].as_str().unwrap();
     assert!(why.contains(&at.to_string()), "{why}");

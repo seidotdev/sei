@@ -29,8 +29,8 @@ pub(in crate::sqlite) fn pair(tx: &Transaction<'_>, device: PairedDevice) -> Res
     let label = sanitize_device_label(&device.label).map_err(|_| StoreError::InvalidEvent)?;
     let count = tx.execute(
         "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,endpoint_id,
-            signing_public_key,role,scopes_json,paired_via,last_transport,last_seen_at,created_at,delegated_by)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+            signing_public_key,role,scopes_json,paired_via,last_seen_at,created_at,delegated_by)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
         params![
             device.id.to_string(),
             device.host_id.to_string(),
@@ -42,7 +42,6 @@ pub(in crate::sqlite) fn pair(tx: &Transaction<'_>, device: PairedDevice) -> Res
             serde_json::to_value(device.role)?.as_str(),
             serde_json::to_string(&device.scopes_json)?,
             serde_json::to_value(device.paired_via)?.as_str(),
-            serde_json::to_value(device.last_transport)?.as_str(),
             device.last_seen_at,
             device.created_at,
             device.delegated_by.map(|by| by.to_string())

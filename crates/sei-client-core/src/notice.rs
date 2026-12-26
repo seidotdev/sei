@@ -41,7 +41,6 @@ impl Signed {
 /// The public halves of a host's keys.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Keys {
-    pub noise: String,
     /// Whoever answers for the host must hold it. Statements from before there was one are still
     /// read.
     #[serde(default)]

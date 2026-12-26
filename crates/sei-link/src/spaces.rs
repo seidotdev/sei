@@ -7,7 +7,6 @@ use crate::{
     notice::Notice,
     offer::Offer,
     peer::{self, Class, Peer, Protocol, Relay, RelayState, Way},
-    remote,
 };
 pub use sei_client_core::known::Known;
 use sei_types::{error::ErrorCode, schema::DeviceKind};
@@ -253,13 +252,6 @@ pub async fn pair(
     label: &str,
     kind: DeviceKind,
 ) -> Result<(), LinkError> {
-    if offer.endpoint.is_empty() {
-        return Err(LinkError::Unreachable(
-            "that Space runs an earlier version of Sei, so this one cannot reach it. Upgrade it \
-             there, and make a new invitation"
-                .into(),
-        ));
-    }
     let known = Known::new(name, offer)?;
     // Kept before anything is sent: the Space may let this key in although its answer is lost.
     let before = change(home, |file| {
@@ -297,7 +289,7 @@ async fn enrol(
     label: &str,
     kind: DeviceKind,
 ) -> Result<Value, LinkError> {
-    let ask = serde_json::to_vec(&offer.greeting(label, kind).pair).map_err(io::Error::from)?;
+    let ask = serde_json::to_vec(&offer.pair(label, kind)).map_err(io::Error::from)?;
     let once = async || {
         let over = reach(home, known, Protocol::Pair).await?;
         let answer = async {
@@ -439,7 +431,7 @@ pub async fn probe(
             false => "does not answer",
         };
         Probe {
-            way: remote::way(at.ip()),
+            way: peer::way(at.ip()),
             address: at.to_string(),
             result: result.into(),
         }

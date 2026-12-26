@@ -1107,7 +1107,7 @@ pub async fn run(
     let waking = tokio::spawn(tasks::wake(shared.clone(), left));
     let tests = shared.ambient.contains_key("SEI_TEST_PROTOCOLS");
     (shared.protocols.start(&shared.path, tests).await).map_err(DaemonError::Io)?;
-    let mut reachable = tokio::spawn(network::run(shared.clone()));
+    let mut reachable = tokio::spawn(peers::run(shared.clone()));
     let requests = match proxying {
         true => Some(proxy::listen(&home).map_err(DaemonError::Io)?),
         false => None,
@@ -3131,7 +3131,7 @@ async fn handle(
             Ok(json!({ "session_id": session, "stopped": true, "outcome": outcome }))
         }
         "space.address" => network::address(shared).await,
-        "space.set_relay" => network::set_relay(shared, params).await,
+        "space.set_relay" => peers::set_relay(shared, params).await,
         "relay.login" => relay::login(shared).await,
         "relay.collect" => relay::collect(shared, params).await,
         "relay.logout" => relay::logout(shared),

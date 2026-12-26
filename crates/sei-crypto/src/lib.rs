@@ -1,18 +1,18 @@
-//! The end-to-end encrypted channel between a device and a Space, and the package a Space travels in.
+//! The keys that Spaces and devices are known by, what they sign, the notices for a phone, and the
+//! package a Space travels in.
 //! Nothing here opens a file or a connection.
-mod noise;
 #[cfg(not(target_arch = "wasm32"))]
 mod package;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod push;
-mod record;
 mod sign;
 
-pub use noise::{Identity, Initiator, KEY_LEN, PublicKey, Responder, initiate};
 #[cfg(not(target_arch = "wasm32"))]
 pub use package::{Open, Seal};
-pub use record::{Channel, MAX_FRAME, MAX_MESSAGE, Secure};
 pub use sign::{SIGNATURE_LEN, Signer, verify};
+
+pub const KEY_LEN: usize = 32;
+pub type PublicKey = [u8; KEY_LEN];
 
 /// Bytes nobody can guess, from the system.
 pub fn random<const N: usize>() -> Result<[u8; N], Error> {
@@ -21,20 +21,12 @@ pub fn random<const N: usize>() -> Result<[u8; N], Error> {
     Ok(bytes)
 }
 
-/// Whatever went wrong, the connection is over: nothing after it can be trusted.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("the encrypted connection could not be verified")]
+    #[error("it could not be verified")]
     Unverified,
-    #[error("the connection broke its own framing: {0}")]
+    #[error("{0}")]
     Framing(&'static str),
-    #[error("the message is larger than one connection may carry")]
+    #[error("it is longer than what fits")]
     TooLarge,
-}
-
-impl From<snow::Error> for Error {
-    // Which check failed is of use only to whoever tampered with it.
-    fn from(_: snow::Error) -> Self {
-        Self::Unverified
-    }
 }

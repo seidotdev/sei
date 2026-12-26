@@ -214,7 +214,9 @@ async fn connect(machine: &Arc<Machine>) -> io::Error {
                     _ => {}
                 }
             }
-            Err(LinkError::Refused(e)) => return no(e.to_string()),
+            Err(LinkError::Refused(e)) if e.code != ErrorCode::OfflineModeBlocked => {
+                return no(e.to_string());
+            }
             Err(e) if !std::mem::replace(&mut said, true) => {
                 crate::log!("sei: the Space is out of reach, trying again: {e}");
             }
@@ -834,7 +836,7 @@ fn only_exactly_what_was_released_is_installed() {
 #[cfg(test)]
 #[tokio::test]
 async fn a_file_goes_on_from_where_it_was_and_counts_only_when_it_is_right() {
-    use crate::remote::ask_over;
+    use crate::remote::answer;
     use tokio::io::AsyncReadExt;
     let dir = tempfile::tempdir().unwrap();
     private(&dir.path().join(PACKS)).unwrap();
@@ -847,14 +849,16 @@ async fn a_file_goes_on_from_where_it_was_and_counts_only_when_it_is_right() {
         space: Mutex::default(),
         state: dir.path().to_owned(),
     });
-    let (near, far) = UnixStream::pair().unwrap();
-    let (space, _asked) = streams::over(near, true);
-    let (_opener, mut asked) = streams::over(far, false);
-    tokio::spawn(async move {
-        while let Some(stream) = asked.recv().await {
-            tokio::spawn(serve(machine.clone(), stream));
-        }
-    });
+    let open = async |ask: &Ask| {
+        let (mut near, far) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(serve(machine.clone(), Box::new(far)));
+        streams::say(&mut near, &json!(ask)).await.unwrap();
+        Box::new(near) as Stream
+    };
+    let said = async |ask: &Ask| {
+        let mut stream = open(ask).await;
+        answer(&mut stream).await.map(|said| (said, stream))
+    };
     let bytes: Vec<u8> = (0..300_000_u32).map(|n| (n % 251) as u8).collect();
     let at = dir.path().join("whole");
     fs::write(&at, &bytes).unwrap();
@@ -863,17 +867,16 @@ async fn a_file_goes_on_from_where_it_was_and_counts_only_when_it_is_right() {
         pack: pack.clone(),
         size,
     };
-    let have = async || ask_over(&space, &offer).await.unwrap().0["have"].clone();
+    let have = async || said(&offer).await.unwrap().0["have"].clone();
     let put = async |from: u64, bytes: &[u8]| {
         let put = Ask::Put {
             pack: pack.clone(),
             from,
         };
-        let mut stream = space.open(&json!(put), Class::Bulk).await.unwrap();
+        let mut stream = open(&put).await;
         stream.write_all(bytes).await.unwrap();
         stream.shutdown().await.unwrap();
-        let said: Said = streams::hear(&mut stream).await.unwrap();
-        matches!(said, Said::Ok(_))
+        answer(&mut stream).await.is_ok()
     };
     assert_eq!(have().await, 0);
     // The connection ended after a third of it.
@@ -887,15 +890,13 @@ async fn a_file_goes_on_from_where_it_was_and_counts_only_when_it_is_right() {
         pack: pack.clone(),
         from: 200_000,
     };
-    let (_, mut rest) = ask_over(&space, &pull).await.unwrap();
+    let (_, mut rest) = said(&pull).await.unwrap();
     let mut got = Vec::new();
     rest.read_to_end(&mut got).await.unwrap();
     assert_eq!(got, bytes[200_000..]);
 
     // Another file under that name is not taken, and nothing of it is left to go on from.
-    ask_over(&space, &Ask::Drop { pack: pack.clone() })
-        .await
-        .unwrap();
+    said(&Ask::Drop { pack: pack.clone() }).await.unwrap();
     assert!(!put(0, b"something else").await);
     assert_eq!(have().await, 0);
     // Nor is there a way out of its own directory.
@@ -907,15 +908,11 @@ async fn a_file_goes_on_from_where_it_was_and_counts_only_when_it_is_right() {
         &format!("{id}/.git"),
     ] {
         let show = Ask::Show { rel: rel.into() };
-        let said = ask_over(&space, &show).await;
+        let said = said(&show).await;
         assert!(
             said.is_err_and(|e| e.to_string().contains("no place")),
             "{rel}"
         );
     }
-    assert!(
-        ask_over(&space, &Ask::Show { rel: id.into() })
-            .await
-            .is_ok()
-    );
+    assert!(said(&Ask::Show { rel: id.into() }).await.is_ok());
 }

@@ -6,7 +6,6 @@ pub mod host;
 pub mod identity;
 pub mod local;
 pub mod peer;
-pub mod remote;
 pub mod spaces;
 #[cfg(unix)]
 pub mod streams;

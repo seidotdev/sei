@@ -1,5 +1,5 @@
-//! A second key, for statements that outlive a connection or go to somebody who is not on it. It
-//! never encrypts, and the connection's key never signs.
+//! Keys that sign. A Space has one for its connections, and another for statements that outlive those
+//! or go to somebody who is not on one.
 use crate::{Error, KEY_LEN, PublicKey};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use zeroize::Zeroizing;

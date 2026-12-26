@@ -194,7 +194,7 @@ impl Config {
             return Err(invalid(&format!("time_zone: {zone} is not an IANA zone")));
         }
         let public = |at: Option<std::net::SocketAddr>| {
-            at.is_some_and(|at| !at.ip().is_unspecified() && !sei_link::remote::private(at.ip()))
+            at.is_some_and(|at| !at.ip().is_unspecified() && !sei_link::peer::private(at.ip()))
         };
         if public(config.listen) {
             return Err(invalid(

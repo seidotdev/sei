@@ -1,7 +1,6 @@
 //! What every client of Sei says and understands, without opening a file or a connection. So a
 //! browser runs the same code as the command line.
 pub mod follow;
-pub mod hail;
 pub mod keys;
 pub mod known;
 pub mod link;

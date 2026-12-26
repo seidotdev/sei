@@ -131,16 +131,6 @@ pub enum PairingMethod {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DeviceTransport {
-    Local,
-    Lan,
-    Tailscale,
-    Ssh,
-    E2eeRelay,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum RevocationReason {
     LostDevice,
     ManualRevoke,
@@ -567,7 +557,6 @@ pub struct PairedDevice {
     pub role: DeviceRole,
     pub scopes_json: Vec<DeviceGrant>,
     pub paired_via: PairingMethod,
-    pub last_transport: Option<DeviceTransport>,
     pub last_seen_at: Option<String>,
     pub created_at: String,
     pub revoked_at: Option<String>,

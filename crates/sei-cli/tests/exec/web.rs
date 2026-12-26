@@ -131,7 +131,7 @@ async fn a_browser_on_the_same_machine_needs_neither_the_internet_nor_a_sign_in(
 
     let (mut browser, offer) = Phone::new(&web.link, true).await;
     assert_eq!(offer.paths.relay_url.as_ref(), Some(&own));
-    assert!(offer.paths.addresses.is_empty() && offer.paths.direct.is_empty());
+    assert!(offer.paths.addresses.is_empty());
     let id = browser.pair(&offer, DeviceKind::Web).await;
     let over = browser.come().await.unwrap();
     call(&over, "session.list", json!({})).await.unwrap();

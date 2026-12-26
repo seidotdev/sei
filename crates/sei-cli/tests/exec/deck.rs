@@ -109,7 +109,6 @@ fn a_deck_works_through_a_relay_that_learns_nothing_and_never_in_the_open() {
     agui::bot(home, "reader", &project);
     runtime.block_on(async {
         let link = remote::invite(home, &[]);
-        let straight = sei_link::offer::Offer::parse(&link).unwrap().paths.direct[0].clone();
         let (_, dir) = device(&link).await;
         let way = || remote::devices(home)[0]["way"].clone();
         let mut told = String::new();
@@ -147,15 +146,12 @@ fn a_deck_works_through_a_relay_that_learns_nothing_and_never_in_the_open() {
             let found = at_relay.windows(word.len()).any(|w| w == word.as_bytes());
             assert!(!found, "the relay read {word}");
         }
-        // On the network without the verified connection there is nothing but the versions.
-        let mut open = tokio::net::TcpStream::connect(straight.replace("ws://", ""))
-            .await
-            .unwrap();
-        let plain = "POST /ag-ui HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}";
-        open.write_all(plain.as_bytes()).await.unwrap();
-        let mut said = String::new();
-        open.read_to_string(&mut said).await.unwrap();
-        assert!(said.starts_with("HTTP/1.1 401"), "{said}");
+        // Without the verified connection, nothing answers on the network.
+        let open = tokio::net::TcpStream::connect(far.local_addr().unwrap()).await;
+        assert_eq!(
+            open.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
         // Back on one network with it, the client goes there directly.
         drop(far);
         let client = Client::new(dir.path(), Some("work"));

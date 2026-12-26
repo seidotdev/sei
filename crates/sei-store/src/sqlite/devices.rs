@@ -4,14 +4,14 @@ use rusqlite::{Connection, OptionalExtension, Row};
 use sei_types::{
     error::ErrorCode,
     id::{AgentId, DeviceId, SpaceId},
-    schema::{DeviceGrant, DeviceKind, DeviceTransport, PairedDevice, RevocationReason},
+    schema::{DeviceGrant, DeviceKind, PairedDevice, RevocationReason},
     store::{DeviceStore, StoreResult},
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 const COLUMNS: &str = "id,host_id,member_id,label,device_kind,endpoint_id,signing_public_key,
-    role,scopes_json,paired_via,last_transport,last_seen_at,created_at,revoked_at,revoked_reason,
+    role,scopes_json,paired_via,last_seen_at,created_at,revoked_at,revoked_reason,
     delegated_by";
 
 fn parse<T: DeserializeOwned>(text: Option<String>) -> Result<T> {
@@ -35,12 +35,11 @@ fn device(r: &Row<'_>) -> Result<PairedDevice> {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default(),
         paired_via: parse(r.get(9)?)?,
-        last_transport: parse(r.get(10)?)?,
-        last_seen_at: r.get(11)?,
-        created_at: r.get(12)?,
-        revoked_at: r.get(13)?,
-        revoked_reason: parse(r.get(14)?)?,
-        delegated_by: parse(r.get(15)?)?,
+        last_seen_at: r.get(10)?,
+        created_at: r.get(11)?,
+        revoked_at: r.get(12)?,
+        revoked_reason: parse(r.get(13)?)?,
+        delegated_by: parse(r.get(14)?)?,
     })
 }
 
@@ -157,16 +156,12 @@ impl DeviceStore for StorePool {
         revoked
     }
 
-    async fn saw_device(
-        &self,
-        id: DeviceId,
-        transport: Option<DeviceTransport>,
-    ) -> StoreResult<()> {
+    async fn saw_device(&self, id: DeviceId) -> StoreResult<()> {
         self.queued(move |tx| {
             tx.execute(
-                "UPDATE paired_devices SET last_transport=?,
-                   last_seen_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
-                (serde_json::to_value(transport)?.as_str(), id.to_string()),
+                "UPDATE paired_devices SET last_seen_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE id=?",
+                [id.to_string()],
             )?;
             Ok(())
         })

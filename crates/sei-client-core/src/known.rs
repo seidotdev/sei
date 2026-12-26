@@ -1,11 +1,11 @@
 //! What a device keeps of a Space it is paired with.
 use crate::{
-    keys::{broken, key, route},
+    keys::{broken, key},
     notice::{Handoff, Kind, Notice, Signed},
-    offer::{Offer, Paths, Relay},
+    offer::{Offer, Paths},
 };
 use data_encoding::BASE64;
-use sei_crypto::Identity;
+use sei_crypto::Signer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
@@ -13,11 +13,9 @@ use std::io;
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Known {
     pub name: String,
-    /// What the Space must prove to be. Only a statement signed by its host changes it.
-    pub key: String,
     device_key: String,
-    /// The same as `key` for the present kind of connection. Empty if this device was paired
-    /// before there was one.
+    /// What the Space must prove to be. Only a statement signed by its host changes it. Empty if this
+    /// device was paired by a version whose keys are of no use any more.
     #[serde(default)]
     pub endpoint: String,
     /// Has the Space's relay let this device in, for good. Only the Space's host makes them.
@@ -47,26 +45,23 @@ struct Itself {
 impl Known {
     /// A Space that `offer` invites to, with a new key of this device's for it alone.
     pub fn new(name: &str, offer: &Offer) -> io::Result<Self> {
+        if offer.endpoint.is_empty() {
+            return Err(broken(
+                "that Space runs an earlier version of Sei, so this one cannot reach it. Upgrade it \
+                 there, and make a new invitation",
+            ));
+        }
         let known = Self {
             name: name.to_owned(),
-            key: offer.key.clone(),
-            device_key: BASE64.encode(&*Identity::generate().map_err(broken)?.private()),
+            device_key: BASE64.encode(&*Signer::generate().map_err(broken)?.private()),
             endpoint: offer.endpoint.clone(),
             grant: None,
             provisional: offer.grant.clone(),
             paths: offer.paths.clone(),
             is: None,
         };
-        known.keys()?;
+        known.endpoint_keys()?;
         Ok(known)
-    }
-
-    /// This device's own key for the Space, and the key that the Space must prove to have.
-    pub fn keys(&self) -> io::Result<(Identity, sei_crypto::PublicKey)> {
-        Ok((
-            Identity::from_private(&key(&self.device_key)?),
-            key(&self.key)?,
-        ))
     }
 
     /// This device's own private key for the Space, and the key that whoever answers must hold.
@@ -95,21 +90,13 @@ impl Known {
             // One from before there were such keys leads to a host that is not known here.
             .filter(|to| key(&to.keys.endpoint).is_ok())
             .ok_or_else(|| broken("that does not say where the Space went"))?;
-        let relay = self.paths.relay.as_ref().map(|relay| Relay {
-            url: relay.url.clone(),
-            route: key(&to.keys.signing)
-                .map(|key| route(&key))
-                .unwrap_or_default(),
-        });
         Ok(Self {
-            key: to.keys.noise,
             endpoint: to.keys.endpoint,
             // Those of the old host open nothing for the new one, which has to say the rest. Until
             // then no relay leads there.
             grant: None,
             provisional: None,
             paths: Paths {
-                relay,
                 addresses: to.addresses,
                 ..Paths::default()
             },
@@ -181,20 +168,17 @@ impl Known {
 mod tests {
     use super::*;
     use crate::notice::{Keys, Request};
-    use sei_crypto::Signer;
 
     #[test]
     fn only_a_move_of_that_space_by_its_host_leads_elsewhere() {
-        let host = || (Identity::generate().unwrap(), Signer::generate().unwrap());
-        let keys = |(noise, signing): &(Identity, Signer)| Keys {
-            noise: BASE64.encode(&noise.public()),
-            endpoint: BASE64.encode(&noise.public()),
+        let host = || (Signer::generate().unwrap(), Signer::generate().unwrap());
+        let keys = |(transport, signing): &(Signer, Signer)| Keys {
+            endpoint: BASE64.encode(&transport.public()),
             signing: BASE64.encode(&signing.public()),
         };
         let (now, next, other) = (host(), host(), host());
         let known = Known {
             name: "work".into(),
-            key: keys(&now).noise,
             device_key: String::new(),
             endpoint: keys(&now).endpoint,
             grant: Some("of the old host".into()),
@@ -202,7 +186,6 @@ mod tests {
             paths: Paths {
                 addresses: vec!["127.0.0.1:1".parse().unwrap()],
                 relay_url: Some("https://relay.example".into()),
-                ..Paths::default()
             },
             is: Some(Itself {
                 space_id: "spc_one".into(),

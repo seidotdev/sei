@@ -47,7 +47,6 @@ iroh-base = { version = "~1.7.0", default-features = false, features = ["key"] }
 iroh-relay = { version = "~1.7.0", default-features = false, features = ["server"] }
 sei-client = { path = "../sei-client" }
 sei-push = { path = "../sei-push" }
-sei-relay = { path = "../sei-relay" }
 sei-relay-grant = { git = "https://github.com/seidotdev/sei-relay", rev = "cabd4fc" }
 sei-store = { path = "../sei-store" }
 nix = { version = "0.31", features = ["fs", "process", "signal"] }

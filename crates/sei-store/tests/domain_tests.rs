@@ -426,7 +426,6 @@ fn device_pairing_conflicts_and_revocation_isolates_the_lost_device() {
         role: DeviceRole::Owner,
         scopes_json: vec![],
         paired_via: PairingMethod::LocalApproval,
-        last_transport: None,
         last_seen_at: None,
         created_at: "2026-12-21T00:00:00Z".into(),
         revoked_at: None,

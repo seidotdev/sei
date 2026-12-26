@@ -792,11 +792,7 @@ pub async fn recover(home: &Path, code: &str) -> Result<(), SeiError> {
 /// Whose request a text is, to compare by eye.
 pub fn fingerprint(request: &str) -> Result<String, SeiError> {
     let request: Request = decode(REQUEST_PREFIX, request).map_err(invalid)?;
-    let Keys {
-        noise,
-        endpoint,
-        signing,
-    } = request.keys;
-    let hash = Sha256::digest(format!("{noise} {endpoint} {signing}"));
+    let Keys { endpoint, signing } = request.keys;
+    let hash = Sha256::digest(format!("{endpoint} {signing}"));
     Ok(HEXLOWER.encode(&hash[..8]))
 }

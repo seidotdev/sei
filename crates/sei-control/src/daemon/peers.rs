@@ -8,7 +8,7 @@ use sei_link::{
     host::{self, Answer, Host, Limits},
     identity::{read_private, write_private},
     offer::Paths,
-    peer::{Class, Connection, Peer, Protocol, Relay, RelayState, Stream},
+    peer::{Class, Connection, Peer, Protocol, Relay, RelayState, Stream, private},
     streams::Opener,
 };
 use sei_relay_grant::SigningKey;
@@ -111,7 +111,7 @@ pub(super) fn own_addresses() -> impl Iterator<Item = IpAddr> {
     });
     // Without its zone, a link-local address leads nowhere.
     found.filter(|ip| {
-        sei_link::remote::private(*ip)
+        private(*ip)
             && !ip.is_loopback()
             && !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
     })
@@ -142,8 +142,8 @@ impl Network {
 
     /// Wait at the relay at `url` from now on, whatever `config.toml` says.
     pub(super) fn choose(&self, shared: &Shared, url: &str) -> io::Result<()> {
-        let switched = json!({ "url": url, "previous": [], "at": null });
-        write_private(&shared.path.join(network::RELAY_ON), &switched, true)
+        let chosen = json!({ "url": url });
+        write_private(&shared.path.join(network::RELAY_ON), &chosen, true)
     }
 
     /// What `sei relay login` got.
@@ -165,11 +165,14 @@ impl Network {
         settled.ok()?.ok()?.clone()
     }
 
-    /// Add to `paths` what this kind of connection needs.
-    pub(super) async fn lead(&self, shared: &Shared, paths: &mut Paths) {
-        paths.relay_url = self.meeting(shared).map(|at| at.theirs);
-        if let Some(now) = self.reached().await.filter(|now| now.trouble.is_none()) {
-            paths.addresses = now.peer.addresses().await;
+    /// Where devices can find this Space now.
+    pub(super) async fn paths(&self, shared: &Shared) -> Paths {
+        Paths {
+            relay_url: self.meeting(shared).map(|at| at.theirs),
+            addresses: match self.reached().await {
+                Some(now) if now.trouble.is_none() => now.peer.addresses().await,
+                _ => Vec::new(),
+            },
         }
     }
 
@@ -367,7 +370,8 @@ impl Up {
 }
 
 /// Keep the Space reachable for as long as that is wanted.
-pub(super) async fn run(shared: &Arc<Shared>) {
+pub(super) async fn run(shared: Arc<Shared>) {
+    let shared = &shared;
     let network = &shared.network;
     let mut changed = network.changed.subscribe();
     let mut closing = shared.closing.subscribe();
@@ -490,7 +494,7 @@ impl Host for Door {
             ));
         }
         if who.protocol() != Protocol::Pair && shared.network.arrived(device.id, who, &self.1) {
-            if shared.store.saw_device(device.id, None).await.is_err() {
+            if shared.store.saw_device(device.id).await.is_err() {
                 return Answer::Later;
             }
             if worker {
@@ -521,7 +525,7 @@ impl Host for Door {
             (_, Err(e)) => Err(e),
             // It did not get the answer the first time.
             (Some(_), Ok(Some(device))) => Ok(device.id),
-            (Some(pair), Ok(None)) => network::enrol(shared, &who.peer(), pair, None).await,
+            (Some(pair), Ok(None)) => network::enrol(shared, &who.peer(), pair).await,
             (None, _) => Err(invalid("this is no request to pair a device")),
         };
         let answer = match paired {
@@ -563,11 +567,21 @@ impl Host for Door {
 
 /// Have devices reach this Space through the relay at `url` from now on. Those that are connected
 /// hear of it at once. The others find it directly, or by the address that `space.address` gives.
-pub(super) async fn set_relay(shared: &View, url: &str) -> Result<Value, SeiError> {
+pub(super) async fn set_relay(shared: &View, params: &Value) -> Result<Value, SeiError> {
     let network = &shared.network;
+    let url = params["url"].as_str().unwrap_or_default();
+    if !["https://", "http://"].iter().any(|s| url.starts_with(s)) {
+        return Err(invalid("a relay's address starts with https:// or http://"));
+    }
+    if shared.providers.offline() {
+        return Err(error(
+            ErrorCode::OfflineModeBlocked,
+            "this Space is offline, so it uses no relay",
+        ));
+    }
     let certificate = network.certificate(shared);
     let relay = choose(&network.official, Some(url), None, certificate);
-    let relay = relay.ok_or_else(|| invalid("a relay's address starts with https://"))?;
+    let relay = relay.expect("one was given");
     let now = network.meeting(shared);
     // A second connection with the Space's key would take the place of the first one.
     if now.is_none_or(|now| now.ours != relay.ours) {
@@ -594,7 +608,7 @@ pub(super) async fn set_relay(shared: &View, url: &str) -> Result<Value, SeiErro
     }
     network.choose(shared, &relay.theirs).map_err(internal)?;
     network.changed.send_replace(());
-    Ok(json!({ "relay": relay.theirs, "previous": [] }))
+    Ok(json!({ "relay": relay.theirs }))
 }
 
 #[cfg(test)]

@@ -546,12 +546,6 @@ pub(crate) fn capabilities(spoken: &[Value], may: impl Fn(&str) -> bool) -> Valu
     })
 }
 
-/// All that somebody is told who has not shown yet that they may be here.
-pub(crate) fn bootstrap(spoken: &[Value]) -> Value {
-    json!({ "custom": { "sei": { "interactions": spoken,
-        "versions": [EXTENSION], "pairing": "sei device pair" } } })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

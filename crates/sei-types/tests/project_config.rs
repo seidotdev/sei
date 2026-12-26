@@ -7,7 +7,8 @@ fn project_config_parses_declarations_but_cannot_approve_them() {
         "worktree":{"sharedPaths":[".vscode"],"copyInclude":[".worktreeinclude"]},
         "hooks":{"setup":[{"cmd":"cargo fetch","async":false}]},
         "services":[{"name":"docs","cmd":"serve","stopOnSettle":true}],
-        "automations":[]
+        "automations":[],
+        "relay":{"enabled":true,"endpoint":"relay.example:443","use_tls":true,"public_use_tls":true}
     }"#,
     )
     .unwrap();

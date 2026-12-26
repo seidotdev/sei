@@ -43,7 +43,7 @@ What a client can ask of a Space, by name. The [libraries](quickstart.md) take t
 | `device.list` | `devices`, each with `id`, `label`, `scopes_json` (its rights, each a `permission` and a `target`), `last_seen_at`, `revoked_at` |
 | `relay.status` | `relay`, its address, or nothing; `official`; `signed_in`; `state`: `off`, `unused` while no device is paired, `connecting`, `connected`, `refused` with `why`, or `failed`; `endpoint_id`, by which a relay's list of allowed Spaces knows this one |
 | `relay.login` | `address`, `code` and `fingerprint` to show to the Owner, and `login`, `until`, `interval` for `relay.collect`. Never put the code into the address |
-| `space.address` | `link`, `paths` with `addresses`, `relay_url`, and `direct` and `relay` for earlier versions |
+| `space.address` | `link`, `paths` with `addresses` and `relay_url` |
 
 An operation that was refused ends with [an error](quickstart.md#operations-of-sei).
 
@@ -336,8 +336,8 @@ This works only on the machine of the Space itself. The last two need `"interact
 
 | Operation | Kind | Right | Arguments | What it does |
 |---|---|---|---|---|
-| `device.list` | query | `access.manage` * |  | The paired devices, also those that were shut out, and what each may do. `way` is how a device is connected now: `lan`, `tailscale`, `direct`, `relay`, or nothing. `needs_pairing` is true for one that was paired before an upgrade changed its kind of key; it keeps all that it had, and connects again once an invitation has replaced it. `last_transport` is the way of an earlier kind of connection |
-| `device.pair_create` | command | `access.delegate` | `allow?`, `scope?`, `label?`, `relay?`, `worker?`, `replace?` | An invitation as a `link`, which works once for 5 minutes. `allow` lists [rights](../cli/commands.md#rights-of-a-device), or is `["all"]`; `scope` lists projects and Sessions. `worker` invites a machine that runs Sessions. `replace` is the ID of a device with `needs_pairing`: a device of the same kind that uses the invitation goes on as that one, with its name and rights. Only the Space's own machine can do that |
+| `device.list` | query | `access.manage` * |  | The paired devices, also those that were shut out, and what each may do. `way` is how a device is connected now: `lan`, `tailscale`, `direct`, `relay`, or nothing. `needs_pairing` is true for one that was paired before an upgrade changed its kind of key; it keeps all that it had, and connects again once an invitation has replaced it. |
+| `device.pair_create` | command | `access.delegate` | `allow?`, `scope?`, `label?`, `worker?`, `replace?` | An invitation as a `link`, which works once for 5 minutes. `allow` lists [rights](../cli/commands.md#rights-of-a-device), or is `["all"]`; `scope` lists projects and Sessions. `worker` invites a machine that runs Sessions. `replace` is the ID of a device with `needs_pairing`: a device of the same kind that uses the invitation goes on as that one, with its name and rights. Only the Space's own machine can do that |
 | `device.set_access` | command | `access.manage` * | `device_id`, `allow`, `scope?` | Give it other rights |
 | `device.revoke` | command | `access.manage` * | `device_id`, `reason?` | Shut it out. `reason` can be `lost_device` |
 | `push.status` | query | `workspace.read` |  | Which devices get [notices while they sleep](../push.md), and in `off` why none are sent. A device only sees itself |

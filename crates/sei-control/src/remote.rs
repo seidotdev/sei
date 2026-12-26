@@ -278,7 +278,7 @@ pub(crate) async fn ask_over(opener: &Opener, ask: &Ask) -> io::Result<(Value, S
     Ok((answer(&mut stream).await?, stream))
 }
 
-async fn answer(stream: &mut Stream) -> io::Result<Value> {
+pub(crate) async fn answer(stream: &mut Stream) -> io::Result<Value> {
     match streams::hear(stream).await? {
         Said::Ok(value) => Ok(value),
         Said::Error(why) => Err(io::Error::other(why)),

@@ -2,9 +2,12 @@
 //! SSH key, never in the database, never in a keychain that would hold up an unattended start.
 use crate::notice::Keys;
 use data_encoding::BASE64;
-pub use sei_client_core::keys::{broken, key, route};
-use sei_crypto::{Identity, Signer};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+pub use sei_client_core::keys::{broken, key};
+use sei_crypto::Signer;
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
 use std::{
     fs, io,
     io::{Read, Write},
@@ -16,7 +19,6 @@ pub const FILE: &str = "host-identity.json";
 pub const BEFORE: &str = "host-identity.json.before-upgrade";
 
 pub struct Host {
-    pub noise: Identity,
     /// The Space is known by its public half. It also signs who may use a relay to reach it.
     pub transport: Signer,
     pub signing: Signer,
@@ -25,7 +27,9 @@ pub struct Host {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
-    noise_x25519: String,
+    /// What the Space was known by in an earlier version. It opens nothing any more.
+    #[serde(rename = "noise_x25519", default, skip_serializing)]
+    _earlier: IgnoredAny,
     signing_ed25519: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transport_ed25519: Option<String>,
@@ -38,7 +42,7 @@ impl Host {
         let transport = || -> io::Result<_> { Ok(Signer::generate().map_err(broken)?.private()) };
         if fs::symlink_metadata(&path).is_err() {
             let stored = Stored {
-                noise_x25519: BASE64.encode(&*Identity::generate().map_err(broken)?.private()),
+                _earlier: IgnoredAny,
                 signing_ed25519: BASE64.encode(&*Signer::generate().map_err(broken)?.private()),
                 transport_ed25519: Some(BASE64.encode(&*transport()?)),
             };
@@ -62,20 +66,13 @@ impl Host {
             }
         };
         Ok(Self {
-            noise: Identity::from_private(&key(&stored.noise_x25519)?),
             transport: Signer::from_private(&transport),
             signing: Signer::from_private(&key(&stored.signing_ed25519)?),
         })
     }
 
-    /// Where a relay finds this Space. It says nothing about the Space's other key.
-    pub fn route(&self) -> String {
-        route(&self.signing.public())
-    }
-
     pub fn keys(&self) -> Keys {
         Keys {
-            noise: BASE64.encode(&self.noise.public()),
             endpoint: BASE64.encode(&self.transport.public()),
             signing: BASE64.encode(&self.signing.public()),
         }
@@ -155,9 +152,9 @@ pub fn write_private(path: &Path, value: &impl Serialize, replace: bool) -> io::
 #[test]
 fn the_keys_of_an_earlier_version_stay_and_a_way_back_is_kept() {
     let dir = tempfile::tempdir().unwrap();
-    let (noise, signer) = (Identity::generate().unwrap(), Signer::generate().unwrap());
+    let signer = Signer::generate().unwrap();
     let old = serde_json::json!({
-        "noise_x25519": BASE64.encode(&*noise.private()),
+        "noise_x25519": BASE64.encode(&[7; 32]),
         "signing_ed25519": BASE64.encode(&*signer.private()),
     });
     write_private(&dir.path().join(FILE), &old, false).unwrap();
@@ -169,7 +166,6 @@ fn the_keys_of_an_earlier_version_stay_and_a_way_back_is_kept() {
     assert!(!dir.path().join(BEFORE).exists());
     let keys = Host::open(dir.path()).unwrap().keys();
     assert_eq!(keys.signing, BASE64.encode(&signer.public()));
-    assert_eq!(keys.noise, BASE64.encode(&noise.public()));
     assert_eq!(Host::open(dir.path()).unwrap().keys(), keys);
     let kept: serde_json::Value = read_private(&dir.path().join(BEFORE)).unwrap();
     assert_eq!(kept, old);

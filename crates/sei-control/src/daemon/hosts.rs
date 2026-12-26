@@ -16,20 +16,6 @@ const TIDY: Duration = Duration::from_secs(600);
 /// How often it is asked for the room it has.
 const ROOM: Duration = Duration::from_secs(60);
 
-/// The same as [`serve`], for a machine that came the earlier way.
-pub(super) async fn serve_framed(shared: Arc<Shared>, framed: UnixStream, device: DeviceId) {
-    let (opener, mut asked) = streams::over(framed, true);
-    let space = shared.path.clone();
-    let requests = tokio::spawn(async move {
-        while let Some(stream) = asked.recv().await {
-            let space = space.clone();
-            tokio::spawn(async move { forward(&space, stream).await });
-        }
-    });
-    serve(shared, opener, device).await;
-    requests.abort();
-}
-
 /// Work with the machine that connected as `device` until it leaves.
 pub(super) async fn serve(shared: Arc<Shared>, opener: streams::Opener, device: DeviceId) {
     match meet(&shared, &opener, device).await {
