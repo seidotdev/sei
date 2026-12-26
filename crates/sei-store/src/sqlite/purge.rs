@@ -1489,7 +1489,7 @@ mod tests {
                        VALUES('{A}','bot',1,'a','{{}}','now','now'),('{B}','bot',2,'b','{{}}','now','now'),('{C}','bot',3,'c','{{}}','now','now');
                      INSERT INTO timeline_events(id,segment_id,stream_seq,batch_end_stream_seq,agent_id,channel,acts_for_role,actor_kind,kind,payload_json,content_sha256,occurred_at)
                        VALUES('evt_01ARZ3NDEKTSV4RRFFQ69G5FAV',1,1,1,'{A}','cli','owner','user','message.user','{{\"text\":\"secret\"}}','x','now');
-                     INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+                     INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,endpoint_id,role,scopes_json,paired_via,created_at)
                        VALUES('{DEVICE}','hst_01ARZ3NDEKTSV4RRFFQ69G5FAV','owner','phone','ios','key','owner',
                        '[{{\"permission\":\"history.purge\",\"target\":{{\"agent\":\"{A}\"}}}}]','local_approval','now');"
                 ))?;

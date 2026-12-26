@@ -177,13 +177,9 @@ pub(super) async fn register(view: &View, params: &Value) -> Result<Value, SeiEr
         .and_then(|key| key.try_into().ok())
         .ok_or_else(|| invalid("push_key is a public X25519 key in base64"))?;
     let devices = view.store.devices().await?;
-    if (devices.iter()).any(|one| {
-        BASE64
-            .decode(one.noise_public_key.as_bytes())
-            .ok()
-            .as_deref()
-            == Some(&key[..])
-    }) {
+    if (devices.iter())
+        .any(|one| BASE64.decode(one.endpoint_id.as_bytes()).ok().as_deref() == Some(&key[..]))
+    {
         return Err(invalid(
             "push_key is the key of a connection; make another one for notices alone",
         ));

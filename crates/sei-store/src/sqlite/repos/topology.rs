@@ -7,11 +7,11 @@ use rusqlite::{Transaction, params};
 use sei_types::{
     id::DeviceId,
     sanitize::sanitize_device_label,
-    schema::{DeviceGrant, PairedDevice, RevocationReason},
+    schema::{DeviceGrant, DeviceKind, PairedDevice, RevocationReason},
 };
 
 pub(in crate::sqlite) fn pair(tx: &Transaction<'_>, device: PairedDevice) -> Result<()> {
-    if device.noise_public_key.trim().is_empty()
+    if device.endpoint_id.trim().is_empty()
         || device.member_id.trim().is_empty()
         || device.revoked_at.is_some()
         || device.revoked_reason.is_some()
@@ -28,7 +28,7 @@ pub(in crate::sqlite) fn pair(tx: &Transaction<'_>, device: PairedDevice) -> Res
     }
     let label = sanitize_device_label(&device.label).map_err(|_| StoreError::InvalidEvent)?;
     let count = tx.execute(
-        "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,
+        "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,endpoint_id,
             signing_public_key,role,scopes_json,paired_via,last_transport,last_seen_at,created_at,delegated_by)
          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
         params![
@@ -37,7 +37,7 @@ pub(in crate::sqlite) fn pair(tx: &Transaction<'_>, device: PairedDevice) -> Res
             device.member_id,
             label,
             serde_json::to_value(device.device_kind)?.as_str(),
-            device.noise_public_key,
+            device.endpoint_id,
             device.signing_public_key,
             serde_json::to_value(device.role)?.as_str(),
             serde_json::to_string(&device.scopes_json)?,
@@ -51,6 +51,32 @@ pub(in crate::sqlite) fn pair(tx: &Transaction<'_>, device: PairedDevice) -> Res
     if count != 1 {
         return Err(StoreError::Conflict);
     }
+    Ok(())
+}
+
+/// Only the key changes. All that refers to the device keeps doing so, and nothing is taken back.
+pub(in crate::sqlite) fn replace(
+    tx: &Transaction<'_>,
+    id: DeviceId,
+    kind: DeviceKind,
+    endpoint_id: &str,
+) -> Result<()> {
+    let id = id.to_string();
+    // What the upgrade put before the old key marks the devices that can be replaced.
+    let old = "x25519:*";
+    let replaced = tx.execute(
+        "UPDATE OR IGNORE paired_devices SET endpoint_id=?2
+         WHERE id=?1 AND device_kind=?3 AND revoked_at IS NULL AND endpoint_id GLOB ?4
+           AND trim(?2)<>'' AND ?2 NOT GLOB ?4",
+        (&id, endpoint_id, serde_json::to_value(kind)?.as_str(), old),
+    )?;
+    if replaced != 1 {
+        return Err(StoreError::Conflict);
+    }
+    tx.execute(
+        "UPDATE hosts SET endpoint_id=?2 WHERE device_id=?1",
+        (&id, endpoint_id),
+    )?;
     Ok(())
 }
 

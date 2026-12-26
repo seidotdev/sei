@@ -576,7 +576,7 @@ async fn enrol(
         member_id: owner(shared).await?,
         label: offer.label.clone().unwrap_or(pair.label),
         device_kind: pair.kind,
-        noise_public_key: BASE64.encode(key),
+        endpoint_id: BASE64.encode(key),
         signing_public_key: None,
         role: DeviceRole::Owner,
         scopes_json: offer.grants.clone(),

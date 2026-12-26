@@ -1492,7 +1492,7 @@ pub trait DeviceStore {
     /// Also finds a revoked one: a key that was revoked is never let in again.
     async fn device_by_key(
         &self,
-        noise_public_key: &str,
+        endpoint_id: &str,
     ) -> StoreResult<Option<crate::schema::PairedDevice>>;
     async fn space_id(&self) -> StoreResult<crate::id::SpaceId>;
     /// Refuses grants on something that does not exist, or that `by` cannot give.
@@ -1516,6 +1516,14 @@ pub trait DeviceStore {
         by: Option<crate::id::DeviceId>,
     ) -> StoreResult<()>;
     async fn pair_device(&self, device: crate::schema::PairedDevice) -> StoreResult<()>;
+    /// Let a device that was paired before keys changed go on under its new one, with all that it
+    /// had and set up. Conflicts for any other device, and for one of another kind.
+    async fn replace_device(
+        &self,
+        id: crate::id::DeviceId,
+        kind: crate::schema::DeviceKind,
+        endpoint_id: &str,
+    ) -> StoreResult<()>;
     /// Revoke one device, with all that have their access from it, and pause what they sent that
     /// still waits. Conflicts when it has no
     /// access any more.

@@ -203,7 +203,7 @@ fn a_phone_that_agreed_gets_notices_that_only_it_can_read() {
         let db = rusqlite::Connection::open(home.join("space/sei.db")).unwrap();
         let wire: String = db
             .query_row(
-                "SELECT noise_public_key FROM paired_devices WHERE id=?",
+                "SELECT endpoint_id FROM paired_devices WHERE id=?",
                 [&phone.id],
                 |r| r.get(0),
             )

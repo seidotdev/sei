@@ -4,13 +4,13 @@ use rusqlite::{Connection, OptionalExtension, Row};
 use sei_types::{
     error::ErrorCode,
     id::{AgentId, DeviceId, SpaceId},
-    schema::{DeviceGrant, DeviceTransport, PairedDevice, RevocationReason},
+    schema::{DeviceGrant, DeviceKind, DeviceTransport, PairedDevice, RevocationReason},
     store::{DeviceStore, StoreResult},
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-const COLUMNS: &str = "id,host_id,member_id,label,device_kind,noise_public_key,signing_public_key,
+const COLUMNS: &str = "id,host_id,member_id,label,device_kind,endpoint_id,signing_public_key,
     role,scopes_json,paired_via,last_transport,last_seen_at,created_at,revoked_at,revoked_reason,
     delegated_by";
 
@@ -28,7 +28,7 @@ fn device(r: &Row<'_>) -> Result<PairedDevice> {
         member_id: r.get(2)?,
         label: r.get(3)?,
         device_kind: parse(r.get(4)?)?,
-        noise_public_key: r.get(5)?,
+        endpoint_id: r.get(5)?,
         signing_public_key: r.get(6)?,
         role: parse(r.get(7)?)?,
         scopes_json: scopes
@@ -73,11 +73,11 @@ impl DeviceStore for StorePool {
         self.reading(devices).await
     }
 
-    async fn device_by_key(&self, noise_public_key: &str) -> StoreResult<Option<PairedDevice>> {
-        let key = noise_public_key.to_owned();
+    async fn device_by_key(&self, endpoint_id: &str) -> StoreResult<Option<PairedDevice>> {
+        let key = endpoint_id.to_owned();
         self.reading(move |db| {
             let mut query = db.prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM paired_devices WHERE noise_public_key=?"
+                "SELECT {COLUMNS} FROM paired_devices WHERE endpoint_id=?"
             ))?;
             let mut rows = query.query([key])?;
             rows.next()?.map(device).transpose()
@@ -132,6 +132,17 @@ impl DeviceStore for StorePool {
 
     async fn pair_device(&self, device: PairedDevice) -> StoreResult<()> {
         self.queued(move |tx| topology::pair(tx, device)).await
+    }
+
+    async fn replace_device(
+        &self,
+        id: DeviceId,
+        kind: DeviceKind,
+        endpoint_id: &str,
+    ) -> StoreResult<()> {
+        let key = endpoint_id.to_owned();
+        self.queued(move |tx| topology::replace(tx, id, kind, &key))
+            .await
     }
 
     async fn revoke_device(&self, id: DeviceId, reason: RevocationReason) -> StoreResult<()> {

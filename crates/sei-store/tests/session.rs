@@ -35,7 +35,7 @@ fn erase_target(
     const DEVICE: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
     db(dir)
         .execute(
-            "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+            "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,endpoint_id,role,scopes_json,paired_via,created_at)
              SELECT ?,id,'owner','d','cli','key','owner','[]','local_approval','now' FROM hosts WHERE true
              ON CONFLICT(id) DO UPDATE SET scopes_json='[]'",
             [DEVICE],
@@ -1000,7 +1000,7 @@ mod queue {
         let both = json!([write, { "permission": "workspace.read", "target": space }]);
         let device: PairedDevice = serde_json::from_value(json!({
             "id": "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV", "host_id": block_on(pool.init_space()).unwrap().host_id,
-            "member_id": "owner", "label": "d", "device_kind": "cli", "noise_public_key": "k",
+            "member_id": "owner", "label": "d", "device_kind": "cli", "endpoint_id": "k",
             "role": "owner", "scopes_json": both, "paired_via": "cli_token", "created_at": "now",
         }))
         .unwrap();
@@ -1048,7 +1048,7 @@ mod queue {
         let grants = |target| json!([{ "permission": "workspace.write", "target": target }]);
         let narrow = grants(json!({ "agent": first.session_id }));
         let whole = grants(json!({ "space": block_on(pool.space_id()).unwrap() }));
-        edit(&format!("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+        edit(&format!("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,endpoint_id,role,scopes_json,paired_via,created_at)
             SELECT '{DEVICE}',id,'owner','d','cli','key','owner','{narrow}','local_approval','now' FROM hosts"));
         // What runs in a Session is not confined to it, so access to it alone starts nothing.
         let err = block_on(pool.enqueue(&input(&first, "x", "x", device))).unwrap_err();
@@ -1096,7 +1096,7 @@ mod queue {
                 .collect();
             let device: PairedDevice = serde_json::from_value(json!({
                 "id": id, "host_id": block_on(pool.init_space()).unwrap().host_id, "member_id": "owner",
-                "label": "d", "device_kind": "cli", "noise_public_key": id, "role": "owner",
+                "label": "d", "device_kind": "cli", "endpoint_id": id, "role": "owner",
                 "scopes_json": grants, "paired_via": "cli_token", "created_at": "now",
             }))
             .unwrap();
@@ -1209,7 +1209,7 @@ mod queue {
             "target": { "space": block_on(pool.space_id()).unwrap() } }]);
         let device: PairedDevice = serde_json::from_value(json!({
             "id": "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV", "host_id": block_on(pool.init_space()).unwrap().host_id,
-            "member_id": "owner", "label": "d", "device_kind": "cli", "noise_public_key": "k",
+            "member_id": "owner", "label": "d", "device_kind": "cli", "endpoint_id": "k",
             "role": "owner", "scopes_json": whole, "paired_via": "cli_token", "created_at": "now",
         }))
         .unwrap();
@@ -1232,7 +1232,7 @@ mod queue {
         let waits = send(&pool, &first, "k", "waits");
         let device: PairedDevice = serde_json::from_value(json!({
             "id": "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV", "host_id": block_on(pool.init_space()).unwrap().host_id,
-            "member_id": "owner", "label": "d", "device_kind": "cli", "noise_public_key": "k",
+            "member_id": "owner", "label": "d", "device_kind": "cli", "endpoint_id": "k",
             "role": "owner", "scopes_json": [], "paired_via": "cli_token", "created_at": "now",
         }))
         .unwrap();
@@ -3709,7 +3709,7 @@ mod handover {
             // Nobody knows this device.
             tries(ErrorCode::ScopeForbidden);
             db.execute(
-                "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+                "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,endpoint_id,role,scopes_json,paired_via,created_at)
                  SELECT ?,id,'owner','d','cli','key','member',?,'local_approval','now' FROM hosts",
                 (DEVICE, json!(all).to_string()),
             )
