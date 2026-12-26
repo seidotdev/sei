@@ -13,7 +13,7 @@ The [SDK Quickstart](https://github.com/seidotdev/sei/blob/main/docs/sdk/quickst
 
 ## Upgrade from 0.1
 
-The functions are the same. These things are not:
+The functions of 0.1 are all there, with the same parameters. These things are different:
 
 - **Pair each browser once more.** The text that 0.1 made you keep does not work any more: the first request fails with `INVALID_PARAMS` and says so. With an invitation from `sei device pair --replace <device>`, the device keeps its name, rights and history.
 - **The Space needs a relay.** A page always comes through the one that the Space names, and never connects directly. `web_origins` has no meaning for it. If the Space names no relay, the page contacts none, and gets `HOST_UNREACHABLE` with `details.reason` `no_relay`.

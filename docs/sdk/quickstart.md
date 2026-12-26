@@ -83,7 +83,7 @@ for await (const seen of sei.follow(target)) {
 
 ### Why a page does not reach its Space
 
-`HOST_UNREACHABLE` comes with a reason in `details.reason`. `passes` says if trying again can help without anybody doing something first.
+`HOST_UNREACHABLE` comes with a reason in `details.reason`, if that is known. `passes` says if trying again can help without anybody doing something first.
 
 | `reason` | What happened | `passes` |
 |---|---|---|

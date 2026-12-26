@@ -47,6 +47,7 @@ What else is different:
 - **UDP port 7345, no longer TCP.** While a device is paired, Sei answers there on every address of the machine. If a firewall is on, allow it. [`listen`](../cli/commands.md#spaces--pairing) narrows it to one address.
 - **Web pages need a [relay](../relay.md).** A browser cannot connect to the Space directly any more.
 - **A relay of 0.1 does not work.** Run the new [`sei-relay`](../relay.md#self-hosting-sei-relay-100-open-source), and name it with `https://`. Sei ignores addresses with `ws://` or `wss://`, and says so once in `daemon.log`.
+- **`sei device list --json` and `device.list` say `way`:** how a device is connected now, or nothing. It takes the place of `last_transport`, which said how it had been connected last.
 - **`host_names` and `web_origins` in `config.toml` do nothing.** You can delete them.
 
 ---
