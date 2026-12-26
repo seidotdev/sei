@@ -22,8 +22,9 @@ def measure(lines):
         if not parts:
             continue
         if parts[0] in ("OPEN", "OPENX"):
-            # SQLite appends an octal mode to OPENX. The path can contain spaces.
-            path = line.split(maxsplit=2)[2].strip()
+            # SQLite appends an octal mode to OPENX. The path can contain spaces, and a temporary
+            # file has none.
+            path = line.split(maxsplit=2)[2].strip() if parts[2:] else ""
             if parts[0] == "OPENX":
                 path = path.rsplit(maxsplit=1)[0]
             files[parts[1]] = Path(path).name
