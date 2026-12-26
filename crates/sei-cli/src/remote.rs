@@ -440,7 +440,7 @@ pub fn say_indirect(made: &serde_json::Value) {
 }
 
 /// Some things about a Space are only done on its own machine, not on the one that `switch` chose.
-fn here_only() -> Result<(), LinkError> {
+pub fn here_only() -> Result<(), LinkError> {
     match chosen() {
         None => Ok(()),
         Some(_) => Err(LinkError::Io(io::Error::new(

@@ -23,36 +23,36 @@ use std::{
 };
 use tokio::time::{Instant as At, sleep, timeout};
 
-const SOON: Duration = Duration::from_secs(1);
-const LONG: Duration = Duration::from_secs(20);
+pub(super) const SOON: Duration = Duration::from_secs(1);
+pub(super) const LONG: Duration = Duration::from_secs(20);
 
 fn now() -> u64 {
     std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()
 }
 
 /// Ask the Space on its own machine.
-async fn here(dir: &Path, method: &str, params: Value) -> Result<Value, LinkError> {
+pub(super) async fn here(dir: &Path, method: &str, params: Value) -> Result<Value, LinkError> {
     let home = dir.join("space");
     let link = sei_link::local::connect(&home, false, None).await?;
     link.expect("no daemon").call(method, params).await
 }
 
-async fn invite(dir: &Path, params: Value) -> String {
+pub(super) async fn invite(dir: &Path, params: Value) -> String {
     let made = here(dir, "device.pair_create", params).await.unwrap();
     made["link"].as_str().unwrap().to_owned()
 }
 
 /// A device with what it keeps of the Space. It has no socket of its own if it is `far`, so that
 /// only a relay leads anywhere.
-struct Phone {
-    known: Known,
-    far: bool,
-    peer: Arc<Peer>,
+pub(super) struct Phone {
+    pub(super) known: Known,
+    pub(super) far: bool,
+    pub(super) peer: Arc<Peer>,
 }
 
 impl Phone {
     /// Open the peer for what is known now. A grant is only read when it begins.
-    async fn open(known: &Known, far: bool) -> Arc<Peer> {
+    pub(super) async fn open(known: &Known, far: bool) -> Arc<Peer> {
         let relay = known.paths.relay_url.clone().map(|url| Relay {
             url,
             grant: known.relay_grant().map(str::to_owned),
@@ -66,7 +66,7 @@ impl Phone {
         )
     }
 
-    async fn new(link: &str, far: bool) -> (Self, Offer) {
+    pub(super) async fn new(link: &str, far: bool) -> (Self, Offer) {
         let offer = Offer::parse(link).unwrap();
         let known = Known::new("work", &offer).unwrap();
         let peer = Self::open(&known, far).await;
@@ -80,7 +80,7 @@ impl Phone {
         moved
     }
 
-    async fn keep(&mut self, known: Known) {
+    pub(super) async fn keep(&mut self, known: Known) {
         if known != self.known {
             self.peer.close().await;
             self.peer = Self::open(&known, self.far).await;
@@ -88,7 +88,7 @@ impl Phone {
         }
     }
 
-    async fn dial(&self, protocol: Protocol) -> Result<Connection, LinkError> {
+    pub(super) async fn dial(&self, protocol: Protocol) -> Result<Connection, LinkError> {
         let (_, host) = self.known.endpoint_keys().unwrap();
         let direct = match self.far {
             true => &[][..],
@@ -99,7 +99,11 @@ impl Phone {
             .expect("it goes on dialling")
     }
 
-    async fn ask_to_pair(&self, offer: &Offer, kind: DeviceKind) -> Result<Value, LinkError> {
+    pub(super) async fn ask_to_pair(
+        &self,
+        offer: &Offer,
+        kind: DeviceKind,
+    ) -> Result<Value, LinkError> {
         let over = self.dial(Protocol::Pair).await?;
         let mut stream = over.open(Class::Control).await?;
         let ask = offer.greeting("phone", kind).pair.unwrap();
@@ -114,21 +118,21 @@ impl Phone {
     }
 
     /// Pair, and return its ID.
-    async fn pair(&mut self, offer: &Offer, kind: DeviceKind) -> String {
+    pub(super) async fn pair(&mut self, offer: &Offer, kind: DeviceKind) -> String {
         let answer = self.ask_to_pair(offer, kind).await.unwrap();
         self.learn(&answer).await;
         answer["device_id"].as_str().unwrap().to_owned()
     }
 
     /// One that is paired already, and its ID.
-    async fn paired(dir: &Path, far: bool) -> (Self, String) {
+    pub(super) async fn paired(dir: &Path, far: bool) -> (Self, String) {
         let (mut phone, offer) = Self::new(&invite(dir, json!({})).await, far).await;
         let id = phone.pair(&offer, DeviceKind::Ios).await;
         (phone, id)
     }
 
     /// Connect, and learn what the Space says of itself.
-    async fn come(&mut self) -> Result<Connection, LinkError> {
+    pub(super) async fn come(&mut self) -> Result<Connection, LinkError> {
         let is = self.greeting().await?;
         if self.learn(&is).await {
             let is = self.greeting().await?;
@@ -146,7 +150,11 @@ impl Phone {
 }
 
 /// One request on a stream of its own. Without a method, it is what the Space says of itself.
-async fn call(over: &Connection, method: &str, params: Value) -> Result<Value, LinkError> {
+pub(super) async fn call(
+    over: &Connection,
+    method: &str,
+    params: Value,
+) -> Result<Value, LinkError> {
     match (ask(over, method, params).await, over.is_closed()) {
         // The connection knows why, and the stream does not.
         (Err(LinkError::Io(_)), true) => Err(over.closed().await),
@@ -182,7 +190,7 @@ async fn ask(over: &Connection, method: &str, params: Value) -> Result<Value, Li
 }
 
 #[track_caller]
-fn code<T>(result: Result<T, LinkError>) -> ErrorCode {
+pub(super) fn code<T>(result: Result<T, LinkError>) -> ErrorCode {
     match result {
         Err(LinkError::Refused(e)) => e.code,
         Err(e) => panic!("not refused: {e}"),
@@ -190,15 +198,15 @@ fn code<T>(result: Result<T, LinkError>) -> ErrorCode {
     }
 }
 
-async fn ended(over: &Connection) -> LinkError {
+pub(super) async fn ended(over: &Connection) -> LinkError {
     timeout(SOON, over.closed()).await.expect("it goes on")
 }
 
-fn is_free(at: SocketAddr) -> bool {
+pub(super) fn is_free(at: SocketAddr) -> bool {
     UdpSocket::bind(at).is_ok()
 }
 
-async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+pub(super) async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
     let start = At::now();
     while !done().await {
         assert!(start.elapsed() < LONG, "{what} did not happen");
@@ -463,7 +471,7 @@ fn grant(known: &Known) -> Verified {
 }
 
 /// Follow the link that the Space in `dir` gives for its present address.
-async fn follow_link(phone: &mut Phone, dir: &Path) {
+pub(super) async fn follow_link(phone: &mut Phone, dir: &Path) {
     let made = here(dir, "space.address", json!({})).await.unwrap();
     let link = made["link"].as_str().unwrap();
     let notice: notice::Notice = notice::decode(notice::LINK, link).unwrap();

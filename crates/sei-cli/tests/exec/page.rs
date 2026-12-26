@@ -103,14 +103,13 @@ struct Used {
 }
 
 /// Pages know the relay as `way`.
-fn used(way: Option<&str>) -> Used {
+fn used(way: &str) -> Used {
     let (dir, _repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
-    let (relay, seen) = relay(way, None);
-    let public = way.map_or(String::new(), |way| {
-        format!("public_endpoint = \"{way}\"\n")
-    });
-    let config = format!("listen = \"127.0.0.1:0\"\n[relay]\nendpoint = \"{relay}\"\n{public}");
+    let (relay, seen) = relay(Some(way), None);
+    let config = format!(
+        "listen = \"127.0.0.1:0\"\n[relay]\nendpoint = \"{relay}\"\npublic_endpoint = \"{way}\"\n"
+    );
     fs::write(dir.path().join("space/config.toml"), config).unwrap();
     let log = dir.path().join("turns.log");
     let daemon = resident(dir.path(), &log);
@@ -124,11 +123,29 @@ fn used(way: Option<&str>) -> Used {
     }
 }
 
+/// An address of this machine for something that a script starts there.
+fn free() -> String {
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}", free.local_addr().unwrap())
+}
+
+/// The package, and the browsers to try, which `SEI_WEB_DRIVERS` names by their WebDriver, such as
+/// `chromedriver geckodriver`.
+fn browsers() -> Option<(PathBuf, String)> {
+    let app = std::env::var_os("SEI_WEB_SDK").map(PathBuf::from);
+    let all = app.zip(std::env::var("SEI_WEB_DRIVERS").ok());
+    if all.is_none() {
+        eprintln!("skipped: SEI_WEB_SDK or SEI_WEB_DRIVERS is not set");
+    }
+    all
+}
+
 /// Run `script` as `name` next to the package that is installed in `app`, tell it what it `knows`,
 /// and return what it printed.
 fn node(app: &Path, name: &str, script: &str, knows: &Value) -> Value {
     let file = app.join(name);
     fs::write(&file, script).unwrap();
+    fs::write(app.join("browser.mjs"), include_str!("browser.mjs")).unwrap();
     let mut node = Command::new("timeout");
     node.args(["75", "node"]).arg(&file).arg(knows.to_string());
     let out = node.output().unwrap();
@@ -145,10 +162,8 @@ fn a_web_page_follows_a_session_over_a_network_that_fails_and_nothing_happens_tw
         return;
     };
     // The script sits there between the page and the relay, and can lose what is said.
-    let free = TcpListener::bind("127.0.0.1:0").unwrap();
-    let way = format!("http://{}", free.local_addr().unwrap());
-    let used = used(Some(&way));
-    drop(free);
+    let way = free();
+    let used = used(&way);
     let dir = used.dir.path();
     let links = [(); 2].map(|()| remote::invite(dir, &[]));
     let knows = json!({
@@ -192,23 +207,54 @@ fn its(used: &Used, told: &Value) -> (Vec<&'static str>, usize) {
     (came, left)
 }
 
-/// `SEI_WEB_DRIVERS` names the WebDriver of each browser to try, such as `chromedriver geckodriver`.
 #[test]
-fn tabs_of_one_browser_share_one_connection() {
-    let app = std::env::var_os("SEI_WEB_SDK").map(PathBuf::from);
-    let drivers = std::env::var("SEI_WEB_DRIVERS");
-    let (Some(app), Ok(drivers)) = (app, drivers) else {
-        eprintln!("skipped: SEI_WEB_SDK or SEI_WEB_DRIVERS is not set");
+fn tabs_of_one_browser_share_one_connection_and_the_relay_cannot_read_it() {
+    let Some((app, drivers)) = browsers() else {
         return;
     };
-    let used = used(None);
+    let way = free();
+    let used = used(&way);
     for driver in drivers.split_whitespace() {
         let link = remote::invite(used.dir.path(), &[]);
-        let knows = json!({ "driver": driver, "link": link, "relay": used.relay });
+        let knows = json!({
+            "driver": driver,
+            "link": link,
+            "session": used.session,
+            "relay": used.relay,
+            "way": way,
+        });
         let told = node(&app, "tabs.mjs", include_str!("tabs.mjs"), &knows);
         // To pair, for the two tabs, and for the tab that came when both were gone.
         let all = vec!["link", "own", "own"];
         wait_for("the browser left", || its(&used, &told).1 == all.len());
         assert_eq!(its(&used, &told).0, all, "{driver}");
+    }
+}
+
+#[test]
+fn a_browser_uses_the_page_of_its_own_machine_offline_and_other_websites_do_not() {
+    let Some((app, drivers)) = browsers() else {
+        return;
+    };
+    let page = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| fs::write(page.path().join(name), text).unwrap();
+    write("index.html", "<script type=module src=/page.js></script>");
+    write("page.js", include_str!("own-page.js"));
+    let sdk = page.path().join("sdk");
+    fs::create_dir(&sdk).unwrap();
+    for file in fs::read_dir(app.join("node_modules/@sei_dev/sdk")).unwrap() {
+        let file = file.unwrap();
+        fs::copy(file.path(), sdk.join(file.file_name())).unwrap();
+    }
+    let (dir, _repo, _project) = space();
+    let tests = [("SEI_TEST_WEB_PAGE", page.path().to_str().unwrap())];
+    let _daemon = web::start(dir.path(), &["--offline"], &tests);
+    for driver in drivers.split_whitespace() {
+        let web = web::Web::open(dir.path());
+        let knows = json!({ "driver": driver, "link": web.link, "port": web.port });
+        let told = node(&app, "own.mjs", include_str!("own.mjs"), &knows);
+        // The next browser is another device.
+        let device = told["device"].as_str().unwrap();
+        assert_eq!(remote::run(dir.path(), &["device", "revoke", device]).0, 0);
     }
 }

@@ -285,6 +285,7 @@ const QUERIES: &[&str] = &[
     "provider.list",
     "push.status",
     "race.get",
+    "relay.status",
     "result.list",
     "review.get",
     "session.list",
@@ -465,6 +466,9 @@ const COMMANDS: &[&str] = &[
     "race.pick",
     "race.start",
     "race.unpick",
+    "relay.collect",
+    "relay.login",
+    "relay.logout",
     "result.judge",
     "review.start",
     "run.retry",
@@ -568,6 +572,8 @@ mod tests {
         // It may write, and cannot be asked twice for one answer.
         "plugin.call",
         "session.hello",
+        // It is there for as long as the connection of `sei web`.
+        "web.open",
     ];
 
     #[test]

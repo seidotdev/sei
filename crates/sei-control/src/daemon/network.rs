@@ -68,6 +68,12 @@ pub(super) struct Network {
     pub(super) names: Vec<String>,
     pub(super) origins: Vec<String>,
     pub(super) relay: Option<crate::provider::Relay>,
+    /// The relay that the Owner has to sign in for, and where.
+    pub(super) official: String,
+    pub(super) service: String,
+    /// The folder with the page for `sei web`.
+    // shortcut: only tests have one, until the page is built in.
+    pub(super) page: Option<std::path::PathBuf>,
     host: tokio::sync::OnceCell<Host>,
     offers: Mutex<HashMap<String, Open>>,
     /// Held while an invitation that is used up becomes a device.
@@ -77,8 +83,9 @@ pub(super) struct Network {
     /// Where it listens now, or why it does not.
     bound: watch::Sender<Option<Result<SocketAddr, String>>>,
     pub(super) reached: watch::Sender<Option<peers::Reached>>,
-    /// The devices that are connected, and possibly some that were.
-    pub(super) here: Mutex<Vec<(DeviceId, sei_link::peer::Connection)>>,
+    /// The devices that are connected, and possibly some that were. A page on this machine comes
+    /// through the small relay at the address that is with it.
+    pub(super) here: Mutex<Vec<(DeviceId, sei_link::peer::Connection, Option<String>)>>,
     /// Connections for the daemon to serve.
     pub admitted: tokio::sync::mpsc::UnboundedSender<(UnixStream, DeviceId)>,
 }
@@ -93,6 +100,9 @@ impl Network {
             names: config.host_names.clone(),
             origins: config.web_origins.clone(),
             relay: config.relay.clone(),
+            official: peers::OFFICIAL.into(),
+            service: relay::SERVICE.into(),
+            page: None,
             host: Default::default(),
             offers: Mutex::default(),
             enrolling: Arc::default(),
@@ -168,6 +178,14 @@ impl Network {
         let mut offers = self.offers.lock().unwrap();
         offers.retain(|_, offer| offer.until > Instant::now());
         offers.values().map(|offer| offer.until).min()
+    }
+
+    /// Nobody can use the invitation in `link` any more.
+    pub(super) fn withdraw(&self, link: &str) {
+        if let Ok(offer) = Offer::parse(link) {
+            self.offers.lock().unwrap().remove(&offer.offer);
+            self.changed.send_replace(());
+        }
     }
 
     fn offer(&self, id: String, open: Open) -> Result<(), SeiError> {
@@ -651,7 +669,12 @@ async fn owner(shared: &Shared) -> Result<String, SeiError> {
 }
 
 /// Invite one device. Another device can only give what it has itself, and only while it has it.
-pub(super) async fn invite(shared: &View, params: &Value) -> Result<Value, SeiError> {
+/// With `page`, it is for a page on this machine, which knows no way but the small relay there.
+pub(super) async fn invite(
+    shared: &View,
+    params: &Value,
+    page: Option<&str>,
+) -> Result<Value, SeiError> {
     let known = [
         "allow", "scope", "label", "relay", "worker", "preset", "replace",
     ];
@@ -731,7 +754,13 @@ pub(super) async fn invite(shared: &View, params: &Value) -> Result<Value, SeiEr
     network.changed.send_replace(());
     let _ = bound.wait_for(Option::is_some).await;
     let direct = bound.borrow_and_update().clone().expect("just seen");
-    let paths = network.paths(shared).await.map_err(internal)?;
+    let paths = match page {
+        Some(url) => Paths {
+            relay_url: Some(url.to_owned()),
+            ..Paths::default()
+        },
+        None => network.paths(shared).await.map_err(internal)?,
+    };
     let trouble = network.reached().await.and_then(|now| now.trouble);
     if let (Err(_), Some(why), None, None) = (&direct, &trouble, &paths.relay, &paths.relay_url) {
         network.offers.lock().unwrap().remove(&id);
@@ -943,7 +972,10 @@ pub(super) async fn revoke(view: &View, params: &Value) -> Result<Value, SeiErro
 pub(super) async fn greeting(shared: &Shared, id: DeviceId) -> Result<Value, SeiError> {
     let devices = shared.store.devices().await?;
     let device = devices.into_iter().find(|device| device.id == id);
-    let paths = shared.network.paths(shared).await.map_err(internal)?;
+    let mut paths = shared.network.paths(shared).await.map_err(internal)?;
+    if let Some(url) = shared.network.page_of(id) {
+        paths.relay_url = Some(url);
+    }
     let host = shared.network.host(&shared.path).await.map_err(internal)?;
     let grant = match &device {
         Some(device) => (shared.network.device_grant(shared, device).await).map_err(internal)?,

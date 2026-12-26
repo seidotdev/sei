@@ -16,6 +16,7 @@ data-encoding = "2"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+iroh-relay = { version = "~1.7.0", default-features = false, features = ["server"] }
 # Exact: the same picture must give the same bytes in every version of Sei.
 image = { version = "=0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jiff = "1.0.3"

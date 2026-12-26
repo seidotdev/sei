@@ -1,0 +1,516 @@
+//! Signing in for the official relay, against stand-ins for the sign-in service and that relay.
+//! Neither of them exists yet, and nothing here leaves this machine.
+use super::quic::{LONG, Phone, SOON, call, code, ended, follow_link, here, invite, until};
+use super::remote::{devices, run};
+use super::transfer::{PASS, done, receive, secret, stop, used};
+use super::*;
+use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+use iroh_relay::server::{
+    Access, AccessControl, ClientRequest, RelayConfig, RelayUrls, Server, ServerConfig,
+};
+use sei_link::{local::LinkError, peer::Protocol};
+use sei_relay_grant::{SigningKey, Verified, space_certificate, verify};
+use sei_types::{error::ErrorCode, schema::DeviceKind};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    io::{BufRead, BufReader, Write},
+    net::{SocketAddr, TcpListener},
+    os::unix::fs::PermissionsExt,
+    process::Child,
+    sync::{Arc, Mutex},
+};
+use tokio::time::{sleep, timeout};
+
+/// The key of the stand-in for the service.
+fn key() -> SigningKey {
+    SigningKey::from_bytes(&[42; 32])
+}
+
+struct Asked {
+    space: [u8; 32],
+    confirmed: Option<[u8; 16]>,
+}
+
+#[derive(Default)]
+struct Desk {
+    logins: HashMap<String, Asked>,
+    /// How often anybody connected.
+    reached: usize,
+    /// What it answers next, instead of what it should.
+    instead: Option<(&'static str, Value)>,
+}
+
+/// The sign-in service. It checks what a Space signed.
+#[derive(Clone)]
+pub(super) struct Service {
+    pub(super) url: String,
+    desk: Arc<Mutex<Desk>>,
+}
+
+impl Service {
+    pub(super) fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let service = Self {
+            url,
+            desk: Arc::default(),
+        };
+        let own = service.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                own.desk.lock().unwrap().reached += 1;
+                let Some(request) = proxy::request(&mut stream) else {
+                    continue;
+                };
+                let (status, body) = own.answer(&request);
+                let body = body.to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        service
+    }
+
+    fn answer(&self, request: &str) -> (&'static str, Value) {
+        let mut desk = self.desk.lock().unwrap();
+        if let Some(instead) = desk.instead.take() {
+            return instead;
+        }
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        let ask: Value = serde_json::from_str(body).unwrap();
+        let bytes = |name: &str| {
+            let text = ask[name].as_str().unwrap();
+            HEXLOWER.decode(text.as_bytes()).unwrap()
+        };
+        let (space, login) = (bytes("space").try_into().unwrap(), bytes("login"));
+        let new = head.starts_with("POST /v1/login ");
+        assert!(new || head.starts_with("POST /v1/certificate "), "{head}");
+        let when = match new {
+            true => ask["time"].as_u64().unwrap().to_be_bytes().to_vec(),
+            false => Vec::new(),
+        };
+        let purpose = match new {
+            true => "sei-relay-login-request-v1",
+            false => "sei-relay-login-collect-v1",
+        };
+        let signed = [&login[..], &when, self.url.as_bytes()].concat();
+        let signature = bytes("signature").try_into().unwrap();
+        assert!(sei_crypto::verify(&space, purpose, &signed, &signature));
+        let login = HEXLOWER.encode(&login);
+        if new {
+            let confirmed = None;
+            desk.logins.insert(login, Asked { space, confirmed });
+            return (
+                "200 OK",
+                json!({ "code": "BCDF-GHJK", "expires_in": 600, "interval": 1 }),
+            );
+        }
+        match &desk.logins[&login] {
+            Asked {
+                space: of,
+                confirmed: Some(account),
+            } if *of == space => {
+                let certificate = space_certificate(&key(), 1, account, &space);
+                ("200 OK", json!({ "certificate": certificate }))
+            }
+            _ => ("202 Accepted", json!({ "waiting": true })),
+        }
+    }
+
+    /// The Owner confirms the one code that waits.
+    fn confirm(&self, account: u8) {
+        let mut desk = self.desk.lock().unwrap();
+        let mut waits = desk.logins.values_mut().filter(|l| l.confirmed.is_none());
+        waits.next().expect("nobody waits").confirmed = Some([account; 16]);
+        assert!(waits.next().is_none());
+    }
+
+    fn says(&self, status: &'static str, body: Value) {
+        self.desk.lock().unwrap().instead = Some((status, body));
+    }
+
+    pub(super) fn reached(&self) -> usize {
+        self.desk.lock().unwrap().reached
+    }
+}
+
+/// Which Spaces have been at the relay, and whom it turned away.
+#[derive(Default, Debug)]
+pub(super) struct Book {
+    pub(super) here: HashSet<[u8; 32]>,
+    pub(super) away: Vec<([u8; 32], &'static str)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct Door(pub(super) Arc<Mutex<Book>>);
+
+impl AccessControl for Door {
+    async fn on_connect(&self, request: &ClientRequest) -> Access {
+        let who = *request.endpoint_id().as_bytes();
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let keys = [(1, key().verifying_key())];
+        let mut book = self.0.lock().unwrap();
+        let shown = request.auth_token();
+        let why = match shown.map(|grant| verify(&grant, &who, now, &keys)) {
+            Some(Ok(Verified::Space { .. })) => {
+                book.here.insert(who);
+                return Access::Allow;
+            }
+            Some(Ok(Verified::Device { space } | Verified::Provisional { space, .. }))
+                if book.here.contains(&space) =>
+            {
+                return Access::Allow;
+            }
+            Some(Ok(_)) => "space-offline",
+            Some(Err(_)) => "bad-grant",
+            None => "sign-in-needed",
+        };
+        book.away.push((who, why));
+        let reason = Some(why.into());
+        Access::Deny { reason }
+    }
+}
+
+/// The official relay, which wants a certificate from the Space. At `at`, or a free port.
+pub(super) async fn official(at: Option<SocketAddr>) -> (Server, SocketAddr, Door) {
+    let listener = TcpListener::bind(at.unwrap_or("127.0.0.1:0".parse().unwrap())).unwrap();
+    let at = listener.local_addr().unwrap();
+    let door = Door::default();
+    let mut config = RelayConfig::from_http_listener(listener).unwrap();
+    config.access = Arc::new(door.clone());
+    let url = format!("http://{at}").parse().unwrap();
+    config.relay_urls = Some(RelayUrls::new([url]).unwrap());
+    let mut all = ServerConfig::default();
+    all.relay = Some(config);
+    (Server::spawn(all).await.unwrap(), at, door)
+}
+
+fn start(dir: &Path, service: &Service, relay: &str, more: &[&str]) -> Resident {
+    let mut start = command(dir, "hang", &[&["daemon", "start"], more].concat());
+    start.env("SEI_TEST_LOOPBACK", "1");
+    start.env("SEI_TEST_OFFICIAL", format!("{} {relay}", service.url));
+    let out = start.output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    Resident(dir.to_owned())
+}
+
+/// `sei relay login`, up to where it waits, and what it said until then.
+fn login(dir: &Path) -> (Child, String) {
+    let mut login = command(dir, "hang", &["relay", "login"]);
+    let mut login = login.stdout(Stdio::piped()).spawn().unwrap();
+    let mut out = BufReader::new(login.stdout.as_mut().unwrap());
+    let mut said = String::new();
+    while !said.contains("Waiting") {
+        assert!(out.read_line(&mut said).unwrap() > 0, "it ended: {said}");
+    }
+    (login, said)
+}
+
+fn sign_in(dir: &Path, service: &Service, account: u8) {
+    let (mut waits, _) = login(dir);
+    service.confirm(account);
+    assert!(waits.wait().unwrap().success());
+}
+
+pub(super) async fn status(dir: &Path) -> Value {
+    here(dir, "relay.status", json!({})).await.unwrap()
+}
+
+/// What `known` has for the Space, tried from where only the relay leads. That is what an
+/// application does when its user asks it to try again.
+async fn away(phone: &Phone, relay: &str) -> Phone {
+    let mut known = phone.known.clone();
+    known.paths.relay_url = Some(relay.to_owned());
+    let (far, peer) = (true, Phone::open(&known, true).await);
+    Phone { known, far, peer }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_owner_signs_in_once_and_no_device_has_to_do_anything_for_it() {
+    let (dir, _repo, _project) = space();
+    let dir = dir.path();
+    super::remote::configure(dir, None);
+    let service = Service::start();
+    let (_relay, at, door) = official(None).await;
+    let relay = format!("http://{at}");
+    let _daemon = start(dir, &service, &relay, &[]);
+
+    // Paired while there is no relay at all: nobody is led to one, or goes there.
+    let (mut near, id) = Phone::paired(dir, false).await;
+    assert_eq!(near.known.paths.relay_url, None);
+    let far = away(&near, &relay).await;
+    assert!(matches!(
+        far.dial(Protocol::Deck).await,
+        Err(LinkError::Unreachable(why)) if why.contains("space-offline")
+    ));
+    far.peer.close().await;
+    let is = status(dir).await;
+    let (_, space) = near.known.endpoint_keys().unwrap();
+    assert_eq!(
+        (&is["relay"], &is["signed_in"], &is["state"]),
+        (&Value::Null, &json!(false), &json!("off"))
+    );
+    assert_eq!(is["endpoint_id"], HEXLOWER.encode(&space));
+    assert!(door.0.lock().unwrap().here.is_empty());
+    assert_eq!(service.reached(), 0);
+
+    // It opens no browser and wants none here: a person takes the code to any other machine.
+    let over = near.come().await.unwrap();
+    let (mut waits, said) = login(dir);
+    assert!(said.contains(&format!("Open {} in any browser", service.url)));
+    let with_code = said.lines().filter(|line| line.contains("BCDF-GHJK"));
+    let with_code: Vec<_> = with_code.map(str::trim).collect();
+    assert_eq!(with_code, ["BCDF-GHJK"], "never in an address");
+    let shown: String = said.split_whitespace().collect();
+    assert!(shown.contains(&HEXLOWER.encode(&space)), "{said}");
+    // Something that passes does not end the wait, and before the confirmation nothing changes.
+    service.says("503 Service Unavailable", json!({}));
+    sleep(Duration::from_secs(3)).await;
+    assert!(waits.try_wait().unwrap().is_none());
+    assert_eq!(status(dir).await["signed_in"], false);
+    assert!(!over.is_closed());
+    service.confirm(7);
+    assert!(waits.wait().unwrap().success());
+
+    let file = dir.join("space/relay-certificate.json");
+    let mode = fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let certificate: String = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    until("the relay to be used", async || {
+        status(dir).await["state"] == "connected"
+    })
+    .await;
+    let (_, told, _) = run(dir, &["relay", "status"]);
+    for part in [&relay, "yes", "connected", &HEXLOWER.encode(&space)] {
+        assert!(told.contains(part), "{told}");
+    }
+    // Whoever is connected hears of the relay at once, and whoever was away finds it with what it
+    // got when it was paired.
+    assert!(!matches!(ended(&over).await, LinkError::Refused(_)));
+    near.come().await.unwrap();
+    assert_eq!(near.known.paths.relay_url.as_deref(), Some(&*relay));
+    // It is the same device, and a relay serves only the newest connection with a key.
+    near.peer.close().await;
+    let mut far = away(&far, &relay).await;
+    let over = far.come().await.unwrap();
+    let list = call(&over, "device.list", json!({})).await.unwrap();
+    assert_eq!(list["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(list["devices"][0]["id"], *id);
+    // A new one never signs in either.
+    let (mut new, offer) = Phone::new(&invite(dir, json!({})).await, true).await;
+    new.pair(&offer, DeviceKind::Android).await;
+    new.come().await.unwrap().close();
+
+    // To leave asks nobody, and takes nothing but the way through that relay.
+    let (before, asked) = (devices(dir), service.reached());
+    assert!(run(dir, &["relay", "logout"]).1.contains("Signed out"));
+    assert!(!file.exists());
+    timeout(LONG, over.closed()).await.unwrap();
+    assert!(new.dial(Protocol::Deck).await.is_err());
+    far.peer.close().await;
+    near.peer = Phone::open(&near.known, false).await;
+    near.come().await.unwrap();
+    assert_eq!(near.known.paths.relay_url, None);
+    let names = |all: Vec<Value>| all.into_iter().map(|d| d["id"].clone()).collect::<Vec<_>>();
+    assert_eq!(names(devices(dir)), names(before));
+    assert_eq!(status(dir).await["state"], "off");
+    assert_eq!(service.reached(), asked);
+    // Another account is as good.
+    sign_in(dir, &service, 8);
+    until("the relay to be used", async || new.come().await.is_ok()).await;
+
+    let log = fs::read_to_string(dir.join("space/daemon.log")).unwrap();
+    for hidden in ["BCDF", &certificate, &certificate[60..90]] {
+        assert!(!log.contains(hidden), "{log}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_that_does_not_work_says_why_and_changes_nothing() {
+    let (dir, _repo, _project) = space();
+    let dir = dir.path();
+    super::remote::configure(dir, None);
+    let service = Service::start();
+    let _daemon = start(dir, &service, "http://127.0.0.1:1", &[]);
+    let file = dir.join("space/relay-certificate.json");
+    let says = |word: &str| json!({ "error": word });
+    // What it answers when a code is asked for.
+    for (status, body, exit, why) in [
+        ("401 Unauthorized", says("wrong-clock"), 1, "clock"),
+        ("429 Too Many Requests", says("too-many"), 1, "ten minutes"),
+        ("400 Bad Request", says("bad-request"), 4, "bad-request"),
+        ("400 Bad Request", says("\u{1b}[2J"), 4, "400"),
+        (
+            "200 OK",
+            json!({ "code": "A\u{1b}[2J", "expires_in": 9 }),
+            4,
+            "200",
+        ),
+        (
+            "302 Found",
+            json!({ "code": "AA-AA", "expires_in": 9 }),
+            4,
+            "302",
+        ),
+    ] {
+        service.says(status, body);
+        let (code, out, said) = run(dir, &["relay", "login"]);
+        assert!(code == exit && said.contains(why), "{code} {said}");
+        assert!(out.is_empty() && !said.contains('\u{1b}'), "{out}{said:?}");
+    }
+    // And when the certificate is.
+    let own = status(dir).await["endpoint_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let own: [u8; 32] = HEXLOWER.decode(own.as_bytes()).unwrap().try_into().unwrap();
+    let right = space_certificate(&key(), 1, &[7; 16], &own);
+    let mut later = BASE64URL_NOPAD.decode(right.as_bytes()).unwrap();
+    later[0] = 2;
+    let gives = |certificate: &str| json!({ "certificate": certificate });
+    for (status, body, why) in [
+        ("403 Forbidden", says("blocked"), "blocked"),
+        ("404 Not Found", says("unknown"), "expired"),
+        (
+            "200 OK",
+            gives(&space_certificate(&key(), 1, &[7; 16], &[9; 32])),
+            "no certificate for this Space",
+        ),
+        (
+            "200 OK",
+            gives(&BASE64URL_NOPAD.encode(&later)),
+            "no certificate",
+        ),
+        ("200 OK", gives(&right[4..]), "no certificate"),
+        ("200 OK", json!({}), "no certificate"),
+    ] {
+        let params = json!({ "login": "00".repeat(16), "until": u64::MAX, "interval": 1 });
+        service.says(status, body);
+        match here(dir, "relay.collect", params).await {
+            Err(LinkError::Refused(e)) => assert!(e.message.contains(why), "{}", e.message),
+            other => panic!("{why}: {:?}", other.is_ok()),
+        }
+        assert!(!file.exists(), "{why}");
+    }
+    // A code that nobody confirms ends by itself.
+    let asked = here(dir, "relay.login", json!({})).await.unwrap();
+    let end = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() + 1;
+    let params = json!({ "login": asked["login"], "until": end, "interval": 1 });
+    let late = timeout(LONG, here(dir, "relay.collect", params)).await;
+    assert_eq!(code(late.unwrap()), ErrorCode::Conflict);
+    assert_eq!(status(dir).await["signed_in"], false);
+
+    // Offline nobody is asked, and whoever waited for a code hears it.
+    let (mut waits, _) = login(dir);
+    assert_eq!(run(dir, &["daemon", "start", "--offline"]).0, 0);
+    until("the wait to end", async || {
+        waits.try_wait().unwrap().is_some_and(|end| !end.success())
+    })
+    .await;
+    let before = service.reached();
+    let (code, _, said) = run(dir, &["relay", "login"]);
+    assert!(code == 1 && said.contains("offline"), "{said}");
+    sleep(SOON * 2).await;
+    assert_eq!(service.reached(), before);
+}
+
+/// The last thing that the Owner chose is what counts, and nobody else gets the certificate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_takes_the_place_of_a_relay_of_ones_own_until_the_next_choice() {
+    let (dir, _repo, _project) = space();
+    let dir = dir.path();
+    let (_own, own_at, _) = official(None).await;
+    let own = format!("http://{own_at}");
+    super::remote::configure(dir, Some(&own));
+    let service = Service::start();
+    let (_relay, at, door) = official(None).await;
+    let relay = format!("http://{at}");
+    let _daemon = start(dir, &service, &relay, &[]);
+    let _phone = Phone::paired(dir, false).await;
+    assert_eq!(status(dir).await["relay"], *own);
+    sign_in(dir, &service, 7);
+    until("the relay to be used", async || {
+        status(dir).await["state"] == "connected"
+    })
+    .await;
+    assert_eq!(status(dir).await["relay"], *relay);
+    assert_eq!(door.0.lock().unwrap().here.len(), 1);
+    // This one would take a certificate, and gets none.
+    let set = here(dir, "space.set_relay", json!({ "url": own })).await;
+    assert!(matches!(set, Err(LinkError::Refused(e)) if e.message.contains("sign-in-needed")));
+    let left = here(dir, "relay.logout", json!({})).await.unwrap();
+    assert_eq!(
+        (&left["signed_out"], &left["relay"]),
+        (&json!(true), &json!(own))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn devices_find_a_space_again_after_a_move_and_after_the_relay_or_the_computer_was_off() {
+    let (from, _project, _session) = used();
+    let from = from.path();
+    super::remote::configure(from, None);
+    let service = Service::start();
+    let (server, at, _) = official(None).await;
+    let relay = format!("http://{at}");
+    let up = start(from, &service, &relay, &[]);
+    sign_in(from, &service, 7);
+    let (mut phone, _) = Phone::paired(from, true).await;
+    phone.come().await.unwrap().close();
+    drop(up);
+
+    let (to, request) = receive();
+    let to = to.path();
+    super::remote::configure(to, None);
+    let file = from.join("space.package");
+    let file = file.to_str().unwrap();
+    let send = ["space", "export", file, "--move-to", &request];
+    done(secret(from, &send, PASS));
+    done(secret(to, &["space", "import", file], PASS));
+    let up = start(to, &service, &relay, &[]);
+    // The certificate was for the old key, so it stayed behind, and the Owner signs in once more.
+    assert_eq!(status(to).await["signed_in"], false);
+    sign_in(to, &service, 7);
+    follow_link(&mut phone, to).await;
+    let over = phone.come().await.unwrap();
+    assert_eq!(devices(to).len(), 1);
+
+    // The relay starts again and knows nobody. Whoever comes first is told that the Space is not
+    // there, which is not that somebody has to sign in.
+    drop(up);
+    timeout(LONG, over.closed()).await.unwrap();
+    // A relay serves only the newest connection with a key.
+    phone.peer.close().await;
+    server.shutdown().await.unwrap();
+    let (server, _, door) = official(Some(at)).await;
+    let phone_waits = away(&phone, &relay).await;
+    match phone_waits.dial(Protocol::Deck).await {
+        Err(LinkError::Unreachable(why)) => assert!(why.contains("space-offline"), "{why}"),
+        other => panic!("{:?}", other.is_ok()),
+    }
+    assert!(door.0.lock().unwrap().here.is_empty());
+    let _up = start(to, &service, &relay, &[]);
+    until("the phone to be back", async || {
+        phone_waits.dial(Protocol::Deck).await.is_ok()
+    })
+    .await;
+    // Also when only the relay was gone. Whoever was refused there tries again after a pause that
+    // grows to half a minute.
+    server.shutdown().await.unwrap();
+    let (_server, _, door) = official(Some(at)).await;
+    until("the Space to be back", async || {
+        !door.0.lock().unwrap().here.is_empty()
+    })
+    .await;
+    let back = async {
+        while phone_waits.dial(Protocol::Deck).await.is_err() {
+            sleep(SOON).await;
+        }
+    };
+    timeout(LONG * 2, back).await.unwrap();
+    stop(to);
+}

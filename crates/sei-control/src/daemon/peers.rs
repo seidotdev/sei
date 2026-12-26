@@ -47,7 +47,7 @@ pub(super) struct Meeting {
 /// What the Space can be reached by now.
 #[derive(Clone)]
 pub(super) struct Reached {
-    peer: Arc<Peer>,
+    pub peer: Arc<Peer>,
     /// Why nobody can connect directly.
     pub trouble: Option<String>,
 }
@@ -60,13 +60,14 @@ pub(super) fn is_old(url: &str) -> bool {
 /// One chosen with `sei space set-relay` goes before the one in `config.toml`, and that before the
 /// official one, which needs a certificate.
 fn choose(
+    official: &str,
     chosen: Option<&str>,
     config: Option<&crate::provider::Relay>,
     certificate: Option<String>,
 ) -> Option<Meeting> {
     let at = |url: &str, public: &str| {
         let bare = |url: &str| url.trim_end_matches('/').to_owned();
-        let grant = certificate.clone().filter(|_| bare(url) == OFFICIAL);
+        let grant = certificate.clone().filter(|_| bare(url) == official);
         Meeting {
             ours: Relay {
                 url: bare(url),
@@ -82,7 +83,7 @@ fn choose(
         let public = (relay.public_endpoint.as_deref()).filter(|url| !is_old(url));
         return Some(at(&relay.endpoint, public.unwrap_or(&relay.endpoint)));
     }
-    certificate.is_some().then(|| at(OFFICIAL, OFFICIAL))
+    certificate.is_some().then(|| at(official, official))
 }
 
 /// Where devices can connect directly: everywhere, unless `listen` says where. A Space that is to
@@ -135,11 +136,18 @@ impl Network {
         }
         let chosen = self.chosen(shared);
         let certificate = self.certificate(shared);
-        choose(chosen.as_deref(), self.relay.as_ref(), certificate)
+        let config = self.relay.as_ref();
+        choose(&self.official, chosen.as_deref(), config, certificate)
+    }
+
+    /// Wait at the relay at `url` from now on, whatever `config.toml` says.
+    pub(super) fn choose(&self, shared: &Shared, url: &str) -> io::Result<()> {
+        let switched = json!({ "url": url, "previous": [], "at": null });
+        write_private(&shared.path.join(network::RELAY_ON), &switched, true)
     }
 
     /// What `sei relay login` got.
-    fn certificate(&self, shared: &Shared) -> Option<String> {
+    pub(super) fn certificate(&self, shared: &Shared) -> Option<String> {
         match read_private(&shared.path.join(CERTIFICATE)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
                 crate::log!("sei: the sign-in for the official relay is not used: {e}");
@@ -196,24 +204,32 @@ impl Network {
     /// How a device is connected now, if it is.
     pub(super) fn way(&self, id: DeviceId) -> Option<sei_link::peer::Way> {
         let here = self.here.lock().unwrap();
-        let mut one = here.iter().filter(|(device, _)| *device == id);
-        one.find_map(|(_, over)| over.way().filter(|_| !over.is_closed()))
+        let mut one = here.iter().filter(|(device, ..)| *device == id);
+        one.find_map(|(_, over, _)| over.way().filter(|_| !over.is_closed()))
     }
 
-    /// Note that `device` is connected over `over`. Returns whether that is new.
-    fn arrived(&self, device: DeviceId, over: &Connection) -> bool {
+    /// The small relay through which a page on this machine is connected, if `id` is one.
+    pub(super) fn page_of(&self, id: DeviceId) -> Option<String> {
+        let here = self.here.lock().unwrap();
+        let mut its = (here.iter()).filter(|(device, over, _)| *device == id && !over.is_closed());
+        its.find_map(|(.., page)| page.clone())
+    }
+
+    /// Note that `device` is connected over `over`, as a page on this machine at that small relay
+    /// if there is one. Returns whether that is new.
+    fn arrived(&self, device: DeviceId, over: &Connection, page: &Option<String>) -> bool {
         let mut here = self.here.lock().unwrap();
-        here.retain(|(_, over)| !over.is_closed());
-        let new = !here.iter().any(|(_, known)| known.is(over));
+        here.retain(|(_, over, _)| !over.is_closed());
+        let new = !here.iter().any(|(_, known, _)| known.is(over));
         if new {
-            here.push((device, over.clone()));
+            here.push((device, over.clone(), page.clone()));
         }
         new
     }
 
     fn device(&self, over: &Connection) -> Option<DeviceId> {
         let here = self.here.lock().unwrap();
-        (here.iter().find(|(_, known)| known.is(over))).map(|(device, _)| *device)
+        (here.iter().find(|(_, known, _)| known.is(over))).map(|(device, ..)| *device)
     }
 }
 
@@ -244,7 +260,7 @@ fn tell_outdated(shared: &Shared) {
 }
 
 /// The Space under its key, as long as somebody may connect.
-struct Up {
+pub(super) struct Up {
     reached: Reached,
     meeting: Option<Meeting>,
     closing: watch::Sender<bool>,
@@ -256,13 +272,14 @@ impl Up {
         shared: &Arc<Shared>,
         sockets: &[SocketAddr],
         meeting: Option<&Meeting>,
+        page: Option<String>,
     ) -> Result<Self, LinkError> {
         let key = shared.network.host(&shared.path).await?.transport.private();
         let relay = meeting.map(|at| &at.ours);
         let peer = Arc::new(Peer::bind(&key, Some(sockets), relay, true).await?);
         let closing = watch::Sender::new(false);
         let serving = tokio::spawn({
-            let (peer, door) = (peer.clone(), Arc::new(Door(shared.clone())));
+            let (peer, door) = (peer.clone(), Arc::new(Door(shared.clone(), page)));
             let (changed, closing) = (shared.network.changed.subscribe(), closing.subscribe());
             async move { host::serve(&peer, door, changed, closing, Limits::default()).await }
         });
@@ -277,6 +294,22 @@ impl Up {
         })
     }
 
+    /// Wait at the small relay at `url` too, which is there for pages on this machine.
+    pub(super) async fn at_page(shared: &Arc<Shared>, url: &str) -> Result<Self, LinkError> {
+        let meeting = Meeting {
+            ours: Relay {
+                url: url.to_owned(),
+                grant: None,
+            },
+            theirs: url.to_owned(),
+        };
+        Self::at(shared, &[], Some(&meeting), Some(url.to_owned())).await
+    }
+
+    pub(super) fn reached(&self) -> &Reached {
+        &self.reached
+    }
+
     /// Open what there is to open. `None` if that has to be tried again soon.
     async fn begin(
         shared: &Arc<Shared>,
@@ -289,7 +322,7 @@ impl Up {
             "this Space is offline, so it opens no port that `listen` in config.toml does not name"
                 .to_owned()
         } else {
-            match Self::at(shared, &sockets, meeting).await {
+            match Self::at(shared, &sockets, meeting, None).await {
                 Ok(up) => return Ok(Some(up)),
                 Err(_) if patient => return Ok(None),
                 Err(e) => format!("UDP cannot be opened at {}: {e}", sockets[0]),
@@ -297,7 +330,7 @@ impl Up {
         };
         if listen.is_none() && !sockets.is_empty() {
             sockets.iter_mut().for_each(|at| at.set_port(0));
-            if let Ok(up) = Self::at(shared, &sockets, meeting).await {
+            if let Ok(up) = Self::at(shared, &sockets, meeting, None).await {
                 crate::log!(
                     "sei: port {PORT} is taken, so devices reach this Space at another one, which \
                      changes when it starts again. `listen` in config.toml gives it one of its own"
@@ -306,7 +339,7 @@ impl Up {
             }
         }
         // The relay is left, if there is one.
-        let mut up = Self::at(shared, &[], meeting).await?;
+        let mut up = Self::at(shared, &[], meeting, None).await?;
         crate::log!("sei: devices cannot connect directly: {trouble}");
         up.reached.trouble = Some(trouble);
         Ok(Some(up))
@@ -320,7 +353,7 @@ impl Up {
     }
 
     /// Let nobody in any more. Whoever is connected hears why, if there is a reason.
-    async fn end(mut self, network: &Network) {
+    pub(super) async fn end(mut self, network: &Network) {
         self.closing.send_replace(true);
         let ended = tokio::time::timeout(LEAVING, &mut self.serving).await;
         self.reached.peer.close().await;
@@ -329,7 +362,7 @@ impl Up {
         }
         // Whatever is left of a connection keeps the port.
         let mut here = network.here.lock().unwrap();
-        here.retain(|(_, over)| !over.is_closed());
+        here.retain(|(_, over, _)| !over.is_closed());
     }
 }
 
@@ -414,8 +447,9 @@ pub(super) async fn run(shared: &Arc<Shared>) {
 /// What a device may do, and the relay it was told of. When either changes, it comes again.
 type Access = (Vec<Vec<DeviceGrant>>, Option<Meeting>);
 
-/// Where devices come in.
-struct Door(Arc<Shared>);
+/// Where devices come in, and the address of the small relay if it is the one for pages on this
+/// machine.
+struct Door(Arc<Shared>, Option<String>);
 
 impl Host for Door {
     type Access = Access;
@@ -436,7 +470,8 @@ impl Host for Door {
             Ok(None) => return Answer::Refused(network::revoked()),
             Err(_) => return Answer::Later,
         };
-        if shared.providers.offline() && who.way() == Some(sei_link::peer::Way::Relay) {
+        let far = who.way() == Some(sei_link::peer::Way::Relay) && self.1.is_none();
+        if shared.providers.offline() && far {
             return Answer::Refused(error(
                 ErrorCode::OfflineModeBlocked,
                 "this Space went offline, so it uses no relay",
@@ -454,7 +489,7 @@ impl Host for Door {
                 "a machine that runs Sessions does nothing else, and no other device does that",
             ));
         }
-        if who.protocol() != Protocol::Pair && shared.network.arrived(device.id, who) {
+        if who.protocol() != Protocol::Pair && shared.network.arrived(device.id, who, &self.1) {
             if shared.store.saw_device(device.id, None).await.is_err() {
                 return Answer::Later;
             }
@@ -492,6 +527,9 @@ impl Host for Door {
         let answer = match paired {
             Ok(id) => network::greeting(shared, id).await.map(|mut is| {
                 is["device_id"] = json!(id);
+                if let Some(url) = &self.1 {
+                    is["paths"]["relay_url"] = json!(url);
+                }
                 is
             }),
             Err(e) => Err(e),
@@ -527,7 +565,8 @@ impl Host for Door {
 /// hear of it at once. The others find it directly, or by the address that `space.address` gives.
 pub(super) async fn set_relay(shared: &View, url: &str) -> Result<Value, SeiError> {
     let network = &shared.network;
-    let relay = choose(Some(url), None, network.certificate(shared));
+    let certificate = network.certificate(shared);
+    let relay = choose(&network.official, Some(url), None, certificate);
     let relay = relay.ok_or_else(|| invalid("a relay's address starts with https://"))?;
     let now = network.meeting(shared);
     // A second connection with the Space's key would take the place of the first one.
@@ -553,8 +592,7 @@ pub(super) async fn set_relay(shared: &View, url: &str) -> Result<Value, SeiErro
             return Err(error(ErrorCode::HostUnreachable, &why));
         }
     }
-    let switched = json!({ "url": relay.theirs, "previous": [], "at": null });
-    write_private(&shared.path.join(network::RELAY_ON), &switched, true).map_err(internal)?;
+    network.choose(shared, &relay.theirs).map_err(internal)?;
     network.changed.send_replace(());
     Ok(json!({ "relay": relay.theirs, "previous": [] }))
 }
@@ -573,7 +611,7 @@ mod tests {
         let old = relay("wss://old.example", None);
         let certificate = || Some("signed".to_owned());
         let at = |chosen, config, certificate| {
-            choose(chosen, config, certificate)
+            choose(OFFICIAL, chosen, config, certificate)
                 .map(|at| (at.ours.url, at.ours.grant.is_some(), at.theirs))
         };
         let is = |ours: &str, shows, theirs: &str| Some((ours.into(), shows, theirs.into()));

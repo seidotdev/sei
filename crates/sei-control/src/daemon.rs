@@ -76,12 +76,14 @@ mod purge;
 mod push;
 mod queue;
 mod race;
+mod relay;
 mod requests;
 mod review;
 mod tasks;
 mod terminal;
 mod tools;
 mod tunnel;
+mod web;
 pub(crate) use hosts::Elsewhere;
 pub(crate) use panels::Taker;
 pub(crate) use peers::{CERTIFICATE, will_answer};
@@ -476,6 +478,10 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "protocol.use"
         | "protocol.withdraw"
         | "provider.check"
+        | "relay.collect"
+        | "relay.login"
+        | "relay.logout"
+        | "relay.status"
         | "session.move"
         | "space.address"
         | "space.set_relay"
@@ -506,6 +512,7 @@ fn harmless(method: &str) -> bool {
             | "daemon.db_verify"
             | "provider.list"
             | "device.list"
+            | "relay.status"
             | "worker.list"
             | "device.revoke"
             | "session.list"
@@ -962,8 +969,14 @@ pub async fn run(
     let days = config.archive_after_days.map_or(30, |days| days.get());
     let archive_after = secs("SEI_ARCHIVE_SECS", DAY * days);
     let (admitted, mut devices) = tokio::sync::mpsc::unbounded_channel();
-    let network = network::Network::new(&config, admitted);
+    let mut network = network::Network::new(&config, admitted);
     let loopback = cfg!(debug_assertions) && ambient.contains_key("SEI_TEST_LOOPBACK");
+    let official = ambient.get("SEI_TEST_OFFICIAL").filter(|_| loopback);
+    if let Some((service, relay)) = official.and_then(|both| both.split_once(' ')) {
+        (network.service, network.official) = (service.into(), relay.into());
+    }
+    let page = ambient.get("SEI_TEST_WEB_PAGE").filter(|_| loopback);
+    network.page = page.map(Into::into);
     let push = (config.push.as_ref())
         .map(|of| push::Push::new(&of.gateway, offline.clone(), loopback))
         .transpose()
@@ -1401,6 +1414,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
                 | "surface.follow"
                 | "agent.ask"
                 | "feed.watch"
+                | "relay.collect"
         ) || params["wait"] == true;
         let admitted = match admit(&shared, &method) {
             Ok(request) => {
@@ -1437,6 +1451,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
                 .await,
             ),
             "session.attach" => Some(attach(&mut stream, &view, id.clone(), &params).await),
+            "web.open" => Some(web::open(&mut stream, &view, id.clone(), &params).await),
             "feed.watch" => Some(notices::watch(&mut stream, &view, id.clone(), &params).await),
             "plugin.call" => Some(plugins::call(&mut stream, &shared, id.clone(), &params).await),
             "agent.ask" => Some(aside::ask(&mut stream, &view, id.clone(), &params).await),
@@ -1532,6 +1547,18 @@ const FINISH: Duration = Duration::from_secs(5);
 
 fn shutting_down() -> SeiError {
     error(ErrorCode::DaemonShuttingDown, "the daemon is shutting down")
+}
+
+/// Wait until this daemon stops, and say so to whoever only waits: the next one can be asked if it
+/// took over, and else none is to be started for that.
+async fn stopping(shared: &Shared) -> SeiError {
+    let mut told = shared.queues.subscribe();
+    let stops = |_: &()| shared.life.lock().unwrap().phase == Phase::Stopping;
+    let _ = told.wait_for(stops).await;
+    match *shared.leaving.borrow() {
+        true => moved_on(),
+        false => error(ErrorCode::HostUnreachable, "the daemon was stopped"),
+    }
 }
 
 fn moved_on() -> SeiError {
@@ -2801,8 +2828,15 @@ async fn carry_out(
     }
     let result = handle(view, method, params, Some(key.clone())).await;
     let told = match &result {
-        // One lets somebody in, and the other gives back a text that is kept nowhere any more.
-        Ok(_) if matches!(method, "device.pair_create" | "agent.queue_recall") => Some(None),
+        // Two let somebody in, and the other gives back a text that is kept nowhere any more.
+        Ok(_)
+            if matches!(
+                method,
+                "device.pair_create" | "relay.login" | "agent.queue_recall"
+            ) =>
+        {
+            Some(None)
+        }
         Ok(told) => Some(Some(told)),
         // Nobody knows what came of these.
         Err(e)
@@ -3098,7 +3132,11 @@ async fn handle(
         }
         "space.address" => network::address(shared).await,
         "space.set_relay" => network::set_relay(shared, params).await,
-        "device.pair_create" => network::invite(shared, params).await,
+        "relay.login" => relay::login(shared).await,
+        "relay.collect" => relay::collect(shared, params).await,
+        "relay.logout" => relay::logout(shared),
+        "relay.status" => relay::status(shared).await,
+        "device.pair_create" => network::invite(shared, params, None).await,
         "device.list" => network::list(shared).await,
         "worker.list" => hosts::list(shared).await,
         "worker.drain" => hosts::drain(shared, params).await,

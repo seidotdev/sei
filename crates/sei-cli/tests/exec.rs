@@ -4848,6 +4848,8 @@ mod quic;
 #[path = "exec/race.rs"]
 mod race;
 
+#[path = "exec/relay.rs"]
+mod relay;
 #[path = "exec/remote.rs"]
 mod remote;
 
@@ -4877,3 +4879,6 @@ mod trace;
 
 #[path = "exec/transfer.rs"]
 mod transfer;
+
+#[path = "exec/web.rs"]
+mod web;

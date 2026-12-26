@@ -5168,6 +5168,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "image",
+ "iroh-relay",
  "jiff 1.1.1",
  "jsonschema",
  "lettre",
