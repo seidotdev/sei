@@ -288,7 +288,9 @@ async fn serve(
             }
         }
         let made = network::invite(shared, &json!({}), Some(&url)).await?;
-        let link = made["link"].as_str().unwrap_or_default();
+        // It opens this page. Others give the one on the internet, which may not come here.
+        let offer = (made["link"].as_str()).and_then(|link| link.split_once('#'));
+        let link = &format!("{url}/#{}", offer.map_or("", |(_, offer)| offer));
         let told = Envelope::Event {
             sub_id: id.to_owned(),
             topic: "web.open".into(),

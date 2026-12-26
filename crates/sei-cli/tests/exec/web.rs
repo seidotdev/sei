@@ -20,14 +20,14 @@ use std::{
 };
 
 /// `sei web` that is ready, and the link for a browser.
-struct Web {
+pub struct Web {
     command: Child,
-    link: String,
-    port: u16,
+    pub link: String,
+    pub port: u16,
 }
 
 impl Web {
-    fn open(dir: &Path) -> Self {
+    pub fn open(dir: &Path) -> Self {
         let free = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = free.local_addr().unwrap().port();
         drop(free);
@@ -43,6 +43,8 @@ impl Web {
             "{said}"
         );
         let link = said.lines().last().unwrap().to_owned();
+        // It opens this page, and not one on the internet.
+        assert!(link.starts_with(&format!("http://127.0.0.1:{port}/#pair=")));
         Self {
             command,
             link,
@@ -82,7 +84,7 @@ impl Drop for Web {
     }
 }
 
-fn start(dir: &Path, more: &[&str], tests: &[(&str, &str)]) -> Resident {
+pub fn start(dir: &Path, more: &[&str], tests: &[(&str, &str)]) -> Resident {
     let mut start = command(dir, "hang", &[&["daemon", "start"], more].concat());
     let start = start
         .env("SEI_TEST_LOOPBACK", "1")
