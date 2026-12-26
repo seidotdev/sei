@@ -270,6 +270,19 @@ impl Client {
         idle
     }
 
+    /// Look for the Space at the official relay too, once, and remember what it says about where it is.
+    /// Only for when the user asks to try again: its Owner may have signed in there while this device
+    /// was away. By itself a device goes to no relay that its Space did not name.
+    pub async fn retry(&self) -> Result<(), Error> {
+        match &*self.to {
+            To::In(dir, name) => spaces::retry(dir.as_path(), name, spaces::OFFICIAL).await?,
+            To::Kept(kept, name) => spaces::retry(&**kept, name, spaces::OFFICIAL).await?,
+            // No relay leads to this machine.
+            To::Here(_) => drop(self.to.connect(Class::Control).await?),
+        }
+        Ok(())
+    }
+
     /// Send one HTTP request to the Space, such as `POST /ag-ui`, and get the answer as it comes.
     /// It is sent once: whether a request whose connection was lost was carried out is not known.
     /// Requests made at the same time never wait for each other: each has a connection to itself

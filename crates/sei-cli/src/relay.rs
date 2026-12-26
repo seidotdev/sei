@@ -38,7 +38,9 @@ pub async fn run(home: &Path, action: Relay) -> Result<(), LinkError> {
                 "interval": made["interval"], "wait": true });
             let done = crate::call(home, "relay.collect", wait, None).await?;
             println!(
-                "Signed in. Paired devices can reach this Space through {} from now on.",
+                "Signed in. Paired devices can reach this Space through {} from now on. Those that \
+                 are connected know it already. One that is away finds it with `sei space retry \
+                 <name>`, or when its user has its app try again.",
                 done["relay"].as_str().unwrap_or_default()
             );
         }

@@ -221,10 +221,13 @@ async fn reach(
         ));
     }
     let hint = match &relay {
-        None => Some(
-            "It uses no relay, so it was only looked for on the local network and Tailscale. Go \
-             back there, or run `sei relay login` or `sei space set-relay` on its machine",
-        ),
+        None => Some(format!(
+            "It uses no relay, as far as is known here, so it was only looked for on the local \
+             network and Tailscale. Go back there, or run `sei relay login` on its machine and then \
+             `sei space retry {}` here. If it has a relay of your own, `sei space link` there gives \
+             a link that leads this device to it",
+            known.name
+        )),
         Some(_) => None,
     };
     let peer = Peer::shared(&key, home.folder()?.as_deref(), relay).await?;
@@ -363,6 +366,31 @@ pub async fn connect_for(
         }
     }
     Err(why)
+}
+
+/// Look for the Space called `name` at the relay `official` too, once, because somebody asked for that,
+/// and remember what it says about where it is. No device goes there by itself: the Space may have
+/// signed in there while this device was away, and that relay learns of this device now.
+pub async fn retry(
+    home: &(impl Place + ?Sized),
+    name: &str,
+    official: &str,
+) -> Result<(), LinkError> {
+    let known = find(home, name)?;
+    let mut there = known.clone();
+    there.paths.relay_url = Some(official.to_owned());
+    let found = async {
+        let over = reach(home, &there, Protocol::Deck).await?;
+        Connection::greet(stream(&over, Class::Control).await?, over.clone()).await
+    };
+    let found = found.await.map_err(|e| match e {
+        LinkError::Unreachable(why) if known.paths.relay_url.is_none() => LinkError::Unreachable(
+            format!("{why}. Its machine is off, or `sei relay login` was not run there"),
+        ),
+        e => e,
+    })?;
+    learned(home, &known, &found.ready).map(drop)?;
+    Ok(())
 }
 
 /// Remember what the Space called `name` says about where it is.

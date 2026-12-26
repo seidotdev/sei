@@ -22,7 +22,7 @@ While a device is paired, the daemon answers at UDP port 7345: see [`listen`](./
 - **No waiting for timeouts**: All paths are tried at the same time, so none has to fail before the next one starts.
 - **Automatic upgrade & fallback**: A connection moves to a better path while it is in use, such as from the relay to your Wi-Fi, and to another one when its path goes silent for 5 seconds. Your session goes on.
 - **Visible path**: `sei device list` shows how each device is connected now. A badge for it in the apps is planned.
-- **No relay unless you name one**: A device goes only to the relay that its Space names. Without one it looks on the local network and Tailscale, and contacts nobody else.
+- **No relay unless you name one**: A device goes only to the relay that its Space names. Without one it looks on the local network and Tailscale, and contacts nobody else. Only `sei space retry <name>`, or the user of an app who asks for that, has it look at the official relay once.
 
 Your `sei daemon` makes an **outbound** connection to the relay, and your phone or laptop meets it there. No inbound ports ever need to be opened on your computer.
 
@@ -40,7 +40,7 @@ Your `sei daemon` makes an **outbound** connection to the relay, and your phone 
 
 ## Using a Relay
 
-> A free official relay is planned. The owner of a Space will have to sign in there once, with `sei relay login`, and no device ever has to. It does not run yet, so for now [run your own](#self-hosting-sei-relay-100-open-source) and [name it](#pointing-sei-daemon-to-your-self-hosted-relay).
+> A free official relay is planned. The owner of a Space will have to sign in there once, with `sei relay login`, and no device ever has to. A device that was away meanwhile finds the Space with `sei space retry <name>`. It does not run yet, so for now [run your own](#self-hosting-sei-relay-100-open-source) and [name it](#pointing-sei-daemon-to-your-self-hosted-relay).
 
 ### Enable via the Desktop App (planned)
 

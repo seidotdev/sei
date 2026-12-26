@@ -1,7 +1,7 @@
 //! Signing in for the official relay, against stand-ins for the sign-in service and that relay.
 //! Neither of them exists yet, and nothing here leaves this machine.
-use super::quic::{LONG, Phone, SOON, call, code, ended, follow_link, here, invite, until};
-use super::remote::{devices, run};
+use super::quic::{LONG, Phone, SOON, code, ended, follow_link, here, invite, until};
+use super::remote::{devices, forge, paired, run, there};
 use super::transfer::{PASS, done, receive, secret, stop, used};
 use super::*;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -220,13 +220,18 @@ pub(super) async fn status(dir: &Path) -> Value {
     here(dir, "relay.status", json!({})).await.unwrap()
 }
 
-/// What `known` has for the Space, tried from where only the relay leads. That is what an
-/// application does when its user asks it to try again.
-async fn away(phone: &Phone, relay: &str) -> Phone {
-    let mut known = phone.known.clone();
-    known.paths.relay_url = Some(relay.to_owned());
-    let (far, peer) = (true, Phone::open(&known, true).await);
-    Phone { known, far, peer }
+fn retry(device: &Path, relay: &str) -> (i32, String, String) {
+    let mut retry = command(device, "hang", &["space", "retry", "work"]);
+    retry.env("SEI_TEST_LOOPBACK", "1");
+    let out = retry
+        .env("SEI_TEST_OFFICIAL", format!("- {relay}"))
+        .output();
+    let out = out.unwrap();
+    (
+        out.status.code().unwrap(),
+        text(&out.stdout),
+        text(&out.stderr),
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -240,14 +245,29 @@ async fn the_owner_signs_in_once_and_no_device_has_to_do_anything_for_it() {
     let _daemon = start(dir, &service, &relay, &[]);
 
     // Paired while there is no relay at all: nobody is led to one, or goes there.
-    let (mut near, id) = Phone::paired(dir, false).await;
+    let (mut near, _) = Phone::paired(dir, false).await;
     assert_eq!(near.known.paths.relay_url, None);
-    let far = away(&near, &relay).await;
-    assert!(matches!(
-        far.dial(Protocol::Deck).await,
-        Err(LinkError::Unreachable(why)) if why.contains("space-offline")
-    ));
-    far.peer.close().await;
+    // One that is somewhere else by now goes to the official relay only when it is asked to, once.
+    let (device, _) = paired(dir, "away", &[]);
+    let device = device.path();
+    forge(device, |space| {
+        space["addresses"] = json!(["127.0.0.1:1"]);
+    });
+    let seen = || {
+        let seen = door.0.lock().unwrap();
+        seen.here.len() + seen.away.len()
+    };
+    let (code, _, said) = there(device, &["agents"]);
+    assert!(code != 0 && said.contains("sei relay login"), "{said}");
+    assert!(said.contains("sei space retry work"), "{said}");
+    assert_eq!(seen(), 0);
+    let (code, _, said) = retry(device, &relay);
+    assert!(code != 0 && said.contains("space-offline"), "{said}");
+    assert!(said.contains("sei relay login"), "{said}");
+    let before = seen();
+    assert_ne!(before, 0);
+    assert_ne!(there(device, &["agents"]).0, 0);
+    assert_eq!(seen(), before);
     let set = here(dir, "space.set_relay", json!({ "url": relay })).await;
     assert!(matches!(set, Err(LinkError::Refused(e)) if e.message.contains("sei relay login")));
     let is = status(dir).await;
@@ -290,31 +310,32 @@ async fn the_owner_signs_in_once_and_no_device_has_to_do_anything_for_it() {
     for part in [&relay, "yes", "connected", &HEXLOWER.encode(&space)] {
         assert!(told.contains(part), "{told}");
     }
-    // Whoever is connected hears of the relay at once, and whoever was away finds it with what it
-    // got when it was paired.
+    // Whoever is connected hears of the relay at once.
     assert!(!matches!(ended(&over).await, LinkError::Refused(_)));
     near.come().await.unwrap();
     assert_eq!(near.known.paths.relay_url.as_deref(), Some(&*relay));
-    // It is the same device, and a relay serves only the newest connection with a key.
-    near.peer.close().await;
-    let mut far = away(&far, &relay).await;
-    let over = far.come().await.unwrap();
-    let list = call(&over, "device.list", json!({})).await.unwrap();
-    assert_eq!(list["devices"].as_array().unwrap().len(), 1);
-    assert_eq!(list["devices"][0]["id"], *id);
+    // Whoever was away finds it with what it got when it was paired, and keeps that.
+    let before = seen();
+    assert_ne!(there(device, &["agents"]).0, 0);
+    assert_eq!(seen(), before);
+    let (code, _, said) = retry(device, &relay);
+    assert_eq!(code, 0, "{said}");
+    done(there(device, &["agents"]));
+    assert!(run(device, &["space", "list"]).1.contains(&relay));
+    assert_eq!(devices(dir).len(), 2);
     // A new one never signs in either.
     let (mut new, offer) = Phone::new(&invite(dir, json!({})).await, true).await;
     new.pair(&offer, DeviceKind::Android).await;
-    new.come().await.unwrap().close();
+    let over = new.come().await.unwrap();
 
     // To leave asks nobody, and takes nothing but the way through that relay.
     let (before, asked) = (devices(dir), service.reached());
     assert!(run(dir, &["relay", "logout"]).1.contains("Signed out"));
     assert!(!file.exists());
     timeout(LONG, over.closed()).await.unwrap();
-    assert!(new.dial(Protocol::Deck).await.is_err());
-    far.peer.close().await;
-    near.peer = Phone::open(&near.known, false).await;
+    // It is told there, and has no way then.
+    assert!(new.come().await.is_err());
+    assert_eq!(new.known.paths.relay_url, None);
     near.come().await.unwrap();
     assert_eq!(near.known.paths.relay_url, None);
     let names = |all: Vec<Value>| all.into_iter().map(|d| d["id"].clone()).collect::<Vec<_>>();
@@ -323,7 +344,12 @@ async fn the_owner_signs_in_once_and_no_device_has_to_do_anything_for_it() {
     assert_eq!(service.reached(), asked);
     // Another account is as good.
     sign_in(dir, &service, 8);
-    until("the relay to be used", async || new.come().await.is_ok()).await;
+    until("the relay to be used", async || {
+        status(dir).await["state"] == "connected"
+    })
+    .await;
+    follow_link(&mut new, dir).await;
+    new.come().await.unwrap();
 
     let log = fs::read_to_string(dir.join("space/daemon.log")).unwrap();
     for hidden in ["BCDF", &certificate, &certificate[60..90]] {
@@ -485,19 +511,16 @@ async fn devices_find_a_space_again_after_a_move_and_after_the_relay_or_the_comp
     // there, which is not that somebody has to sign in.
     drop(up);
     timeout(LONG, over.closed()).await.unwrap();
-    // A relay serves only the newest connection with a key.
-    phone.peer.close().await;
     server.shutdown().await.unwrap();
     let (server, _, door) = official(Some(at)).await;
-    let phone_waits = away(&phone, &relay).await;
-    match phone_waits.dial(Protocol::Deck).await {
+    match phone.dial(Protocol::Deck).await {
         Err(LinkError::Unreachable(why)) => assert!(why.contains("space-offline"), "{why}"),
         other => panic!("{:?}", other.is_ok()),
     }
     assert!(door.0.lock().unwrap().here.is_empty());
     let _up = start(to, &service, &relay, &[]);
     until("the phone to be back", async || {
-        phone_waits.dial(Protocol::Deck).await.is_ok()
+        phone.dial(Protocol::Deck).await.is_ok()
     })
     .await;
     // Also when only the relay was gone. Whoever was refused there tries again after a pause that
@@ -509,7 +532,7 @@ async fn devices_find_a_space_again_after_a_move_and_after_the_relay_or_the_comp
     })
     .await;
     let back = async {
-        while phone_waits.dial(Protocol::Deck).await.is_err() {
+        while phone.dial(Protocol::Deck).await.is_err() {
             sleep(SOON).await;
         }
     };

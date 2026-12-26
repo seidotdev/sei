@@ -218,6 +218,12 @@ impl SeiClient {
         Ok(answer.to_string())
     }
 
+    /// Look for the Space at the official relay too, once, and remember where it is. Only for when
+    /// the user asks to try again.
+    pub async fn retry(&self) -> Result<(), Error> {
+        self.0.retry().await
+    }
+
     /// Send one HTTP request to the Space, such as `POST /ag-ui`. It is sent once.
     pub async fn http(
         &self,

@@ -24,6 +24,14 @@ pub fn choose(home: &Path, name: Option<String>) -> io::Result<()> {
     Ok(())
 }
 
+/// The official relay. Tests have one of their own.
+fn official() -> String {
+    let test = |name| std::env::var(name).ok().filter(|_| cfg!(debug_assertions));
+    let own = test("SEI_TEST_LOOPBACK").and_then(|_| test("SEI_TEST_OFFICIAL"));
+    let own = own.and_then(|both| Some(both.split_once(' ')?.1.to_owned()));
+    own.unwrap_or_else(|| spaces::OFFICIAL.into())
+}
+
 pub fn chosen() -> Option<&'static str> {
     CHOSEN.get()?.as_deref()
 }
@@ -105,6 +113,9 @@ pub enum Space {
     Remove { name: String },
     /// Use a paired Space whenever `--host` is not given. `local` is the one on this machine.
     Switch { name: String },
+    /// Look for a paired Space at the official relay too, once, such as after `sei relay login` was
+    /// run on its machine while this one was away.
+    Retry { name: String },
     /// Have paired devices reach this Space through another relay. They need no new pairing.
     SetRelay { url: String },
     /// Print where this Space is, for a paired device that lost it. The link gives no access.
@@ -308,6 +319,10 @@ pub async fn space(home: &Path, action: Space) -> Result<(), LinkError> {
                 "local" => println!("Commands use the Space on this machine."),
                 name => println!("Commands use {name}. `sei space switch local` goes back."),
             }
+        }
+        Space::Retry { name } => {
+            spaces::retry(home, &name, &official()).await?;
+            println!("{name} answers. This device knows where it is from now on.");
         }
         Space::SetRelay { url } => {
             here_only()?;
