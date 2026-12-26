@@ -620,7 +620,7 @@ async fn a_device_from_before_the_upgrade_goes_on_as_itself() {
 async fn a_worker_is_asked_for_work_and_asks_for_nothing_itself() {
     let (dir, _repo, _project) = space();
     let dir = dir.path();
-    configure(dir, None);
+    configure(dir, Some(&relay(None, None).0));
     let _daemon = resident(dir, &dir.join("turns.log"));
     let link = invite(dir, json!({ "worker": true, "label": "box" })).await;
     let (mut machine, offer) = Phone::new(&link, false).await;
@@ -644,6 +644,24 @@ async fn a_worker_is_asked_for_work_and_asks_for_nothing_itself() {
     let mut own = opener.open(&list, Class::Control).await.unwrap();
     let nothing = timeout(LONG, streams::hear::<Value>(&mut own)).await;
     assert!(nothing.unwrap().is_err());
+
+    // What it has passed on may hang for ever, and still holds up nothing once it is gone.
+    let hangs = dir.join("space/proxy.sock");
+    let _ = fs::remove_file(&hangs);
+    let hangs = tokio::net::UnixListener::bind(&hangs).unwrap();
+    let proxy = json!({ "op": "proxy" });
+    let mut asks = opener.open(&proxy, Class::Terminal).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut asks, b"GET /llm HTTP/1.1\r\n")
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::shutdown(&mut asks).await.unwrap();
+    let _hangs = timeout(LONG, hangs.accept()).await.unwrap().unwrap();
+    let url = relay(None, None).0;
+    (here(dir, "space.set_relay", json!({ "url": url })).await).unwrap();
+    until("the relay to be used", async || {
+        super::relay::status(dir).await["state"] == "connected"
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

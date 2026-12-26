@@ -551,6 +551,8 @@ impl Host for Door {
             tokio::select! {
                 () = hosts::forward(&shared.path, Box::new(stream)) => {}
                 () = async { let _ = closing.wait_for(|closing| *closing).await; } => {}
+                // What it passes on may hang, and would not see that.
+                _ = from.closed() => {}
             }
             return;
         }
