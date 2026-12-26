@@ -15,6 +15,7 @@ Sei is an Agent Development Environment for running and steering coding agents a
 - **Storage behind async traits.** Control logic accesses persistence only through `sei-store` async domain traits; keep SQL, PRAGMAs, and full-text search internals inside the storage adapter crate.
 - **Single-source clients.** Keep `sei-client-core` sans-I/O and `wasm32`-clean. All SDKs and native shells build on `sei-client-core` and `sei-client` rather than re-implementing framing or cryptography.
 - **Standard open extensions.** Keep built-in services as regular modules in `sei-control` and `sei-worker`; expose third-party extensibility through standard MCP, `SKILL.md`, CLI, webhooks, `sei acp`, and plugins. A plugin never runs inside the daemon: each call is a sandboxed process that gets only what the user approved.
+- **Copied files say so.** Another project's name appears only in `NOTICE`, `LICENSE-APACHE` and the header of a file copied from it. That file keeps its license header, with a `Source:` line (the original file's URL with the full commit) and `Modified by Sei.` in the same comment. Its crate has `license = "MIT AND Apache-2.0"` and its own copies of both files. `scripts/check-public.py` checks this.
 
 ## Runtime & Security Invariants
 

@@ -45,4 +45,10 @@ wrong = [p["name"] for p in packages
     if p["source"] is None and p["publish"] != [] and p["rust_version"] != oldest]
 if wrong:
     sys.exit(f"these must have the rust-version of the workspace, {oldest}: {wrong}")
+# crates.io refuses a crate that depends on a git repository, even an optional or a development
+# dependency. So clients pass grants on as text and never look into them.
+wrong = [p["name"] for p in packages if p["source"] is None and p["publish"] != []
+    and any(d["name"] == "sei-relay-grant" for d in p["dependencies"])]
+if wrong:
+    sys.exit(f"these are published, so they must not use sei-relay-grant: {wrong}")
 '

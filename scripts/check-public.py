@@ -1,4 +1,5 @@
-"""Keep what is not public out of the files and commit messages of this repository.
+"""Keep what is not public out of the files and commit messages of this repository, and make every
+copied file say where it comes from.
 
 `check-public.py --hash "Some Name"` prints the line to add below for a name that must not appear.
 """
@@ -46,7 +47,13 @@ NAMES = {
     "fc5d59d6913ddf04",
 }
 WORD = re.compile(r"[A-Za-z][a-z]*[0-9]*|[0-9]+")
-SKIPPED = ("vendor/", "Cargo.lock", "LICENSE", "scripts/check-public.py")
+SKIPPED = {"Cargo.lock", "LICENSE", "LICENSE-APACHE", "NOTICE", "check-public.py"}
+# What the header of a copied file must have.
+ORIGIN = {
+    "its original license": re.compile(r"Apache License, Version 2\.0"),
+    "the full commit it comes from": re.compile(r"\b[0-9a-f]{40}\b"),
+    "that it is modified": re.compile(r"\bmodified\b", re.IGNORECASE),
+}
 
 
 def hashed(name: str) -> str:
@@ -67,6 +74,35 @@ def found(text: str):
                 yield number, name
 
 
+def header(text: str) -> str:
+    """The comment that a file starts with, up to its first blank line."""
+    lines = []
+    for line in text.splitlines():
+        if not re.match(r"\s*(/\*|\*|//(?![/!])|#(?!!?\[)|--|<!--)", line):
+            break
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def missing_origin(top: str) -> list[str] | None:
+    """What the header of a copied file does not say. None for a file of our own."""
+    names = [what for _, what in found(top) if not LABELS.fullmatch(what)]
+    if not names and not ORIGIN["its original license"].search(top):
+        return None
+    return [what for what, pattern in ORIGIN.items() if not pattern.search(top)]
+
+
+def package_problems(crate: Path):
+    """What the package of a crate with a copied file does not have."""
+    if tomllib.loads((crate / "Cargo.toml").read_text())["package"].get("license") != "MIT AND Apache-2.0":
+        yield 'needs license = "MIT AND Apache-2.0"'
+    # Copies, not links: Windows checks a link out as a file that holds only its target.
+    for name in ("LICENSE-APACHE", "NOTICE"):
+        copy = crate / name
+        if not copy.is_file() or copy.read_bytes() != Path(name).read_bytes():
+            yield f"needs a copy of {name}"
+
+
 def used() -> set[str]:
     """Packages that a crate here uses directly. Code cannot do that without their names."""
     crates = [tomllib.loads(path.read_text()) for path in Path("crates").glob("*/Cargo.toml")]
@@ -84,21 +120,43 @@ def main() -> int:
     for sample in ["SampleRival", "sample-rival/x", "as Sample Rival does", "see ADR" + "-0001"]:
         assert list(found(sample)), sample
     assert not list(found("a sample of rivals, ticket 7"))
+    copy = f"/*\n * Apache License, Version 2.0\n * Source: sample-rival/{'a' * 40}/x.rs\n * Modified by Sei.\n */"
+    assert missing_origin(header(copy + "\nfn main() {}")) == []
+    for line in range(1, 4):
+        lines = copy.splitlines()
+        del lines[line]
+        assert missing_origin(header("\n".join(lines))), lines
+    assert missing_origin(header("// Our own.\n\n// SampleRival")) is None
     bad = 0
     dependencies = used()
+    crates_with_copies = set()
     # New files count too, so that it also works before a commit.
     for path in git("ls-files", "--cached", "--others", "--exclude-standard").splitlines():
-        if path.startswith(SKIPPED) or not Path(path).is_file():
+        if path.startswith("vendor/") or Path(path).name in SKIPPED or not Path(path).is_file():
             continue
         try:
             text = Path(path).read_text()
         except UnicodeDecodeError:
             continue
         in_code = path.endswith((".rs", "/Cargo.toml"))
-        for number, what in [*found(path), *found(text)]:
+        top = header(text)
+        missing = missing_origin(top)
+        for what in missing or []:
+            print(f"{path}: a copied file, but its header does not say {what}")
+            bad += 1
+        if missing is not None and path.startswith("crates/"):
+            crates_with_copies.add(Path(*Path(path).parts[:2]))
+        # Only there may a copied file name the project it comes from.
+        origin = len(top.splitlines()) if missing == [] else 0
+        inside = (hit for hit in found(text) if hit[0] > origin or LABELS.fullmatch(hit[1]))
+        for number, what in [*found(path), *inside]:
             if in_code and what in dependencies:
                 continue
             print(f"{path}:{number}: {what}")
+            bad += 1
+    for crate in sorted(crates_with_copies):
+        for problem in package_problems(crate):
+            print(f"{crate}: has a copied file, so it {problem}")
             bad += 1
     for commit in git("log", "--format=%h%x00%B%x01").split("\x01"):
         name, _, message = commit.strip().partition("\0")
@@ -106,7 +164,7 @@ def main() -> int:
             print(f"commit {name}: {what}")
             bad += 1
     if bad:
-        print(f"{bad} places name something that is not public", file=sys.stderr)
+        print(f"{bad} places to correct", file=sys.stderr)
     return min(bad, 1)
 
 

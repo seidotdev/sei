@@ -32,6 +32,7 @@ for triple in "$@"; do
     esac
 done
 if [ -d "$work/lib/$host" ]; then cp "$target/$host/release/$shared" "$work/lib/$host"; fi
-cp LICENSE "$work"
-tar -C "$work" -czf "$out/sei-client-$version.tar.gz" LICENSE swift kotlin lib
+# It holds sei-link, which has files under the second license.
+cp LICENSE LICENSE-APACHE NOTICE "$work"
+tar -C "$work" -czf "$out/sei-client-$version.tar.gz" LICENSE LICENSE-APACHE NOTICE swift kotlin lib
 echo "$out/sei-client-$version.tar.gz"
