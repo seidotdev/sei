@@ -78,7 +78,7 @@ A Goal that you made with `--ongoing` goes on until you end it. One without it e
 - **Slack & Discord** — Mentions, channel messages, or slash commands (works behind NAT without exposing a public URL via Socket Mode / Gateway)
 - **Feishu / Lark** — Messages over the platform's event stream (also works behind NAT)
 - **Telegram & Email** — Incoming messages routed to a designated Bot
-- **Webhooks** — Custom HTTP triggers from external services. A home machine without a public IP can receive webhooks through your self-hosted relay (see [Relay](../relay.md#receiving-webhooks-behind-nat)).
+- **Webhooks** — Custom HTTP triggers from external services. A home machine without a public IP needs [a public HTTPS address](../cli/commands.md#events) for them.
 
 To control which events wake a Bot and which are only stored as context, see [When a Bot Wakes Up](./bots-and-sessions.md#when-a-bot-wakes-up).
 

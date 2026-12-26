@@ -147,7 +147,7 @@ Take `link` from the answer of the second one and give it to `pair`. It works on
 - **Closing your application leaves Sei running.** Start `--hold` so that it outlives your windows. Every window, and every other application, uses the same Space.
 - **For a new version,** install it in Linux and run `wsl.exe --shell-type login -- sei daemon upgrade`. Only one of the two versions ever writes. `--hold` goes on.
 - **Never open the files of a Space from Windows,** such as through `\\wsl.localhost`. Windows does not see the locks on them.
-- **`127.0.0.1` leads nowhere?** Then WSL does not pass connections on, or another program has the port. A pairing never connects to the wrong program, because the Space has to prove its key.
+- **The Space is not found after WSL started again?** Linux may have another address then. Give a new link from `sei space link` to `find_again`. A pairing never connects to the wrong program, because the Space has to prove its key.
 
 ### Pages of a service
 
@@ -440,7 +440,7 @@ A request is sent once. If its connection is lost, send the same one again, with
 
 The device can do what it was [given](../cli/commands.md#rights-of-a-device), and `/ag-ui/capabilities` lists only that. When its rights change, its answers are cut off, and it can connect again at once.
 
-Without pairing, a machine on your network can only ask for `/ag-ui/capabilities`, and learns no more than the versions and how to pair. A run is refused with `401`. There is no way around the verified connection.
+Without pairing, a machine on your network gets no answer to any of this. There is no way around the verified connection.
 
 ### Talk with an agent somewhere else
 
@@ -449,11 +449,11 @@ It works the other way round too: a Bot can stand for an agent that runs on anot
 ## Build the packages
 
 ```bash
-scripts/pack-web.sh out                             # out/sei_dev-sdk-0.1.0.tgz
-scripts/pack-native.sh out aarch64-apple-ios        # out/sei-client-0.1.0.tar.gz
+scripts/pack-web.sh out                             # out/sei_dev-sdk-0.2.0.tgz
+scripts/pack-native.sh out aarch64-apple-ios        # out/sei-client-0.2.0.tar.gz
 ```
 
-Install the first one with `npm install ./sei_dev-sdk-0.1.0.tgz`, to try a change of your own. The second one has the Swift and Kotlin source, and a library for each Rust target you name.
+Install the first one with `npm install ./sei_dev-sdk-0.2.0.tgz`, to try a change of your own. The second one has the Swift and Kotlin source, and a library for each Rust target you name.
 
 ## A whole application
 

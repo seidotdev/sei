@@ -10,7 +10,7 @@ Sei is designed so you can delegate real engineering work to AI agents without h
 Every connection between your devices, remote Workers, and `sei daemon` is authenticated and end-to-end encrypted using **device-local cryptographic public keys**, paired directly via QR code or one-time pairing link (`sei device pair`) with zero cloud account required:
 
 - **Dedicated keys — your `~/.ssh` keys stay untouched**: Sei generates its own purpose-separated encryption and signing keys and never reads or reuses your personal `~/.ssh` private keys. An application can keep its key in the keychain of the system. The `sei` command keeps its own in a file that only you can read. Unattended background `sei daemon` and remote `sei worker` services store dedicated owner-only (`0600`) identity files so headless servers restart cleanly without interactive unlock prompts, while a local Worker on the same machine communicates over an owner-only local socket with no extra keys (co-located same-user interactive processes share the owner's local trust domain; capability isolation and anti-self-approval apply strictly to sandboxed executions and remote Workers).
-- **Works offline and across networks**: Once paired, your devices connect directly over LAN, Tailscale, or the open-source `sei-relay` using their pinned public keys, and you can revoke any individual device immediately:
+- **Works offline and across networks**: Once paired, your devices connect directly, over LAN, Tailscale or the internet, or through the open-source `sei-relay`, using their pinned public keys, and you can revoke any individual device immediately:
 
 ```bash
 sei device list

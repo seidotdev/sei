@@ -1,6 +1,6 @@
 {
   "name": "@sei_dev/sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Use a Sei Space from a web page",
   "license": "MIT",
   "repository": "github:seidotdev/sei",

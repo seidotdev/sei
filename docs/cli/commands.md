@@ -42,7 +42,7 @@ sei --home ~/.sei-work daemon status
 | Command | Description |
 |---|---|
 | `sei device pair [--scope <id>,...] [--allow <right>,...] [--label <name>] [--json]` | Invite one device: prints a link, and a QR code in a terminal. It works once, for 5 minutes, and is gone after five wrong tokens. Whoever has it gets access, so do not post it anywhere. The link says where this Space is, and names its [relay](../relay.md) if it has one. `--scope` gives access to only the projects and Sessions with these full IDs; such a device can read, stop, take inputs back, fork and rewind there, but cannot have anything run. `--allow` gives exactly the [rights](#rights-of-a-device) that you name, or `all`, instead of the usual ones. Only your own devices can be paired; another `--preset` than `owner` is refused |
-| `sei device pair --replace <dev-id> [--json]` | Let a device that was paired before an upgrade in again, as the one it was. It keeps its name, its rights and all that it set up or approved. The device that uses the link has to be of the same kind. For a Worker, use the link with `sei worker join`: its workspaces stay |
+| `sei device pair --replace <dev-id> [--json]` | Let a device that was paired [before an upgrade](../troubleshooting/index.md#after-an-upgrade-from-01) in again, as the one it was. It keeps its name, its rights and all that it set up or approved. The device that uses the link has to be of the same kind. For a Worker, use the link with `sei worker join`: its workspaces stay |
 | `sei device list [--json]` | List paired devices, also the revoked ones. A device that is connected shows how: on the local network (`lan`), over `tailscale`, `direct` over the internet, or through a `relay`. The others show when they were last connected, or that they have to be paired again |
 | `sei device access <dev-id> --allow <right>,... [--scope <id>,...]` | Give a paired device exactly these [rights](#rights-of-a-device) from now on. Its connection ends, and what it follows ends with it. It comes back with the new rights |
 | `sei device revoke <dev-id> [--reason lost_device\|manual_revoke\|rotated]` | End a device's access, and that of every device it let in. It is disconnected within a second and cannot come back. Turns that run go on; its inputs that still wait are paused, and are never sent. Whatever may be done without asking because this device said so ends too: by a Bot, by a check, with [credentials that Sei keeps](#credentials-that-sei-keeps), and in requests of plugins. An answer in a channel that it wrote or approved, and that has not gone out, stays here. A Task or a check that it gave a [schedule](#scripting-mcp--acp) stops running by itself, and a card in `sei feed` asks you whether it goes on. Everything else that it set stays, so look through it after you lost a device: plugins that it installed or turned on, with what starts them, whether a [race](#races) picks its winner by itself, the environment variables that agents get, and what a Bot may read |
@@ -88,12 +88,10 @@ The daemon stays up while a device is paired. For as long as one is paired or in
 
 A device connects directly where that works, also through most home routers once both are at a [relay](../relay.md). It goes to a relay only if the Space names one. Then one `sei` at a time on each device uses it for that Space: a second one that runs meanwhile looks on the local network and Tailscale only, and says so if it finds nothing.
 
-Everything else listens on this machine only. To use one address of this machine, or to let web pages connect to it, write in `config.toml`:
+Everything else listens on this machine only. To answer devices at one address only, write in `config.toml`:
 
 ```toml
 listen = "192.168.1.20:7345" # one private address of this machine; public ones are refused
-host_names = ["desk.local"] # names, besides addresses, that devices may use for it
-web_origins = ["https://deck.example"] # web pages that may connect to it; none may otherwise
 ```
 
 An application of your own can be a paired device too, with the [client libraries](../sdk/quickstart.md).

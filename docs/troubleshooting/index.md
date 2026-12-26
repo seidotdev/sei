@@ -29,7 +29,25 @@ Sei diagnoses connection issues step by step:
 1. **Daemon running?** Run `sei daemon status` on your host computer.
 2. **Device still paired?** Run `sei device list` and verify your phone or laptop has not been revoked.
 3. **Network path reachable?** Sei automatically tries LAN → Tailscale / direct IP → encrypted Relay. If a corporate firewall blocks direct paths, name a relay with `sei space set-relay <url>`. `sei host ping <name>` shows how each path went (see [Relay Troubleshooting](../relay.md#troubleshooting)).
-4. **Clock skew?** Make sure automatic date & time is enabled on both devices, as encrypted handshakes reject large clock drift.
+4. **Clock skew?** Make sure automatic date & time is enabled on both devices. A relay refuses an invitation from a computer whose clock is wrong.
+5. **Upgraded from 0.1?** Then each device has to be [paired once more](#after-an-upgrade-from-01).
+
+---
+
+## After an Upgrade from 0.1
+
+Version 0.2 connects devices in a new way, which 0.1 does not know. Your Sessions, Tasks and settings stay, and so do Spaces that you exported.
+
+1. **Upgrade both ends together:** the Space's machine, every other machine with `sei`, each Worker, and applications with a client library. A 0.1 and a 0.2 cannot connect to each other.
+2. **Pair each device once more.** `sei device list` on the Space's machine shows which ones need it. For each of them, run `sei device pair --replace <dev-id>` there. The device keeps its name, its rights, and all that it set up or approved.
+3. **Use the link on that device.** On another machine with `sei`, run `sei space add '<link>' --name <name>` with the name it had. On a Worker, run `sei worker join '<link>'`: its workspaces stay. Links that 0.1 made do not work any more.
+
+What else is different:
+
+- **UDP port 7345, no longer TCP.** While a device is paired, Sei answers there on every address of the machine. If a firewall is on, allow it. [`listen`](../cli/commands.md#spaces--pairing) narrows it to one address.
+- **Web pages need a [relay](../relay.md).** A browser cannot connect to the Space directly any more.
+- **A relay of 0.1 does not work.** Run the new [`sei-relay`](../relay.md#self-hosting-sei-relay-100-open-source), and name it with `https://`. Sei ignores addresses with `ws://` or `wss://`, and says so once in `daemon.log`.
+- **`host_names` and `web_origins` in `config.toml` do nothing.** You can delete them.
 
 ---
 

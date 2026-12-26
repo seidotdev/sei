@@ -105,6 +105,6 @@ In Sei, each `sei daemon` is a **Space**. You can connect to multiple Spaces at 
 
 ## Relay & Self-Hosting
 
-When your phone, laptop, or remote Workers sit behind separate networks without a direct LAN or Tailscale path, **`sei-relay`** provides end-to-end encrypted traversal with zero port forwarding and zero cloud account. You run the open-source `sei-relay` yourself. A free public relay and a Docker image are planned.
+When your phone, laptop, or remote Workers sit behind separate networks without a direct LAN or Tailscale path, **`sei-relay`** provides end-to-end encrypted traversal with zero port forwarding and zero cloud account. You run the open-source `sei-relay` yourself. A free official relay is planned.
 
 See the dedicated **[Relay Guide](../relay.md)** for full setup, security guarantees, and self-hosting configuration.

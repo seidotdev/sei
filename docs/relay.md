@@ -31,9 +31,9 @@ Your `sei daemon` makes an **outbound** connection to the relay, and your phone 
 ## Security & Privacy Guarantees
 
 - **End-to-end encrypted**: Every prompt, diff, terminal stream, and approval card is encrypted between your paired devices before it ever touches the relay.
-- **Zero-knowledge relay**: The relay server only forwards encrypted packets. Even if a relay server is compromised, it cannot read your code or modify messages without detection. It does see which network addresses connect to which Space's route, when, and how much passes.
-- **Zero-account public-key pairing**: Pair devices directly via QR code or a one-time pairing link — first-time pairing uses the same end-to-end encrypted handshake inside an isolated pairing-only state (consuming the one-time token and registering the device only after encrypted key confirmation), and the relay never sees plaintext data.
-- **Instant, authenticated per-device revocation**: If you lose your phone, revoke just that device (`sei device revoke <id>`) — its connection is terminated within a second without affecting your other devices. Permanent revocation is delivered inside an authenticated handshake response so an untrusted relay cannot spoof a disconnect code to wipe your local pairing.
+- **Zero-knowledge relay**: The relay server only forwards encrypted packets. Even if a relay server is compromised, it cannot read your code or modify messages without detection. It does see which devices and Spaces talk to each other, from which network addresses, when, and how much passes.
+- **Zero-account public-key pairing**: Pair devices directly via QR code or a one-time pairing link — first-time pairing uses the same end-to-end encrypted connection, on which an unknown device can do nothing but use its one-time invitation, and the relay never sees plaintext data.
+- **Instant, authenticated per-device revocation**: If you lose your phone, revoke just that device (`sei device revoke <id>`) — its connection is terminated within a second without affecting your other devices. A device learns that it was revoked only from the Space itself, over the encrypted connection, so a relay cannot make it believe that.
 - **Off by default on fresh installs**: A Space uses a relay only once you named one. Running `sei daemon start --offline` disables all external relay traffic completely.
 
 ---
@@ -68,32 +68,23 @@ Pairing works across different networks, for example between your Mac at home an
 
 ## Self-Hosting `sei-relay` (100% Open Source)
 
-`sei-relay` is **100% open source** and is the same code that the public relay will run. You can self-host your own private relay for complete network control or corporate compliance.
+`sei-relay` is **100% open source** and is the same program that the official relay will run. It has [its own repository](https://github.com/seidotdev/sei-relay). You need a computer that your devices reach from wherever they are, a name for it, and a certificate that browsers and phones trust.
 
-### Option 1: Standalone Binary (~3 MB)
-
-There is no released version yet, so build it with [Rust](https://rustup.rs). Then start it on any Linux or macOS server:
+There is no released version yet, so build it there with Docker, as its [README](https://github.com/seidotdev/sei-relay#run-your-own) says. Open TCP 443 and UDP 7842 on that computer, and start it:
 
 ```bash
-cargo install --locked --git https://github.com/seidotdev/sei sei-relay
-sei-relay --listen 0.0.0.0:8443
+sei-relay --url https://relay.example.com --https '[::]:443' \
+  --tls-cert fullchain.pem --tls-key privkey.pem --allow-space <endpoint-id>
 ```
 
-`sei-relay` itself speaks plain `ws://`. Put your standard TLS reverse proxy (such as Caddy or Nginx) in front of it for `wss://`, on the same machine and with `--listen 127.0.0.1:8443`. The relay then takes each visitor's address from the proxy's `X-Forwarded-For` header, so that its limits per address work; from anywhere else it ignores that header.
+- **`--allow-space` names who may use it.** `sei relay status` shows the `endpoint ID` of your Space. Without this option, every Space may use your relay. Devices need no entry.
+- **UDP 7842 is for direct connections.** It tells devices their public address. Without it, nearly everything between different networks goes through the relay.
+- **`--url` is the address as your devices write it.** Give each one if there are several, such as one for your home network.
 
-### Option 2: Docker (planned)
-
-```bash
-docker run -d --name sei-relay \
-  --restart unless-stopped \
-  -p 8443:8443 \
-  ghcr.io/seidotdev/sei-relay:latest --listen 0.0.0.0:8443
-```
-
-There is no image yet. Verify a running relay with:
+See if it runs with:
 
 ```bash
-curl http://127.0.0.1:8443/healthz
+curl https://relay.example.com/healthz
 ```
 
 ---
@@ -134,17 +125,10 @@ An application on a paired device can open the page of a development server that
 
 ---
 
-## Receiving Webhooks Behind NAT
-
-> This is a planned feature.
-
-A self-hosted `sei-relay` can optionally forward incoming webhooks (`POST /hook/<space-id>`) to your online `sei daemon`, which verifies each signature before it accepts the event. This lets a home machine without a public IP receive GitHub, Linear, or Slack webhooks. Because third-party webhook providers terminate HTTPS at your self-hosted relay before entering the encrypted tunnel, this optional forwarder sees webhook payloads in transit (an explicit exception to the zero-knowledge relay boundary, intended for self-hosted deployments only) and is off by default.
-
----
-
 ## Troubleshooting
 
 - **Run diagnostics first**: Run `sei host ping <name>` on the paired device to test each path to the Space step by step.
+- **A relay of Sei 0.1 does not work any more**: Sei ignores addresses that start with `ws://` or `wss://`. [Run a new one](#self-hosting-sei-relay-100-open-source).
 - **Corporate firewall**: The connection to the relay is an ordinary outbound one to its address, such as port `443`. It works where UDP is blocked.
 - **The relay is in use by another `sei`**: On each device, one `sei` at a time uses the relay for a Space. End the other one, or connect to the same network.
 - **Lost or revoked device**: Run `sei device list` and `sei device revoke <id>`. A revoked device receives an explicit revocation notice and stops reconnecting immediately.

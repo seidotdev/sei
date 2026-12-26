@@ -4920,7 +4920,7 @@ dependencies = [
 
 [[package]]
 name = "sei-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ag-ui",
  "agent-client-protocol",
@@ -4963,7 +4963,7 @@ dependencies = [
 
 [[package]]
 name = "sei-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -4980,7 +4980,7 @@ dependencies = [
 
 [[package]]
 name = "sei-client-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "data-encoding",
  "iroh",
@@ -5016,7 +5016,7 @@ dependencies = [
 
 [[package]]
 name = "sei-control"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ag-ui",
  "ag-ui-a2ui",
@@ -5059,7 +5059,7 @@ dependencies = [
 
 [[package]]
 name = "sei-crypto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -5074,7 +5074,7 @@ dependencies = [
 
 [[package]]
 name = "sei-link"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "data-encoding",
  "futures-util",
@@ -5098,7 +5098,7 @@ dependencies = [
 
 [[package]]
 name = "sei-plugin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5107,7 +5107,7 @@ dependencies = [
 
 [[package]]
 name = "sei-proxy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",
@@ -5131,7 +5131,7 @@ dependencies = [
 
 [[package]]
 name = "sei-push"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "clap",
@@ -5167,7 +5167,7 @@ dependencies = [
 
 [[package]]
 name = "sei-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blocking",
  "croner",
@@ -5191,7 +5191,7 @@ dependencies = [
 
 [[package]]
 name = "sei-transcript-ir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5199,7 +5199,7 @@ dependencies = [
 
 [[package]]
 name = "sei-types"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sei-plugin",
  "sei-transcript-ir",
@@ -5214,7 +5214,7 @@ dependencies = [
 
 [[package]]
 name = "sei-worker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ag-ui",
  "agent-client-protocol",
