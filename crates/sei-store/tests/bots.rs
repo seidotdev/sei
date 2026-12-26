@@ -1247,7 +1247,7 @@ fn a_stop_keeps_everything_from_starting_until_it_is_released() {
     let db = s.db();
     db.execute_batch(
         "DROP TRIGGER trg_standing_grants_row_immutable;
-         INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,paired_via,created_at,revoked_at)
+         INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,endpoint_id,role,paired_via,created_at,revoked_at)
            SELECT 'dev_01ARZ3NDEKTSV4RRFFQ69G5FAV',id,'owner','d','cli','key','owner','local_approval','now','now' FROM hosts;
          UPDATE standing_grants SET granted_by_device='dev_01ARZ3NDEKTSV4RRFFQ69G5FAV';",
     )
@@ -3436,7 +3436,7 @@ impl Space {
         let grant = json!([{ "permission": "history.purge", "target": { "agent": agent } }]);
         self.db()
             .execute(
-                "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+                "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,endpoint_id,role,scopes_json,paired_via,created_at)
                  SELECT ?,id,'owner','d','cli','key','owner',?,'local_approval','now' FROM hosts",
                 (&device, grant.to_string()),
             )
@@ -4582,7 +4582,7 @@ fn machine(
     let device = format!("dev_01ARZ3NDEKTSV4RRFFQ69G5FA{n}");
     s.db()
         .execute(
-            "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,paired_via,created_at)
+            "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,endpoint_id,role,paired_via,created_at)
              SELECT ?1,id,'owner','box-' || ?2,'worker','key-' || ?2,'owner','cli_token','now' FROM hosts WHERE kind='local'",
             (&device, n.to_string()),
         )
@@ -6695,7 +6695,7 @@ fn paired(s: &Space, n: char) -> DeviceId {
         "target": { "space": block_on(s.pool.space_id()).unwrap() } }]);
     let device = serde_json::from_value(json!({ "id": id,
         "host_id": block_on(s.pool.init_space()).unwrap().host_id, "member_id": "owner",
-        "label": "d", "device_kind": "cli", "noise_public_key": n, "role": "owner",
+        "label": "d", "device_kind": "cli", "endpoint_id": n, "role": "owner",
         "scopes_json": whole, "paired_via": "cli_token", "created_at": "now" }));
     block_on(s.pool.pair_device(device.unwrap())).unwrap();
     id

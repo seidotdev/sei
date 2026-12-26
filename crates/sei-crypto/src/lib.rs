@@ -16,10 +16,8 @@ pub use sign::{SIGNATURE_LEN, Signer, verify};
 
 /// Bytes nobody can guess, from the system.
 pub fn random<const N: usize>() -> Result<[u8; N], Error> {
-    use snow::resolvers::{CryptoResolver, DefaultResolver};
-    let mut rng = DefaultResolver.resolve_rng().ok_or(Error::Unverified)?;
     let mut bytes = [0; N];
-    rng.try_fill_bytes(&mut bytes)?;
+    getrandom::fill(&mut bytes).map_err(|_| Error::Unverified)?;
     Ok(bytes)
 }
 

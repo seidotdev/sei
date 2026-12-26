@@ -421,7 +421,7 @@ fn device_pairing_conflicts_and_revocation_isolates_the_lost_device() {
         member_id: "owner".into(),
         label: "laptop".into(),
         device_kind: DeviceKind::Desktop,
-        noise_public_key: key.into(),
+        endpoint_id: key.into(),
         signing_public_key: None,
         role: DeviceRole::Owner,
         scopes_json: vec![],
@@ -606,7 +606,7 @@ fn mixed_fork_replay_uses_the_original_result_and_current_authority() {
     ]);
     let paired = serde_json::from_value(serde_json::json!({
         "id":device,"host_id":host,"member_id":"owner","label":"phone","device_kind":"ios",
-        "noise_public_key":"key","role":"owner","scopes_json":grants,
+        "endpoint_id":"key","role":"owner","scopes_json":grants,
         "paired_via":"local_approval","created_at":"now"
     }))
     .unwrap();
@@ -806,7 +806,7 @@ fn grants_bind_each_permission_to_one_current_resource_and_limit_pairing() {
     let pair = |id, grants, by: Option<&str>| {
         let device: PairedDevice = serde_json::from_value(serde_json::json!({
             "id":id,"host_id":host,"member_id":"owner","label":"test","device_kind":"cli",
-            "noise_public_key":id,"role":"owner","scopes_json":grants,
+            "endpoint_id":id,"role":"owner","scopes_json":grants,
             "paired_via":"local_approval","created_at":"now","delegated_by":by
         }))
         .unwrap();
@@ -948,7 +948,7 @@ fn a_device_gives_on_what_it_has_and_takes_it_along_when_it_goes() {
     let pair = |n: u8, grants: Vec<DeviceGrant>, by: Option<u8>| {
         let device = serde_json::from_value(serde_json::json!({
             "id":id(n),"host_id":"hst_01ARZ3NDEKTSV4RRFFQ69G5FAV","member_id":"owner",
-            "label":"test","device_kind":"cli","noise_public_key":format!("key {n}"),
+            "label":"test","device_kind":"cli","endpoint_id":format!("key {n}"),
             "role":"owner","scopes_json":grants,"paired_via":"cli_token","created_at":"now",
             "delegated_by":by.map(id)
         }));
@@ -1931,7 +1931,7 @@ fn diary_grants_isolate_tasks_sharing_a_session_and_turn() {
     }
     let grants = serde_json::json!([{"permission":"access.manage","target":{"space":"spc_01ARZ3NDEKTSV4RRFFQ69G5FAV"}},
                                     {"permission":"workspace.read","target":{"space":"spc_01ARZ3NDEKTSV4RRFFQ69G5FAV"}}]);
-    db.execute("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+    db.execute("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,endpoint_id,role,scopes_json,paired_via,created_at)
         SELECT ?,id,'owner','device','cli','key','owner',?,'local_approval','now' FROM hosts",(device,grants.to_string())).unwrap();
     let grant = DiaryReadGrant {
         source_session_id: source.parse().unwrap(),
@@ -2304,7 +2304,7 @@ fn create_dispatch_queue(db: &Connection, agent: &str) {
         .query_row("SELECT space_id FROM space_state", [], |r| r.get(0))
         .unwrap();
     let grants = serde_json::json!([{"permission":"workspace.write","target":{"space":space}}]);
-    db.execute("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+    db.execute("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,endpoint_id,role,scopes_json,paired_via,created_at)
         SELECT ?,id,'owner','device','cli','key','owner',?,'local_approval','now' FROM hosts",(device,grants.to_string())).unwrap();
     db.execute("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,native_session_id,created_at,updated_at)
         VALUES(?,?,1,'fixture','native','now','now')",(binding,agent)).unwrap();
@@ -3531,7 +3531,7 @@ mod purge {
     /// A owns a secret at stream position 2. B forks A through it, so both read it.
     fn shared_secret() -> (tempfile::TempDir, StorePool, Connection, EventId) {
         let (dir, pool, db) = setup_with_projects();
-        db.execute("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+        db.execute("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,endpoint_id,role,scopes_json,paired_via,created_at)
             VALUES(?,'hst_01ARZ3NDEKTSV4RRFFQ69G5FAV','owner','phone','ios','key','owner','[]','local_approval','now')", [DEVICE]).unwrap();
         let mut secret = event(2);
         if let EventContent::User(message) = &mut secret.content {
@@ -4094,7 +4094,7 @@ mod purge {
         submit(&pool, vec![append(head(source, 3, 0), &[410, 411])]).unwrap();
         let object = register_pack(&db, &dir.path().join("space"), "", true);
         let packed = fs::read(&object).unwrap();
-        db.execute("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+        db.execute("INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,endpoint_id,role,scopes_json,paired_via,created_at)
             VALUES(?,'hst_01ARZ3NDEKTSV4RRFFQ69G5FAV','owner','phone','ios','key','owner',?,'local_approval','now')",
             (DEVICE, purge_grants(&[source]).to_string())).unwrap();
         db.execute("INSERT INTO gates(id,agent_id,kind,triggered_by_role,title,payload_json,status,resolution_json,created_at)

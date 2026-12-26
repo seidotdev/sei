@@ -282,7 +282,7 @@ pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
 }
 
 /// Each leads from one version to the next. One that was published is never changed.
-const LATER: [&str; 33] = [
+const LATER: [&str; 34] = [
     RUN_ENGINE,
     include_str!("../../migrations/0003_session_seals.sql"),
     include_str!("../../migrations/0004_governance_ledgers.sql"),
@@ -316,6 +316,7 @@ const LATER: [&str; 33] = [
     include_str!("../../migrations/0032_push.sql"),
     include_str!("../../migrations/0033_plugin_retries.sql"),
     include_str!("../../migrations/0034_request_devices.sql"),
+    include_str!("../../migrations/0035_endpoint_id.sql"),
 ];
 
 /// How many of [`LATER`] a database of this version has behind it. The first leads to version 3.
@@ -598,6 +599,181 @@ mod tests {
         );
         assert_eq!(has("b").as_deref(), Some("[]"), "it never gave anything");
         assert_eq!((has("c").as_deref(), has("d")), (Some("[]"), None));
+    }
+
+    /// A Space with every row as version 0.1.0 wrote it. A phone approved an answer that the
+    /// service then put off, and set a schedule. Another machine has a Session with a checkout.
+    fn made_by_the_first_release() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("space");
+        fs::create_dir(&home).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let db = Connection::open(home.join("sei.db")).unwrap();
+        db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA application_id=0x53454931;")
+            .unwrap();
+        db.execute_batch(INITIAL).unwrap();
+        for step in &LATER[..steps(35)] {
+            db.execute_batch(step).unwrap();
+        }
+        // These rows are as they became. Nothing may follow from them again.
+        db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
+            false,
+        )
+        .unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        db.execute_batch(include_str!("../../tests/fixtures/made-by-0.1.0.sql"))
+            .unwrap();
+        db.execute_batch("PRAGMA user_version=35").unwrap();
+        (dir, home)
+    }
+
+    /// All that is in these tables.
+    fn rows(home: &Path, tables: &[&str]) -> Vec<Vec<rusqlite::types::Value>> {
+        let db = read_only(&home.canonicalize().unwrap().join("sei.db")).unwrap();
+        let mut all = Vec::new();
+        for table in tables {
+            let mut query = db
+                .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+                .unwrap();
+            let columns = query.column_count();
+            let of = |r: &rusqlite::Row<'_>| (0..columns).map(|n| r.get(n)).collect();
+            let found: rusqlite::Result<Vec<_>> = query.query_map([], of).unwrap().collect();
+            let found = found.unwrap();
+            assert!(!found.is_empty(), "{table}");
+            all.extend(found);
+        }
+        all
+    }
+
+    #[test]
+    fn what_a_device_set_up_outlives_the_upgrade_and_goes_on_under_its_new_key() {
+        use futures_lite::future::block_on;
+        use sei_types::{error::ErrorCode, schema::DeviceKind, store::*};
+        const SET_UP: [&str; 10] = [
+            "effect_receipts",
+            "gates",
+            "work_items",
+            "standing_grants",
+            "projects",
+            "agents",
+            "workspaces",
+            "checkouts",
+            "physical_sessions",
+            "timeline_events",
+        ];
+        const PHONE: &str = "a key of the phone";
+        const BUILD: &str = "a key of the other machine";
+        let (_dir, home) = made_by_the_first_release();
+        let before = rows(&home, &SET_UP);
+        let keys = || -> Vec<(String, String, Option<String>)> {
+            let db = read_only(&home.canonicalize().unwrap().join("sei.db")).unwrap();
+            let column = match db.prepare("SELECT endpoint_id FROM hosts") {
+                Ok(_) => "endpoint_id",
+                Err(_) => "noise_public_key",
+            };
+            let mut query = db
+                .prepare(&format!(
+                    "SELECT d.id,d.{column},h.{column} FROM paired_devices d
+                     LEFT JOIN hosts h ON h.device_id=d.id WHERE d.revoked_at IS NULL ORDER BY d.device_kind"
+                ))
+                .unwrap();
+            let of = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
+            let all: rusqlite::Result<_> = query.query_map([], of).unwrap().collect();
+            all.unwrap()
+        };
+        let old = keys();
+        assert_eq!(old.len(), 2);
+
+        let pool = super::super::StorePool::open(&home).unwrap();
+        assert_eq!(rows(&home, &SET_UP), before);
+        let marked = |key: &String| format!("x25519:{key}");
+        let expected: Vec<_> = (old.iter())
+            .map(|(id, key, host)| (id.clone(), marked(key), host.as_ref().map(marked)))
+            .collect();
+        assert_eq!(keys(), expected, "still paired, each with its old key");
+        for (_, key, _) in &old {
+            assert!(block_on(pool.device_by_key(key)).unwrap().is_none());
+        }
+
+        let devices = block_on(pool.devices()).unwrap();
+        let of = |worker: bool| {
+            let mut all = devices.iter();
+            all.find(|d| (d.device_kind == DeviceKind::Worker) == worker)
+                .unwrap()
+        };
+        let (phone, build) = (of(false), of(true));
+        let replace = |id, kind, key: &str| {
+            let done = block_on(pool.replace_device(id, kind, key));
+            done.map_err(|e| e.code)
+        };
+        let no = Err(ErrorCode::Conflict);
+        assert_eq!(replace(phone.id, DeviceKind::Worker, PHONE), no);
+        assert_eq!(replace(phone.id, phone.device_kind, "x25519:other"), no);
+        assert_eq!(replace(phone.id, phone.device_kind, PHONE), Ok(()));
+        assert_eq!(replace(build.id, build.device_kind, PHONE), no, "in use");
+        assert_eq!(replace(build.id, build.device_kind, BUILD), Ok(()));
+        // Nor one in normal use, which it is now.
+        assert_eq!(replace(phone.id, phone.device_kind, "another"), no);
+        let found = block_on(pool.device_by_key(PHONE)).unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(&found).unwrap(),
+            serde_json::to_value(sei_types::schema::PairedDevice {
+                endpoint_id: PHONE.into(),
+                ..phone.clone()
+            })
+            .unwrap()
+        );
+        assert_eq!(rows(&home, &SET_UP), before);
+
+        // The time of the answer and of the schedule comes.
+        Connection::open(home.join("sei.db"))
+            .unwrap()
+            .execute_batch(
+                "UPDATE effect_receipts SET next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');
+                 UPDATE work_items SET next_run_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 minute'),
+                   trigger_config_json=json_set(trigger_config_json,'$.from',strftime('%Y-%m-%dT%H:%M:%fZ','now','-61 minutes'))
+                  WHERE next_run_at IS NOT NULL",
+            )
+            .unwrap();
+        let channel = block_on(pool.channels()).unwrap().remove(0);
+        let next = block_on(pool.next_part(channel.channel_id.parse().unwrap())).unwrap();
+        let NextPart::Send {
+            operation, text, ..
+        } = next
+        else {
+            panic!("{next:?}");
+        };
+        assert_eq!(text, "It is done");
+        assert!(block_on(pool.claim_part(&operation)).unwrap());
+        let most = Most {
+            minutes: 1000,
+            per_bot: 10,
+        };
+        assert_eq!(block_on(pool.due_schedules(most)).unwrap().len(), 1);
+
+        // The other machine is the one it was, with its Session and what that needs.
+        let hosts = || block_on(pool.hosts()).unwrap();
+        let was = hosts().into_iter().find(|h| !h.here).unwrap();
+        let facts = was.facts.unwrap();
+        let host = block_on(pool.host_up(build.id, &facts)).unwrap();
+        assert_eq!((Some(host), hosts().len()), (was.host_id, 2));
+        assert_eq!(keys()[1].2.as_deref(), Some(BUILD));
+        let copies = block_on(pool.copies(host, Vec::new())).unwrap();
+        assert!(copies.len() == 1 && copies[0].needed && copies[0].sessions.len() == 1);
+    }
+
+    #[test]
+    fn a_device_that_was_revoked_does_not_come_back_by_replacing_it() {
+        use futures_lite::future::block_on;
+        use sei_types::{error::ErrorCode, schema::RevocationReason, store::DeviceStore};
+        let (_dir, home) = made_by_the_first_release();
+        let pool = super::super::StorePool::open(&home).unwrap();
+        let lost = block_on(pool.devices()).unwrap().remove(0);
+        block_on(pool.revoke_device(lost.id, RevocationReason::LostDevice)).unwrap();
+        let back = block_on(pool.replace_device(lost.id, lost.device_kind, "new"));
+        assert_eq!(back.unwrap_err().code, ErrorCode::Conflict);
     }
 
     #[test]

@@ -730,7 +730,7 @@ mod tests {
                      INSERT INTO agents(id,kind,head_segment_id,title,model_config_json,created_at,updated_at)
                        VALUES('{A}','bot',1,'a','{{}}','now','now');
                      INSERT INTO projects(id,canonical_key,kind,title,created_at,updated_at) VALUES('{PROJECT}','p','folder','p','now','now');
-                     INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+                     INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,endpoint_id,role,scopes_json,paired_via,created_at)
                        VALUES('{DEVICE}','hst_01ARZ3NDEKTSV4RRFFQ69G5FAV','owner','phone','ios','key','owner',
                        '[{{\"permission\":\"history.purge\",\"target\":{{\"agent\":\"{A}\"}}}}]','local_approval','now');"
                 ))?;

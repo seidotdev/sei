@@ -1503,7 +1503,7 @@ fn purge(home: &Path, session: &str, event: &str) {
     edit(
         home,
         &format!(
-            "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,noise_public_key,role,scopes_json,paired_via,created_at)
+            "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,endpoint_id,role,scopes_json,paired_via,created_at)
              SELECT '{device}',primary_host_id,'owner','phone','ios','key','owner',?,'local_approval','now' FROM space_state WHERE true
              ON CONFLICT DO UPDATE SET label=excluded.label"
         ),

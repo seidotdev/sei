@@ -201,8 +201,8 @@ fn up(tx: &Transaction<'_>, device: DeviceId, facts: &HostFacts) -> Result<HostI
             let id = new_id::<HostId>("hst_").to_string();
             tx.execute(
                 &format!(
-                    "INSERT INTO hosts(id,name,kind,noise_public_key,device_id,created_at)
-                     SELECT ?,label,'remote_daemon',noise_public_key,id,{NOW} FROM paired_devices WHERE id=?"
+                    "INSERT INTO hosts(id,name,kind,endpoint_id,device_id,created_at)
+                     SELECT ?,label,'remote_daemon',endpoint_id,id,{NOW} FROM paired_devices WHERE id=?"
                 ),
                 (&id, &device),
             )?;

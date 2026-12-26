@@ -1,10 +1,9 @@
 //! A stream that only a passphrase opens, for a file that leaves the machine. It is cut into
 //! chunks, so that nothing is handed on before it was verified, and a missing end is noticed.
 use crate::{Error, KEY_LEN};
-use snow::{
-    params::CipherChoice,
-    resolvers::{CryptoResolver, DefaultResolver},
-    types::Cipher,
+use chacha20poly1305::{
+    ChaCha20Poly1305, Nonce,
+    aead::{Aead, KeyInit, Payload},
 };
 use std::io::{self, Read, Write};
 use zeroize::Zeroizing;
@@ -17,7 +16,13 @@ const CHUNK: usize = 64 * 1024;
 const TAG: usize = 16;
 
 /// The passphrase and the salt give a key for this one package, so counting makes a nonce.
-fn cipher(passphrase: &[u8], header: &[u8; HEADER]) -> Result<Box<dyn Cipher>, Error> {
+fn nonce(chunk: u64) -> Nonce {
+    let mut nonce = Nonce::default();
+    nonce[4..].copy_from_slice(&chunk.to_le_bytes());
+    nonce
+}
+
+fn cipher(passphrase: &[u8], header: &[u8; HEADER]) -> Result<ChaCha20Poly1305, Error> {
     // RFC 9106, for when memory may be scarce: 64 MiB, 3 passes, 4 lanes.
     let params =
         argon2::Params::new(64 * 1024, 3, 4, Some(KEY_LEN)).map_err(|_| Error::Unverified)?;
@@ -25,10 +30,7 @@ fn cipher(passphrase: &[u8], header: &[u8; HEADER]) -> Result<Box<dyn Cipher>, E
     argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
         .hash_password_into(passphrase, &header[MAGIC.len()..], &mut *key)
         .map_err(|_| Error::Unverified)?;
-    let mut cipher =
-        (DefaultResolver.resolve_cipher(&CipherChoice::ChaChaPoly)).ok_or(Error::Unverified)?;
-    cipher.set(&key);
-    Ok(cipher)
+    Ok(ChaCha20Poly1305::new((&*key).into()))
 }
 
 fn broken(e: Error) -> io::Error {
@@ -38,7 +40,7 @@ fn broken(e: Error) -> io::Error {
 pub struct Seal<W> {
     to: W,
     header: [u8; HEADER],
-    cipher: Box<dyn Cipher>,
+    cipher: ChaCha20Poly1305,
     chunks: u64,
     plain: Zeroizing<Vec<u8>>,
 }
@@ -59,8 +61,12 @@ impl<W: Write> Seal<W> {
     }
 
     fn chunk(&mut self) -> io::Result<()> {
-        let mut sealed = vec![0; self.plain.len() + TAG];
-        (self.cipher).encrypt(self.chunks, &self.header, &self.plain, &mut sealed);
+        let plain = Payload {
+            msg: &self.plain,
+            aad: &self.header,
+        };
+        let sealed = (self.cipher.encrypt(&nonce(self.chunks), plain))
+            .map_err(|_| broken(Error::Unverified))?;
         self.chunks += 1;
         self.plain.clear();
         self.to.write_all(&sealed)
@@ -93,7 +99,7 @@ impl<W: Write> Write for Seal<W> {
 pub struct Open<R> {
     from: R,
     header: [u8; HEADER],
-    cipher: Box<dyn Cipher>,
+    cipher: ChaCha20Poly1305,
     chunks: u64,
     plain: Zeroizing<Vec<u8>>,
     read: usize,
@@ -128,11 +134,13 @@ impl<R: Read> Read for Open<R> {
                 .take((CHUNK + TAG) as u64)
                 .read_to_end(&mut sealed)?;
             self.ended = sealed.len() < CHUNK + TAG;
-            let len = (sealed.len().checked_sub(TAG)).ok_or_else(|| broken(Error::Unverified))?;
-            self.plain = Zeroizing::new(vec![0; len]);
-            (self.cipher)
-                .decrypt(self.chunks, &self.header, &sealed, &mut self.plain)
+            let sealed = Payload {
+                msg: &sealed,
+                aad: &self.header,
+            };
+            let plain = (self.cipher.decrypt(&nonce(self.chunks), sealed))
                 .map_err(|_| broken(Error::Unverified))?;
+            self.plain = Zeroizing::new(plain);
             self.chunks += 1;
             self.read = 0;
         }
@@ -157,6 +165,15 @@ mod tests {
         let mut plain = Vec::new();
         Open::new(sealed, passphrase)?.read_to_end(&mut plain)?;
         Ok(plain)
+    }
+
+    /// Whoever kept a package from an earlier version still gets at what is in it. This one was
+    /// made by version 0.1.0, of two chunks: the numbers up to 8199, each on a line of 8 bytes.
+    #[test]
+    fn a_package_made_by_an_earlier_version_opens() {
+        let kept = include_bytes!("../tests/fixtures/made-by-0.1.0.package");
+        let plain: String = (0..8_200).map(|n| format!("{n:07}\n")).collect();
+        assert_eq!(open(kept, b"right").unwrap(), plain.as_bytes());
     }
 
     #[test]
