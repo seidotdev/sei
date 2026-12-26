@@ -19,6 +19,8 @@ use std::{
 };
 
 pub const FILE: &str = "spaces.json";
+/// The relay that the Owner of a Space has to sign in for. Without that nobody is led to it.
+pub const OFFICIAL: &str = "https://relay.sei.dev";
 
 /// All that is remembered about Spaces, with the keys for them.
 #[derive(Default, Serialize, Deserialize)]

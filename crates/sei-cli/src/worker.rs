@@ -1,6 +1,6 @@
 //! Machines that run Sessions for a Space: from the Space's side, and on such a machine.
 use clap::Subcommand;
-use sei_link::{local::LinkError, offer::Offer, spaces};
+use sei_link::{local::LinkError, notice, offer::Offer, spaces};
 use sei_types::schema::DeviceKind;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -23,7 +23,8 @@ pub enum Worker {
         #[arg(long)]
         json: bool,
     },
-    /// Accept such an invitation on the machine that is to run Sessions.
+    /// Accept such an invitation on the machine that is to run Sessions. Or, with a link that `sei
+    /// space link` made, find the Space again that this machine works for.
     Join {
         /// `-` reads it from stdin.
         link: String,
@@ -127,11 +128,16 @@ pub async fn run(home: &Path, action: Worker) -> Result<(), LinkError> {
                 link.clear();
                 io::stdin().take(64 * 1024).read_to_string(&mut link)?;
             }
+            let (dir, name) = (at.dir(home), sei_control::host::SPACE);
+            if link.trim().starts_with(notice::LINK) {
+                spaces::follow(&dir, &notice::decode(notice::LINK, link.trim())?)?;
+                println!("The Space is looked for at its new address from now on.");
+                return Ok(());
+            }
             let offer = Offer::parse(link.trim())?;
             let label = (nix::unistd::gethostname().ok())
                 .and_then(|name| name.into_string().ok())
                 .unwrap_or_else(|| "worker".into());
-            let (dir, name) = (at.dir(home), sei_control::host::SPACE);
             spaces::pair(&dir, &offer, name, &label, DeviceKind::Worker).await?;
             println!("Joined. `sei worker run` runs Sessions for that Space.");
         }

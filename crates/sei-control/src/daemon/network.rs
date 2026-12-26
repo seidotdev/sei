@@ -50,6 +50,8 @@ pub(super) struct Network {
     /// The relay that the Owner has to sign in for, and where.
     pub(super) official: String,
     pub(super) service: String,
+    /// How long this Space still answers at a relay that it left.
+    pub(super) behind: Duration,
     /// The folder with the page for `sei web`.
     // shortcut: only tests have one, until the page is built in.
     pub(super) page: Option<std::path::PathBuf>,
@@ -77,7 +79,8 @@ impl Network {
             names: config.host_names.clone(),
             origins: config.web_origins.clone(),
             relay: config.relay.clone(),
-            official: peers::OFFICIAL.into(),
+            official: sei_link::spaces::OFFICIAL.into(),
+            behind: peers::BEHIND,
             service: relay::SERVICE.into(),
             page: None,
             host: Default::default(),

@@ -314,8 +314,9 @@ pub async fn space(home: &Path, action: Space) -> Result<(), LinkError> {
             crate::call(home, "space.set_relay", json!({ "url": url }), None).await?;
             println!("Devices reach this Space through {url} now.");
             eprintln!(
-                "They hear of it where they can connect directly. The others need the link that `sei \
-                 space link` gives."
+                "Those that are connected follow at once. For a minute the Space also answers at the \
+                 relay it had. After that, a device that was away finds it on the same network, or \
+                 with the link that `sei space link` gives."
             );
         }
         Space::Link => {
@@ -323,8 +324,8 @@ pub async fn space(home: &Path, action: Space) -> Result<(), LinkError> {
             let made = crate::call(home, "space.address", json!({}), None).await?;
             println!("{}", made["link"].as_str().unwrap_or_default());
             eprintln!(
-                "Open it on a device that is paired already, or run `sei space add <link>` there. It \
-                 lets nobody else into the Space. If the Space uses a relay, whoever has the link \
+                "Open it on a device that is paired already, or run `sei space add <link>` there, or \
+                 `sei worker join <link>` on a Worker. It lets nobody else into the Space. If the Space uses a relay, whoever has the link \
                  can use that relay for 5 minutes, so do not post it anywhere."
             );
         }

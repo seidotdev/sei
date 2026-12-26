@@ -532,17 +532,15 @@ async fn devices_come_through_the_relay_that_the_space_names_and_follow_it_to_an
     assert!(!over.is_closed() && !near_over.is_closed());
     let set = here(dir, "space.set_relay", json!({ "url": second })).await;
     assert_eq!(set.unwrap()["relay"], *second);
-    // Both hear that they should come again. One finds the Space, and the other needs the link.
+    // Both hear that they should come again. The Space still answers at the first one, and says there
+    // where it is now.
     for over in [&over, &near_over] {
         assert!(!matches!(ended(over).await, LinkError::Refused(_)));
     }
-    near.come().await.unwrap();
-    assert_eq!(near.known.paths.relay_url.as_deref(), Some(&*second));
-    assert!(matches!(
-        far.dial(Protocol::Deck).await,
-        Err(LinkError::Unreachable(_))
-    ));
-    follow_link(&mut far, dir).await;
+    for phone in [&mut near, &mut far] {
+        phone.come().await.unwrap();
+        assert_eq!(phone.known.paths.relay_url.as_deref(), Some(&*second));
+    }
     let over = far.come().await.unwrap();
     assert_eq!(grant(&far.known), Verified::Device { space });
     assert_eq!(devices(dir).len(), 2);
@@ -556,7 +554,10 @@ async fn devices_come_through_the_relay_that_the_space_names_and_follow_it_to_an
         .await
         .unwrap();
     assert!(far.dial(Protocol::Deck).await.is_err());
-    near.come().await.unwrap();
+    until("the Space to be open again", async || {
+        near.come().await.is_ok()
+    })
+    .await;
     assert_eq!(near.known.paths.relay_url, None);
 }
 

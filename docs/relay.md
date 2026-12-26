@@ -113,9 +113,9 @@ Your Space's identity is tied to its keys, not to a relay address. To move to a 
 sei space set-relay https://relay.example.com
 ```
 
-Sei first checks that the new relay answers, and then leaves the earlier one. Devices learn the new relay when they are on the same network or Tailscale.
+Sei first checks that the new relay answers. Devices and [Workers](multi-machine/overview.md) that are connected follow at once, and their turns go on. For one more minute the Space also answers at the earlier relay, and tells whoever comes there where it is now. After that, a device that was away learns it on the same network or Tailscale.
 
-To bring along a device that is elsewhere, run `sei space link` on the Space's machine and `sei space add <link>` on the device. The Space signs the link. It lets nobody else into the Space, but whoever has it can use the relay for 5 minutes.
+To bring along a device that is elsewhere, run `sei space link` on the Space's machine and `sei space add <link>` on the device. On a Worker, use `sei worker join <link>`. The Space signs the link. It lets nobody else into the Space, but whoever has it can use the relay for 5 minutes.
 
 ---
 

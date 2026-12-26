@@ -25,12 +25,13 @@ use tokio::{
 };
 
 const PORT: u16 = 7345;
-/// The relay that the Owner has to sign in for. Without that nobody is ever led to it.
-pub(super) const OFFICIAL: &str = "https://relay.sei.dev";
-/// The certificate from that sign-in, which names this Space's key.
+/// The certificate from the sign-in for the official relay, which names this Space's key.
 pub(crate) const CERTIFICATE: &str = "relay-certificate.json";
 /// How long the daemon before this one may still have the port.
 const HANDOVER: Duration = Duration::from_secs(3);
+/// How long the Space still answers at a relay that it left, for devices that are to hear where it
+/// went. One that lost its connection tries again every half minute at least.
+pub(super) const BEHIND: Duration = Duration::from_secs(60);
 /// How long connections may take to end by themselves.
 const LEAVING: Duration = Duration::from_secs(2);
 /// The longest text with which somebody nobody knows asks to be paired.
@@ -376,6 +377,8 @@ pub(super) async fn run(shared: Arc<Shared>) {
     let mut changed = network.changed.subscribe();
     let mut closing = shared.closing.subscribe();
     let mut up: Option<Up> = None;
+    // At relays that this Space left, and until when.
+    let mut behind: Vec<(Instant, Up)> = Vec::new();
     // Since when there is something to open, and whether it was said why that does not work.
     let (mut since, mut said) = (None, false);
     tell_outdated(shared);
@@ -391,19 +394,45 @@ pub(super) async fn run(shared: Arc<Shared>) {
         shared.update(|life| life.remote = open);
         let mut again = network.expire();
         let meeting = open.then(|| network.meeting(shared)).flatten();
-        if let Some(now) = &mut up {
-            if open
-                && now.meeting.is_none()
-                && let Some(new) = &meeting
-                && now.reached.peer.add_relay(&new.ours).await.is_ok()
-            {
-                now.meeting.clone_from(&meeting);
-            }
-            if !open || now.meeting != meeting || now.can_do_better(shared) {
-                network.reached.send_replace(None);
-                up.take().expect("just seen").end(network).await;
+        // A relay serves only the newest connection with a key.
+        let same = |old: &Meeting| {
+            meeting
+                .as_ref()
+                .is_some_and(|new| new.ours.url == old.ours.url)
+        };
+        let stays = open && !shared.providers.offline();
+        let mut ends: Vec<_> = behind
+            .extract_if(.., |(until, old)| {
+                !stays || *until <= Instant::now() || old.meeting.as_ref().is_some_and(same)
+            })
+            .map(|(_, old)| old)
+            .collect();
+        // One without a relay only gets one more way.
+        let ended = up.take_if(|now| {
+            let other = now.meeting.is_some() && now.meeting != meeting;
+            !open || other || now.can_do_better(shared)
+        });
+        let left = ended.as_ref().and_then(|old| old.meeting.clone());
+        if let Some(old) = ended {
+            network.reached.send_replace(None);
+            ends.push(old);
+        }
+        futures_util::future::join_all(ends.into_iter().map(|old| old.end(network))).await;
+        // Whoever comes again to the relay that it knows is told there of the new one.
+        if let Some(left) = left.filter(|left| stays && !same(left))
+            && let Ok(there) = Up::at(shared, &[], Some(&left), None).await
+        {
+            behind.push((Instant::now() + network.behind, there));
+        }
+        if let (Some(now), Some(new)) = (&mut up, &meeting)
+            && now.meeting.is_none()
+        {
+            match now.reached.peer.add_relay(&new.ours).await {
+                Ok(()) => now.meeting.clone_from(&meeting),
+                Err(e) => crate::log!("sei: the relay is not used: {e}"),
             }
         }
+        again = behind.iter().map(|(until, _)| *until).chain(again).min();
         let mut soon = |wait| {
             let then = Instant::now() + wait;
             again = Some(again.map_or(then, |again| again.min(then)));
@@ -439,9 +468,8 @@ pub(super) async fn run(shared: Arc<Shared>) {
             () = async { tokio::time::sleep_until(again.expect("checked")).await },
                 if again.is_some() => {}
             () = async { let _ = closing.wait_for(|closing| *closing).await; } => {
-                if let Some(up) = up {
-                    up.end(network).await;
-                }
+                let all = up.into_iter().chain(behind.into_iter().map(|(_, old)| old));
+                futures_util::future::join_all(all.map(|up| up.end(network))).await;
                 return;
             }
         }
@@ -568,7 +596,8 @@ impl Host for Door {
 }
 
 /// Have devices reach this Space through the relay at `url` from now on. Those that are connected
-/// hear of it at once. The others find it directly, or by the address that `space.address` gives.
+/// hear of it at once, and others for a while where they knew it. After that they find it directly,
+/// or by the address that `space.address` gives.
 pub(super) async fn set_relay(shared: &View, params: &Value) -> Result<Value, SeiError> {
     let network = &shared.network;
     let url = params["url"].as_str().unwrap_or_default();
@@ -606,6 +635,7 @@ pub(super) async fn set_relay(shared: &View, params: &Value) -> Result<Value, Se
         let why = match said {
             RelayState::Connected => None,
             RelayState::Refused(why) => Some(format!("does not let this Space in: {why}")),
+            RelayState::Failed(why) => Some(format!("does not answer: {why}")),
             _ => Some("does not answer".to_owned()),
         };
         if let Some(why) = why {
@@ -622,6 +652,7 @@ pub(super) async fn set_relay(shared: &View, params: &Value) -> Result<Value, Se
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sei_link::spaces::OFFICIAL;
 
     #[test]
     fn a_certificate_goes_to_the_official_relay_only_and_only_it_leads_there() {
@@ -635,7 +666,6 @@ mod tests {
         let at = |chosen, config, certificate| {
             choose(OFFICIAL, chosen, config, certificate)
                 .map(|at| (at.ours.url, at.ours.grant.is_some(), at.theirs))
-            RelayState::Failed(why) => Some(format!("does not answer: {why}")),
         };
         let is = |ours: &str, shows, theirs: &str| Some((ours.into(), shows, theirs.into()));
         assert_eq!(at(None, None, None), None);

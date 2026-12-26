@@ -45,7 +45,10 @@ pub async fn run(home: &Path, action: Relay) -> Result<(), LinkError> {
         Relay::Logout => {
             let done = crate::call(home, "relay.logout", json!({}), None).await?;
             match done["signed_out"] == true {
-                true => println!("Signed out. This Space left the official relay."),
+                true => println!(
+                    "Signed out. This Space leaves the official relay within a minute: that long it \
+                     tells devices there."
+                ),
                 false => println!("This Space was not signed in."),
             }
             if let Some(relay) = done["relay"].as_str() {

@@ -530,12 +530,11 @@ fn a_change_of_relay_needs_no_new_pairing() {
     refused(set("http://127.0.0.1:1"), "nothing was changed");
     refused(set("relay.example"), "https://");
     done(set(&second));
-    // Neither was there to hear of it. The Space is at the first one no more, and its address,
-    // signed, is all that they need.
-    assert_ne!(there(here.path(), &["agents"]).0, 0);
+    // For a while the Space tells whoever comes to the first one. For everybody else its address,
+    // signed, is enough.
     let link = done(run(dir.path(), &["space", "link"]));
+    done(run(away.path(), &["space", "add", &link]));
     for device in [&here, &away] {
-        done(run(device.path(), &["space", "add", &link]));
         done(there(device.path(), &["agents"]));
         assert!(run(device.path(), &["space", "list"]).1.contains(&second));
     }

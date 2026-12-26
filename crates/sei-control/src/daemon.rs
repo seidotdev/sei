@@ -975,6 +975,7 @@ pub async fn run(
     if let Some((service, relay)) = official.and_then(|both| both.split_once(' ')) {
         (network.service, network.official) = (service.into(), relay.into());
     }
+    network.behind = secs("SEI_OLD_RELAY_SECS", network.behind);
     let page = ambient.get("SEI_TEST_WEB_PAGE").filter(|_| loopback);
     network.page = page.map(Into::into);
     let push = (config.push.as_ref())

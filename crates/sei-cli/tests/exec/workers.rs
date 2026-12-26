@@ -386,6 +386,76 @@ fn a_machine_waits_for_its_space_while_another_one_answers_there() {
 }
 
 #[test]
+fn a_change_of_relay_ends_no_turn_and_a_link_brings_back_a_machine_that_was_away() {
+    let (dir, project, _log, _service, up) = ready();
+    let home = dir.path();
+    drop(up);
+    let relays = [(); 3].map(|()| page::relay(None, None));
+    let config = home.join("space/config.toml");
+    // Only the relay leads to the Space.
+    let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let listen = far.local_addr().unwrap().to_string();
+    let mut settings = fs::read_to_string(&config)
+        .unwrap()
+        .replace("127.0.0.1:0", &listen);
+    settings += &format!("[relay]\nendpoint = \"{}\"\n", relays[0].0);
+    fs::write(&config, settings).unwrap();
+    let mut start = command(home, "hang", &["daemon", "start"]);
+    start.env("SEI_OLD_RELAY_SECS", "10");
+    start.env("FAKE_TURNS_LOG", home.join("turns.log"));
+    assert!(start.output().unwrap().status.success());
+    let _up = Resident(home.to_owned());
+    let mut one = Machine::new(home, "one");
+    let at = on(home, &project, "one");
+    let copy = one.copy(home, &at.1);
+    let came = |n: usize| {
+        let seen = relays[n].1.lock().unwrap();
+        let came = seen
+            .iter()
+            .filter(|one| matches!(one, page::Seen::Came(..)));
+        (came.count(), seen.len())
+    };
+    // From relay `n - 1`. Gives how often anybody had come there.
+    let set = |n: usize| {
+        let before = came(n - 1).0;
+        let (code, _, said) = remote::run(home, &["space", "set-relay", &relays[n].0]);
+        assert_eq!(code, 0, "{said}");
+        before
+    };
+    // The Space came there once more, and everybody left.
+    let left = |n: usize, before: usize| {
+        let (came, seen) = came(n);
+        came > before && came * 2 == seen
+    };
+
+    let objective = format!("fake:web {}", waits("echo x >>count"));
+    let (run, _) = task(home, &project, &at.0, &objective, &[]);
+    wait_for("it to begin", || copy.join("began").exists());
+    let before = set(1);
+    let known = one.state().join("spaces.json");
+    wait_for("the machine to hear of it", || {
+        fs::read_to_string(&known).unwrap().contains(&relays[1].0)
+    });
+    wait_for("the first relay to be left", || left(0, before));
+    fs::write(copy.join("go"), "").unwrap();
+    let out = run.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(fs::read_to_string(at.1.join("count")).unwrap(), "x\n");
+
+    one.lose();
+    let before = set(2);
+    wait_for("the second relay to be left", || left(1, before));
+    one.start();
+    let log = one.dir.path().join("run.log");
+    let said = |what: &str| fs::read_to_string(&log).unwrap().contains(what);
+    wait_for("it to look there", || said("out of reach"));
+    let (_, link, _) = remote::run(home, &["space", "link"]);
+    let (code, _, why) = remote::run(one.dir.path(), &["worker", "join", &link]);
+    assert_eq!(code, 0, "{why}");
+    wait_for("it to be back", || said("sei: connected"));
+}
+
+#[test]
 fn a_session_moves_with_its_files_and_the_space_can_leave_all_sessions_to_others() {
     let (dir, project, _log, _service, up) = ready();
     let home = dir.path();
