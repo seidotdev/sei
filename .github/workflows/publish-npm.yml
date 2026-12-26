@@ -23,6 +23,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
+      # Some code for web pages is C.
+      - run: sudo apt-get update && sudo apt-get install -y clang llvm
       - run: rustup update stable --no-self-update
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo install wasm-bindgen-cli --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')" --locked
