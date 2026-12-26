@@ -8,6 +8,15 @@ import { SeiClient, load, moved, newKey, pair } from "@sei_dev/sdk";
 const { session, links, address, relay, way, relays } = JSON.parse(process.argv[2]);
 await load(await readFile(fileURLToPath(import.meta.resolve("@sei_dev/sdk/core.wasm"))));
 
+// What each stream is for.
+const { Way } = await import(new URL("core.js", import.meta.resolve("@sei_dev/sdk/core.wasm")));
+const kinds = [];
+const opens = Way.prototype.open;
+Way.prototype.open = function (kind, ...more) {
+  kinds.push(kind);
+  return opens.call(this, kind, ...more);
+};
+
 // What the page connects to.
 const opened = [];
 const made = [];
@@ -135,6 +144,16 @@ assert.match(await listed.text(), /^data: \{"type":"RUN_STARTED"[^]*"RUN_FINISHE
 const forbidden = await run("query", "tools.list");
 assert.equal(forbidden.status, 403);
 assert.equal((await forbidden.json()).error.code, "SCOPE_FORBIDDEN");
+// What ends at once goes before what is only watched, and to stop something goes first.
+for (const [kind, operation, first] of [
+  ["command", "session.stop", 0],
+  ["query", "project.list", 0],
+  ["observe", "surface.follow", 1],
+  ["observe", "nothing", 2],
+]) {
+  await (await run(kind, operation)).text();
+  assert.equal(kinds.at(-1), first, operation);
+}
 // All of it goes over the one connection, also what is asked at the same time or by another client.
 const before = made.length;
 const answers = await Promise.all(Array.from({ length: 20 }, () => run("query", "project.list")));

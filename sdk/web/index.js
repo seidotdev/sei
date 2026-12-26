@@ -11,6 +11,19 @@ const CONTROL = 0;
 const TERMINAL = 1;
 const BULK = 2;
 
+/** What a request is for. What ends at once goes before what is only watched. */
+function kindOf(path, body) {
+  if (path !== "/ag-ui") return BULK;
+  let sei;
+  try {
+    sei = JSON.parse(new TextDecoder().decode(body))?.forwardedProps?.sei;
+  } catch {
+    // The Space says what is wrong with it.
+  }
+  if (["command", "query"].includes(sei?.kind)) return CONTROL;
+  return sei?.operation === "surface.follow" ? TERMINAL : BULK;
+}
+
 let loading;
 let core;
 
@@ -383,7 +396,7 @@ export class SeiClient {
     let wake = () => {};
     let why;
     const over = wire(
-      { known: this.#known, kind: pathname.startsWith("/resources/") ? BULK : TERMINAL },
+      { known: this.#known, kind: kindOf(pathname, body) },
       (bytes) => (pieces.push(bytes), wake()),
       (reason) => ((why ??= reason), wake()),
     );
