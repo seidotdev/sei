@@ -397,6 +397,22 @@ async fn external_retry_is_observed_and_cancel_targets_only_current_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn codex_gets_the_moment_it_needs_to_end_a_command_in_a_group_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, _outs) = logged(dir.path(), "apart");
+    let cancel = tokio::time::sleep(Duration::from_millis(500));
+    let outcome = run_turn(&mut None, spec, cancel).await.unwrap();
+    assert_eq!(outcome.end, TurnEnd::Cancelled);
+    let pids = std::fs::read(log(dir.path()) + ".pids").unwrap();
+    let pids: serde_json::Value = serde_json::from_slice(&pids).unwrap();
+    let command = pids["tool"].as_u64().unwrap() as u32;
+    assert!(
+        sei_worker::process::gone_within(command, Duration::from_secs(2)).await,
+        "the command outlived the turn"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_unconfirmed_prompt_is_unknown_and_a_changed_thread_is_sent_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let (spec, _outs) = logged(dir.path(), "vanish");

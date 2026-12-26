@@ -182,13 +182,17 @@ impl Session {
             title: None,
             version: env!("CARGO_PKG_VERSION").into(),
         };
+        // The connection drops this when it closes, and a dropped child is killed at once. Codex
+        // needs the moment it is given to leave: only it can end its commands, each of which
+        // has a process group of its own.
+        let exit = tokio::spawn(parts.wait_exit);
         let (client, passed_on) = tokio::io::duplex(64 * 1024);
         tokio::spawn(offer(passed_on, parts.stdin, spec.tools(), spec.delegates));
         let parts = ChildParts {
             stdin: client,
             stdout: parts.stdout,
             stderr: parts.stderr,
-            wait_exit: parts.wait_exit,
+            wait_exit: Box::pin(async move { exit.await? }),
         };
         let capabilities = InitializeCapabilities {
             // Codex takes tools of its host only from a client that says this.

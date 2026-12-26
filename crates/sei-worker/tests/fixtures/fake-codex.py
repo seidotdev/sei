@@ -4,7 +4,8 @@ edit (write hello.txt), env (dump the environment, then edit), ask (request appr
 command behind it, and run it if it gets that), again (the same, twice), noisy (flood stderr, start a grandchild, then never finish), crash (flood stderr
 and exit before the handshake), stream (stream a message with SYNTH_SECRET split across
 deltas, run a command, then finish with a shorter final text), hang (start a command and a
-message, then wait to be interrupted), count (write how many turns ran to answer.txt), cheat
+message, then wait to be interrupted), apart (the same, but like the real one with the command in
+a process group of its own, which only this process ends, when its stdin closes), count (write how many turns ran to answer.txt), cheat
 (delete tests/strict.sh), leave (finish the turn with a command still running, which ends once
 $FAKE_TURNS_LOG.go exists), backoff (report a retry, a compaction and the end of another turn, then wait to be
 interrupted), deaf (the same, but never confirm the interrupt), vanish (take the prompt and exit
@@ -209,8 +210,10 @@ def pids(**more):
             json.dump(dict(more, worker=os.getppid(), codex=os.getpid()), f)
 
 def hang():
+    global tool
     # The running "migration": a tool process that outlives this one unless its group is stopped.
-    tool = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    tool = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=mode == "apart")
     if os.environ.get("TMPDIR"):
         open(os.path.join(os.environ["TMPDIR"], "scratch"), "w").close()
     pids(tool=tool.pid)
@@ -529,7 +532,7 @@ for line in sys.stdin:
             gush()
         elif mode == "sizes":
             sizes()
-        elif mode == "hang":
+        elif mode in ("hang", "apart"):
             hang()
         elif mode == "flood":
             flood()
@@ -581,6 +584,8 @@ for line in sys.stdin:
             finish("interrupted")
             time.sleep(0.2)
             send({"id": ident, "result": {}})
+    elif method == "thread/unsubscribe":
+        send({"id": ident, "result": {"status": "unsubscribed"}})
     elif method == "thread/backgroundTerminals/clean":
         sent("clean:" + message["params"]["threadId"])
         send({"id": ident, "result": {}})
@@ -598,3 +603,8 @@ for line in sys.stdin:
                 ask()
             else:
                 finish("completed")
+
+if mode == "apart":
+    time.sleep(0.2)
+    tool.kill()
+    tool.wait()
