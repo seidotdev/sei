@@ -116,6 +116,15 @@ fn an_invitation_lets_one_device_in_once_and_ends_after_five_wrong_tokens() {
         assert!(code == 3 && said.contains("token"), "{said}");
     }
     assert!(devices(dir.path()).is_empty());
+    // Nobody comes near the Space with what a relay does not take. The usual reason is a clock.
+    wrong = Offer::parse(&link).unwrap();
+    wrong.grant = Some("another".into());
+    wrong.paths.addresses.clear();
+    let (code, _, said) = add(&wrong.link().unwrap(), "work");
+    assert!(
+        code == 4 && said.contains("the clock of the Space's machine"),
+        "{said}"
+    );
     // After four the right one still works, once.
     let (code, _, said) = add(&link, "work");
     assert_eq!(code, 0, "{said}");
@@ -637,6 +646,16 @@ fn known_before_the_upgrade(space: &Path) {
     }
 }
 
+/// Ends with the test, also when that fails.
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn devices_and_workers_from_before_the_upgrade_go_on_as_themselves_once_paired_again() {
     let dir = tempfile::tempdir().unwrap();
@@ -676,6 +695,12 @@ fn devices_and_workers_from_before_the_upgrade_go_on_as_themselves_once_paired_a
     let (code, _, said) = there(phone.path(), &["agents"]);
     assert!(code != 0 && said.contains("paired once more"), "{said}");
     assert!(done(phone.path(), &["space", "list"]).contains("paired again"));
+    // An invitation that does not work costs it nothing.
+    let mut wrong = Offer::parse(&again(of("cli"))).unwrap();
+    wrong.token = "0".repeat(64);
+    let add = ["space", "add", &wrong.link().unwrap(), "--name", "work"];
+    assert_eq!(run(phone.path(), &add).0, 3);
+    assert!(done(phone.path(), &["space", "list"]).contains("paired again"));
     // The name is not taken by what is of no use any more.
     done(
         phone.path(),
@@ -696,12 +721,10 @@ fn devices_and_workers_from_before_the_upgrade_go_on_as_themselves_once_paired_a
     known_before_the_upgrade(&machine.path().join("space/worker"));
     done(machine.path(), &["worker", "join", &again(of("worker"))]);
     let mut runs = command(machine.path(), "hang", &["worker", "run", "--turns", "3"]);
-    let mut runs = runs.stderr(Stdio::null()).spawn().unwrap();
+    let mut runs = Running(runs.stderr(Stdio::null()).spawn().unwrap());
     wait_for("the machine to say what it has", || {
         build(&hosts())["facts"]["turns"] == 3
     });
-    signal(runs.id(), nix::sys::signal::Signal::SIGTERM);
-    runs.wait().unwrap();
     let is = build(&hosts());
     assert_eq!(
         (&is["host_id"], &is["workspaces"]),
@@ -717,4 +740,8 @@ fn devices_and_workers_from_before_the_upgrade_go_on_as_themselves_once_paired_a
         }
         assert_eq!(is["needs_pairing"], false);
     }
+    // Once it is let go it does not try to come back.
+    done(dir, &["worker", "remove", "build", "--force"]);
+    wait_for("it to end", || runs.0.try_wait().unwrap().is_some());
+    assert!(!runs.0.wait().unwrap().success());
 }

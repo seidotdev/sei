@@ -37,16 +37,9 @@ The first command prints the project's ID. The second starts a **Session** in th
 
 ## 4. Connect Your Second Machine
 
-On the first machine, let Sei listen on your own network. Put this line at the top of `~/.sei/config.toml`:
-
-```toml
-listen = "0.0.0.0:7345"     # private addresses only; public ones are refused
-```
-
-Then restart Sei and invite the second machine:
+On the first machine, invite the second one:
 
 ```bash
-sei daemon stop && sei daemon start
 sei device pair
 ```
 

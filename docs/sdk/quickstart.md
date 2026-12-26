@@ -105,6 +105,8 @@ while let Some((seen, _cursor)) = following.next().await? {
 }
 ```
 
+If the Space went to another relay or machine while your application was away, let the user open a link from `sei space link` and give it to `find_again(dir, link)`. The device stays the same, and needs no new pairing.
+
 `Client::new("~/.sei", None)`, with the full path, uses the Space on this machine. No pairing is needed there. It does not start Sei: use `sei daemon start`.
 
 The library works on macOS, iOS, Linux, Android and Windows. On Windows, a Space runs in WSL 2 or on another machine, and your application pairs with it.
@@ -162,6 +164,10 @@ while let seen = try await following.next() {
 `dir` is a folder of your application, such as Application Support. The key is in a file there that only its owner can read.
 
 **To keep the key in the system's keychain**, write a `SeiVault` with `load` and `save`, which keep one text. Then use `SeiKept(vault: yours)` instead of the folder: it has `pair`, and `client(space:)` gives you the `SeiClient`. In Rust these are `Vault` and `Kept`.
+
+**Call `networkChange()` when the phone changes networks or your application comes back to the front.** The system tells only your application about that. Without the call, a connection finds the better way late, or breaks.
+
+`findAgain(dir:link:)` takes over a new address of the Space, from a link that `sei space link` prints.
 
 Parameters and results are JSON text. Kotlin has the same names, as `suspend` functions.
 

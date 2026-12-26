@@ -314,8 +314,8 @@ pub async fn space(home: &Path, action: Space) -> Result<(), LinkError> {
             crate::call(home, "space.set_relay", json!({ "url": url }), None).await?;
             println!("Devices reach this Space through {url} now.");
             eprintln!(
-                "Those that are connected know. The others find it on the same network, or by the \
-                 link that `sei space link` gives."
+                "They hear of it where they can connect directly. The others need the link that `sei \
+                 space link` gives."
             );
         }
         Space::Link => {

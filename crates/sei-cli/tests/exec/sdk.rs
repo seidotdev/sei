@@ -246,6 +246,19 @@ fn one_application_uses_five_spaces_at_once_and_a_relay_that_dies_ends_none_of_i
         assert!(known.iter().all(|all| all[0]["way"] == "lan"), "{known:?}");
         server.shutdown().await.unwrap();
         all_answer().await;
+        // Its connection ends. An application that only sends HTTP hears of the new relay as well.
+        let (_other, other, _) = quic::relay().await;
+        let set = ["space", "set-relay", &other];
+        assert_eq!(remote::run(homes[0], &set).0, 0);
+        wait_for("it to end", || {
+            remote::devices(homes[0])[0]["way"].is_null()
+        });
+        deck::does(&clients[0], "query", "bot.list", json!({}))
+            .await
+            .unwrap();
+        let known = fs::read_to_string(device.path().join("spaces.json")).unwrap();
+        assert!(known.contains(&other), "{known}");
+        all_answer().await;
     });
 }
 

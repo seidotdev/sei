@@ -554,3 +554,24 @@ impl Drop for Following {
         self.task.abort();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn what_ends_at_once_goes_before_what_is_only_watched() {
+        let ask = |path: &str, sei: Value| {
+            let input = json!({ "forwardedProps": { "sei": sei } }).to_string();
+            class(&http::Request::post(path).body(input.into()).unwrap())
+        };
+        let stop = json!({ "kind": "command", "operation": "session.stop" });
+        let screen = json!({ "kind": "observe", "operation": "surface.follow" });
+        let watch = json!({ "kind": "observe", "operation": "session.attach" });
+        assert_eq!(ask("/ag-ui", stop.clone()), Class::Control);
+        assert_eq!(ask("/ag-ui", screen), Class::Terminal);
+        assert_eq!(ask("/ag-ui", watch), Class::Bulk);
+        assert_eq!(ask("/another", stop), Class::Bulk);
+    }
+}

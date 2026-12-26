@@ -26,11 +26,18 @@ use iroh_relay::server::{
 };
 use sei_crypto::PublicKey;
 use sei_link::{
+    frame,
     host::{self, Answer, Host, Limits},
-    local::LinkError,
+    identity,
+    local::{self, LinkError},
     peer::{Class, Connection, Peer, Protocol, Relay, RelayState, Stream, Way},
+    rpc, spaces,
 };
-use sei_types::error::{ErrorCode, SeiError};
+use sei_types::{
+    envelope::Envelope,
+    error::{ErrorCode, SeiError},
+};
+use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -687,6 +694,145 @@ async fn one_process_has_one_peer_for_a_key_and_a_new_grant_replaces_it() {
             .map(drop),
         Err(LinkError::Unreachable(_))
     ));
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn all_that_a_process_asks_shares_one_connection_until_that_ends() {
+    let here = run(Some(&here()), None, Limits::default()).await;
+    let device = device(None, None).await;
+    here.space.set(device.key(), Some(1));
+    let connect = async || {
+        let made = device.connection(&here.key, &here.at, Protocol::Deck);
+        timeout(LONG, made).await.unwrap().unwrap()
+    };
+    let (first, second) = tokio::join!(connect(), connect());
+    let third = connect().await;
+    assert!(first.is(&second) && first.is(&third));
+    // Whoever is done with it leaves it to the others.
+    drop((first, second));
+    echo(&third, b"still here").await.unwrap();
+    third.close();
+    let next = connect().await;
+    assert!(!next.is(&third));
+    echo(&next, b"again").await.unwrap();
+    here.stop().await;
+}
+
+#[tokio::test]
+async fn whoever_comes_at_a_bad_moment_is_let_in_a_little_later() {
+    let limits = Limits {
+        unknown: 1,
+        patience: SOON,
+    };
+    let here = run(Some(&here()), None, limits).await;
+    let (first, second) = (device(None, None).await, device(None, None).await);
+    let _waiting = here.dial(&first, Protocol::Pair).await.unwrap();
+    while here.space.asked.load(Relaxed) < 1 {
+        sleep(Duration::from_millis(5)).await;
+    }
+    let full = here.dial(&second, Protocol::Pair).await;
+    assert!(full.is_err());
+    let made = second.connection(&here.key, &here.at, Protocol::Pair);
+    timeout(LONG, made).await.unwrap().unwrap();
+    here.stop().await;
+}
+
+#[tokio::test]
+async fn a_peer_that_is_still_saying_goodbye_leaves_the_relay_to_the_next() {
+    let (server, relay) = relay(false).await;
+    let (folder, key) = (tempfile::tempdir().unwrap(), key());
+    let shared = || Peer::shared(&key, Some(folder.path()), Some(relay.clone()));
+    // Nobody ever answers there, so it takes a while to give that up.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let at = [silent.local_addr().unwrap()];
+    let old = shared().await.unwrap();
+    let to = key_of_nobody();
+    let dial = timeout(SOON / 2, old.dial(&to, &at, Protocol::Deck)).await;
+    assert!(dial.is_err());
+    drop(old);
+    let next = shared().await.unwrap();
+    assert_eq!(next.relay_answer().await, RelayState::Connected);
+    server.shutdown().await.unwrap();
+}
+
+/// A Space that ends the first connection as soon as it is greeted there, and answers later ones.
+struct Greeted {
+    ready: Value,
+    seen: Mutex<Vec<Connection>>,
+}
+
+impl Host for Greeted {
+    type Access = ();
+
+    async fn access(&self, _: &Connection) -> Answer<()> {
+        Answer::Paired(())
+    }
+
+    async fn pair(&self, _: &Connection) {}
+
+    async fn stream(&self, from: &Connection, _: Class, mut stream: Stream) {
+        let seen = {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push(from.clone());
+            seen.len()
+        };
+        if seen == 1 {
+            return from.close();
+        }
+        let Ok(Some(Envelope::Request { id, .. })) = frame::read(&mut stream).await else {
+            return;
+        };
+        let answer = json!({ "t": "res", "id": id, "ok": true, "result": self.ready });
+        let answer = serde_json::to_vec(&answer).unwrap();
+        frame::write_body(&mut stream, &answer).await.unwrap();
+        let _ = frame::read(&mut stream).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_greets_again_takes_what_it_is_given_and_says_goodbye() {
+    let (server, relay) = relay(true).await;
+    let peer = Peer::bind(&key(), NONE, Some(&relay), true).await.unwrap();
+    let peer = Arc::new(peer);
+    assert_eq!(peer.relay_answer().await, RelayState::Connected);
+    let ready = json!({ "protocol_version": rpc::PROTOCOL_VERSION, "grant": "for this device",
+        "paths": { "relay_url": relay.url } });
+    let space = Arc::new(Greeted {
+        ready,
+        seen: Mutex::default(),
+    });
+    let (changed, closing) = (watch::Sender::new(()), watch::Sender::new(false));
+    let serving = tokio::spawn({
+        let (peer, space) = (peer.clone(), space.clone());
+        let (changed, closing) = (changed.subscribe(), closing.subscribe());
+        async move { host::serve(&peer, space, changed, closing, Limits::default()).await }
+    });
+    let folder = tempfile::tempdir().unwrap();
+    let home = folder.path().join("home");
+    let endpoint = data_encoding::BASE64.encode(&peer.key());
+    let known = json!({ "spaces": [{ "name": "work", "key": endpoint, "endpoint": endpoint,
+        "device_key": data_encoding::BASE64.encode(&key()), "relay_url": relay.url }] });
+    local::prepare_home(&home).unwrap();
+    identity::write_private(&home.join(spaces::FILE), &known, true).unwrap();
+
+    let connection = spaces::connect(&*home, "work").await.unwrap();
+    let gone = || -> Vec<_> {
+        let seen = space.seen.lock().unwrap();
+        seen.iter().map(Connection::is_closed).collect()
+    };
+    // Nothing was asked on the first one, and the second gave it something else for the relay.
+    assert_eq!(gone(), [true, true, false]);
+    drop(connection);
+    #[cfg(unix)]
+    assert_eq!(
+        gone(),
+        [true; 3],
+        "a process that ends now leaves without a word"
+    );
+    closing.send_replace(true);
+    timeout(LONG, serving).await.unwrap().unwrap();
+    peer.close().await;
     server.shutdown().await.unwrap();
 }
 

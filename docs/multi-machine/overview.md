@@ -39,7 +39,7 @@ It copies Sei to `~/.sei-worker` there, pairs it and starts it. SSH is used for 
 Without SSH, invite the machine and accept there:
 
 ```bash
-sei worker invite --name build-1      # on the Space's machine; add --relay if they share no network
+sei worker invite --name build-1      # on the Space's machine
 sei worker join <link>                # on the other one
 sei worker run
 ```

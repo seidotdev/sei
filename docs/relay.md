@@ -6,22 +6,23 @@
 
 ## How Relay Works (Automatic `LAN → Tailscale → Relay` Selection)
 
-You never have to manually switch network modes or type IP addresses. Whenever a paired device connects to a `sei daemon`, Sei tries the addresses that the daemon gave it and uses the best path that works, in this order:
+You never have to manually switch network modes or type IP addresses. Whenever a paired device connects to a `sei daemon`, Sei tries the addresses that the daemon gave it, all at once, and uses the best path that works:
 
 1. **Local network (`LAN` — highest priority)** — When your device and `sei daemon` are on the same Wi-Fi or office network, it connects directly for lowest latency, highest throughput, and zero relay traffic.
 2. **Tailscale (`100.64.x.x` — second priority)** — If the local address does not answer, it uses your Tailscale private address for direct peer-to-peer traffic without touching a relay.
-3. **Relay (`sei-relay` — automatic fallback)** — If neither LAN nor Tailscale is reachable (such as cellular 5G without VPN or behind strict corporate firewalls), connects seamlessly through the encrypted relay.
+3. **Direct over the internet** — If your Space uses a relay, both sides meet there and then try to connect to each other directly. That works through most home routers.
+4. **Relay (automatic fallback)** — If nothing else works (such as behind strict corporate firewalls), everything goes through the encrypted relay.
 
-Every network path — LAN, Tailscale, and Relay — uses the same end-to-end encryption.
+Every network path uses the same end-to-end encryption.
 
-The first two need the daemon to listen on a private address of its machine. It does not by default: see [`listen`](./cli/commands.md#spaces--pairing). Check every path from a paired device with `sei host ping <name>`.
+While a device is paired, the daemon answers at UDP port 7345: see [`listen`](./cli/commands.md#spaces--pairing). Check every path from a paired device with `sei host ping <name>`.
 
-### Fast Staggered Probing & Live Upgrades
+### Live Upgrades
 
-- **No waiting for timeouts**: Sei probes paths with staggered timing so switching to cellular data connects immediately instead of stalling while LAN times out.
-- **Slow networks**: If no path answers quickly, Sei tries them all again and gives each one five seconds.
-- **Automatic upgrade & fallback (planned)**: When you walk back onto home or office Wi-Fi, Sei automatically detects the network change and upgrades your active connection from Relay back to **LAN** without dropping your session. When you leave Wi-Fi, it falls back seamlessly to **Tailscale** or **Relay**.
-- **Visible path badge (planned)**: Your app's status pill always shows the live active path (`LAN`, `Tailscale`, or `Relay`).
+- **No waiting for timeouts**: All paths are tried at the same time, so none has to fail before the next one starts.
+- **Automatic upgrade & fallback**: A connection moves to a better path while it is in use, such as from the relay to your Wi-Fi, and to another one when its path goes silent for 5 seconds. Your session goes on.
+- **Visible path**: `sei device list` shows how each device is connected now. A badge for it in the apps is planned.
+- **No relay unless you name one**: A device goes only to the relay that its Space names. Without one it looks on the local network and Tailscale, and contacts nobody else.
 
 Your `sei daemon` makes an **outbound** connection to the relay, and your phone or laptop meets it there. No inbound ports ever need to be opened on your computer.
 
@@ -33,13 +34,13 @@ Your `sei daemon` makes an **outbound** connection to the relay, and your phone 
 - **Zero-knowledge relay**: The relay server only forwards encrypted packets. Even if a relay server is compromised, it cannot read your code or modify messages without detection. It does see which network addresses connect to which Space's route, when, and how much passes.
 - **Zero-account public-key pairing**: Pair devices directly via QR code or a one-time pairing link — first-time pairing uses the same end-to-end encrypted handshake inside an isolated pairing-only state (consuming the one-time token and registering the device only after encrypted key confirmation), and the relay never sees plaintext data.
 - **Instant, authenticated per-device revocation**: If you lose your phone, revoke just that device (`sei device revoke <id>`) — its connection is terminated within a second without affecting your other devices. Permanent revocation is delivered inside an authenticated handshake response so an untrusted relay cannot spoof a disconnect code to wipe your local pairing.
-- **Off by default on fresh installs**: Relay is only enabled when you explicitly opt in during pairing with `--relay`. Running `sei daemon start --offline` disables all external relay traffic completely.
+- **Off by default on fresh installs**: A Space uses a relay only once you named one. Running `sei daemon start --offline` disables all external relay traffic completely.
 
 ---
 
 ## Using a Relay
 
-> The free public relay at `wss://relay.sei.dev`, which needs no account, is planned. It does not run yet, so for now [run your own](#self-hosting-sei-relay-100-open-source) and [name it](#pointing-sei-daemon-to-your-self-hosted-relay) before you use `--relay`.
+> The free public relay at `wss://relay.sei.dev`, which needs no account, is planned. It does not run yet, so for now [run your own](#self-hosting-sei-relay-100-open-source) and [name it](#pointing-sei-daemon-to-your-self-hosted-relay).
 
 ### Enable via the Desktop App (planned)
 
@@ -50,7 +51,8 @@ Your `sei daemon` makes an **outbound** connection to the relay, and your phone 
 ### Enable via the CLI
 
 ```bash
-sei device pair --relay
+sei space set-relay https://relay.example.com
+sei device pair
 ```
 
 On the other machine, run the link it prints:
@@ -102,27 +104,27 @@ Name it in `config.toml` in the Space directory, then restart the daemon with `s
 
 ```toml
 [relay]
-endpoint = "wss://relay.internal.example.com:8443" # where the daemon connects to
-public_endpoint = "wss://relay.example.com"        # where devices connect to, if different
+endpoint = "https://relay.internal.example.com:8443" # where the daemon connects to
+public_endpoint = "https://relay.example.com"        # where devices connect to, if different
 ```
 
-This only says which relay to use. `sei device pair --relay` is what switches it on.
+The daemon uses it from then on, while a device is paired or invited.
 
 ### Zero Client Setup
 
-`sei device pair --relay` puts the address for devices into the link, so they need no configuration of their own.
+`sei device pair` puts the address for devices into the link, so they need no configuration of their own.
 
 ### Switching Relays Without Re-Pairing
 
 Your Space's identity is tied to its keys, not to a relay address. To move to a different relay, run:
 
 ```bash
-sei space set-relay wss://relay.example.com
+sei space set-relay https://relay.example.com
 ```
 
-Sei first checks that the new relay answers. It then waits at both relays, and each paired device learns the new one the next time it connects. The earlier relay is left once every device has been there.
+Sei first checks that the new relay answers, and then leaves the earlier one. Devices learn the new relay when they are on the same network or Tailscale.
 
-If the earlier relay is gone already, run `sei space link` on the Space's machine and `sei space add <link>` on the device. The link is signed by the Space and gives no access by itself.
+To bring along a device that is elsewhere, run `sei space link` on the Space's machine and `sei space add <link>` on the device. The Space signs the link. It lets nobody else into the Space, but whoever has it can use the relay for 5 minutes.
 
 ---
 
@@ -143,6 +145,7 @@ A self-hosted `sei-relay` can optionally forward incoming webhooks (`POST /hook/
 ## Troubleshooting
 
 - **Run diagnostics first**: Run `sei host ping <name>` on the paired device to test each path to the Space step by step.
-- **Corporate firewall or proxy**: `sei-relay` uses standard outbound HTTPS/WebSocket (`443`) and respects standard `HTTPS_PROXY` / `SOCKS5` proxy settings.
+- **Corporate firewall**: The connection to the relay is an ordinary outbound one to its address, such as port `443`. It works where UDP is blocked.
+- **The relay is in use by another `sei`**: On each device, one `sei` at a time uses the relay for a Space. End the other one, or connect to the same network.
 - **Lost or revoked device**: Run `sei device list` and `sei device revoke <id>`. A revoked device receives an explicit revocation notice and stops reconnecting immediately.
 - **Key fingerprint warning**: If Sei says that a host's key does not match the paired one, do **not** ignore it — whoever answers there is not the Space you paired with. Check that machine before you pair again.
