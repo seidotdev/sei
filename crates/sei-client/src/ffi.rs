@@ -99,6 +99,20 @@ async fn pair(
     crate::pair(&PathBuf::from(dir), &link, &name, &label, kind).await
 }
 
+/// Take over the new address of a Space that is remembered in `dir`, from a link that its Owner made
+/// with `sei space link`. Gives the name it has there. It stays paired as it was.
+#[uniffi::export]
+fn find_again(dir: String, link: String) -> Result<String, Error> {
+    crate::find_again(&PathBuf::from(dir), &link)
+}
+
+/// Say that this phone changed networks or woke up. Call it whenever the system tells you so:
+/// nothing else notices, and the connections would go on where they were.
+#[uniffi::export(async_runtime = "tokio")]
+async fn network_change() {
+    crate::network_change().await;
+}
+
 /// The names of the Spaces that are remembered in `dir`.
 #[uniffi::export]
 fn paired(dir: String) -> Result<Vec<String>, Error> {
@@ -160,6 +174,11 @@ impl SeiKept {
         kind: DeviceKind,
     ) -> Result<(), Error> {
         self.0.pair(&link, &name, &label, kind).await
+    }
+
+    /// Take over a new address of a Space, from a link made with `sei space link`.
+    pub fn find_again(&self, link: String) -> Result<String, Error> {
+        self.0.find_again(&link)
     }
 
     pub fn paired(&self) -> Result<Vec<String>, Error> {

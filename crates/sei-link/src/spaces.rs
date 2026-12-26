@@ -1,17 +1,23 @@
 //! The Spaces on other machines that this one is paired with, in `$SEI_HOME/spaces.json`. Each
 //! knows this machine by a key of its own, so two of them cannot tell that they share a device.
 use crate::{
+    frame,
     identity::{self, broken},
     local::{Connection, LinkError, Near, near},
     notice::Notice,
-    offer::{Offer, Paths},
-    remote::{self, Greeting, Probe, Standing},
+    offer::Offer,
+    peer::{self, Class, Peer, Protocol, Relay, RelayState, Way},
+    remote,
 };
 pub use sei_client_core::known::Known;
-use sei_types::schema::DeviceKind;
+use sei_types::{error::ErrorCode, schema::DeviceKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fs, io, path::Path, sync::Mutex};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 pub const FILE: &str = "spaces.json";
 
@@ -29,6 +35,11 @@ pub trait Place: Send + Sync {
     fn read(&self) -> io::Result<File>;
     /// One change at a time, so that two of them do not lose each other's.
     fn change(&self, f: &mut dyn FnMut(&mut File) -> io::Result<()>) -> io::Result<()>;
+    /// Where processes that use the same keys agree who of them uses a relay. None if there is only
+    /// one.
+    fn folder(&self) -> io::Result<Option<PathBuf>> {
+        Ok(None)
+    }
 }
 
 impl Place for Path {
@@ -51,15 +62,23 @@ impl Place for Path {
         f(&mut file)?;
         identity::write_private(&home.join(FILE), &file, true)
     }
+
+    fn folder(&self) -> io::Result<Option<PathBuf>> {
+        Ok(Some(crate::local::prepare_home(self)?.join("run")))
+    }
 }
 
-impl Place for std::path::PathBuf {
+impl Place for PathBuf {
     fn read(&self) -> io::Result<File> {
         self.as_path().read()
     }
 
     fn change(&self, f: &mut dyn FnMut(&mut File) -> io::Result<()>) -> io::Result<()> {
         self.as_path().change(f)
+    }
+
+    fn folder(&self) -> io::Result<Option<PathBuf>> {
+        self.as_path().folder()
     }
 }
 
@@ -158,7 +177,7 @@ pub fn switch(home: &Path, name: &str) -> io::Result<()> {
 }
 
 /// Take over where a paired Space says it is now. Gives the name it has here.
-pub fn follow(home: &Path, notice: &Notice) -> io::Result<String> {
+pub fn follow(home: &(impl Place + ?Sized), notice: &Notice) -> io::Result<String> {
     change(home, |file| {
         let mut why = broken("this machine is not paired with that Space");
         for known in &mut file.spaces {
@@ -176,23 +195,54 @@ pub fn follow(home: &Path, notice: &Notice) -> io::Result<String> {
     })
 }
 
-/// Try every way to the Space, and say how each one went.
-async fn dial(known: &Known, greeting: &Greeting) -> Result<Dialled, LinkError> {
-    let (me, host) = known.keys()?;
-    let (made, probes) = remote::dial(&known.paths, &me, &host, greeting).await;
-    Ok(Dialled { made, probes })
+/// The relay to look for the Space at. Only the Space names one: a device goes to no relay by
+/// itself.
+fn relay(known: &Known) -> Option<Relay> {
+    Some(Relay {
+        url: known.paths.relay_url.clone()?,
+        grant: known.relay_grant().map(str::to_owned),
+    })
 }
 
-struct Dialled {
-    made: Result<
-        (
-            remote::Wire<remote::Outgoing>,
-            Standing,
-            sei_types::schema::DeviceTransport,
+/// The connection of this process to the Space, made if there is none.
+async fn reach(
+    home: &(impl Place + ?Sized),
+    known: &Known,
+    protocol: Protocol,
+) -> Result<peer::Connection, LinkError> {
+    let (key, host) = known.endpoint_keys()?;
+    let relay = relay(known);
+    if known.paths.addresses.is_empty() && relay.is_none() {
+        return Err(LinkError::Unreachable(
+            "no address of that Space is known here, such as after it moved to another machine. \
+             Run `sei space link` where it is now, and `sei space add` with that link here"
+                .into(),
+        ));
+    }
+    let hint = match &relay {
+        None => Some(
+            "It uses no relay, so it was only looked for on the local network and Tailscale. Go \
+             back there, or run `sei relay login` or `sei space set-relay` on its machine",
         ),
-        LinkError,
-    >,
-    probes: Vec<Probe>,
+        Some(_) => None,
+    };
+    let peer = Peer::shared(&key, home.folder()?.as_deref(), relay).await?;
+    let made = (peer.connection(&host, &known.paths.addresses, protocol)).await;
+    made.map_err(|e| match (e, hint) {
+        (LinkError::Unreachable(why), Some(hint)) => {
+            LinkError::Unreachable(format!("{why}. {hint}"))
+        }
+        // What lets a device in there is good for minutes, by the clock of the Space's machine.
+        (LinkError::Unreachable(why), _)
+            if protocol == Protocol::Pair && matches!(peer.relay(), RelayState::Refused(_)) =>
+        {
+            LinkError::Unreachable(format!(
+                "{why}. If the invitation is less than 5 minutes old, the clock of the Space's \
+                 machine may be wrong"
+            ))
+        }
+        (e, _) => e,
+    })
 }
 
 /// Answer an invitation, and remember the Space as `name`.
@@ -203,58 +253,122 @@ pub async fn pair(
     label: &str,
     kind: DeviceKind,
 ) -> Result<(), LinkError> {
+    if offer.endpoint.is_empty() {
+        return Err(LinkError::Unreachable(
+            "that Space runs an earlier version of Sei, so this one cannot reach it. Upgrade it \
+             there, and make a new invitation"
+                .into(),
+        ));
+    }
     let known = Known::new(name, offer)?;
     // Kept before anything is sent: the Space may let this key in although its answer is lost.
-    change(home, |file| {
-        let taken = || file.spaces.iter().any(|known| known.name == name);
-        if name == "local" || name.is_empty() || taken() {
+    let before = change(home, |file| {
+        let there = file.spaces.iter().position(|known| known.name == name);
+        // One from before keys changed is of no use, so this takes its place.
+        let taken = there.is_some_and(|at| !file.spaces[at].endpoint.is_empty());
+        if name == "local" || name.is_empty() || taken {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("the name {name:?} is taken; choose another one with --name"),
             ));
         }
+        let before = there.map(|at| file.spaces.remove(at));
         file.spaces.push(known.clone());
-        Ok(())
+        Ok(before)
     })?;
-    let paired = enrol(&known, offer, label, kind).await;
-    if paired.is_err() {
-        remove(home, name)?;
+    match enrol(home, &known, offer, label, kind).await {
+        Ok(is) => learned(home, &known, &is).map(drop).map_err(Into::into),
+        Err(e) => {
+            change(home, |file| {
+                file.spaces.retain(|known| known.name != name);
+                file.spaces.extend(before);
+                Ok(())
+            })?;
+            Err(e)
+        }
     }
-    paired
 }
 
+/// Use the invitation up. Returns what the Space says of itself.
 async fn enrol(
+    home: &(impl Place + ?Sized),
     known: &Known,
     offer: &Offer,
     label: &str,
     kind: DeviceKind,
-) -> Result<(), LinkError> {
-    let greeting = offer.greeting(label, kind);
-    let (mut wire, standing, _) = dial(known, &greeting).await?.made?;
-    if standing == Standing::Paired {
-        return Ok(());
-    }
-    match wire.receive().await {
-        Ok(answer) => match serde_json::from_value(answer["error"].clone()) {
+) -> Result<Value, LinkError> {
+    let ask = serde_json::to_vec(&offer.greeting(label, kind).pair).map_err(io::Error::from)?;
+    let once = async || {
+        let over = reach(home, known, Protocol::Pair).await?;
+        let answer = async {
+            let mut stream = over.open(Class::Control).await?;
+            frame::write_body(&mut stream, &ask).await?;
+            Ok(frame::read_body(&mut stream).await?)
+        };
+        let answer: Result<_, LinkError> = answer.await;
+        let answer = match answer {
+            Ok(Some(answer)) => answer,
+            Err(LinkError::Refused(e)) => return Err(LinkError::Refused(e)),
+            // The connection knows why, and what went through it does not.
+            _ => match over.closed().await {
+                LinkError::Refused(e) => return Err(LinkError::Refused(e)),
+                _ => return Ok(None),
+            },
+        };
+        over.close();
+        let answer: Value = serde_json::from_slice(&answer).map_err(io::Error::from)?;
+        match serde_json::from_value(answer["error"].clone()) {
             Ok(refused) => Err(LinkError::Refused(refused)),
-            Err(_) => Ok(()),
-        },
-        // Whether this key is let in now tells what the lost answer would have.
-        Err(_) => dial(known, &Greeting::default()).await?.made.map(|_| ()),
+            Err(_) => Ok(Some(answer)),
+        }
+    };
+    // A key that was let in is told so again, so asking once more settles what a lost answer said.
+    for _ in 0..2 {
+        if let Some(answer) = once().await? {
+            return Ok(answer);
+        }
     }
+    Err(LinkError::Unreachable("its answer was lost twice".into()))
 }
 
 /// Connect to the Space called `name`, as its device. It is followed to where it moved.
 pub async fn connect(home: &(impl Place + ?Sized), name: &str) -> Result<Connection, LinkError> {
+    connect_for(home, name, Class::Control).await
+}
+
+/// The same for what is not to hold up the rest.
+pub async fn connect_for(
+    home: &(impl Place + ?Sized),
+    name: &str,
+    class: Class,
+) -> Result<Connection, LinkError> {
+    let mut why = LinkError::Unreachable("it moves around".into());
     // More moves than that were not made while a device was away.
     for _ in 0..8 {
         let known = find(home, name)?;
-        let connection = reach(&known).await?;
-        if !learned(home, &known, &connection.ready)? {
+        let over = reach(home, &known, Protocol::Deck).await?;
+        let greeted = async { Connection::greet(stream(&over, class).await?, over.clone()).await };
+        let connection = match greeted.await {
+            Ok(connection) => connection,
+            Err(LinkError::Refused(e)) if e.code != ErrorCode::DaemonShuttingDown => {
+                return Err(LinkError::Refused(e));
+            }
+            // It ended before anything was asked, as when the Space just opens itself again.
+            Err(e) if over.is_closed() => {
+                why = e;
+                tokio::time::sleep(peer::PAUSE).await;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let now = learned(home, &known, &connection.ready)?;
+        // Another relay, or another grant for it, takes a new connection. This one would end under
+        // whoever uses it once somebody asks for that.
+        if now.endpoint == known.endpoint && relay(&now) == relay(&known) {
             return Ok(connection);
         }
     }
-    Err(LinkError::Unreachable("it moves around".into()))
+    Err(why)
 }
 
 /// Remember what the Space called `name` says about where it is.
@@ -262,60 +376,90 @@ pub fn learn(home: &Path, name: &str, is: &Value) -> io::Result<()> {
     learned(home, &find(home, name)?, is).map(drop)
 }
 
-/// Returns whether it is somewhere else now.
-fn learned(home: &(impl Place + ?Sized), known: &Known, is: &Value) -> io::Result<bool> {
-    let (now, moved) = known.learned(is)?;
+/// Returns what is known now.
+fn learned(home: &(impl Place + ?Sized), known: &Known, is: &Value) -> io::Result<Known> {
+    let (now, _) = known.learned(is)?;
     if now != *known {
         change(home, |file| {
-            let same = |k: &&mut Known| k.name == known.name && k.key == known.key;
+            let same = |k: &&mut Known| k.name == known.name && k.endpoint == known.endpoint;
             if let Some(found) = file.spaces.iter_mut().find(same) {
-                *found = now;
+                found.clone_from(&now);
             }
             Ok(())
         })?;
     }
-    Ok(moved)
+    Ok(now)
 }
 
-/// Connect to the Space called `name` without a greeting: as a machine that works for it, for
-/// [`crate::streams`], or to say HTTP.
-pub async fn join(home: &(impl Place + ?Sized), name: &str) -> Result<Near, LinkError> {
-    carried(&find(home, name)?).await.map(|(framed, _)| framed)
+/// Open a stream to the Space called `name` without a greeting, to say HTTP.
+pub async fn join(
+    home: &(impl Place + ?Sized),
+    name: &str,
+    class: Class,
+) -> Result<Near, LinkError> {
+    let over = reach(home, &find(home, name)?, Protocol::Deck).await?;
+    stream(&over, class).await
 }
 
-async fn carried(known: &Known) -> Result<(Near, sei_types::schema::DeviceTransport), LinkError> {
-    let (wire, standing, path) = dial(known, &Greeting::default()).await?.made?;
-    if standing != Standing::Paired {
-        return Err(LinkError::Unreachable("it only offers to pair".into()));
-    }
-    let (ours, theirs) = near()?;
-    tokio::spawn(wire.carry(theirs, std::future::pending()));
-    Ok((ours, path))
+/// A new stream on `over`, as a connection within this machine.
+async fn stream(over: &peer::Connection, class: Class) -> Result<Near, LinkError> {
+    let (stream, over) = (over.open(class).await?, over.clone());
+    let (ours, mut theirs) = near()?;
+    tokio::spawn(async move {
+        let _ = over.carry(stream, &mut theirs).await;
+        over.leave().await;
+        // Only now: a command waits for this before it ends.
+        drop(theirs);
+    });
+    Ok(ours)
 }
 
-async fn reach(known: &Known) -> Result<Connection, LinkError> {
-    if known.paths == Paths::default() {
-        return Err(LinkError::Unreachable(
-            "that Space moved to another machine. Run `sei space link` there, and `sei space add` \
-             with that link here"
-                .into(),
-        ));
-    }
-    let (ours, path) = carried(known).await?;
-    let mut connection = Connection::greet(ours).await?;
-    connection.ready["path"] = serde_json::to_value(path).map_err(io::Error::from)?;
-    Ok(connection)
+/// Connect to the Space called `name` as a machine that works for it, for [`crate::streams`].
+pub async fn work(home: &(impl Place + ?Sized), name: &str) -> Result<peer::Connection, LinkError> {
+    reach(home, &find(home, name)?, Protocol::Worker).await
 }
 
-/// How each way to the Space goes, and how the best one ended.
+/// One way to a Space, and what became of it.
+pub struct Probe {
+    pub way: Way,
+    pub address: String,
+    pub result: String,
+}
+
+/// Try each way to the Space by itself, and then connect to it. Gives the way that this took.
 pub async fn probe(
     home: &Path,
     name: &str,
-) -> Result<(Vec<Probe>, Result<Value, LinkError>), LinkError> {
+) -> Result<(Vec<Probe>, Result<Option<Way>, LinkError>), LinkError> {
     let known = find(home, name)?;
-    let dialled = dial(&known, &Greeting::default()).await?;
-    let made = dialled
-        .made
-        .map(|(_, standing, path)| serde_json::json!({ "standing": standing, "path": path }));
-    Ok((dialled.probes, made))
+    let (key, host) = known.endpoint_keys()?;
+    let direct = known.paths.addresses.iter().map(|at| async {
+        let result = match peer::answers(&host, *at).await {
+            true => "answers",
+            false => "does not answer",
+        };
+        Probe {
+            way: remote::way(at.ip()),
+            address: at.to_string(),
+            result: result.into(),
+        }
+    });
+    let mut probes = futures_util::future::join_all(direct).await;
+    if let Some(relay) = relay(&known) {
+        let address = relay.url.clone();
+        let peer = Peer::shared(&key, home.folder()?.as_deref(), Some(relay)).await?;
+        let result = match peer.relay_answer().await {
+            RelayState::Connected => "lets this device in".into(),
+            RelayState::Refused(why) => format!("does not let this device in: {why}"),
+            RelayState::Off => "is in use by another `sei` on this computer".into(),
+            RelayState::Connecting | RelayState::Failed => "does not answer".into(),
+        };
+        probes.push(Probe {
+            way: Way::Relay,
+            address,
+            result,
+        });
+    }
+    let made = connect(home, name).await.map(|made| made.way());
+    Ok((probes, made))
 }

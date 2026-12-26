@@ -13,7 +13,7 @@ use sei_link::{
     spaces,
     streams::{self, Opener, Stream},
 };
-use sei_types::store::HostFacts;
+use sei_types::{error::ErrorCode, store::HostFacts};
 use sei_worker::{
     carry::{self, State},
     checkout::git,
@@ -192,16 +192,27 @@ async fn connect(machine: &Arc<Machine>) -> io::Error {
     let mut wait = Duration::from_millis(250);
     let mut said = false;
     loop {
-        match spaces::join(&machine.state, SPACE).await {
-            Ok(framed) => {
-                crate::log!("sei: connected");
-                (wait, said) = (Duration::from_millis(250), false);
-                let (opener, mut asked) = streams::over(framed, false);
+        match spaces::work(&machine.state, SPACE).await {
+            Ok(space) => {
+                let (opener, mut asked) = streams::of(space.clone());
                 *machine.space.lock().unwrap() = Some(opener);
+                let mut asks = false;
                 while let Some(stream) = asked.recv().await {
+                    // It is let in: whoever is not is asked nothing.
+                    if !std::mem::replace(&mut asks, true) {
+                        crate::log!("sei: connected");
+                        (wait, said) = (Duration::from_millis(250), false);
+                    }
                     tokio::spawn(serve(machine.clone(), stream));
                 }
-                crate::log!("sei: the connection ended");
+                match space.closed().await {
+                    // That is over some day.
+                    LinkError::Refused(e) if e.code != ErrorCode::OfflineModeBlocked => {
+                        return no(e.to_string());
+                    }
+                    why if asks => crate::log!("sei: the connection ended: {why}"),
+                    _ => {}
+                }
             }
             Err(LinkError::Refused(e)) => return no(e.to_string()),
             Err(e) if !std::mem::replace(&mut said, true) => {

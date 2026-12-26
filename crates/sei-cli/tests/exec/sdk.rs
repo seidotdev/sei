@@ -4,7 +4,7 @@ use sei_client::{Client, DeviceKind, Error, Kept, Seen};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -23,18 +23,21 @@ impl sei_client::Vault for Vault {
     }
 }
 
-const PASS_ON: u8 = 0;
-/// Break the connection once the Space answers, so the answer is lost.
-const LOSE_ANSWER: u8 = 1;
-/// Break the connection now.
-const CUT: u8 = 2;
+/// How a way fails.
+#[derive(Default)]
+struct Trouble {
+    /// What comes back is lost, for as long as this is so.
+    deaf: AtomicBool,
+    /// End what goes over it now.
+    cut: tokio::sync::Notify,
+}
 
 /// A way to `to` that can fail.
-async fn wire(to: String) -> (String, Arc<AtomicU8>) {
+async fn wire(to: String) -> (String, Arc<Trouble>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
-    let mode = Arc::new(AtomicU8::new(PASS_ON));
-    let how = mode.clone();
+    let trouble = Arc::<Trouble>::default();
+    let how = trouble.clone();
     tokio::spawn(async move {
         while let Ok((near, _)) = listener.accept().await {
             let (to, how) = (to.clone(), how.clone());
@@ -42,30 +45,28 @@ async fn wire(to: String) -> (String, Arc<AtomicU8>) {
                 let far = tokio::net::TcpStream::connect(to).await.unwrap();
                 let (mut near_read, mut near_write) = near.into_split();
                 let (mut far_read, mut far_write) = far.into_split();
-                let mut buffer = vec![0; 64 * 1024];
                 let back = async {
-                    loop {
-                        let n = tokio::select! {
-                            n = far_read.read(&mut buffer) => n.unwrap_or(0),
-                            () = tokio::time::sleep(Duration::from_millis(10)) => {
-                                if how.load(Ordering::SeqCst) == CUT { return }
-                                continue;
-                            }
-                        };
-                        if n == 0 || how.load(Ordering::SeqCst) != PASS_ON {
+                    let (mut buffer, mut lost) = (vec![0; 64 * 1024], false);
+                    while let Ok(n @ 1..) = far_read.read(&mut buffer).await {
+                        lost |= how.deaf.load(Ordering::SeqCst);
+                        // Once something is missing, the rest is of no use.
+                        if lost && !how.deaf.load(Ordering::SeqCst) {
                             return;
                         }
-                        near_write.write_all(&buffer[..n]).await.unwrap();
+                        if !lost && near_write.write_all(&buffer[..n]).await.is_err() {
+                            return;
+                        }
                     }
                 };
                 tokio::select! {
                     () = back => {}
                     _ = tokio::io::copy(&mut near_read, &mut far_write) => {}
+                    () = how.cut.notified() => {}
                 }
             });
         }
     });
-    (format!("ws://{at}"), mode)
+    (format!("http://{at}"), trouble)
 }
 
 /// The IDs in the Session's history, in order.
@@ -79,15 +80,27 @@ fn history(dir: &Path, session: &str) -> Vec<String> {
 fn a_client_goes_on_over_a_network_that_fails_and_nothing_happens_twice() {
     let (dir, _repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
-    remote::configure(dir.path(), None);
+    let runtime = deck::runtime();
+    // Everything goes through a relay, and from the device to there over a wire that fails.
+    let (_server, relay, far_end, wire) = runtime.block_on(async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap().to_string();
+        let (far_end, trouble) = wire(at.clone()).await;
+        let server = quic::relay_at(listener, &far_end).await;
+        (server, format!("http://{at}"), far_end, trouble)
+    });
+    let _far = remote::configure_far(dir.path(), Some(&relay));
+    let config = dir.path().join("space/config.toml");
+    let mut config = fs::OpenOptions::new().append(true).open(config).unwrap();
+    std::io::Write::write_fmt(
+        &mut config,
+        format_args!("public_endpoint = \"{far_end}\"\n"),
+    )
+    .unwrap();
     let log = dir.path().join("turns.log");
     let _daemon = resident(dir.path(), &log);
     let session = busy(dir.path(), &project, "migrate the db", &log);
     let device = tempfile::tempdir().unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
     let all = runtime.block_on(async {
         let link = remote::invite(dir.path(), &[]);
         let pair =
@@ -95,24 +108,10 @@ fn a_client_goes_on_over_a_network_that_fails_and_nothing_happens_twice() {
         pair().await.unwrap();
         // The name is taken, and nothing was asked.
         assert!(matches!(pair().await, Err(Error::Local { .. })));
-        let known = device.path().join("spaces.json");
-        let file = || -> Value { serde_json::from_slice(&fs::read(&known).unwrap()).unwrap() };
-        let straight = file()["spaces"][0]["direct"][0]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let (way, mode) = wire(straight.replace("ws://", "")).await;
-        // The Space says each time where it is, so only the next connection goes this way.
-        let detour = || {
-            let mut file = file();
-            file["spaces"][0]["direct"] = json!([way]);
-            fs::write(&known, file.to_string()).unwrap();
-        };
         let client = Client::new(device.path(), Some("work"));
-        detour();
         let list = client.call("agent.queue_list", json!({ "target": session }), None);
         assert_eq!(list.await.unwrap()["items"], json!([]));
-        detour();
+        assert_eq!(remote::devices(dir.path())[0]["way"], "relay");
         let following = client.follow(&session, None);
         let next = async || {
             let next = tokio::time::timeout(Duration::from_secs(30), following.next());
@@ -139,12 +138,26 @@ fn a_client_goes_on_over_a_network_that_fails_and_nothing_happens_twice() {
                 _ => {}
             }
             if cut.is_none() && live.contains("Applying migration 3") {
-                // The Space takes the message, and its answer never comes.
-                mode.store(LOSE_ANSWER, Ordering::SeqCst);
+                // A short break is not even seen.
+                wire.cut.notify_waiters();
+                let list = client.call("agent.queue_list", json!({ "target": session }), None);
+                assert_eq!(list.await.unwrap()["items"], json!([]));
+                // The Space takes the message, and its answer never comes. Nor does it that the Space
+                // ends the connection.
+                wire.deaf.store(true, Ordering::SeqCst);
                 let params = json!({ "target": session, "content": "then test it" });
                 let sent = client.call("agent.send", params, Some(sei_client::new_key()));
-                sent.await.unwrap();
-                mode.store(CUT, Ordering::SeqCst);
+                let (home, to, wire) = (dir.path().to_owned(), session.clone(), wire.clone());
+                let lost = tokio::task::spawn_blocking(move || {
+                    wait_for("the message", || waiting(&home, &to).len() == 1);
+                    let id = remote::devices(&home)[0]["id"].clone();
+                    let access = ["device", "access", id.as_str().unwrap(), "--allow", "all"];
+                    assert_eq!(remote::run(&home, &access).0, 0);
+                    wire.deaf.store(false, Ordering::SeqCst);
+                });
+                let (sent, lost) = tokio::join!(sent, lost);
+                sent.unwrap();
+                lost.unwrap();
                 cut = Some((cursor, all.len()));
             }
         }
@@ -193,6 +206,47 @@ fn a_client_goes_on_over_a_network_that_fails_and_nothing_happens_twice() {
     });
     assert_eq!(waiting(dir.path(), &session).len(), 1);
     assert_eq!(all, history(dir.path(), &session));
+}
+
+#[test]
+fn one_application_uses_five_spaces_at_once_and_a_relay_that_dies_ends_none_of_it() {
+    let runtime = deck::runtime();
+    let (server, relay, _) = runtime.block_on(quic::relay());
+    let spaces: Vec<_> = std::iter::repeat_with(space).take(5).collect();
+    let homes: Vec<_> = spaces.iter().map(|(dir, ..)| dir.path()).collect();
+    let _daemons: Vec<_> = (homes.iter())
+        .map(|home| {
+            remote::configure(home, Some(&relay));
+            resident(home, &home.join("turns.log"))
+        })
+        .collect();
+    let device = tempfile::tempdir().unwrap();
+    runtime.block_on(async {
+        let mut clients = Vec::new();
+        for (n, home) in homes.iter().enumerate() {
+            let (link, name) = (remote::invite(home, &[]), format!("space-{n}"));
+            let pair = sei_client::pair(device.path(), &link, &name, "app", DeviceKind::Ios);
+            pair.await.unwrap();
+            clients.push(Client::new(device.path(), Some(&name)));
+        }
+        let all_answer = async || {
+            let asked = clients.iter().map(async |client| {
+                let list = client.call("bot.list", json!({}), None).await;
+                list.unwrap()
+            });
+            futures_util::future::join_all(asked).await
+        };
+        all_answer().await;
+        let known: Vec<_> = homes.iter().map(|home| remote::devices(home)).collect();
+        let keys: std::collections::BTreeSet<_> = known
+            .iter()
+            .map(|all| all[0]["endpoint_id"].as_str())
+            .collect();
+        assert_eq!(keys.len(), 5, "they could tell that it is one device");
+        assert!(known.iter().all(|all| all[0]["way"] == "lan"), "{known:?}");
+        server.shutdown().await.unwrap();
+        all_answer().await;
+    });
 }
 
 #[test]

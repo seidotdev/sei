@@ -41,14 +41,13 @@ impl World {
         // A phone finds it again after a restart.
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = free.local_addr().unwrap().port();
-        let gateway = tapped.replace("ws://", "http://");
         Self {
             home: home.to_owned(),
             project: project.to_owned(),
             kept,
             services,
             heard,
-            config: format!("listen = \"127.0.0.1:{port}\"\n[push]\ngateway = \"{gateway}\"\n"),
+            config: format!("listen = \"127.0.0.1:{port}\"\n[push]\ngateway = \"{tapped}\"\n"),
         }
     }
 

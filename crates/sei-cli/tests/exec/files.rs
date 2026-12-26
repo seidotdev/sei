@@ -89,7 +89,7 @@ fn forbidden() -> Result<Value, (u16, String)> {
 fn keys_arrive_once_and_in_order_and_only_in_the_view_they_were_typed_in() {
     let (dir, _repo, project) = space();
     let home = dir.path();
-    remote::configure(home, Some(&remote::relay()));
+    remote::configure(home, Some(&remote::relay().0));
     let _up = terminal::start(home);
     let workspace = terminal::workspace(home, &project);
     let id = terminal::open(home, &workspace, &[]);
@@ -98,8 +98,8 @@ fn keys_arrive_once_and_in_order_and_only_in_the_view_they_were_typed_in() {
         fs::read_to_string(root.join("typed")).unwrap_or_default()
     };
     runtime().block_on(async {
-        let (full, _full) = device(&remote::invite(home, &["--relay"])).await;
-        let (other, _other) = device(&remote::invite(home, &["--relay"])).await;
+        let (full, _full) = device(&remote::invite(home, &[])).await;
+        let (other, _other) = device(&remote::invite(home, &[])).await;
         let (part, _part) = device(&remote::invite(home, &["--scope", &project])).await;
         let what = json!({ "surface_id": id, "cols": 100, "rows": 30 });
         let mut seen = Seen::of(&full, "surface.follow", what.clone())
@@ -247,7 +247,7 @@ fn files_go_on_where_they_stopped_and_only_for_whom_they_were_opened() {
     let (dir, _repo, project) = space();
     let home = dir.path();
     allow(home, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
-    remote::configure(home, Some(&remote::relay()));
+    remote::configure(home, Some(&remote::relay().0));
     let _up = resident(home, &home.join("turns.log"));
     let shot = home.join("shot.png");
     fs::write(&shot, attachments::png()).unwrap();
@@ -264,7 +264,7 @@ fn files_go_on_where_they_stopped_and_only_for_whom_they_were_opened() {
     let whole = whole.as_bytes();
     let sum = |of: &[u8]| format!("{:x}", Sha256::digest(of));
     runtime().block_on(async {
-        let (mine, _mine) = device(&remote::invite(home, &["--relay"])).await;
+        let (mine, _mine) = device(&remote::invite(home, &[])).await;
         let (other, _other) = device(&remote::invite(home, &["--scope", &project])).await;
         let large = events(home, &session, "tool.result").await.pop().unwrap();
         let what = json!({ "agent_id": session, "event_id": large });
@@ -354,7 +354,7 @@ fn nothing_that_lasts_keeps_a_device_from_stopping_everything() {
     let (dir, _repo, project) = space();
     let home = dir.path();
     allow(home, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
-    remote::configure(home, Some(&remote::relay()));
+    remote::configure(home, Some(&remote::relay().0));
     let log = home.join("turns.log");
     let _up = resident(home, &log);
     let done = turn(home, &["exec", "--project", &project, "fake:sizes"]);
@@ -362,7 +362,7 @@ fn nothing_that_lasts_keeps_a_device_from_stopping_everything() {
     let id = terminal::open(home, &workspace, &[]);
     let (mut client, pids) = hanging_exec(home, &project, &log);
     runtime().block_on(async {
-        let (mine, _mine) = device(&remote::invite(home, &["--relay"])).await;
+        let (mine, _mine) = device(&remote::invite(home, &[])).await;
         let with = json!({ "surface_id": id });
         let mut flood = Seen::of(&mine, "surface.follow", with).await.unwrap();
         let generation = flood.generation().await;
@@ -435,7 +435,7 @@ fn nothing_that_lasts_keeps_a_device_from_stopping_everything() {
 fn a_device_sees_the_files_of_a_workspace_and_not_what_git_ignores_or_its_secrets() {
     let (dir, repo, project) = space();
     let home = dir.path();
-    remote::configure(home, Some(&remote::relay()));
+    remote::configure(home, Some(&remote::relay().0));
     allow(home, &project, &["FAKE_CODEX", "PREVIEW_KEY"]);
     let secret = "sk-a-secret-of-this-project";
     fs::create_dir(repo.join("src")).unwrap();
@@ -527,7 +527,7 @@ fn another(home: &Path) -> (PathBuf, String) {
 fn a_device_opens_the_page_of_an_approved_service_and_of_nothing_else() {
     let (dir, repo, project) = space();
     let home = dir.path();
-    remote::configure(home, Some(&remote::relay()));
+    remote::configure(home, Some(&remote::relay().0));
     let free = || {
         let there = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         there.local_addr().unwrap().port()
@@ -558,7 +558,7 @@ fn a_device_opens_the_page_of_an_approved_service_and_of_nothing_else() {
         });
     }
     runtime().block_on(async {
-        let (mine, _mine) = device(&remote::invite(home, &["--relay"])).await;
+        let (mine, _mine) = device(&remote::invite(home, &[])).await;
         let read = ["--scope", &project, "--allow", "workspace.read"];
         let (less, _less) = device(&remote::invite(home, &read)).await;
         let of = |workspace: &str| json!({ "workspace_id": workspace });

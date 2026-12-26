@@ -31,7 +31,7 @@ use iroh::{
     endpoint::{
         self, BindOpts, ConnectError, ConnectingError, ConnectionError, NetReportConfig,
         PortmapperConfig, QuicTransportConfig, ReadError, RecvStream, SendStream,
-        TransportErrorCode, VarInt, WriteError, presets,
+        TransportErrorCode, VarInt, WeakConnectionHandle, WriteError, presets,
     },
     tls::CaTlsConfig,
 };
@@ -63,8 +63,12 @@ const PATH_BEAT: Duration = Duration::from_millis(1_600);
 /// How long to look for a Space, and for how much of that after the relay said no.
 const DIAL: Duration = Duration::from_secs(10);
 const AFTER_REFUSAL: Duration = Duration::from_secs(3);
+/// How long to leave one alone that could not take a connection just then.
+pub(crate) const PAUSE: Duration = Duration::from_millis(200);
 /// How long to look who answers at one address.
 const LOOK: Duration = Duration::from_millis(1_500);
+/// How long to wait until the other side heard that this one leaves.
+const GOODBYE: Duration = Duration::from_millis(500);
 /// How long one piece may wait for a side that does not read.
 const STALLED: Duration = Duration::from_secs(5);
 /// How long the other side has for the last piece, and this side for what arrived before the end.
@@ -160,7 +164,39 @@ pub struct Peer {
     /// For a device's key: the relay that was asked for, and the file that says who uses it.
     wanted: Option<Relay>,
     place: Option<PathBuf>,
-    held: Arc<Mutex<Option<fs::File>>>,
+    held: Mutex<Option<Arc<fs::File>>>,
+    /// Those that [`Peer::connection`] made, for as long as anybody uses them.
+    made: Mutex<Vec<(EndpointId, Protocol, WeakConnectionHandle)>>,
+}
+
+/// The one peer of this process for a key of a device, and its hold on the relay. One that is still
+/// saying goodbye leaves that to the next.
+type Slot = Arc<tokio::sync::Mutex<(Weak<Peer>, Weak<fs::File>)>>;
+static PEERS: LazyLock<Mutex<HashMap<PublicKey, Slot>>> = LazyLock::new(Mutex::default);
+
+/// Say that this machine changed networks or woke up, to every peer that a device uses here. On a
+/// phone nothing else notices.
+pub async fn network_change() {
+    let slots: Vec<Slot> = PEERS.lock().unwrap().values().cloned().collect();
+    for slot in slots {
+        let peer = slot.lock().await.0.upgrade();
+        if let Some(peer) = peer {
+            peer.endpoint().network_change().await;
+        }
+    }
+}
+
+/// Whether the peer with the public key `host` answers at `at`.
+pub(crate) async fn answers(host: &PublicKey, at: SocketAddr) -> bool {
+    // By a key of nobody's: a stranger learns nothing, and the Space need not know it.
+    let look = open(SecretKey::generate(), None, None, false).await;
+    let (Ok(look), Ok(host)) = (look, EndpointId::from_bytes(host)) else {
+        return false;
+    };
+    let to = EndpointAddr::new(host).with_ip_addr(at);
+    let made = timeout(LOOK, look.connect(to, Protocol::Pair.name())).await;
+    look.close().await;
+    matches!(made, Ok(Ok(_)))
 }
 
 impl Peer {
@@ -186,7 +222,8 @@ impl Peer {
             relay: Mutex::new(relay),
             wanted: None,
             place: None,
-            held: Arc::default(),
+            held: Mutex::default(),
+            made: Mutex::default(),
         })
     }
 
@@ -206,14 +243,13 @@ impl Peer {
         folder: Option<&Path>,
         relay: Option<Relay>,
     ) -> Result<Arc<Self>, LinkError> {
-        type Slot = Arc<tokio::sync::Mutex<Weak<Peer>>>;
-        static PEERS: LazyLock<Mutex<HashMap<PublicKey, Slot>>> = LazyLock::new(Mutex::default);
         let public = *SecretKey::from_bytes(key).public().as_bytes();
         let slot = (PEERS.lock().unwrap().entry(public).or_default()).clone();
         let mut slot = slot.lock().await;
-        if let Some(peer) = slot.upgrade().filter(|peer| !peer.endpoint().is_closed()) {
+        let (one, held) = &mut *slot;
+        if let Some(peer) = one.upgrade().filter(|peer| !peer.endpoint().is_closed()) {
             if peer.wanted == relay {
-                peer.take_relay().await?;
+                peer.take_relay(held).await?;
                 return Ok(peer);
             }
             peer.close().await;
@@ -224,14 +260,14 @@ impl Peer {
             let name = data_encoding::HEXLOWER.encode(&public);
             folder.join(format!("relay-{name}.lock"))
         });
-        peer.take_relay().await?;
+        peer.take_relay(held).await?;
         let peer = Arc::new(peer);
-        *slot = Arc::downgrade(&peer);
+        *one = Arc::downgrade(&peer);
         Ok(peer)
     }
 
-    /// Use the relay that was asked for, unless another process does.
-    async fn take_relay(&self) -> Result<(), LinkError> {
+    /// Use the relay that was asked for, unless another process does. `before` is this one's hold on it.
+    async fn take_relay(&self, before: &mut Weak<fs::File>) -> Result<(), LinkError> {
         let Some(wanted) = &self.wanted else {
             return Ok(());
         };
@@ -239,13 +275,21 @@ impl Peer {
             return Ok(());
         }
         if let Some(place) = &self.place {
-            let mut options = fs::OpenOptions::new();
-            let file = crate::identity::private(options.create(true).write(true)).open(place)?;
-            match file.try_lock() {
-                Ok(()) => *self.held.lock().unwrap() = Some(file),
-                Err(fs::TryLockError::WouldBlock) => return Ok(()),
-                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
-            }
+            let file = match before.upgrade() {
+                Some(file) => file,
+                None => {
+                    let mut options = fs::OpenOptions::new();
+                    let options = crate::identity::private(options.create(true).write(true));
+                    let file = options.open(place)?;
+                    match file.try_lock() {
+                        Ok(()) => Arc::new(file),
+                        Err(fs::TryLockError::WouldBlock) => return Ok(()),
+                        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+                    }
+                }
+            };
+            *before = Arc::downgrade(&file);
+            *self.held.lock().unwrap() = Some(file);
         }
         self.add_relay(wanted).await
     }
@@ -320,6 +364,43 @@ impl Peer {
         (timeout(DIAL, settled).await).unwrap_or(RelayState::Failed)
     }
 
+    /// The connection to `host` that there is, or a new one as [`Peer::dial`] makes it. One that cannot
+    /// take it just then is asked again for a while.
+    pub async fn connection(
+        self: &Arc<Self>,
+        host: &PublicKey,
+        direct: &[SocketAddr],
+        protocol: Protocol,
+    ) -> Result<Connection, LinkError> {
+        if let Some(found) = self.found(host, protocol) {
+            return Ok(found);
+        }
+        let new = self.find(host, direct, protocol, true).await?;
+        // Nobody waited for a dial that may come to nothing. The first that arrived is used by all.
+        if let Some(found) = self.found(host, protocol) {
+            return Ok(found);
+        }
+        let mut made = self.made.lock().unwrap();
+        made.push((new.inner.remote_id(), protocol, new.inner.weak_handle()));
+        Ok(new)
+    }
+
+    fn found(self: &Arc<Self>, host: &PublicKey, protocol: Protocol) -> Option<Connection> {
+        let mut made = self.made.lock().unwrap();
+        made.retain(|(.., one)| {
+            one.upgrade()
+                .is_some_and(|one| one.close_reason().is_none())
+        });
+        let mut fits = made
+            .iter()
+            .filter(|(to, what, _)| to.as_bytes() == host && *what == protocol);
+        Some(Connection {
+            inner: fits.next()?.2.upgrade()?,
+            protocol,
+            peer: Some(self.clone()),
+        })
+    }
+
     /// Connect to the peer with the public key `host`, at the addresses it is known by and through
     /// this peer's relay, whichever works. The connection moves to a better way by itself.
     pub async fn dial(
@@ -328,15 +409,25 @@ impl Peer {
         direct: &[SocketAddr],
         protocol: Protocol,
     ) -> Result<Connection, LinkError> {
+        self.find(host, direct, protocol, false).await
+    }
+
+    async fn find(
+        self: &Arc<Self>,
+        host: &PublicKey,
+        direct: &[SocketAddr],
+        protocol: Protocol,
+        patient: bool,
+    ) -> Result<Connection, LinkError> {
         let host = EndpointId::from_bytes(host)
             .map_err(|e| LinkError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
         let used = self.endpoint();
-        let mut made = self.reach(host, direct, protocol).await;
+        let mut made = self.reach(host, direct, protocol, patient).await;
         if let Err(LinkError::Refused(e)) = &made
             && e.code == ErrorCode::FingerprintMismatch
             && let Some(right) = self.begin_anew(&used, host, direct).await?
             // That a stranger answered tells more than that nobody did.
-            && let Ok(found) = self.reach(host, &right, protocol).await
+            && let Ok(found) = self.reach(host, &right, protocol, patient).await
         {
             made = Ok(found);
         }
@@ -350,7 +441,7 @@ impl Peer {
         Ok(Connection {
             inner,
             protocol,
-            _peer: Some(self.clone()),
+            peer: Some(self.clone()),
         })
     }
 
@@ -366,14 +457,10 @@ impl Peer {
         host: EndpointId,
         direct: &[SocketAddr],
     ) -> Result<Option<Vec<SocketAddr>>, LinkError> {
-        let looks = direct.iter().map(|at| async move {
-            // By a key of nobody's: a stranger learns nothing, and the Space need not know it.
-            let look = open(SecretKey::generate(), None, None, false).await.ok()?;
-            let to = EndpointAddr::new(host).with_ip_addr(*at);
-            let made = timeout(LOOK, look.connect(to, Protocol::Pair.name())).await;
-            look.close().await;
-            matches!(made, Ok(Ok(_))).then_some(*at)
-        });
+        let host = host.as_bytes();
+        let looks = direct
+            .iter()
+            .map(|at| async move { answers(host, *at).await.then_some(*at) });
         let right = futures_util::future::join_all(looks).await;
         let right: Vec<_> = right.into_iter().flatten().collect();
         let relay = self.relay.lock().unwrap().clone();
@@ -397,6 +484,7 @@ impl Peer {
         host: EndpointId,
         direct: &[SocketAddr],
         protocol: Protocol,
+        patient: bool,
     ) -> Result<endpoint::Connection, LinkError> {
         let relay = self.relay.lock().unwrap().clone();
         let relay = relay.map(|relay| TransportAddr::Relay(relay.url));
@@ -409,7 +497,18 @@ impl Peer {
         let endpoint = self.endpoint();
         let mut told = endpoint.home_relay_status();
         let to = EndpointAddr::new(host).with_addrs(ways);
-        let dial = endpoint.connect(to, protocol.name());
+        let busy = Mutex::new(None);
+        let dial = async {
+            loop {
+                match endpoint.connect(to.clone(), protocol.name()).await {
+                    Err(e) if patient && not_now(&e) => {
+                        *busy.lock().unwrap() = Some(e);
+                        tokio::time::sleep(PAUSE).await;
+                    }
+                    made => return made,
+                }
+            }
+        };
         tokio::pin!(dial);
         let end = tokio::time::sleep(DIAL);
         tokio::pin!(end);
@@ -435,7 +534,7 @@ impl Peer {
                 }),
                 () = &mut end => return Err(match refusal {
                     Some(why) => turned_away(&why),
-                    None => late(),
+                    None => busy.lock().unwrap().take().map_or_else(late, not_made),
                 }),
                 Ok(_) = told.updated() => {}
             }
@@ -444,11 +543,6 @@ impl Peer {
 
     pub(crate) async fn accept(&self) -> Option<endpoint::Incoming> {
         self.endpoint().accept().await
-    }
-
-    /// Say that this machine changed networks or woke up. On a phone nothing else notices.
-    pub async fn network_change(&self) {
-        self.endpoint().network_change().await;
     }
 
     /// End all its connections, and give the others time to hear of it.
@@ -461,7 +555,7 @@ impl Peer {
 
 impl Drop for Peer {
     fn drop(&mut self) {
-        let (endpoint, held) = (self.endpoint(), self.held.clone());
+        let (endpoint, held) = (self.endpoint(), self.held.get_mut().unwrap().take());
         if let Ok(runtime) = tokio::runtime::Handle::try_current()
             && !endpoint.is_closed()
         {
@@ -600,7 +694,7 @@ pub struct Connection {
     inner: endpoint::Connection,
     protocol: Protocol,
     /// Kept as long as what goes through it.
-    _peer: Option<Arc<Peer>>,
+    peer: Option<Arc<Peer>>,
 }
 
 /// Bytes in both directions, one of many on a connection.
@@ -613,7 +707,7 @@ impl Connection {
         Some(Self {
             inner,
             protocol,
-            _peer: None,
+            peer: None,
         })
     }
 
@@ -677,6 +771,21 @@ impl Connection {
         self.inner.close(VarInt::from_u32(REFUSED), &why);
     }
 
+    /// Let go of it. If nothing else in this process uses it or its peer, the other side has heard of
+    /// that when this returns, or could not hear of it: the process may end right after.
+    pub(crate) async fn leave(self) {
+        let Self { inner, peer, .. } = self;
+        drop(inner);
+        let Some(peer) = peer else { return };
+        let slot = PEERS.lock().unwrap().get(&peer.key()).cloned();
+        let Some(slot) = slot else { return };
+        // Nobody gets hold of it meanwhile.
+        let _slot = slot.lock().await;
+        if Arc::strong_count(&peer) == 1 {
+            let _ = timeout(GOODBYE, peer.close()).await;
+        }
+    }
+
     /// End it. The other side can come back at once.
     pub fn close(&self) {
         self.inner.close(VarInt::from_u32(AGAIN), b"");
@@ -714,7 +823,8 @@ impl Connection {
             while let Some(n) = recv.read(&mut piece).await.map_err(|e| self.not_read(e))? {
                 write.write_all(&piece[..n]).await?;
             }
-            write.shutdown().await?;
+            // Whoever has `local` ends it: that may have to wait.
+            write.flush().await?;
             Ok(())
         };
         let outward = async {
@@ -793,6 +903,22 @@ fn turned_away(why: &str) -> LinkError {
 
 fn timed_out(e: &ConnectError) -> bool {
     matches!(connection(e), Some(ConnectionError::TimedOut))
+}
+
+/// Whether it was only a bad moment: too many wait there to be let in, or it opens itself again just
+/// then, as after another relay or a change of its network.
+fn not_now(e: &ConnectError) -> bool {
+    let busy = [
+        TransportErrorCode::CONNECTION_REFUSED,
+        TransportErrorCode::APPLICATION_ERROR,
+    ];
+    match connection(e) {
+        Some(ConnectionError::ConnectionClosed(close)) => busy.contains(&close.error_code),
+        Some(ConnectionError::ApplicationClosed(close)) => {
+            close.error_code == VarInt::from_u32(AGAIN)
+        }
+        _ => false,
+    }
 }
 
 fn connection(e: &ConnectError) -> Option<&ConnectionError> {

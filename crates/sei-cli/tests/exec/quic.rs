@@ -1,6 +1,6 @@
 //! Devices that reach a Space over encrypted connections of its own, directly and through a relay
 //! in this process that lets in whom a Space vouches for.
-use super::remote::{devices, run};
+use super::remote::{configure, devices, run};
 use super::transfer::{PASS, done, receive, secret, stop, used};
 use super::*;
 use iroh_relay::server::{
@@ -33,7 +33,7 @@ fn now() -> u64 {
 }
 
 /// Whom the relay let in, and with what.
-type Seen = Arc<Mutex<Vec<([u8; 32], Option<Verified>)>>>;
+pub type Seen = Arc<Mutex<Vec<([u8; 32], Option<Verified>)>>>;
 
 #[derive(Debug)]
 struct Door(Seen);
@@ -55,29 +55,24 @@ impl AccessControl for Door {
     }
 }
 
-async fn relay() -> (Server, String, Seen) {
+pub async fn relay() -> (Server, String, Seen) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let seen = Seen::default();
-    let mut config = RelayConfig::from_http_listener(listener).unwrap();
-    config.access = Arc::new(Door(seen.clone()));
-    config.relay_urls = Some(RelayUrls::new([url.parse().unwrap()]).unwrap());
-    let mut all = ServerConfig::default();
-    all.relay = Some(config);
-    (Server::spawn(all).await.unwrap(), url, seen)
+    let (server, seen) = relay_at(listener, &url).await;
+    (server, url, seen)
 }
 
-/// The settings of a Space that devices reach on this machine only, and through `relay`.
-fn configure(dir: &Path, relay: Option<&str>) {
-    let relay = relay.map_or(String::new(), |url| {
-        format!("[relay]\nendpoint = \"{url}\"\n")
-    });
-    let at = UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let config = format!("listen = \"{at}\"\n{relay}");
-    fs::write(dir.join("space/config.toml"), config).unwrap();
+/// One that others know as `url` too.
+pub async fn relay_at(listener: std::net::TcpListener, url: &str) -> (Server, Seen) {
+    let seen = Seen::default();
+    let own = format!("http://{}", listener.local_addr().unwrap());
+    let mut config = RelayConfig::from_http_listener(listener).unwrap();
+    config.access = Arc::new(Door(seen.clone()));
+    config.relay_urls =
+        Some(RelayUrls::new([own, url.into()].map(|url| url.parse().unwrap())).unwrap());
+    let mut all = ServerConfig::default();
+    all.relay = Some(config);
+    (Server::spawn(all).await.unwrap(), seen)
 }
 
 /// Ask the Space on its own machine.

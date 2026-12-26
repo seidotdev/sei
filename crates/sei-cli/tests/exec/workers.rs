@@ -534,8 +534,7 @@ fn a_machine_with_another_version_gets_no_work() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let asked = runtime.block_on(async {
         use sei_link::{peer::Class, spaces, streams};
-        let framed = spaces::join(&state, "work").await.unwrap();
-        let (opener, mut asked) = streams::over(framed, false);
+        let (opener, mut asked) = streams::of(spaces::work(&state, "work").await.unwrap());
         let mut stream = asked.recv().await.unwrap();
         let look: Value = streams::hear(&mut stream).await.unwrap();
         assert_eq!(look["op"], "look");

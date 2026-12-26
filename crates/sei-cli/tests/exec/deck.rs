@@ -85,7 +85,7 @@ pub(super) async fn tap(to: String) -> (String, Arc<Mutex<Vec<u8>>>) {
             }
         }
     });
-    (format!("ws://{at}"), heard)
+    (format!("http://{at}"), heard)
 }
 
 pub(super) fn runtime() -> tokio::runtime::Runtime {
@@ -98,48 +98,43 @@ fn a_deck_works_through_a_relay_that_learns_nothing_and_never_in_the_open() {
     let (dir, _repo, project) = space();
     let home = dir.path();
     let runtime = runtime();
-    let relay = remote::relay().replace("ws://", "");
-    let (relay, heard) = runtime.block_on(tap(relay));
-    remote::configure(home, Some(&relay));
+    let (_server, relay, heard) = runtime.block_on(async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (relay, heard) = tap(listener.local_addr().unwrap().to_string()).await;
+        (quic::relay_at(listener, &relay).await, relay, heard)
+    });
+    // Nobody can connect directly, as on another network, so the relay is what is left.
+    let far = remote::configure_far(home, Some(&relay));
     let _up = resident(home, &home.join("turns.log"));
     agui::bot(home, "reader", &project);
     runtime.block_on(async {
-        let link = remote::invite(home, &["--relay"]);
+        let link = remote::invite(home, &[]);
         let straight = sei_link::offer::Offer::parse(&link).unwrap().paths.direct[0].clone();
         let (_, dir) = device(&link).await;
-        // Nothing listens where it was, as on another network, so the relay is what is left.
-        let known = dir.path().join("spaces.json");
-        let mut file: Value = serde_json::from_slice(&fs::read(&known).unwrap()).unwrap();
-        file["spaces"][0]["direct"] = json!(["ws://127.0.0.1:1"]);
-        let away = file.to_string();
+        let way = || remote::devices(home)[0]["way"].clone();
         let mut told = String::new();
         for (n, word) in ["marker-first", "marker-second"].iter().enumerate() {
-            fs::write(&known, &away).unwrap();
             // A client that only just started, each time.
             let client = Client::new(dir.path(), Some("work"));
-            // It learns where the Space is, and must not go there.
             client.call("bot.list", json!({}), None).await.unwrap();
-            fs::write(&known, &away).unwrap();
             let message = json!([{ "id": format!("m{n}"), "role": "user", "content": word }]);
             let input = json!({ "threadId": "@reader", "runId": "r", "messages": message });
             let (status, said) = ask(&client, &input).await.unwrap();
             assert_eq!(status, 200, "{said}");
             assert!(said.contains("RUN_FINISHED"), "{said}");
             told.push_str(&said);
-            // A connection that is free again is used again.
+            // All that is asked goes over one connection.
             let connections = || {
                 let heard = heard.lock().unwrap();
-                heard.windows(8).filter(|w| *w == b"GET /v1/").count()
+                heard.windows(10).filter(|w| *w == b"GET /relay").count()
             };
-            fs::write(&known, &away).unwrap();
             let before = connections();
             for _ in 0..5 {
                 does(&client, "query", "bot.list", json!({})).await.unwrap();
             }
-            assert!(connections() < before + 5);
+            assert!(before > 0 && connections() == before);
+            assert_eq!(way(), "relay");
         }
-        let last = &remote::devices(home)[0]["last_transport"];
-        assert_eq!(last, "e2ee_relay");
         let at_relay = heard.lock().unwrap().clone();
         assert!(at_relay.len() > told.len(), "it went another way");
         for word in [
@@ -161,14 +156,22 @@ fn a_deck_works_through_a_relay_that_learns_nothing_and_never_in_the_open() {
         let mut said = String::new();
         open.read_to_string(&mut said).await.unwrap();
         assert!(said.starts_with("HTTP/1.1 401"), "{said}");
-        // Back on the first network it learned where the Space is, and goes there again.
+        // Back on one network with it, the client goes there directly.
+        drop(far);
         let client = Client::new(dir.path(), Some("work"));
-        does(&client, "query", "bot.list", json!({})).await.unwrap();
+        let start = Instant::now();
+        loop {
+            let _ = client.call("bot.list", json!({}), None).await;
+            if way() == "lan" {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         // It can name what it means, as on the command line.
         let named = |name: &str| does(&client, "query", "panel.list", json!({ "target": name }));
         assert!(named("@reader").await.is_ok());
         assert_eq!(named("@nobody").await.unwrap_err().0, 403);
-        assert_ne!(remote::devices(home)[0]["last_transport"], "e2ee_relay");
     });
 }
 
@@ -399,8 +402,12 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
             if matches!(late, Err(Error::Unreachable { .. })) {
                 late = ask(client, &remove).await;
             }
-            let refused =
-                matches!(&late, Err(Error::Refused { code, .. }) if code == "DEVICE_REVOKED");
+            // What still got in over it hears the same as an answer.
+            let refused = match &late {
+                Err(Error::Refused { code, .. }) => code == "DEVICE_REVOKED",
+                Ok((status, said)) => *status == 401 && said.contains("DEVICE_REVOKED"),
+                _ => false,
+            };
             assert!(refused, "{late:?}");
         }
         let list = remote::devices(home);

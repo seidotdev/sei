@@ -339,7 +339,7 @@ fn a_terminal_ends_with_its_workspace_or_when_sei_is_stopped() {
 fn a_device_types_only_with_the_whole_space_and_never_after_it_is_revoked() {
     let (dir, _repo, project) = space();
     let dir = dir.path();
-    configure(dir, Some(&relay()));
+    configure(dir, Some(&relay().0));
     let _daemon = start(dir);
     let other = dir.join("other");
     git_repo(&other);
@@ -348,7 +348,7 @@ fn a_device_types_only_with_the_whole_space_and_never_after_it_is_revoked() {
     let shown = open(dir, &shown_in, &[]);
     let hidden_in = workspace(dir, &other);
     let hidden = open(dir, &hidden_in, &[]);
-    let (full, full_id) = paired(dir, "full", &["--relay"]);
+    let (full, full_id) = paired(dir, "full", &[]);
     let (limited, _) = paired(dir, "limited", &["--scope", &project]);
     let (full, limited) = (full.path(), limited.path());
     let at = |device: &Path, id: &str| {

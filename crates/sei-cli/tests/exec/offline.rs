@@ -11,8 +11,14 @@ fn offline_mode_blocks_all_public_egress_from_the_first_moment() {
     let home = dir.path();
     let config = home.join("space/config.toml");
     let before = fs::read_to_string(&config).unwrap();
-    let relay = format!("[relay]\nendpoint = \"ws://127.0.0.1:{}\"\n", service.port);
-    let all = format!("listen = \"127.0.0.1:0\"\nfunnel = 443\n{before}\n{relay}");
+    let relay = format!(
+        "[relay]\nendpoint = \"http://127.0.0.1:{}\"\n",
+        service.port
+    );
+    // The same port each time it opens it.
+    let at = std::net::UdpSocket::bind("127.0.0.1:0").and_then(|free| free.local_addr());
+    let at = at.unwrap();
+    let all = format!("listen = \"{at}\"\nfunnel = 443\n{before}\n{relay}");
     fs::write(&config, all).unwrap();
     let program = home.join("fake-tailscale.py");
     fs::copy(fake_codex().with_file_name("fake-tailscale.py"), &program).unwrap();
@@ -44,7 +50,7 @@ fn offline_mode_blocks_all_public_egress_from_the_first_moment() {
     done(home, &["channel", "remove", &chat]);
     std::thread::sleep(Duration::from_millis(500));
     let before = reached();
-    let (device, _) = remote::paired(home, "laptop", &["--relay"]);
+    let (device, _) = remote::paired(home, "laptop", &[]);
     let since = Instant::now();
     wait_for("the relay", || reached() > before);
     let add = ["channel", "add", "team", "--project", &project];
@@ -67,7 +73,8 @@ fn offline_mode_blocks_all_public_egress_from_the_first_moment() {
         listed[0]["error"].to_string().contains("offline"),
         "{listed}"
     );
-    let said = refused(home, &["device", "pair", "--relay"]);
+    let other = format!("http://127.0.0.1:{}", service.port);
+    let said = refused(home, &["space", "set-relay", &other]);
     assert!(said.contains("offline"), "{said}");
     // The local network is not the public one.
     let (code, _, said) = remote::there(device.path(), &["agents"]);

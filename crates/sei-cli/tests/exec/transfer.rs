@@ -1,6 +1,6 @@
 //! A Space that goes to another machine, is copied, or is brought back. Every machine here is a
 //! temporary directory.
-use super::remote::{configure, paired, relay, run, there};
+use super::remote::{configure, configure_far, paired, relay, run, there};
 use super::*;
 use std::io::Write;
 
@@ -48,7 +48,19 @@ pub fn stop(dir: &Path) {
 }
 
 pub fn receive() -> (tempfile::TempDir, String) {
+    receive_with(|_| {})
+}
+
+/// The same after `configure` made its settings.
+fn receive_with(configure: impl FnOnce(&Path)) -> (tempfile::TempDir, String) {
+    use std::os::unix::fs::DirBuilderExt;
     let dir = tempfile::tempdir().unwrap();
+    let mut private = fs::DirBuilder::new();
+    private
+        .mode(0o700)
+        .create(dir.path().join("space"))
+        .unwrap();
+    configure(dir.path());
     let request = done(run(dir.path(), &["space", "receive"]));
     // Asked again, it is the same request.
     assert_eq!(done(run(dir.path(), &["space", "receive"])), request);
@@ -73,15 +85,16 @@ pub fn used() -> (tempfile::TempDir, String, String) {
 #[test]
 fn a_moved_space_goes_on_in_one_place_only_and_paired_devices_follow() {
     let (from, project, session) = used();
-    let relay = relay();
+    let (relay, _) = relay();
     configure(from.path(), Some(&relay));
     let _from = Resident(from.path().to_owned());
-    let (by_relay, _) = paired(from.path(), "by relay", &["--relay"]);
+    let (sent_on, _) = paired(from.path(), "sent on", &[]);
     let (by_link, _) = paired(from.path(), "by link", &[]);
-    for device in [&by_relay, &by_link] {
+    for device in [&sent_on, &by_link] {
         done(there(device.path(), &["agents"]));
     }
-    let (to, request) = receive();
+    // Where it will answer is asked for with the request.
+    let (to, request) = receive_with(|to| configure(to, Some(&relay)));
     let (other, elsewhere) = receive();
     let file = from.path().join("space.package");
     let file = file.to_str().unwrap();
@@ -130,7 +143,6 @@ fn a_moved_space_goes_on_in_one_place_only_and_paired_devices_follow() {
         run(to.path(), &["space", "receive", "--cancel"]),
         "does not wait",
     );
-    configure(to.path(), Some(&relay));
     let _to = Resident(to.path().to_owned());
     assert_eq!(sessions(to.path(), &[])[0]["session_id"], session);
     assert!(run(to.path(), &["logs", &session]).1.contains("first"));
@@ -145,7 +157,7 @@ fn a_moved_space_goes_on_in_one_place_only_and_paired_devices_follow() {
     );
     // Before the end, devices are not sent anywhere, and what they see cannot go on.
     done(run(from.path(), &["daemon", "start"]));
-    let (code, _, said) = there(by_relay.path(), &["session", "send", &session, "go"]);
+    let (code, _, said) = there(sent_on.path(), &["session", "send", &session, "go"]);
     assert!(code == 5 && said.contains("on its way"), "{code} {said}");
     stop(from.path());
     done(run(from.path(), &["space", "complete", &receipt]));
@@ -155,7 +167,7 @@ fn a_moved_space_goes_on_in_one_place_only_and_paired_devices_follow() {
 
     // One device is sent on by the old machine, and one gets the link.
     let send = ["session", "send", &session, "fake:edit after"];
-    done(there(by_relay.path(), &send));
+    done(there(sent_on.path(), &send));
     let link = done(run(to.path(), &["space", "link"]));
     assert_eq!(
         done(run(by_link.path(), &["space", "add", &link])),
@@ -169,7 +181,7 @@ fn a_moved_space_goes_on_in_one_place_only_and_paired_devices_follow() {
     done(there(by_link.path(), &["agents"]));
     // The old machine is not needed any more.
     stop(from.path());
-    for device in [&by_relay, &by_link] {
+    for device in [&sent_on, &by_link] {
         done(there(device.path(), &["logs", &session]));
     }
     // Nor does it ever go on, whatever is tried there.
@@ -504,48 +516,29 @@ fn recovery_needs_the_code_and_the_last_state_and_ends_every_pairing() {
 #[test]
 fn a_change_of_relay_needs_no_new_pairing() {
     let (dir, _project, _) = used();
-    let (first, second) = (relay(), relay());
-    configure(dir.path(), Some(&first));
+    let ((first, at_first), (second, at_second)) = (relay(), relay());
+    // Only the relay leads to the Space from where its devices are.
+    let far = configure_far(dir.path(), Some(&first));
     let _stop = Resident(dir.path().to_owned());
-    let (here, _) = paired(dir.path(), "here", &["--relay"]);
+    let (here, _) = paired(dir.path(), "here", &[]);
     let (away, _) = paired(dir.path(), "away", &[]);
-    // Only the relay leads to the Space from where they are.
-    let far_away = |device: &tempfile::TempDir| {
-        let known = device.path().join("space/spaces.json");
-        let mut file: serde_json::Value =
-            serde_json::from_slice(&fs::read(&known).unwrap()).unwrap();
-        file["spaces"][0]["direct"] = serde_json::json!(["ws://127.0.0.1:1"]);
-        fs::write(&known, file.to_string()).unwrap();
-    };
     for device in [&here, &away] {
         done(there(device.path(), &["agents"]));
-        far_away(device);
     }
-    let kept = fs::read(away.path().join("space/spaces.json")).unwrap();
     let set = |url: &str| run(dir.path(), &["space", "set-relay", url]);
-    refused(set("ws://127.0.0.1:1"), "nothing was changed");
+    refused(set("http://127.0.0.1:1"), "nothing was changed");
     refused(set("relay.example"), "https://");
-    assert!(done(set(&second)).contains(&first));
-    let waits_at = || {
-        let file = fs::read(dir.path().join("space/relay-on")).unwrap();
-        let file: serde_json::Value = serde_json::from_slice(&file).unwrap();
-        file["previous"].as_array().unwrap().len()
-    };
-    // Each comes by the relay it knows, and learns the new one. The first is left after the last.
-    done(there(here.path(), &["agents"]));
-    assert!(run(here.path(), &["space", "list"]).1.contains(&second));
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(waits_at(), 1);
-    done(there(away.path(), &["agents"]));
-    wait_for("the first relay to be left", || waits_at() == 0);
-    // Had it stayed away, the signed address would do.
-    fs::write(away.path().join("space/spaces.json"), kept).unwrap();
-    wait_for("the first relay to lead nowhere", || {
-        there(away.path(), &["agents"]).0 != 0
-    });
+    done(set(&second));
+    // Neither was there to hear of it. The Space is at the first one no more, and its address,
+    // signed, is all that they need.
+    assert_ne!(there(here.path(), &["agents"]).0, 0);
     let link = done(run(dir.path(), &["space", "link"]));
-    done(run(away.path(), &["space", "add", &link]));
-    done(there(away.path(), &["agents"]));
+    for device in [&here, &away] {
+        done(run(device.path(), &["space", "add", &link]));
+        done(there(device.path(), &["agents"]));
+        assert!(run(device.path(), &["space", "list"]).1.contains(&second));
+    }
+    assert!(!at_second.lock().unwrap().is_empty());
 
     // A chosen Space is used until another one is.
     refused(
@@ -559,15 +552,35 @@ fn a_change_of_relay_needs_no_new_pairing() {
     done(run(here.path(), &["space", "remove", "work"]));
     assert!(sessions(here.path(), &[]).is_empty());
 
-    // A Space that goes offline leaves the relay it is at.
-    far_away(&away);
-    done(there(away.path(), &["agents"]));
-    // It learned the address here from that.
-    far_away(&away);
-    done(run(dir.path(), &["daemon", "start", "--offline"]));
-    // It does not only turn devices away there: it is gone.
-    wait_for("the relay to lead nowhere", || {
-        let (code, _, said) = there(away.path(), &["agents"]);
-        code != 0 && !said.contains("went offline")
+    // Back on the same network, a device finds the Space there and learns the rest.
+    drop(far);
+    wait_for("it to learn an address on the network", || {
+        done(there(away.path(), &["agents"]));
+        run(away.path(), &["space", "list"])
+            .1
+            .contains("  127.0.0.1:")
     });
+    done(set(&first));
+    done(there(away.path(), &["agents"]));
+    assert!(run(away.path(), &["space", "list"]).1.contains(&first));
+
+    // A Space that goes offline leaves the relay it is at. A device that hears of it goes to none
+    // either, also not to another one.
+    done(run(dir.path(), &["daemon", "start", "--offline"]));
+    done(there(away.path(), &["agents"]));
+    let list = run(away.path(), &["space", "list"]).1;
+    assert!(!list.contains("http"), "{list}");
+    let seen = || at_first.lock().unwrap().len() + at_second.lock().unwrap().len();
+    let before = seen();
+    done(there(away.path(), &["agents"]));
+    let ping = done(run(away.path(), &["host", "ping", "work"]));
+    assert!(
+        ping.ends_with("connected (lan)") && !ping.contains("relay"),
+        "{ping}"
+    );
+    assert_eq!(seen(), before);
+    done(run(dir.path(), &["daemon", "stop"]));
+    let (code, _, said) = there(away.path(), &["agents"]);
+    assert!(code != 0 && said.contains("sei relay login"), "{said}");
+    assert_eq!(seen(), before);
 }

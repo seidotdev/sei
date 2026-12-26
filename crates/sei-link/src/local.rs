@@ -5,6 +5,7 @@ use crate::{
     blob::{self, Taken, Taking},
     frame,
     identity::private,
+    peer::{self, Way},
     terminal::{self, Said},
 };
 use sei_client_core::rpc::{self, Heard, Told};
@@ -17,16 +18,15 @@ use sei_types::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-#[cfg(unix)]
-use std::time::Duration;
 use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Child,
+    time::Duration,
 };
-use tokio::sync::mpsc;
 #[cfg(unix)]
 use tokio::{net::UnixStream, time::Instant};
+use tokio::{sync::mpsc, time::timeout};
 
 /// A connection within this machine.
 #[cfg(unix)]
@@ -56,6 +56,8 @@ const GREETING: Duration = Duration::from_secs(1);
 /// How long a client that leaves waits for the daemon to notice.
 #[cfg(unix)]
 const DEPARTURE: Duration = Duration::from_secs(1);
+/// How long after what goes through it a connection to another machine may take to end.
+const WHY: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
 pub enum LinkError {
@@ -116,6 +118,8 @@ pub struct Connection {
     pub launched: Option<Child>,
     /// How to reach the next daemon, for a caller that may start one.
     again: Option<(PathBuf, bool, &'static Launcher)>,
+    /// What `stream` goes through, to a Space on another machine.
+    far: Option<peer::Connection>,
 }
 
 /// Leave only once the daemon has taken note. An on-demand daemon has then decided whether it
@@ -124,6 +128,8 @@ pub struct Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         use std::os::fd::AsFd;
+        // Only its carrier is left then, which says goodbye for the whole process if it is the last.
+        self.far = None;
         let Ok(fd) = self.stream.as_fd().try_clone_to_owned() else {
             return;
         };
@@ -143,6 +149,7 @@ impl Connection {
             ready: Value::Null,
             launched: None,
             again: None,
+            far: None,
         }
     }
 
@@ -154,11 +161,33 @@ impl Connection {
         Ok(ready)
     }
 
-    /// Greet a Space on another machine over `stream`, which leads to it.
-    pub(crate) async fn greet(stream: Near) -> Result<Self, LinkError> {
+    /// Greet a Space on another machine over `stream`, which goes through `far`.
+    pub(crate) async fn greet(stream: Near, far: peer::Connection) -> Result<Self, LinkError> {
         let mut connection = Self::over(stream);
+        connection.far = Some(far);
         connection.ready = connection.hello(false).await?;
         Ok(connection)
+    }
+
+    /// Whether more can be asked over it, as far as that is known.
+    pub fn is_open(&self) -> bool {
+        self.far.as_ref().is_none_or(|far| !far.is_closed())
+    }
+
+    /// How a Space on another machine is reached now.
+    pub fn way(&self) -> Option<Way> {
+        self.far.as_ref()?.way()
+    }
+
+    /// Why it ended: what goes through a connection to another machine only sees that it did.
+    async fn why(&self, e: LinkError) -> LinkError {
+        let said = matches!(&e, LinkError::Refused(e) if e.code != ErrorCode::DaemonShuttingDown);
+        if let Some(far) = self.far.as_ref().filter(|_| !said)
+            && let Ok(refused @ LinkError::Refused(_)) = timeout(WHY, far.closed()).await
+        {
+            return refused;
+        }
+        e
     }
 
     pub fn generation(&self) -> &str {
@@ -238,18 +267,25 @@ impl Connection {
     ) -> Result<Value, LinkError> {
         let id = self.ask(method, params, idempotency_key).await?;
         loop {
-            let frame = frame::read(&mut self.stream).await?;
-            if let Some(result) = answer(&id, frame, on_event)? {
+            let frame = self.frame().await?;
+            if let Some(result) = answer(&id, Some(frame), on_event)? {
                 return Ok(result);
             }
+        }
+    }
+
+    async fn frame(&mut self) -> Result<Envelope, LinkError> {
+        match frame::read(&mut self.stream).await {
+            Ok(Some(frame)) => Ok(frame),
+            Ok(None) => Err(self.why(closed()).await),
+            Err(e) => Err(self.why(e.into()).await),
         }
     }
 
     /// The next thing the Space says about request `id`. Dropped halfway, this leaves the
     /// connection of no more use.
     pub async fn hear(&mut self, id: &str) -> Result<Heard, LinkError> {
-        let frame = frame::read(&mut self.stream).await?.ok_or_else(closed)?;
-        Ok(rpc::heard(id, frame)?)
+        Ok(rpc::heard(id, self.frame().await?)?)
     }
 
     /// Ask, and leave the answer for [`Self::hear`]. Returns the request's name.
@@ -264,7 +300,7 @@ impl Connection {
         let request = rpc::request(id.clone(), method, params, idempotency_key);
         let sent = frame::write(&mut self.stream, &request).await;
         // Not all of it got through, so nothing ran.
-        sent.map_err(|e| match e.kind() {
+        let sent = sent.map_err(|e| match e.kind() {
             io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => {
                 LinkError::Refused(SeiError {
                     code: ErrorCode::DaemonShuttingDown,
@@ -274,8 +310,11 @@ impl Connection {
                 })
             }
             _ => LinkError::Io(e),
-        })?;
-        Ok(id)
+        });
+        match sent {
+            Ok(()) => Ok(id),
+            Err(e) => Err(self.why(e).await),
+        }
     }
 
     /// Use a terminal until it ends, passing on what comes from `say` and giving what it shows to
@@ -314,9 +353,13 @@ impl Connection {
                 }
             }
         };
-        tokio::select! {
+        let result = tokio::select! {
             result = saying => result,
             result = shown => result,
+        };
+        match result {
+            Err(e) => Err(self.why(e).await),
+            result => result,
         }
     }
 
@@ -332,7 +375,10 @@ impl Connection {
         let mut hash = Sha256::new();
         let offset = io::copy(&mut file, &mut hash)?;
         let params = json!({ "agent_id": agent, "event_id": event, "offset": offset });
-        let got = self.take(params, offset, hash, &mut file).await;
+        let got = match self.take(params, offset, hash, &mut file).await {
+            Err(e) => Err(self.why(e).await),
+            got => got,
+        };
         match &got {
             Ok(()) => {
                 file.sync_all()?;
@@ -437,7 +483,7 @@ pub fn prepare_home(home: &Path) -> io::Result<PathBuf> {
 
 #[cfg(unix)]
 enum Probe {
-    Ready(Connection),
+    Ready(Box<Connection>),
     Missing,
     /// The daemon is shutting down. Wait for it to exit, then start a new one.
     Leaving,
@@ -488,7 +534,7 @@ async fn probe(home: &Path, keep_alive: bool, patience: Duration) -> Result<Prob
     if connection.ready["home"] != json!({ "dev": meta.dev(), "ino": meta.ino() }) {
         return Err(LinkError::WrongSpace);
     }
-    Ok(Probe::Ready(connection))
+    Ok(Probe::Ready(Box::new(connection)))
 }
 
 /// Starts the daemon for a Space directory and returns its process.
@@ -608,7 +654,7 @@ async fn connect_holding(
             Probe::Ready(mut connection) => {
                 connection.launched = child;
                 connection.again = start.map(|start| (home, keep_alive, start));
-                return Ok(Some(connection));
+                return Ok(Some(*connection));
             }
             Probe::Missing if start.is_none() => return Ok(None),
             Probe::Missing if lock.is_none() => {

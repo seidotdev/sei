@@ -20,7 +20,7 @@ fn an_application_that_others_made_does_all_that_a_person_does_with_a_space() {
     let config = format!(
         "listen = \"127.0.0.1:0\"\n[relay]\nendpoint = \"{}\"\n[[credentials]]\nname = \"scout\"\n\
          kind = \"ag-ui\"\nurl = \"http://127.0.0.1:{port}/talk\"\nauth = \"env://AGENT_KEY\"\n",
-        remote::relay()
+        remote::relay().0
     );
     fs::write(home.join("space/config.toml"), config).unwrap();
     let mut start = command(home, "hang", &["daemon", "start"]);
@@ -35,7 +35,7 @@ fn an_application_that_others_made_does_all_that_a_person_does_with_a_space() {
     git_repo(&folder);
 
     let knows = json!({
-        "invitation": remote::invite(home, &["--relay", "--allow", "all"]),
+        "invitation": remote::invite(home, &["--allow", "all"]),
         "folder": folder,
     });
     let told = home.join("knows.json");

@@ -32,9 +32,10 @@ pub fn chosen() -> Option<&'static str> {
 pub enum Device {
     /// Invite one device. The link works once, for five minutes. Whoever has it gets access.
     Pair {
-        /// Also let devices reach this Space through the relay, from now on.
-        #[arg(long)]
-        relay: bool,
+        /// Let a device that was paired before an upgrade in again, by the ID that `sei device list`
+        /// gives. It keeps its name, its rights and all that it set up.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["preset", "scope", "allow", "label"])]
+        replace: Option<String>,
         /// Only `owner`: your own device.
         #[arg(long)]
         preset: Option<String>,
@@ -157,14 +158,14 @@ pub enum Host {
 pub async fn device(home: &Path, action: Device) -> Result<(), LinkError> {
     match action {
         Device::Pair {
-            relay,
+            replace,
             preset,
             scope,
             allow,
             label,
             json: as_json,
         } => {
-            let params = json!({ "relay": relay, "preset": preset, "scope": scope,
+            let params = json!({ "replace": replace, "preset": preset, "scope": scope,
                 "allow": allow, "label": label });
             let made = crate::call(home, "device.pair_create", params, None).await?;
             if as_json {
@@ -184,9 +185,7 @@ pub async fn device(home: &Path, action: Device) -> Result<(), LinkError> {
                 "Open it on the device you want to pair, or run `sei space add <link> --name \
                  <name>` there. It works once, for 5 minutes, and gives access to whoever has it."
             );
-            if let Some(why) = made["direct_error"].as_str() {
-                eprintln!("Only the relay can be used: {why}");
-            }
+            say_indirect(&made);
         }
         Device::List { json: as_json } => {
             let found = crate::call(home, "device.list", json!({}), None).await?;
@@ -208,9 +207,10 @@ pub async fn device(home: &Path, action: Device) -> Result<(), LinkError> {
                 rights.dedup();
                 let access = match () {
                     _ if !device["revoked_at"].is_null() => "revoked".to_owned(),
-                    _ if device["needs_pairing"] == true => {
-                        "has to be paired again since the upgrade".to_owned()
-                    }
+                    _ if device["needs_pairing"] == true => format!(
+                        "has to be paired again since the upgrade: `sei device pair --replace {}`",
+                        text("id")
+                    ),
                     _ if grants.is_empty() => "none".to_owned(),
                     _ if grants.iter().any(whole) => format!("whole Space: {}", rights.join(",")),
                     _ => format!("limited: {}", rights.join(",")),
@@ -218,14 +218,13 @@ pub async fn device(home: &Path, action: Device) -> Result<(), LinkError> {
                 let gets = (push["registrations"].as_array().into_iter().flatten())
                     .any(|one| one["device_id"] == device["id"] && one["state"] == "active");
                 println!(
-                    "{}  {}  {}  {access}  last seen {} ({}){}",
+                    "{}  {}  {}  {access}  {}{}",
                     text("id"),
                     text("label"),
                     text("device_kind"),
-                    text("last_seen_at"),
                     match device["way"].as_str() {
-                        Some(way) => format!("connected, {way}"),
-                        None => text("last_transport"),
+                        Some(way) => format!("connected ({way})"),
+                        None => format!("last seen {}", text("last_seen_at")),
                     },
                     if gets { "  gets notices" } else { "" },
                 );
@@ -284,8 +283,14 @@ pub async fn space(home: &Path, action: Space) -> Result<(), LinkError> {
         Space::List => {
             let current = spaces::current(home)?;
             for known in spaces::list(home)? {
-                let relay = known.paths.relay.map(|relay| relay.url);
-                let ways: Vec<_> = known.paths.direct.into_iter().chain(relay).collect();
+                let ways: Vec<_> = match known.endpoint.is_empty() {
+                    true => vec![
+                        "has to be paired again since the upgrade: use the same name for it".into(),
+                    ],
+                    false => (known.paths.addresses.iter().map(ToString::to_string))
+                        .chain(known.paths.relay_url)
+                        .collect(),
+                };
                 let mark = match Some(&known.name) == current.as_ref() {
                     true => "  (in use)",
                     false => "",
@@ -306,20 +311,22 @@ pub async fn space(home: &Path, action: Space) -> Result<(), LinkError> {
         }
         Space::SetRelay { url } => {
             here_only()?;
-            let done = crate::call(home, "space.set_relay", json!({ "url": url }), None).await?;
+            crate::call(home, "space.set_relay", json!({ "url": url }), None).await?;
             println!("Devices reach this Space through {url} now.");
-            for before in done["previous"].as_array().into_iter().flatten() {
-                println!(
-                    "It also waits at {} until each paired device has been here once.",
-                    before.as_str().unwrap_or_default()
-                );
-            }
+            eprintln!(
+                "Those that are connected know. The others find it on the same network, or by the \
+                 link that `sei space link` gives."
+            );
         }
         Space::Link => {
             here_only()?;
             let made = crate::call(home, "space.address", json!({}), None).await?;
             println!("{}", made["link"].as_str().unwrap_or_default());
-            eprintln!("Run `sei space add <link>` on a device that is paired already.");
+            eprintln!(
+                "Open it on a device that is paired already, or run `sei space add <link>` there. It \
+                 lets nobody else into the Space. If the Space uses a relay, whoever has the link \
+                 can use that relay for 5 minutes, so do not post it anywhere."
+            );
         }
         Space::Receive { cancel: true } => {
             println!("{}", transfer::cancel(home).map_err(LinkError::Refused)?);
@@ -421,6 +428,17 @@ pub async fn space(home: &Path, action: Space) -> Result<(), LinkError> {
     Ok(())
 }
 
+/// Say why devices cannot connect directly to where they are invited, if so.
+pub fn say_indirect(made: &serde_json::Value) {
+    if let Some(why) = made["direct_error"].as_str() {
+        let left = match made["paths"]["relay_url"].is_null() {
+            true => "and there is no relay",
+            false => "so they use the relay",
+        };
+        eprintln!("Devices cannot connect directly, {left}: {why}");
+    }
+}
+
 /// Some things about a Space are only done on its own machine, not on the one that `switch` chose.
 fn here_only() -> Result<(), LinkError> {
     match chosen() {
@@ -469,13 +487,15 @@ fn secret(ask: &str, twice: bool) -> io::Result<String> {
 pub async fn host(home: &Path, action: Host) -> Result<(), LinkError> {
     let Host::Ping { name } = action;
     let (probes, made) = spaces::probe(home, &name).await?;
+    let name = |way| json!(way).as_str().unwrap_or("?").to_owned();
     for probe in probes {
         println!(
             "{}  {}  {}",
-            json!(probe.path).as_str().unwrap_or_default(),
+            name(Some(probe.way)),
             probe.address,
             probe.result
         );
     }
-    made.map(|_| ())
+    println!("connected ({})", name(made?));
+    Ok(())
 }

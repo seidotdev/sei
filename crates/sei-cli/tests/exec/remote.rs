@@ -2,30 +2,47 @@
 use super::*;
 use sei_link::{local::LinkError, offer::Offer};
 use sei_types::error::ErrorCode;
+use std::net::UdpSocket;
 
-/// A relay in this process, for the rest of the test run.
-pub fn relay() -> String {
+/// A relay in this process, for the rest of the test run, and whom it let in.
+pub fn relay() -> (String, quic::Seen) {
     let (told, at) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            told.send(listener.local_addr().unwrap()).unwrap();
-            sei_relay::serve(listener).await;
+            let (_server, url, seen) = quic::relay().await;
+            told.send((url, seen)).unwrap();
+            std::future::pending::<()>().await;
         });
     });
-    format!("ws://{}", at.recv().unwrap())
+    at.recv().unwrap()
 }
 
+/// The settings of a Space that devices reach on this machine only, and through `relay`.
 pub fn configure(dir: &Path, relay: Option<&str>) {
+    drop(configure_far(dir, relay));
+}
+
+/// The same for one that only the relay leads to, for as long as what this returns is there: it has
+/// the port that the Space would use.
+#[must_use]
+pub fn configure_far(dir: &Path, relay: Option<&str>) -> UdpSocket {
     let relay = relay.map_or(String::new(), |url| {
         format!("[relay]\nendpoint = \"{url}\"\n")
     });
-    let config = format!("listen = \"127.0.0.1:0\"\n{relay}");
+    let taken = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let at = taken.local_addr().unwrap();
+    let config = format!("listen = \"{at}\"\n{relay}");
     fs::write(dir.join("space/config.toml"), config).unwrap();
+    taken
+}
+
+/// Change what `device` keeps of the Space it calls `work`.
+pub fn forge(device: &Path, change: impl FnOnce(&mut serde_json::Value)) {
+    let known = device.join("space/spaces.json");
+    let mut file: serde_json::Value = serde_json::from_slice(&fs::read(&known).unwrap()).unwrap();
+    change(&mut file["spaces"][0]);
+    fs::write(&known, file.to_string()).unwrap();
 }
 
 pub fn run(dir: &Path, args: &[&str]) -> (i32, String, String) {
@@ -73,7 +90,7 @@ pub fn there(device: &Path, args: &[&str]) -> (i32, String, String) {
 #[test]
 fn an_invitation_lets_one_device_in_once_and_ends_after_five_wrong_tokens() {
     let (dir, _repo, _project) = space();
-    configure(dir.path(), Some(&relay()));
+    configure(dir.path(), Some(&relay().0));
     // Also when this fails: a paired device keeps the daemon up.
     let _stop = Resident(dir.path().to_owned());
     for preset in ["admin", "member", "observer"] {
@@ -81,7 +98,7 @@ fn an_invitation_lets_one_device_in_once_and_ends_after_five_wrong_tokens() {
         assert_eq!(code, 3, "{said}");
     }
     // Nobody has a command open: only an open invitation keeps the daemon up.
-    let link = invite(dir.path(), &["--relay"]);
+    let link = invite(dir.path(), &[]);
     std::thread::sleep(Duration::from_millis(500));
     assert!(!daemon_gone(dir.path()));
     let device = tempfile::tempdir().unwrap();
@@ -127,22 +144,26 @@ fn an_invitation_lets_one_device_in_once_and_ends_after_five_wrong_tokens() {
 
     // A paired device can come at any time, so the daemon stays. It works through the relay too.
     assert!(daemon_status(dir.path())["remote"] == true);
-    let known = device.path().join("space/spaces.json");
-    let mut file: serde_json::Value = serde_json::from_slice(&fs::read(&known).unwrap()).unwrap();
-    // Nothing listens there any more, as after moving to another network.
-    file["spaces"][0]["direct"] = serde_json::json!(["ws://127.0.0.1:1"]);
-    fs::write(&known, file.to_string()).unwrap();
-    let (code, told, _) = run(device.path(), &["host", "ping", "work"]);
+    // It knows no address there any more, as after moving to another network.
+    forge(device.path(), |known| {
+        known["addresses"] = serde_json::json!([])
+    });
+    let (code, told, said) = run(device.path(), &["host", "ping", "work"]);
     assert!(
-        code == 0 && told.contains("e2ee_relay") && told.contains("connected"),
-        "{told}"
+        code == 0 && told.starts_with("relay") && told.contains("lets this device in"),
+        "{told} {said}"
     );
+    assert!(told.contains("\nconnected ("), "{told}");
     assert_eq!(there(device.path(), &["agents"]).0, 0);
-    let last = devices(dir.path()).remove(0);
-    assert_eq!(last["last_transport"], "e2ee_relay");
     // The Space told it the right address on that way.
     let (_, told, _) = run(device.path(), &["host", "ping", "work"]);
-    assert!(told.starts_with("lan"), "{told}");
+    assert!(
+        told.starts_with("lan") && told.contains(" answers"),
+        "{told}"
+    );
+    // Nobody is connected, once a command has ended.
+    let last = devices(dir.path()).remove(0);
+    assert_eq!(last["way"], serde_json::Value::Null);
 
     // Without the last device nothing keeps the daemon up.
     let (code, _, said) = run(
@@ -563,4 +584,137 @@ fn bounded_payload_wire_projection_truncates_over_16kb_and_lazy_fetches_full_bod
         got.await.unwrap();
         assert!(local[..2] == whole[..2]);
     });
+}
+
+/// A Space as version 0.1.0 left it, with a phone and a machine that works for it.
+fn from_before_the_upgrade(dir: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut private = fs::DirBuilder::new();
+    private.mode(0o700).create(dir.join("space")).unwrap();
+    let db = rusqlite::Connection::open(dir.join("space/sei.db")).unwrap();
+    db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA application_id=0x53454931;")
+        .unwrap();
+    let store = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sei-store");
+    let steps = fs::read_dir(store.join("migrations")).unwrap();
+    let mut steps: Vec<_> = steps.map(|step| step.unwrap().path()).collect();
+    // One of them only completes a database that is older still.
+    let batch_proof = "0001_upgrade_batch_proof.sql";
+    steps.retain(|step| step.extension().is_some_and(|kind| kind == "sql"));
+    steps.retain(|step| !step.ends_with(batch_proof));
+    steps.sort();
+    let new = steps
+        .iter()
+        .position(|step| step.ends_with("0035_endpoint_id.sql"));
+    let new = new.unwrap();
+    for step in &steps[..new] {
+        db.execute_batch(&fs::read_to_string(step).unwrap())
+            .unwrap();
+    }
+    // These rows are as they became. Nothing may follow from them again.
+    let triggers = rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER;
+    db.set_db_config(triggers, false).unwrap();
+    let rows = fs::read_to_string(store.join("tests/fixtures/made-by-0.1.0.sql")).unwrap();
+    let all = format!(
+        "PRAGMA foreign_keys=OFF; {rows} PRAGMA user_version={};",
+        new + 1
+    );
+    db.execute_batch(&all).unwrap();
+}
+
+/// What such a device kept in the folder `space`.
+fn known_before_the_upgrade(space: &Path) {
+    fs::create_dir_all(space).unwrap();
+    let key = "Z2DnvP2hOhUPFUC2r5ha76nsIPdQd/BVHLEKR5/VqAg=";
+    let known = serde_json::json!({ "spaces": [{
+        "name": "work", "key": key, "device_key": key, "direct": ["ws://127.0.0.1:1"],
+        "space_id": "spc_01MAS9XEE0M9PFYHPGJT4KEX1A", "signing": key, "generation": 1,
+    }] });
+    let file = space.join("spaces.json");
+    fs::write(&file, known.to_string()).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    for (path, mode) in [(space, 0o700), (&file, 0o600)] {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+#[test]
+fn devices_and_workers_from_before_the_upgrade_go_on_as_themselves_once_paired_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    from_before_the_upgrade(dir);
+    configure(dir, None);
+    let done = |home: &Path, args: &[&str]| {
+        let (code, told, said) = run(home, args);
+        assert_eq!(code, 0, "{args:?}: {said}");
+        told
+    };
+    // It has a chat that is not to be asked.
+    done(dir, &["daemon", "start", "--offline"]);
+    let _stop = Resident(dir.to_owned());
+    let before = devices(dir);
+    let list = done(dir, &["device", "list"]);
+    let again = |device: &serde_json::Value| {
+        let id = device["id"].as_str().unwrap();
+        assert_eq!(device["revoked_at"], serde_json::Value::Null);
+        assert!(
+            list.contains(&format!("sei device pair --replace {id}")),
+            "{list}"
+        );
+        let made = done(dir, &["device", "pair", "--replace", id, "--json"]);
+        let made: serde_json::Value = serde_json::from_str(&made).unwrap();
+        made["link"].as_str().unwrap().to_owned()
+    };
+    let of = |kind: &str| {
+        before
+            .iter()
+            .find(|one| one["device_kind"] == kind)
+            .unwrap()
+    };
+
+    let phone = tempfile::tempdir().unwrap();
+    known_before_the_upgrade(&phone.path().join("space"));
+    let (code, _, said) = there(phone.path(), &["agents"]);
+    assert!(code != 0 && said.contains("paired once more"), "{said}");
+    assert!(done(phone.path(), &["space", "list"]).contains("paired again"));
+    // The name is not taken by what is of no use any more.
+    done(
+        phone.path(),
+        &["space", "add", &again(of("cli")), "--name", "work"],
+    );
+    assert_eq!(there(phone.path(), &["agents"]).0, 0);
+    assert!(!done(phone.path(), &["space", "list"]).contains("paired again"));
+
+    let hosts = || -> serde_json::Value {
+        serde_json::from_str(&done(dir, &["worker", "list", "--json"])).unwrap()
+    };
+    let build = |hosts: &serde_json::Value| {
+        let mut all = hosts["workers"].as_array().unwrap().iter();
+        all.find(|one| one["name"] == "build").unwrap().clone()
+    };
+    let was = build(&hosts());
+    let machine = tempfile::tempdir_in("/tmp").unwrap();
+    known_before_the_upgrade(&machine.path().join("space/worker"));
+    done(machine.path(), &["worker", "join", &again(of("worker"))]);
+    let mut runs = command(machine.path(), "hang", &["worker", "run", "--turns", "3"]);
+    let mut runs = runs.stderr(Stdio::null()).spawn().unwrap();
+    wait_for("the machine to say what it has", || {
+        build(&hosts())["facts"]["turns"] == 3
+    });
+    signal(runs.id(), nix::sys::signal::Signal::SIGTERM);
+    runs.wait().unwrap();
+    let is = build(&hosts());
+    assert_eq!(
+        (&is["host_id"], &is["workspaces"]),
+        (&was["host_id"], &was["workspaces"])
+    );
+    assert_eq!(is["workspaces"], 1);
+
+    let after = devices(dir);
+    assert_eq!(after.len(), before.len());
+    for (is, was) in after.iter().zip(&before) {
+        for same in ["id", "label", "scopes_json", "created_at"] {
+            assert_eq!(is[same], was[same]);
+        }
+        assert_eq!(is["needs_pairing"], false);
+    }
 }

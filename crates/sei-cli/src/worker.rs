@@ -20,9 +20,6 @@ pub enum Worker {
         /// What to call it, instead of its host name.
         #[arg(long)]
         name: Option<String>,
-        /// Also let it reach this Space through the relay, from now on.
-        #[arg(long)]
-        relay: bool,
         #[arg(long)]
         json: bool,
     },
@@ -59,8 +56,6 @@ pub enum Worker {
         target: String,
         #[arg(long)]
         name: Option<String>,
-        #[arg(long)]
-        relay: bool,
         /// Sei for that machine, if it is of another kind than this one. The signature of the
         /// release has to be beside it, in `<file>.sig`.
         #[arg(long, value_name = "FILE")]
@@ -114,8 +109,8 @@ fn other(why: impl Into<String>) -> LinkError {
 
 pub async fn run(home: &Path, action: Worker) -> Result<(), LinkError> {
     match action {
-        Worker::Invite { name, relay, json } => {
-            let made = invite(home, name, relay).await?;
+        Worker::Invite { name, json } => {
+            let made = invite(home, name).await?;
             if json {
                 println!("{made}");
                 return Ok(());
@@ -125,9 +120,7 @@ pub async fn run(home: &Path, action: Worker) -> Result<(), LinkError> {
                 "On the other machine, run `sei worker join <link>` and then `sei worker run`. The \
                  link works once, for 5 minutes."
             );
-            if let Some(why) = made["direct_error"].as_str() {
-                eprintln!("Only the relay can be used: {why}");
-            }
+            crate::remote::say_indirect(&made);
         }
         Worker::Join { mut link, at } => {
             if link == "-" {
@@ -168,10 +161,9 @@ pub async fn run(home: &Path, action: Worker) -> Result<(), LinkError> {
         Worker::Bootstrap {
             target,
             name,
-            relay,
             binary,
             sha256,
-        } => bootstrap(home, &target, name, relay, binary, sha256).await?,
+        } => bootstrap(home, &target, name, binary, sha256).await?,
         Worker::List { json } => {
             let found = crate::call(home, "worker.list", json!({}), None).await?;
             if json {
@@ -242,8 +234,8 @@ fn line(worker: &Value) -> String {
     line
 }
 
-async fn invite(home: &Path, name: Option<String>, relay: bool) -> Result<Value, LinkError> {
-    let params = json!({ "worker": true, "label": name, "relay": relay });
+async fn invite(home: &Path, name: Option<String>) -> Result<Value, LinkError> {
+    let params = json!({ "worker": true, "label": name });
     crate::call(home, "device.pair_create", params, None).await
 }
 
@@ -275,7 +267,6 @@ async fn bootstrap(
     home: &Path,
     target: &str,
     name: Option<String>,
-    relay: bool,
     binary: Option<PathBuf>,
     sha256: Option<String>,
 ) -> Result<(), LinkError> {
@@ -341,7 +332,7 @@ async fn bootstrap(
         .flatten()
         .map(|worker| worker["host_id"].clone())
         .collect();
-    let made = invite(home, name, relay).await?;
+    let made = invite(home, name).await?;
     // Not an argument: every user of that machine can read those.
     let mut link = tempfile::tempfile()?;
     link.write_all(made["link"].as_str().unwrap_or_default().as_bytes())?;

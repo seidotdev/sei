@@ -21,7 +21,9 @@ pub use sei_client_core::{follow::Seen, push};
 pub use sei_link::spaces::Vault;
 use sei_link::{
     local::{self, Connection, LinkError},
+    notice,
     offer::Offer,
+    peer::{self, Class},
     spaces,
 };
 use sei_types::error::ErrorCode;
@@ -30,7 +32,7 @@ use serde_json::Value;
 use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime},
 };
 use tokio::{io::copy_bidirectional, net::TcpListener, sync::mpsc, task::JoinSet};
@@ -102,6 +104,18 @@ pub async fn pair(
     Ok(spaces::pair(dir, &Offer::parse(link)?, name, label, kind).await?)
 }
 
+/// Take over the new address of a Space that is remembered in `dir`, from a link that its Owner made
+/// with `sei space link`. Gives the name it has there. It stays paired as it was.
+pub fn find_again(dir: &Path, link: &str) -> Result<String, Error> {
+    Ok(spaces::follow(dir, &notice::decode(notice::LINK, link)?)?)
+}
+
+/// Say that this device changed networks or woke up. An application for a phone calls this when the
+/// system tells it so: nothing else notices there, and the connections would go on where they were.
+pub async fn network_change() {
+    peer::network_change().await;
+}
+
 /// The names of the Spaces that are remembered in `dir`.
 pub fn paired(dir: &Path) -> Result<Vec<String>, Error> {
     Ok(spaces::list(dir)?.into_iter().map(|s| s.name).collect())
@@ -120,9 +134,9 @@ pub struct Client {
     http: Arc<Mutex<Vec<Idle>>>,
 }
 
-/// A connection whose last answer was read to its end, and when that was. A machine that slept
-/// counts too, so this is the time of day.
-type Idle = (SendRequest<Full<Bytes>>, SystemTime);
+/// A connection whose last answer was read to its end, what it is for, and when that was. A machine
+/// that slept counts too, so this is the time of day.
+type Idle = (SendRequest<Full<Bytes>>, Class, SystemTime);
 
 /// How long one is used again. The Space lets go of it later.
 const KEPT: Duration = Duration::from_secs(15);
@@ -154,6 +168,12 @@ impl Kept {
         kind: DeviceKind,
     ) -> Result<(), Error> {
         Ok(spaces::pair(&*self.0, &Offer::parse(link)?, name, label, kind).await?)
+    }
+
+    /// As [`find_again`] does.
+    pub fn find_again(&self, link: &str) -> Result<String, Error> {
+        let notice = notice::decode(notice::LINK, link)?;
+        Ok(spaces::follow(&*self.0, &notice)?)
     }
 
     pub fn paired(&self) -> Result<Vec<String>, Error> {
@@ -222,10 +242,10 @@ impl Client {
         params: Value,
         key: Option<String>,
     ) -> Result<Value, LinkError> {
-        let idle = self.idle.lock().unwrap().pop();
+        let idle = self.idle().pop();
         let mut connection = match idle {
             Some(connection) => connection,
-            None => self.to.connect().await?,
+            None => self.to.connect(Class::Control).await?,
         };
         let id = connection.ask(method, params, key).await?;
         let result = loop {
@@ -243,6 +263,13 @@ impl Client {
         result
     }
 
+    /// The connections that wait to be used again. One that ended would only fail.
+    fn idle(&self) -> MutexGuard<'_, Vec<Connection>> {
+        let mut idle = self.idle.lock().unwrap();
+        idle.retain(Connection::is_open);
+        idle
+    }
+
     /// Send one HTTP request to the Space, such as `POST /ag-ui`, and get the answer as it comes.
     /// It is sent once: whether a request whose connection was lost was carried out is not known.
     /// Requests made at the same time never wait for each other: each has a connection to itself
@@ -252,13 +279,14 @@ impl Client {
         request: http::Request<Bytes>,
     ) -> Result<http::Response<Incoming>, Error> {
         use hyper::header::{HOST, HeaderValue};
+        let class = class(&request);
         let mut request = request.map(Full::new);
         (request.headers_mut()).insert(HOST, HeaderValue::from_static("sei"));
         let lost = |e: hyper::Error| Error::Unreachable { why: e.to_string() };
-        while let Some(mut to) = self.kept() {
+        while let Some(mut to) = self.kept(class) {
             match to.try_send_request(request).await {
                 Ok(answer) => {
-                    self.keep(to);
+                    self.keep(to, class);
                     return Ok(answer);
                 }
                 // It was closed meanwhile, so nothing of this was sent.
@@ -268,20 +296,20 @@ impl Client {
                 },
             }
         }
-        let mut to = self.dial().await?;
+        let mut to = self.dial(class).await?;
         let answer = to.send_request(request).await.map_err(lost)?;
-        self.keep(to);
+        self.keep(to, class);
         Ok(answer)
     }
 
     /// A new connection for HTTP.
-    async fn dial(&self) -> Result<SendRequest<Full<Bytes>>, Error> {
-        // This also learns where the Space is from now on.
-        if self.idle.lock().unwrap().is_empty() {
-            let greeted = self.to.connect().await?;
+    async fn dial(&self, class: Class) -> Result<SendRequest<Full<Bytes>>, Error> {
+        // This also learns where the Space is from now on, and keeps a way open for what is urgent.
+        if self.idle().is_empty() {
+            let greeted = self.to.connect(Class::Control).await?;
             self.idle.lock().unwrap().push(greeted);
         }
-        let stream = TokioIo::new(self.to.open().await?);
+        let stream = TokioIo::new(self.to.open(class).await?);
         let made = hyper::client::conn::http1::handshake(stream).await;
         let (to, connection) = made.map_err(|e| Error::Unreachable { why: e.to_string() })?;
         tokio::spawn(connection.with_upgrades());
@@ -324,7 +352,7 @@ impl Client {
     }
 
     async fn tunnel(&self, workspace: &str, port: u16) -> Result<TokioIo<Upgraded>, Error> {
-        let mut to = self.dial().await?;
+        let mut to = self.dial(Class::Bulk).await?;
         let lost = |e: hyper::Error| Error::Unreachable { why: e.to_string() };
         let request = http::Request::get(format!("/previews/{workspace}/{port}"))
             .header("host", "sei")
@@ -347,16 +375,19 @@ impl Client {
         })
     }
 
-    fn kept(&self) -> Option<SendRequest<Full<Bytes>>> {
+    fn kept(&self, class: Class) -> Option<SendRequest<Full<Bytes>>> {
         let mut kept = self.http.lock().unwrap();
         // Before that, or in a future that the clock was turned back from, it is of no use.
-        kept.retain(|(to, since)| !to.is_closed() && since.elapsed().is_ok_and(|age| age < KEPT));
-        kept.pop().map(|(to, _)| to)
+        kept.retain(|(to, _, since)| {
+            !to.is_closed() && since.elapsed().is_ok_and(|age| age < KEPT)
+        });
+        let fits = kept.iter().rposition(|(_, was, _)| *was == class)?;
+        Some(kept.remove(fits).0)
     }
 
     /// Use a connection again once its answer was read to the end. One that is dropped before
     /// that closes it.
-    fn keep(&self, mut to: SendRequest<Full<Bytes>>) {
+    fn keep(&self, mut to: SendRequest<Full<Bytes>>, class: Class) {
         let all = Arc::downgrade(&self.http);
         tokio::spawn(async move {
             if to.ready().await.is_ok()
@@ -364,7 +395,7 @@ impl Client {
             {
                 let mut all = all.lock().unwrap();
                 if all.len() < MOST_KEPT {
-                    all.push((to, SystemTime::now()));
+                    all.push((to, class, SystemTime::now()));
                 }
             }
         });
@@ -382,11 +413,26 @@ impl Client {
     }
 }
 
+/// What a request is for. All that is asked at once shares one connection to another machine, where
+/// what is urgent goes first.
+fn class(request: &http::Request<Bytes>) -> Class {
+    if request.uri().path() != "/ag-ui" {
+        return Class::Bulk;
+    }
+    let said: Value = serde_json::from_slice(request.body()).unwrap_or_default();
+    let sei = &said["forwardedProps"]["sei"];
+    match sei["kind"].as_str() {
+        Some("command" | "query") => Class::Control,
+        _ if sei["operation"] == "surface.follow" => Class::Terminal,
+        _ => Class::Bulk,
+    }
+}
+
 impl To {
-    async fn connect(&self) -> Result<Connection, LinkError> {
+    async fn connect(&self, class: Class) -> Result<Connection, LinkError> {
         match self {
-            Self::In(dir, name) => spaces::connect(dir.as_path(), name).await,
-            Self::Kept(kept, name) => spaces::connect(&**kept, name).await,
+            Self::In(dir, name) => spaces::connect_for(dir.as_path(), name, class).await,
+            Self::Kept(kept, name) => spaces::connect_for(&**kept, name, class).await,
             Self::Here(dir) => (local::connect(dir, false, None).await?).ok_or_else(|| {
                 LinkError::Unreachable("it is not running; start it with `sei daemon start`".into())
             }),
@@ -396,10 +442,10 @@ impl To {
 
 impl To {
     /// A connection on which nothing was said yet.
-    async fn open(&self) -> Result<local::Near, LinkError> {
+    async fn open(&self, class: Class) -> Result<local::Near, LinkError> {
         match self {
-            Self::In(dir, name) => spaces::join(dir.as_path(), name).await,
-            Self::Kept(kept, name) => spaces::join(&**kept, name).await,
+            Self::In(dir, name) => spaces::join(dir.as_path(), name, class).await,
+            Self::Kept(kept, name) => spaces::join(&**kept, name, class).await,
             Self::Here(dir) => local::open(dir).await,
         }
     }
@@ -450,7 +496,7 @@ async fn attend(
     tell: &mpsc::Sender<Told>,
     lost: &mut u32,
 ) -> Result<Value, LinkError> {
-    let mut connection = to.connect().await?;
+    let mut connection = to.connect(Class::Bulk).await?;
     let id = (connection.ask(Follow::METHOD, follow.params(), None)).await?;
     loop {
         let told = tokio::select! {
