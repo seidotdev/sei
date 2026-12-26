@@ -22,7 +22,7 @@ use iroh_relay::{
     },
 };
 use sei_link::peer::RelayState;
-use sei_relay_grant::{Error, Verified, verify};
+use sei_relay_grant::{Error, PROVISIONAL_SECONDS, Verified, verify};
 use sei_types::envelope::{Flag, Position};
 use std::{convert::Infallible, net::Ipv4Addr, path::Component, sync::OnceLock};
 use tokio::{net::TcpListener, sync::Semaphore};
@@ -57,8 +57,10 @@ impl AccessControl for Guard {
             Some(Ok(Verified::Device { space })) if space == self.space => return Access::Allow,
             Some(Ok(Verified::Provisional { space, expires_at })) if space == self.space => {
                 let (clients, id) = (self.clients.get().cloned(), request.connection_id());
+                // Whoever made it may have named any time.
+                let left = expires_at.saturating_sub(now).min(PROVISIONAL_SECONDS);
                 tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(expires_at.saturating_sub(now))).await;
+                    tokio::time::sleep(Duration::from_secs(left)).await;
                     clients.map(|clients| clients.disconnect(who, Some(id)))
                 });
                 return Access::Allow;
