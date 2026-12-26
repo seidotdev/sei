@@ -39,4 +39,8 @@ if portable["id"] in metadata["workspace_members"]:
 users = [p["name"] for p in packages if any(d["name"] == "sei-transcript-ir" for d in p["dependencies"])]
 if users != ["sei-types"]:
     sys.exit(f"unexpected direct dependents of sei-transcript-ir: {users}")
+# Outside the workspace it names its oldest compiler by itself, and only that of the others is tried.
+client, = (p for p in packages if p["name"] == "sei-client")
+if portable["rust_version"] != client["rust_version"]:
+    sys.exit("sei-transcript-ir must have the rust-version of the workspace")
 '
