@@ -242,7 +242,7 @@ impl From<StoreError> for sei_types::error::SeiError {
         Self {
             code: e.code(),
             message: e.to_string(),
-            retryable: matches!(e, StoreError::ReadChanged),
+            retryable: matches!(e, StoreError::ReadChanged | StoreError::DiskPressure),
             details: None,
         }
     }

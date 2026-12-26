@@ -769,11 +769,11 @@ impl Workspaces {
             _ => Vec::new(),
         };
         let losses = if view.managed && !view.cleaned {
-            let list = members.clone();
+            let (list, root) = (members.clone(), PathBuf::from(&view.root_path));
             blocking(move || {
                 Ok(list
                     .iter()
-                    .map(|m| loss::inspect(Path::new(&m.worktree_path), &m.branch))
+                    .map(|m| loss::inspect(&root, Path::new(&m.worktree_path), &m.branch))
                     .collect::<Vec<_>>())
             })
             .await?

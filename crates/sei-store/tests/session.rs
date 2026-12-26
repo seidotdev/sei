@@ -2868,6 +2868,33 @@ mod handover {
         }
 
         #[test]
+        fn a_run_that_ends_is_stored_when_too_little_is_free_for_anything_new() {
+            let dir = tempfile::tempdir().unwrap();
+            let space = dir.path().join("space");
+            let (pool, task, first) = started(&space);
+            take(&pool, &first.session).unwrap();
+            drop(pool);
+            let limit = std::time::Duration::from_secs(60);
+            let failed = settled(Outcome::Failed, 10);
+            // With no room even for that, it can be tried again.
+            let full = StorePool::open_with_limits(&space, u64::MAX / 2, limit).unwrap();
+            let none = finish(&full, &first.session, failed.clone(), None).unwrap_err();
+            assert!(none.retryable, "{none:?}");
+            drop(full);
+            // Twice what is free would have to be.
+            let reserve = 2 * fs2::available_space(&space).unwrap();
+            let pool = StorePool::open_with_limits(&space, reserve, limit).unwrap();
+            run(&pool, &request(task, "two", Some("codex"))).unwrap_err();
+
+            finish(&pool, &first.session, failed, Some(now("repair"))).unwrap();
+            let session = first.session.session_id;
+            block_on(pool.open_step(session)).unwrap_err();
+            assert_eq!(closed(&pool, &first), None);
+            block_on(pool.drop_step(session, false, "no room")).unwrap();
+            assert_eq!(closed(&pool, &first).as_deref(), Some("failed"));
+        }
+
+        #[test]
         fn a_trace_says_where_time_and_tokens_went_and_counts_nothing_twice() {
             use sei_store::TraceStore;
             use sei_types::store::{Calls, Opened, UsageBy, UsageQuery};

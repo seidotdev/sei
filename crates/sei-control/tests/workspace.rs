@@ -417,8 +417,41 @@ async fn shared_checkout_archive_enforces_refcount_loss_manifest_actor_and_quara
     );
     assert!(wt.exists());
 
-    // Once pushed, the checkout is deleted with its branch, and the audit names who and why.
+    // Nor is what an agent left in a worktree of its own, in a directory that Git ignores there.
     git(&wt, &["push", "-q", "origin", "HEAD"]);
+    fs::write(root.join(".git/info/exclude"), ".claude/\n").unwrap();
+    let inner = wt.join(".claude/worktrees/helper");
+    git(
+        &wt,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            ".claude/worktrees/helper",
+        ],
+    );
+    let lost = async || {
+        let archived = (s.workspaces)
+            .archive(&StoreCaller::Host, w.workspace_id, ACTOR, "done", false)
+            .await;
+        archived.unwrap_err().details.unwrap()["losses"][0].clone()
+    };
+    fs::write(inner.join("found.txt"), "draft").unwrap();
+    assert_eq!(
+        lost().await["uncommitted"],
+        serde_json::json!([".claude/worktrees/helper/found.txt"])
+    );
+    git(&inner, &["add", "-A"]);
+    git(&inner, &["commit", "-qm", "found"]);
+    let commits = lost().await["unpushed"].clone();
+    assert_eq!(commits.as_array().unwrap().len(), 1);
+    assert!(commits[0].as_str().unwrap().ends_with("found"));
+    assert!(inner.join("found.txt").exists());
+    // A branch stays in the repository, so this one holds nothing back.
+    git(&inner, &["switch", "-qc", "helper"]);
+
+    // Once pushed, the checkout is deleted with its branch, and the audit names who and why.
     let done = s
         .workspaces
         .archive(&StoreCaller::Host, w.workspace_id, ACTOR, "merged", false)
@@ -609,6 +642,27 @@ async fn multi_repo_task_folder_rolls_back_on_partial_creation_failure() {
             .len(),
         2
     );
+
+    // The whole folder goes with it, so a worktree that an agent made beside a member counts too.
+    let folder = ok.workspace;
+    s.own(&folder.checkout_id.to_string());
+    let member = Path::new(&folder.root_path).join("web/web");
+    git(&member, &["worktree", "add", "-q", "--detach", "../helper"]);
+    let beside = member.with_file_name("helper").canonicalize().unwrap();
+    fs::write(beside.join("found.txt"), "draft").unwrap();
+    let archived = (s.workspaces)
+        .archive(
+            &StoreCaller::Host,
+            folder.workspace_id,
+            ACTOR,
+            "done",
+            false,
+        )
+        .await;
+    let lost = archived.unwrap_err().details.unwrap()["losses"].to_string();
+    let file = beside.join("found.txt");
+    assert!(lost.contains(file.to_str().unwrap()), "{lost}");
+    assert!(file.exists());
 }
 
 #[tokio::test]

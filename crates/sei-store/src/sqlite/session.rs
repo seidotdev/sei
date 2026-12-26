@@ -1028,12 +1028,15 @@ impl StorePool {
         end: TurnSettlement,
         next: Option<NextStep>,
     ) -> StoreResult<Option<RunState>> {
-        let turn = turn.clone();
-        self.queued(move |tx| {
-            let physical = turn.physical_session_id;
-            finish(tx, turn.session_id, physical, Some(&turn), &end, next)
+        let (writer, turn) = (self.writer.clone(), turn.clone());
+        blocking::unblock(move || {
+            writer.ending(move |tx| {
+                let physical = turn.physical_session_id;
+                finish(tx, turn.session_id, physical, Some(&turn), &end, next)
+            })
         })
         .await
+        .map_err(Into::into)
     }
 }
 

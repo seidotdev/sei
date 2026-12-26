@@ -145,6 +145,14 @@ impl Maintenance {
         }
         Ok(())
     }
+    /// Whether what ends work can still be stored. Most of the reserve is kept for that. Below
+    /// this, a commit could fail halfway, and then nothing is stored until the next start.
+    pub fn check_reserve(&self) -> Result<()> {
+        if self.status()?.free_bytes < self.reserve / 8 {
+            return Err(StoreError::DiskPressure);
+        }
+        Ok(())
+    }
     fn full(&self, status: &WalStatus) -> bool {
         status.free_bytes < self.reserve.max(status.wal_bytes)
     }

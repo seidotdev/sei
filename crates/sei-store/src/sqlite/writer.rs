@@ -90,12 +90,12 @@ fn io_failure(error: &StoreError) -> bool {
 fn run_transaction<T>(
     db: &mut Connection,
     health: &Health,
-    maintenance: &Maintenance,
+    room: Result<()>,
     f: impl FnOnce(&Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
     let result = (|| {
         health.check()?;
-        maintenance.check_space()?;
+        room?;
         let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let value = match f(&transaction).and_then(|v| health.check().map(|_| v)) {
             Ok(v) => v,
@@ -157,17 +157,15 @@ impl Writer {
                 while writer_health.check().is_ok() {
                     if Instant::now() >= sweep {
                         *writer_health.active_since.lock().unwrap() = Some(Instant::now());
-                        let result =
-                            run_transaction(&mut db, &writer_health, &writer_maintenance, |tx| {
-                                let next = super::maintenance::prune_expired_receipts(
-                                    tx,
-                                    cursor.as_ref(),
-                                )?;
-                                if idle && next.is_none() {
-                                    tx.execute_batch("PRAGMA optimize=0x10002")?;
-                                }
-                                Ok(next)
-                            });
+                        let room = writer_maintenance.check_space();
+                        let result = run_transaction(&mut db, &writer_health, room, |tx| {
+                            let next =
+                                super::maintenance::prune_expired_receipts(tx, cursor.as_ref())?;
+                            if idle && next.is_none() {
+                                tx.execute_batch("PRAGMA optimize=0x10002")?;
+                            }
+                            Ok(next)
+                        });
                         writer_health.ended();
                         let mut delay = interval;
                         if let Ok(next) = result {
@@ -236,9 +234,10 @@ impl Writer {
         })
     }
 
-    pub fn transaction<T: Send + 'static>(
+    fn send<T: Send + 'static>(
         &self,
         stream: Option<sei_types::id::AgentId>,
+        room: fn(&Maintenance) -> Result<()>,
         f: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.health.check()?;
@@ -248,7 +247,7 @@ impl Writer {
             .as_ref()
             .unwrap()
             .send(Box::new(move |db, health| {
-                let result = run_transaction(db, health, &maintenance, |tx| {
+                let result = run_transaction(db, health, room(&maintenance), |tx| {
                     if let Some(agent) = stream {
                         super::upcast::fence_writer(tx, agent)?;
                     }
@@ -321,10 +320,27 @@ impl Handle {
         stream: Option<sei_types::id::AgentId>,
         f: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.send(stream, Maintenance::check_space, f)
+    }
+
+    /// Store how work ended, also when too little is free for anything new.
+    pub fn ending<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.send(None, Maintenance::check_reserve, f)
+    }
+
+    fn send<T: Send + 'static>(
+        &self,
+        stream: Option<sei_types::id::AgentId>,
+        room: fn(&Maintenance) -> Result<()>,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let Some(acting) = self.acting else {
-            return self.writer.transaction(stream, f);
+            return self.writer.send(stream, room, f);
         };
-        self.writer.transaction(stream, move |tx| {
+        self.writer.send(stream, room, move |tx| {
             acting.check(tx)?;
             f(tx)
         })

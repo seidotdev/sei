@@ -266,7 +266,7 @@ When the repository's configuration is approved, a new worktree also gets the pa
 
 Services and background hooks run until the workspace settles or is archived, or the daemon stops. If the daemon is killed instead, they are stopped within a few seconds, even when the command that started them has already exited. Whatever a foreground hook leaves running ends with that hook; mark a hook as `background` to keep it. A process that moves itself to a new session is outside Sei's reach.
 
-Archiving never deletes your own folder, even with `--force`. A worktree Sei created is deleted only when no other workspace uses it, an agent or task worked in it, and it holds nothing unsaved. If it has uncommitted files or commits that exist nowhere else, archiving stops and lists them; `--force` deletes anyway after you have reviewed that list. A worktree whose origin Sei cannot confirm is kept on disk and listed for you to handle. Every cleanup records who asked for it and why.
+Archiving never deletes your own folder, even with `--force`. A worktree Sei created is deleted only when no other workspace uses it, an agent or task worked in it, and it holds nothing unsaved. If it has uncommitted files or commits that exist nowhere else, also in another worktree of the repository inside it, archiving stops and lists them; `--force` deletes anyway after you have reviewed that list. Files that Git ignores are not listed, nor is a separate clone in an ignored directory. A worktree whose origin Sei cannot confirm is kept on disk and listed for you to handle. Every cleanup records who asked for it and why.
 
 ### Sandboxes
 

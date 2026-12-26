@@ -2,7 +2,7 @@
 //! `--not --remotes` test for commits nobody else holds.
 use crate::checkout::git;
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Loss {
@@ -40,16 +40,46 @@ impl std::fmt::Display for Loss {
 
 const LIMIT: usize = 50;
 
-/// Inspect `wt`, whose own branch is `branch`.
-pub fn inspect(wt: &Path, branch: &str) -> Loss {
+/// Inspect `wt`, whose own branch is `branch` and which is deleted with everything in `root`.
+pub fn inspect(root: &Path, wt: &Path, branch: &str) -> Loss {
     let mut loss = Loss {
         path: wt.to_string_lossy().into_owned(),
         ..Loss::default()
     };
-    if let Err(e) = fill(&mut loss, wt, branch) {
+    if let Err(e) = fill(&mut loss, wt, branch).and_then(|()| inner(&mut loss, root, wt, branch)) {
         loss.unreadable = Some(e.to_string());
     }
     loss
+}
+
+/// Add what the other worktrees of its repository in `root` hold. `git status` says nothing of one
+/// in an ignored directory.
+// shortcut: a separate clone in an ignored directory is not seen, like any other ignored file.
+fn inner(loss: &mut Loss, root: &Path, wt: &Path, branch: &str) -> std::io::Result<()> {
+    let (root, wt) = (root.canonicalize()?, wt.canonicalize()?);
+    let list = git(&wt, &["worktree", "list", "--porcelain"])?;
+    let paths = list.lines().filter_map(|l| l.strip_prefix("worktree "));
+    // One that is listed and gone has nothing left to lose.
+    let found: Vec<PathBuf> = paths
+        .filter_map(|path| Path::new(path).canonicalize().ok())
+        .filter(|at| *at != wt && at.starts_with(&root))
+        .collect();
+    for at in found {
+        let mut held = Loss::default();
+        fill(&mut held, &at, branch)?;
+        let name = at.strip_prefix(&wt).unwrap_or(&at);
+        let files = held.uncommitted.iter();
+        let files = files.map(|file| name.join(file).to_string_lossy().into_owned());
+        loss.uncommitted.extend(files);
+        for commit in held.unpushed {
+            if !loss.unpushed.contains(&commit) {
+                loss.unpushed.push(commit);
+            }
+        }
+    }
+    loss.uncommitted.truncate(LIMIT);
+    loss.unpushed.truncate(LIMIT);
+    Ok(())
 }
 
 /// Changed, staged and untracked paths in `wt`, as `git status` reports them.

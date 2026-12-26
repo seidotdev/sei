@@ -2123,10 +2123,16 @@ async fn one_turn(
             e.message
         );
     }
-    let finished = shared
-        .store
-        .finish_step(session, settlement.clone(), next)
-        .await;
+    // With no room at all it waits for some: later nobody could say how the turn ended.
+    let finished = loop {
+        let end = settlement.clone();
+        let stored = shared.store.finish_step(session, end, next.clone()).await;
+        let again = stored.as_ref().is_err_and(|e| e.retryable);
+        if !again || shared.life.lock().unwrap().phase == Phase::Stopping {
+            break stored;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
     store_late(shared, session, left).await;
     let stays = finished.is_ok() && reported.is_some_and(|r| r["stays"] == true);
     if let Some(mut loaded) = lease.loaded().take() {

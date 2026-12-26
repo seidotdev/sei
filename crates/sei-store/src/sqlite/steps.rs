@@ -549,9 +549,12 @@ impl StorePool {
         cancelled: bool,
         reason: &str,
     ) -> StoreResult<Option<RunState>> {
-        let reason = reason.to_owned();
-        self.queued(move |tx| drop_step(tx, &session.to_string(), cancelled, &reason))
-            .await
+        let (writer, reason) = (self.writer.clone(), reason.to_owned());
+        blocking::unblock(move || {
+            writer.ending(move |tx| drop_step(tx, &session.to_string(), cancelled, &reason))
+        })
+        .await
+        .map_err(Into::into)
     }
 
     pub(super) async fn step_parked(&self, turn: &DelegatedSession) -> StoreResult<()> {

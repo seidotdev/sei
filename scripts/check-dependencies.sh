@@ -30,7 +30,7 @@ done
 
 # Check declared dependencies, including optional and target-specific edges.
 cargo metadata --locked --format-version 1 | python3 -c '
-import json, sys
+import json, re, sys
 metadata = json.load(sys.stdin)
 packages = metadata["packages"]
 portable, = (p for p in packages if p["name"] == "sei-transcript-ir")
@@ -39,8 +39,10 @@ if portable["id"] in metadata["workspace_members"]:
 users = [p["name"] for p in packages if any(d["name"] == "sei-transcript-ir" for d in p["dependencies"])]
 if users != ["sei-types"]:
     sys.exit(f"unexpected direct dependents of sei-transcript-ir: {users}")
-# Outside the workspace it names its oldest compiler by itself, and only that of the others is tried.
-client, = (p for p in packages if p["name"] == "sei-client")
-if portable["rust_version"] != client["rust_version"]:
-    sys.exit("sei-transcript-ir must have the rust-version of the workspace")
+# Only the oldest compiler that the workspace names is tried, so every published crate names it too.
+oldest = re.search("^rust-version = \"(.*)\"", open("Cargo.toml").read(), re.M)[1]
+wrong = [p["name"] for p in packages
+    if p["source"] is None and p["publish"] != [] and p["rust_version"] != oldest]
+if wrong:
+    sys.exit(f"these must have the rust-version of the workspace, {oldest}: {wrong}")
 '
