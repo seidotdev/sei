@@ -572,6 +572,8 @@ mod tests {
         // It may write, and cannot be asked twice for one answer.
         "plugin.call",
         "session.hello",
+        // It is there for as long as the connection of `sei web`.
+        "web.open",
     ];
 
     #[test]

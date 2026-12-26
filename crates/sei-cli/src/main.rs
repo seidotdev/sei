@@ -22,6 +22,7 @@ mod tasks;
 mod terminal;
 mod tool;
 mod trace;
+mod web;
 mod worker;
 use clap::{Parser, Subcommand};
 use sei_link::local::{self, Connection, LinkError};
@@ -82,6 +83,12 @@ enum Command_ {
     Relay {
         #[command(subcommand)]
         action: relay::Relay,
+    },
+    /// Open this Space in a browser on this machine. That needs neither a sign-in nor the internet.
+    Web {
+        /// A browser that is paired is known by the port too, so keep to one.
+        #[arg(long, default_value_t = 7346, value_parser = clap::value_parser!(u16).range(1024..))]
+        port: u16,
     },
     /// Have other machines run Sessions for this Space, or run them here for another one.
     Worker {
@@ -1016,6 +1023,7 @@ fn main() -> ExitCode {
             Command_::Device { action } => return remote::device(&home, action).await.map_err(fail),
             Command_::Space { action } => return remote::space(&home, action).await.map_err(fail),
             Command_::Relay { action } => return relay::run(&home, action).await.map_err(fail),
+            Command_::Web { port } => return web::run(&home, port).await.map_err(fail),
             Command_::Worker { action } => return worker::run(&home, action).await.map_err(fail),
             Command_::Host { action } => return remote::host(&home, action).await.map_err(fail),
             Command_::Provider { action } => return provider(&home, action).await,

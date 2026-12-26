@@ -4876,3 +4876,6 @@ mod trace;
 
 #[path = "exec/transfer.rs"]
 mod transfer;
+
+#[path = "exec/web.rs"]
+mod web;

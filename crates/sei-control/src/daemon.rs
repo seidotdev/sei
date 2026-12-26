@@ -83,6 +83,7 @@ mod tasks;
 mod terminal;
 mod tools;
 mod tunnel;
+mod web;
 pub(crate) use hosts::Elsewhere;
 pub(crate) use panels::Taker;
 pub(crate) use peers::{CERTIFICATE, will_answer};
@@ -974,6 +975,8 @@ pub async fn run(
     if let Some((service, relay)) = official.and_then(|both| both.split_once(' ')) {
         (network.service, network.official) = (service.into(), relay.into());
     }
+    let page = ambient.get("SEI_TEST_WEB_PAGE").filter(|_| loopback);
+    network.page = page.map(Into::into);
     let push = (config.push.as_ref())
         .map(|of| push::Push::new(&of.gateway, offline.clone(), loopback))
         .transpose()
@@ -1448,6 +1451,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
                 .await,
             ),
             "session.attach" => Some(attach(&mut stream, &view, id.clone(), &params).await),
+            "web.open" => Some(web::open(&mut stream, &view, id.clone(), &params).await),
             "feed.watch" => Some(notices::watch(&mut stream, &view, id.clone(), &params).await),
             "plugin.call" => Some(plugins::call(&mut stream, &shared, id.clone(), &params).await),
             "agent.ask" => Some(aside::ask(&mut stream, &view, id.clone(), &params).await),
@@ -3132,7 +3136,7 @@ async fn handle(
         "relay.collect" => relay::collect(shared, params).await,
         "relay.logout" => relay::logout(shared),
         "relay.status" => relay::status(shared).await,
-        "device.pair_create" => network::invite(shared, params).await,
+        "device.pair_create" => network::invite(shared, params, None).await,
         "device.list" => network::list(shared).await,
         "worker.list" => hosts::list(shared).await,
         "worker.drain" => hosts::drain(shared, params).await,
