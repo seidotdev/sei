@@ -7,6 +7,9 @@ use crate::{
     link::{framed, read, unframed},
     offer::Offer,
     web::{thrown, wrong},
+    wire::{
+        self, DECK, DIAL, PAIR, PATH_BEAT, PATH_IDLE, REFUSED, STRANGER, STREAM_WINDOW, WINDOW,
+    },
 };
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayProtocolVersion,
@@ -18,28 +21,10 @@ use iroh::{
 };
 use js_sys::{Function, Uint8Array};
 use n0_future::time::{sleep, timeout};
-use sei_types::{
-    error::{ErrorCode, SeiError},
-    schema::DeviceKind,
-};
+use sei_types::schema::DeviceKind;
 use serde_json::{Value, json};
-use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use wasm_bindgen::prelude::*;
-
-/// What a connection is for. It is agreed on before anything else is said.
-const PAIR: &[u8] = b"sei/pair/1";
-const DECK: &[u8] = b"sei/deck/1";
-/// How long to look for a Space, and to wait for its answer to an invitation.
-const DIAL: Duration = Duration::from_secs(10);
-/// How long a way that went silent is still trusted, and how often it is tried.
-const PATH_IDLE: Duration = Duration::from_secs(5);
-const PATH_BEAT: Duration = Duration::from_millis(1_600);
-/// What one stream, and all of a connection, may hold that nobody has read.
-const STREAM_WINDOW: u32 = 1 << 20;
-const WINDOW: u32 = 16 << 20;
-/// With this the Space closes a connection for good, and says why.
-const REFUSED: u32 = 1;
 
 /// Why the Space was not reached. `reason` is for programs, and the documentation lists them.
 fn away(reason: &str, passes: bool, message: &str) -> String {
@@ -80,26 +65,16 @@ fn turned_away(why: &str) -> String {
 
 /// Why a connection ended, or was never there.
 fn lost(e: &ConnectionError) -> String {
-    let refused = |code, message: &str| thrown(crate::Error::refused(code, message));
-    // The alert for a certificate that was not expected: here, for another key.
-    let stranger = TransportErrorCode::crypto(48);
+    let refused = |why| thrown(crate::Error::Refused(why));
     match e {
         ConnectionError::ApplicationClosed(close)
             if close.error_code == VarInt::from_u32(REFUSED) =>
         {
-            match read::<SeiError>(&close.reason) {
-                Ok(why) => thrown(crate::Error::Refused(why)),
-                Err(_) => refused(
-                    ErrorCode::Unauthorized,
-                    "the Space does not let this device in",
-                ),
-            }
+            refused(wire::refused(&close.reason))
         }
-        ConnectionError::TransportError(e) if e.code == stranger => refused(
-            ErrorCode::FingerprintMismatch,
-            "what answered is not the Space this device was paired with, so nothing was sent to \
-             it. If the Space's keys were replaced on purpose, pair again",
-        ),
+        ConnectionError::TransportError(e) if e.code == TransportErrorCode::crypto(STRANGER) => {
+            refused(wire::mismatch())
+        }
         _ => gone(),
     }
 }
@@ -213,7 +188,7 @@ pub async fn pair(link: String, label: String) -> Result<String, String> {
     serde_json::to_string(&known).map_err(wrong)
 }
 
-/// What the Space answers to an invitation, unless the connection is lost before.
+/// What the Space answers to an invitation, unless it is late or the connection is lost before.
 async fn enrol(known: &Known, ask: &[u8]) -> Result<Option<Value>, String> {
     let way = reach(known, PAIR).await?;
     let answer = async {

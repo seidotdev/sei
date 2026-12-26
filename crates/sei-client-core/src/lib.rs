@@ -15,6 +15,7 @@ pub mod rpc;
 mod way;
 #[cfg(target_arch = "wasm32")]
 mod web;
+pub mod wire;
 
 use sei_types::error::{ErrorCode, SeiError};
 use std::time::Duration;

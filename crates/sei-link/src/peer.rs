@@ -35,6 +35,9 @@ use iroh::{
     },
     tls::CaTlsConfig,
 };
+use sei_client_core::wire::{
+    self, DIAL, PATH_BEAT, PATH_IDLE, REFUSED, STRANGER, STREAM_WINDOW, WINDOW,
+};
 use sei_crypto::PublicKey;
 use sei_types::error::{ErrorCode, SeiError};
 use serde::Serialize;
@@ -53,15 +56,7 @@ use tokio::{
 
 /// Above what a device opens at once. How many may last is decided where they are served.
 const MAX_STREAMS: u32 = 1024;
-/// What one stream, and all of a connection, may hold that nobody has read. Eight full streams must
-/// leave room for the one that stops everything.
-const STREAM_WINDOW: u32 = 1 << 20;
-const WINDOW: u32 = 16 << 20;
-/// How long a way that went silent is still trusted, and how often it is tried.
-const PATH_IDLE: Duration = Duration::from_secs(5);
-const PATH_BEAT: Duration = Duration::from_millis(1_600);
-/// How long to look for a Space, and for how much of that after the relay said no.
-const DIAL: Duration = Duration::from_secs(10);
+/// For how much of [`DIAL`] to go on looking after the relay said no.
 const AFTER_REFUSAL: Duration = Duration::from_secs(3);
 /// How long to leave one alone that could not take a connection just then.
 pub(crate) const PAUSE: Duration = Duration::from_millis(200);
@@ -75,9 +70,8 @@ const STALLED: Duration = Duration::from_secs(5);
 const LAST: Duration = Duration::from_secs(5);
 const LEFT: Duration = Duration::from_millis(500);
 
-/// Why a connection was closed by whoever offers it: for nothing that lasts, or for good.
+/// Why a connection was closed by whoever offers it, if not for good: for nothing that lasts.
 const AGAIN: u32 = 0;
-const REFUSED: u32 = 1;
 /// Why a stream was cut off.
 const SLOW: u32 = 1;
 
@@ -97,9 +91,9 @@ impl Protocol {
 
     pub(crate) fn name(self) -> &'static [u8] {
         match self {
-            Self::Pair => b"sei/pair/1",
-            Self::Deck => b"sei/deck/1",
-            Self::Worker => b"sei/worker/1",
+            Self::Pair => wire::PAIR,
+            Self::Deck => wire::DECK,
+            Self::Worker => wire::WORKER,
         }
     }
 }
@@ -965,19 +959,11 @@ fn not_made(e: ConnectError) -> LinkError {
 
 /// Why a connection ended, or was never there.
 fn lost(e: &ConnectionError) -> LinkError {
-    // The alert for a certificate that was not expected: here, for another key.
-    let stranger = TransportErrorCode::crypto(48);
     match e {
         ConnectionError::ApplicationClosed(close)
             if close.error_code == VarInt::from_u32(REFUSED) =>
         {
-            let why = serde_json::from_slice(&close.reason);
-            LinkError::Refused(why.unwrap_or_else(|_| {
-                error(
-                    ErrorCode::Unauthorized,
-                    "the Space does not let this device in",
-                )
-            }))
+            LinkError::Refused(wire::refused(&close.reason))
         }
         ConnectionError::ApplicationClosed(_) => {
             LinkError::Unreachable("it closed the connection".into())
@@ -987,11 +973,9 @@ fn lost(e: &ConnectionError) -> LinkError {
         {
             LinkError::Unreachable("too many wait there to be let in; try again".into())
         }
-        ConnectionError::TransportError(e) if e.code == stranger => refused(
-            ErrorCode::FingerprintMismatch,
-            "what answered is not the Space this device was paired with, so nothing was sent to \
-             it. If the Space's keys were replaced on purpose, pair again",
-        ),
+        ConnectionError::TransportError(e) if e.code == TransportErrorCode::crypto(STRANGER) => {
+            LinkError::Refused(wire::mismatch())
+        }
         ConnectionError::TimedOut => late(),
         e => LinkError::Unreachable(e.to_string()),
     }
