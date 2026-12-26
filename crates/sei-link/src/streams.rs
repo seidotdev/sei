@@ -55,6 +55,11 @@ impl Opener {
         !self.0.is_closed()
     }
 
+    /// End the connection, and with it every stream.
+    pub fn close(&self) {
+        self.0.close();
+    }
+
     /// Resolves once the connection has ended.
     pub async fn closed(&self) {
         self.0.closed().await;

@@ -240,7 +240,11 @@ fn is_lost(e: &io::Error) -> bool {
 impl Hosts {
     pub fn arrived(&self, host: HostId, opener: Opener, harnesses: BTreeMap<String, String>) {
         let up = Up { opener, harnesses };
-        self.up.lock().unwrap().insert(host, up);
+        // It came again, so its earlier connection is dead, which takes long to show by itself.
+        // Turns that still wait on that one find the new one at once.
+        if let Some(earlier) = self.up.lock().unwrap().insert(host, up) {
+            earlier.opener.close();
+        }
         self.changed.send_replace(());
     }
 
