@@ -9,6 +9,7 @@ use crate::{
 };
 use sei_link::{
     local::LinkError,
+    peer::Class,
     spaces,
     streams::{self, Opener, Stream},
 };
@@ -251,7 +252,9 @@ async fn forward(machine: Arc<Machine>, requests: UnixListener) {
         let opener = machine.space.lock().unwrap().clone();
         tokio::spawn(async move {
             if let Some(opener) = opener
-                && let Ok(mut far) = opener.open(&json!({ "op": "proxy" })).await
+                && let Ok(mut far) = opener
+                    .open(&json!({ "op": "proxy" }), Class::Terminal)
+                    .await
             {
                 let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
             }
@@ -855,7 +858,7 @@ async fn a_file_goes_on_from_where_it_was_and_counts_only_when_it_is_right() {
             pack: pack.clone(),
             from,
         };
-        let mut stream = space.open(&json!(put)).await.unwrap();
+        let mut stream = space.open(&json!(put), Class::Bulk).await.unwrap();
         stream.write_all(bytes).await.unwrap();
         stream.shutdown().await.unwrap();
         let said: Said = streams::hear(&mut stream).await.unwrap();

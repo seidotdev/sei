@@ -64,6 +64,7 @@ mod network;
 mod notices;
 mod observe;
 mod panels;
+mod peers;
 #[cfg(debug_assertions)]
 mod plain;
 mod plugins;
@@ -83,6 +84,7 @@ mod tools;
 mod tunnel;
 pub(crate) use hosts::Elsewhere;
 pub(crate) use panels::Taker;
+pub(crate) use peers::{CERTIFICATE, will_answer};
 pub(crate) use tools::Desk;
 
 /// How long a cold-started daemon waits for its launcher's first connection.

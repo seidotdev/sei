@@ -4,14 +4,24 @@ use crate::hail::{Greeting, PATH, Pair};
 use data_encoding::BASE64URL_NOPAD;
 use sei_types::schema::DeviceKind;
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::{io, net::SocketAddr};
 
 const PREFIX: &str = "https://app.sei.dev/#pair=";
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Offer {
-    /// The Space's key. Whoever answers must prove to hold it.
+    /// The key for the earlier kind of connection.
     pub key: String,
+    /// The Space's key. Whoever answers must prove to hold it.
+    #[serde(default)]
+    pub endpoint: String,
+    /// The key that signs where the Space is, for when it goes elsewhere.
+    #[serde(default)]
+    pub signing: String,
+    /// Has the relay let in whoever has the link, for as long as the invitation lasts. There is one
+    /// whenever there is a relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<String>,
     pub offer: String,
     /// Good for one device, once.
     pub token: String,
@@ -27,6 +37,13 @@ pub struct Paths {
     pub direct: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<Relay>,
+    /// Where it answers directly.
+    #[serde(default)]
+    pub addresses: Vec<SocketAddr>,
+    /// The whole address of the relay it waits at. If there is none, nobody is to look for it at
+    /// any relay by themselves.
+    #[serde(default)]
+    pub relay_url: Option<String>,
 }
 
 impl Paths {

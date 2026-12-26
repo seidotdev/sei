@@ -1,5 +1,7 @@
 //! How paired devices reach this Space: the listener, the way through a relay, and invitations.
 //! A connection that got through is served like one on the Space's own socket, but as its device.
+//! The present kind of connection is in [`peers`]; the listener and the relay here are for the
+//! earlier one.
 use super::*;
 use data_encoding::{BASE64, HEXLOWER};
 use sei_crypto::PublicKey;
@@ -33,7 +35,7 @@ const OFFERS: usize = 16;
 /// Connections that have not proved who they are.
 const UNKNOWN: usize = 64;
 /// There if the Owner switched the relay on.
-const RELAY_ON: &str = "relay-on";
+pub(super) const RELAY_ON: &str = "relay-on";
 
 /// Which relay, in that file. An empty one stands for the relay in `config.toml`, or the public one.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -55,15 +57,17 @@ struct Open {
     grants: Vec<DeviceGrant>,
     /// For a machine that runs Sessions, which gets no permission for anything else.
     worker: bool,
+    /// For this device, which was paired before keys changed, to go on as itself.
+    replaces: Option<(DeviceId, DeviceKind)>,
     /// The device that made it.
     by: Option<DeviceId>,
 }
 
 pub(super) struct Network {
-    listen: SocketAddr,
-    names: Vec<String>,
-    origins: Vec<String>,
-    relay: Option<crate::provider::Relay>,
+    pub(super) listen: Option<SocketAddr>,
+    pub(super) names: Vec<String>,
+    pub(super) origins: Vec<String>,
+    pub(super) relay: Option<crate::provider::Relay>,
     host: tokio::sync::OnceCell<Host>,
     offers: Mutex<HashMap<String, Open>>,
     /// Held while an invitation that is used up becomes a device.
@@ -72,6 +76,9 @@ pub(super) struct Network {
     pub(super) changed: watch::Sender<()>,
     /// Where it listens now, or why it does not.
     bound: watch::Sender<Option<Result<SocketAddr, String>>>,
+    pub(super) reached: watch::Sender<Option<peers::Reached>>,
+    /// The devices that are connected, and possibly some that were.
+    pub(super) here: Mutex<Vec<(DeviceId, sei_link::peer::Connection)>>,
     /// Connections for the daemon to serve.
     pub admitted: tokio::sync::mpsc::UnboundedSender<(UnixStream, DeviceId)>,
 }
@@ -82,7 +89,7 @@ impl Network {
         admitted: tokio::sync::mpsc::UnboundedSender<(UnixStream, DeviceId)>,
     ) -> Self {
         Self {
-            listen: (config.listen).unwrap_or((Ipv4Addr::LOCALHOST, PORT).into()),
+            listen: config.listen,
             names: config.host_names.clone(),
             origins: config.web_origins.clone(),
             relay: config.relay.clone(),
@@ -91,6 +98,8 @@ impl Network {
             enrolling: Arc::default(),
             changed: Default::default(),
             bound: Default::default(),
+            reached: Default::default(),
+            here: Mutex::default(),
             admitted,
         }
     }
@@ -102,8 +111,15 @@ impl Network {
             .await
     }
 
+    /// What was chosen with `sei space set-relay`.
+    pub(super) fn chosen(&self, shared: &Shared) -> Option<String> {
+        let text = std::fs::read(shared.path.join(RELAY_ON)).ok()?;
+        serde_json::from_slice::<Switched>(&text).ok()?.url
+    }
+
     fn relay_on(&self, shared: &Shared) -> Option<Switched> {
-        if shared.providers.offline() {
+        let old = |url: String| peers::is_old(&url);
+        if shared.providers.offline() || !self.chosen(shared).is_none_or(old) {
             return None;
         }
         let text = std::fs::read(shared.path.join(RELAY_ON)).ok()?;
@@ -125,25 +141,12 @@ impl Network {
     /// Where devices can find this Space now.
     async fn paths(&self, shared: &Shared) -> io::Result<Paths> {
         let mut paths = Paths::default();
+        self.lead(shared, &mut paths).await;
         if let Some(Ok(at)) = &*self.bound.borrow() {
-            let every = || {
-                (nix::ifaddrs::getifaddrs().into_iter().flatten())
-                    .filter_map(|found| {
-                        let address = found.address?;
-                        let v4 = address.as_sockaddr_in().map(|a| IpAddr::from(a.ip()));
-                        v4.or_else(|| address.as_sockaddr_in6().map(|a| a.ip().into()))
-                    })
-                    // Without its zone, a link-local address leads nowhere.
-                    .filter(|ip| {
-                        remote::private(*ip)
-                            && !ip.is_loopback()
-                            && !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
-                            && (ip.is_ipv4() || at.is_ipv6())
-                    })
-                    .collect()
-            };
             let ips: Vec<IpAddr> = match at.ip().is_unspecified() {
-                true => every(),
+                true => (peers::own_addresses())
+                    .filter(|ip| ip.is_ipv4() || at.is_ipv6())
+                    .collect(),
                 false => vec![at.ip()],
             };
             let url = |ip| format!("ws://{}", SocketAddr::new(ip, at.port()));
@@ -161,25 +164,77 @@ impl Network {
         Ok(paths)
     }
 
-    fn expire(&self) -> Option<Instant> {
+    pub(super) fn expire(&self) -> Option<Instant> {
         let mut offers = self.offers.lock().unwrap();
         offers.retain(|_, offer| offer.until > Instant::now());
         offers.values().map(|offer| offer.until).min()
     }
+
+    fn offer(&self, id: String, open: Open) -> Result<(), SeiError> {
+        self.expire();
+        let mut offers = self.offers.lock().unwrap();
+        if offers.len() >= OFFERS {
+            return Err(error(
+                ErrorCode::RateLimited,
+                "too many invitations are open; each one ends after 5 minutes",
+            ));
+        }
+        offers.insert(id, open);
+        Ok(())
+    }
+
+    /// Take the invitation that `pair` names out, so that two devices cannot both have it.
+    fn take(&self, pair: &Pair) -> Result<Open, SeiError> {
+        let refused = |message| error(ErrorCode::Unauthorized, message);
+        self.expire();
+        let mut offers = self.offers.lock().unwrap();
+        let gone = || refused("this invitation was used, withdrawn or is too old; make a new one");
+        let offer = offers.get_mut(&pair.offer).ok_or_else(gone)?;
+        if <[u8; 32]>::from(Sha256::digest(&pair.token)) != offer.token {
+            offer.failures += 1;
+            if offer.failures >= TRIES {
+                offers.remove(&pair.offer);
+            }
+            return Err(refused("that is not this invitation's token"));
+        }
+        if offer.worker != (pair.kind == DeviceKind::Worker) {
+            return Err(refused(match offer.worker {
+                true => {
+                    "this invitation is for a machine that runs Sessions; use `sei worker join`"
+                }
+                false => "this invitation is not for a Worker; make one with `sei worker invite`",
+            }));
+        }
+        if let Some((_, kind)) = offer.replaces.filter(|(_, kind)| *kind != pair.kind) {
+            let kind = json!(kind);
+            return Err(refused(&format!(
+                "this invitation is for a device of the kind {kind} that was paired before, and \
+                 this one is of another kind"
+            )));
+        }
+        offers.remove(&pair.offer).ok_or_else(gone)
+    }
 }
 
-/// Whether anybody may connect from elsewhere: a device that is paired, or one about to be. This
-/// also keeps the daemon up, for a phone that is only out of reach now.
+/// Whether anybody may connect from elsewhere: a device that is paired, or one about to be. One that
+/// has to be paired again cannot. This also keeps the daemon up, for a phone that is only out of reach now.
 pub(super) async fn wanted(shared: &Shared) -> Result<bool, SeiError> {
     let network = &shared.network;
     let invited = network.expire().is_some() || Arc::strong_count(&network.enrolling) > 1;
     let devices = shared.store.devices().await?;
-    Ok(invited || devices.iter().any(|device| device.revoked_at.is_none()))
+    let can = |device: &PairedDevice| device.revoked_at.is_none() && !device.needs_pairing();
+    Ok(invited || devices.iter().any(can))
 }
 
 /// Keep the Space reachable for as long as that is wanted.
 pub(super) async fn run(shared: Arc<Shared>) {
+    tokio::join!(peers::run(&shared), listen(&shared));
+}
+
+/// The same for the earlier kind of connection.
+async fn listen(shared: &Arc<Shared>) {
     let network = &shared.network;
+    let at = (network.listen).unwrap_or((Ipv4Addr::LOCALHOST, PORT).into());
     let mut changed = network.changed.subscribe();
     let mut closing = shared.closing.subscribe();
     let known = Arc::new(tokio::sync::Semaphore::new(UNKNOWN));
@@ -189,14 +244,7 @@ pub(super) async fn run(shared: Arc<Shared>) {
     let mut relays: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     loop {
         changed.mark_unchanged();
-        let open = match wanted(&shared).await {
-            Ok(open) => open,
-            Err(e) => {
-                crate::log!("sei: paired devices were not read: {}", e.message);
-                false
-            }
-        };
-        shared.update(|life| life.remote = open);
+        let open = wanted(shared).await.unwrap_or(false);
         let mut again = network.expire();
         if !open {
             listener = None;
@@ -205,7 +253,7 @@ pub(super) async fn run(shared: Arc<Shared>) {
             // The daemon before this one may still have it.
             again = Some(Instant::now() + Duration::from_millis(200));
             let bound = match network.host(&shared.path).await {
-                Ok(_) => TcpListener::bind(network.listen).await,
+                Ok(_) => TcpListener::bind(at).await,
                 Err(e) => Err(e),
             };
             let bound = bound.and_then(|bound| Ok((bound.local_addr()?, bound)));
@@ -215,7 +263,7 @@ pub(super) async fn run(shared: Arc<Shared>) {
                     again = network.expire();
                     Ok(at)
                 }
-                Err(e) => Err(format!("{} cannot be used: {e}", network.listen)),
+                Err(e) => Err(format!("{at} cannot be used: {e}")),
             };
             if network.bound.borrow().as_ref() != Some(&told) {
                 if let Err(why) = &told {
@@ -224,8 +272,8 @@ pub(super) async fn run(shared: Arc<Shared>) {
                 network.bound.send_replace(Some(told));
             }
         }
-        let through = match open.then(|| network.relay_on(&shared)).flatten() {
-            Some(switched) => leave_previous(&shared, switched).await,
+        let through = match open.then(|| network.relay_on(shared)).flatten() {
+            Some(switched) => leave_previous(shared, switched).await,
             None => Vec::new(),
         };
         relays.retain(|url, task| {
@@ -312,14 +360,20 @@ pub(super) async fn set_relay(shared: &View, params: &Value) -> Result<Value, Se
     let network = &shared.network;
     let url = params["url"].as_str().unwrap_or_default();
     let url = url.trim_end_matches('/');
-    if !url.starts_with("wss://") && !url.starts_with("ws://") {
-        return Err(invalid("a relay's address starts with wss:// or ws://"));
+    if !["https://", "http://", "wss://", "ws://"]
+        .iter()
+        .any(|start| url.starts_with(start))
+    {
+        return Err(invalid("a relay's address starts with https:// or http://"));
     }
     if shared.providers.offline() {
         return Err(error(
             ErrorCode::OfflineModeBlocked,
             "this Space is offline, so it uses no relay",
         ));
+    }
+    if !peers::is_old(url) {
+        return peers::set_relay(shared, url).await;
     }
     let host = network.host(&shared.path).await.map_err(internal)?;
     // Devices are told of it, so a wrong one would lead all of them away.
@@ -371,7 +425,9 @@ pub(super) async fn address(shared: &View) -> Result<Value, SeiError> {
         ));
     }
     let moves = crate::transfer::moves(&shared.path)?;
-    let notice = notice::Notice::new(moves, &address, &host.signing).map_err(internal)?;
+    let grant = network.provisional(shared, &address.paths).await;
+    let grant = grant.map_err(internal)?;
+    let notice = notice::Notice::new(moves, &address, &host.signing, grant).map_err(internal)?;
     let link = notice::encode(notice::LINK, &notice).map_err(internal)?;
     Ok(json!({ "link": link, "paths": address.paths }))
 }
@@ -450,7 +506,7 @@ async fn let_in<S: tokio::io::AsyncRead + AsyncWrite + Unpin>(
             };
             // Nothing it said counts until it answers what only it can read.
             let mut wire = caller.admit(Standing::Pairing).await?;
-            let answer = match enrol(shared, &key, pair, path).await {
+            let answer = match enrol(shared, &key, pair, Some(path)).await {
                 Ok(id) => json!({ "device_id": id }),
                 Err(e) => json!({ "error": e }),
             };
@@ -472,13 +528,13 @@ async fn let_in<S: tokio::io::AsyncRead + AsyncWrite + Unpin>(
     };
     shared
         .store
-        .saw_device(id, path)
+        .saw_device(id, Some(path))
         .await
         .map_err(LinkError::Refused)?;
     let (ours, theirs) = UnixStream::pair()?;
     if now.device_kind == DeviceKind::Worker {
         // Never served like a client, whatever it sends.
-        tokio::spawn(hosts::serve(shared.clone(), ours, id));
+        tokio::spawn(hosts::serve_framed(shared.clone(), ours, id));
     } else if shared.network.admitted.send((ours, id)).is_err() {
         return Ok(());
     }
@@ -495,6 +551,13 @@ async fn let_in<S: tokio::io::AsyncRead + AsyncWrite + Unpin>(
 async fn device(shared: &Shared, key: &PublicKey) -> Result<Option<PairedDevice>, LinkError> {
     let found = shared.store.device_by_key(&BASE64.encode(key)).await;
     found.map_err(LinkError::Refused)
+}
+
+pub(super) fn revoked() -> SeiError {
+    error(
+        ErrorCode::DeviceRevoked,
+        "this device was revoked; pair it again to use it",
+    )
 }
 
 /// Waits until the device has no access any more, at all or this way, and gives what it is told
@@ -520,10 +583,7 @@ async fn unwelcome(
             }
             // What it follows may be beyond it now. It can come back at once.
             Ok(Some(_)) | Err(_) => return Vec::new(),
-            Ok(None) => error(
-                ErrorCode::DeviceRevoked,
-                "this device was revoked; pair it again to use it",
-            ),
+            Ok(None) => revoked(),
         };
         let reply = Reply::Failure { ok: Flag, error };
         // It names no request: whatever the device still waits for is not answered.
@@ -536,38 +596,15 @@ async fn unwelcome(
 }
 
 /// Use an invitation up for the device that holds `key`.
-async fn enrol(
+pub(super) async fn enrol(
     shared: &Shared,
     key: &PublicKey,
     pair: Pair,
-    path: DeviceTransport,
+    path: Option<DeviceTransport>,
 ) -> Result<DeviceId, SeiError> {
-    let refused = |message| error(ErrorCode::Unauthorized, message);
     let network = &shared.network;
-    network.expire();
     let _enrolling = network.enrolling.clone();
-    let offer = {
-        let mut offers = network.offers.lock().unwrap();
-        let gone = || refused("this invitation was used, withdrawn or is too old; make a new one");
-        let offer = offers.get_mut(&pair.offer).ok_or_else(gone)?;
-        if <[u8; 32]>::from(Sha256::digest(&pair.token)) != offer.token {
-            offer.failures += 1;
-            if offer.failures >= TRIES {
-                offers.remove(&pair.offer);
-            }
-            return Err(refused("that is not this invitation's token"));
-        }
-        if offer.worker != (pair.kind == DeviceKind::Worker) {
-            return Err(refused(match offer.worker {
-                true => {
-                    "this invitation is for a machine that runs Sessions; use `sei worker join`"
-                }
-                false => "this invitation is not for a Worker; make one with `sei worker invite`",
-            }));
-        }
-        // Taken before it is stored, so that two devices cannot both have it.
-        offers.remove(&pair.offer).expect("just found")
-    };
+    let offer = network.take(&pair)?;
     let now = jiff::Timestamp::now();
     let id: DeviceId = (format!("dev_{}", ulid::Ulid::generate()).parse()).map_err(internal)?;
     let device = PairedDevice {
@@ -581,17 +618,28 @@ async fn enrol(
         role: DeviceRole::Owner,
         scopes_json: offer.grants.clone(),
         paired_via: PairingMethod::CliToken,
-        last_transport: Some(path),
+        last_transport: path,
         last_seen_at: Some(now.to_string()),
         created_at: now.to_string(),
         revoked_at: None,
         revoked_reason: None,
         delegated_by: offer.by,
     };
-    if let Err(e) = shared.store.pair_device(device).await {
-        network.offers.lock().unwrap().insert(pair.offer, offer);
-        return Err(e);
-    }
+    let stored = match offer.replaces {
+        // It keeps its name and all that it had.
+        Some((id, kind)) => (shared.store)
+            .replace_device(id, kind, &device.endpoint_id)
+            .await
+            .map(|()| id),
+        None => shared.store.pair_device(device).await.map(|()| id),
+    };
+    let id = stored.inspect_err(|_| {
+        network
+            .offers
+            .lock()
+            .unwrap()
+            .insert(pair.offer.clone(), offer);
+    })?;
     network.changed.send_replace(());
     Ok(id)
 }
@@ -604,7 +652,9 @@ async fn owner(shared: &Shared) -> Result<String, SeiError> {
 
 /// Invite one device. Another device can only give what it has itself, and only while it has it.
 pub(super) async fn invite(shared: &View, params: &Value) -> Result<Value, SeiError> {
-    let known = ["allow", "scope", "label", "relay", "worker", "preset"];
+    let known = [
+        "allow", "scope", "label", "relay", "worker", "preset", "replace",
+    ];
     knows(params, &known)?;
     let by = match shared.caller {
         Caller::Local(_) => None,
@@ -619,7 +669,14 @@ pub(super) async fn invite(shared: &View, params: &Value) -> Result<Value, SeiEr
             "only your own devices can be paired; use --preset owner",
         ));
     }
-    let worker = params["worker"] == true;
+    let replaces = match params["replace"].is_null() {
+        true => None,
+        false => Some(replaced(shared, params).await?),
+    };
+    let worker = match replaces {
+        Some((_, kind)) => kind == DeviceKind::Worker,
+        None => params["worker"] == true,
+    };
     let grants = match worker {
         true => Vec::new(),
         false => grants(shared.store.space_id().await?, params)?,
@@ -666,25 +723,17 @@ pub(super) async fn invite(shared: &View, params: &Value) -> Result<Value, SeiEr
         label: params["label"].as_str().map(str::to_owned),
         grants,
         worker,
+        replaces,
         by,
     };
-    {
-        let mut offers = network.offers.lock().unwrap();
-        offers.retain(|_, offer| offer.until > Instant::now());
-        if offers.len() >= OFFERS {
-            return Err(error(
-                ErrorCode::RateLimited,
-                "too many invitations are open; each one ends after 5 minutes",
-            ));
-        }
-        offers.insert(id.clone(), open);
-    }
+    network.offer(id.clone(), open)?;
     let mut bound = network.bound.subscribe();
     network.changed.send_replace(());
     let _ = bound.wait_for(Option::is_some).await;
     let direct = bound.borrow_and_update().clone().expect("just seen");
     let paths = network.paths(shared).await.map_err(internal)?;
-    if let (Err(why), None) = (&direct, &paths.relay) {
+    let trouble = network.reached().await.and_then(|now| now.trouble);
+    if let (Err(_), Some(why), None, None) = (&direct, &trouble, &paths.relay, &paths.relay_url) {
         network.offers.lock().unwrap().remove(&id);
         network.changed.send_replace(());
         return Err(error(
@@ -694,6 +743,9 @@ pub(super) async fn invite(shared: &View, params: &Value) -> Result<Value, SeiEr
     }
     let offer = Offer {
         key: BASE64.encode(&host.noise.public()),
+        endpoint: BASE64.encode(&host.transport.public()),
+        signing: BASE64.encode(&host.signing.public()),
+        grant: (network.provisional(shared, &paths).await).map_err(internal)?,
         offer: id,
         token,
         paths: paths.clone(),
@@ -702,8 +754,46 @@ pub(super) async fn invite(shared: &View, params: &Value) -> Result<Value, SeiEr
         "link": offer.link().map_err(internal)?,
         "expires_in_secs": OFFER_LIFE.as_secs(),
         "paths": paths,
-        "direct_error": direct.err(),
+        "direct_error": trouble.or(direct.err()),
     }))
+}
+
+/// The device that an invitation is to replace, and its kind. It goes on as itself, so this gives no
+/// new access and can only be done on the Space's own machine.
+async fn replaced(shared: &View, params: &Value) -> Result<(DeviceId, DeviceKind), SeiError> {
+    let invalid = |message: &str| error(ErrorCode::InvalidParams, message);
+    if let Caller::Device(_) = shared.caller {
+        return Err(error(
+            ErrorCode::ScopeForbidden,
+            "a device can only be replaced on the Space's own machine",
+        ));
+    }
+    if ["allow", "scope", "label"]
+        .iter()
+        .any(|name| !params[name].is_null())
+    {
+        return Err(invalid(
+            "a device that is replaced keeps its name and what it may do; change that later with \
+             `sei device access`",
+        ));
+    }
+    let id = params["replace"].as_str().and_then(|id| id.parse().ok());
+    let id: DeviceId = id.ok_or_else(|| invalid("replace is a full device ID"))?;
+    let device = (shared.store.devices().await?.into_iter()).find(|device| device.id == id);
+    let device = device.ok_or_else(|| invalid("no such device"))?;
+    if !device.needs_pairing() {
+        return Err(error(
+            ErrorCode::Conflict,
+            match device.revoked_at {
+                Some(_) => "that device was revoked; pair it as a new one",
+                None => "that device is paired already and needs no replacement",
+            },
+        ));
+    }
+    if params["worker"] == true && device.device_kind != DeviceKind::Worker {
+        return Err(invalid("that device is no Worker"));
+    }
+    Ok((id, device.device_kind))
 }
 
 pub(super) fn random() -> Result<String, SeiError> {
@@ -811,7 +901,14 @@ pub(super) fn device_id(params: &Value) -> Result<DeviceId, SeiError> {
 }
 
 pub(super) async fn list(view: &View) -> Result<Value, SeiError> {
-    Ok(json!({ "devices": view.store.devices().await? }))
+    let told = |device: PairedDevice| {
+        let mut told = json!(device);
+        told["needs_pairing"] = json!(device.needs_pairing());
+        told["way"] = json!(view.network.way(device.id));
+        told
+    };
+    let devices = view.store.devices().await?;
+    Ok(json!({ "devices": devices.into_iter().map(told).collect::<Vec<_>>() }))
 }
 
 pub(super) async fn revoke(view: &View, params: &Value) -> Result<Value, SeiError> {
@@ -848,7 +945,12 @@ pub(super) async fn greeting(shared: &Shared, id: DeviceId) -> Result<Value, Sei
     let device = devices.into_iter().find(|device| device.id == id);
     let paths = shared.network.paths(shared).await.map_err(internal)?;
     let host = shared.network.host(&shared.path).await.map_err(internal)?;
+    let grant = match &device {
+        Some(device) => (shared.network.device_grant(shared, device).await).map_err(internal)?,
+        None => None,
+    };
     let mut greeting = json!({
+        "grant": grant,
         "device": device,
         "space_id": shared.store.space_id().await?,
         "generation": shared.store.facts()?.generation,
@@ -859,4 +961,53 @@ pub(super) async fn greeting(shared: &Shared, id: DeviceId) -> Result<Value, Sei
         greeting["moved"] = json!(handoff);
     }
     Ok(greeting)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn network() -> Network {
+        let (admitted, _) = tokio::sync::mpsc::unbounded_channel();
+        Network::new(&crate::provider::Config::default(), admitted)
+    }
+
+    fn open() -> Open {
+        Open {
+            token: Sha256::digest("token").into(),
+            until: Instant::now() + OFFER_LIFE,
+            failures: 0,
+            label: None,
+            grants: Vec::new(),
+            worker: false,
+            replaces: None,
+            by: None,
+        }
+    }
+
+    fn pair(offer: &str) -> Pair {
+        Pair {
+            offer: offer.into(),
+            token: "token".into(),
+            label: String::new(),
+            kind: DeviceKind::Ios,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_invitation_ends_after_five_minutes_and_sixteen_are_open_at_once() {
+        let network = network();
+        for n in 0..16 {
+            network.offer(n.to_string(), open()).unwrap();
+        }
+        let more = network.offer("more".into(), open()).unwrap_err();
+        assert_eq!(more.code, ErrorCode::RateLimited);
+        tokio::time::advance(Duration::from_secs(299)).await;
+        assert!(network.take(&pair("0")).is_ok());
+        network.offer("more".into(), open()).unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let late = network.take(&pair("1")).err().unwrap();
+        assert_eq!(late.code, ErrorCode::Unauthorized);
+        assert!(network.take(&pair("more")).is_ok());
+    }
 }

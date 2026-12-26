@@ -7,7 +7,7 @@ use crate::{
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use sei_crypto::{SIGNATURE_LEN, Signer};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::io;
+use std::{io, net::SocketAddr};
 
 const HANDOFF: &str = "sei-handoff/1";
 const RECEIPT: &str = "sei-receipt/1";
@@ -42,6 +42,10 @@ impl Signed {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Keys {
     pub noise: String,
+    /// Whoever answers for the host must hold it. Statements from before there was one are still
+    /// read.
+    #[serde(default)]
+    pub endpoint: String,
     pub signing: String,
 }
 
@@ -62,6 +66,9 @@ pub struct Request {
     /// Names this one transfer.
     pub transfer: String,
     pub keys: Keys,
+    /// Where it will probably answer on the networks it is in, for devices that are there too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<SocketAddr>,
 }
 
 /// What a package is and whom it is for, signed by the host it comes from.
@@ -119,12 +126,24 @@ pub struct Notice {
     /// Each move, signed by the host the Space left.
     pub moves: Vec<Signed>,
     pub address: Signed,
+    /// Has the relay let in whoever has this, for a few minutes. It proves itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<String>,
 }
 
 impl Notice {
-    pub fn new(moves: Vec<Signed>, address: &Address, signer: &Signer) -> io::Result<Self> {
+    pub fn new(
+        moves: Vec<Signed>,
+        address: &Address,
+        signer: &Signer,
+        grant: Option<String>,
+    ) -> io::Result<Self> {
         let address = Signed::make(ADDRESS, address, signer)?;
-        Ok(Self { moves, address })
+        Ok(Self {
+            moves,
+            address,
+            grant,
+        })
     }
 
     pub(crate) fn address(&self, signing: &str) -> io::Result<Address> {
@@ -149,5 +168,6 @@ pub fn decode<T: DeserializeOwned>(prefix: &str, text: &str) -> io::Result<T> {
         })
 }
 
-/// Links behind the `#`, like an invitation, though nothing in one is secret.
+/// Links behind the `#`, like an invitation. One gives no access to the Space, but for a few minutes
+/// it lets whoever has it use the Space's relay.
 pub const LINK: &str = "https://app.sei.dev/#space=";

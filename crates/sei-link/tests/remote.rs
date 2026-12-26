@@ -320,6 +320,7 @@ async fn path_selector_falls_back_from_unreachable_lan_to_e2ee_relay_with_diagno
             url: format!("ws://{}", relay.local_addr().unwrap()),
             route: "route".into(),
         }),
+        ..Paths::default()
     };
     let (with, without) = (paths(true), paths(false));
     tokio::spawn(async move {
@@ -371,7 +372,7 @@ async fn a_slow_network_is_still_a_way_to_the_space() {
     let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let paths = Paths {
         direct: vec![format!("ws://{}", slow.local_addr().unwrap())],
-        relay: None,
+        ..Paths::default()
     };
     let host = Arc::new(host);
     tokio::spawn(async move {

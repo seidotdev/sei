@@ -4,10 +4,10 @@ use super::remote::{configure, paired, relay, run, there};
 use super::*;
 use std::io::Write;
 
-const PASS: &str = "correct horse battery";
+pub const PASS: &str = "correct horse battery";
 
 /// `args` with a passphrase or a code on stdin.
-fn secret(dir: &Path, args: &[&str], secret: &str) -> (i32, String, String) {
+pub fn secret(dir: &Path, args: &[&str], secret: &str) -> (i32, String, String) {
     let mut child = command(dir, "edit", args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -25,7 +25,7 @@ fn secret(dir: &Path, args: &[&str], secret: &str) -> (i32, String, String) {
     )
 }
 
-fn done((code, out, said): (i32, String, String)) -> String {
+pub fn done((code, out, said): (i32, String, String)) -> String {
     assert_eq!(code, 0, "{said}");
     out
 }
@@ -42,12 +42,12 @@ fn turn(dir: &Path, args: &[&str]) -> String {
     result["session"]["session_id"].as_str().unwrap().to_owned()
 }
 
-fn stop(dir: &Path) {
+pub fn stop(dir: &Path) {
     done(run(dir, &["daemon", "stop"]));
     wait_for("the daemon to leave", || daemon_gone(dir));
 }
 
-fn receive() -> (tempfile::TempDir, String) {
+pub fn receive() -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     let request = done(run(dir.path(), &["space", "receive"]));
     // Asked again, it is the same request.
@@ -61,7 +61,7 @@ fn sessions(dir: &Path, more: &[&str]) -> Vec<serde_json::Value> {
 }
 
 /// A Space with one finished Session, and that Session.
-fn used() -> (tempfile::TempDir, String, String) {
+pub fn used() -> (tempfile::TempDir, String, String) {
     let (dir, _repo, project) = space();
     let session = turn(
         dir.path(),
@@ -524,7 +524,7 @@ fn a_change_of_relay_needs_no_new_pairing() {
     let kept = fs::read(away.path().join("space/spaces.json")).unwrap();
     let set = |url: &str| run(dir.path(), &["space", "set-relay", url]);
     refused(set("ws://127.0.0.1:1"), "nothing was changed");
-    refused(set("https://relay.example"), "wss://");
+    refused(set("relay.example"), "https://");
     assert!(done(set(&second)).contains(&first));
     let waits_at = || {
         let file = fs::read(dir.path().join("space/relay-on")).unwrap();

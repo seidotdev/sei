@@ -79,7 +79,9 @@ A device that lets another one in answers for it. When it is revoked or loses a 
 
 What uses folders, a terminal or environment variables of the person at the Space's machine is only done there, such as `--pass-env`.
 
-The daemon stays up while a device is paired. By default it listens on this machine only, so devices need `--relay` or a private address in `config.toml`:
+The daemon stays up while a device is paired. For as long as one is paired or invited, it also answers at UDP port 7345 on every address of this machine. Whoever connects there has to prove a key that the Space knows, or can do nothing but use an invitation. `listen` narrows that to one address, and with `--offline` only what `listen` names is open.
+
+By default everything else listens on this machine only, so devices need `--relay` or a private address in `config.toml`:
 
 ```toml
 listen = "0.0.0.0:7345"     # every private address of this machine; public ones are refused

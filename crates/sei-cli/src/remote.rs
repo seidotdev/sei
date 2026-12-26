@@ -208,6 +208,9 @@ pub async fn device(home: &Path, action: Device) -> Result<(), LinkError> {
                 rights.dedup();
                 let access = match () {
                     _ if !device["revoked_at"].is_null() => "revoked".to_owned(),
+                    _ if device["needs_pairing"] == true => {
+                        "has to be paired again since the upgrade".to_owned()
+                    }
                     _ if grants.is_empty() => "none".to_owned(),
                     _ if grants.iter().any(whole) => format!("whole Space: {}", rights.join(",")),
                     _ => format!("limited: {}", rights.join(",")),
@@ -220,7 +223,10 @@ pub async fn device(home: &Path, action: Device) -> Result<(), LinkError> {
                     text("label"),
                     text("device_kind"),
                     text("last_seen_at"),
-                    text("last_transport"),
+                    match device["way"].as_str() {
+                        Some(way) => format!("connected, {way}"),
+                        None => text("last_transport"),
+                    },
                     if gets { "  gets notices" } else { "" },
                 );
             }

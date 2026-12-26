@@ -221,7 +221,6 @@ fn read<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::offer::Paths;
     use data_encoding::BASE64;
     use sei_crypto::{Identity, Responder};
     use sei_types::error::ErrorCode;
@@ -242,7 +241,7 @@ mod tests {
             key: BASE64.encode(&host.public()),
             offer: "o".into(),
             token: "t".into(),
-            paths: Paths::default(),
+            ..Offer::default()
         };
         (Known::new("web", &offer).unwrap(), offer)
     }

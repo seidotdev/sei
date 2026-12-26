@@ -1,7 +1,10 @@
 //! What a Space asks of a machine that runs Sessions for it, and how the files of a sandbox get
 //! there and back. The Space's own copy of a checkout stays the one that counts: it is brought up
 //! to date at the end of each turn, and before that whenever the code is judged.
-use sei_link::streams::{self, Opener, Stream};
+use sei_link::{
+    peer::Class,
+    streams::{self, Opener, Stream},
+};
 use sei_types::id::HostId;
 use sei_worker::{
     carry::{self, State},
@@ -112,6 +115,17 @@ pub(crate) enum Ask {
         id: String,
         groups: Vec<u32>,
     },
+}
+
+impl Ask {
+    /// To stop something must not wait behind files.
+    fn class(&self) -> Class {
+        match self {
+            Self::Put { .. } | Self::Pull { .. } => Class::Bulk,
+            Self::Start { .. } | Self::Rejoin { .. } => Class::Terminal,
+            _ => Class::Control,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -259,7 +273,8 @@ pub(crate) struct Remote {
 
 /// Ask over `opener`, and return the answer and the stream it came on.
 pub(crate) async fn ask_over(opener: &Opener, ask: &Ask) -> io::Result<(Value, Stream)> {
-    let mut stream = opener.open(&serde_json::to_value(ask)?).await?;
+    let head = serde_json::to_value(ask)?;
+    let mut stream = opener.open(&head, ask.class()).await?;
     Ok((answer(&mut stream).await?, stream))
 }
 
@@ -340,7 +355,8 @@ impl Remote {
                 pack: pack.clone(),
                 from,
             };
-            let mut stream = self.up()?.opener.open(&serde_json::to_value(put)?).await?;
+            let (head, class) = (serde_json::to_value(&put)?, put.class());
+            let mut stream = self.up()?.opener.open(&head, class).await?;
             let mut own = tokio::fs::File::from_std(file.try_clone()?);
             own.seek(SeekFrom::Start(from)).await?;
             tokio::io::copy(&mut own, &mut stream).await?;

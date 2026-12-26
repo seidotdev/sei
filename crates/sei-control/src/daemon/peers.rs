@@ -1,0 +1,603 @@
+//! How devices reach this Space over encrypted connections of its own: where it can be reached, at
+//! which relay it waits, and what becomes of a device that connects.
+use super::{network::Network, *};
+use crate::interaction::invalid;
+use data_encoding::BASE64;
+use sei_link::{
+    frame,
+    host::{self, Answer, Host, Limits},
+    identity::{read_private, write_private},
+    offer::Paths,
+    peer::{Class, Connection, Peer, Protocol, Relay, RelayState, Stream},
+    streams::Opener,
+};
+use sei_relay_grant::SigningKey;
+use sei_store::DeviceStore;
+use sei_types::{
+    id::DeviceId,
+    schema::{DeviceGrant, DeviceKind, PairedDevice},
+};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::watch,
+    time::Instant,
+};
+
+const PORT: u16 = 7345;
+/// The relay that the Owner has to sign in for. Without that nobody is ever led to it.
+pub(super) const OFFICIAL: &str = "https://relay.sei.dev";
+/// The certificate from that sign-in, which names this Space's key.
+pub(crate) const CERTIFICATE: &str = "relay-certificate.json";
+/// How long the daemon before this one may still have the port.
+const HANDOVER: Duration = Duration::from_secs(3);
+/// How long connections may take to end by themselves.
+const LEAVING: Duration = Duration::from_secs(2);
+/// The longest text with which somebody nobody knows asks to be paired.
+const MAX_ASK: u32 = 8 << 10;
+
+/// The relay that this Space waits at.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Meeting {
+    ours: Relay,
+    /// Its address for devices, which may be another one.
+    pub theirs: String,
+}
+
+/// What the Space can be reached by now.
+#[derive(Clone)]
+pub(super) struct Reached {
+    peer: Arc<Peer>,
+    /// Why nobody can connect directly.
+    pub trouble: Option<String>,
+}
+
+/// Whether this is a relay's address of the earlier version, which knows no present connection.
+pub(super) fn is_old(url: &str) -> bool {
+    url.starts_with("wss://") || url.starts_with("ws://")
+}
+
+/// One chosen with `sei space set-relay` goes before the one in `config.toml`, and that before the
+/// official one, which needs a certificate.
+fn choose(
+    chosen: Option<&str>,
+    config: Option<&crate::provider::Relay>,
+    certificate: Option<String>,
+) -> Option<Meeting> {
+    let at = |url: &str, public: &str| {
+        let bare = |url: &str| url.trim_end_matches('/').to_owned();
+        let grant = certificate.clone().filter(|_| bare(url) == OFFICIAL);
+        Meeting {
+            ours: Relay {
+                url: bare(url),
+                grant,
+            },
+            theirs: bare(public),
+        }
+    };
+    if let Some(url) = chosen.filter(|url| !is_old(url)) {
+        return Some(at(url, url));
+    }
+    if let Some(relay) = config.filter(|relay| !is_old(&relay.endpoint)) {
+        let public = (relay.public_endpoint.as_deref()).filter(|url| !is_old(url));
+        return Some(at(&relay.endpoint, public.unwrap_or(&relay.endpoint)));
+    }
+    certificate.is_some().then(|| at(OFFICIAL, OFFICIAL))
+}
+
+/// Where devices can connect directly: everywhere, unless `listen` says where. A Space that is to
+/// stay off the public network opens nothing that was not named.
+fn sockets(listen: Option<SocketAddr>, offline: bool) -> Vec<SocketAddr> {
+    let every = |port| {
+        let v4 = (Ipv4Addr::UNSPECIFIED, port).into();
+        vec![v4, (Ipv6Addr::UNSPECIFIED, port).into()]
+    };
+    match listen {
+        None if offline => Vec::new(),
+        None => every(PORT),
+        Some(at) if at.is_ipv6() && at.ip().is_unspecified() => every(at.port()),
+        Some(at) => vec![at],
+    }
+}
+
+/// This machine's addresses on its local networks and Tailscale.
+pub(super) fn own_addresses() -> impl Iterator<Item = IpAddr> {
+    let found = nix::ifaddrs::getifaddrs().into_iter().flatten();
+    let found = found.filter_map(|found| {
+        let address = found.address?;
+        let v4 = address.as_sockaddr_in().map(|a| IpAddr::from(a.ip()));
+        v4.or_else(|| address.as_sockaddr_in6().map(|a| a.ip().into()))
+    });
+    // Without its zone, a link-local address leads nowhere.
+    found.filter(|ip| {
+        sei_link::remote::private(*ip)
+            && !ip.is_loopback()
+            && !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+    })
+}
+
+/// Where a Space with this `listen` will answer once it runs on this machine, for devices in the
+/// same networks. It is only a hint: whoever answers has to prove its key.
+pub(crate) fn will_answer(listen: Option<SocketAddr>) -> Vec<SocketAddr> {
+    let at = listen.unwrap_or((Ipv4Addr::UNSPECIFIED, PORT).into());
+    let ips: Vec<IpAddr> = match at.ip().is_unspecified() {
+        true => own_addresses().collect(),
+        false => vec![at.ip()],
+    };
+    let all = ips.into_iter().map(|ip| SocketAddr::new(ip, at.port()));
+    all.filter(|at| at.port() != 0).collect()
+}
+
+impl Network {
+    pub(super) fn meeting(&self, shared: &Shared) -> Option<Meeting> {
+        if shared.providers.offline() {
+            return None;
+        }
+        let chosen = self.chosen(shared);
+        let certificate = self.certificate(shared);
+        choose(chosen.as_deref(), self.relay.as_ref(), certificate)
+    }
+
+    /// What `sei relay login` got.
+    fn certificate(&self, shared: &Shared) -> Option<String> {
+        match read_private(&shared.path.join(CERTIFICATE)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                crate::log!("sei: the sign-in for the official relay is not used: {e}");
+                None
+            }
+            read => read.ok(),
+        }
+    }
+
+    /// What the Space can be reached by, once that is settled.
+    pub(super) async fn reached(&self) -> Option<Reached> {
+        let mut reached = self.reached.subscribe();
+        let settled = reached.wait_for(Option::is_some);
+        let settled = tokio::time::timeout(HANDOVER + LEAVING, settled).await;
+        settled.ok()?.ok()?.clone()
+    }
+
+    /// Add to `paths` what this kind of connection needs.
+    pub(super) async fn lead(&self, shared: &Shared, paths: &mut Paths) {
+        paths.relay_url = self.meeting(shared).map(|at| at.theirs);
+        if let Some(now) = self.reached().await.filter(|now| now.trouble.is_none()) {
+            paths.addresses = now.peer.addresses().await;
+        }
+    }
+
+    /// Lets whoever has it use the relay in `paths` for a few minutes.
+    pub(super) async fn provisional(
+        &self,
+        shared: &Shared,
+        paths: &Paths,
+    ) -> io::Result<Option<String>> {
+        if paths.relay_url.is_none() {
+            return Ok(None);
+        }
+        let key = SigningKey::from_bytes(&self.host(&shared.path).await?.transport.private());
+        let now = std::time::UNIX_EPOCH.elapsed().map_err(io::Error::other)?;
+        let grant = sei_relay_grant::provisional_grant(&key, now.as_secs());
+        Ok(Some(grant))
+    }
+
+    /// Lets this device alone use a relay for this Space. It gets one whether there is a relay now
+    /// or not, so that it can use one that comes later.
+    pub(super) async fn device_grant(
+        &self,
+        shared: &Shared,
+        device: &PairedDevice,
+    ) -> io::Result<Option<String>> {
+        let key = SigningKey::from_bytes(&self.host(&shared.path).await?.transport.private());
+        let device = BASE64.decode(device.endpoint_id.as_bytes()).ok();
+        let device = device.and_then(|device| <[u8; 32]>::try_from(device).ok());
+        Ok(device.map(|device| sei_relay_grant::device_grant(&key, &device)))
+    }
+
+    /// How a device is connected now, if it is.
+    pub(super) fn way(&self, id: DeviceId) -> Option<sei_link::peer::Way> {
+        let here = self.here.lock().unwrap();
+        let mut one = here.iter().filter(|(device, _)| *device == id);
+        one.find_map(|(_, over)| over.way().filter(|_| !over.is_closed()))
+    }
+
+    /// Note that `device` is connected over `over`. Returns whether that is new.
+    fn arrived(&self, device: DeviceId, over: &Connection) -> bool {
+        let mut here = self.here.lock().unwrap();
+        here.retain(|(_, over)| !over.is_closed());
+        let new = !here.iter().any(|(_, known)| known.is(over));
+        if new {
+            here.push((device, over.clone()));
+        }
+        new
+    }
+
+    fn device(&self, over: &Connection) -> Option<DeviceId> {
+        let here = self.here.lock().unwrap();
+        (here.iter().find(|(_, known)| known.is(over))).map(|(device, _)| *device)
+    }
+}
+
+/// Say once which settings of the earlier version do nothing any more. The file is the user's.
+fn tell_outdated(shared: &Shared) {
+    let network = &shared.network;
+    let relay = network.relay.iter();
+    let relay = relay.flat_map(|relay| [Some(&relay.endpoint), relay.public_endpoint.as_ref()]);
+    let old: Vec<_> = [
+        ("host_names", !network.names.is_empty()),
+        ("web_origins", !network.origins.is_empty()),
+        ("[relay]", relay.flatten().any(|url| is_old(url))),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect();
+    let chosen = network.chosen(shared).is_some_and(|url| is_old(&url));
+    if !old.is_empty() || chosen {
+        let from = match old.is_empty() {
+            true => "`sei space set-relay`".to_owned(),
+            false => format!("config.toml: {}", old.join(", ")),
+        };
+        crate::log!(
+            "sei: settings of an earlier version are ignored ({from}). A relay's address starts \
+             with https:// now"
+        );
+    }
+}
+
+/// The Space under its key, as long as somebody may connect.
+struct Up {
+    reached: Reached,
+    meeting: Option<Meeting>,
+    closing: watch::Sender<bool>,
+    serving: tokio::task::JoinHandle<()>,
+}
+
+impl Up {
+    async fn at(
+        shared: &Arc<Shared>,
+        sockets: &[SocketAddr],
+        meeting: Option<&Meeting>,
+    ) -> Result<Self, LinkError> {
+        let key = shared.network.host(&shared.path).await?.transport.private();
+        let relay = meeting.map(|at| &at.ours);
+        let peer = Arc::new(Peer::bind(&key, Some(sockets), relay, true).await?);
+        let closing = watch::Sender::new(false);
+        let serving = tokio::spawn({
+            let (peer, door) = (peer.clone(), Arc::new(Door(shared.clone())));
+            let (changed, closing) = (shared.network.changed.subscribe(), closing.subscribe());
+            async move { host::serve(&peer, door, changed, closing, Limits::default()).await }
+        });
+        Ok(Self {
+            reached: Reached {
+                peer,
+                trouble: None,
+            },
+            meeting: meeting.cloned(),
+            closing,
+            serving,
+        })
+    }
+
+    /// Open what there is to open. `None` if that has to be tried again soon.
+    async fn begin(
+        shared: &Arc<Shared>,
+        meeting: Option<&Meeting>,
+        patient: bool,
+    ) -> Result<Option<Self>, LinkError> {
+        let listen = shared.network.listen;
+        let mut sockets = sockets(listen, shared.providers.offline());
+        let trouble = if sockets.is_empty() {
+            "this Space is offline, so it opens no port that `listen` in config.toml does not name"
+                .to_owned()
+        } else {
+            match Self::at(shared, &sockets, meeting).await {
+                Ok(up) => return Ok(Some(up)),
+                Err(_) if patient => return Ok(None),
+                Err(e) => format!("UDP cannot be opened at {}: {e}", sockets[0]),
+            }
+        };
+        if listen.is_none() && !sockets.is_empty() {
+            sockets.iter_mut().for_each(|at| at.set_port(0));
+            if let Ok(up) = Self::at(shared, &sockets, meeting).await {
+                crate::log!(
+                    "sei: port {PORT} is taken, so devices reach this Space at another one, which \
+                     changes when it starts again. `listen` in config.toml gives it one of its own"
+                );
+                return Ok(Some(up));
+            }
+        }
+        // The relay is left, if there is one.
+        let mut up = Self::at(shared, &[], meeting).await?;
+        crate::log!("sei: devices cannot connect directly: {trouble}");
+        up.reached.trouble = Some(trouble);
+        Ok(Some(up))
+    }
+
+    /// Whether the sockets that could not be opened can be now.
+    fn can_do_better(&self, shared: &Shared) -> bool {
+        let sockets = sockets(shared.network.listen, shared.providers.offline());
+        self.reached.trouble.is_some()
+            && (sockets.first()).is_some_and(|at| UdpSocket::bind(at).is_ok())
+    }
+
+    /// Let nobody in any more. Whoever is connected hears why, if there is a reason.
+    async fn end(mut self, network: &Network) {
+        self.closing.send_replace(true);
+        let ended = tokio::time::timeout(LEAVING, &mut self.serving).await;
+        self.reached.peer.close().await;
+        if ended.is_err() {
+            let _ = self.serving.await;
+        }
+        // Whatever is left of a connection keeps the port.
+        let mut here = network.here.lock().unwrap();
+        here.retain(|(_, over)| !over.is_closed());
+    }
+}
+
+/// Keep the Space reachable for as long as that is wanted.
+pub(super) async fn run(shared: &Arc<Shared>) {
+    let network = &shared.network;
+    let mut changed = network.changed.subscribe();
+    let mut closing = shared.closing.subscribe();
+    let mut up: Option<Up> = None;
+    // Since when there is something to open, and whether it was said why that does not work.
+    let (mut since, mut said) = (None, false);
+    tell_outdated(shared);
+    loop {
+        changed.mark_unchanged();
+        let open = match network::wanted(shared).await {
+            Ok(open) => open,
+            Err(e) => {
+                crate::log!("sei: paired devices were not read: {}", e.message);
+                false
+            }
+        };
+        shared.update(|life| life.remote = open);
+        let mut again = network.expire();
+        let meeting = open.then(|| network.meeting(shared)).flatten();
+        if let Some(now) = &mut up {
+            if open
+                && now.meeting.is_none()
+                && let Some(new) = &meeting
+                && now.reached.peer.add_relay(&new.ours).await.is_ok()
+            {
+                now.meeting.clone_from(&meeting);
+            }
+            if !open || now.meeting != meeting || now.can_do_better(shared) {
+                network.reached.send_replace(None);
+                up.take().expect("just seen").end(network).await;
+            }
+        }
+        let mut soon = |wait| {
+            let then = Instant::now() + wait;
+            again = Some(again.map_or(then, |again| again.min(then)));
+        };
+        if open && up.is_none() {
+            let since = *since.get_or_insert_with(Instant::now);
+            match Up::begin(shared, meeting.as_ref(), since.elapsed() < HANDOVER).await {
+                Ok(Some(begun)) => {
+                    network.reached.send_replace(Some(begun.reached.clone()));
+                    up = Some(begun);
+                }
+                Ok(None) => soon(Duration::from_millis(200)),
+                Err(e) => {
+                    if !std::mem::replace(&mut said, true) {
+                        crate::log!("sei: devices cannot connect: {e}");
+                    }
+                    soon(Duration::from_secs(1));
+                }
+            }
+        }
+        match &up {
+            Some(now) => {
+                (since, said) = (None, false);
+                if now.reached.trouble.is_some() {
+                    soon(Duration::from_secs(1));
+                }
+            }
+            None if !open => since = None,
+            None => {}
+        }
+        tokio::select! {
+            _ = changed.changed() => {}
+            () = async { tokio::time::sleep_until(again.expect("checked")).await },
+                if again.is_some() => {}
+            () = async { let _ = closing.wait_for(|closing| *closing).await; } => {
+                if let Some(up) = up {
+                    up.end(network).await;
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// What a device may do, and the relay it was told of. When either changes, it comes again.
+type Access = (Vec<Vec<DeviceGrant>>, Option<Meeting>);
+
+/// Where devices come in.
+struct Door(Arc<Shared>);
+
+impl Host for Door {
+    type Access = Access;
+
+    async fn access(&self, who: &Connection) -> Answer<Access> {
+        let shared = &self.0;
+        let device = match shared
+            .store
+            .device_by_key(&BASE64.encode(&who.peer()))
+            .await
+        {
+            Ok(Some(device)) => device,
+            Ok(None) => return Answer::Unknown,
+            Err(_) => return Answer::Later,
+        };
+        let access = match shared.store.access(device.id).await {
+            Ok(Some(access)) => access,
+            Ok(None) => return Answer::Refused(network::revoked()),
+            Err(_) => return Answer::Later,
+        };
+        if shared.providers.offline() && who.way() == Some(sei_link::peer::Way::Relay) {
+            return Answer::Refused(error(
+                ErrorCode::OfflineModeBlocked,
+                "this Space went offline, so it uses no relay",
+            ));
+        }
+        let worker = device.device_kind == DeviceKind::Worker;
+        let fits = match who.protocol() {
+            Protocol::Pair => true,
+            Protocol::Deck => !worker,
+            Protocol::Worker => worker,
+        };
+        if !fits {
+            return Answer::Refused(error(
+                ErrorCode::ScopeForbidden,
+                "a machine that runs Sessions does nothing else, and no other device does that",
+            ));
+        }
+        if who.protocol() != Protocol::Pair && shared.network.arrived(device.id, who) {
+            if shared.store.saw_device(device.id, None).await.is_err() {
+                return Answer::Later;
+            }
+            if worker {
+                let opener = Opener::on(who.clone());
+                tokio::spawn(hosts::serve(shared.clone(), opener, device.id));
+            }
+        }
+        Answer::Paired((access, shared.network.meeting(shared)))
+    }
+
+    async fn pair(&self, who: &Connection) {
+        let shared = &self.0;
+        let Some((_, mut stream)) = who.accept(Limits::default().patience).await else {
+            return;
+        };
+        let ask = async {
+            let length = stream.read_u32().await.ok()?;
+            // Before there is room made for it.
+            let mut ask = vec![0; (length <= MAX_ASK).then_some(length)? as usize];
+            stream.read_exact(&mut ask).await.ok()?;
+            serde_json::from_slice(&ask).ok()
+        };
+        let known = shared
+            .store
+            .device_by_key(&BASE64.encode(&who.peer()))
+            .await;
+        let paired = match (ask.await, known) {
+            (_, Err(e)) => Err(e),
+            // It did not get the answer the first time.
+            (Some(_), Ok(Some(device))) => Ok(device.id),
+            (Some(pair), Ok(None)) => network::enrol(shared, &who.peer(), pair, None).await,
+            (None, _) => Err(invalid("this is no request to pair a device")),
+        };
+        let answer = match paired {
+            Ok(id) => network::greeting(shared, id).await.map(|mut is| {
+                is["device_id"] = json!(id);
+                is
+            }),
+            Err(e) => Err(e),
+        };
+        let answer = answer.unwrap_or_else(|e| json!({ "error": e }));
+        let answer = serde_json::to_vec(&answer).unwrap_or_default();
+        let _ = frame::write_body(&mut stream, &answer).await;
+        let _ = stream.shutdown().await;
+    }
+
+    async fn stream(&self, from: &Connection, _: Class, stream: Stream) {
+        let shared = &self.0;
+        if from.protocol() == Protocol::Worker {
+            let mut closing = shared.closing.subscribe();
+            tokio::select! {
+                () = hosts::forward(&shared.path, Box::new(stream)) => {}
+                () = async { let _ = closing.wait_for(|closing| *closing).await; } => {}
+            }
+            return;
+        }
+        let (Some(id), Ok((ours, theirs))) = (shared.network.device(from), UnixStream::pair())
+        else {
+            return;
+        };
+        // From here on it is like a connection to the Space's own socket.
+        if shared.network.admitted.send((ours, id)).is_ok() {
+            let _ = from.carry(stream, theirs).await;
+        }
+    }
+}
+
+/// Have devices reach this Space through the relay at `url` from now on. Those that are connected
+/// hear of it at once. The others find it directly, or by the address that `space.address` gives.
+pub(super) async fn set_relay(shared: &View, url: &str) -> Result<Value, SeiError> {
+    let network = &shared.network;
+    let relay = choose(Some(url), None, network.certificate(shared));
+    let relay = relay.ok_or_else(|| invalid("a relay's address starts with https://"))?;
+    let now = network.meeting(shared);
+    // A second connection with the Space's key would take the place of the first one.
+    if now.is_none_or(|now| now.ours != relay.ours) {
+        let key = network
+            .host(&shared.path)
+            .await
+            .map_err(internal)?
+            .transport
+            .private();
+        let trial = Peer::bind(&key, Some(&[]), Some(&relay.ours), false).await;
+        let trial = trial.map_err(|e| invalid(e.to_string()))?;
+        let said = trial.relay_answer().await;
+        trial.close().await;
+        let why = match said {
+            RelayState::Connected => None,
+            RelayState::Refused(why) => Some(format!("does not let this Space in: {why}")),
+            _ => Some("does not answer".to_owned()),
+        };
+        if let Some(why) = why {
+            // Devices are told of it, so a wrong one would lead all of them away.
+            let why = format!("nothing was changed, because that relay {why}");
+            return Err(error(ErrorCode::HostUnreachable, &why));
+        }
+    }
+    let switched = json!({ "url": relay.theirs, "previous": [], "at": null });
+    write_private(&shared.path.join(network::RELAY_ON), &switched, true).map_err(internal)?;
+    network.changed.send_replace(());
+    Ok(json!({ "relay": relay.theirs, "previous": [] }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_certificate_goes_to_the_official_relay_only_and_only_it_leads_there() {
+        let relay = |endpoint: &str, public: Option<&str>| crate::provider::Relay {
+            endpoint: endpoint.into(),
+            public_endpoint: public.map(str::to_owned),
+        };
+        let own = relay("https://in.example/", Some("https://out.example"));
+        let old = relay("wss://old.example", None);
+        let certificate = || Some("signed".to_owned());
+        let at = |chosen, config, certificate| {
+            choose(chosen, config, certificate)
+                .map(|at| (at.ours.url, at.ours.grant.is_some(), at.theirs))
+        };
+        let is = |ours: &str, shows, theirs: &str| Some((ours.into(), shows, theirs.into()));
+        assert_eq!(at(None, None, None), None);
+        assert_eq!(at(Some("wss://old.example"), Some(&old), None), None);
+        let official = is(OFFICIAL, true, OFFICIAL);
+        assert_eq!(at(None, None, certificate()), official);
+        assert_eq!(at(None, Some(&old), certificate()), official);
+        let own_one = is("https://in.example", false, "https://out.example");
+        assert_eq!(at(None, Some(&own), certificate()), own_one);
+        let chosen = is("https://it.example", false, "https://it.example");
+        assert_eq!(
+            at(Some("https://it.example"), Some(&own), certificate()),
+            chosen
+        );
+    }
+
+    #[test]
+    fn a_space_that_is_offline_opens_only_what_was_named() {
+        let named = "192.168.1.2:7000".parse().unwrap();
+        assert_eq!(sockets(None, true), []);
+        assert_eq!(sockets(None, false).len(), 2);
+        for offline in [true, false] {
+            assert_eq!(sockets(Some(named), offline), [named]);
+        }
+    }
+}

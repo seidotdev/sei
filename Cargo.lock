@@ -5070,6 +5070,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "iroh-relay",
  "jiff 1.1.1",
  "nix 0.31.4",
  "qrcode",
@@ -5086,6 +5087,7 @@ dependencies = [
  "sei-plugin",
  "sei-push",
  "sei-relay",
+ "sei-relay-grant",
  "sei-store",
  "sei-types",
  "sei-worker",
@@ -5173,6 +5175,7 @@ dependencies = [
  "sei-link",
  "sei-plugin",
  "sei-proxy",
+ "sei-relay-grant",
  "sei-store",
  "sei-types",
  "sei-worker",
@@ -5307,6 +5310,16 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tokio-tungstenite",
+]
+
+[[package]]
+name = "sei-relay-grant"
+version = "0.1.0"
+source = "git+https://github.com/seidotdev/sei-relay?rev=cabd4fc#cabd4fc399658ab8890c3807331ed15bceffd032"
+dependencies = [
+ "data-encoding",
+ "ed25519-dalek",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

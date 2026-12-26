@@ -656,6 +656,15 @@ impl Connection {
         self.inner.accept_bi().await.ok()
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.inner.close_reason().is_some()
+    }
+
+    /// Whether both are handles to one connection.
+    pub fn is(&self, other: &Self) -> bool {
+        self.inner.stable_id() == other.inner.stable_id()
+    }
+
     /// Wait until it ended, and say why.
     pub async fn closed(&self) -> LinkError {
         lost(&self.inner.closed().await)

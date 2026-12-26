@@ -28,6 +28,8 @@ sei-crypto = { path = "../sei-crypto" }
 sei-link = { path = "../sei-link" }
 sei-plugin = { path = "../sei-plugin" }
 sei-proxy = { path = "../sei-proxy" }
+# No crate that is published can use it: it comes from a git repository.
+sei-relay-grant = { git = "https://github.com/seidotdev/sei-relay", rev = "cabd4fc" }
 sei-store = { path = "../sei-store" }
 sei-types = { path = "../sei-types" }
 sei-worker = { path = "../sei-worker" }

@@ -157,7 +157,11 @@ impl DeviceStore for StorePool {
         revoked
     }
 
-    async fn saw_device(&self, id: DeviceId, transport: DeviceTransport) -> StoreResult<()> {
+    async fn saw_device(
+        &self,
+        id: DeviceId,
+        transport: Option<DeviceTransport>,
+    ) -> StoreResult<()> {
         self.queued(move |tx| {
             tx.execute(
                 "UPDATE paired_devices SET last_transport=?,

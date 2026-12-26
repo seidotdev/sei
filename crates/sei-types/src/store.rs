@@ -1532,10 +1532,12 @@ pub trait DeviceStore {
         id: crate::id::DeviceId,
         reason: crate::schema::RevocationReason,
     ) -> StoreResult<()>;
+    /// It connected just now. `transport` is only known for the earlier kind of connection: the
+    /// way of another one changes, so that is asked of the connection itself.
     async fn saw_device(
         &self,
         id: crate::id::DeviceId,
-        transport: crate::schema::DeviceTransport,
+        transport: Option<crate::schema::DeviceTransport>,
     ) -> StoreResult<()>;
     /// Which of `agents` the device may read now.
     async fn readable(

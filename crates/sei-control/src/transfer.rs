@@ -1,7 +1,7 @@
 //! Taking a Space to another machine, copying its history, and bringing it back after its keys can
 //! no longer be trusted. All of it works on a Space that nothing serves at the moment, so only
 //! somebody on its machine can do it, never a paired device.
-use crate::daemon::error;
+use crate::{daemon::error, provider::Config};
 use data_encoding::{BASE64, HEXLOWER};
 use sei_crypto::Signer;
 use sei_link::{
@@ -177,6 +177,7 @@ pub fn receive(home: &Path) -> Result<String, SeiError> {
             let request = Request {
                 transfer: ulid::Ulid::generate().to_string(),
                 keys: Host::open(&home).map_err(failed)?.keys(),
+                addresses: crate::daemon::will_answer(Config::read(&home).map_err(failed)?.listen),
             };
             keep(&home, REQUEST, &request)?;
             request
@@ -202,6 +203,7 @@ pub fn cancel(home: &Path) -> Result<String, SeiError> {
         keep(home, CANCELLED, &receipt)?;
         // Without its key, no package for this request opens a Space here any more.
         forget(home, identity::FILE)?;
+        forget(home, identity::BEFORE)?;
         clear(home)?;
         forget(home, REQUEST)?;
     }
@@ -637,7 +639,7 @@ fn unpack(package: &mut impl Read, files: &[File], stage: &Path) -> Result<(), S
 /// know everything the backup knows, or it is not that Space's latest state either.
 fn take_records(records: &Path, manifest: &Manifest, stage: &Path) -> Result<(), SeiError> {
     if !records.join(identity::FILE).is_file()
-        || Host::open(records).map_err(failed)?.keys().signing != manifest.signing
+        || identity::signing(records).map_err(failed)? != manifest.signing
     {
         return Err(refuse("the backup was not made from that directory"));
     }
@@ -780,7 +782,9 @@ pub async fn recover(home: &Path, code: &str) -> Result<(), SeiError> {
     let key = format!("recovered {}", jiff::Timestamp::now());
     (pool.stop(&StoreCaller::Host, &key, StopScope::Space)).await?;
     forget(home, MOVES)?;
-    // They are made anew with the next invitation.
+    // They are made anew with the next invitation. The certificate for the official relay names one.
+    forget(home, crate::daemon::CERTIFICATE)?;
+    forget(home, identity::BEFORE)?;
     forget(home, identity::FILE)?;
     forget(home, RECOVERY)
 }
@@ -788,7 +792,11 @@ pub async fn recover(home: &Path, code: &str) -> Result<(), SeiError> {
 /// Whose request a text is, to compare by eye.
 pub fn fingerprint(request: &str) -> Result<String, SeiError> {
     let request: Request = decode(REQUEST_PREFIX, request).map_err(invalid)?;
-    let Keys { noise, signing } = request.keys;
-    let hash = Sha256::digest(format!("{noise} {signing}"));
+    let Keys {
+        noise,
+        endpoint,
+        signing,
+    } = request.keys;
+    let hash = Sha256::digest(format!("{noise} {endpoint} {signing}"));
     Ok(HEXLOWER.encode(&hash[..8]))
 }

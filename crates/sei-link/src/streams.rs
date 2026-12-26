@@ -1,17 +1,23 @@
-//! Many byte streams over one connection that carries frames, between a Space and a Worker on
-//! another machine. Either side opens them.
-use crate::{blob, frame};
+//! Many byte streams over one connection between a Space and a Worker on another machine. Either
+//! side opens them.
+use crate::{
+    blob, frame,
+    peer::{self, Class, classed},
+};
 use std::{future::poll_fn, io, task::Poll, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
     net::UnixStream,
     sync::{mpsc, oneshot},
 };
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use yamux::{Config, Connection, Mode};
 
-pub type Stream = Compat<yamux::Stream>;
-type Open = oneshot::Sender<Stream>;
+pub trait Bytes: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Bytes for T {}
+/// One of either kind of connection.
+pub type Stream = Box<dyn Bytes>;
+type Open = oneshot::Sender<Compat<yamux::Stream>>;
 
 /// Well inside a frame, and small enough that nothing waits long behind it.
 const PIECE: usize = 64 * 1024;
@@ -28,29 +34,68 @@ pub const SOON: Duration = Duration::from_secs(10);
 
 /// Opens streams for as long as the connection lasts.
 #[derive(Clone)]
-pub struct Opener(mpsc::Sender<Open>);
+pub struct Opener(Way);
+
+#[derive(Clone)]
+enum Way {
+    Frames(mpsc::Sender<Open>),
+    Peer(peer::Connection),
+}
+
+/// The streams of `connection`: what opens them there, and those that the other side opens.
+pub fn of(connection: peer::Connection) -> (Opener, mpsc::Receiver<Stream>) {
+    let (inbound, streams) = mpsc::channel(32);
+    let from = connection.clone();
+    tokio::spawn(async move {
+        while let Some(stream) = from.next().await {
+            let inbound = inbound.clone();
+            tokio::spawn(async move {
+                if let Some((_, stream)) = classed(stream).await {
+                    let _ = inbound.send(Box::new(stream) as Stream).await;
+                }
+            });
+        }
+    });
+    (Opener::on(connection), streams)
+}
 
 fn gone() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "the connection ended")
 }
 
 impl Opener {
+    /// For a side that gets the other's streams elsewhere.
+    pub fn on(connection: peer::Connection) -> Self {
+        Self(Way::Peer(connection))
+    }
+
     /// A new stream, which starts with `head`.
-    pub async fn open(&self, head: &serde_json::Value) -> io::Result<Stream> {
-        let (reply, stream) = oneshot::channel();
-        self.0.send(reply).await.map_err(|_| gone())?;
-        let mut stream = stream.await.map_err(|_| gone())?;
+    pub async fn open(&self, head: &serde_json::Value, class: Class) -> io::Result<Stream> {
+        let mut stream: Stream = match &self.0 {
+            Way::Frames(opens) => {
+                let (reply, stream) = oneshot::channel();
+                opens.send(reply).await.map_err(|_| gone())?;
+                Box::new(stream.await.map_err(|_| gone())?)
+            }
+            Way::Peer(connection) => Box::new(connection.open(class).await.map_err(|_| gone())?),
+        };
         say(&mut stream, head).await?;
         Ok(stream)
     }
 
     pub fn is_open(&self) -> bool {
-        !self.0.is_closed()
+        match &self.0 {
+            Way::Frames(opens) => !opens.is_closed(),
+            Way::Peer(connection) => !connection.is_closed(),
+        }
     }
 
     /// Resolves once the connection has ended.
     pub async fn closed(&self) {
-        self.0.closed().await;
+        match &self.0 {
+            Way::Frames(opens) => opens.closed().await,
+            Way::Peer(connection) => drop(connection.closed().await),
+        }
     }
 }
 
@@ -94,7 +139,7 @@ pub fn over(framed: UnixStream, first: bool) -> (Opener, mpsc::Receiver<Stream>)
             _ = drive(near, first, opens, inbound) => {}
         }
     });
-    (Opener(opener), streams)
+    (Opener(Way::Frames(opener)), streams)
 }
 
 async fn carry(framed: UnixStream, far: DuplexStream) -> io::Result<()> {
@@ -175,7 +220,7 @@ async fn drive(
         });
         let Some(stream) = next.await else { return };
         // One that nobody takes ends here, and the connection goes on.
-        let _ = inbound.try_send(stream.compat());
+        let _ = inbound.try_send(Box::new(stream.compat()));
     }
 }
 
@@ -185,7 +230,7 @@ async fn both_sides_open_streams_and_a_slow_one_holds_nobody_up() {
     let (a, b) = UnixStream::pair().unwrap();
     let ((here, mut to_here), (there, mut to_there)) = (over(a, true), over(b, false));
     let head = serde_json::json!({ "op": "pull" });
-    let mut slow = here.open(&head).await.unwrap();
+    let mut slow = here.open(&head, Class::Bulk).await.unwrap();
     let mut slow_there = to_there.recv().await.unwrap();
     let said: serde_json::Value = hear(&mut slow_there).await.unwrap();
     assert_eq!(said, head);
@@ -199,7 +244,7 @@ async fn both_sides_open_streams_and_a_slow_one_holds_nobody_up() {
         slow_there.shutdown().await.unwrap();
     });
     let mut back = there
-        .open(&serde_json::json!({ "op": "proxy" }))
+        .open(&serde_json::json!({ "op": "proxy" }), Class::Terminal)
         .await
         .unwrap();
     let mut back_here = to_here.recv().await.unwrap();

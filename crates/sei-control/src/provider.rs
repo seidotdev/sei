@@ -40,12 +40,13 @@ pub struct Config {
     /// Send nothing more on a day whose turns cost this much, by what the harnesses estimate.
     /// Turns that a plan pays for do not count, and are not held back.
     pub api_usd_per_day: Option<sei_types::policy::SpendingLimit>,
-    /// Where paired devices can connect. Only this machine itself can unless another of its
-    /// private addresses is named here, or `0.0.0.0` for all of them.
+    /// Where paired devices can connect: at port 7345 of every address of this machine unless one
+    /// of them is named here. Nobody else gets in, and nothing is open as long as no device is
+    /// paired or invited.
     pub listen: Option<std::net::SocketAddr>,
-    /// Names, besides plain addresses, by which devices may reach this machine.
+    /// From an earlier version. It does nothing now, and stops nothing.
     pub host_names: Vec<String>,
-    /// Web pages that may connect, such as `https://deck.example`. None may unless named here.
+    /// The same.
     pub web_origins: Vec<String>,
     /// Where services tell what happened, apart from everything else. It speaks plain HTTP, so
     /// something in front of it has to have the public address and its certificate.
@@ -155,11 +156,12 @@ pub struct Sandboxes {
     pub read: Vec<PathBuf>,
 }
 
-/// The relay that `sei device pair --relay` uses instead of the public one.
+/// The relay that the Space waits at instead of the official one. An address of an earlier version,
+/// which starts with `wss://`, counts as none.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Relay {
-    /// Where this daemon connects to, such as `wss://relay.internal.example.com:8443`.
+    /// Where this daemon connects to, such as `https://relay.internal.example.com:8443`.
     pub endpoint: String,
     /// Where devices connect to, if that is another address.
     pub public_endpoint: Option<String>,
@@ -190,14 +192,6 @@ impl Config {
             && jiff::tz::TimeZone::get(zone).is_err()
         {
             return Err(invalid(&format!("time_zone: {zone} is not an IANA zone")));
-        }
-        if let Some(origin) = config.web_origins.iter().find(|origin| {
-            let host = (origin.strip_prefix("https://")).or_else(|| origin.strip_prefix("http://"));
-            !host.is_some_and(|host| !host.is_empty() && !host.contains(['/', '*', ' ']))
-        }) {
-            return Err(invalid(&format!(
-                "web_origins: {origin:?} is not a page's origin, such as https://deck.example"
-            )));
         }
         let public = |at: Option<std::net::SocketAddr>| {
             at.is_some_and(|at| !at.ip().is_unspecified() && !sei_link::remote::private(at.ip()))
@@ -236,8 +230,13 @@ impl Config {
         for url in (config.relay.iter())
             .flat_map(|r| std::iter::once(&r.endpoint).chain(&r.public_endpoint))
         {
-            if !url.starts_with("ws://") && !url.starts_with("wss://") {
-                return Err(invalid("relay: an endpoint starts with wss:// or ws://"));
+            let whole = url::Url::parse(url).is_ok_and(|url| {
+                matches!(url.scheme(), "https" | "http" | "wss" | "ws") && url.has_host()
+            });
+            if !whole {
+                return Err(invalid(
+                    "relay: an endpoint is a whole address, such as https://relay.example.com",
+                ));
             }
         }
         if let Some(Push { gateway }) = &config.push {
@@ -548,23 +547,19 @@ mod tests {
         }
     }
 
+    /// A Space that ran before an upgrade also runs after it.
     #[test]
-    fn only_an_origin_can_be_a_web_origin() {
+    fn relay_settings_of_an_earlier_version_stop_nothing_and_a_wrong_one_does() {
         let dir = tempfile::tempdir().unwrap();
-        for (origin, fits) in [
-            ("https://deck.example", true),
-            ("http://127.0.0.1:8080", true),
-            // None of these would ever match, or it would match too much.
-            ("https://deck.example/", false),
-            ("deck.example", false),
-            ("https://*.example", false),
-            ("https://", false),
-            ("null", false),
-            ("*", false),
+        for (text, fits) in [
+            ("host_names = [\"mac\"]\nweb_origins = [\"*\"]\n", true),
+            ("[relay]\nendpoint = \"wss://relay.example\"\n", true),
+            ("[relay]\nendpoint = \"https://relay.example\"\n", true),
+            ("[relay]\nendpoint = \"relay.example\"\n", false),
+            ("[relay]\nendpoint = \"https://\"\n", false),
         ] {
-            let text = format!("web_origins = [\"{origin}\"]\n");
             fs::write(dir.path().join("config.toml"), text).unwrap();
-            assert_eq!(Config::read(dir.path()).is_ok(), fits, "{origin}");
+            assert_eq!(Config::read(dir.path()).is_ok(), fits, "{text}");
         }
     }
 }

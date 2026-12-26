@@ -4839,6 +4839,9 @@ mod push;
 #[path = "exec/purge.rs"]
 mod purging;
 
+#[path = "exec/quic.rs"]
+mod quic;
+
 #[path = "exec/race.rs"]
 mod race;
 

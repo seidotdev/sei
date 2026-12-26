@@ -577,6 +577,14 @@ pub struct PairedDevice {
     pub delegated_by: Option<DeviceId>,
 }
 
+impl PairedDevice {
+    /// Whether it was paired before keys changed. It has all that it had, and cannot connect until
+    /// it is paired in place of itself.
+    pub fn needs_pairing(&self) -> bool {
+        self.revoked_at.is_none() && self.endpoint_id.starts_with("x25519:")
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
     pub id: ProjectId,

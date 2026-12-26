@@ -16,6 +16,16 @@ pub struct Known {
     /// What the Space must prove to be. Only a statement signed by its host changes it.
     pub key: String,
     device_key: String,
+    /// The same as `key` for the present kind of connection. Empty if this device was paired
+    /// before there was one.
+    #[serde(default)]
+    pub endpoint: String,
+    /// Has the Space's relay let this device in, for good. Only the Space's host makes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant: Option<String>,
+    /// The same for whoever has it, and for minutes only: from an invitation or an address link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provisional: Option<String>,
     #[serde(flatten)]
     pub paths: Paths,
     /// What the Space said of itself over a connection with its key.
@@ -41,6 +51,9 @@ impl Known {
             name: name.to_owned(),
             key: offer.key.clone(),
             device_key: BASE64.encode(&*Identity::generate().map_err(broken)?.private()),
+            endpoint: offer.endpoint.clone(),
+            grant: None,
+            provisional: offer.grant.clone(),
             paths: offer.paths.clone(),
             is: None,
         };
@@ -56,6 +69,22 @@ impl Known {
         ))
     }
 
+    /// This device's own private key for the Space, and the key that whoever answers must hold.
+    pub fn endpoint_keys(&self) -> io::Result<([u8; 32], sei_crypto::PublicKey)> {
+        if self.endpoint.is_empty() {
+            return Err(broken(
+                "this device was paired by an earlier version, so it has to be paired once more. \
+                 On the Space's machine, `sei device list` shows its ID",
+            ));
+        }
+        Ok((key(&self.device_key)?, key(&self.endpoint)?))
+    }
+
+    /// What to show the Space's relay.
+    pub fn relay_grant(&self) -> Option<&str> {
+        self.grant.as_deref().or(self.provisional.as_deref())
+    }
+
     /// This Space at the host its present one handed it to.
     fn moved(&self, handoff: &Signed) -> io::Result<Self> {
         let is = (self.is.as_ref()).ok_or_else(|| broken("that Space was never reached"))?;
@@ -63,6 +92,8 @@ impl Known {
         let to = (handoff.to)
             .filter(|_| handoff.kind == Kind::Move && handoff.space_id == is.space_id)
             .filter(|_| handoff.generation >= is.generation)
+            // One from before there were such keys leads to a host that is not known here.
+            .filter(|to| key(&to.keys.endpoint).is_ok())
             .ok_or_else(|| broken("that does not say where the Space went"))?;
         let relay = self.paths.relay.as_ref().map(|relay| Relay {
             url: relay.url.clone(),
@@ -72,10 +103,15 @@ impl Known {
         });
         Ok(Self {
             key: to.keys.noise,
-            // Until the new host says more, only the relay may know it.
+            endpoint: to.keys.endpoint,
+            // Those of the old host open nothing for the new one, which has to say the rest. Until
+            // then no relay leads there.
+            grant: None,
+            provisional: None,
             paths: Paths {
-                direct: Vec::new(),
                 relay,
+                addresses: to.addresses,
+                ..Paths::default()
             },
             is: Some(Itself {
                 space_id: is.space_id.clone(),
@@ -111,6 +147,7 @@ impl Known {
         }
         (is.generation, is.addressed_at) = (address.generation, address.at);
         found.paths = address.paths;
+        found.provisional.clone_from(&notice.grant);
         Ok(found)
     }
 
@@ -120,6 +157,10 @@ impl Known {
         let mut now = self.clone();
         if let Ok(paths) = serde_json::from_value(is["paths"].clone()) {
             now.paths = paths;
+        }
+        if let Some(grant) = is["grant"].as_str() {
+            now.grant = Some(grant.to_owned());
+            now.provisional = None;
         }
         if let Ok(itself) = serde_json::from_value::<Itself>(is.clone()) {
             let addressed_at = self.is.as_ref().map_or(0, |is| is.addressed_at);
@@ -147,6 +188,7 @@ mod tests {
         let host = || (Identity::generate().unwrap(), Signer::generate().unwrap());
         let keys = |(noise, signing): &(Identity, Signer)| Keys {
             noise: BASE64.encode(&noise.public()),
+            endpoint: BASE64.encode(&noise.public()),
             signing: BASE64.encode(&signing.public()),
         };
         let (now, next, other) = (host(), host(), host());
@@ -154,9 +196,13 @@ mod tests {
             name: "work".into(),
             key: keys(&now).noise,
             device_key: String::new(),
+            endpoint: keys(&now).endpoint,
+            grant: Some("of the old host".into()),
+            provisional: None,
             paths: Paths {
-                direct: vec!["127.0.0.1:1".into()],
-                relay: None,
+                addresses: vec!["127.0.0.1:1".parse().unwrap()],
+                relay_url: Some("https://relay.example".into()),
+                ..Paths::default()
             },
             is: Some(Itself {
                 space_id: "spc_one".into(),
@@ -165,6 +211,7 @@ mod tests {
                 addressed_at: 0,
             }),
         };
+        let there = vec!["192.168.1.2:7345".parse().unwrap()];
         let handoff = |kind, space_id: &str, generation| Handoff {
             kind,
             space_id: space_id.into(),
@@ -172,14 +219,19 @@ mod tests {
             to: Some(Request {
                 transfer: "one".into(),
                 keys: keys(&next),
+                addresses: there.clone(),
             }),
             snapshot: String::new(),
         };
         let moved = known
             .moved(&handoff(Kind::Move, "spc_one", 4).sign(&now.1).unwrap())
             .unwrap();
-        assert_eq!(moved.key, keys(&next).noise);
-        assert!(moved.paths.direct.is_empty());
+        assert_eq!(moved.endpoint, keys(&next).endpoint);
+        assert_eq!(
+            (&moved.paths.addresses, &moved.paths.relay_url),
+            (&there, &None)
+        );
+        assert!(moved.relay_grant().is_none());
         for (wrong, signer) in [
             // Whoever got a copy is not the Space.
             (handoff(Kind::Clone, "spc_one", 4), &now),

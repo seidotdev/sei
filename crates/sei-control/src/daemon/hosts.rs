@@ -16,15 +16,22 @@ const TIDY: Duration = Duration::from_secs(600);
 /// How often it is asked for the room it has.
 const ROOM: Duration = Duration::from_secs(60);
 
-/// Work with the machine that connected as `device` until it leaves.
-pub(super) async fn serve(shared: Arc<Shared>, framed: UnixStream, device: DeviceId) {
+/// The same as [`serve`], for a machine that came the earlier way.
+pub(super) async fn serve_framed(shared: Arc<Shared>, framed: UnixStream, device: DeviceId) {
     let (opener, mut asked) = streams::over(framed, true);
     let space = shared.path.clone();
     let requests = tokio::spawn(async move {
         while let Some(stream) = asked.recv().await {
-            tokio::spawn(forward(space.clone(), stream));
+            let space = space.clone();
+            tokio::spawn(async move { forward(&space, stream).await });
         }
     });
+    serve(shared, opener, device).await;
+    requests.abort();
+}
+
+/// Work with the machine that connected as `device` until it leaves.
+pub(super) async fn serve(shared: Arc<Shared>, opener: streams::Opener, device: DeviceId) {
     match meet(&shared, &opener, device).await {
         Err(e) => crate::log!("sei: a Worker that connected cannot be used: {e}"),
         Ok((host, name)) => {
@@ -58,12 +65,11 @@ pub(super) async fn serve(shared: Arc<Shared>, framed: UnixStream, device: Devic
             }
         }
     }
-    requests.abort();
 }
 
 /// The one thing a machine may ask for: to have a Worker's request passed on, which carries a
 /// permission of its own.
-async fn forward(space: std::path::PathBuf, mut stream: Stream) {
+pub(super) async fn forward(space: &Path, mut stream: Stream) {
     let head = tokio::time::timeout(streams::SOON, streams::hear::<Value>(&mut stream)).await;
     if !matches!(head, Ok(Ok(head)) if head["op"] == "proxy") {
         return;

@@ -533,7 +533,7 @@ fn a_machine_with_another_version_gets_no_work() {
     let state = old.state();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let asked = runtime.block_on(async {
-        use sei_link::{spaces, streams};
+        use sei_link::{peer::Class, spaces, streams};
         let framed = spaces::join(&state, "work").await.unwrap();
         let (opener, mut asked) = streams::over(framed, false);
         let mut stream = asked.recv().await.unwrap();
@@ -547,7 +547,8 @@ fn a_machine_with_another_version_gets_no_work() {
             .unwrap();
         drop(stream);
         // Nor may it ask for anything but the way to a service.
-        let mut other = opener.open(&json!({ "op": "agent.list" })).await.unwrap();
+        let list = json!({ "op": "agent.list" });
+        let mut other = opener.open(&list, Class::Control).await.unwrap();
         let said = streams::hear::<Value>(&mut other).await;
         assert!(said.is_err(), "{said:?}");
         let list = tokio::task::spawn_blocking({
