@@ -5070,6 +5070,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "iroh-base",
  "iroh-relay",
  "jiff 1.1.1",
  "nix 0.31.4",
@@ -5121,13 +5122,18 @@ name = "sei-client-core"
 version = "0.1.0"
 dependencies = [
  "data-encoding",
+ "iroh",
+ "js-sys",
+ "n0-future",
  "sei-crypto",
  "sei-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+ "tokio",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]

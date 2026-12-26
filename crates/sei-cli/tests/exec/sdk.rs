@@ -69,7 +69,7 @@ async fn wire(to: String) -> (String, Arc<AtomicU8>) {
 }
 
 /// The IDs in the Session's history, in order.
-fn history(dir: &Path, session: &str) -> Vec<String> {
+pub fn history(dir: &Path, session: &str) -> Vec<String> {
     let rows = positions(dir, session).into_iter();
     rows.map(|(_, _, rest)| rest.split_whitespace().nth(1).unwrap().to_owned())
         .collect()
@@ -328,20 +328,6 @@ fn seen_by(mut command: Command) {
     let all: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(waiting(dir.path(), &session).len(), 1);
     assert_eq!(all, history(dir.path(), &session));
-}
-
-/// `SEI_WEB_SDK` is a folder where the npm package is installed; see `scripts/check-web.sh`.
-#[test]
-fn a_web_page_does_the_same_with_the_package_made_for_it() {
-    let Some(app) = std::env::var_os("SEI_WEB_SDK").map(PathBuf::from) else {
-        eprintln!("skipped: SEI_WEB_SDK is not set");
-        return;
-    };
-    let script = app.join("sdk.mjs");
-    fs::write(&script, include_str!("sdk.mjs")).unwrap();
-    let mut node = Command::new("node");
-    node.arg(&script);
-    seen_by(node);
 }
 
 /// A notice for a phone, which the applications below have to open.

@@ -43,6 +43,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http2", "server"] }
 hyper-util = { version = "0.1", features = ["http2", "server", "tokio"] }
+iroh-base = { version = "~1.7.0", default-features = false, features = ["key"] }
 iroh-relay = { version = "~1.7.0", default-features = false, features = ["server"] }
 sei-client = { path = "../sei-client" }
 sei-push = { path = "../sei-push" }

@@ -121,17 +121,12 @@ await step("pair", async () => {
 // ---- Reach the Space from anywhere ----
 
 await step("relay", async () => {
-  // An application leaves the way to the SDK. Only to test the relay, this blocks every other address.
-  const { relay } = (await desk.query("space.address")).paths;
-  const WebSocket = globalThis.WebSocket;
-  globalThis.WebSocket = function (url) {
-    if (!String(url).startsWith(relay.url)) throw new Error("blocked by this test");
-    return new WebSocket(url);
-  };
+  // A web page always comes through the relay that the Space names, which can read none of it.
+  assert((await desk.query("space.address")).paths.relay_url);
   for (const device of [desk, phone]) {
     device.connect();
     await device.capabilities();
-    assert.equal((await listed(device)).last_transport, "e2ee_relay");
+    assert.equal((await listed(device)).way, "relay");
   }
   return "both found the Space again through the relay";
 });
@@ -684,7 +679,7 @@ await step("devices", async () => {
   assert((await listed(phone)).revoked_at);
   assert.equal((await listed(desk)).revoked_at, null);
   assert((await desk.query("project.list")).length > 0);
-  say(`  desk came over ${(await listed(desk)).last_transport}`);
+  say(`  desk came over ${(await listed(desk)).way}`);
   return `phone lost its terminals (its watching ended: ${live.ended}), then everything; desk goes on`;
 });
 

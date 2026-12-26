@@ -5,7 +5,7 @@ Use a Space from your own application: pair with it, make requests, and follow a
 | Your application | Use | What it is |
 |---|---|---|
 | Rust | [`sei-client`](https://crates.io/crates/sei-client) | A crate |
-| Web page | [`@sei_dev/sdk`](https://www.npmjs.com/package/@sei_dev/sdk) | An npm package with WebAssembly, about 170 KB to download |
+| Web page | [`@sei_dev/sdk`](https://www.npmjs.com/package/@sei_dev/sdk) | An npm package with WebAssembly, about 0.96 MB to download |
 | Swift | `sei_client.swift` | Generated source and a library to link |
 | Kotlin | `uniffi.sei_client` | Generated source and a library to load |
 | Any client for AG-UI 1.0 | [`POST /ag-ui`](#clients-for-ag-ui) | A standard protocol that needs no Sei library |
@@ -30,7 +30,7 @@ Give a request that changes something a key, from `newKey()` or `new_key()`. Whe
 
 An error from the Space has one of the protocol's codes, such as `SCOPE_FORBIDDEN` or `CARD_CLOSED`. Treat a code that you do not know as a refusal. After `DEVICE_REVOKED`, pair again.
 
-When a device loses a right or is revoked, all its connections end at once, so a request that was on its way fails with `HOST_UNREACHABLE`. Ask once more: the next answer says what the device may still do.
+When a device loses a right or is revoked, all its connections end at once, so a request that was on its way can fail with `HOST_UNREACHABLE`. Ask once more: the next answer says what the device may still do.
 
 ### Panels of plugins
 
@@ -53,7 +53,7 @@ npm install @sei_dev/sdk
 ```ts
 import { SeiClient, newKey, pair } from "@sei_dev/sdk";
 
-// Once, with the link that `sei device pair --relay` prints. Keep the text it gives.
+// Once, with the link that `sei device pair` prints. Keep the text it gives.
 const space = await pair(invitation, { label: "My page" });
 localStorage.space = space;
 
@@ -73,11 +73,29 @@ for await (const seen of sei.follow(target)) {
 ```
 
 - **The text that `pair` gives holds a private key.** Whoever can read it can use the Space as this page. Keep it only on a site where you control every script.
-- **Name the page's address.** A Space refuses web pages that connect to it directly, except those in `web_origins` in its [`config.toml`](../cli/commands.md#spaces--pairing). A page that comes through the relay needs no entry.
-- **Use the relay for an `https` page.** Browsers do not let such a page connect to a plain address on your network.
+- **The Space needs a [relay](../relay.md).** A browser cannot connect to a computer directly. The page contacts only the relay that the link or the Space names. The relay can read nothing of what it passes on.
+- **All tabs share one connection,** in a shared worker. The browser needs `SharedWorker`, which Chrome on Android has since version 148, and your page needs `https://` or `localhost`.
+- **A content security policy** needs `worker-src 'self'`, `script-src 'self' 'wasm-unsafe-eval'`, and `connect-src` with the relay, such as `https://relay.example wss://relay.example`.
+- **Keep the relay's address out of your logs.** A browser cannot send headers there, so the address contains what lets this device use the relay. It is no key, and opens nothing in the Space.
 - **If your bundler moves the file `core_bg.wasm`,** call `load(url)` with its new address first.
 - **In Node 22 or newer,** give it the file: `await load(await readFile(new URL(import.meta.resolve("@sei_dev/sdk/core.wasm"))))`.
-- **The library finds the way itself,** first directly and then through the relay. You cannot choose it. `device.list` shows in `last_transport` which one was used.
+- **If the Space went elsewhere while your page was away,** ask for a link from `sei space link` and keep what `await moved(localStorage.space, link)` gives. The device stays the same.
+
+### Why a page does not reach its Space
+
+`HOST_UNREACHABLE` comes with a reason in `details.reason`. `passes` says if trying again can help without anybody doing something first.
+
+| `reason` | What happened | `passes` |
+|---|---|---|
+| `space_offline` | The relay answers, and the Space's computer does not: it is off, or has no connection | yes |
+| `relay_unreachable` | The relay does not answer | yes |
+| `lost` | The connection ended | yes |
+| `relay_refused` | The relay does not let this device in. The message has its reason | no |
+| `link_expired` | The link is older than 5 minutes. If a new one fails too, the clock of the Space's computer is wrong | no |
+| `no_relay` | The Space uses no relay, so no page can reach it | no |
+| `browser` | This browser cannot share a connection between tabs | no |
+
+Three more are answers of the Space itself. `UNAUTHORIZED` means that the invitation was used, ended or was never valid. `DEVICE_REVOKED` means that this device was shut out. `FINGERPRINT_MISMATCH` means that something else answered in place of the Space.
 
 ## Rust
 

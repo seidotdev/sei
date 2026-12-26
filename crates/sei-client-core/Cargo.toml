@@ -19,5 +19,11 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 
+# Only a web page connects by itself. For everybody else that is in `sei-link`.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+iroh = { version = "~1.7.0", default-features = false, features = ["tls-ring"] }
+js-sys = "0.3"
+n0-future = "0.3"
+tokio = { version = "1", default-features = false, features = ["macros", "sync"] }
 wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"

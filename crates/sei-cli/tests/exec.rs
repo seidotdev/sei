@@ -4824,6 +4824,9 @@ mod offline;
 #[path = "exec/outside.rs"]
 mod outside;
 
+#[path = "exec/page.rs"]
+mod page;
+
 #[path = "exec/phone.rs"]
 mod phone;
 
