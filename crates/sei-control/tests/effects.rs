@@ -226,6 +226,19 @@ fn db(space: &Path) -> rusqlite::Connection {
     db
 }
 
+/// A process that another test starts holds a copy of the closed store's lock until it runs.
+async fn reopen(space: &Path) -> StorePool {
+    let start = Instant::now();
+    loop {
+        match StorePool::open(space) {
+            Err(StoreError::WriterActive) if start.elapsed() < Duration::from_secs(5) => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            opened => return opened.unwrap(),
+        }
+    }
+}
+
 /// Not a test: the process that [`reconcile_on_restart_after_send_or_revocation`] starts.
 #[tokio::test]
 async fn one_that_dies() {
@@ -234,16 +247,7 @@ async fn one_that_dies() {
     };
     let given: Value = serde_json::from_str(&given).unwrap();
     let text = |key: &str| given[key].as_str().unwrap().to_owned();
-    // A process that another test starts holds a copy of the closed store's lock until it runs.
-    let start = Instant::now();
-    let store = loop {
-        match StorePool::open(Path::new(&text("space"))) {
-            Err(StoreError::WriterActive) if start.elapsed() < Duration::from_secs(5) => {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            opened => break opened.unwrap(),
-        }
-    };
+    let store = reopen(Path::new(&text("space"))).await;
     let intent = EffectIntent {
         operation_id: "release-1".into(),
         agent_id: text("agent").parse().unwrap(),
@@ -313,7 +317,7 @@ async fn one_that_died_before_the_intent_or_after_the_receipt_leaves_nothing_ope
             if revoked {
                 revoke(&space);
             }
-            let store = StorePool::open(&space).unwrap();
+            let store = reopen(&space).await;
             let remote = Loopback {
                 at: receiver.at,
                 crash: None,
@@ -346,7 +350,7 @@ async fn reconcile_on_restart_after_send_or_revocation() {
             let receiver = Receiver::start();
             die(&space, &intent, &receiver, crash, arrived).await;
 
-            let store = StorePool::open(&space).unwrap();
+            let store = reopen(&space).await;
             // The run does not go on before it is known what it did.
             assert!(store.due_steps(true).await.unwrap().is_empty(), "{case}");
             match since {
@@ -425,7 +429,7 @@ async fn late_prerequisite_blocks_delivery() {
         if !crash.is_empty() {
             die(&space, &intent, &receiver, crash, count).await;
         }
-        let store = StorePool::open(&space).unwrap();
+        let store = reopen(&space).await;
         let late = WorkItemChange::Update {
             share_results: None,
             depends_on: vec![first],
