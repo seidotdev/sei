@@ -14,6 +14,7 @@ mod mode;
 mod plugin;
 mod purge;
 mod race;
+mod relay;
 mod remote;
 mod request;
 mod results;
@@ -76,6 +77,11 @@ enum Command_ {
     Space {
         #[command(subcommand)]
         action: remote::Space,
+    },
+    /// Sign this Space in for the official relay, and see which relay it uses.
+    Relay {
+        #[command(subcommand)]
+        action: relay::Relay,
     },
     /// Have other machines run Sessions for this Space, or run them here for another one.
     Worker {
@@ -1009,6 +1015,7 @@ fn main() -> ExitCode {
             Command_::Daemon { action } => action,
             Command_::Device { action } => return remote::device(&home, action).await.map_err(fail),
             Command_::Space { action } => return remote::space(&home, action).await.map_err(fail),
+            Command_::Relay { action } => return relay::run(&home, action).await.map_err(fail),
             Command_::Worker { action } => return worker::run(&home, action).await.map_err(fail),
             Command_::Host { action } => return remote::host(&home, action).await.map_err(fail),
             Command_::Provider { action } => return provider(&home, action).await,

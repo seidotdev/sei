@@ -68,6 +68,9 @@ pub(super) struct Network {
     pub(super) names: Vec<String>,
     pub(super) origins: Vec<String>,
     pub(super) relay: Option<crate::provider::Relay>,
+    /// The relay that the Owner has to sign in for, and where.
+    pub(super) official: String,
+    pub(super) service: String,
     host: tokio::sync::OnceCell<Host>,
     offers: Mutex<HashMap<String, Open>>,
     /// Held while an invitation that is used up becomes a device.
@@ -93,6 +96,8 @@ impl Network {
             names: config.host_names.clone(),
             origins: config.web_origins.clone(),
             relay: config.relay.clone(),
+            official: peers::OFFICIAL.into(),
+            service: relay::SERVICE.into(),
             host: Default::default(),
             offers: Mutex::default(),
             enrolling: Arc::default(),

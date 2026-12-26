@@ -39,7 +39,7 @@ Your `sei daemon` makes an **outbound** connection to the relay, and your phone 
 
 ## Using a Relay
 
-> The free public relay at `wss://relay.sei.dev`, which needs no account, is planned. It does not run yet, so for now [run your own](#self-hosting-sei-relay-100-open-source) and [name it](#pointing-sei-daemon-to-your-self-hosted-relay) before you use `--relay`.
+> A free official relay is planned. The owner of a Space will have to sign in there once, with `sei relay login`, and no device ever has to. It does not run yet, so for now [run your own](#self-hosting-sei-relay-100-open-source) and [name it](#pointing-sei-daemon-to-your-self-hosted-relay) before you use `--relay`.
 
 ### Enable via the Desktop App (planned)
 

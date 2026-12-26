@@ -41,6 +41,8 @@ What a client can ask of a Space, by name. The [libraries](quickstart.md) take t
 | `usage.get` | `models`, each with `provider`, `model`, `input_tokens`, `output_tokens`, `cost_microusd` |
 | `tool.list` | `calls`, each with `id`, `name`, `input`, `state`, `by` |
 | `device.list` | `devices`, each with `id`, `label`, `scopes_json` (its rights, each a `permission` and a `target`), `last_seen_at`, `revoked_at` |
+| `relay.status` | `relay`, its address, or nothing; `official`; `signed_in`; `state`: `off`, `unused` while no device is paired, `connecting`, `connected`, `refused` with `why`, or `failed`; `endpoint_id`, by which a relay's list of allowed Spaces knows this one |
+| `relay.login` | `address`, `code` and `fingerprint` to show to the Owner, and `login`, `until`, `interval` for `relay.collect`. Never put the code into the address |
 | `space.address` | `link`, `paths` with `addresses`, `relay_url`, and `direct` and `relay` for earlier versions |
 
 An operation that was refused ends with [an error](quickstart.md#operations-of-sei).
@@ -344,6 +346,10 @@ This works only on the machine of the Space itself. The last two need `"interact
 | `push.unregister` | command | `workspace.read` | `device_id?` | Send this device no more. On the Space's machine, name one |
 | `space.address` | query | `system.control` * |  | How devices reach this Space |
 | `space.set_relay` | command | `system.control` * | `url` | Use another relay |
+| `relay.status` | query | `system.control` * |  | Which relay this Space uses and how that goes |
+| `relay.login` | command | `system.control` * |  | Ask for a code with which the Owner lets this Space use the official relay |
+| `relay.collect` | command | `system.control` * | `login`, `until`, `interval?` | Wait until the Owner has confirmed that code, and use the relay from then on. The arguments are from the answer of `relay.login`. Ask again with the same ones if this breaks off |
+| `relay.logout` | command | `system.control` * |  | Leave the official relay. Everything that is paired stays |
 | `worker.list` | query | `system.control` * |  | The machines that run Sessions |
 | `worker.drain` | command | `system.control` * | `worker`, `undo?` | Give one no more turns |
 | `worker.remove` | command | `system.control` * | `worker`, `force?` | Let it go |

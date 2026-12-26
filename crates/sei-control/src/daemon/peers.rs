@@ -47,7 +47,7 @@ pub(super) struct Meeting {
 /// What the Space can be reached by now.
 #[derive(Clone)]
 pub(super) struct Reached {
-    peer: Arc<Peer>,
+    pub peer: Arc<Peer>,
     /// Why nobody can connect directly.
     pub trouble: Option<String>,
 }
@@ -60,13 +60,14 @@ pub(super) fn is_old(url: &str) -> bool {
 /// One chosen with `sei space set-relay` goes before the one in `config.toml`, and that before the
 /// official one, which needs a certificate.
 fn choose(
+    official: &str,
     chosen: Option<&str>,
     config: Option<&crate::provider::Relay>,
     certificate: Option<String>,
 ) -> Option<Meeting> {
     let at = |url: &str, public: &str| {
         let bare = |url: &str| url.trim_end_matches('/').to_owned();
-        let grant = certificate.clone().filter(|_| bare(url) == OFFICIAL);
+        let grant = certificate.clone().filter(|_| bare(url) == official);
         Meeting {
             ours: Relay {
                 url: bare(url),
@@ -82,7 +83,7 @@ fn choose(
         let public = (relay.public_endpoint.as_deref()).filter(|url| !is_old(url));
         return Some(at(&relay.endpoint, public.unwrap_or(&relay.endpoint)));
     }
-    certificate.is_some().then(|| at(OFFICIAL, OFFICIAL))
+    certificate.is_some().then(|| at(official, official))
 }
 
 /// Where devices can connect directly: everywhere, unless `listen` says where. A Space that is to
@@ -135,11 +136,18 @@ impl Network {
         }
         let chosen = self.chosen(shared);
         let certificate = self.certificate(shared);
-        choose(chosen.as_deref(), self.relay.as_ref(), certificate)
+        let config = self.relay.as_ref();
+        choose(&self.official, chosen.as_deref(), config, certificate)
+    }
+
+    /// Wait at the relay at `url` from now on, whatever `config.toml` says.
+    pub(super) fn choose(&self, shared: &Shared, url: &str) -> io::Result<()> {
+        let switched = json!({ "url": url, "previous": [], "at": null });
+        write_private(&shared.path.join(network::RELAY_ON), &switched, true)
     }
 
     /// What `sei relay login` got.
-    fn certificate(&self, shared: &Shared) -> Option<String> {
+    pub(super) fn certificate(&self, shared: &Shared) -> Option<String> {
         match read_private(&shared.path.join(CERTIFICATE)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
                 crate::log!("sei: the sign-in for the official relay is not used: {e}");
@@ -527,7 +535,8 @@ impl Host for Door {
 /// hear of it at once. The others find it directly, or by the address that `space.address` gives.
 pub(super) async fn set_relay(shared: &View, url: &str) -> Result<Value, SeiError> {
     let network = &shared.network;
-    let relay = choose(Some(url), None, network.certificate(shared));
+    let certificate = network.certificate(shared);
+    let relay = choose(&network.official, Some(url), None, certificate);
     let relay = relay.ok_or_else(|| invalid("a relay's address starts with https://"))?;
     let now = network.meeting(shared);
     // A second connection with the Space's key would take the place of the first one.
@@ -553,8 +562,7 @@ pub(super) async fn set_relay(shared: &View, url: &str) -> Result<Value, SeiErro
             return Err(error(ErrorCode::HostUnreachable, &why));
         }
     }
-    let switched = json!({ "url": relay.theirs, "previous": [], "at": null });
-    write_private(&shared.path.join(network::RELAY_ON), &switched, true).map_err(internal)?;
+    network.choose(shared, &relay.theirs).map_err(internal)?;
     network.changed.send_replace(());
     Ok(json!({ "relay": relay.theirs, "previous": [] }))
 }
@@ -573,7 +581,7 @@ mod tests {
         let old = relay("wss://old.example", None);
         let certificate = || Some("signed".to_owned());
         let at = |chosen, config, certificate| {
-            choose(chosen, config, certificate)
+            choose(OFFICIAL, chosen, config, certificate)
                 .map(|at| (at.ours.url, at.ours.grant.is_some(), at.theirs))
         };
         let is = |ours: &str, shows, theirs: &str| Some((ours.into(), shows, theirs.into()));
