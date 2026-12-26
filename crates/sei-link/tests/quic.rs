@@ -1,0 +1,800 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ *
+ * Source: https://github.com/apache/maka/blob/aefb39758f375844f7e1596a45becc546d7fd380/platform/remote-transport/tests/quic_transport_behaviors.rs
+ * Modified by Sei.
+ */
+
+//! A Space and its devices on real sockets, with a relay in this process.
+use iroh_relay::server::{
+    Access, AccessControl, ClientRequest, RelayConfig, RelayUrls, Server, ServerConfig,
+};
+use sei_crypto::PublicKey;
+use sei_link::{
+    host::{self, Answer, Host, Limits},
+    local::LinkError,
+    peer::{Class, Connection, Peer, Protocol, Relay, RelayState, Stream, Way},
+};
+use sei_types::error::{ErrorCode, SeiError};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    process::Stdio,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    sync::{Notify, watch},
+    task::JoinHandle,
+    time::{Instant, sleep, timeout},
+};
+
+const SOON: Duration = Duration::from_secs(1);
+const LONG: Duration = Duration::from_secs(20);
+const GRANT: &str = "granted";
+const TOKEN: &[u8; 5] = b"token";
+/// No socket at all, so that only the relay is left.
+const NONE: Option<&[SocketAddr]> = Some(&[]);
+
+fn key() -> [u8; 32] {
+    sei_crypto::random().unwrap()
+}
+
+fn here() -> Vec<SocketAddr> {
+    vec!["127.0.0.1:0".parse().unwrap()]
+}
+
+/// Lets in whoever shows the grant, and with `open` everybody.
+#[derive(Debug)]
+struct Door {
+    open: bool,
+}
+
+impl AccessControl for Door {
+    async fn on_connect(&self, request: &ClientRequest) -> Access {
+        match self.open || request.auth_token().as_deref() == Some(GRANT) {
+            true => Access::Allow,
+            false => Access::Deny {
+                reason: Some("no\x1b[31m such grant".into()),
+            },
+        }
+    }
+}
+
+/// A relay that knows itself by both names of this machine, and one of them.
+async fn relay(open: bool) -> (Server, Relay) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let names = ["127.0.0.1", "localhost"].map(|name| format!("http://{name}:{port}"));
+    let mut config = RelayConfig::from_http_listener(listener).unwrap();
+    config.access = Arc::new(Door { open });
+    config.relay_urls =
+        Some(RelayUrls::new(names.clone().map(|url| url.parse().unwrap())).unwrap());
+    let mut all = ServerConfig::default();
+    all.relay = Some(config);
+    let server = Server::spawn(all).await.unwrap();
+    let [url, _] = names;
+    (
+        server,
+        Relay {
+            url,
+            grant: Some(GRANT.into()),
+        },
+    )
+}
+
+/// Stops the first answer about a device on its way: it says when it was found, and when to go on.
+#[derive(Default)]
+struct Held {
+    found: Notify,
+    go: Notify,
+}
+
+#[derive(Default)]
+struct Space {
+    /// What each device may do, or `None` once it is revoked.
+    devices: Mutex<HashMap<PublicKey, Option<u8>>>,
+    held: Mutex<Option<Arc<Held>>>,
+    changed: watch::Sender<()>,
+    closing: watch::Sender<bool>,
+    asked: AtomicUsize,
+    streams: AtomicUsize,
+}
+
+impl Space {
+    fn set(&self, device: PublicKey, to: Option<u8>) {
+        self.devices.lock().unwrap().insert(device, to);
+        self.changed.send_replace(());
+    }
+}
+
+fn revoked() -> SeiError {
+    let (code, message) = (ErrorCode::DeviceRevoked, "this device was revoked".into());
+    SeiError {
+        code,
+        message,
+        retryable: false,
+        details: None,
+    }
+}
+
+impl Host for Space {
+    type Access = u8;
+
+    async fn access(&self, who: &Connection) -> Answer<u8> {
+        self.asked.fetch_add(1, Relaxed);
+        let answer = match self.devices.lock().unwrap().get(&who.peer()) {
+            Some(Some(access)) => Answer::Paired(*access),
+            Some(None) => Answer::Refused(revoked()),
+            None => Answer::Unknown,
+        };
+        let held = self.held.lock().unwrap().take();
+        if let Some(held) = held {
+            held.found.notify_one();
+            held.go.notified().await;
+        }
+        answer
+    }
+
+    async fn pair(&self, who: &Connection) {
+        let Some(mut stream) = first(who).await else {
+            return;
+        };
+        let mut token = [0; 5];
+        if stream.read_exact(&mut token).await.is_ok() && token == *TOKEN {
+            self.devices.lock().unwrap().insert(who.peer(), Some(1));
+            stream.write_all(b"paired").await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    }
+
+    /// The first byte says what to do: `e`cho, `f`lood, `h`old without reading, or answer `l`ate.
+    async fn stream(&self, from: &Connection, _: Class, mut stream: Stream) {
+        self.streams.fetch_add(1, Relaxed);
+        let mut what = [0];
+        if stream.read_exact(&mut what).await.is_err() {
+            return;
+        }
+        let (mut ours, theirs) = tokio::io::duplex(1024);
+        let work = async move {
+            match what[0] {
+                b'e' => {
+                    let (mut read, mut write) = tokio::io::split(ours);
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                }
+                b'f' => while ours.write_all(&[7; 1024]).await.is_ok() {},
+                b'l' => {
+                    sleep(Duration::from_millis(300)).await;
+                    ours.write_all(b"late").await.unwrap();
+                }
+                _ => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = from.carry(stream, theirs) => {}
+            () = async { work.await; std::future::pending().await } => {}
+        }
+    }
+}
+
+/// The stream that a device pairs over.
+async fn first(who: &Connection) -> Option<Stream> {
+    who.accept(Duration::from_secs(5))
+        .await
+        .map(|(_, stream)| stream)
+}
+
+struct Running {
+    space: Arc<Space>,
+    peer: Arc<Peer>,
+    key: PublicKey,
+    at: Vec<SocketAddr>,
+    serving: JoinHandle<()>,
+}
+
+async fn run(listen: Option<&[SocketAddr]>, relay: Option<&Relay>, limits: Limits) -> Running {
+    let peer = Arc::new(Peer::bind(&key(), listen, relay, true).await.unwrap());
+    if relay.is_some() {
+        peer.relay_answer().await;
+    }
+    let space = Arc::new(Space::default());
+    let serving = tokio::spawn({
+        let (peer, space) = (peer.clone(), space.clone());
+        let (changed, closing) = (space.changed.subscribe(), space.closing.subscribe());
+        async move { host::serve(&peer, space, changed, closing, limits).await }
+    });
+    let at = match listen {
+        Some([]) => Vec::new(),
+        _ => peer.addresses().await,
+    };
+    Running {
+        space,
+        key: peer.key(),
+        at,
+        peer,
+        serving,
+    }
+}
+
+impl Running {
+    async fn stop(self) {
+        self.space.closing.send_replace(true);
+        timeout(LONG, self.serving).await.unwrap().unwrap();
+        self.peer.close().await;
+    }
+
+    async fn dial(&self, from: &Arc<Peer>, protocol: Protocol) -> Result<Connection, LinkError> {
+        timeout(LONG, from.dial(&self.key, &self.at, protocol))
+            .await
+            .unwrap()
+    }
+}
+
+async fn device(listen: Option<&[SocketAddr]>, relay: Option<&Relay>) -> Arc<Peer> {
+    Arc::new(Peer::bind(&key(), listen, relay, false).await.unwrap())
+}
+
+async fn echo(over: &Connection, text: &[u8]) -> Result<(), LinkError> {
+    let mut stream = over.open(Class::Bulk).await?;
+    stream.write_all(b"e").await?;
+    echoed(&mut stream, text).await
+}
+
+async fn echoed(stream: &mut Stream, text: &[u8]) -> Result<(), LinkError> {
+    stream.write_all(text).await?;
+    let mut back = vec![0; text.len()];
+    stream.read_exact(&mut back).await?;
+    assert_eq!(back, text);
+    Ok(())
+}
+
+#[track_caller]
+fn code(e: LinkError) -> ErrorCode {
+    match e {
+        LinkError::Refused(e) => e.code,
+        e => panic!("not refused: {e}"),
+    }
+}
+
+async fn ended(over: &Connection) -> LinkError {
+    timeout(SOON, over.closed()).await.expect("it goes on")
+}
+
+#[tokio::test]
+async fn a_device_pairs_works_comes_back_and_is_revoked_through_a_relay() {
+    let (server, relay) = relay(false).await;
+    let here = run(NONE, Some(&relay), Limits::default()).await;
+    let phone_key = key();
+    let phone = Arc::new(
+        Peer::bind(&phone_key, NONE, Some(&relay), false)
+            .await
+            .unwrap(),
+    );
+
+    let stranger = here.dial(&phone, Protocol::Deck).await.unwrap();
+    assert_eq!(code(ended(&stranger).await), ErrorCode::Unauthorized);
+
+    let pairing = here.dial(&phone, Protocol::Pair).await.unwrap();
+    // Work on a connection that is there to pair is nobody's.
+    let mut stream = pairing.open(Class::Control).await.unwrap();
+    let mut work = pairing.open(Class::Bulk).await.unwrap();
+    work.write_all(b"ehello").await.unwrap();
+    stream.write_all(TOKEN).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    assert_eq!(answer, "paired");
+    pairing.close();
+    assert_eq!(here.space.streams.load(Relaxed), 0);
+
+    let first = here.dial(&phone, Protocol::Deck).await.unwrap();
+    assert_eq!(first.way(), Some(Way::Relay));
+    let texts: Vec<_> = (0..50u8).map(|n| vec![n; 20_000]).collect();
+    futures_util::future::try_join_all(texts.iter().map(|text| echo(&first, text)))
+        .await
+        .unwrap();
+    phone.close().await;
+
+    let phone = Arc::new(
+        Peer::bind(&phone_key, NONE, Some(&relay), false)
+            .await
+            .unwrap(),
+    );
+    let tablet = device(NONE, Some(&relay)).await;
+    here.space.set(tablet.key(), Some(1));
+    let (one, two) = (
+        here.dial(&phone, Protocol::Deck).await.unwrap(),
+        here.dial(&phone, Protocol::Deck).await.unwrap(),
+    );
+    let other = here.dial(&tablet, Protocol::Deck).await.unwrap();
+    for over in [&one, &two, &other] {
+        echo(over, b"hello").await.unwrap();
+    }
+    here.space.set(phone.key(), None);
+    for over in [&one, &two] {
+        assert_eq!(code(ended(over).await), ErrorCode::DeviceRevoked);
+        assert!(over.open(Class::Control).await.is_err());
+    }
+    echo(&other, b"still here").await.unwrap();
+    let again = here.dial(&phone, Protocol::Deck).await.unwrap();
+    assert_eq!(code(ended(&again).await), ErrorCode::DeviceRevoked);
+
+    // What it may do changed: it comes again, and finds out.
+    here.space.set(tablet.key(), Some(2));
+    assert!(matches!(ended(&other).await, LinkError::Unreachable(_)));
+    echo(&here.dial(&tablet, Protocol::Deck).await.unwrap(), b"again")
+        .await
+        .unwrap();
+
+    phone.close().await;
+    tablet.close().await;
+    here.stop().await;
+    server.shutdown().await.unwrap();
+}
+
+/// The answer that lets a device in was given before the device was revoked, and arrives after.
+#[tokio::test]
+async fn a_device_that_is_revoked_while_it_connects_does_not_stay() {
+    let here = run(Some(&here()), None, Limits::default()).await;
+    let phone = device(None, None).await;
+    here.space.set(phone.key(), Some(1));
+    let held = Arc::new(Held::default());
+    *here.space.held.lock().unwrap() = Some(held.clone());
+    let over = here.dial(&phone, Protocol::Deck).await.unwrap();
+    timeout(SOON, held.found.notified()).await.unwrap();
+    here.space.set(phone.key(), None);
+    held.go.notify_one();
+    assert_eq!(code(ended(&over).await), ErrorCode::DeviceRevoked);
+    assert_eq!(here.space.streams.load(Relaxed), 0);
+    here.stop().await;
+}
+
+/// The notice of this one's revocation is told together with a hundred later ones.
+#[tokio::test]
+async fn no_revocation_is_missed_when_many_come_at_once() {
+    let here = run(Some(&here()), None, Limits::default()).await;
+    let (phone, tablet) = (device(None, None).await, device(None, None).await);
+    here.space.set(phone.key(), Some(1));
+    here.space.set(tablet.key(), Some(1));
+    let (over, other) = (
+        here.dial(&phone, Protocol::Deck).await.unwrap(),
+        here.dial(&tablet, Protocol::Deck).await.unwrap(),
+    );
+    echo(&over, b"hello").await.unwrap();
+    echo(&other, b"hello").await.unwrap();
+    // Nothing else of this test runs meanwhile: it has one thread.
+    here.space.set(phone.key(), None);
+    for _ in 0..100 {
+        here.space.set(key(), None);
+    }
+    assert_eq!(code(ended(&over).await), ErrorCode::DeviceRevoked);
+    echo(&other, b"still here").await.unwrap();
+    here.stop().await;
+}
+
+#[tokio::test]
+async fn those_nobody_knows_take_few_places_and_not_for_long() {
+    for expires in [false, true] {
+        let patience = if expires { SOON } else { LONG };
+        let here = run(
+            Some(&here()),
+            None,
+            Limits {
+                unknown: 1,
+                patience,
+            },
+        )
+        .await;
+        let known = device(None, None).await;
+        here.space.set(known.key(), Some(1));
+        // One that is known takes none of them.
+        let inside = here.dial(&known, Protocol::Deck).await.unwrap();
+        echo(&inside, b"hello").await.unwrap();
+
+        let (first, second) = (device(None, None).await, device(None, None).await);
+        let waiting = here.dial(&first, Protocol::Pair).await.unwrap();
+        while here.space.asked.load(Relaxed) < 2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        let full = here.dial(&second, Protocol::Pair).await;
+        assert!(
+            matches!(full.map(drop), Err(LinkError::Unreachable(why)) if why.contains("too many"))
+        );
+        if expires {
+            let end = timeout(SOON * 2, waiting.closed())
+                .await
+                .expect("it keeps its place");
+            assert!(matches!(end, LinkError::Unreachable(_)));
+        } else {
+            first.close().await;
+        }
+        timeout(SOON, async {
+            while here.dial(&second, Protocol::Pair).await.is_err() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the place is not free again");
+        echo(&inside, b"still here").await.unwrap();
+        second.close().await;
+        here.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_relay_that_says_no_is_told_from_a_slow_one_and_leaves_the_other_ways() {
+    let (server, relay) = relay(false).await;
+    let bad = Relay {
+        grant: Some("another".into()),
+        ..relay.clone()
+    };
+    let here = run(Some(&here()), Some(&relay), Limits::default()).await;
+    let away = device(NONE, Some(&bad)).await;
+    here.space.set(away.key(), Some(1));
+
+    let since = Instant::now();
+    let refused = away.dial(&here.key, &[], Protocol::Deck).await.map(drop);
+    // Its words come without the colour they were to have.
+    assert!(
+        matches!(refused, Err(LinkError::Unreachable(why)) if why.contains("no[31m such grant"))
+    );
+    assert_eq!(
+        away.relay(),
+        RelayState::Refused("no[31m such grant".into())
+    );
+    assert!(
+        since.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        since.elapsed()
+    );
+
+    let near = device(None, Some(&bad)).await;
+    here.space.set(near.key(), Some(1));
+    // An address where nobody answers, as of a network this device is not on.
+    let nobody = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let nowhere = [nobody.local_addr().unwrap()];
+    let since = Instant::now();
+    let refused = near
+        .dial(&here.key, &nowhere, Protocol::Deck)
+        .await
+        .map(drop);
+    assert!(matches!(refused, Err(LinkError::Unreachable(why)) if why.contains("such grant")));
+    assert!(
+        since.elapsed() < Duration::from_secs(6),
+        "{:?}",
+        since.elapsed()
+    );
+
+    let over = here.dial(&near, Protocol::Deck).await.unwrap();
+    assert_eq!(over.way(), Some(Way::Lan));
+    echo(&over, b"hello").await.unwrap();
+    here.stop().await;
+    server.shutdown().await.unwrap();
+}
+
+/// A relay that was not told its own address offers only versions in which it could pass a
+/// signature on to another relay.
+#[tokio::test]
+async fn a_relay_of_an_older_version_is_not_used() {
+    let mut all = ServerConfig::default();
+    all.relay = Some(RelayConfig::new(
+        "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+    ));
+    let server = Server::spawn(all).await.unwrap();
+    let url = format!("http://{}", server.http_addr().unwrap());
+    let peer = device(None, Some(&Relay { url, grant: None })).await;
+    assert_eq!(peer.relay_answer().await, RelayState::Failed);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_space_starts_to_use_a_relay_while_devices_are_connected() {
+    let (server, relay) = relay(false).await;
+    let here = run(Some(&here()), None, Limits::default()).await;
+    assert_eq!(here.peer.relay(), RelayState::Off);
+    let near = device(None, None).await;
+    here.space.set(near.key(), Some(1));
+    let over = here.dial(&near, Protocol::Deck).await.unwrap();
+    echo(&over, b"hello").await.unwrap();
+
+    here.peer.add_relay(&relay).await.unwrap();
+    assert_eq!(here.peer.relay_answer().await, RelayState::Connected);
+    let away = device(NONE, Some(&relay)).await;
+    here.space.set(away.key(), Some(1));
+    let far = away.dial(&here.key, &[], Protocol::Deck).await.unwrap();
+    echo(&far, b"hello").await.unwrap();
+    echo(&over, b"the same connection").await.unwrap();
+
+    server.shutdown().await.unwrap();
+    timeout(LONG, async {
+        while here.peer.relay() == RelayState::Connected {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a relay that is gone still counts as connected");
+    echo(&over, b"without a relay").await.unwrap();
+    here.stop().await;
+}
+
+/// A Space next to its relay uses another address of it than devices do.
+#[tokio::test]
+async fn both_sides_meet_at_a_relay_that_each_knows_by_another_address() {
+    let (server, inside) = relay(false).await;
+    let outside = Relay {
+        url: inside.url.replace("127.0.0.1", "localhost"),
+        ..inside.clone()
+    };
+    let here = run(NONE, Some(&inside), Limits::default()).await;
+    let away = device(NONE, Some(&outside)).await;
+    here.space.set(away.key(), Some(1));
+    echo(&here.dial(&away, Protocol::Deck).await.unwrap(), b"hello")
+        .await
+        .unwrap();
+    away.close().await;
+    here.stop().await;
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_control_stream_answers_while_eight_others_are_full() {
+    let here = run(Some(&here()), None, Limits::default()).await;
+    let phone = device(None, None).await;
+    here.space.set(phone.key(), Some(1));
+    let over = here.dial(&phone, Protocol::Deck).await.unwrap();
+    let mut control = over.open(Class::Control).await.unwrap();
+    control.write_all(b"e").await.unwrap();
+    echoed(&mut control, b"hello").await.unwrap();
+
+    let mut full = Vec::new();
+    for _ in 0..8 {
+        // Nobody reads on this side what the Space sends.
+        let mut stream = over.open(Class::Bulk).await.unwrap();
+        stream.write_all(b"f").await.unwrap();
+        full.push(stream);
+        // Nor on the other side what this one sends.
+        let mut stream = over.open(Class::Bulk).await.unwrap();
+        stream.write_all(b"h").await.unwrap();
+        let stuck = async { while stream.write_all(&[7; 1 << 16]).await.is_ok() {} };
+        assert!(timeout(Duration::from_millis(150), stuck).await.is_err());
+        full.push(stream);
+    }
+    for _ in 0..20 {
+        timeout(SOON, echoed(&mut control, b"stop"))
+            .await
+            .expect("it waits for the others")
+            .unwrap();
+    }
+    drop(full);
+    // A stream that nobody in the Space reads does not outlive the connection.
+    phone.close().await;
+    here.stop().await;
+}
+
+#[tokio::test]
+async fn a_side_that_does_not_read_loses_the_stream_and_keeps_the_connection() {
+    let here = run(Some(&here()), None, Limits::default()).await;
+    let phone = device(None, None).await;
+    here.space.set(phone.key(), Some(1));
+    let over = here.dial(&phone, Protocol::Deck).await.unwrap();
+    let mut stream = over.open(Class::Bulk).await.unwrap();
+    stream.write_all(b"f").await.unwrap();
+    sleep(Duration::from_secs(7)).await;
+    let (mut ours, theirs) = tokio::io::duplex(1024);
+    let drained = async { tokio::io::copy(&mut ours, &mut tokio::io::sink()).await };
+    let (end, _) = tokio::join!(over.carry(stream, theirs), drained);
+    assert_eq!(code(end.unwrap_err()), ErrorCode::SlowConsumer);
+    echo(&over, b"still here").await.unwrap();
+    here.stop().await;
+}
+
+#[tokio::test]
+async fn a_space_that_closes_first_finishes_what_it_was_asked() {
+    let here = run(Some(&here()), None, Limits::default()).await;
+    let phone = device(None, None).await;
+    here.space.set(phone.key(), Some(1));
+    let over = here.dial(&phone, Protocol::Deck).await.unwrap();
+    let mut stream = over.open(Class::Control).await.unwrap();
+    stream.write_all(b"l").await.unwrap();
+    while here.space.streams.load(Relaxed) == 0 {
+        sleep(Duration::from_millis(5)).await;
+    }
+    let answer = async {
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        answer
+    };
+    let (answer, ()) = tokio::join!(answer, here.stop());
+    assert_eq!(answer, "late");
+    assert!(matches!(ended(&over).await, LinkError::Unreachable(_)));
+}
+
+#[tokio::test]
+async fn another_space_at_a_known_address_is_told_nothing() {
+    let (there, here) = (
+        run(Some(&here()), None, Limits::default()).await,
+        run(Some(&here()), None, Limits::default()).await,
+    );
+    let phone = device(None, None).await;
+    let wrong = phone
+        .dial(&here.key, &there.at, Protocol::Pair)
+        .await
+        .map(drop);
+    assert_eq!(code(wrong.unwrap_err()), ErrorCode::FingerprintMismatch);
+    assert_eq!(there.space.asked.load(Relaxed), 0);
+
+    // It has one address of the Space, and the Space another.
+    here.space.set(phone.key(), Some(1));
+    let both = [there.at.clone(), here.at.clone()].concat();
+    let over = phone.dial(&here.key, &both, Protocol::Deck).await.unwrap();
+    echo(&over, b"hello").await.unwrap();
+
+    // The right one is behind the relay only.
+    let (server, relay) = relay(false).await;
+    let far = run(NONE, Some(&relay), Limits::default()).await;
+    let phone = device(None, Some(&relay)).await;
+    far.space.set(phone.key(), Some(1));
+    let over = phone
+        .dial(&far.key, &there.at, Protocol::Deck)
+        .await
+        .unwrap();
+    echo(&over, b"hello").await.unwrap();
+    assert_eq!(there.space.asked.load(Relaxed), 0);
+    far.stop().await;
+    there.stop().await;
+    here.stop().await;
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn one_process_has_one_peer_for_a_key_and_a_new_grant_replaces_it() {
+    let (server, relay) = relay(false).await;
+    let key = key();
+    let old = Relay {
+        grant: Some("another".into()),
+        ..relay.clone()
+    };
+    let first = Peer::shared(&key, None, Some(old.clone())).await.unwrap();
+    assert!(Arc::ptr_eq(
+        &first,
+        &Peer::shared(&key, None, Some(old)).await.unwrap()
+    ));
+    assert!(matches!(first.relay_answer().await, RelayState::Refused(_)));
+    let second = Peer::shared(&key, None, Some(relay)).await.unwrap();
+    assert_eq!(second.relay_answer().await, RelayState::Connected);
+    assert!(matches!(
+        first
+            .dial(&self::key_of_nobody(), &[], Protocol::Deck)
+            .await
+            .map(drop),
+        Err(LinkError::Unreachable(_))
+    ));
+    server.shutdown().await.unwrap();
+}
+
+fn key_of_nobody() -> PublicKey {
+    sei_crypto::Signer::generate().unwrap().public()
+}
+
+/// The other process of the next test: it takes the relay, says so, and leaves when told.
+#[tokio::test]
+async fn another_process() {
+    let Ok(given) = std::env::var("SEI_TEST_OTHER_PROCESS") else {
+        return;
+    };
+    let [folder, url, key, space] = given.split(' ').collect::<Vec<_>>()[..] else {
+        panic!("{given}")
+    };
+    let key = data_encoding::HEXLOWER
+        .decode(key.as_bytes())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let space = data_encoding::HEXLOWER
+        .decode(space.as_bytes())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let relay = Relay {
+        url: url.into(),
+        grant: Some(GRANT.into()),
+    };
+    let peer = Peer::shared(&key, Some(folder.as_ref()), Some(relay))
+        .await
+        .unwrap();
+    let over = peer.dial(&space, &[], Protocol::Deck).await.unwrap();
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Some(line) = lines.next_line().await.unwrap() {
+        echo(&over, line.as_bytes()).await.unwrap();
+        println!("\nover {:?}", over.way().unwrap());
+    }
+    peer.close().await;
+}
+
+#[tokio::test]
+async fn a_second_process_with_the_same_key_leaves_the_relay_to_the_first() {
+    let (server, relay) = relay(false).await;
+    // Where the first process goes at once, so that it stays on the relay.
+    let far = run(NONE, Some(&relay), Limits::default()).await;
+    let folder = tempfile::tempdir().unwrap();
+    let key = key();
+    let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
+    let device = sei_crypto::Signer::from_private(&key).public();
+    far.space.set(device, Some(1));
+    let given = [
+        folder.path().to_str().unwrap(),
+        &relay.url,
+        &hex(&key),
+        &hex(&far.key),
+    ]
+    .join(" ");
+    let mut other = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "another_process", "--nocapture"])
+        .env("SEI_TEST_OTHER_PROCESS", given)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut say = other.stdin.take().unwrap();
+    let mut heard = BufReader::new(other.stdout.take().unwrap()).lines();
+    let mut asked = async || {
+        say.write_all(b"hello\n").await.unwrap();
+        timeout(LONG, async {
+            while heard.next_line().await.unwrap().expect("it ended") != "over Relay" {}
+        })
+        .await
+        .expect("the first process lost its place");
+    };
+    asked().await;
+
+    let second = Peer::shared(&key, Some(folder.path()), Some(relay.clone()))
+        .await
+        .unwrap();
+    let away = second.dial(&far.key, &[], Protocol::Deck).await.map(drop);
+    assert!(matches!(away, Err(LinkError::Unreachable(why)) if why.contains("Another `sei`")));
+    let near = run(Some(&here()), None, Limits::default()).await;
+    near.space.set(device, Some(1));
+    echo(&near.dial(&second, Protocol::Deck).await.unwrap(), b"hello")
+        .await
+        .unwrap();
+    asked().await;
+
+    drop(say);
+    assert!(
+        timeout(LONG, other.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    // The place is free, and the same peer takes it the next time it is asked for.
+    let second = Peer::shared(&key, Some(folder.path()), Some(relay))
+        .await
+        .unwrap();
+    let over = second.dial(&far.key, &[], Protocol::Deck).await.unwrap();
+    echo(&over, b"hello").await.unwrap();
+    assert_eq!(over.way(), Some(Way::Relay));
+    second.close().await;
+    near.stop().await;
+    far.stop().await;
+    server.shutdown().await.unwrap();
+}

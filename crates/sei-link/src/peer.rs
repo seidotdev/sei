@@ -1,0 +1,863 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ *
+ * Source: https://github.com/apache/maka/blob/aefb39758f375844f7e1596a45becc546d7fd380/platform/remote-transport/src/peer.rs
+ * Modified by Sei.
+ */
+
+//! This machine's end of the encrypted connections between a Space and its devices. A peer is known
+//! by its public key alone. It is reached directly where that works, and else through a relay, which
+//! passes on what it cannot read.
+use crate::local::LinkError;
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayProtocolVersion,
+    RelayUrl, SecretKey, TransportAddr, Watcher,
+    dns::DnsResolver,
+    endpoint::{
+        self, BindOpts, ConnectError, ConnectingError, ConnectionError, NetReportConfig,
+        PortmapperConfig, QuicTransportConfig, ReadError, RecvStream, SendStream,
+        TransportErrorCode, VarInt, WriteError, presets,
+    },
+    tls::CaTlsConfig,
+};
+use sei_crypto::PublicKey;
+use sei_types::error::{ErrorCode, SeiError};
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    fs, io,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, Weak},
+    time::{Duration, Instant, SystemTime},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Join, join},
+    time::timeout,
+};
+
+/// Above what a device opens at once. How many may last is decided where they are served.
+const MAX_STREAMS: u32 = 1024;
+/// What one stream, and all of a connection, may hold that nobody has read. Eight full streams must
+/// leave room for the one that stops everything.
+const STREAM_WINDOW: u32 = 1 << 20;
+const WINDOW: u32 = 16 << 20;
+/// How long a way that went silent is still trusted, and how often it is tried.
+const PATH_IDLE: Duration = Duration::from_secs(5);
+const PATH_BEAT: Duration = Duration::from_millis(1_600);
+/// How long to look for a Space, and for how much of that after the relay said no.
+const DIAL: Duration = Duration::from_secs(10);
+const AFTER_REFUSAL: Duration = Duration::from_secs(3);
+/// How long to look who answers at one address.
+const LOOK: Duration = Duration::from_millis(1_500);
+/// How long one piece may wait for a side that does not read.
+const STALLED: Duration = Duration::from_secs(5);
+/// How long the other side has for the last piece, and this side for what arrived before the end.
+const LAST: Duration = Duration::from_secs(5);
+const LEFT: Duration = Duration::from_millis(500);
+
+/// Why a connection was closed by whoever offers it: for nothing that lasts, or for good.
+const AGAIN: u32 = 0;
+const REFUSED: u32 = 1;
+/// Why a stream was cut off.
+const SLOW: u32 = 1;
+
+/// What a connection is for. It is agreed on before anything else is said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    /// Nothing but using an invitation.
+    Pair,
+    /// An application or a command of a paired device.
+    Deck,
+    /// A machine that runs Sessions for the Space.
+    Worker,
+}
+
+impl Protocol {
+    pub(crate) const ALL: [Self; 3] = [Self::Pair, Self::Deck, Self::Worker];
+
+    pub(crate) fn name(self) -> &'static [u8] {
+        match self {
+            Self::Pair => b"sei/pair/1",
+            Self::Deck => b"sei/deck/1",
+            Self::Worker => b"sei/worker/1",
+        }
+    }
+}
+
+/// What a stream is for, which decides who goes first when there is more to send than fits. It is
+/// the first byte of the stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    Control = 0,
+    Terminal = 1,
+    /// Files, and watching.
+    Bulk = 2,
+}
+
+impl Class {
+    fn priority(self) -> i32 {
+        -(self as i32)
+    }
+}
+
+/// How the other side is reached now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Way {
+    Lan,
+    Tailscale,
+    /// Directly, over the internet.
+    Direct,
+    Relay,
+}
+
+/// A relay, and what lets this side in there.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Relay {
+    /// Its whole address, `https://` or `http://`.
+    pub url: String,
+    pub grant: Option<String>,
+}
+
+/// How it goes with the relay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayState {
+    /// None is used.
+    Off,
+    Connecting,
+    Connected,
+    /// It does not let this side in, and says why. That can change without anything done here.
+    Refused(String),
+    /// It cannot be reached, or is no relay for this version.
+    Failed,
+}
+
+/// Where this side can be reached under one key, and from where it reaches others.
+pub struct Peer {
+    /// Replaced only by [`Peer::begin_anew`].
+    endpoint: Mutex<Endpoint>,
+    anew: tokio::sync::Mutex<()>,
+    listen: Option<Vec<SocketAddr>>,
+    accepts: bool,
+    /// The relay in use.
+    relay: Mutex<Option<RelayConfig>>,
+    /// For a device's key: the relay that was asked for, and the file that says who uses it.
+    wanted: Option<Relay>,
+    place: Option<PathBuf>,
+    held: Arc<Mutex<Option<fs::File>>>,
+}
+
+impl Peer {
+    /// Open the peer that holds the private key `key`, with sockets at the addresses in `listen`, at
+    /// most one of each family: none for a free port on every interface, an empty list for none at
+    /// all, which leaves the relay only. Only a peer that `accepts` can be reached by others.
+    ///
+    /// A relay serves only the newest peer with a key, and tells the others nothing. So a device
+    /// uses [`Peer::shared`], and a Space has one peer for each relay.
+    pub async fn bind(
+        key: &[u8; 32],
+        listen: Option<&[SocketAddr]>,
+        relay: Option<&Relay>,
+        accepts: bool,
+    ) -> Result<Self, LinkError> {
+        let relay = relay.map(config).transpose()?;
+        let endpoint = open(SecretKey::from_bytes(key), listen, relay.clone(), accepts).await?;
+        Ok(Self {
+            endpoint: Mutex::new(endpoint),
+            anew: tokio::sync::Mutex::default(),
+            listen: listen.map(<[_]>::to_vec),
+            accepts,
+            relay: Mutex::new(relay),
+            wanted: None,
+            place: None,
+            held: Arc::default(),
+        })
+    }
+
+    fn endpoint(&self) -> Endpoint {
+        self.endpoint.lock().unwrap().clone()
+    }
+
+    /// The one peer of this process for a device's key, opened if there is none. Asking for another
+    /// relay, or for the same one with another grant, closes the one there was: a grant is only read
+    /// when a connection to a relay begins.
+    ///
+    /// `folder` is where processes that hold the same key agree on which of them uses the relay. The
+    /// others reach the Space on the local network and over Tailscale only.
+    // shortcut: one process at a time through a relay, until one of them dials for the others.
+    pub async fn shared(
+        key: &[u8; 32],
+        folder: Option<&Path>,
+        relay: Option<Relay>,
+    ) -> Result<Arc<Self>, LinkError> {
+        type Slot = Arc<tokio::sync::Mutex<Weak<Peer>>>;
+        static PEERS: LazyLock<Mutex<HashMap<PublicKey, Slot>>> = LazyLock::new(Mutex::default);
+        let public = *SecretKey::from_bytes(key).public().as_bytes();
+        let slot = (PEERS.lock().unwrap().entry(public).or_default()).clone();
+        let mut slot = slot.lock().await;
+        if let Some(peer) = slot.upgrade().filter(|peer| !peer.endpoint().is_closed()) {
+            if peer.wanted == relay {
+                peer.take_relay().await?;
+                return Ok(peer);
+            }
+            peer.close().await;
+        }
+        let mut peer = Self::bind(key, None, None, false).await?;
+        peer.wanted = relay;
+        peer.place = folder.map(|folder| {
+            let name = data_encoding::HEXLOWER.encode(&public);
+            folder.join(format!("relay-{name}.lock"))
+        });
+        peer.take_relay().await?;
+        let peer = Arc::new(peer);
+        *slot = Arc::downgrade(&peer);
+        Ok(peer)
+    }
+
+    /// Use the relay that was asked for, unless another process does.
+    async fn take_relay(&self) -> Result<(), LinkError> {
+        let Some(wanted) = &self.wanted else {
+            return Ok(());
+        };
+        if self.relay.lock().unwrap().is_some() {
+            return Ok(());
+        }
+        if let Some(place) = &self.place {
+            let mut options = fs::OpenOptions::new();
+            let file = crate::identity::private(options.create(true).write(true)).open(place)?;
+            match file.try_lock() {
+                Ok(()) => *self.held.lock().unwrap() = Some(file),
+                Err(fs::TryLockError::WouldBlock) => return Ok(()),
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        self.add_relay(wanted).await
+    }
+
+    /// Whether another process uses the relay that this peer should.
+    fn relay_taken(&self) -> bool {
+        self.wanted.is_some() && self.relay.lock().unwrap().is_none()
+    }
+
+    /// Use a relay from now on, on a peer that has none. Its direct connections go on. Any other
+    /// change of relay or grant needs a new peer.
+    pub async fn add_relay(&self, relay: &Relay) -> Result<(), LinkError> {
+        let config = config(relay)?;
+        {
+            let mut used = self.relay.lock().unwrap();
+            if used.is_some() {
+                let why = "this peer has a relay already";
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, why).into());
+            }
+            *used = Some(config.clone());
+        }
+        let url = config.url.clone();
+        self.endpoint().insert_relay(url, Arc::new(config)).await;
+        Ok(())
+    }
+
+    pub fn key(&self) -> PublicKey {
+        *self.endpoint().id().as_bytes()
+    }
+
+    /// Where it can be reached directly, as far as that is known by now: at first only on the
+    /// interfaces of this machine.
+    pub async fn addresses(&self) -> Vec<SocketAddr> {
+        let mut told = self.endpoint().watch_addr();
+        let known = async {
+            let mut now = told.get();
+            while now.ip_addrs().next().is_none() {
+                let Ok(next) = told.updated().await else {
+                    break;
+                };
+                now = next;
+            }
+            now
+        };
+        let known = timeout(Duration::from_secs(1), known).await;
+        known.map_or(Vec::new(), |at| at.ip_addrs().copied().collect())
+    }
+
+    /// How it goes with the relay now. Whether a Space is connected is for its connections to say:
+    /// they go on for a while without a relay.
+    pub fn relay(&self) -> RelayState {
+        let relay = self.relay.lock().unwrap().clone();
+        relay.map_or(RelayState::Off, |relay| {
+            state(&relay.url, &self.endpoint().home_relay_status().get())
+        })
+    }
+
+    /// Wait until the relay let this side in, or did not.
+    pub async fn relay_answer(&self) -> RelayState {
+        let mut told = self.endpoint().home_relay_status();
+        let settled = async {
+            loop {
+                match self.relay() {
+                    RelayState::Connecting if told.updated().await.is_ok() => {}
+                    // The peer was closed.
+                    RelayState::Connecting => return RelayState::Failed,
+                    settled => return settled,
+                }
+            }
+        };
+        // One that fails every probe is never tried further.
+        (timeout(DIAL, settled).await).unwrap_or(RelayState::Failed)
+    }
+
+    /// Connect to the peer with the public key `host`, at the addresses it is known by and through
+    /// this peer's relay, whichever works. The connection moves to a better way by itself.
+    pub async fn dial(
+        self: &Arc<Self>,
+        host: &PublicKey,
+        direct: &[SocketAddr],
+        protocol: Protocol,
+    ) -> Result<Connection, LinkError> {
+        let host = EndpointId::from_bytes(host)
+            .map_err(|e| LinkError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
+        let used = self.endpoint();
+        let mut made = self.reach(host, direct, protocol).await;
+        if let Err(LinkError::Refused(e)) = &made
+            && e.code == ErrorCode::FingerprintMismatch
+            && let Some(right) = self.begin_anew(&used, host, direct).await?
+            // That a stranger answered tells more than that nobody did.
+            && let Ok(found) = self.reach(host, &right, protocol).await
+        {
+            made = Ok(found);
+        }
+        let inner = made.map_err(|e| match e {
+            LinkError::Unreachable(why) if self.relay_taken() => LinkError::Unreachable(format!(
+                "{why}. Another `sei` on this computer is using the relay for this Space, so this \
+                 one looked on the local network and Tailscale only. Try again when that one ended"
+            )),
+            e => e,
+        })?;
+        Ok(Connection {
+            inner,
+            protocol,
+            _peer: Some(self.clone()),
+        })
+    }
+
+    /// An address can lead to somebody else by now: a local network gave it out again, or each
+    /// machine has it for itself, like that of the bridge to its containers. The first answer from
+    /// there ends the whole attempt, and the endpoint `used` would try it again for a minute. So see
+    /// where the right one answers, and go on with a new endpoint. `None` if no other way is left.
+    ///
+    /// No connection is lost: while there is one to `host`, only its own way is used.
+    async fn begin_anew(
+        &self,
+        used: &Endpoint,
+        host: EndpointId,
+        direct: &[SocketAddr],
+    ) -> Result<Option<Vec<SocketAddr>>, LinkError> {
+        let looks = direct.iter().map(|at| async move {
+            // By a key of nobody's: a stranger learns nothing, and the Space need not know it.
+            let look = open(SecretKey::generate(), None, None, false).await.ok()?;
+            let to = EndpointAddr::new(host).with_ip_addr(*at);
+            let made = timeout(LOOK, look.connect(to, Protocol::Pair.name())).await;
+            look.close().await;
+            matches!(made, Ok(Ok(_))).then_some(*at)
+        });
+        let right = futures_util::future::join_all(looks).await;
+        let right: Vec<_> = right.into_iter().flatten().collect();
+        let relay = self.relay.lock().unwrap().clone();
+        // Whoever serves others must not vanish under them.
+        if self.accepts || (right.is_empty() && relay.is_none()) {
+            return Ok(None);
+        }
+        let _one = self.anew.lock().await;
+        // Unless another call did it, or the peer was closed.
+        if !used.is_closed() {
+            used.close().await;
+            let key = used.secret_key().clone();
+            let new = open(key, self.listen.as_deref(), relay, false).await?;
+            *self.endpoint.lock().unwrap() = new;
+        }
+        Ok(Some(right))
+    }
+
+    async fn reach(
+        &self,
+        host: EndpointId,
+        direct: &[SocketAddr],
+        protocol: Protocol,
+    ) -> Result<endpoint::Connection, LinkError> {
+        let relay = self.relay.lock().unwrap().clone();
+        let relay = relay.map(|relay| TransportAddr::Relay(relay.url));
+        let direct_ways = direct.iter().copied().map(TransportAddr::Ip);
+        let ways: Vec<_> = direct_ways.chain(relay).collect();
+        if ways.is_empty() {
+            let none = "no address of the Space is known here";
+            return Err(LinkError::Unreachable(none.into()));
+        }
+        let endpoint = self.endpoint();
+        let mut told = endpoint.home_relay_status();
+        let to = EndpointAddr::new(host).with_addrs(ways);
+        let dial = endpoint.connect(to, protocol.name());
+        tokio::pin!(dial);
+        let end = tokio::time::sleep(DIAL);
+        tokio::pin!(end);
+        // It goes on trying in silence at a relay that said no.
+        let mut refusal = None;
+        loop {
+            if refusal.is_none()
+                && let RelayState::Refused(why) = self.relay()
+            {
+                if direct.is_empty() {
+                    return Err(turned_away(&why));
+                }
+                refusal = Some(why);
+                let soon = tokio::time::Instant::now() + AFTER_REFUSAL;
+                let sooner = end.deadline().min(soon);
+                end.as_mut().reset(sooner);
+            }
+            tokio::select! {
+                biased;
+                made = &mut dial => return made.map_err(|e| match (e, &refusal) {
+                    (e, Some(why)) if timed_out(&e) => turned_away(why),
+                    (e, _) => not_made(e),
+                }),
+                () = &mut end => return Err(match refusal {
+                    Some(why) => turned_away(&why),
+                    None => late(),
+                }),
+                Ok(_) = told.updated() => {}
+            }
+        }
+    }
+
+    pub(crate) async fn accept(&self) -> Option<endpoint::Incoming> {
+        self.endpoint().accept().await
+    }
+
+    /// Say that this machine changed networks or woke up. On a phone nothing else notices.
+    pub async fn network_change(&self) {
+        self.endpoint().network_change().await;
+    }
+
+    /// End all its connections, and give the others time to hear of it.
+    pub async fn close(&self) {
+        let _one = self.anew.lock().await;
+        self.endpoint().close().await;
+        self.held.lock().unwrap().take();
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        let (endpoint, held) = (self.endpoint(), self.held.clone());
+        if let Ok(runtime) = tokio::runtime::Handle::try_current()
+            && !endpoint.is_closed()
+        {
+            runtime.spawn(async move {
+                endpoint.close().await;
+                drop(held);
+            });
+        }
+    }
+}
+
+async fn open(
+    key: SecretKey,
+    listen: Option<&[SocketAddr]>,
+    relay: Option<RelayConfig>,
+    accepts: bool,
+) -> Result<Endpoint, LinkError> {
+    let roots = tokio::task::spawn_blocking(trust).await;
+    let transport = QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS))
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .stream_receive_window(VarInt::from_u32(STREAM_WINDOW))
+        .receive_window(VarInt::from_u32(WINDOW))
+        .default_path_max_idle_timeout(PATH_IDLE)
+        .default_path_keep_alive_interval(PATH_BEAT);
+    let mut net_report = NetReportConfig::default();
+    // It would ask port 80 of the relay's machine.
+    net_report.captive_portal_check = false;
+    // Empty, not disabled, without a relay: one can be added later only then.
+    let map: RelayMap = relay.into_iter().collect();
+    let mut builder = Endpoint::builder(presets::Minimal)
+        .transport_config(transport.build())
+        .secret_key(key)
+        .relay_mode(RelayMode::Custom(map))
+        // An earlier one lets a relay pass this side's signature on to another relay.
+        .min_relay_protocol_version(RelayProtocolVersion::V3)
+        .portmapper_config(PortmapperConfig::Disabled)
+        .net_report_config(net_report)
+        .ca_tls_config(roots.map_err(io::Error::other)?)
+        .dns_resolver(DnsResolver::custom(crate::dns::SystemResolver::default()));
+    if accepts {
+        builder = builder.alpns(Protocol::ALL.map(|p| p.name().to_vec()).into());
+    }
+    if let Some(listen) = listen {
+        builder = builder.clear_ip_transports();
+        for at in listen {
+            // Not every machine has IPv6.
+            let needed = at.is_ipv4() || listen.iter().all(SocketAddr::is_ipv6);
+            builder = builder
+                .bind_addr_with_opts(*at, BindOpts::default().set_is_required(needed))
+                .map_err(|e| LinkError::Unreachable(e.to_string()))?;
+        }
+    }
+    let endpoint = (builder.bind().await).map_err(|e| LinkError::Io(io::Error::other(e)))?;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    tokio::spawn(notice_sleep(endpoint.clone()));
+    Ok(endpoint)
+}
+
+/// What this machine trusts, and the usual authorities: a phone does not tell a library which it
+/// trusts.
+fn trust() -> CaTlsConfig {
+    CaTlsConfig::embedded().with_extra_roots(rustls_native_certs::load_native_certs().certs)
+}
+
+fn config(relay: &Relay) -> Result<RelayConfig, LinkError> {
+    // Neither the address nor the parser's message: a grant could be in them.
+    let wrong = || LinkError::Unreachable("the relay's address is not valid".into());
+    let url: RelayUrl = relay.url.parse().map_err(|_| wrong())?;
+    if !matches!(url.scheme(), "https" | "http") || url.host_str().is_none() {
+        return Err(wrong());
+    }
+    let secure = url.scheme() == "https";
+    let mut config = RelayConfig::from(url);
+    if !secure {
+        // It tells a peer its public address, but only with a certificate.
+        config.quic = None;
+    }
+    Ok(match &relay.grant {
+        Some(grant) => config.with_auth_token(grant.clone()),
+        None => config,
+    })
+}
+
+fn state(relay: &RelayUrl, told: &[endpoint::RelayStatus]) -> RelayState {
+    let Some(status) = told.iter().find(|status| status.url() == relay) else {
+        return RelayState::Connecting;
+    };
+    if status.is_connected() {
+        RelayState::Connected
+    } else if let Some(why) = status.auth_denied_reason() {
+        // Its words, on their way to a terminal.
+        RelayState::Refused(why.chars().filter(|c| !c.is_control()).take(200).collect())
+    } else if status.last_error().is_some() {
+        RelayState::Failed
+    } else {
+        RelayState::Connecting
+    }
+}
+
+/// Whether the machine slept between two looks at its clocks, `tick` apart. Which of the two goes on
+/// meanwhile is different on each system.
+fn slept(wall: (SystemTime, SystemTime), mono: (Instant, Instant), tick: Duration) -> bool {
+    let most = tick + Duration::from_secs(4);
+    wall.1
+        .duration_since(wall.0)
+        .is_ok_and(|passed| passed > most)
+        || mono.1.saturating_duration_since(mono.0) > most
+}
+
+/// Its addresses and ways are old after a sleep.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn notice_sleep(endpoint: Endpoint) {
+    const TICK: Duration = Duration::from_secs(2);
+    let closed = endpoint.closed();
+    let watch = async {
+        let mut last = (SystemTime::now(), Instant::now());
+        loop {
+            tokio::time::sleep(TICK).await;
+            let now = (SystemTime::now(), Instant::now());
+            if slept((last.0, now.0), (last.1, now.1), TICK) {
+                endpoint.network_change().await;
+            }
+            last = now;
+        }
+    };
+    tokio::select! {
+        () = closed => {}
+        () = watch => {}
+    }
+}
+
+/// A connection to a peer that has proved to hold its key.
+#[derive(Clone)]
+pub struct Connection {
+    inner: endpoint::Connection,
+    protocol: Protocol,
+    /// Kept as long as what goes through it.
+    _peer: Option<Arc<Peer>>,
+}
+
+/// Bytes in both directions, one of many on a connection.
+pub type Stream = Join<RecvStream, SendStream>;
+
+impl Connection {
+    /// One that was let in.
+    pub(crate) fn accepted(inner: endpoint::Connection) -> Option<Self> {
+        let protocol = (Protocol::ALL.into_iter()).find(|p| p.name() == inner.alpn())?;
+        Some(Self {
+            inner,
+            protocol,
+            _peer: None,
+        })
+    }
+
+    /// The public key that the other side holds.
+    pub fn peer(&self) -> PublicKey {
+        *self.inner.remote_id().as_bytes()
+    }
+
+    pub fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+
+    /// How it goes now. It can change at any time.
+    pub fn way(&self) -> Option<Way> {
+        let paths = self.inner.paths();
+        let path =
+            (paths.iter().find(|path| path.is_selected())).or_else(|| paths.iter().next())?;
+        Some(match path.remote_addr() {
+            TransportAddr::Ip(at) => crate::remote::way(at.ip()),
+            _ => Way::Relay,
+        })
+    }
+
+    /// Open a stream. The other side hears of it with the first bytes, which are sent at once.
+    pub async fn open(&self, class: Class) -> Result<Stream, LinkError> {
+        let opened = timeout(DIAL, self.inner.open_bi()).await;
+        let (mut send, recv) = opened.map_err(|_| late())?.map_err(|e| lost(&e))?;
+        let _ = send.set_priority(class.priority());
+        (send.write_all(&[class as u8]).await).map_err(|e| self.not_written(e))?;
+        Ok(join(recv, send))
+    }
+
+    /// The stream that the other side opens within `patience`, for an exchange on one alone.
+    pub async fn accept(&self, patience: Duration) -> Option<(Class, Stream)> {
+        classed(timeout(patience, self.next()).await.ok()??).await
+    }
+
+    /// The next stream that the other side opened, not yet with its class.
+    pub(crate) async fn next(&self) -> Option<(SendStream, RecvStream)> {
+        self.inner.accept_bi().await.ok()
+    }
+
+    /// Wait until it ended, and say why.
+    pub async fn closed(&self) -> LinkError {
+        lost(&self.inner.closed().await)
+    }
+
+    /// End it for good. The other side is told why.
+    pub(crate) fn refuse(&self, why: &SeiError) {
+        // A long one is cut off on its way, and then says only that it was a refusal.
+        let why = serde_json::to_vec(why).unwrap_or_default();
+        self.inner.close(VarInt::from_u32(REFUSED), &why);
+    }
+
+    /// End it. The other side can come back at once.
+    pub fn close(&self) {
+        self.inner.close(VarInt::from_u32(AGAIN), b"");
+    }
+
+    fn not_read(&self, e: ReadError) -> LinkError {
+        match e {
+            ReadError::Reset(code) if code == VarInt::from_u32(SLOW) => refused(
+                ErrorCode::SlowConsumer,
+                "this side did not read what it asked for",
+            ),
+            ReadError::ConnectionLost(e) => lost(&e),
+            e => LinkError::Unreachable(e.to_string()),
+        }
+    }
+
+    fn not_written(&self, e: WriteError) -> LinkError {
+        match e {
+            WriteError::ConnectionLost(e) => lost(&e),
+            e => LinkError::Unreachable(e.to_string()),
+        }
+    }
+
+    /// Carry what is said between `stream` and `local` until either ends. A side that does not read
+    /// loses the stream, and keeps the connection.
+    pub async fn carry(
+        &self,
+        stream: Stream,
+        local: impl AsyncRead + AsyncWrite,
+    ) -> Result<(), LinkError> {
+        let (mut recv, mut send) = stream.into_inner();
+        let (mut read, mut write) = tokio::io::split(local);
+        let inward = async {
+            let mut piece = vec![0; 64 << 10];
+            while let Some(n) = recv.read(&mut piece).await.map_err(|e| self.not_read(e))? {
+                write.write_all(&piece[..n]).await?;
+            }
+            write.shutdown().await?;
+            Ok(())
+        };
+        let outward = async {
+            let mut piece = vec![0; 64 << 10];
+            loop {
+                let n = read.read(&mut piece).await?;
+                if n == 0 {
+                    let _ = send.finish();
+                    // Closing the connection would throw away what has not arrived.
+                    let _ = timeout(LAST, send.stopped()).await;
+                    return Ok(());
+                }
+                match timeout(STALLED, send.write_all(&piece[..n])).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(WriteError::Stopped(_))) => return Ok(()),
+                    Ok(Err(e)) => return Err(self.not_written(e)),
+                    Err(_) => {
+                        let _ = send.reset(VarInt::from_u32(SLOW));
+                        return Err(refused(
+                            ErrorCode::SlowConsumer,
+                            "the other side does not read what it asked for",
+                        ));
+                    }
+                }
+            }
+        };
+        let cut = async {
+            let why = self.closed().await;
+            tokio::time::sleep(LEFT).await;
+            why
+        };
+        tokio::select! {
+            ended = inward => ended,
+            ended = outward => ended,
+            // Also while `local` does not take what arrived.
+            why = cut => Err(why),
+        }
+    }
+}
+
+/// The class that a stream begins with. One of a newer version waits behind the others.
+pub(crate) async fn classed((send, mut recv): (SendStream, RecvStream)) -> Option<(Class, Stream)> {
+    let mut first = [0];
+    (timeout(STALLED, recv.read_exact(&mut first)).await.ok()?).ok()?;
+    let class = match first[0] {
+        0 => Class::Control,
+        1 => Class::Terminal,
+        _ => Class::Bulk,
+    };
+    let _ = send.set_priority(class.priority());
+    Some((class, join(recv, send)))
+}
+
+pub(crate) fn error(code: ErrorCode, message: &str) -> SeiError {
+    SeiError {
+        code,
+        message: message.into(),
+        retryable: false,
+        details: None,
+    }
+}
+
+fn refused(code: ErrorCode, message: &str) -> LinkError {
+    LinkError::Refused(error(code, message))
+}
+
+fn late() -> LinkError {
+    LinkError::Unreachable("it did not answer in time".into())
+}
+
+fn turned_away(why: &str) -> LinkError {
+    LinkError::Unreachable(format!(
+        "it is not on this network, and the relay does not let this device through to it now: {why}"
+    ))
+}
+
+fn timed_out(e: &ConnectError) -> bool {
+    matches!(connection(e), Some(ConnectionError::TimedOut))
+}
+
+fn connection(e: &ConnectError) -> Option<&ConnectionError> {
+    match e {
+        ConnectError::Connection { source, .. }
+        | ConnectError::Connecting {
+            source: ConnectingError::ConnectionError { source, .. },
+            ..
+        } => Some(source),
+        _ => None,
+    }
+}
+
+fn not_made(e: ConnectError) -> LinkError {
+    connection(&e).map_or_else(|| LinkError::Unreachable(e.to_string()), lost)
+}
+
+/// Why a connection ended, or was never there.
+fn lost(e: &ConnectionError) -> LinkError {
+    // The alert for a certificate that was not expected: here, for another key.
+    let stranger = TransportErrorCode::crypto(48);
+    match e {
+        ConnectionError::ApplicationClosed(close)
+            if close.error_code == VarInt::from_u32(REFUSED) =>
+        {
+            let why = serde_json::from_slice(&close.reason);
+            LinkError::Refused(why.unwrap_or_else(|_| {
+                error(
+                    ErrorCode::Unauthorized,
+                    "the Space does not let this device in",
+                )
+            }))
+        }
+        ConnectionError::ApplicationClosed(_) => {
+            LinkError::Unreachable("it closed the connection".into())
+        }
+        ConnectionError::ConnectionClosed(close)
+            if close.error_code == TransportErrorCode::CONNECTION_REFUSED =>
+        {
+            LinkError::Unreachable("too many wait there to be let in; try again".into())
+        }
+        ConnectionError::TransportError(e) if e.code == stranger => refused(
+            ErrorCode::FingerprintMismatch,
+            "what answered is not the Space this device was paired with, so nothing was sent to \
+             it. If the Space's keys were replaced on purpose, pair again",
+        ),
+        ConnectionError::TimedOut => late(),
+        e => LinkError::Unreachable(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_jump_of_either_clock_is_a_sleep_and_a_late_look_is_not() {
+        let (wall, mono) = (SystemTime::now(), Instant::now());
+        let after = |w: u64, m: u64| {
+            slept(
+                (wall, wall + Duration::from_secs(w)),
+                (mono, mono + Duration::from_secs(m)),
+                Duration::from_secs(2),
+            )
+        };
+        assert!(!after(2, 2));
+        assert!(!after(5, 5));
+        assert!(after(600, 2));
+        assert!(after(2, 600));
+        // Somebody set the clock back.
+        assert!(!slept(
+            (wall, wall - Duration::from_secs(600)),
+            (mono, mono + Duration::from_secs(2)),
+            Duration::from_secs(2),
+        ));
+    }
+}

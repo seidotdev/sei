@@ -3,7 +3,7 @@
 //!
 //! Whoever carries them, a relay above all, may drop, delay, repeat or invent messages. So only
 //! what arrives sealed decides anything that lasts.
-use crate::{blob, frame, local::LinkError, offer::Paths, terminal};
+use crate::{blob, frame, local::LinkError, offer::Paths, peer::Way, terminal};
 use futures_util::{
     SinkExt, StreamExt,
     stream::{FuturesUnordered, SplitSink},
@@ -587,6 +587,15 @@ pub fn private(ip: IpAddr) -> bool {
                 || network(ip) == DeviceTransport::Tailscale
         }
         IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
+
+/// What a direct connection to `ip` is called.
+pub(crate) fn way(ip: IpAddr) -> Way {
+    match network(ip) {
+        DeviceTransport::Tailscale => Way::Tailscale,
+        _ if private(ip) => Way::Lan,
+        _ => Way::Direct,
     }
 }
 
