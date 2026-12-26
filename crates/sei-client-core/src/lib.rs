@@ -13,6 +13,8 @@ pub mod offer;
 pub mod push;
 pub mod rpc;
 #[cfg(target_arch = "wasm32")]
+mod way;
+#[cfg(target_arch = "wasm32")]
 mod web;
 
 use sei_types::error::{ErrorCode, SeiError};

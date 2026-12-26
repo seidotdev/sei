@@ -9,8 +9,8 @@ jobs:
         with:
           fetch-depth: 0
       - run: python3 scripts/check-public.py
-      # Sandbox workspaces need both, and Ubuntu keeps user namespaces from bubblewrap.
-      - run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      # Sandbox workspaces need bubblewrap, and Ubuntu keeps user namespaces from it. Some code for web pages is C.
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap clang llvm
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: rustup update stable --no-self-update
       - run: rustup target add wasm32-unknown-unknown
@@ -47,7 +47,7 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       - run: cargo install wasm-bindgen-cli --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')" --locked
-      - run: bash scripts/check-web.sh
+      - run: SEI_WEB_DRIVERS="chromedriver geckodriver" bash scripts/check-web.sh
       - run: bash scripts/check-example.sh
       - run: |
           mkdir jars

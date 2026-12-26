@@ -10,9 +10,14 @@ for features in --no-default-features --all-features; do
     fi
 done
 
-# A web page has neither files, processes, a database nor a socket of its own.
+# A web page has neither files, processes, a database nor a socket of its own. Only what connects it
+# needs tokio, in the parts that have none of these either: with the others, `mio` would be there.
+if cargo tree --locked -p sei-client-core -e normal | grep -Eq '(^|[[:space:]])tokio v[0-9]'; then
+    echo "sei-client-core must stay independent of the async runtime, except in a web page" >&2
+    exit 1
+fi
 tree=$(cargo tree --locked -p sei-client-core -e normal --target wasm32-unknown-unknown)
-if grep -Eq '(^|[[:space:]])(rusqlite|tokio|nix|sei-(store|control|worker|proxy|link)) v[0-9]' <<< "$tree"; then
+if grep -Eq '(^|[[:space:]])(rusqlite|mio|nix|sei-(store|control|worker|proxy|link)) v[0-9]' <<< "$tree"; then
     echo "sei-client-core must stay usable in a web page" >&2
     echo "$tree" >&2
     exit 1

@@ -4,7 +4,8 @@ export function load(source?: BufferSource | Response | URL | string): Promise<u
 export class SeiError extends Error {
   /** One of the protocol's error codes, such as `SCOPE_FORBIDDEN`. */
   code: string;
-  details?: unknown;
+  /** With `HOST_UNREACHABLE`, `reason` says why, if that is known. The SDK Quickstart lists them. */
+  details?: any;
   /** Whether trying again can help without anybody doing something first. */
   passes: boolean;
 }
@@ -17,6 +18,13 @@ export function newKey(): string;
  * keep it where only this page can read it.
  */
 export function pair(invitation: string, options?: { label?: string }): Promise<string>;
+
+/**
+ * The text to keep instead of `space`, when the Space uses another relay now or moved while this page
+ * was away. `link` is what `sei space link` prints, and is good for five minutes. This is no pairing:
+ * the device stays the same.
+ */
+export function moved(space: string, link: string): Promise<string>;
 
 export type Seen = { cursor?: string } & (
   | {
@@ -49,8 +57,7 @@ export class SeiClient {
   /**
    * The `fetch` to give to an AG-UI client: it sends one request, such as `POST /ag-ui`, to this
    * Space over a verified connection, whatever host the address names. It never sends a request
-   * twice. Requests made at the same time never wait for each other: each has a connection to
-   * itself until its answer was read to the end.
+   * twice. Requests made at the same time never wait for each other.
    */
   fetch: typeof fetch;
   /**

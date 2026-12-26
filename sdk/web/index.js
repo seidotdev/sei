@@ -1,23 +1,29 @@
-// The WebSocket around the shared protocol core. Nothing here can read what it carries.
-import init, { Follower, Link, addresses, backoff, invited, learned } from "./core.js";
+// What a page uses. The protocol is in `core.js`, and the connections of all tabs are in `hub.js`.
+import init, { Follower, Link, backoff, learned, moved as found, pair as enrol } from "./core.js";
+import { open, place } from "./hub.js";
 
-/** How long a Space may take to prove who it is. */
-const HANDSHAKE = 5000;
-/** A relay can lose the first message. */
-const RESEND = 1000;
-/** Better addresses start this much earlier. */
-const HEAD_START = 250;
-/** How long a connection for HTTP is used again. The Space lets go of it later. */
-const KEPT = 15000;
-const MOST_KEPT = 4;
+/** How long a Space may take to greet, with the time to find it. */
+const GREETING = 15000;
 /** How often a request with a key is asked again after its connection was lost. */
 const TRIES = 5;
+/** What a stream is for. The first goes first when not everything fits. */
+const CONTROL = 0;
+const TERMINAL = 1;
+const BULK = 2;
 
 let loading;
+let core;
 
 /** Load the core. Only needed where it does not lie next to this file, and before anything else. */
 export function load(source) {
-  return (loading ??= init(source && { module_or_path: source }));
+  return (loading ??= (async () => {
+    // As the worker can get it too.
+    if (typeof source === "string" || source instanceof URL) {
+      source = new URL(source, globalThis.location?.href).href;
+    } else if (source instanceof Response) source = await source.arrayBuffer();
+    core = source;
+    await init(source && { module_or_path: source });
+  })());
 }
 
 export class SeiError extends Error {
@@ -34,11 +40,15 @@ export class SeiError extends Error {
 const gone = (message) => new SeiError({ code: "HOST_UNREACHABLE", message, passes: true });
 
 /** What the core throws is JSON. */
+function rethrown(e) {
+  throw typeof e === "string" ? new SeiError(JSON.parse(e)) : e;
+}
+
 function made(call) {
   try {
     return call();
   } catch (e) {
-    throw typeof e === "string" ? new SeiError(JSON.parse(e)) : e;
+    rethrown(e);
   }
 }
 
@@ -47,97 +57,113 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 /** A key for one change. The same change asked for again with it is made once. */
 export const newKey = () => crypto.randomUUID();
 
-/** The first of the addresses that opens. */
-async function open(urls) {
-  const tried = [];
-  let found;
-  const tries = urls.map(async (url, i) => {
-    await sleep(i * HEAD_START);
-    if (found) throw gone("another one was faster");
-    const ws = new WebSocket(url);
-    tried.push(ws);
-    ws.binaryType = "arraybuffer";
-    await new Promise((opened, failed) => {
-      ws.onopen = opened;
-      ws.onerror = ws.onclose = failed;
-      setTimeout(failed, HANDSHAKE);
+let shared;
+
+/** Has a stream opened by the one who holds the connections, which is no part of this tab. */
+function hub() {
+  if (shared) return shared;
+  // A program has no tabs.
+  if (!globalThis.SharedWorker && globalThis.process?.versions?.node) return (shared = open);
+  if (!globalThis.SharedWorker || !globalThis.navigator?.locks) {
+    throw new SeiError({
+      code: "HOST_UNREACHABLE",
+      message:
+        "this browser cannot share one connection between its tabs. Use a newer one, such as " +
+        "Chrome 148 on Android, and open the page with https:// or on localhost",
+      details: { reason: "browser" },
+      passes: false,
     });
-    return (found ??= { ws, url });
-  });
-  try {
-    return await Promise.any(tries);
-  } catch {
-    throw gone("no address of the Space answers");
-  } finally {
-    for (const ws of tried) if (ws !== found?.ws) ws.close();
   }
+  let worker;
+  try {
+    // Bundlers look for exactly this.
+    worker = new SharedWorker(new URL("./hub.js", import.meta.url), { type: "module", name: "sei" });
+  } catch (e) {
+    if (!(e instanceof TypeError && globalThis.trustedTypes)) throw e;
+    const policy = trustedTypes.createPolicy("sei", { createScriptURL: (url) => url });
+    const url = policy.createScriptURL(new URL("./hub.js", import.meta.url).href);
+    worker = new SharedWorker(url, { type: "module", name: "sei" });
+  }
+  // Its file is not there, or the page does not allow it.
+  worker.onerror = () => {
+    shared = undefined;
+    const message = "the worker of @sei_dev/sdk, hub.js, could not be started";
+    const why = { code: "INTERNAL", message, passes: false };
+    for (const broken of wires) broken(new SeiError(why));
+  };
+  worker.port.postMessage({ core });
+  // Held for as long as this tab is there.
+  const lock = crypto.randomUUID();
+  navigator.locks.request(lock, () => {
+    worker.port.postMessage({ lock });
+    return new Promise(() => {});
+  });
+  return (shared = (stream) => worker.port.postMessage(stream, [stream.port]));
+}
+
+/** What to tell each open stream when the worker is gone. */
+const wires = new Set();
+
+/**
+ * Open a stream to the Space. `heard` gets the bytes that arrive, and `lost` why nothing more comes,
+ * unless this side closed it. `anew` is for a place that was just learned.
+ */
+function wire({ known, anew, kind }, heard, lost) {
+  const { port1: port, port2 } = new MessageChannel();
+  const close = () => {
+    if (wires.delete(broken)) port.postMessage(null);
+  };
+  const broken = (why) => {
+    if (!wires.has(broken)) return;
+    close();
+    lost(why);
+  };
+  port.onmessage = ({ data }) => {
+    if (typeof data === "string") broken(new SeiError(JSON.parse(data)));
+    else if (wires.has(broken)) heard(data);
+  };
+  hub()({ known, anew, kind, port: port2 });
+  wires.add(broken);
+  return { send: (bytes) => bytes.length && port.postMessage(bytes), close };
 }
 
 /**
- * Connect `machine()` to the Space, and hand on what its messages lead to. Resolves once it is
- * open, or paired. `heard` gets everything after that, and `lost` why it ended, unless this side
- * closed it.
+ * Greet the Space with `machine` over a stream. Resolves once it is open. `heard` gets everything
+ * after that, and `lost` why it ended, unless this side closed it.
  */
-async function connect(known, machine, heard, lost) {
-  const urls = JSON.parse(made(() => addresses(known)));
-  let why = gone("no address of the Space is known");
-  while (urls.length) {
-    const { ws, url } = await open(urls);
-    try {
-      return await greet(ws, made(machine), heard, lost);
-    } catch (e) {
-      ws.close();
-      // What holds on every way. Anything else can be another Space at the same address.
-      if (e.code === "DEVICE_REVOKED") throw e;
-      why = e;
-      urls.splice(urls.indexOf(url), 1);
-    }
-  }
-  throw why;
-}
-
-function greet(ws, machine, heard, lost) {
+function greet(to, machine, heard, lost) {
   return new Promise((opened, failed) => {
-    const flush = () => {
-      for (let message; (message = machine.outgoing()); ) ws.send(message);
-    };
-    const repeat = setInterval(() => (machine.repeat(), flush()), RESEND);
-    const late = setTimeout(() => end(gone("the Space did not answer in time")), HANDSHAKE);
     let greeting = true;
-    let over = false;
-    const close = () => {
-      over = true;
-      clearInterval(repeat);
-      clearTimeout(late);
-      ws.close();
-    };
+    const flush = () => over.send(machine.outgoing());
+    const late = setTimeout(() => end(gone("the Space did not answer in time")), GREETING);
     const end = (why) => {
-      if (over) return;
-      close();
+      clearTimeout(late);
+      over.close();
       if (greeting) failed(why);
       else lost(why);
     };
-    ws.onmessage = ({ data }) => {
-      if (over) return;
-      let told;
-      try {
-        told = made(() => machine.take(new Uint8Array(data)));
-        flush();
-      } catch (e) {
-        return end(e);
-      }
-      if (!told) return;
-      told = JSON.parse(told);
-      if (greeting && told.is === "stop") return end(new SeiError(told.error));
-      if (greeting && told.is === "again") return end(gone("the Space did not let this in"));
-      if (greeting) {
-        greeting = false;
-        clearInterval(repeat);
-        clearTimeout(late);
-        opened([told, { flush, close }]);
-      } else heard(told);
-    };
-    ws.onclose = ws.onerror = () => end(gone("the connection was lost"));
+    const over = wire(
+      to,
+      (bytes) => {
+        machine.hear(bytes);
+        try {
+          for (let told; (told = made(() => machine.happened())); ) {
+            told = JSON.parse(told);
+            if (greeting && told.is === "stop") throw new SeiError(told.error);
+            if (greeting && told.is === "again") throw gone("the Space did not let this in");
+            if (greeting) {
+              greeting = false;
+              clearTimeout(late);
+              flush();
+              opened([told.ready, { flush, close: over.close }]);
+            } else heard(told);
+          }
+        } catch (e) {
+          end(e);
+        }
+      },
+      end,
+    );
     flush();
   });
 }
@@ -148,16 +174,19 @@ function greet(ws, machine, heard, lost) {
  */
 export async function pair(invitation, { label = "Browser" } = {}) {
   await load();
-  const known = made(() => invited(invitation));
-  const nothing = () => {};
-  const [, wire] = await connect(
-    known,
-    () => Link.pair(known, invitation, label),
-    nothing,
-    nothing,
-  );
-  wire.close();
-  return known;
+  // Not for a browser that could not use it afterwards.
+  hub();
+  return enrol(invitation, label).catch(rethrown);
+}
+
+/**
+ * The text to keep instead of `space`, when the Space uses another relay now or moved while this page
+ * was away. `link` is what `sei space link` prints, and is good for five minutes. This is no pairing:
+ * the device stays the same.
+ */
+export async function moved(space, link) {
+  await load();
+  return made(() => found(space, link));
 }
 
 /** An HTTP/1.1 answer, read from the bytes that `more` gives. */
@@ -213,7 +242,7 @@ class Said {
     } while (chunked);
   }
 
-  /** `close` gets whether the answer was read to its end, so that another one can follow. */
+  /** `close` is called when no more of the answer is wanted. */
   async answer(close) {
     const status = Number((await this.#line()).split(" ")[1]);
     const headers = new Headers();
@@ -229,16 +258,15 @@ class Said {
           const { done, value } = await pieces.next();
           if (!done) return to.enqueue(value);
           to.close();
-          close(headers.get("connection") !== "close" && !this.#held.length);
         } catch (e) {
           to.error(e);
-          close(false);
         }
+        close();
       },
-      cancel: () => close(false),
+      cancel: close,
     });
     const empty = status === 204 || status === 304;
-    if (empty) close(false);
+    if (empty) close();
     return new Response(empty ? null : body, { status, headers });
   }
 }
@@ -249,7 +277,6 @@ export class SeiClient {
   #changed;
   #link;
   #waiting = new Map();
-  #kept = [];
 
   /** `changed` gets the text to keep from then on, when the Space can be found elsewhere. */
   constructor(known, { changed = () => {} } = {}) {
@@ -257,30 +284,28 @@ export class SeiClient {
     this.#changed = changed;
   }
 
-  /** Whether the Space is somewhere else now. */
-  #learn(ready) {
-    const { known, moved } = JSON.parse(made(() => learned(this.#known, JSON.stringify(ready))));
-    if (known !== this.#known) this.#changed((this.#known = known));
-    return moved;
-  }
-
-  async #connect(machine, heard, lost) {
+  async #connect(kind, machine, heard, lost) {
     await load();
     // More moves than that were not made while this page was away.
     for (let i = 0; i < 8; i++) {
-      const [told, wire] = await connect(this.#known, () => machine(this.#known), heard, lost);
-      if (!this.#learn(told.ready)) return wire;
-      wire.close();
+      const known = this.#known;
+      const [ready, over] = await greet({ known, kind, anew: i > 0 }, machine(), heard, lost);
+      const now = made(() => learned(known, JSON.stringify(ready)));
+      if (now !== known) this.#changed((this.#known = now));
+      if (place(now) === place(known)) return over;
+      // It is somewhere else now, or gave this device something else to show its relay.
+      over.close();
     }
     throw gone("the Space moves around");
   }
 
-  /** The one connection for requests. */
+  /** The one stream for requests, which nothing that lasts can hold up. */
   #open() {
     return (this.#link ??= (async () => {
       let link;
-      const wire = await this.#connect(
-        (known) => (link = new Link(known)),
+      const over = await this.#connect(
+        CONTROL,
+        () => (link = made(() => new Link())),
         ({ is, id, result, error }) => {
           const waiting = this.#waiting.get(id);
           this.#waiting.delete(id);
@@ -289,7 +314,7 @@ export class SeiClient {
         },
         (why) => this.#lost(why),
       );
-      return { link, wire };
+      return { link, over };
     })().catch((e) => {
       this.#link = undefined;
       throw Object.assign(e, { unasked: true });
@@ -311,11 +336,11 @@ export class SeiClient {
   async call(method, params = {}, { key } = {}) {
     for (let lost = 0; ; lost++) {
       try {
-        const { link, wire } = await this.#open();
+        const { link, over } = await this.#open();
         return await new Promise((done, failed) => {
           const id = made(() => link.ask(method, JSON.stringify(params), key));
           this.#waiting.set(id, { done, failed });
-          wire.flush();
+          over.flush();
         });
       } catch (e) {
         const again = e.code === "DAEMON_SHUTTING_DOWN" || (key && (e.unanswered || e.unasked));
@@ -328,8 +353,7 @@ export class SeiClient {
   /**
    * The `fetch` to give to an AG-UI client: it sends one request, such as `POST /ag-ui`, to this
    * Space over a verified connection, whatever host the address names. It never sends a request
-   * twice. Requests made at the same time never wait for each other: each has a connection to
-   * itself until its answer was read to the end.
+   * twice. Requests made at the same time never wait for each other.
    */
   fetch = async (input, init = {}) => {
     if (input instanceof Request) {
@@ -342,8 +366,8 @@ export class SeiClient {
     signal?.throwIfAborted();
     const sent = new Response(init.body ?? null);
     const headers = new Headers(init.headers);
-    const kind = sent.headers.get("content-type");
-    if (kind && !headers.has("content-type")) headers.set("content-type", kind);
+    const type = sent.headers.get("content-type");
+    if (type && !headers.has("content-type")) headers.set("content-type", type);
     const body = new Uint8Array(await sent.arrayBuffer());
     headers.set("host", "sei");
     headers.set("content-length", String(body.length));
@@ -352,75 +376,42 @@ export class SeiClient {
     const lines = [...headers].map(([name, value]) => `${name}: ${value}\r\n`).join("");
     const head = `${method} ${pathname}${search} HTTP/1.1\r\n${lines}\r\n`;
 
-    const line = this.#line() ?? (await this.#dial());
-    const stop = () => line.end(signal.reason);
-    signal?.addEventListener("abort", stop);
-    const close = (again) => {
-      signal?.removeEventListener("abort", stop);
-      if (!again || this.#kept.length >= MOST_KEPT) return line.end();
-      line.since = Date.now();
-      this.#kept.push(line);
-      const later = setTimeout(() => {
-        // Not if it was used meanwhile.
-        if (!this.#kept.includes(line) || Date.now() - line.since < KEPT) return;
-        this.#kept.splice(this.#kept.indexOf(line), 1);
-        line.end();
-      }, KEPT);
-      // It keeps no program running.
-      later.unref?.();
+    // This also learns where the Space is from now on.
+    await this.#open();
+    signal?.throwIfAborted();
+    const pieces = [];
+    let wake = () => {};
+    let why;
+    const over = wire(
+      { known: this.#known, kind: pathname.startsWith("/resources/") ? BULK : TERMINAL },
+      (bytes) => (pieces.push(bytes), wake()),
+      (reason) => ((why ??= reason), wake()),
+    );
+    const stop = () => {
+      why = signal.reason;
+      pieces.length = 0;
+      over.close();
+      wake();
     };
-    const said = new Said(() => line.more());
+    signal?.addEventListener("abort", stop);
+    const close = () => {
+      signal?.removeEventListener("abort", stop);
+      over.close();
+    };
+    const said = new Said(async () => {
+      while (!pieces.length && !why) await new Promise((said) => (wake = said));
+      if (!pieces.length) throw why;
+      return pieces.shift();
+    });
     try {
-      signal?.throwIfAborted();
-      line.send(new TextEncoder().encode(head));
-      line.send(body);
+      over.send(new TextEncoder().encode(head));
+      over.send(body);
       return await said.answer(close);
     } catch (e) {
-      close(false);
+      close();
       throw e;
     }
   };
-
-  /** A connection that can be used again. */
-  #line() {
-    for (let line; (line = this.#kept.pop()); ) {
-      if (!line.why && !line.pieces.length && Date.now() - line.since < KEPT) return line;
-      line.end();
-    }
-  }
-
-  /** A new connection for HTTP. */
-  async #dial() {
-    // This also learns where the Space is from now on.
-    await this.#open();
-    const line = {
-      pieces: [],
-      wake: () => {},
-      async more() {
-        while (!this.pieces.length && !this.why) await new Promise((said) => (this.wake = said));
-        if (this.why?.aborted || !this.pieces.length) throw this.why.reason;
-        return this.pieces.shift();
-      },
-      send(bytes) {
-        made(() => link.send(bytes));
-        wire.flush();
-      },
-      /** `reason` is why somebody gave up on it. */
-      end(reason) {
-        this.why ??= { aborted: reason !== undefined, reason: reason ?? gone("it was closed") };
-        wire.close();
-        this.wake();
-      },
-    };
-    let link;
-    const wire = await connect(
-      this.#known,
-      () => (link = Link.http(this.#known)),
-      () => (line.pieces.push(link.bytes()), line.wake()),
-      (reason) => ((line.why ??= { reason }), line.wake()),
-    ).then(([, wire]) => wire);
-    return line;
-  }
 
   /**
    * See what a Session did and does, until it has nothing more to do, also while the connection
@@ -434,23 +425,24 @@ export class SeiClient {
         const queue = [];
         let wake = () => {};
         const heard = (told) => (queue.push(told), wake());
-        let wire;
+        let over;
         try {
-          wire = await this.#connect(
-            (known) => (follower.connect(known), follower),
+          over = await this.#connect(
+            BULK,
+            () => (made(() => follower.connect()), follower),
             heard,
-            () => heard(JSON.parse(follower.lost())),
+            (why) => heard(why.passes ? JSON.parse(follower.lost()) : { error: why }),
           );
         } catch (e) {
           if (!e.passes) throw e;
           queue.push({ is: "again" });
         }
         try {
-          for (let over = false; !over; ) {
+          for (let ended = false; !ended; ) {
             while (!queue.length) await new Promise((said) => (wake = said));
             const { is, seen, cursor, error } = queue.shift();
             if (error) throw new SeiError(error);
-            over = is !== "seen";
+            ended = is !== "seen";
             if (seen) {
               lost = 0;
               yield { ...seen, cursor: cursor ?? undefined };
@@ -458,7 +450,7 @@ export class SeiClient {
             if (is === "end") return;
           }
         } finally {
-          wire?.close();
+          over?.close();
         }
         await sleep(backoff(lost));
       }
@@ -469,9 +461,8 @@ export class SeiClient {
 
   /** Close the connection for requests. The next request opens one again. */
   async close() {
-    for (const line of this.#kept.splice(0)) line.end();
     const open = await this.#link?.catch(() => {});
-    open?.wire.close();
+    open?.over.close();
     this.#lost(Object.assign(gone("the connection was closed"), { passes: false }));
   }
 }
