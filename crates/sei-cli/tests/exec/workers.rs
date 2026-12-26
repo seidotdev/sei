@@ -313,11 +313,11 @@ fn a_lost_connection_is_waited_for_and_a_lost_machine_is_replaced() {
         sent(&log).iter().filter(prompt).count()
     };
 
-    // The connection breaks and comes back: the same turn goes on, and nothing is sent again.
+    // The connection breaks and comes back, before the Space can know that it broke: the same turn
+    // goes on, and nothing is sent again.
     let (run, _) = task(home, &project, &at.0, &objective, &[]);
     wait_for("it to begin", || first.join("began").exists());
     one.lose();
-    wait_for("that to be seen", || worker(home, "one")["online"] == false);
     fs::write(first.join("go"), "").unwrap();
     wait_for("it to go on alone", || first.join("count").exists());
     assert!(!at.1.join("count").exists());

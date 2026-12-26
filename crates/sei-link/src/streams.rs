@@ -90,6 +90,13 @@ impl Opener {
         }
     }
 
+    /// End the connection, and with it every stream.
+    pub fn close(&self) {
+        if let Way::Peer(connection) = &self.0 {
+            connection.close();
+        }
+    }
+
     /// Resolves once the connection has ended.
     pub async fn closed(&self) {
         match &self.0 {
