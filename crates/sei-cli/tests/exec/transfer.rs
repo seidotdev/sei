@@ -1,6 +1,7 @@
 //! A Space that goes to another machine, is copied, or is brought back. Every machine here is a
 //! temporary directory.
-use super::remote::{configure, configure_far, paired, relay, run, there};
+use super::page::relay;
+use super::remote::{configure, configure_far, paired, run, there};
 use super::*;
 use std::io::Write;
 
@@ -85,7 +86,7 @@ pub fn used() -> (tempfile::TempDir, String, String) {
 #[test]
 fn a_moved_space_goes_on_in_one_place_only_and_paired_devices_follow() {
     let (from, project, session) = used();
-    let (relay, _) = relay();
+    let (relay, _) = relay(None, None);
     configure(from.path(), Some(&relay));
     let _from = Resident(from.path().to_owned());
     let (sent_on, _) = paired(from.path(), "sent on", &[]);
@@ -516,7 +517,7 @@ fn recovery_needs_the_code_and_the_last_state_and_ends_every_pairing() {
 #[test]
 fn a_change_of_relay_needs_no_new_pairing() {
     let (dir, _project, _) = used();
-    let ((first, at_first), (second, at_second)) = (relay(), relay());
+    let ((first, at_first), (second, at_second)) = (relay(None, None), relay(None, None));
     // Only the relay leads to the Space from where its devices are.
     let far = configure_far(dir.path(), Some(&first));
     let _stop = Resident(dir.path().to_owned());

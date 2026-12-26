@@ -70,7 +70,7 @@ async fn wire(to: String) -> (String, Arc<Trouble>) {
 }
 
 /// The IDs in the Session's history, in order.
-fn history(dir: &Path, session: &str) -> Vec<String> {
+pub fn history(dir: &Path, session: &str) -> Vec<String> {
     let rows = positions(dir, session).into_iter();
     rows.map(|(_, _, rest)| rest.split_whitespace().nth(1).unwrap().to_owned())
         .collect()
@@ -86,7 +86,7 @@ fn a_client_goes_on_over_a_network_that_fails_and_nothing_happens_twice() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap().to_string();
         let (far_end, trouble) = wire(at.clone()).await;
-        let server = quic::relay_at(listener, &far_end).await;
+        let server = page::relay_at(listener, &far_end).await;
         (server, format!("http://{at}"), far_end, trouble)
     });
     let _far = remote::configure_far(dir.path(), Some(&relay));
@@ -211,7 +211,9 @@ fn a_client_goes_on_over_a_network_that_fails_and_nothing_happens_twice() {
 #[test]
 fn one_application_uses_five_spaces_at_once_and_a_relay_that_dies_ends_none_of_it() {
     let runtime = deck::runtime();
-    let (server, relay, _) = runtime.block_on(quic::relay());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = format!("http://{}", listener.local_addr().unwrap());
+    let server = runtime.block_on(page::relay_at(listener, &relay));
     let spaces: Vec<_> = std::iter::repeat_with(space).take(5).collect();
     let homes: Vec<_> = spaces.iter().map(|(dir, ..)| dir.path()).collect();
     let _daemons: Vec<_> = (homes.iter())
@@ -247,7 +249,7 @@ fn one_application_uses_five_spaces_at_once_and_a_relay_that_dies_ends_none_of_i
         server.shutdown().await.unwrap();
         all_answer().await;
         // Its connection ends. An application that only sends HTTP hears of the new relay as well.
-        let (_other, other, _) = quic::relay().await;
+        let (other, _) = page::relay(None, None);
         let set = ["space", "set-relay", &other];
         assert_eq!(remote::run(homes[0], &set).0, 0);
         wait_for("it to end", || {
@@ -395,20 +397,6 @@ fn seen_by(mut command: Command) {
     let all: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(waiting(dir.path(), &session).len(), 1);
     assert_eq!(all, history(dir.path(), &session));
-}
-
-/// `SEI_WEB_SDK` is a folder where the npm package is installed; see `scripts/check-web.sh`.
-#[test]
-fn a_web_page_does_the_same_with_the_package_made_for_it() {
-    let Some(app) = std::env::var_os("SEI_WEB_SDK").map(PathBuf::from) else {
-        eprintln!("skipped: SEI_WEB_SDK is not set");
-        return;
-    };
-    let script = app.join("sdk.mjs");
-    fs::write(&script, include_str!("sdk.mjs")).unwrap();
-    let mut node = Command::new("node");
-    node.arg(&script);
-    seen_by(node);
 }
 
 /// A notice for a phone, which the applications below have to open.

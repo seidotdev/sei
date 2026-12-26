@@ -1,11 +1,9 @@
 //! Devices that reach a Space over encrypted connections of its own, directly and through a relay
 //! in this process that lets in whom a Space vouches for.
+use super::page::{Seen, relay};
 use super::remote::{configure, devices, run};
 use super::transfer::{PASS, done, receive, secret, stop, used};
 use super::*;
-use iroh_relay::server::{
-    Access, AccessControl, ClientRequest, RelayConfig, RelayUrls, Server, ServerConfig,
-};
 use sei_link::{
     frame,
     local::LinkError,
@@ -21,7 +19,7 @@ use sei_types::{envelope::Envelope, error::ErrorCode, schema::DeviceKind};
 use serde_json::{Value, json};
 use std::{
     net::{SocketAddr, UdpSocket},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 use tokio::time::{Instant as At, sleep, timeout};
 
@@ -30,49 +28,6 @@ const LONG: Duration = Duration::from_secs(20);
 
 fn now() -> u64 {
     std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()
-}
-
-/// Whom the relay let in, and with what.
-pub type Seen = Arc<Mutex<Vec<([u8; 32], Option<Verified>)>>>;
-
-#[derive(Debug)]
-struct Door(Seen);
-
-impl AccessControl for Door {
-    async fn on_connect(&self, request: &ClientRequest) -> Access {
-        let who = *request.endpoint_id().as_bytes();
-        let grant = request.auth_token();
-        let found = grant.as_ref().map(|grant| verify(grant, &who, now(), &[]));
-        match found.transpose() {
-            Ok(found) => {
-                self.0.lock().unwrap().push((who, found));
-                Access::Allow
-            }
-            Err(e) => Access::Deny {
-                reason: Some(e.to_string()),
-            },
-        }
-    }
-}
-
-pub async fn relay() -> (Server, String, Seen) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let (server, seen) = relay_at(listener, &url).await;
-    (server, url, seen)
-}
-
-/// One that others know as `url` too.
-pub async fn relay_at(listener: std::net::TcpListener, url: &str) -> (Server, Seen) {
-    let seen = Seen::default();
-    let own = format!("http://{}", listener.local_addr().unwrap());
-    let mut config = RelayConfig::from_http_listener(listener).unwrap();
-    config.access = Arc::new(Door(seen.clone()));
-    config.relay_urls =
-        Some(RelayUrls::new([own, url.into()].map(|url| url.parse().unwrap())).unwrap());
-    let mut all = ServerConfig::default();
-    all.relay = Some(config);
-    (Server::spawn(all).await.unwrap(), seen)
 }
 
 /// Ask the Space on its own machine.
@@ -521,8 +476,8 @@ async fn follow_link(phone: &mut Phone, dir: &Path) {
 async fn devices_come_through_the_relay_that_the_space_names_and_follow_it_to_another() {
     let (dir, _repo, _project) = space();
     let dir = dir.path();
-    let (_first, first, seen) = relay().await;
-    let (_second, second, seen_later) = relay().await;
+    let (first, seen) = relay(None, None);
+    let (second, seen_later) = relay(None, None);
     configure(dir, Some(&first));
     let _daemon = resident(dir, &dir.join("turns.log"));
     let (mut far, offer) = Phone::new(&invite(dir, json!({})).await, true).await;
@@ -537,13 +492,18 @@ async fn devices_come_through_the_relay_that_the_space_names_and_follow_it_to_an
     assert_eq!(list["devices"][0]["way"], "relay");
     {
         let seen = seen.lock().unwrap();
-        let of = |who| seen.iter().filter(move |(key, _)| *key == who);
-        assert!(of(space).all(|(_, shown)| shown.is_none()));
+        let of = |who| {
+            seen.iter().filter_map(move |event| match event {
+                Seen::Came(key, shown) if *key == who => Some(*shown),
+                _ => None,
+            })
+        };
+        assert!(of(space).all(|shown| shown.is_none()));
         let (key, _) = far.known.endpoint_keys().unwrap();
         let key = *sei_relay_grant::SigningKey::from_bytes(&key)
             .verifying_key()
             .as_bytes();
-        let shown: Vec<_> = of(key).filter_map(|(_, shown)| *shown).collect();
+        let shown: Vec<_> = of(key).flatten().collect();
         assert!(matches!(shown[0], Verified::Provisional { .. }));
         assert_eq!(shown.last(), Some(&Verified::Device { space }));
     }
@@ -569,7 +529,8 @@ async fn devices_come_through_the_relay_that_the_space_names_and_follow_it_to_an
     let over = far.come().await.unwrap();
     assert_eq!(grant(&far.known), Verified::Device { space });
     assert_eq!(devices(dir).len(), 2);
-    assert!(seen_later.lock().unwrap().len() > 1);
+    let came = |event: &&Seen| matches!(event, Seen::Came(..));
+    assert!(seen_later.lock().unwrap().iter().filter(came).count() > 1);
 
     // Offline it leaves the relay, and goes on where `listen` says.
     let (code, _, said) = run(dir, &["daemon", "start", "--offline"]);
@@ -672,7 +633,7 @@ async fn a_worker_is_asked_for_work_and_asks_for_nothing_itself() {
 async fn devices_follow_a_move_and_a_recovery_lets_none_of_them_in() {
     let (from, _project, _session) = used();
     let from = from.path();
-    let (_relay, relay, _) = relay().await;
+    let (relay, _) = relay(None, None);
     configure(from, Some(&relay));
     let _from = Resident(from.to_owned());
     let start = |dir: &Path| done(run(dir, &["daemon", "start"]));

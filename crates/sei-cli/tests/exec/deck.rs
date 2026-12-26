@@ -101,7 +101,7 @@ fn a_deck_works_through_a_relay_that_learns_nothing_and_never_in_the_open() {
     let (_server, relay, heard) = runtime.block_on(async {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (relay, heard) = tap(listener.local_addr().unwrap().to_string()).await;
-        (quic::relay_at(listener, &relay).await, relay, heard)
+        (page::relay_at(listener, &relay).await, relay, heard)
     });
     // Nobody can connect directly, as on another network, so the relay is what is left.
     let far = remote::configure_far(home, Some(&relay));

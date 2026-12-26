@@ -20,7 +20,7 @@ fn an_application_that_others_made_does_all_that_a_person_does_with_a_space() {
     let config = format!(
         "listen = \"127.0.0.1:0\"\n[relay]\nendpoint = \"{}\"\n[[credentials]]\nname = \"scout\"\n\
          kind = \"ag-ui\"\nurl = \"http://127.0.0.1:{port}/talk\"\nauth = \"env://AGENT_KEY\"\n",
-        remote::relay().0
+        page::relay(None, None).0
     );
     fs::write(home.join("space/config.toml"), config).unwrap();
     let mut start = command(home, "hang", &["daemon", "start"]);
@@ -66,5 +66,4 @@ fn an_application_that_others_made_does_all_that_a_person_does_with_a_space() {
     left.retain(|one| one["revoked_at"].is_null());
     let labels: Vec<_> = left.iter().map(|one| one["label"].clone()).collect();
     assert_eq!(labels, [json!("desk")], "the phone was revoked");
-    assert_eq!(left[0]["last_transport"], "e2ee_relay");
 }

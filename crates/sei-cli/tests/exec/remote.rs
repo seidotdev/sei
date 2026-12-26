@@ -4,20 +4,6 @@ use sei_link::{local::LinkError, offer::Offer};
 use sei_types::error::ErrorCode;
 use std::net::UdpSocket;
 
-/// A relay in this process, for the rest of the test run, and whom it let in.
-pub fn relay() -> (String, quic::Seen) {
-    let (told, at) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(async {
-            let (_server, url, seen) = quic::relay().await;
-            told.send((url, seen)).unwrap();
-            std::future::pending::<()>().await;
-        });
-    });
-    at.recv().unwrap()
-}
-
 /// The settings of a Space that devices reach on this machine only, and through `relay`.
 pub fn configure(dir: &Path, relay: Option<&str>) {
     drop(configure_far(dir, relay));
@@ -90,7 +76,7 @@ pub fn there(device: &Path, args: &[&str]) -> (i32, String, String) {
 #[test]
 fn an_invitation_lets_one_device_in_once_and_ends_after_five_wrong_tokens() {
     let (dir, _repo, _project) = space();
-    configure(dir.path(), Some(&relay().0));
+    configure(dir.path(), Some(&page::relay(None, None).0));
     // Also when this fails: a paired device keeps the daemon up.
     let _stop = Resident(dir.path().to_owned());
     for preset in ["admin", "member", "observer"] {

@@ -1,6 +1,6 @@
 //! Terminals in workspaces, used here and from a paired device. They run a plain `sh` that reads
 //! nobody's settings.
-use super::remote::{configure, paired, relay, run, there};
+use super::remote::{configure, paired, run, there};
 use super::*;
 use sei_link::terminal::Said;
 use sei_types::id::WorkspaceSurfaceId;
@@ -339,7 +339,7 @@ fn a_terminal_ends_with_its_workspace_or_when_sei_is_stopped() {
 fn a_device_types_only_with_the_whole_space_and_never_after_it_is_revoked() {
     let (dir, _repo, project) = space();
     let dir = dir.path();
-    configure(dir, Some(&relay().0));
+    configure(dir, Some(&page::relay(None, None).0));
     let _daemon = start(dir);
     let other = dir.join("other");
     git_repo(&other);

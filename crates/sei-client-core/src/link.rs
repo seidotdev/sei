@@ -1,191 +1,108 @@
-//! One connection to a Space, for whoever carries its messages. The carrier sends what
-//! [`Link::outgoing`] gives, in that order, and hands over each message that arrives.
+//! Requests over one stream of bytes to a Space, for whoever carries those bytes: what
+//! [`Link::outgoing`] gives goes out in that order, and what arrives goes to [`Link::hear`].
 use crate::{
     Error,
-    hail::{Greeting, Hail, READY, Standing},
-    known::Known,
-    offer::Offer,
     rpc::{self, Heard, Told},
 };
-use sei_crypto::{Channel, Secure};
-use sei_types::{envelope::Envelope, schema::DeviceKind};
+use sei_types::envelope::Envelope;
 use serde_json::Value;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 
-/// What a message that arrived led to.
+/// What something that arrived led to.
 pub enum Happened {
-    /// The Space let this device in. The connection has done its work.
-    Paired,
     /// Requests can be made now. This is the answer to `session.hello`.
     Open(Value),
-    /// A connection for HTTP is there.
-    Ready,
-    /// More of what the Space says in HTTP.
-    Http(Vec<u8>),
     Told(u64, Told),
     Done(u64, Result<Value, Error>),
 }
 
-enum State {
-    Hailing(Hail),
-    Pairing(Secure),
-    Greeting(Secure),
-    Open(Secure),
-    Http(Secure),
-    Over,
-}
-
-/// What a connection is for.
-enum Use {
-    Pair,
-    /// Requests of this kind of client.
-    Ask(String),
-    Http,
-}
-
 pub struct Link {
-    state: State,
-    for_: Use,
+    open: bool,
     asked: u64,
     waiting: BTreeSet<u64>,
-    outgoing: VecDeque<Vec<u8>>,
+    outgoing: Vec<u8>,
+    /// What arrived and was not looked at yet.
+    heard: Vec<u8>,
 }
 
 /// The number of the request that greets.
 const HELLO: u64 = 0;
-/// How much HTTP is sealed at a time. The other side gets nothing of a piece before all of it.
-const PIECE: usize = 60 << 10;
+/// The longest frame that a Space sends or takes.
+const MAX_FRAME: usize = 4 << 20;
 
 impl Link {
-    /// Connect to a Space this device is paired with. `kind` says what sort of client it is.
-    pub fn open(known: &Known, kind: &str) -> Result<Self, Error> {
-        Self::start(known, Use::Ask(kind.to_owned()), &Greeting::default())
-    }
-
-    /// The same, to say HTTP/1.1 over it as over any other byte stream.
-    pub fn http(known: &Known) -> Result<Self, Error> {
-        Self::start(known, Use::Http, &Greeting::default())
-    }
-
-    /// Answer an invitation.
-    pub fn pair(
-        known: &Known,
-        offer: &Offer,
-        label: &str,
-        kind: DeviceKind,
-    ) -> Result<Self, Error> {
-        Self::start(known, Use::Pair, &offer.greeting(label, kind))
-    }
-
-    fn start(known: &Known, for_: Use, greeting: &Greeting) -> Result<Self, Error> {
-        let (me, host) = known.keys().map_err(|e| Error::Broken(e.to_string()))?;
-        let hail = Hail::new(&me, &host, greeting)?;
-        Ok(Self {
-            outgoing: [hail.first.clone()].into(),
-            state: State::Hailing(hail),
-            for_,
+    /// Greet the Space. `kind` says what sort of client this is.
+    pub fn open(kind: &str) -> Result<Self, Error> {
+        let mut link = Self {
+            open: false,
             asked: HELLO,
             waiting: BTreeSet::new(),
-        })
+            outgoing: Vec::new(),
+            heard: Vec::new(),
+        };
+        let hello = rpc::hello(kind, env!("CARGO_PKG_VERSION"));
+        link.say(&rpc::request(
+            HELLO.to_string(),
+            "session.hello",
+            hello,
+            None,
+        ))?;
+        Ok(link)
     }
 
-    /// The next message to send, until there is none.
-    pub fn outgoing(&mut self) -> Option<Vec<u8>> {
-        self.outgoing.pop_front()
-    }
-
-    /// Say the first message again, if nothing answered yet: a relay may have lost it.
-    pub fn repeat(&mut self) {
-        if let State::Hailing(hail) = &self.state {
-            self.outgoing.push_back(hail.first.clone());
-        }
+    /// The bytes to send now. There may be none.
+    pub fn outgoing(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.outgoing)
     }
 
     /// Ask something of an open connection. Returns the request's number.
     pub fn ask(&mut self, method: &str, params: Value, key: Option<String>) -> Result<u64, Error> {
-        let State::Open(secure) = &mut self.state else {
+        if !self.open {
             return Err(Error::Unreachable("the connection is not open".into()));
-        };
-        self.asked += 1;
-        let request = rpc::request(self.asked.to_string(), method, params, key);
-        self.outgoing.extend(seal(secure, &request)?);
-        self.waiting.insert(self.asked);
-        Ok(self.asked)
+        }
+        let id = self.asked + 1;
+        self.say(&rpc::request(id.to_string(), method, params, key))?;
+        self.asked = id;
+        self.waiting.insert(id);
+        Ok(id)
     }
 
-    /// Say more in HTTP.
-    pub fn send(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let State::Http(secure) = &mut self.state else {
-            return Err(Error::Unreachable("the connection is not open".into()));
-        };
-        for piece in bytes.chunks(PIECE) {
-            self.outgoing.extend(secure.seal(Channel::Http, piece)?);
-        }
+    fn say(&mut self, frame: &Envelope) -> Result<(), Error> {
+        let body = serde_json::to_vec(frame).map_err(|e| Error::Broken(e.to_string()))?;
+        self.outgoing.extend(framed(&body)?);
         Ok(())
     }
 
-    /// Take a message. After an error nothing more comes of this connection, and every request
-    /// that waits has no answer: whether it was carried out is not known.
-    pub fn take(&mut self, message: &[u8]) -> Result<Option<Happened>, Error> {
-        let state = std::mem::replace(&mut self.state, State::Over);
-        let (state, happened) = match state {
-            State::Hailing(hail) => {
-                let (mut secure, standing) = hail.answered(message)?;
-                self.outgoing.extend(secure.seal(Channel::Rpc, READY)?);
-                match (standing, &self.for_) {
-                    (Standing::Pairing, _) => (State::Pairing(secure), None),
-                    // An invitation used by this very device: its first answer was lost.
-                    (_, Use::Pair) => (State::Over, Some(Happened::Paired)),
-                    (_, Use::Http) => (State::Http(secure), Some(Happened::Ready)),
-                    (_, Use::Ask(kind)) => {
-                        let hello = rpc::hello(kind, env!("CARGO_PKG_VERSION"));
-                        let hello = rpc::request(HELLO.to_string(), "session.hello", hello, None);
-                        self.outgoing.extend(seal(&mut secure, &hello)?);
-                        (State::Greeting(secure), None)
-                    }
-                }
+    /// Take over bytes that arrived. [`Link::happened`] says what they led to.
+    pub fn hear(&mut self, bytes: &[u8]) {
+        self.heard.extend_from_slice(bytes);
+    }
+
+    /// What arrived led to this, and possibly to more. After an error nothing more comes of this
+    /// connection, and every request that waits has no answer: whether it was carried out is not
+    /// known.
+    pub fn happened(&mut self) -> Result<Option<Happened>, Error> {
+        while let Some(body) = unframed(&mut self.heard)? {
+            // Pieces of files and terminals are no JSON. This client never asks for them.
+            if body.first() != Some(&b'{') {
+                continue;
             }
-            State::Pairing(mut secure) => match secure.open(message)? {
-                None => (State::Pairing(secure), None),
-                Some((_, body)) => {
-                    let answer: Value = read(&body)?;
-                    if let Ok(refused) = serde_json::from_value(answer["error"].clone()) {
-                        return Err(Error::Refused(refused));
-                    }
-                    (State::Over, Some(Happened::Paired))
-                }
-            },
-            State::Greeting(mut secure) => match secure.open(message)? {
-                None => (State::Greeting(secure), None),
-                Some((_, body)) => match rpc::heard(&HELLO.to_string(), read(&body)?)? {
+            let happened = match self.open {
+                true => self.heard(read(&body)?)?,
+                false => match rpc::heard(&HELLO.to_string(), read(&body)?)? {
                     Heard::Done(ready) => {
                         rpc::fits(&ready)?;
-                        (State::Open(secure), Some(Happened::Open(ready)))
+                        self.open = true;
+                        Some(Happened::Open(ready))
                     }
-                    _ => (State::Greeting(secure), None),
+                    _ => None,
                 },
-            },
-            State::Open(mut secure) => {
-                let opened = secure.open(message)?;
-                let happened = match opened {
-                    Some((Channel::Rpc, body)) => self.heard(read(&body)?)?,
-                    _ => None,
-                };
-                (State::Open(secure), happened)
+            };
+            if happened.is_some() {
+                return Ok(happened);
             }
-            State::Http(mut secure) => {
-                let happened = match secure.open(message)? {
-                    Some((Channel::Http, body)) => Some(Happened::Http(body)),
-                    // It says why the connection ends.
-                    Some((Channel::Rpc, body)) => self.heard(read(&body)?)?,
-                    _ => None,
-                };
-                (State::Http(secure), happened)
-            }
-            State::Over => return Err(Error::Unreachable("the connection is over".into())),
-        };
-        self.state = state;
-        Ok(happened)
+        }
+        Ok(None)
     }
 
     fn heard(&mut self, frame: Envelope) -> Result<Option<Happened>, Error> {
@@ -208,132 +125,113 @@ impl Link {
     }
 }
 
-fn seal(secure: &mut Secure, frame: &Envelope) -> Result<Vec<Vec<u8>>, Error> {
-    let body = serde_json::to_vec(frame).map_err(|e| Error::Broken(e.to_string()))?;
-    Ok(secure.seal(Channel::Rpc, &body)?)
+/// `body` with its length before it.
+pub(crate) fn framed(body: &[u8]) -> Result<Vec<u8>, Error> {
+    if body.len() > MAX_FRAME {
+        let why = "that is more than fits in one request, which is 4 MiB";
+        return Err(Error::refused(
+            sei_types::error::ErrorCode::InvalidParams,
+            why,
+        ));
+    }
+    Ok([&(body.len() as u32).to_be_bytes(), body].concat())
 }
 
-fn read<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
-    serde_json::from_slice(body)
-        .map_err(|_| Error::Broken("the Space said something that makes no sense here".into()))
+/// Take the first frame out of what was `heard`, if all of it is there.
+pub(crate) fn unframed(heard: &mut Vec<u8>) -> Result<Option<Vec<u8>>, Error> {
+    let Some((length, rest)) = heard.split_first_chunk() else {
+        return Ok(None);
+    };
+    let length = u32::from_be_bytes(*length) as usize;
+    if length > MAX_FRAME {
+        return Err(senseless());
+    }
+    let Some(body) = rest.get(..length).map(<[u8]>::to_vec) else {
+        return Ok(None);
+    };
+    heard.drain(..4 + length);
+    Ok(Some(body))
+}
+
+pub(crate) fn read<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
+    serde_json::from_slice(body).map_err(|_| senseless())
+}
+
+fn senseless() -> Error {
+    Error::Broken("the Space said something that makes no sense here".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use data_encoding::BASE64;
-    use sei_crypto::{Identity, Responder};
-    use sei_types::error::ErrorCode;
     use serde_json::json;
 
-    /// A Space that lets the device in as `standing`.
-    fn answered(link: &mut Link, host: &Identity, standing: Standing) -> (Secure, Vec<u8>) {
-        let first = link.outgoing().unwrap();
-        // A relay lost it, so it goes out again, as it was.
-        link.repeat();
-        assert_eq!(link.outgoing().as_ref(), Some(&first));
-        let said = Responder::read(host, &first).unwrap();
-        (said.answer(json!(standing).to_string().as_bytes())).unwrap()
+    /// What the client says, which must be whole frames.
+    fn said(link: &mut Link) -> Vec<Value> {
+        let mut bytes = link.outgoing();
+        let mut all = Vec::new();
+        while let Some(body) = unframed(&mut bytes).unwrap() {
+            all.push(serde_json::from_slice(&body).unwrap());
+        }
+        assert!(bytes.is_empty());
+        all
     }
 
-    fn known(host: &Identity) -> (Known, Offer) {
-        let offer = Offer {
-            key: BASE64.encode(&host.public()),
-            offer: "o".into(),
-            token: "t".into(),
-            ..Offer::default()
-        };
-        (Known::new("web", &offer).unwrap(), offer)
+    fn frame(value: &Value) -> Vec<u8> {
+        framed(value.to_string().as_bytes()).unwrap()
     }
 
-    fn heard(space: &mut Secure, link: &mut Link) -> Value {
-        let (_, body) = space.open(&link.outgoing().unwrap()).unwrap().unwrap();
-        serde_json::from_slice(&body).unwrap()
-    }
-
-    fn say(space: &mut Secure, link: &mut Link, frame: &Value) -> Result<Option<Happened>, Error> {
-        let mut sealed = space
-            .seal(Channel::Rpc, frame.to_string().as_bytes())
-            .unwrap();
-        link.take(&sealed.remove(0))
+    fn ready(version: u64) -> Vec<u8> {
+        frame(&json!({ "t": "res", "id": "0", "ok": true,
+            "result": { "protocol_version": version, "daemon_version": "9" } }))
     }
 
     #[test]
-    fn a_connection_opens_only_to_the_space_it_was_paired_with_if_both_understand_each_other() {
-        let host = Identity::generate().unwrap();
-        let (known, _) = known(&host);
-        let ready = |version: u64| {
-            json!({ "t": "res", "id": "0", "ok": true,
-                "result": { "protocol_version": version, "daemon_version": "9" } })
-        };
-        let mut link = Link::open(&known, "web").unwrap();
+    fn requests_and_answers_come_out_whole_however_their_bytes_arrive() {
+        let mut link = Link::open("web").unwrap();
         assert!(link.ask("m", json!({}), None).is_err(), "it is not open");
-        let (mut space, answer) = answered(&mut link, &host, Standing::Paired);
-        assert!(link.take(&answer).unwrap().is_none());
-        assert_eq!(heard(&mut space, &mut link), json!({ "ready": true }));
-        assert_eq!(heard(&mut space, &mut link)["method"], "session.hello");
-        let opened = say(&mut space, &mut link, &ready(1)).unwrap();
-        assert!(matches!(opened, Some(Happened::Open(_))));
+        assert_eq!(said(&mut link)[0]["method"], "session.hello");
+        let ready = ready(1);
+        for byte in &ready[..ready.len() - 1] {
+            link.hear(&[*byte]);
+            assert!(link.happened().unwrap().is_none());
+        }
+        link.hear(&ready[ready.len() - 1..]);
+        assert!(matches!(link.happened(), Ok(Some(Happened::Open(_)))));
 
-        // Two requests at once, answered in the other order.
-        let (a, b) = (
-            link.ask("a", json!({}), Some("key".into())).unwrap(),
-            link.ask("b", json!({}), None).unwrap(),
-        );
-        assert_eq!(heard(&mut space, &mut link)["idempotency_key"], "key");
+        // Two requests at once, answered in the other order, and in one piece.
+        let a = link.ask("a", json!({}), Some("key".into())).unwrap();
+        let b = link.ask("b", json!({}), None).unwrap();
+        let asked = said(&mut link);
+        assert_eq!(asked[0]["idempotency_key"], "key");
+        assert_eq!(asked[1]["method"], "b");
         let no = json!({ "t": "res", "id": b.to_string(), "ok": false,
             "error": { "code": "CARD_CLOSED", "message": "no", "retryable": false } });
-        let Some(Happened::Done(id, Err(e))) = say(&mut space, &mut link, &no).unwrap() else {
+        let yes = json!({ "t": "res", "id": a.to_string(), "ok": true, "result": 7 });
+        link.hear(&[frame(&no), framed(b"\x03 a file").unwrap(), frame(&yes)].concat());
+        let Ok(Some(Happened::Done(id, Err(e)))) = link.happened() else {
             panic!("it was not refused");
         };
         assert!(id == b && !e.passes());
-        let yes = json!({ "t": "res", "id": a.to_string(), "ok": true, "result": 7 });
-        let done = say(&mut space, &mut link, &yes).unwrap();
-        assert!(matches!(done, Some(Happened::Done(id, Ok(Value::Number(_)))) if id == a));
+        let done = link.happened();
+        assert!(matches!(done, Ok(Some(Happened::Done(id, Ok(Value::Number(_))))) if id == a));
+        assert!(link.happened().unwrap().is_none());
         // It leaves: that is about no request, and the end of this connection.
         let bye = json!({ "t": "res", "id": "", "ok": false,
             "error": { "code": "DAEMON_SHUTTING_DOWN", "message": "bye", "retryable": true } });
-        assert!(say(&mut space, &mut link, &bye).err().unwrap().passes());
-        assert!(link.take(b"more").is_err());
-
-        let mut link = Link::open(&known, "web").unwrap();
-        let (mut space, answer) = answered(&mut link, &host, Standing::Paired);
-        link.take(&answer).unwrap();
-        for _ in 0..2 {
-            heard(&mut space, &mut link);
-        }
-        let newer = say(&mut space, &mut link, &ready(9)).err().unwrap();
-        assert!(newer.to_string().contains("Upgrade this client"), "{newer}");
-
-        let mut link = Link::open(&known, "web").unwrap();
-        let (_, answer) = answered(&mut link, &host, Standing::Revoked);
-        let revoked = link.take(&answer).err().unwrap();
-        assert!(matches!(&revoked, Error::Refused(e) if e.code == ErrorCode::DeviceRevoked));
-        assert!(!revoked.passes());
-
-        let mut link = Link::open(&known, "web").unwrap();
-        let stranger = link.take(&answer).err().unwrap();
-        assert!(matches!(&stranger, Error::Refused(e) if e.code == ErrorCode::FingerprintMismatch));
-        assert!(link.outgoing().is_some() && link.outgoing().is_none());
+        link.hear(&frame(&bye));
+        assert!(link.happened().err().unwrap().passes());
     }
 
     #[test]
-    fn an_invitation_that_the_space_refuses_pairs_nothing() {
-        let host = Identity::generate().unwrap();
-        let (known, offer) = known(&host);
-        for (answer, paired) in [
-            (json!({ "ok": true }), true),
-            (
-                json!({ "error": { "code": "UNAUTHORIZED", "message": "no", "retryable": false } }),
-                false,
-            ),
-        ] {
-            let mut link = Link::pair(&known, &offer, "page", DeviceKind::Web).unwrap();
-            let (mut space, hail) = answered(&mut link, &host, Standing::Pairing);
-            assert!(link.take(&hail).unwrap().is_none());
-            assert_eq!(heard(&mut space, &mut link), json!({ "ready": true }));
-            let said = say(&mut space, &mut link, &answer);
-            assert_eq!(matches!(said, Ok(Some(Happened::Paired))), paired);
-        }
+    fn a_space_that_this_client_cannot_understand_is_not_used() {
+        let mut link = Link::open("web").unwrap();
+        link.hear(&ready(9));
+        let newer = link.happened().err().unwrap();
+        assert!(newer.to_string().contains("Upgrade this client"), "{newer}");
+        // No room is made for a frame that nobody sends.
+        let mut link = Link::open("web").unwrap();
+        link.hear(&u32::MAX.to_be_bytes());
+        assert!(matches!(link.happened(), Err(Error::Broken(_))));
     }
 }
