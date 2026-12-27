@@ -746,6 +746,60 @@ async fn a_relay_that_blocks_is_left_alone_and_one_without_the_space_is_not() {
     }
 }
 
+/// Lets all in until it is told why not.
+#[derive(Clone, Debug, Default)]
+struct Shuts(Arc<Mutex<Option<String>>>);
+
+impl AccessControl for Shuts {
+    async fn on_connect(&self, _: &ClientRequest) -> Access {
+        match self.0.lock().unwrap().clone() {
+            Some(why) => Access::Deny { reason: Some(why) },
+            None => Access::Allow,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_relay_that_stops_until_a_day_takes_no_direct_connection_with_it() {
+    let door = Shuts::default();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let (server, relay) = relay_with(listener, door.clone()).await;
+    let here = run(Some(&here()), Some(&relay), Limits::default()).await;
+    let phone = device(None, Some(&relay)).await;
+    here.space.set(phone.key(), Some(1));
+    assert_eq!(phone.relay_answer().await, RelayState::Connected);
+    let over = here.dial(&phone, Protocol::Deck).await.unwrap();
+    assert_ne!(over.way(), Some(Way::Relay));
+
+    let tomorrow = time::OffsetDateTime::now_utc().date().next_day().unwrap();
+    let why = format!("month-used-up: open again on {tomorrow}");
+    *door.0.lock().unwrap() = Some(why.clone());
+    server.shutdown().await.unwrap();
+    let listener = std::net::TcpListener::bind(at).unwrap();
+    let (server, _) = relay_with(listener, door).await;
+    let refused = RelayState::Refused(why);
+    timeout(LONG, async {
+        while here.peer.relay() != refused || phone.relay() != refused {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both are told");
+    // Until both have given the relay up, and longer than a way may be silent.
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(20) {
+        echo(&over, b"the same connection").await.unwrap();
+        sleep(Duration::from_millis(500)).await;
+    }
+    over.close();
+    let over = here.dial(&phone, Protocol::Deck).await.unwrap();
+    echo(&over, b"a new one").await.unwrap();
+    phone.close().await;
+    here.stop().await;
+    server.shutdown().await.unwrap();
+}
+
 /// The test starts itself again, since what a process trusts is told to it from outside.
 #[tokio::test]
 #[expect(deprecated)] // `ring` has no post-quantum key exchange, which is all it says.
