@@ -23,10 +23,16 @@
 //! The Space's side of the connections: who gets in, for how long, and how fast somebody is out
 //! again.
 use crate::peer::{Class, Connection, Peer, Protocol, Stream, classed, error};
+use iroh::endpoint::IncomingAddr;
 use sei_types::error::{ErrorCode, SeiError};
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv6Addr},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
-    sync::{Semaphore, watch},
+    sync::watch,
     task::JoinSet,
     time::{Instant, sleep_until, timeout_at},
 };
@@ -66,7 +72,7 @@ pub trait Host: Send + Sync + 'static {
 /// What those may take that are not known to be paired.
 #[derive(Clone, Copy)]
 pub struct Limits {
-    /// Connections at once.
+    /// Connections at once that have yet to say who they are, and as many again that pair.
     pub unknown: usize,
     /// Time for each, from its first packet.
     pub patience: Duration,
@@ -75,9 +81,80 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            unknown: 64,
+            unknown: 256,
             patience: Duration::from_secs(15),
         }
+    }
+}
+
+/// Where a connection comes from: an address, the network of one for IPv6, where everybody has many,
+/// or `None` for all that come through a relay, where a key costs nothing.
+type Source = Option<IpAddr>;
+
+fn source(at: &IncomingAddr) -> Source {
+    let IncomingAddr::Ip(at) = at else {
+        return None;
+    };
+    Some(match at.ip().to_canonical() {
+        IpAddr::V6(at) => Ipv6Addr::from_bits(at.to_bits() >> 64 << 64).into(),
+        at => at,
+    })
+}
+
+/// So many connections at once. One more is always let in: strangers that hold every place would
+/// keep the paired devices out. Whoever has the most then loses the one that is there for longest.
+struct Places {
+    most: usize,
+    /// The oldest first. Each hears that it lost its place when its sender is dropped.
+    held: Mutex<Vec<(Source, watch::Sender<()>)>>,
+}
+
+struct Place {
+    lost: watch::Receiver<()>,
+    of: Arc<Places>,
+}
+
+impl Places {
+    fn new(most: usize) -> Arc<Self> {
+        let held = Mutex::default();
+        Arc::new(Self { most, held })
+    }
+
+    fn half_full(&self) -> bool {
+        self.held.lock().unwrap().len() >= self.most / 2
+    }
+
+    fn take(self: &Arc<Self>, source: Source) -> Place {
+        let mut held = self.held.lock().unwrap();
+        if held.len() >= self.most {
+            let mut has = HashMap::new();
+            for (source, _) in held.iter() {
+                *has.entry(*source).or_insert(0) += 1;
+            }
+            let most = has.values().max();
+            if let Some(out) = (held.iter()).position(|(source, _)| has.get(source) == most) {
+                held.remove(out);
+            }
+        }
+        let (keep, lost) = watch::channel(());
+        held.push((source, keep));
+        Place {
+            lost,
+            of: self.clone(),
+        }
+    }
+}
+
+impl Place {
+    async fn lost(&mut self) {
+        while self.lost.changed().await.is_ok() {}
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut held = self.of.held.lock().unwrap();
+        held.retain(|(_, keep)| !keep.subscribe().same_channel(&self.lost));
     }
 }
 
@@ -92,7 +169,7 @@ pub async fn serve<H: Host>(
     mut closing: watch::Receiver<bool>,
     limits: Limits,
 ) {
-    let unknown = Arc::new(Semaphore::new(limits.unknown));
+    let (unknown, pairing) = (Places::new(limits.unknown), Places::new(limits.unknown));
     let mut connections = JoinSet::new();
     let ends = closing.clone();
     loop {
@@ -102,10 +179,17 @@ pub async fn serve<H: Host>(
             Some(_) = connections.join_next() => {}
             incoming = peer.accept() => {
                 let Some(incoming) = incoming else { break };
-                let Ok(slot) = unknown.clone().try_acquire_owned() else {
-                    incoming.refuse();
+                let at = incoming.remote_addr();
+                // A false address costs its sender nothing. A true one can answer first.
+                if unknown.half_full()
+                    && matches!(at, IncomingAddr::Ip(_))
+                    && !incoming.remote_addr_validated()
+                {
+                    let _ = incoming.retry();
                     continue;
-                };
+                }
+                let source = source(&at);
+                let (mut place, pairing) = (unknown.take(source), pairing.clone());
                 let deadline = Instant::now() + limits.patience;
                 // Before it is asked who this is, so that no change after that is missed, not even
                 // one during the handshake. Many changes are told as one, and never as none.
@@ -115,14 +199,24 @@ pub async fn serve<H: Host>(
                 connections.spawn(async move {
                     let made = tokio::select! {
                         made = timeout_at(deadline, incoming) => made,
+                        () = place.lost() => return,
                         // One that was given up in the middle would hold this up to the deadline.
                         () = turned(&mut ends) => return,
                     };
-                    if let Ok(Ok(made)) = made
-                        && let Some(who) = Connection::accepted(made)
-                        && let Some(access) = meet(&*host, &who, deadline).await
-                    {
-                        drop(slot);
+                    let Ok(Ok(made)) = made else { return };
+                    let Some(who) = Connection::accepted(made) else { return };
+                    // It may take its time, and must not do so in the way of a paired device.
+                    if who.protocol() == Protocol::Pair {
+                        place = pairing.take(source);
+                    }
+                    let over = async {
+                        tokio::select! {
+                            () = sleep_until(deadline) => {}
+                            () = place.lost() => {}
+                        }
+                    };
+                    if let Some(access) = meet(&*host, &who, over).await {
+                        drop(place);
                         serve_paired(&host, &who, access, changed, ends).await;
                     }
                 });
@@ -132,28 +226,40 @@ pub async fn serve<H: Host>(
     while connections.join_next().await.is_some() {}
 }
 
-/// Find out who it is, and be done with everybody who is not paired.
-async fn meet<H: Host>(host: &H, who: &Connection, deadline: Instant) -> Option<H::Access> {
-    match timeout_at(deadline, host.access(who)).await {
-        Ok(Answer::Refused(why)) => who.refuse(&why),
-        Ok(Answer::Later) | Err(_) => who.close(),
-        Ok(_) if who.protocol() == Protocol::Pair => {
+/// Find out who it is, and be done with everybody who is not paired, at the latest when it is `over`.
+async fn meet<H: Host>(
+    host: &H,
+    who: &Connection,
+    over: impl Future<Output = ()>,
+) -> Option<H::Access> {
+    tokio::pin!(over);
+    let answer = tokio::select! {
+        answer = host.access(who) => answer,
+        () = &mut over => Answer::Later,
+    };
+    match answer {
+        Answer::Refused(why) => who.refuse(&why),
+        Answer::Later => who.close(),
+        _ if who.protocol() == Protocol::Pair => {
             let pairing = host.pair(who);
             tokio::pin!(pairing);
             tokio::select! {
                 () = &mut pairing => {
                     // It leaves when it has the answer.
-                    let _ = timeout_at(deadline, who.closed()).await;
+                    tokio::select! {
+                        _ = who.closed() => {}
+                        () = &mut over => {}
+                    }
                     who.close();
                 }
-                () = sleep_until(deadline) => {
+                () = &mut over => {
                     who.close();
                     pairing.await;
                 }
             }
         }
-        Ok(Answer::Paired(access)) => return Some(access),
-        Ok(Answer::Unknown) => who.refuse(&stranger()),
+        Answer::Paired(access) => return Some(access),
+        Answer::Unknown => who.refuse(&stranger()),
     }
     None
 }
@@ -215,4 +321,39 @@ async fn serve_paired<H: Host>(
 
 async fn turned(closing: &mut watch::Receiver<bool>) {
     let _ = closing.wait_for(|closing| *closing).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whoever_has_the_most_places_loses_the_oldest() {
+        let at = |at: &str| source(&IncomingAddr::Ip(format!("{at}:1").parse().unwrap()));
+        let relay = "https://relay.example".parse().unwrap();
+        let endpoint_id = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let relayed = source(&IncomingAddr::Relay {
+            url: relay,
+            endpoint_id,
+        });
+        let places = Places::new(6);
+        let lost = |place: &Place| place.lost.has_changed().is_err();
+        let one = places.take(at("192.0.2.1"));
+        // Two addresses of one network, and one that is written in both ways.
+        let net = ["[2001:db8::1]", "[2001:db8::2:0:0:1]"].map(|one| places.take(at(one)));
+        let both = ["192.0.2.2", "[::ffff:192.0.2.2]"].map(|one| places.take(at(one)));
+        let through = places.take(relayed);
+        assert!(places.half_full());
+
+        let next = places.take(at("192.0.2.3"));
+        assert!(lost(&net[0]), "the oldest of those that have two");
+        let last = places.take(relayed);
+        assert!(lost(&both[0]) && !lost(&through));
+        let stay = [&one, &net[1], &both[1], &through, &next, &last];
+        assert!(!stay.into_iter().any(lost));
+        // One that has lost its place gives up no other one.
+        drop(net);
+        drop(both);
+        assert_eq!(places.held.lock().unwrap().len(), 4);
+    }
 }

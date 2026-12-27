@@ -378,25 +378,24 @@ async fn an_invitation_lets_one_device_in_and_ends_after_five_wrong_tokens() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn no_more_than_64_that_nobody_knows_wait_at_once() {
+async fn those_that_hold_all_places_keep_nobody_out() {
     let (dir, _repo, _project) = space();
     let dir = dir.path();
     configure(dir, None);
     let _daemon = resident(dir, &dir.join("turns.log"));
+    let (mut paired, _) = Phone::paired(dir, false).await;
     let (phone, offer) = Phone::new(&invite(dir, json!({})).await, false).await;
+    let (stranger, _) = Phone::new(&invite(dir, json!({})).await, false).await;
     let mut waiting = Vec::new();
-    for _ in 0..64 {
-        waiting.push(phone.dial(Protocol::Pair).await.unwrap());
+    for _ in 0..256 {
+        waiting.push(stranger.dial(Protocol::Pair).await.unwrap());
     }
-    match phone.dial(Protocol::Pair).await {
-        Err(LinkError::Unreachable(why)) => assert!(why.contains("too many"), "{why}"),
-        _ => panic!("one more got in"),
-    }
-    waiting.pop().unwrap().close();
-    until("the place to be free", async || {
-        phone.ask_to_pair(&offer, DeviceKind::Ios).await.is_ok()
-    })
-    .await;
+    paired.come().await.unwrap();
+    assert!(!waiting.iter().any(Connection::is_closed));
+    phone.ask_to_pair(&offer, DeviceKind::Ios).await.unwrap();
+    // The one that was there for longest made room.
+    ended(&waiting[0]).await;
+    assert!(!waiting[255].is_closed());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
