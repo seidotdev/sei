@@ -18,7 +18,10 @@ use std::{
     net::{SocketAddr, TcpListener},
     os::unix::fs::PermissionsExt,
     process::Child,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 use tokio::time::{sleep, timeout};
 
@@ -210,7 +213,7 @@ fn login(dir: &Path) -> (Child, String) {
     (login, said)
 }
 
-fn sign_in(dir: &Path, service: &Service, account: u8) {
+pub(super) fn sign_in(dir: &Path, service: &Service, account: u8) {
     let (mut waits, _) = login(dir);
     service.confirm(account);
     assert!(waits.wait().unwrap().success());
@@ -357,13 +360,14 @@ async fn the_owner_signs_in_once_and_no_device_has_to_do_anything_for_it() {
     }
 }
 
-/// A STUN server that sees everybody at 203.0.113.8:1024, as with a router that changes ports. It keeps
-/// from which ports it was asked.
-fn stun() -> (String, Arc<Mutex<Vec<u16>>>) {
+/// A STUN server that sees everybody at port 1024 of 203.0.113.8, as with a router that changes ports,
+/// or of another address with that last number. It keeps from which ports it was asked.
+pub(super) fn stun() -> (String, Arc<Mutex<Vec<u16>>>, Arc<AtomicU8>) {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let at = socket.local_addr().unwrap().to_string();
     let asked: Arc<Mutex<Vec<u16>>> = Arc::default();
-    let own = asked.clone();
+    let last = Arc::new(AtomicU8::new(8));
+    let (own, says) = (asked.clone(), last.clone());
     std::thread::spawn(move || {
         let mut ask = [0; 64];
         while let Ok((n, from)) = socket.recv_from(&mut ask) {
@@ -371,11 +375,12 @@ fn stun() -> (String, Arc<Mutex<Vec<u16>>>) {
             own.lock().unwrap().push(from.port());
             let mut answer = [&[1, 1, 0, 12], &ask[4..20], &[0, 0x20, 0, 8, 0, 1]].concat();
             answer.extend((1024_u16 ^ 0x2112).to_be_bytes());
-            answer.extend((0xcb00_7108_u32 ^ 0x2112_a442).to_be_bytes());
+            let ip = 0xcb00_7100 | u32::from(says.load(Ordering::SeqCst));
+            answer.extend((ip ^ 0x2112_a442).to_be_bytes());
             let _ = socket.send_to(&answer, from);
         }
     });
-    (at, asked)
+    (at, asked, last)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -385,7 +390,7 @@ async fn a_space_opens_its_port_anew_once_to_find_out_its_public_address() {
     super::remote::configure(dir, None);
     let service = Service::start();
     let (server, at, _door) = official(None).await;
-    let (stun, asked) = stun();
+    let (stun, asked, _) = stun();
     let up = |more: &[&str]| {
         let mut start = command(dir, "hang", &[&["daemon", "start"], more].concat());
         start.env("SEI_TEST_LOOPBACK", "1");

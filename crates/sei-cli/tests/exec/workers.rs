@@ -3,6 +3,7 @@ use super::super::proxy::{MODEL_KEY, start_with};
 use super::super::purging::{end, permit};
 use super::*;
 use std::process::Child;
+use std::sync::{Arc, Mutex, atomic::Ordering};
 
 struct Machine {
     dir: tempfile::TempDir,
@@ -383,6 +384,91 @@ fn a_machine_waits_for_its_space_while_another_one_answers_there() {
     drop(up);
     let _up = resident(home, &home.join("turns.log"));
     wait_for("it to be back", || said("sei: connected") == 2);
+}
+
+/// As when the Space's laptop goes to another network: its relay is lost for a moment, it has another
+/// public address then, and to find that out its port is opened anew under everybody.
+#[test]
+fn another_public_address_of_the_space_ends_no_turn_and_nobody_has_to_do_anything() {
+    let (dir, project, _log, _service, up) = ready();
+    let home = dir.path();
+    drop(up);
+    let runtime = deck::runtime();
+    let service = relay::Service::start();
+    let (server, at, _door) = runtime.block_on(relay::official(None));
+    let (stun, asked, last) = relay::stun();
+    let mut start = command(home, "hang", &["daemon", "start"]);
+    start.env("SEI_TEST_LOOPBACK", "1");
+    start.env("SEI_TEST_OFFICIAL", format!("{} http://{at}", service.url));
+    start.env("SEI_TEST_STUN", &stun);
+    start.env("FAKE_TURNS_LOG", home.join("turns.log"));
+    assert!(start.output().unwrap().status.success());
+    let _up = Resident(home.to_owned());
+    relay::sign_in(home, &service, 7);
+    let one = Machine::new(home, "one");
+    let place = on(home, &project, "one");
+    let copy = one.copy(home, &place.1);
+    let objective = format!("fake:web {}", waits("echo x >>count"));
+    let (run, task) = task(home, &project, &place.0, &objective, &[]);
+    wait_for("it to begin", || copy.join("began").exists());
+
+    let session = runs(home, &task)[0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let device = tempfile::tempdir().unwrap();
+    let link = remote::invite(home, &[]);
+    let kind = sei_client::DeviceKind::Ios;
+    (runtime.block_on(sei_client::pair(device.path(), &link, "work", "app", kind))).unwrap();
+    let _inside = runtime.enter();
+    let following = sei_client::Client::new(device.path(), Some("work")).follow(&session, None);
+    // How often it caught up, and what it saw.
+    let seen = Arc::new(Mutex::new((0, Vec::new())));
+    let own = seen.clone();
+    let follower = runtime.spawn(async move {
+        while let Some((what, _)) = following.next().await.unwrap() {
+            let mut own = own.lock().unwrap();
+            match what {
+                sei_client::Seen::CaughtUp => own.0 += 1,
+                sei_client::Seen::Event { event, .. } => {
+                    own.1.push(event["id"].as_str().unwrap().to_owned());
+                }
+                _ => {}
+            }
+        }
+    });
+    let caught_up = || seen.lock().unwrap().0;
+    wait_for("the device to look on", || caught_up() == 1);
+
+    let before = asked.lock().unwrap().len();
+    last.store(9, Ordering::SeqCst);
+    runtime.block_on(server.shutdown()).unwrap();
+    let _relay = runtime.block_on(relay::official(Some(at)));
+    // From a port of its own first, and then from the one that it opens anew.
+    wait_for("the port to be opened anew", || {
+        let asked = asked.lock().unwrap();
+        asked[before..].iter().any(|port| *port != asked[before])
+    });
+    wait_for("the machine to be back", || {
+        let log = fs::read_to_string(one.dir.path().join("run.log"));
+        log.unwrap().matches("sei: connected").count() > 1
+    });
+    wait_for("the device to be back", || caught_up() > 1);
+    assert!(copy.join("began").exists(), "the turn waited for all that");
+
+    fs::write(copy.join("go"), "").unwrap();
+    let out = run.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(fs::read_to_string(place.1.join("count")).unwrap(), "x\n");
+    let runs = runs(home, &task);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["attempts"].as_array().unwrap().len(), 1);
+    let turns = copy.ancestors().nth(2).unwrap().join("home/turns.log");
+    let prompts = sent(&turns);
+    let prompts = prompts.iter().filter(|line| line.starts_with("prompt:"));
+    assert_eq!(prompts.count(), 1);
+    wait_for("the device to see the end", || follower.is_finished());
+    assert_eq!(seen.lock().unwrap().1, sdk::history(home, &session));
 }
 
 #[test]
