@@ -936,9 +936,23 @@ async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
             }
         }
     };
+    // At once, also while the other one waits for the network to settle.
+    let hear = async {
+        let mut relays = endpoint.home_relay_status();
+        loop {
+            let relay = care.relay.lock().unwrap().clone();
+            if let Some(relay) = relay {
+                answer(endpoint.id(), &relay, &relays.get());
+            }
+            if relays.updated().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
     tokio::select! {
         () = endpoint.closed() => {}
         () = watch => {}
+        () = hear => {}
     }
 }
 
