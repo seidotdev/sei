@@ -203,6 +203,8 @@ pub(super) async fn collect(shared: &View, params: &Value) -> Result<Value, SeiE
     if sei_relay_grant::space_of(certificate) != Some(space.public()) {
         return Err(unusable("what it gave is no certificate for this Space"));
     }
+    // As for any other relay.
+    network.stamp(shared).map_err(internal)?;
     write_private(&shared.path.join(peers::CERTIFICATE), &certificate, true).map_err(internal)?;
     // What the Owner did last counts, also after choosing a relay of their own.
     if (network.meeting(shared)).is_none_or(|at| at.theirs != network.official) {

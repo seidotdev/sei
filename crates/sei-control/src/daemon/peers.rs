@@ -168,13 +168,13 @@ impl Network {
     }
 
     /// Where devices can find this Space now.
-    pub(super) async fn paths(&self, shared: &Shared) -> Paths {
-        self.placed(shared).await.0
+    pub(super) async fn paths(&self, shared: &Shared) -> io::Result<Paths> {
+        Ok(self.placed(shared).await?.0)
     }
 
     /// The same, and since when they have been these, in milliseconds since 1970. After a start that
-    /// is now. 0 if that could not be written down: then a device keeps the time that it knows.
-    pub(super) async fn placed(&self, shared: &Shared) -> (Paths, i64) {
+    /// is now. Without a time nobody may hear of them: an old link would lead back from there.
+    pub(super) async fn placed(&self, shared: &Shared) -> io::Result<(Paths, i64)> {
         // Held while looking: whoever looked first must not be the one that has the later time.
         let mut placed = self.placed.lock().await;
         let paths = Paths {
@@ -185,14 +185,8 @@ impl Network {
             },
         };
         match &*placed {
-            Some(known) if known.0 == paths => known.clone(),
-            _ => match self.stamp(shared) {
-                Ok(since) => placed.insert((paths, since)).clone(),
-                Err(e) => {
-                    crate::log!("sei: no time for the addresses of this Space: {e}");
-                    (paths, 0)
-                }
-            },
+            Some(known) if known.0 == paths => Ok(known.clone()),
+            _ => Ok(placed.insert((paths, self.stamp(shared)?)).clone()),
         }
     }
 
@@ -662,6 +656,8 @@ pub(super) async fn set_relay(shared: &View, params: &Value) -> Result<Value, Se
             return Err(error(ErrorCode::HostUnreachable, &why));
         }
     }
+    // Without a time nobody could hear of it, and who comes only by the old one would lose its way.
+    network.stamp(shared).map_err(internal)?;
     network.choose(shared, &relay.theirs).map_err(internal)?;
     network.changed.send_replace(());
     Ok(json!({ "relay": relay.theirs }))

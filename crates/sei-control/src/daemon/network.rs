@@ -110,7 +110,9 @@ impl Network {
             Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
             read => read?,
         };
-        let next = (jiff::Timestamp::now().as_millisecond()).max(last.saturating_add(1));
+        let after = last.checked_add(1);
+        let after = after.ok_or_else(|| io::Error::other(format!("no time is after {last}")))?;
+        let next = jiff::Timestamp::now().as_millisecond().max(after);
         write_private(&file, &next, true)?;
         Ok(next)
     }
@@ -214,7 +216,7 @@ pub(super) async fn address(shared: &View) -> Result<Value, SeiError> {
         generation: shared.store.facts()?.generation,
         // Before looking, so that it is not later than a change which it does not have in it.
         at: network.stamp(shared).map_err(internal)?,
-        paths: network.paths(shared).await,
+        paths: network.paths(shared).await.map_err(internal)?,
     };
     if address.paths == Paths::default() {
         return Err(error(
@@ -358,7 +360,14 @@ pub(super) async fn invite(
             relay_url: Some(url.to_owned()),
             ..Paths::default()
         },
-        None => network.paths(shared).await,
+        None => match network.paths(shared).await {
+            Ok(paths) => paths,
+            Err(e) => {
+                network.offers.lock().unwrap().remove(&id);
+                network.changed.send_replace(());
+                return Err(internal(e));
+            }
+        },
     };
     let trouble = network.reached().await.and_then(|now| now.trouble);
     if let (Some(why), None) = (&trouble, &paths.relay_url) {
@@ -570,8 +579,11 @@ pub(super) async fn revoke(view: &View, params: &Value) -> Result<Value, SeiErro
 pub(super) async fn greeting(shared: &Shared, id: DeviceId) -> Result<Value, SeiError> {
     let devices = shared.store.devices().await?;
     let device = devices.into_iter().find(|device| device.id == id);
-    let (mut paths, since) = shared.network.placed(shared).await;
-    if let Some(url) = shared.network.page_of(id) {
+    // Without them it keeps those that it knows, and this connection goes on.
+    let placed = shared.network.placed(shared).await;
+    let placed = placed.inspect_err(|e| crate::log!("sei: devices hear of no new address: {e}"));
+    let (mut paths, since) = placed.ok().unzip();
+    if let (Some(paths), Some(url)) = (&mut paths, shared.network.page_of(id)) {
         paths.relay_url = Some(url);
     }
     let host = shared.network.host(&shared.path).await.map_err(internal)?;
@@ -586,7 +598,7 @@ pub(super) async fn greeting(shared: &Shared, id: DeviceId) -> Result<Value, Sei
         "generation": shared.store.facts()?.generation,
         "signing": host.keys().signing,
         "paths": paths,
-        "addressed_at": since,
+        "addressed_at": since.unwrap_or(0),
     });
     if let Some(Held::Moved(handoff)) = &shared.held {
         greeting["moved"] = json!(handoff);

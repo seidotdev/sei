@@ -632,8 +632,60 @@ async fn addresses_stay_in_order_after_the_clock_was_put_back() {
     phone.come().await.unwrap();
     assert_eq!(phone.known.paths.relay_url.as_deref(), Some(&*second));
     assert!(phone.known.follow(&old).is_err());
-    let known = json!(phone.known);
-    assert!(known["addressed_at"].as_u64() > Some(ahead), "{known}");
+    assert!(json!(phone.known)["addressed_at"].as_u64() > Some(ahead));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_new_address_is_given_out_while_its_time_cannot_be_written_down() {
+    let (dir, _repo, _project) = space();
+    let dir = dir.path();
+    let log = dir.join("turns.log");
+    let (first, second) = (relay(None, None).0, relay(None, None).0);
+    configure(dir, Some(&first));
+    let daemon = resident(dir, &log);
+    let (mut phone, _) = Phone::paired(dir, false).await;
+    let over = phone.come().await.unwrap();
+    let link = async || {
+        let made = here(dir, "space.address", json!({})).await?;
+        let link = made["link"].as_str().unwrap();
+        Ok::<_, LinkError>(notice::decode::<notice::Notice>(notice::LINK, link).unwrap())
+    };
+    let old = link().await.unwrap();
+    let file = dir.join("space/addressed-at");
+    let last = std::fs::read(&file).unwrap();
+    let relay_of = |phone: &Phone| phone.known.paths.relay_url.clone().unwrap();
+
+    std::fs::remove_file(&file).unwrap();
+    // Nothing can be put in its place.
+    std::fs::create_dir_all(file.join("full")).unwrap();
+    let set = here(dir, "space.set_relay", json!({ "url": second })).await;
+    assert!(set.is_err());
+    // So nobody has to look for it anywhere else.
+    assert!(call(&over, "device.list", json!({})).await.is_ok());
+
+    // It is somewhere else all the same.
+    drop(daemon);
+    let config = dir.join("space/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace(&first, &second)).unwrap();
+    let _daemon = resident(dir, &log);
+    for _ in 0..2 {
+        assert!(link().await.is_err());
+        assert!(here(dir, "device.pair_create", json!({})).await.is_err());
+        // It gets in, and is not told what an old link would undo.
+        let over = phone.come().await.unwrap();
+        assert!(call(&over, "device.list", json!({})).await.is_ok());
+        assert_eq!(relay_of(&phone), first);
+        // Then for another reason: no time is after this one.
+        let _ = std::fs::remove_dir_all(&file);
+        sei_link::identity::write_private(&file, &i64::MAX, true).unwrap();
+    }
+
+    std::fs::write(&file, last).unwrap();
+    phone.come().await.unwrap();
+    assert_eq!(relay_of(&phone), second);
+    assert!(phone.known.follow(&old).is_err());
+    assert!(phone.known.follow(&link().await.unwrap()).is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
