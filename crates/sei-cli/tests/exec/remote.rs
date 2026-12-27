@@ -387,10 +387,11 @@ fn device_revoke_disconnects_within_1s_and_leaves_every_other_device_alone() {
     run_stop(dir.path(), &id);
     let (_, _, said) = session(dir.path(), &["queue", "resume", &id]);
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(
-        waiting(dir.path(), &id)[0],
-        (from_lost.clone(), paused),
-        "{said}"
+    // The other one goes through meanwhile, and may still be at it.
+    let queue = waiting(dir.path(), &id);
+    assert!(
+        queue.contains(&(from_lost.clone(), paused)),
+        "{queue:?} {said}"
     );
     assert_eq!(turns(&log), ["hang"]);
     assert_eq!(session(dir.path(), &["queue", "recall", &from_lost]).0, 0);

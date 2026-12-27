@@ -6770,7 +6770,9 @@ fn answers_get_a_message_of_their_own_only_if_nothing_else_takes_them() {
     let item = s.say(bot, "two", true).unwrap();
     assert_eq!(send(set), Some(item));
     let next = block_on(s.pool.dispatch(item)).unwrap().unwrap().0;
-    assert_eq!(send(set), Some(item));
+    let behind = s.say(bot, "three", true).unwrap();
+    assert_eq!(send(set), Some(item), "not with the one behind it");
+    block_on(s.pool.recall(behind)).unwrap();
     // Who saw them open before that comes too late, also once that turn has ended.
     let taken = block_on(s.pool.close_calls(bot, next.physical_session_id));
     assert_eq!(taken.unwrap().unwrap().len(), 1);
