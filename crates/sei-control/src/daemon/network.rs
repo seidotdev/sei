@@ -4,7 +4,7 @@ use super::*;
 use data_encoding::{BASE64, HEXLOWER};
 use sei_crypto::PublicKey;
 use sei_link::{
-    identity::Host,
+    identity::{Host, read_private, write_private},
     notice,
     offer::{Offer, Pair, Paths},
 };
@@ -26,6 +26,8 @@ const TRIES: u8 = 5;
 const OFFERS: usize = 16;
 /// The relay that `sei space set-relay` chose. In an earlier version it could be empty.
 pub(super) const RELAY_ON: &str = "relay-on";
+/// The last time that was given out for an address of this Space.
+const ADDRESSED: &str = "addressed-at";
 
 /// An invitation that nobody has used yet.
 struct Open {
@@ -61,6 +63,10 @@ pub(super) struct Network {
     offers: Mutex<HashMap<String, Open>>,
     /// Held while an invitation that is used up becomes a device.
     enrolling: Arc<()>,
+    /// Where this Space was when somebody last asked, and since when.
+    pub(super) placed: tokio::sync::Mutex<Option<(Paths, i64)>>,
+    /// Held to give out a time for an address.
+    stamping: Mutex<()>,
     /// Told whenever devices, invitations or the relay switch changed.
     pub(super) changed: watch::Sender<()>,
     pub(super) reached: watch::Sender<Option<peers::Reached>>,
@@ -89,11 +95,29 @@ impl Network {
             host: Default::default(),
             offers: Mutex::default(),
             enrolling: Arc::default(),
+            placed: Default::default(),
+            stamping: Default::default(),
             changed: Default::default(),
             reached: Default::default(),
             here: Mutex::default(),
             admitted,
         }
+    }
+
+    /// Milliseconds since 1970, and more than any before, even if the clock was put back. It is written
+    /// down first, so the next daemon knows of it too.
+    pub(super) fn stamp(&self, shared: &Shared) -> io::Result<i64> {
+        let _one = self.stamping.lock().unwrap();
+        let file = shared.path.join(ADDRESSED);
+        let last: i64 = match read_private(&file) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            read => read?,
+        };
+        let after = last.checked_add(1);
+        let after = after.ok_or_else(|| io::Error::other(format!("no time is after {last}")))?;
+        let next = jiff::Timestamp::now().as_millisecond().max(after);
+        write_private(&file, &next, true)?;
+        Ok(next)
     }
 
     /// The Space's keys. They are made with the first invitation, not before.
@@ -193,8 +217,9 @@ pub(super) async fn address(shared: &View) -> Result<Value, SeiError> {
     let address = notice::Address {
         space_id: shared.store.space_id().await?.to_string(),
         generation: shared.store.facts()?.generation,
-        at: jiff::Timestamp::now().as_millisecond(),
-        paths: network.paths(shared).await,
+        // Before looking, so that it is not later than a change which it does not have in it.
+        at: network.stamp(shared).map_err(internal)?,
+        paths: network.paths(shared).await.map_err(internal)?,
     };
     if address.paths == Paths::default() {
         return Err(error(
@@ -338,7 +363,14 @@ pub(super) async fn invite(
             relay_url: Some(url.to_owned()),
             ..Paths::default()
         },
-        None => network.paths(shared).await,
+        None => match network.paths(shared).await {
+            Ok(paths) => paths,
+            Err(e) => {
+                network.offers.lock().unwrap().remove(&id);
+                network.changed.send_replace(());
+                return Err(internal(e));
+            }
+        },
     };
     let trouble = network.reached().await.and_then(|now| now.trouble);
     if let (Some(why), None) = (&trouble, &paths.relay_url) {
@@ -550,8 +582,11 @@ pub(super) async fn revoke(view: &View, params: &Value) -> Result<Value, SeiErro
 pub(super) async fn greeting(shared: &Shared, id: DeviceId) -> Result<Value, SeiError> {
     let devices = shared.store.devices().await?;
     let device = devices.into_iter().find(|device| device.id == id);
-    let mut paths = shared.network.paths(shared).await;
-    if let Some(url) = shared.network.page_of(id) {
+    // Without them it keeps those that it knows, and this connection goes on.
+    let placed = shared.network.placed(shared).await;
+    let placed = placed.inspect_err(|e| crate::log!("sei: devices hear of no new address: {e}"));
+    let (mut paths, since) = placed.ok().unzip();
+    if let (Some(paths), Some(url)) = (&mut paths, shared.network.page_of(id)) {
         paths.relay_url = Some(url);
     }
     let host = shared.network.host(&shared.path).await.map_err(internal)?;
@@ -566,6 +601,7 @@ pub(super) async fn greeting(shared: &Shared, id: DeviceId) -> Result<Value, Sei
         "generation": shared.store.facts()?.generation,
         "signing": host.keys().signing,
         "paths": paths,
+        "addressed_at": since.unwrap_or(0),
     });
     if let Some(Held::Moved(handoff)) = &shared.held {
         greeting["moved"] = json!(handoff);

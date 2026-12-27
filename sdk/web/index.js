@@ -303,8 +303,8 @@ export class SeiClient {
     for (let i = 0; i < 8; i++) {
       const known = this.#known;
       const [ready, over] = await greet({ known, kind, anew: i > 0 }, machine(), heard, lost);
-      const now = made(() => learned(known, JSON.stringify(ready)));
-      if (now !== known) this.#changed((this.#known = now));
+      const now = made(() => learned(known, JSON.stringify(ready), this.#known));
+      if (now !== this.#known) this.#changed((this.#known = now));
       if (place(now) === place(known)) return over;
       // It is somewhere else now, or gave this device something else to show its relay.
       over.close();

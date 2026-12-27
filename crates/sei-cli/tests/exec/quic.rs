@@ -11,7 +11,7 @@ use sei_link::{
     offer::Offer,
     peer::{Class, Connection, Peer, Protocol, Relay},
     rpc,
-    spaces::Known,
+    spaces::{self, Known},
     streams,
 };
 use sei_relay_grant::{Verified, verify};
@@ -557,6 +557,198 @@ async fn devices_come_through_the_relay_that_the_space_names_and_follow_it_to_an
     })
     .await;
     assert_eq!(near.known.paths.relay_url, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_that_was_kept_does_not_lead_a_device_back() {
+    let (dir, _repo, _project) = space();
+    let dir = dir.path();
+    let (first, second) = (relay(None, None).0, relay(None, None).0);
+    configure(dir, Some(&first));
+    let _daemon = resident(dir, &dir.join("turns.log"));
+    let (mut phone, _) = Phone::paired(dir, false).await;
+    let link = async || {
+        let made = here(dir, "space.address", json!({})).await.unwrap();
+        notice::decode::<notice::Notice>(notice::LINK, made["link"].as_str().unwrap()).unwrap()
+    };
+    let to = async |url: &str| {
+        let set = here(dir, "space.set_relay", json!({ "url": url })).await;
+        assert_eq!(set.unwrap()["relay"], *url);
+    };
+    let at_first = link().await;
+    to(&second).await;
+    let at_second = link().await;
+    phone.come().await.unwrap();
+    assert_eq!(phone.known.paths.relay_url.as_deref(), Some(&*second));
+    assert!(phone.known.follow(&at_first).is_err());
+
+    // Back at the first one, which the device heard of before.
+    to(&first).await;
+    phone.come().await.unwrap();
+    assert!(phone.known.follow(&at_second).is_err());
+    // It learns nothing new by coming again, so there is nothing to write down.
+    let known = phone.known.clone();
+    phone.come().await.unwrap();
+    assert!(phone.known == known);
+
+    // While it is away, a link still leads it on.
+    to(&second).await;
+    follow_link(&mut phone, dir).await;
+    assert_eq!(phone.known.paths.relay_url.as_deref(), Some(&*second));
+}
+
+/// A daemon whose clock was a year ahead left the time of an address behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn addresses_stay_in_order_after_the_clock_was_put_back() {
+    let (dir, _repo, _project) = space();
+    let dir = dir.path();
+    let (first, second) = (relay(None, None).0, relay(None, None).0);
+    configure(dir, Some(&first));
+    let ahead = (now() + 365 * 24 * 60 * 60) * 1000;
+    sei_link::identity::write_private(&dir.join("space/addressed-at"), &ahead, false).unwrap();
+    let log = dir.join("turns.log");
+    let daemon = resident(dir, &log);
+    let (mut phone, _) = Phone::paired(dir, false).await;
+    let link = async || {
+        let made = here(dir, "space.address", json!({})).await.unwrap();
+        notice::decode::<notice::Notice>(notice::LINK, made["link"].as_str().unwrap()).unwrap()
+    };
+    let old = link().await;
+    phone.come().await.unwrap();
+    let away = phone.known.clone();
+    drop(daemon);
+
+    let _daemon = resident(dir, &log);
+    let set = here(dir, "space.set_relay", json!({ "url": second })).await;
+    assert_eq!(set.unwrap()["relay"], *second);
+    let new = link().await;
+    // One that heard nothing since then takes the new link at once.
+    let led = away.follow(&new).unwrap();
+    assert_eq!(led.paths.relay_url.as_deref(), Some(&*second));
+    // One that heard of the new address is not led back.
+    phone.known = led;
+    phone.come().await.unwrap();
+    assert_eq!(phone.known.paths.relay_url.as_deref(), Some(&*second));
+    assert!(phone.known.follow(&old).is_err());
+    assert!(json!(phone.known)["addressed_at"].as_u64() > Some(ahead));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_new_address_is_given_out_while_its_time_cannot_be_written_down() {
+    let (dir, _repo, _project) = space();
+    let dir = dir.path();
+    let log = dir.join("turns.log");
+    let (first, second) = (relay(None, None).0, relay(None, None).0);
+    configure(dir, Some(&first));
+    let daemon = resident(dir, &log);
+    let (mut phone, _) = Phone::paired(dir, false).await;
+    let over = phone.come().await.unwrap();
+    let link = async || {
+        let made = here(dir, "space.address", json!({})).await?;
+        let link = made["link"].as_str().unwrap();
+        Ok::<_, LinkError>(notice::decode::<notice::Notice>(notice::LINK, link).unwrap())
+    };
+    let old = link().await.unwrap();
+    let file = dir.join("space/addressed-at");
+    let last = std::fs::read(&file).unwrap();
+    let relay_of = |phone: &Phone| phone.known.paths.relay_url.clone().unwrap();
+
+    std::fs::remove_file(&file).unwrap();
+    // Nothing can be put in its place.
+    std::fs::create_dir_all(file.join("full")).unwrap();
+    let set = here(dir, "space.set_relay", json!({ "url": second })).await;
+    assert!(set.is_err());
+    // So nobody has to look for it anywhere else.
+    assert!(call(&over, "device.list", json!({})).await.is_ok());
+
+    // It is somewhere else all the same.
+    drop(daemon);
+    let config = dir.join("space/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace(&first, &second)).unwrap();
+    let _daemon = resident(dir, &log);
+    for _ in 0..2 {
+        assert!(link().await.is_err());
+        assert!(here(dir, "device.pair_create", json!({})).await.is_err());
+        // It gets in, and is not told what an old link would undo.
+        let over = phone.come().await.unwrap();
+        assert!(call(&over, "device.list", json!({})).await.is_ok());
+        assert_eq!(relay_of(&phone), first);
+        // Then for another reason: no time is after this one.
+        let _ = std::fs::remove_dir_all(&file);
+        sei_link::identity::write_private(&file, &i64::MAX, true).unwrap();
+    }
+
+    std::fs::write(&file, last).unwrap();
+    phone.come().await.unwrap();
+    assert_eq!(relay_of(&phone), second);
+    assert!(phone.known.follow(&old).is_err());
+    assert!(phone.known.follow(&link().await.unwrap()).is_ok());
+}
+
+/// Whoever knows only the relay before hears of the new one, or it is not used at all: that its time
+/// was written down must be enough, whatever happens to the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_is_told_with_the_time_that_was_written_down_for_it() {
+    for paired in [true, false] {
+        let (dir, _repo, _project) = space();
+        let dir = dir.path();
+        let (first, second) = (relay(None, None).0, relay(None, None).0);
+        configure(dir, Some(&first));
+        let _daemon = resident(dir, &dir.join("turns.log"));
+        let before = match paired {
+            true => Some(Phone::paired(dir, true).await.0),
+            false => None,
+        };
+        // There is one more time, and none after it.
+        let file = dir.join("space/addressed-at");
+        sei_link::identity::write_private(&file, &(i64::MAX - 1), true).unwrap();
+        let set = here(dir, "space.set_relay", json!({ "url": second })).await;
+        assert_eq!(set.unwrap()["relay"], *second);
+        let mut phone = match before {
+            Some(phone) => phone,
+            // Only now does the Space open a port, so it has other addresses than it had then.
+            None => Phone::paired(dir, true).await.0,
+        };
+        phone.come().await.unwrap();
+        assert_eq!(phone.known.paths.relay_url.as_deref(), Some(&*second));
+        assert_eq!(json!(phone.known)["addressed_at"], i64::MAX);
+
+        // There is no time for another one, so this one stays.
+        let set = here(dir, "space.set_relay", json!({ "url": first })).await;
+        assert!(set.is_err());
+        phone.come().await.unwrap();
+        assert_eq!(phone.known.paths.relay_url.as_deref(), Some(&*second));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_keeps_a_link_that_came_while_the_space_was_greeting_it() {
+    let (dir, _repo, _project) = space();
+    let dir = dir.path();
+    let (first, second) = (relay(None, None).0, relay(None, None).0);
+    configure(dir, Some(&first));
+    let _daemon = resident(dir, &dir.join("turns.log"));
+    let machine = tempfile::tempdir().unwrap();
+    let machine = machine.path();
+    let offer = Offer::parse(&invite(dir, json!({ "worker": true })).await).unwrap();
+    spaces::pair(machine, &offer, "work", "box", DeviceKind::Worker)
+        .await
+        .unwrap();
+    let (over, before) = spaces::work(machine, "work").await.unwrap();
+    let (_opener, mut asked) = streams::of(over);
+    let mut look = timeout(LONG, asked.recv()).await.unwrap().unwrap();
+    let look: Value = streams::hear(&mut look).await.unwrap();
+    assert_eq!(look["space"]["paths"]["relay_url"], *first);
+
+    let set = here(dir, "space.set_relay", json!({ "url": second })).await;
+    assert_eq!(set.unwrap()["relay"], *second);
+    let made = here(dir, "space.address", json!({})).await.unwrap();
+    let link = notice::decode(notice::LINK, made["link"].as_str().unwrap()).unwrap();
+    spaces::follow(machine, &link).unwrap();
+    spaces::learn(machine, &before, &look["space"]).unwrap();
+    let kept = spaces::list(machine).unwrap().remove(0);
+    assert_eq!(kept.paths.relay_url.as_deref(), Some(&*second));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

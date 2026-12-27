@@ -169,14 +169,60 @@ impl Network {
     }
 
     /// Where devices can find this Space now.
-    pub(super) async fn paths(&self, shared: &Shared) -> Paths {
-        Paths {
+    pub(super) async fn paths(&self, shared: &Shared) -> io::Result<Paths> {
+        Ok(self.placed(shared).await?.0)
+    }
+
+    /// The same, and since when they have been these, in milliseconds since 1970. After a start that
+    /// is now. Without a time nobody may hear of them: an old link would lead back from there.
+    pub(super) async fn placed(&self, shared: &Shared) -> io::Result<(Paths, i64)> {
+        // Held while looking: whoever looked first must not be the one that has the later time.
+        let mut placed = self.placed.lock().await;
+        let paths = Paths {
             relay_url: self.meeting(shared).map(|at| at.theirs),
             addresses: match self.reached().await {
                 Some(now) if now.trouble.is_none() => now.peer.addresses().await,
                 _ => Vec::new(),
             },
+        };
+        match &*placed {
+            Some(known) if known.0 == paths => Ok(known.clone()),
+            known => match self.stamp(shared) {
+                Ok(since) => Ok(placed.insert((paths, since)).clone()),
+                // What was last said has a time of its own, and the relay in it still leads here.
+                Err(e) => known
+                    .clone()
+                    .filter(|(old, _)| old.relay_url.is_some() && old.relay_url == paths.relay_url)
+                    .ok_or(e),
+            },
         }
+    }
+
+    /// Have `change` lead devices to another relay. Its address and the time for it are kept
+    /// together before anybody hears of it: once the relay before is left, whoever knows only that
+    /// one finds nobody who could tell. Without a time nothing is changed.
+    pub(super) async fn lead(
+        &self,
+        shared: &Shared,
+        change: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut placed = self.placed.lock().await;
+        let reached = self.reached.borrow().clone();
+        let addresses = match reached {
+            Some(now) if now.trouble.is_none() => now.peer.addresses().await,
+            _ => Vec::new(),
+        };
+        let since = self.stamp(shared)?;
+        change()?;
+        let relay_url = self.meeting(shared).map(|at| at.theirs);
+        let paths = Paths {
+            relay_url,
+            addresses,
+        };
+        *placed = Some((paths, since));
+        drop(placed);
+        self.changed.send_replace(());
+        Ok(())
     }
 
     /// Lets whoever has it use the relay in `paths` for a few minutes.
@@ -644,8 +690,8 @@ pub(super) async fn set_relay(shared: &View, params: &Value) -> Result<Value, Se
             return Err(error(ErrorCode::HostUnreachable, &why));
         }
     }
-    network.choose(shared, &relay.theirs).map_err(internal)?;
-    network.changed.send_replace(());
+    let lead = network.lead(shared, || network.choose(shared, &relay.theirs));
+    lead.await.map_err(internal)?;
     Ok(json!({ "relay": relay.theirs }))
 }
 

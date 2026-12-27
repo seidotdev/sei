@@ -338,9 +338,17 @@ pub async fn connect_for(
     class: Class,
 ) -> Result<Connection, LinkError> {
     let mut why = LinkError::Unreachable("it moves around".into());
+    let mut first = None;
     // More moves than that were not made while a device was away.
     for _ in 0..8 {
         let known = find(home, name)?;
+        if !known.is_paired_like(first.get_or_insert_with(|| known.clone())) {
+            // Whoever asks again after a lost connection would ask by the name too.
+            return Err(LinkError::Refused(peer::error(
+                ErrorCode::Conflict,
+                &format!("{name} was paired anew just now, so nothing was asked there"),
+            )));
+        }
         let over = reach(home, &known, Protocol::Deck).await?;
         let greeted = async { Connection::greet(stream(&over, class).await?, over.clone()).await };
         let connection = match greeted.await {
@@ -391,21 +399,21 @@ pub async fn retry(
     Ok(())
 }
 
-/// Remember what the Space called `name` says about where it is.
-pub fn learn(home: &Path, name: &str, is: &Value) -> io::Result<()> {
-    learned(home, &find(home, name)?, is).map(drop)
+/// Remember what a Space says about where it is, over a connection that began when `known` was known.
+pub fn learn(home: &Path, known: &Known, is: &Value) -> io::Result<()> {
+    learned(home, known, is).map(drop)
 }
 
 /// Returns what is known now.
 fn learned(home: &(impl Place + ?Sized), known: &Known, is: &Value) -> io::Result<Known> {
-    let (now, _) = known.learned(is)?;
+    let (mut now, _) = known.learned(is)?;
     if now != *known {
-        change(home, |file| {
-            let same = |k: &&mut Known| k.name == known.name && k.endpoint == known.endpoint;
-            if let Some(found) = file.spaces.iter_mut().find(same) {
+        now = change(home, |file| {
+            if let Some(found) = file.spaces.iter_mut().find(|k| k.name == known.name) {
+                now = now.or_newer(known, found);
                 found.clone_from(&now);
             }
-            Ok(())
+            Ok(now)
         })?;
     }
     Ok(now)
@@ -434,9 +442,14 @@ async fn stream(over: &peer::Connection, class: Class) -> Result<Near, LinkError
     Ok(ours)
 }
 
-/// Connect to the Space called `name` as a machine that works for it, for [`crate::streams`].
-pub async fn work(home: &(impl Place + ?Sized), name: &str) -> Result<peer::Connection, LinkError> {
-    reach(home, &find(home, name)?, Protocol::Worker).await
+/// Connect to the Space called `name` as a machine that works for it, for [`crate::streams`]. Also
+/// gives what was known of it then, for [`learn`].
+pub async fn work(
+    home: &(impl Place + ?Sized),
+    name: &str,
+) -> Result<(peer::Connection, Known), LinkError> {
+    let known = find(home, name)?;
+    Ok((reach(home, &known, Protocol::Worker).await?, known))
 }
 
 /// One way to a Space, and what became of it.

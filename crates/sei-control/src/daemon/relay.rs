@@ -203,14 +203,15 @@ pub(super) async fn collect(shared: &View, params: &Value) -> Result<Value, SeiE
     if sei_relay_grant::space_of(certificate) != Some(space.public()) {
         return Err(unusable("what it gave is no certificate for this Space"));
     }
-    write_private(&shared.path.join(peers::CERTIFICATE), &certificate, true).map_err(internal)?;
-    // What the Owner did last counts, also after choosing a relay of their own.
-    if (network.meeting(shared)).is_none_or(|at| at.theirs != network.official) {
-        network
-            .choose(shared, &network.official)
-            .map_err(internal)?;
-    }
-    network.changed.send_replace(());
+    let lead = network.lead(shared, || {
+        write_private(&shared.path.join(peers::CERTIFICATE), &certificate, true)?;
+        // What the Owner did last counts, also after choosing a relay of their own.
+        match network.meeting(shared) {
+            Some(at) if at.theirs == network.official => Ok(()),
+            _ => network.choose(shared, &network.official),
+        }
+    });
+    lead.await.map_err(internal)?;
     Ok(json!({ "relay": network.official }))
 }
 
