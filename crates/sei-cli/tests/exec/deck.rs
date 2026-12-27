@@ -26,6 +26,14 @@ pub(super) async fn ask(client: &Client, input: &Value) -> Result<(u16, String),
     Ok((head.status.as_u16(), String::from_utf8(said).unwrap()))
 }
 
+/// The same, and once more if its connection was just being closed, as documented.
+async fn again(client: &Client, input: &Value) -> Result<(u16, String), Error> {
+    match ask(client, input).await {
+        Err(Error::Unreachable { .. }) => ask(client, input).await,
+        answer => answer,
+    }
+}
+
 pub(super) fn input(kind: &str, operation: &str, with: &Value) -> Value {
     let mut sei =
         json!({ "version": "1.0", "kind": kind, "operation": operation, "arguments": with });
@@ -311,9 +319,9 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
         };
         assert!(matches!(end, Some(Err(_))), "it looked like a proper end");
         assert!(!String::from_utf8(rest).unwrap().contains("RUN_"));
-        does(&few, "command", "project.register", here)
-            .await
-            .unwrap();
+        let register = input("command", "project.register", &here);
+        let (status, said) = again(&few, &register).await.unwrap();
+        assert_eq!(status, 200, "{said}");
         let seen = does(&few, "query", "project.list", json!({}))
             .await
             .unwrap();
@@ -387,17 +395,17 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
         // Nothing else speaks what they speak, so it is not simply stopped.
         let (code, _, said) = remote::run(home, &["daemon", "protocols", "stop", "ag-ui@1.0"]);
         assert!(code == 1 && said.contains("withdraw"), "{said}");
+        // Asked at the same time, so that more than one connection waits to be used again.
+        let look = async || does(&full, "query", "project.list", json!({})).await;
+        let (one, two) = tokio::join!(look(), look());
+        assert!(one.is_ok() && two.is_ok(), "{one:?} {two:?}");
         // It goes, and takes along whom it let in.
         assert_eq!(remote::run(home, &["device", "revoke", &id(2)]).0, 0);
         while let Some(Ok(_)) = piece(&mut watched).await {}
         for client in [&full, &second] {
             let remove = json!({ "project_id": private });
             let remove = input("command", "project.remove", &remove);
-            let mut late = ask(client, &remove).await;
-            // The connection it kept is just being closed: send the same again, as documented.
-            if matches!(late, Err(Error::Unreachable { .. })) {
-                late = ask(client, &remove).await;
-            }
+            let late = again(client, &remove).await;
             // What still got in over it hears the same as an answer.
             let refused = match &late {
                 Err(Error::Refused { code, .. }) => code == "DEVICE_REVOKED",
