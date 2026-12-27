@@ -732,6 +732,64 @@ async fn a_peer_that_opens_anew_waits_longer_for_its_address() {
     server.shutdown().await.unwrap();
 }
 
+/// What else happens under the key of a Space before its endpoint is opened anew leaves it that time:
+/// it is asked only once, so everybody would reach the Space through the relay from then on.
+#[tokio::test]
+async fn nothing_before_a_peer_opens_anew_uses_up_its_time_for_that() {
+    let one = async |before: &str| {
+        let stun = Stun::new().await;
+        let (server, mut relay) = relay(false).await;
+        relay.stun = Some(stun.at.clone());
+        let key = key();
+        let first = Peer::bind(&key, None, Some(&relay), true).await.unwrap();
+        assert_eq!(first.relay_answer().await, RelayState::Connected);
+        stun.say([203, 0, 113, 8], Some(61_000));
+        timeout(LONG, first.outdated()).await.unwrap();
+        first.close().await;
+        *stun.says.lock().unwrap() = None;
+        match before {
+            "another relay is tried" => {
+                let mut other = Relay::new("http://127.0.0.1:9".into(), None);
+                other.stun = Some(stun.at.clone());
+                let trial = Peer::bind(&key, None, Some(&other), false).await.unwrap();
+                trial.close().await;
+            }
+            "the port is taken" => {
+                let taken = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let at = [taken.local_addr().unwrap()];
+                let made = Peer::bind(&key, Some(&at), Some(&relay), true).await;
+                assert!(made.is_err());
+            }
+            "it is given up" => {
+                let made = Peer::bind(&key, None, Some(&relay), true);
+                assert!(timeout(Duration::from_millis(150), made).await.is_err());
+            }
+            _ => {
+                // As the daemon tries its own relay again, with no port.
+                let trial = Peer::bind(&key, Some(&[]), Some(&relay), false)
+                    .await
+                    .unwrap();
+                trial.close().await;
+            }
+        }
+        let slow = async {
+            sleep(Duration::from_millis(800)).await;
+            stun.say([203, 0, 113, 8], Some(61_000));
+        };
+        let (second, ()) = tokio::join!(Peer::bind(&key, None, Some(&relay), true), slow);
+        let second = second.unwrap();
+        assert!(is_at(&second, "203.0.113.8:61000").await, "{before}");
+        second.close().await;
+        server.shutdown().await.unwrap();
+    };
+    tokio::join!(
+        one("another relay is tried"),
+        one("the port is taken"),
+        one("it is given up"),
+        one("a trial without a port"),
+    );
+}
+
 /// Counts who asks, and says no to all.
 #[derive(Debug)]
 struct Shut(&'static str, Arc<AtomicUsize>);

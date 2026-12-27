@@ -184,6 +184,10 @@ impl Relay {
         let stun = (url == crate::spaces::OFFICIAL).then(|| STUN.into());
         Self { url, grant, stun }
     }
+
+    fn asks(&self) -> Option<(String, String)> {
+        Some((self.stun.clone()?, self.url.clone()))
+    }
 }
 
 /// How it goes with the relay.
@@ -221,7 +225,8 @@ struct Care {
     relay: Mutex<Option<RelayConfig>>,
     /// Whether the endpoint was opened without it, or gave it up, until it may be asked again.
     away: watch::Sender<bool>,
-    stun: Mutex<Option<String>>,
+    /// Where to ask for the public address, and the relay that this is for.
+    stun: Mutex<Option<(String, String)>>,
     known: Mutex<Option<Known>>,
     /// The network may be another one.
     look: Notify,
@@ -236,10 +241,10 @@ struct Care {
 struct Past {
     /// Relays that are left alone, each with one grant. A Space can try another one under its key.
     rests: Vec<Rest>,
-    /// On which network, by the address there, an endpoint was opened anew last.
-    anew: Option<IpAddr>,
-    /// Whether the endpoint that follows from that is still to come.
-    follows: bool,
+    /// For each relay, as a Space can have an endpoint at another one too: on which network, by the
+    /// address there, an endpoint was opened anew last, and whether the one that follows from that is
+    /// still to come.
+    anew: HashMap<String, (IpAddr, bool)>,
 }
 
 struct Rest {
@@ -345,7 +350,7 @@ impl Peer {
         relay: Option<&Relay>,
         accepts: bool,
     ) -> Result<Self, LinkError> {
-        let stun = relay.and_then(|relay| relay.stun.clone());
+        let stun = relay.and_then(Relay::asks);
         Self::begin(key, listen, relay, stun, accepts).await
     }
 
@@ -353,7 +358,7 @@ impl Peer {
         key: &[u8; 32],
         listen: Option<&[SocketAddr]>,
         relay: Option<&Relay>,
-        stun: Option<String>,
+        stun: Option<(String, String)>,
         accepts: bool,
     ) -> Result<Self, LinkError> {
         let relay = relay.map(config).transpose()?;
@@ -404,7 +409,7 @@ impl Peer {
             peer.close().await;
         }
         // The relay comes a little later, but only before there is a socket can its port be asked for.
-        let stun = relay.as_ref().and_then(|relay| relay.stun.clone());
+        let stun = relay.as_ref().and_then(Relay::asks);
         let mut peer = Self::begin(key, None, None, stun, false).await?;
         peer.wanted = relay;
         peer.place = folder.map(|folder| {
@@ -463,7 +468,7 @@ impl Peer {
             }
             *used = Some(config.clone());
         }
-        self.care.stun.lock().unwrap().clone_from(&relay.stun);
+        *self.care.stun.lock().unwrap() = relay.asks();
         if rests(endpoint.id(), &config).is_none() {
             let url = config.url.clone();
             endpoint.insert_relay(url, Arc::new(config)).await;
@@ -764,17 +769,21 @@ async fn open(
     let relay = relay.filter(|relay| rests(id, relay).is_none());
     care.away.send_replace(asked && relay.is_none());
     let stun = care.stun.lock().unwrap().clone();
+    let stun = stun.filter(|_| listen.is_none_or(|all| all.iter().any(SocketAddr::is_ipv4)));
     // One that is opened anew for its address is not opened for that again, and the network that it is
     // on can have just come up.
-    let follows =
-        (PAST.lock().unwrap().get_mut(&id)).is_some_and(|past| std::mem::take(&mut past.follows));
+    let follows = stun.as_ref().is_some_and(|(_, relay)| {
+        let past = PAST.lock().unwrap();
+        let last = past.get(&id).and_then(|past| past.anew.get(relay));
+        last.is_some_and(|(_, follows)| *follows)
+    });
     let patience = if follows {
         outside::LATER
     } else {
         outside::AT_START
     };
-    let known = match stun {
-        Some(server) => find_out(listen, &server, patience).await?,
+    let known = match &stun {
+        Some((server, _)) => find_out(listen, server, patience).await?,
         None => None,
     };
     let asked = known.map(|(_, at)| {
@@ -834,6 +843,14 @@ async fn open(
         }
     }
     let endpoint = (builder.bind().await).map_err(|e| LinkError::Io(io::Error::other(e)))?;
+    // Only now: one that could not be opened leaves that to the next.
+    if follows
+        && let Some((_, relay)) = &stun
+        && let Some(past) = PAST.lock().unwrap().get_mut(&id)
+        && let Some((_, follows)) = past.anew.get_mut(relay)
+    {
+        *follows = false;
+    }
     tokio::spawn(look_after(endpoint.clone(), care.clone()));
     Ok(endpoint)
 }
@@ -1007,7 +1024,8 @@ async fn leave_alone(endpoint: &Endpoint, care: &Care, told: &[endpoint::RelaySt
 async fn find_again(endpoint: &Endpoint, care: &Care, returned: bool) {
     let sockets = endpoint.bound_sockets();
     let stun = care.stun.lock().unwrap().clone();
-    let (Some(own), Some(server)) = (sockets.iter().find(|at| at.is_ipv4()), stun) else {
+    let own = sockets.iter().find(|at| at.is_ipv4());
+    let (Some(own), Some((server, relay))) = (own, stun) else {
         return;
     };
     let Ok(socket) = UdpSocket::bind((own.ip(), 0)).await else {
@@ -1018,7 +1036,11 @@ async fn find_again(endpoint: &Endpoint, care: &Care, returned: bool) {
     };
     let (known, from) = (*care.known.lock().unwrap(), seen.from.ip());
     let id = endpoint.id();
-    let tried = (PAST.lock().unwrap().get(&id)).is_some_and(|past| past.anew == Some(from));
+    let tried = {
+        let past = PAST.lock().unwrap();
+        let last = past.get(&id).and_then(|past| past.anew.get(&relay));
+        last.is_some_and(|(network, _)| *network == from)
+    };
     match outside::next(known, seen, own.port(), returned, tried) {
         Next::Stay => {}
         Next::Say(at) => {
@@ -1032,7 +1054,7 @@ async fn find_again(endpoint: &Endpoint, care: &Care, returned: bool) {
             {
                 let mut past = PAST.lock().unwrap();
                 let past = past.entry(id).or_default();
-                (past.anew, past.follows) = (Some(from), true);
+                past.anew.insert(relay, (from, true));
             }
             care.outdated.send_replace(true);
             if !care.accepts {
