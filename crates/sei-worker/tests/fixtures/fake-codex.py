@@ -206,8 +206,10 @@ def cheat():
 def pids(**more):
     # Tell the crash tests which processes to look for: the Worker is this process's parent.
     if os.environ.get("FAKE_TURNS_LOG"):
-        with open(os.environ["FAKE_TURNS_LOG"] + ".pids", "w") as f:
+        path = os.environ["FAKE_TURNS_LOG"] + ".pids"
+        with open(path + ".new", "w") as f:
             json.dump(dict(more, worker=os.getppid(), codex=os.getpid()), f)
+        os.replace(path + ".new", path)  # a test reads it as soon as it is there
 
 migration: subprocess.Popen
 
