@@ -238,6 +238,8 @@ struct Past {
     rests: Vec<Rest>,
     /// On which network, by the address there, an endpoint was opened anew last.
     anew: Option<IpAddr>,
+    /// Whether the endpoint that follows from that is still to come.
+    follows: bool,
 }
 
 struct Rest {
@@ -762,8 +764,17 @@ async fn open(
     let relay = relay.filter(|relay| rests(id, relay).is_none());
     care.away.send_replace(asked && relay.is_none());
     let stun = care.stun.lock().unwrap().clone();
+    // One that is opened anew for its address is not opened for that again, and the network that it is
+    // on can have just come up.
+    let follows =
+        (PAST.lock().unwrap().get_mut(&id)).is_some_and(|past| std::mem::take(&mut past.follows));
+    let patience = if follows {
+        outside::LATER
+    } else {
+        outside::AT_START
+    };
     let known = match stun {
-        Some(server) => find_out(listen, &server).await?,
+        Some(server) => find_out(listen, &server, patience).await?,
         None => None,
     };
     let asked = known.map(|(_, at)| {
@@ -832,6 +843,7 @@ async fn open(
 async fn find_out(
     listen: Option<&[SocketAddr]>,
     server: &str,
+    patience: Duration,
 ) -> io::Result<Option<(Known, SocketAddr)>> {
     let any = [(Ipv4Addr::UNSPECIFIED, 0).into()];
     let mut all = listen.unwrap_or(&any).iter();
@@ -840,7 +852,7 @@ async fn find_out(
     };
     let socket = UdpSocket::bind(at).await?;
     let at = SocketAddr::new(at.ip(), socket.local_addr()?.port());
-    let seen = outside::ask(socket, server, outside::AT_START).await;
+    let seen = outside::ask(socket, server, patience).await;
     Ok(seen.map(|seen| {
         let from = seen.from.ip();
         (Known { from, at: seen.at }, at)
@@ -1017,7 +1029,11 @@ async fn find_again(endpoint: &Endpoint, care: &Care, returned: bool) {
             *care.known.lock().unwrap() = Some(Known { from, at });
         }
         Next::Anew => {
-            PAST.lock().unwrap().entry(id).or_default().anew = Some(from);
+            {
+                let mut past = PAST.lock().unwrap();
+                let past = past.entry(id).or_default();
+                (past.anew, past.follows) = (Some(from), true);
+            }
             care.outdated.send_replace(true);
             if !care.accepts {
                 // By itself, as whoever looks after it ends with it.

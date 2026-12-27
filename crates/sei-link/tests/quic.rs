@@ -703,6 +703,35 @@ async fn a_peer_that_nobody_tells_its_address_opens_anew_once_and_works_without(
     server.shutdown().await.unwrap();
 }
 
+/// A network that has just come up can be slow to answer, and another one is opened only once.
+#[tokio::test]
+async fn a_peer_that_opens_anew_waits_longer_for_its_address() {
+    let stun = Stun::new().await;
+    let (server, mut relay) = relay(false).await;
+    relay.stun = Some(stun.at.clone());
+    let key = key();
+    let first = Peer::shared(&key, None, Some(relay.clone())).await.unwrap();
+    assert_eq!(first.relay_answer().await, RelayState::Connected);
+    stun.say([203, 0, 113, 8], Some(61_000));
+    timeout(LONG, first.outdated()).await.unwrap();
+    *stun.says.lock().unwrap() = None;
+    let slow = async {
+        sleep(Duration::from_millis(800)).await;
+        stun.say([203, 0, 113, 8], Some(61_000));
+    };
+    let (second, ()) = tokio::join!(Peer::shared(&key, None, Some(relay.clone())), slow);
+    let second = second.unwrap();
+    assert!(is_at(&second, "203.0.113.8:61000").await);
+    second.close().await;
+    // Only that once: whatever opens later is not held up.
+    *stun.says.lock().unwrap() = None;
+    let since = Instant::now();
+    let third = Peer::shared(&key, None, Some(relay)).await.unwrap();
+    assert!(since.elapsed() < Duration::from_millis(1_500));
+    third.close().await;
+    server.shutdown().await.unwrap();
+}
+
 /// Counts who asks, and says no to all.
 #[derive(Debug)]
 struct Shut(&'static str, Arc<AtomicUsize>);

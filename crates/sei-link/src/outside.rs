@@ -12,7 +12,7 @@ use tokio::{
 
 /// How long the start of a peer may take longer for it.
 pub(crate) const AT_START: Duration = Duration::from_millis(300);
-/// How long to wait where nobody waits for it.
+/// How long to wait where nobody waits for it, or where it is asked only once.
 pub(crate) const LATER: Duration = Duration::from_secs(3);
 
 const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
