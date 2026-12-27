@@ -173,7 +173,7 @@ impl Network {
     }
 
     /// The same, and since when they have been these, in milliseconds since 1970. After a start that
-    /// is now, which is later than whatever was said before.
+    /// is now. If the clock was put back before that, it can be earlier than what was said before.
     pub(super) async fn placed(&self, shared: &Shared) -> (Paths, i64) {
         // Held while looking: whoever looked first must not be the one that has the later time.
         let mut placed = self.placed.lock().await;

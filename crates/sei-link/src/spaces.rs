@@ -340,9 +340,17 @@ pub async fn connect_for(
     class: Class,
 ) -> Result<Connection, LinkError> {
     let mut why = LinkError::Unreachable("it moves around".into());
+    let mut first = None;
     // More moves than that were not made while a device was away.
     for _ in 0..8 {
         let known = find(home, name)?;
+        if !known.is_paired_like(first.get_or_insert_with(|| known.clone())) {
+            // Whoever asks again after a lost connection would ask by the name too.
+            return Err(LinkError::Refused(peer::error(
+                ErrorCode::Conflict,
+                &format!("{name} was paired anew just now, so nothing was asked there"),
+            )));
+        }
         let over = reach(home, &known, Protocol::Deck).await?;
         let greeted = async { Connection::greet(stream(&over, class).await?, over.clone()).await };
         let connection = match greeted.await {

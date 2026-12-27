@@ -854,9 +854,12 @@ async fn a_peer_that_is_still_saying_goodbye_leaves_the_relay_to_the_next() {
 }
 
 /// A Space that ends the first connection as soon as it is greeted there, and answers later ones.
+#[derive(Default)]
 struct Greeted {
     ready: Value,
     seen: Mutex<Vec<Connection>>,
+    /// Done before it answers.
+    before: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Host for Greeted {
@@ -880,6 +883,9 @@ impl Host for Greeted {
         let Ok(Some(Envelope::Request { id, .. })) = frame::read(&mut stream).await else {
             return;
         };
+        if let Some(before) = &self.before {
+            before();
+        }
         let answer = json!({ "t": "res", "id": id, "ok": true, "result": self.ready });
         let answer = serde_json::to_vec(&answer).unwrap();
         frame::write_body(&mut stream, &answer).await.unwrap();
@@ -897,7 +903,7 @@ async fn a_command_greets_again_takes_what_it_is_given_and_says_goodbye() {
         "paths": { "relay_url": relay.url } });
     let space = Arc::new(Greeted {
         ready,
-        seen: Mutex::default(),
+        ..Greeted::default()
     });
     let (changed, closing) = (watch::Sender::new(()), watch::Sender::new(false));
     let serving = tokio::spawn({
@@ -931,6 +937,61 @@ async fn a_command_greets_again_takes_what_it_is_given_and_says_goodbye() {
     timeout(LONG, serving).await.unwrap().unwrap();
     peer.close().await;
     server.shutdown().await.unwrap();
+}
+
+/// What is said to one Space must not reach another that took its name in the meantime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_does_not_go_to_a_space_that_was_paired_anew_under_the_name() {
+    let folder = tempfile::tempdir().unwrap();
+    let home = folder.path().join("home");
+    local::prepare_home(&home).unwrap();
+    let (told, closing) = (watch::Sender::new(()), watch::Sender::new(false));
+    let serve = |peer: &Arc<Peer>, space: &Arc<Greeted>| {
+        let (peer, space) = (peer.clone(), space.clone());
+        let (changed, closing) = (told.subscribe(), closing.subscribe());
+        tokio::spawn(
+            async move { host::serve(&peer, space, changed, closing, Limits::default()).await },
+        )
+    };
+    let peer = async || Arc::new(Peer::bind(&key(), Some(&here()), None, true).await.unwrap());
+    let known = async |peer: &Peer| {
+        let endpoint = data_encoding::BASE64.encode(&peer.key());
+        json!({ "spaces": [{ "name": "work", "key": endpoint, "endpoint": endpoint,
+            "device_key": data_encoding::BASE64.encode(&key()),
+            "addresses": peer.addresses().await }] })
+    };
+    let ready = json!({ "protocol_version": rpc::PROTOCOL_VERSION, "grant": "another" });
+    let (first, second) = (peer().await, peer().await);
+    let (old, new) = (known(&first).await, known(&second).await);
+    let file = home.join(spaces::FILE);
+    identity::write_private(&file, &old, true).unwrap();
+    let there = Arc::new(Greeted {
+        ready: ready.clone(),
+        before: Some(Box::new(move || {
+            identity::write_private(&file, &new, true).unwrap();
+        })),
+        ..Greeted::default()
+    });
+    let other = Arc::new(Greeted {
+        ready,
+        ..Greeted::default()
+    });
+    let serving = [serve(&first, &there), serve(&second, &other)];
+
+    let said = timeout(LONG, spaces::connect(&*home, "work"))
+        .await
+        .unwrap();
+    assert_eq!(there.seen.lock().unwrap().len(), 2);
+    assert_eq!(other.seen.lock().unwrap().len(), 0);
+    // Not a lost connection: then a request with a key would be asked again, by the name.
+    assert_eq!(code(said.map(drop).unwrap_err()), ErrorCode::Conflict);
+    spaces::connect(&*home, "work").await.unwrap();
+    closing.send_replace(true);
+    for serving in serving {
+        timeout(LONG, serving).await.unwrap().unwrap();
+    }
+    first.close().await;
+    second.close().await;
 }
 
 fn key_of_nobody() -> PublicKey {

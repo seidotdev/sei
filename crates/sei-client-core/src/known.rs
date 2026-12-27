@@ -163,11 +163,17 @@ impl Known {
         Ok((now, moved.is_some()))
     }
 
+    /// Whether both are from one pairing, wherever the Space moved since. Each pairing has a key of
+    /// its own.
+    pub fn is_paired_like(&self, other: &Self) -> bool {
+        self.device_key == other.device_key
+    }
+
     /// Which of the two to keep: this, learned by a connection that began when `before` was known, or
     /// what is `kept` by now. Something else may have learned more in the meantime, or paired anew.
     pub fn or_newer(self, before: &Self, kept: &Self) -> Self {
         let age = |known: &Self| (known.is.as_ref()).map(|is| (is.generation, is.addressed_at));
-        let same = (&kept.device_key, &kept.endpoint) == (&before.device_key, &before.endpoint);
+        let same = kept.is_paired_like(before) && kept.endpoint == before.endpoint;
         // If nothing did, this is newer whatever the clock of the host says.
         match kept == before || same && age(&self) >= age(kept) {
             true => self,
