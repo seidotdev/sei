@@ -305,7 +305,11 @@ impl Client {
                 // It was closed meanwhile, so nothing of this was sent.
                 Err(mut e) => match e.take_message() {
                     Some(unsent) => request = unsent,
-                    None => return Err(lost(e.into_error())),
+                    None => {
+                        // The others most likely ended with it, and whoever asks again gets a new one.
+                        self.http.lock().unwrap().clear();
+                        return Err(lost(e.into_error()));
+                    }
                 },
             }
         }
