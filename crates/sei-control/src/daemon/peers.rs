@@ -71,10 +71,7 @@ fn choose(
     let at = |url: &str, public: &str| {
         let grant = certificate.clone().filter(|_| bare(url) == official);
         Meeting {
-            ours: Relay {
-                url: bare(url),
-                grant,
-            },
+            ours: Relay::new(bare(url), grant),
             theirs: bare(public),
         }
     };
@@ -139,7 +136,11 @@ impl Network {
         let chosen = self.chosen(shared);
         let certificate = self.certificate(shared);
         let config = self.relay.as_ref();
-        choose(&self.official, chosen.as_deref(), config, certificate)
+        let mut meeting = choose(&self.official, chosen.as_deref(), config, certificate)?;
+        if self.stun.is_some() && meeting.ours.url == self.official {
+            meeting.ours.stun.clone_from(&self.stun);
+        }
+        Some(meeting)
     }
 
     /// Wait at the relay at `url` from now on, whatever `config.toml` says.
@@ -301,10 +302,7 @@ impl Up {
     /// Wait at the small relay at `url` too, which is there for pages on this machine.
     pub(super) async fn at_page(shared: &Arc<Shared>, url: &str) -> Result<Self, LinkError> {
         let meeting = Meeting {
-            ours: Relay {
-                url: url.to_owned(),
-                grant: None,
-            },
+            ours: Relay::new(url.to_owned(), None),
             theirs: url.to_owned(),
         };
         Self::at(shared, &[], Some(&meeting), Some(url.to_owned())).await
@@ -410,7 +408,7 @@ pub(super) async fn run(shared: Arc<Shared>) {
         // One without a relay only gets one more way.
         let ended = up.take_if(|now| {
             let other = now.meeting.is_some() && now.meeting != meeting;
-            !open || other || now.can_do_better(shared)
+            !open || other || now.can_do_better(shared) || now.reached.peer.is_outdated()
         });
         let left = ended.as_ref().and_then(|old| old.meeting.clone());
         if let Some(old) = ended {
@@ -465,6 +463,8 @@ pub(super) async fn run(shared: Arc<Shared>) {
         }
         tokio::select! {
             _ = changed.changed() => {}
+            () = async { up.as_ref().expect("checked").reached.peer.outdated().await },
+                if up.is_some() => {}
             () = async { tokio::time::sleep_until(again.expect("checked")).await },
                 if again.is_some() => {}
             () = async { let _ = closing.wait_for(|closing| *closing).await; } => {

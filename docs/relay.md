@@ -23,6 +23,7 @@ While a device is paired, the daemon answers at UDP port 7345: see [`listen`](./
 - **Automatic upgrade & fallback**: A connection moves to a better path while it is in use, such as from the relay to your Wi-Fi, and to another one when its path goes silent for 5 seconds. Your session goes on.
 - **Visible path**: `sei device list` shows how each device is connected now. A badge for it in the apps is planned.
 - **No relay unless you name one**: A device goes only to the relay that its Space names. Without one it looks on the local network and Tailscale, and contacts nobody else. Only `sei space retry <name>`, or the user of an app who asks for that, has it look at the official relay once.
+- **Your public address**: The official relay cannot tell a device or a Space the address that it has on the internet, and without that nothing goes directly between different networks. So where that relay is used, Sei also asks a public server of Cloudflare, `stun.cloudflare.com`: when it starts, and after a change of the network. That server sees the address, and hears nothing about you, your Space or your devices. With a relay of your own, without a relay, and with `--offline`, nobody is asked.
 
 Your `sei daemon` makes an **outbound** connection to the relay, and your phone or laptop meets it there. No inbound ports ever need to be opened on your computer.
 

@@ -5,6 +5,7 @@ pub mod frame;
 pub mod host;
 pub mod identity;
 pub mod local;
+mod outside;
 pub mod peer;
 pub mod spaces;
 #[cfg(unix)]

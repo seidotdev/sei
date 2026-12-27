@@ -41,7 +41,7 @@ use sei_types::{
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     process::Stdio,
     sync::{
         Arc, Mutex,
@@ -94,23 +94,24 @@ async fn relay(open: bool) -> (Server, Relay) {
 }
 
 async fn relay_at(listener: std::net::TcpListener, open: bool) -> (Server, Relay) {
+    relay_with(listener, Door { open }).await
+}
+
+async fn relay_with(
+    listener: std::net::TcpListener,
+    access: impl AccessControl,
+) -> (Server, Relay) {
     let port = listener.local_addr().unwrap().port();
     let names = ["127.0.0.1", "localhost"].map(|name| format!("http://{name}:{port}"));
     let mut config = RelayConfig::from_http_listener(listener).unwrap();
-    config.access = Arc::new(Door { open });
+    config.access = Arc::new(access);
     config.relay_urls =
         Some(RelayUrls::new(names.clone().map(|url| url.parse().unwrap())).unwrap());
     let mut all = ServerConfig::default();
     all.relay = Some(config);
     let server = Server::spawn(all).await.unwrap();
     let [url, _] = names;
-    (
-        server,
-        Relay {
-            url,
-            grant: Some(GRANT.into()),
-        },
-    )
+    (server, Relay::new(url, Some(GRANT.into())))
 }
 
 /// Stops the first answer about a device on its way: it says when it was found, and when to go on.
@@ -511,7 +512,7 @@ async fn a_relay_of_an_older_version_is_not_used() {
     ));
     let server = Server::spawn(all).await.unwrap();
     let url = format!("http://{}", server.http_addr().unwrap());
-    let peer = device(None, Some(&Relay { url, grant: None })).await;
+    let peer = device(None, Some(&Relay::new(url, None))).await;
     let said = peer.relay_answer().await;
     assert!(matches!(said, RelayState::Failed { .. }), "{said:?}");
     server.shutdown().await.unwrap();
@@ -526,7 +527,7 @@ async fn a_relay_that_fails_at_first_is_not_given_up() {
     early.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let grant = Some(GRANT.into());
-    let peer = device(NONE, Some(&Relay { url, grant })).await;
+    let peer = device(NONE, Some(&Relay::new(url, grant))).await;
     let serves = async {
         let early = tokio::net::TcpListener::from_std(early).unwrap();
         while !matches!(peer.relay(), RelayState::Failed { .. }) {
@@ -549,13 +550,209 @@ async fn a_relay_that_fails_at_first_is_not_given_up() {
     server.shutdown().await.unwrap();
 }
 
+/// Says where a packet came from, or what it is told to: this address, with that port or the one it
+/// was sent from. It keeps from where it was asked.
+struct Stun {
+    at: String,
+    says: Mutex<Option<(Ipv4Addr, Option<u16>)>>,
+    asked: Mutex<Vec<u16>>,
+}
+
+impl Stun {
+    async fn new() -> Arc<Self> {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stun = Arc::new(Self {
+            at: socket.local_addr().unwrap().to_string(),
+            says: Mutex::default(),
+            asked: Mutex::default(),
+        });
+        tokio::spawn({
+            let stun = stun.clone();
+            async move {
+                let mut ask = [0; 64];
+                loop {
+                    let Ok((20, from)) = socket.recv_from(&mut ask).await else {
+                        continue;
+                    };
+                    stun.asked.lock().unwrap().push(from.port());
+                    let says = *stun.says.lock().unwrap();
+                    let Some((ip, port)) = says else { continue };
+                    let port = port.unwrap_or(from.port()) ^ 0x2112;
+                    let ip = u32::from(ip) ^ 0x2112_a442;
+                    let mut answer = [&[1, 1, 0, 12], &ask[4..20], &[0, 0x20, 0, 8, 0, 1]].concat();
+                    answer.extend(port.to_be_bytes());
+                    answer.extend(ip.to_be_bytes());
+                    socket.send_to(&answer, from).await.unwrap();
+                }
+            }
+        });
+        stun
+    }
+
+    fn say(&self, ip: [u8; 4], port: Option<u16>) {
+        *self.says.lock().unwrap() = Some((ip.into(), port));
+    }
+
+    /// Wait until it was asked once more than `before`, and what follows from that was done.
+    async fn asked_after(&self, before: usize) {
+        let asked = async {
+            while self.asked.lock().unwrap().len() <= before {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(LONG, asked).await.expect("nobody asked");
+        sleep(Duration::from_millis(300)).await;
+    }
+
+    fn count(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+}
+
+async fn is_at(peer: &Peer, at: &str) -> bool {
+    peer.addresses().await.contains(&at.parse().unwrap())
+}
+
+#[tokio::test]
+async fn a_public_address_is_asked_for_and_only_another_network_changes_it() {
+    let stun = Stun::new().await;
+    stun.say([203, 0, 113, 8], Some(61_000));
+    let (server, mut relay) = relay(false).await;
+    relay.stun = Some(stun.at.clone());
+    let peer = Peer::bind(&key(), Some(&here()), Some(&relay), true)
+        .await
+        .unwrap();
+    assert_eq!(peer.relay_answer().await, RelayState::Connected);
+    assert!(is_at(&peer, "203.0.113.8:61000").await);
+    // Only the port that others are to reach can say how it is reached.
+    let own = stun.asked.lock().unwrap()[0];
+    let local = peer.addresses().await;
+    assert!(local.iter().any(|at| at.port() == own), "{own} {local:?}");
+
+    let mut server = Some(server);
+    let mut again = async || {
+        sleep(SETTLED).await;
+        let before = stun.count();
+        server = Some(restarted(server.take().unwrap(), &peer).await);
+        stun.asked_after(before).await;
+    };
+    // Only the relay was away. What another socket sees says nothing about this one.
+    stun.say([203, 0, 113, 8], Some(62_000));
+    again().await;
+    assert!(is_at(&peer, "203.0.113.8:61000").await && !peer.is_outdated());
+    // Another address, where ports stay as they are.
+    stun.say([203, 0, 113, 9], None);
+    again().await;
+    assert!(is_at(&peer, &format!("203.0.113.9:{own}")).await && !peer.is_outdated());
+    assert!(!is_at(&peer, "203.0.113.8:61000").await);
+    // No answer.
+    *stun.says.lock().unwrap() = None;
+    again().await;
+    assert!(is_at(&peer, &format!("203.0.113.9:{own}")).await && !peer.is_outdated());
+    // Another one, where they do not.
+    stun.say([203, 0, 113, 7], Some(63_000));
+    again().await;
+    timeout(LONG, peer.outdated()).await.unwrap();
+    peer.close().await;
+}
+
+/// The relay goes away and comes back at the same address.
+async fn restarted(server: Server, peer: &Peer) -> Server {
+    let at = server.http_addr().unwrap();
+    server.shutdown().await.unwrap();
+    while peer.relay() == RelayState::Connected {
+        sleep(Duration::from_millis(20)).await;
+    }
+    relay_at(std::net::TcpListener::bind(at).unwrap(), false)
+        .await
+        .0
+}
+
+/// How long a peer may look at a change of its network, with what it does then.
+const SETTLED: Duration = Duration::from_secs(5);
+
+#[tokio::test]
+async fn a_peer_that_nobody_tells_its_address_opens_anew_once_and_works_without() {
+    let stun = Stun::new().await;
+    let (server, mut relay) = relay(false).await;
+    relay.stun = Some(stun.at.clone());
+    let key = key();
+    let since = Instant::now();
+    let first = Peer::shared(&key, None, Some(relay.clone())).await.unwrap();
+    assert!(since.elapsed() < Duration::from_millis(1_500));
+    assert_eq!(first.relay_answer().await, RelayState::Connected);
+    // Later there is an answer, but only for another port.
+    stun.say([203, 0, 113, 8], Some(61_000));
+    timeout(LONG, first.outdated()).await.unwrap();
+    // It is not told either when it opens anew.
+    *stun.says.lock().unwrap() = None;
+    let second = Peer::shared(&key, None, Some(relay)).await.unwrap();
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(second.relay_answer().await, RelayState::Connected);
+    // It does not go on asking for ever: once for its interfaces, and once for the relay.
+    sleep(2 * SETTLED).await;
+    let before = stun.count();
+    sleep(SETTLED).await;
+    assert_eq!(stun.count(), before);
+    stun.say([203, 0, 113, 8], Some(61_000));
+    let server = restarted(server, &second).await;
+    stun.asked_after(before).await;
+    assert!(!second.is_outdated());
+    assert_eq!(second.relay(), RelayState::Connected);
+    second.close().await;
+    server.shutdown().await.unwrap();
+}
+
+/// Counts who asks, and says no to all.
+#[derive(Debug)]
+struct Shut(&'static str, Arc<AtomicUsize>);
+
+impl AccessControl for Shut {
+    async fn on_connect(&self, _: &ClientRequest) -> Access {
+        self.1.fetch_add(1, Relaxed);
+        Access::Deny {
+            reason: Some(self.0.into()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_relay_that_blocks_is_left_alone_and_one_without_the_space_is_not() {
+    for (why, rests) in [("blocked", true), ("space-offline", false)] {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (server, relay) = relay_with(listener, Shut(why, asked.clone())).await;
+        let key = key();
+        let here = run(Some(&here()), None, Limits::default()).await;
+        let refused = RelayState::Refused(why.into());
+
+        let peer = Peer::shared(&key, None, Some(relay.clone())).await.unwrap();
+        here.space.set(peer.key(), Some(1));
+        assert_eq!(peer.relay_answer().await, refused);
+        // A device opens a new one each time that it tries again.
+        peer.close().await;
+        let before = asked.load(Relaxed);
+        let peer = Peer::shared(&key, None, Some(relay)).await.unwrap();
+        assert_eq!(peer.relay_answer().await, refused);
+        let none = peer.dial(&here.key, &[], Protocol::Deck).await.map(drop);
+        assert!(matches!(none, Err(LinkError::Unreachable(e)) if e.contains(why)));
+        assert_eq!(asked.load(Relaxed) == before, rests, "{why}");
+        // The other ways are as they were.
+        let over = here.dial(&peer, Protocol::Deck).await.unwrap();
+        echo(&over, b"hello").await.unwrap();
+        peer.close().await;
+        here.stop().await;
+        server.shutdown().await.unwrap();
+    }
+}
+
 /// The test starts itself again, since what a process trusts is told to it from outside.
 #[tokio::test]
 #[expect(deprecated)] // `ring` has no post-quantum key exchange, which is all it says.
 async fn a_relay_is_used_over_tls_only_if_its_name_is_vouched_for() {
     const AT: &str = "SEI_TEST_RELAY";
     if let Ok(url) = std::env::var(AT) {
-        let peer = device(NONE, Some(&Relay { url, grant: None })).await;
+        let peer = device(NONE, Some(&Relay::new(url, None))).await;
         println!("\nsaid: {:?}", peer.relay_answer().await);
         return;
     }
@@ -626,6 +823,8 @@ async fn a_space_starts_to_use_a_relay_while_devices_are_connected() {
     let far = away.dial(&here.key, &[], Protocol::Deck).await.unwrap();
     echo(&far, b"hello").await.unwrap();
     echo(&over, b"the same connection").await.unwrap();
+    // Else its last word can be lost with the relay, and the Space waits for it.
+    away.close().await;
 
     server.shutdown().await.unwrap();
     timeout(LONG, async {
@@ -956,10 +1155,7 @@ async fn another_process() {
         .unwrap()
         .try_into()
         .unwrap();
-    let relay = Relay {
-        url: url.into(),
-        grant: Some(GRANT.into()),
-    };
+    let relay = Relay::new(url.into(), Some(GRANT.into()));
     let peer = Peer::shared(&key, Some(folder.as_ref()), Some(relay))
         .await
         .unwrap();

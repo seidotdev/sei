@@ -53,10 +53,8 @@ pub(super) struct Phone {
 impl Phone {
     /// Open the peer for what is known now. A grant is only read when it begins.
     pub(super) async fn open(known: &Known, far: bool) -> Arc<Peer> {
-        let relay = known.paths.relay_url.clone().map(|url| Relay {
-            url,
-            grant: known.relay_grant().map(str::to_owned),
-        });
+        let grant = known.relay_grant().map(str::to_owned);
+        let relay = (known.paths.relay_url.clone()).map(|url| Relay::new(url, grant));
         let (key, _) = known.endpoint_keys().unwrap();
         let sockets: Option<&[SocketAddr]> = far.then_some(&[]);
         Arc::new(

@@ -50,6 +50,8 @@ pub(super) struct Network {
     /// The relay that the Owner has to sign in for, and where.
     pub(super) official: String,
     pub(super) service: String,
+    /// Whom tests ask in place of the public server that goes with the official relay.
+    pub(super) stun: Option<String>,
     /// How long this Space still answers at a relay that it left.
     pub(super) behind: Duration,
     /// The folder with the page for `sei web`.
@@ -82,6 +84,7 @@ impl Network {
             official: sei_link::spaces::OFFICIAL.into(),
             behind: peers::BEHIND,
             service: relay::SERVICE.into(),
+            stun: None,
             page: None,
             host: Default::default(),
             offers: Mutex::default(),

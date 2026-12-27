@@ -199,10 +199,8 @@ pub fn follow(home: &(impl Place + ?Sized), notice: &Notice) -> io::Result<Strin
 /// The relay to look for the Space at. Only the Space names one: a device goes to no relay by
 /// itself.
 fn relay(known: &Known) -> Option<Relay> {
-    Some(Relay {
-        url: known.paths.relay_url.clone()?,
-        grant: known.relay_grant().map(str::to_owned),
-    })
+    let url = known.paths.relay_url.clone()?;
+    Some(Relay::new(url, known.relay_grant().map(str::to_owned)))
 }
 
 /// The connection of this process to the Space, made if there is none.

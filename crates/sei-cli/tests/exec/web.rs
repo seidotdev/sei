@@ -266,7 +266,7 @@ async fn the_page_and_its_relay_are_for_this_machine_and_this_space_only() {
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
     let come = async |grant: Option<String>| {
         let url = format!("http://127.0.0.1:{port}");
-        let relay = Relay { url, grant };
+        let relay = Relay::new(url, grant);
         let peer = Peer::bind(&stranger.to_bytes(), Some(&[]), Some(&relay), false).await;
         let peer = peer.unwrap();
         (peer.relay_answer().await, peer)

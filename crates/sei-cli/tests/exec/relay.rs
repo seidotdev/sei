@@ -1,6 +1,6 @@
 //! Signing in for the official relay, against stand-ins for the sign-in service and that relay.
 //! Neither of them exists yet, and nothing here leaves this machine.
-use super::quic::{LONG, Phone, SOON, code, ended, follow_link, here, invite, until};
+use super::quic::{LONG, Phone, SOON, call, code, ended, follow_link, here, invite, until};
 use super::remote::{devices, forge, paired, run, there};
 use super::transfer::{PASS, done, receive, secret, stop, used};
 use super::*;
@@ -355,6 +355,81 @@ async fn the_owner_signs_in_once_and_no_device_has_to_do_anything_for_it() {
     for hidden in ["BCDF", &certificate, &certificate[60..90]] {
         assert!(!log.contains(hidden), "{log}");
     }
+}
+
+/// A STUN server that sees everybody at 203.0.113.8:1024, as with a router that changes ports. It keeps
+/// from which ports it was asked.
+fn stun() -> (String, Arc<Mutex<Vec<u16>>>) {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let at = socket.local_addr().unwrap().to_string();
+    let asked: Arc<Mutex<Vec<u16>>> = Arc::default();
+    let own = asked.clone();
+    std::thread::spawn(move || {
+        let mut ask = [0; 64];
+        while let Ok((n, from)) = socket.recv_from(&mut ask) {
+            assert_eq!(n, 20);
+            own.lock().unwrap().push(from.port());
+            let mut answer = [&[1, 1, 0, 12], &ask[4..20], &[0, 0x20, 0, 8, 0, 1]].concat();
+            answer.extend((1024_u16 ^ 0x2112).to_be_bytes());
+            answer.extend((0xcb00_7108_u32 ^ 0x2112_a442).to_be_bytes());
+            let _ = socket.send_to(&answer, from);
+        }
+    });
+    (at, asked)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_opens_its_port_anew_once_to_find_out_its_public_address() {
+    let (dir, _repo, _project) = space();
+    let dir = dir.path();
+    super::remote::configure(dir, None);
+    let service = Service::start();
+    let (server, at, _door) = official(None).await;
+    let (stun, asked) = stun();
+    let mut start = command(dir, "hang", &["daemon", "start"]);
+    start.env("SEI_TEST_LOOPBACK", "1");
+    start.env("SEI_TEST_OFFICIAL", format!("{} http://{at}", service.url));
+    assert!(
+        start
+            .env("SEI_TEST_STUN", stun)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let _daemon = Resident(dir.to_owned());
+    let (mut near, _) = Phone::paired(dir, false).await;
+    let over = near.come().await.unwrap();
+    let port = near.known.paths.addresses[0].port();
+    // Without that relay nobody is asked.
+    assert!(asked.lock().unwrap().is_empty());
+
+    // It comes again to hear of the relay. The port was open before there was one, so to ask from
+    // there it has to be opened anew.
+    sign_in(dir, &service, 7);
+    timeout(LONG, over.closed()).await.unwrap();
+    until("the port to be asked for", async || {
+        asked.lock().unwrap().contains(&port)
+    })
+    .await;
+    until("the phone to be back", async || near.come().await.is_ok()).await;
+    let ports = near.known.paths.addresses.iter().map(|at| at.port());
+    assert_eq!(ports.collect::<HashSet<_>>(), [port, 1024].into());
+    let over = near.come().await.unwrap();
+    // What is asked at the start.
+    sleep(Duration::from_secs(6)).await;
+    assert!(!over.is_closed());
+
+    // The network is the same when only the relay was gone.
+    let before = asked.lock().unwrap().len();
+    server.shutdown().await.unwrap();
+    let _relay = official(Some(at)).await;
+    until("it to ask again", async || {
+        asked.lock().unwrap().len() > before
+    })
+    .await;
+    sleep(Duration::from_secs(2)).await;
+    assert!(call(&over, "device.list", json!({})).await.is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

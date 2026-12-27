@@ -23,7 +23,10 @@
 //! This machine's end of the encrypted connections between a Space and its devices. A peer is known
 //! by its public key alone. It is reached directly where that works, and else through a relay, which
 //! passes on what it cannot read.
-use crate::local::LinkError;
+use crate::{
+    local::LinkError,
+    outside::{self, Known, Next},
+};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayProtocolVersion,
     RelayUrl, SecretKey, TransportAddr, Watcher,
@@ -44,13 +47,15 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     fs, io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, Weak},
     time::{Duration, Instant, SystemTime},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Join, join},
+    net::UdpSocket,
+    sync::{Notify, watch},
     time::timeout,
 };
 
@@ -71,6 +76,15 @@ const STALLED: Duration = Duration::from_secs(5);
 /// How long the other side has for the last piece, and this side for what arrived before the end.
 const LAST: Duration = Duration::from_secs(5);
 const LEFT: Duration = Duration::from_millis(500);
+
+/// How long the events of one change of the network take to end.
+const SETTLE: Duration = Duration::from_secs(1);
+/// Who tells a public address where the official relay cannot.
+const STUN: &str = "stun.cloudflare.com:3478";
+/// How often to look at the clocks.
+const TICK: Duration = Duration::from_secs(2);
+/// How long to leave a relay alone that blocked this side.
+const BLOCKED: Duration = Duration::from_secs(60 * 60);
 
 /// Why a connection was closed by whoever offers it, if not for good: for nothing that lasts.
 const AGAIN: u32 = 0;
@@ -160,6 +174,16 @@ pub struct Relay {
     /// Its whole address, `https://` or `http://`.
     pub url: String,
     pub grant: Option<String>,
+    /// The STUN server to ask for this side's public address, if the relay cannot tell it.
+    pub stun: Option<String>,
+}
+
+impl Relay {
+    /// Only for the official relay is somebody else asked.
+    pub fn new(url: String, grant: Option<String>) -> Self {
+        let stun = (url == crate::spaces::OFFICIAL).then(|| STUN.into());
+        Self { url, grant, stun }
+    }
 }
 
 /// How it goes with the relay.
@@ -181,15 +205,91 @@ pub struct Peer {
     endpoint: Mutex<Endpoint>,
     anew: tokio::sync::Mutex<()>,
     listen: Option<Vec<SocketAddr>>,
-    accepts: bool,
-    /// The relay in use.
-    relay: Mutex<Option<RelayConfig>>,
     /// For a device's key: the relay that was asked for, and the file that says who uses it.
     wanted: Option<Relay>,
     place: Option<PathBuf>,
     held: Mutex<Option<Arc<fs::File>>>,
     /// Those that [`Peer::connection`] made, for as long as anybody uses them.
     made: Mutex<Vec<(EndpointId, Protocol, WeakConnectionHandle)>>,
+    care: Arc<Care>,
+}
+
+/// What is looked after while an endpoint is open.
+#[derive(Default)]
+struct Care {
+    /// The relay in use.
+    relay: Mutex<Option<RelayConfig>>,
+    stun: Mutex<Option<String>>,
+    known: Mutex<Option<Known>>,
+    /// The network may be another one.
+    look: Notify,
+    /// Whether only a new endpoint finds out its address. One that others connect to is replaced by
+    /// its owner, and any other one closes, which has the next call open another.
+    outdated: watch::Sender<bool>,
+    accepts: bool,
+}
+
+/// What outlasts an endpoint: a device opens a new one each time that it tries again.
+#[derive(Default)]
+struct Past {
+    /// A relay that is left alone.
+    rest: Option<Rest>,
+    /// On which network, by the address there, an endpoint was opened anew last.
+    anew: Option<IpAddr>,
+}
+
+struct Rest {
+    relay: RelayConfig,
+    why: String,
+    until: SystemTime,
+}
+
+static PAST: LazyLock<Mutex<HashMap<EndpointId, Past>>> = LazyLock::new(Mutex::default);
+
+/// Why `relay` is left alone now, if it is. Another grant can change its answer.
+fn rests(key: EndpointId, relay: &RelayConfig) -> Option<String> {
+    let past = PAST.lock().unwrap();
+    let rest = past.get(&key)?.rest.as_ref()?;
+    (rest.relay == *relay && SystemTime::now() < rest.until).then(|| rest.why.clone())
+}
+
+/// How it goes with `relay`. A refusal that lasts is remembered at once: a device that hears of it can
+/// be gone in a moment, and open another endpoint.
+fn answer(key: EndpointId, relay: &RelayConfig, told: &[endpoint::RelayStatus]) -> RelayState {
+    if let Some(why) = rests(key, relay) {
+        return RelayState::Refused(why);
+    }
+    let state = state(&relay.url, told);
+    if let RelayState::Refused(why) = &state
+        && let Some(until) = until(why, SystemTime::now())
+    {
+        let rest = Rest {
+            relay: relay.clone(),
+            why: why.clone(),
+            until,
+        };
+        PAST.lock().unwrap().entry(key).or_default().rest = Some(rest);
+    }
+    state
+}
+
+/// Until when a relay that refuses with `why` says the same again. For any other reason, such as a
+/// Space that is not there, that can change at any time.
+fn until(why: &str, now: SystemTime) -> Option<SystemTime> {
+    let (word, more) = why.split_once(':').unwrap_or((why, ""));
+    match word {
+        "blocked" => Some(now + BLOCKED),
+        "month-used-up" => {
+            let day = more.trim().strip_prefix("open again on ")?;
+            let form = time::macros::format_description!("[year]-[month]-[day]");
+            let day = time::Date::parse(day, form).ok()?;
+            let day = SystemTime::from(day.midnight().assume_utc());
+            // Whatever it says, it is asked again some time.
+            let most = Duration::from_secs(32 * 24 * 60 * 60);
+            (day > now).then(|| day.min(now + most))
+        }
+        _ => None,
+    }
 }
 
 /// The one peer of this process for a key of a device, and its hold on the relay. One that is still
@@ -205,6 +305,7 @@ pub async fn network_change() {
         let peer = slot.lock().await.0.upgrade();
         if let Some(peer) = peer {
             peer.endpoint().network_change().await;
+            peer.care.look.notify_one();
         }
     }
 }
@@ -212,7 +313,7 @@ pub async fn network_change() {
 /// Whether the peer with the public key `host` answers at `at`.
 pub(crate) async fn answers(host: &PublicKey, at: SocketAddr) -> bool {
     // By a key of nobody's: a stranger learns nothing, and the Space need not know it.
-    let look = open(SecretKey::generate(), None, None, false).await;
+    let look = open(SecretKey::generate(), None, None, &Arc::default()).await;
     let (Ok(look), Ok(host)) = (look, EndpointId::from_bytes(host)) else {
         return false;
     };
@@ -235,14 +336,30 @@ impl Peer {
         relay: Option<&Relay>,
         accepts: bool,
     ) -> Result<Self, LinkError> {
+        let stun = relay.and_then(|relay| relay.stun.clone());
+        Self::begin(key, listen, relay, stun, accepts).await
+    }
+
+    async fn begin(
+        key: &[u8; 32],
+        listen: Option<&[SocketAddr]>,
+        relay: Option<&Relay>,
+        stun: Option<String>,
+        accepts: bool,
+    ) -> Result<Self, LinkError> {
         let relay = relay.map(config).transpose()?;
-        let endpoint = open(SecretKey::from_bytes(key), listen, relay.clone(), accepts).await?;
+        let care = Arc::new(Care {
+            relay: Mutex::new(relay.clone()),
+            stun: Mutex::new(stun),
+            accepts,
+            ..Care::default()
+        });
+        let endpoint = open(SecretKey::from_bytes(key), listen, relay, &care).await?;
         Ok(Self {
+            care,
             endpoint: Mutex::new(endpoint),
             anew: tokio::sync::Mutex::default(),
             listen: listen.map(<[_]>::to_vec),
-            accepts,
-            relay: Mutex::new(relay),
             wanted: None,
             place: None,
             held: Mutex::default(),
@@ -271,13 +388,15 @@ impl Peer {
         let mut slot = slot.lock().await;
         let (one, held) = &mut *slot;
         if let Some(peer) = one.upgrade().filter(|peer| !peer.endpoint().is_closed()) {
-            if peer.wanted == relay {
+            if peer.wanted == relay && !peer.is_outdated() {
                 peer.take_relay(held).await?;
                 return Ok(peer);
             }
             peer.close().await;
         }
-        let mut peer = Self::bind(key, None, None, false).await?;
+        // The relay comes a little later, but only before there is a socket can its port be asked for.
+        let stun = relay.as_ref().and_then(|relay| relay.stun.clone());
+        let mut peer = Self::begin(key, None, None, stun, false).await?;
         peer.wanted = relay;
         peer.place = folder.map(|folder| {
             let name = data_encoding::HEXLOWER.encode(&public);
@@ -294,7 +413,7 @@ impl Peer {
         let Some(wanted) = &self.wanted else {
             return Ok(());
         };
-        if self.relay.lock().unwrap().is_some() {
+        if self.care.relay.lock().unwrap().is_some() {
             return Ok(());
         }
         if let Some(place) = &self.place {
@@ -319,24 +438,38 @@ impl Peer {
 
     /// Whether another process uses the relay that this peer should.
     fn relay_taken(&self) -> bool {
-        self.wanted.is_some() && self.relay.lock().unwrap().is_none()
+        self.wanted.is_some() && self.care.relay.lock().unwrap().is_none()
     }
 
     /// Use a relay from now on, on a peer that has none. Its direct connections go on. Any other
     /// change of relay or grant needs a new peer.
     pub async fn add_relay(&self, relay: &Relay) -> Result<(), LinkError> {
         let config = config(relay)?;
+        let endpoint = self.endpoint();
         {
-            let mut used = self.relay.lock().unwrap();
+            let mut used = self.care.relay.lock().unwrap();
             if used.is_some() {
                 let why = "this peer has a relay already";
                 return Err(io::Error::new(io::ErrorKind::AlreadyExists, why).into());
             }
             *used = Some(config.clone());
         }
-        let url = config.url.clone();
-        self.endpoint().insert_relay(url, Arc::new(config)).await;
+        self.care.stun.lock().unwrap().clone_from(&relay.stun);
+        if rests(endpoint.id(), &config).is_none() {
+            let url = config.url.clone();
+            endpoint.insert_relay(url, Arc::new(config)).await;
+        }
         Ok(())
+    }
+
+    /// Wait until its public address can only be found out with a new peer in its place.
+    pub async fn outdated(&self) {
+        let mut told = self.care.outdated.subscribe();
+        let _ = told.wait_for(|outdated| *outdated).await;
+    }
+
+    pub fn is_outdated(&self) -> bool {
+        *self.care.outdated.borrow()
     }
 
     pub fn key(&self) -> PublicKey {
@@ -364,9 +497,10 @@ impl Peer {
     /// How it goes with the relay now. Whether a Space is connected is for its connections to say:
     /// they go on for a while without a relay.
     pub fn relay(&self) -> RelayState {
-        let relay = self.relay.lock().unwrap().clone();
+        let relay = self.care.relay.lock().unwrap().clone();
         relay.map_or(RelayState::Off, |relay| {
-            state(&relay.url, &self.endpoint().home_relay_status().get())
+            let endpoint = self.endpoint();
+            answer(endpoint.id(), &relay, &endpoint.home_relay_status().get())
         })
     }
 
@@ -499,9 +633,9 @@ impl Peer {
             .map(|at| async move { answers(host, *at).await.then_some(*at) });
         let right = futures_util::future::join_all(looks).await;
         let right: Vec<_> = right.into_iter().flatten().collect();
-        let relay = self.relay.lock().unwrap().clone();
+        let relay = self.care.relay.lock().unwrap().clone();
         // Whoever serves others must not vanish under them.
-        if self.accepts || (right.is_empty() && relay.is_none()) {
+        if self.care.accepts || (right.is_empty() && relay.is_none()) {
             return Ok(None);
         }
         let _one = self.anew.lock().await;
@@ -509,7 +643,7 @@ impl Peer {
         if !used.is_closed() {
             used.close().await;
             let key = used.secret_key().clone();
-            let new = open(key, self.listen.as_deref(), relay, false).await?;
+            let new = open(key, self.listen.as_deref(), relay, &self.care).await?;
             *self.endpoint.lock().unwrap() = new;
         }
         Ok(Some(right))
@@ -522,11 +656,16 @@ impl Peer {
         protocol: Protocol,
         patient: bool,
     ) -> Result<endpoint::Connection, LinkError> {
-        let relay = self.relay.lock().unwrap().clone();
+        let relay = self.care.relay.lock().unwrap().clone();
+        // To name one that is left alone would have it asked again.
+        let relay = relay.filter(|relay| rests(self.endpoint().id(), relay).is_none());
         let relay = relay.map(|relay| TransportAddr::Relay(relay.url));
         let direct_ways = direct.iter().copied().map(TransportAddr::Ip);
         let ways: Vec<_> = direct_ways.chain(relay).collect();
         if ways.is_empty() {
+            if let RelayState::Refused(why) = self.relay() {
+                return Err(turned_away(&why));
+            }
             let none = "no address of the Space is known here";
             return Err(LinkError::Unreachable(none.into()));
         }
@@ -607,8 +746,27 @@ async fn open(
     key: SecretKey,
     listen: Option<&[SocketAddr]>,
     relay: Option<RelayConfig>,
-    accepts: bool,
+    care: &Arc<Care>,
 ) -> Result<Endpoint, LinkError> {
+    let id = key.public();
+    let relay = relay.filter(|relay| rests(id, relay).is_none());
+    let stun = care.stun.lock().unwrap().clone();
+    let known = match stun {
+        Some(server) => find_out(listen, &server).await?,
+        None => None,
+    };
+    let asked = known.map(|(_, at)| {
+        // The port that was asked for, also where any would do.
+        let mut listen =
+            listen.map_or_else(|| vec![at, (Ipv6Addr::UNSPECIFIED, 0).into()], Vec::from);
+        if let Some(first) = listen.iter_mut().find(|at| at.is_ipv4()) {
+            *first = at;
+        }
+        listen
+    });
+    let listen = asked.as_deref().or(listen);
+    let known = known.map(|(known, _)| known);
+    *care.known.lock().unwrap() = known;
     let roots = tokio::task::spawn_blocking(trust).await;
     let transport = QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS))
@@ -632,8 +790,11 @@ async fn open(
         .net_report_config(net_report)
         .ca_tls_config(roots.map_err(io::Error::other)?)
         .dns_resolver(DnsResolver::custom(crate::dns::SystemResolver::default()));
-    if accepts {
+    if care.accepts {
         builder = builder.alpns(Protocol::ALL.map(|p| p.name().to_vec()).into());
+    }
+    if let Some(known) = known {
+        builder = builder.external_addr(known.at);
     }
     if let Some(listen) = listen {
         builder = builder.clear_ip_transports();
@@ -646,9 +807,28 @@ async fn open(
         }
     }
     let endpoint = (builder.bind().await).map_err(|e| LinkError::Io(io::Error::other(e)))?;
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    tokio::spawn(notice_sleep(endpoint.clone()));
+    tokio::spawn(look_after(endpoint.clone(), care.clone()));
     Ok(endpoint)
+}
+
+/// The public address of the first of the sockets to come, and where that one is to be. A port that is
+/// still in use is an error here too: a moment later it could be free, and nobody would have asked.
+async fn find_out(
+    listen: Option<&[SocketAddr]>,
+    server: &str,
+) -> io::Result<Option<(Known, SocketAddr)>> {
+    let any = [(Ipv4Addr::UNSPECIFIED, 0).into()];
+    let mut all = listen.unwrap_or(&any).iter();
+    let Some(at) = all.find(|at| at.is_ipv4()) else {
+        return Ok(None);
+    };
+    let socket = UdpSocket::bind(at).await?;
+    let at = SocketAddr::new(at.ip(), socket.local_addr()?.port());
+    let seen = outside::ask(socket, server, outside::AT_START).await;
+    Ok(seen.map(|seen| {
+        let from = seen.from.ip();
+        (Known { from, at: seen.at }, at)
+    }))
 }
 
 /// What this machine trusts, and the usual authorities: a phone does not tell a library which it
@@ -706,25 +886,117 @@ fn slept(wall: (SystemTime, SystemTime), mono: (Instant, Instant), tick: Duratio
         || mono.1.saturating_duration_since(mono.0) > most
 }
 
-/// Its addresses and ways are old after a sleep.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-async fn notice_sleep(endpoint: Endpoint) {
-    const TICK: Duration = Duration::from_secs(2);
-    let closed = endpoint.closed();
+/// Keep an endpoint reachable: its addresses and ways are old after a sleep or on another network,
+/// and a relay that said until when it refuses is not asked before.
+async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
     let watch = async {
+        let mut addresses = endpoint.watch_addr();
+        let mut relays = endpoint.home_relay_status();
         let mut last = (SystemTime::now(), Instant::now());
+        // Whether it is connected to the relay, and whether it ever was.
+        let (mut has, mut had) = (false, false);
         loop {
-            tokio::time::sleep(TICK).await;
-            let now = (SystemTime::now(), Instant::now());
-            if slept((last.0, now.0), (last.1, now.1), TICK) {
-                endpoint.network_change().await;
+            let resting =
+                (PAST.lock().unwrap().get(&endpoint.id())).is_some_and(|p| p.rest.is_some());
+            // On a phone the system tells the application, and each look at the clock costs power.
+            let ticks = resting || !cfg!(any(target_os = "android", target_os = "ios"));
+            let look = tokio::select! {
+                () = care.look.notified() => true,
+                Ok(_) = addresses.updated() => true,
+                Ok(_) = relays.updated() => false,
+                () = tokio::time::sleep(TICK), if ticks => {
+                    let now = (SystemTime::now(), Instant::now());
+                    let slept = slept((last.0, now.0), (last.1, now.1), TICK);
+                    if slept {
+                        endpoint.network_change().await;
+                    }
+                    slept
+                }
+            };
+            last = (SystemTime::now(), Instant::now());
+            let told = relays.get();
+            leave_alone(&endpoint, &care, &told).await;
+            let before = std::mem::replace(
+                &mut has,
+                told.iter().any(endpoint::RelayStatus::is_connected),
+            );
+            let arrived = has && !before;
+            // The first time says nothing about an address that is known.
+            let returned = arrived && had;
+            had |= has;
+            if look || returned || (arrived && care.known.lock().unwrap().is_none()) {
+                tokio::time::sleep(SETTLE).await;
+                find_again(&endpoint, &care, returned).await;
+                last = (SystemTime::now(), Instant::now());
             }
-            last = now;
         }
     };
     tokio::select! {
-        () = closed => {}
+        () = endpoint.closed() => {}
         () = watch => {}
+    }
+}
+
+/// Give the relay up if it said until when it refuses, and take it back then. The direct ways stay.
+/// The library asks a relay that it lost for one more minute, ever more slowly.
+async fn leave_alone(endpoint: &Endpoint, care: &Care, told: &[endpoint::RelayStatus]) {
+    let id = endpoint.id();
+    let Some(relay) = care.relay.lock().unwrap().clone() else {
+        return;
+    };
+    // Another endpoint with this key can have another relay.
+    let over = {
+        let mut past = PAST.lock().unwrap();
+        let ends = |rest: &mut Rest| rest.relay == relay && rest.until <= SystemTime::now();
+        past.get_mut(&id).and_then(|past| past.rest.take_if(ends))
+    };
+    if over.is_some() {
+        endpoint
+            .insert_relay(relay.url.clone(), Arc::new(relay))
+            .await;
+        return;
+    }
+    let _ = answer(id, &relay, told);
+    // Once it is given up, nothing more is told of it.
+    if !told.is_empty() && rests(id, &relay).is_some() {
+        endpoint.remove_relay(&relay.url).await;
+    }
+}
+
+/// See whether the endpoint has another public address by now. Without an answer all stays.
+async fn find_again(endpoint: &Endpoint, care: &Care, returned: bool) {
+    let sockets = endpoint.bound_sockets();
+    let stun = care.stun.lock().unwrap().clone();
+    let (Some(own), Some(server)) = (sockets.iter().find(|at| at.is_ipv4()), stun) else {
+        return;
+    };
+    let Ok(socket) = UdpSocket::bind((own.ip(), 0)).await else {
+        return;
+    };
+    let Some(seen) = outside::ask(socket, &server, outside::LATER).await else {
+        return;
+    };
+    let (known, from) = (*care.known.lock().unwrap(), seen.from.ip());
+    let id = endpoint.id();
+    let tried = (PAST.lock().unwrap().get(&id)).is_some_and(|past| past.anew == Some(from));
+    match outside::next(known, seen, own.port(), returned, tried) {
+        Next::Stay => {}
+        Next::Say(at) => {
+            if let Some(old) = known {
+                endpoint.remove_external_addr(&old.at).await;
+            }
+            endpoint.add_external_addr(at).await;
+            *care.known.lock().unwrap() = Some(Known { from, at });
+        }
+        Next::Anew => {
+            PAST.lock().unwrap().entry(id).or_default().anew = Some(from);
+            care.outdated.send_replace(true);
+            if !care.accepts {
+                // By itself, as whoever looks after it ends with it.
+                let endpoint = endpoint.clone();
+                tokio::spawn(async move { endpoint.close().await });
+            }
+        }
     }
 }
 
@@ -1003,6 +1275,25 @@ fn lost(e: &ConnectionError) -> LinkError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_refusal_that_lasts_is_waited_for() {
+        let day = |n: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(n * 24 * 60 * 60);
+        // 2027-01-01, and noon the day before.
+        let (new_year, now) = (day(20_819), day(20_818) + Duration::from_secs(12 * 60 * 60));
+        let month = "month-used-up: open again on ";
+        assert_eq!(until(&format!("{month}2027-01-01"), now), Some(new_year));
+        assert_eq!(until(&format!("{month}2026-12-31"), now), None);
+        assert_eq!(
+            until(&format!("{month}9999-12-31"), now),
+            Some(now + Duration::from_secs(32 * 24 * 60 * 60))
+        );
+        assert_eq!(until(&format!("{month}soon"), now), None);
+        assert_eq!(until("month-used-up", now), None);
+        assert_eq!(until("blocked", now), Some(now + BLOCKED));
+        assert_eq!(until("space-offline", now), None);
+        assert_eq!(until("expired", now), None);
+    }
 
     #[test]
     fn a_jump_of_either_clock_is_a_sleep_and_a_late_look_is_not() {
