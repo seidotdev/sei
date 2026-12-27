@@ -688,6 +688,42 @@ async fn no_new_address_is_given_out_while_its_time_cannot_be_written_down() {
     assert!(phone.known.follow(&link().await.unwrap()).is_ok());
 }
 
+/// Whoever knows only the relay before hears of the new one, or it is not used at all: that its time
+/// was written down must be enough, whatever happens to the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_is_told_with_the_time_that_was_written_down_for_it() {
+    for paired in [true, false] {
+        let (dir, _repo, _project) = space();
+        let dir = dir.path();
+        let (first, second) = (relay(None, None).0, relay(None, None).0);
+        configure(dir, Some(&first));
+        let _daemon = resident(dir, &dir.join("turns.log"));
+        let before = match paired {
+            true => Some(Phone::paired(dir, true).await.0),
+            false => None,
+        };
+        // There is one more time, and none after it.
+        let file = dir.join("space/addressed-at");
+        sei_link::identity::write_private(&file, &(i64::MAX - 1), true).unwrap();
+        let set = here(dir, "space.set_relay", json!({ "url": second })).await;
+        assert_eq!(set.unwrap()["relay"], *second);
+        let mut phone = match before {
+            Some(phone) => phone,
+            // Only now does the Space open a port, so it has other addresses than it had then.
+            None => Phone::paired(dir, true).await.0,
+        };
+        phone.come().await.unwrap();
+        assert_eq!(phone.known.paths.relay_url.as_deref(), Some(&*second));
+        assert_eq!(json!(phone.known)["addressed_at"], i64::MAX);
+
+        // There is no time for another one, so this one stays.
+        let set = here(dir, "space.set_relay", json!({ "url": first })).await;
+        assert!(set.is_err());
+        phone.come().await.unwrap();
+        assert_eq!(phone.known.paths.relay_url.as_deref(), Some(&*second));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_worker_keeps_a_link_that_came_while_the_space_was_greeting_it() {
     let (dir, _repo, _project) = space();
