@@ -131,12 +131,21 @@ pub fn forget(dir: &Path, name: &str) -> Result<(), Error> {
 pub struct Client {
     to: Arc<To>,
     idle: Arc<Mutex<Vec<Connection>>>,
-    http: Arc<Mutex<Vec<Idle>>>,
+    http: Arc<Mutex<Pool>>,
 }
 
 /// A connection whose last answer was read to its end, what it is for, and when that was. A machine
 /// that slept counts too, so this is the time of day.
 type Idle = (SendRequest<Full<Bytes>>, Class, SystemTime);
+
+/// The connections that wait to be used again. When one is lost, the others most likely ended with
+/// it. A new generation begins then, and nothing of an older one is used again, also not what is only
+/// given back later.
+#[derive(Default)]
+struct Pool {
+    generation: u64,
+    idle: Vec<Idle>,
+}
 
 /// How long one is used again. The Space lets go of it later.
 const KEPT: Duration = Duration::from_secs(15);
@@ -295,27 +304,27 @@ impl Client {
         let class = class(&request);
         let mut request = request.map(Full::new);
         (request.headers_mut()).insert(HOST, HeaderValue::from_static("sei"));
-        let lost = |e: hyper::Error| Error::Unreachable { why: e.to_string() };
-        while let Some(mut to) = self.kept(class) {
+        let lost = |e: hyper::Error, generation| {
+            self.lost(generation);
+            Error::Unreachable { why: e.to_string() }
+        };
+        while let Some((mut to, generation)) = self.kept(class) {
             match to.try_send_request(request).await {
                 Ok(answer) => {
-                    self.keep(to, class);
+                    self.keep(to, class, generation);
                     return Ok(answer);
                 }
                 // It was closed meanwhile, so nothing of this was sent.
                 Err(mut e) => match e.take_message() {
                     Some(unsent) => request = unsent,
-                    None => {
-                        // The others most likely ended with it, and whoever asks again gets a new one.
-                        self.http.lock().unwrap().clear();
-                        return Err(lost(e.into_error()));
-                    }
+                    None => return Err(lost(e.into_error(), generation)),
                 },
             }
         }
+        let generation = self.http.lock().unwrap().generation;
         let mut to = self.dial(class).await?;
-        let answer = to.send_request(request).await.map_err(lost)?;
-        self.keep(to, class);
+        let answer = (to.send_request(request).await).map_err(|e| lost(e, generation))?;
+        self.keep(to, class, generation);
         Ok(answer)
     }
 
@@ -392,27 +401,39 @@ impl Client {
         })
     }
 
-    fn kept(&self, class: Class) -> Option<SendRequest<Full<Bytes>>> {
-        let mut kept = self.http.lock().unwrap();
+    fn kept(&self, class: Class) -> Option<(SendRequest<Full<Bytes>>, u64)> {
+        let mut pool = self.http.lock().unwrap();
+        let generation = pool.generation;
+        let kept = &mut pool.idle;
         // Before that, or in a future that the clock was turned back from, it is of no use.
         kept.retain(|(to, _, since)| {
             !to.is_closed() && since.elapsed().is_ok_and(|age| age < KEPT)
         });
         let fits = kept.iter().rposition(|(_, was, _)| *was == class)?;
-        Some(kept.remove(fits).0)
+        Some((kept.remove(fits).0, generation))
+    }
+
+    /// Whoever asks again after this gets a new connection.
+    fn lost(&self, generation: u64) {
+        let mut pool = self.http.lock().unwrap();
+        // Those that were made after an earlier loss are not concerned.
+        if pool.generation == generation {
+            pool.generation += 1;
+            pool.idle.clear();
+        }
     }
 
     /// Use a connection again once its answer was read to the end. One that is dropped before
     /// that closes it.
-    fn keep(&self, mut to: SendRequest<Full<Bytes>>, class: Class) {
+    fn keep(&self, mut to: SendRequest<Full<Bytes>>, class: Class, generation: u64) {
         let all = Arc::downgrade(&self.http);
         tokio::spawn(async move {
             if to.ready().await.is_ok()
                 && let Some(all) = all.upgrade()
             {
                 let mut all = all.lock().unwrap();
-                if all.len() < MOST_KEPT {
-                    all.push((to, class, SystemTime::now()));
+                if all.generation == generation && all.idle.len() < MOST_KEPT {
+                    all.idle.push((to, class, SystemTime::now()));
                 }
             }
         });
@@ -590,5 +611,41 @@ mod tests {
         assert_eq!(ask("/ag-ui", screen), Class::Terminal);
         assert_eq!(ask("/ag-ui", watch), Class::Bulk);
         assert_eq!(ask("/another", stop), Class::Bulk);
+    }
+
+    #[tokio::test]
+    async fn a_connection_given_back_after_another_was_lost_is_not_used_again() {
+        let client = Client::new("/nowhere", None);
+        let mut ends = Vec::new();
+        let mut open = async || {
+            let (here, there) = tokio::io::duplex(1024);
+            ends.push(there);
+            let (to, connection) = hyper::client::conn::http1::handshake(TokioIo::new(here))
+                .await
+                .unwrap();
+            tokio::spawn(connection);
+            to
+        };
+        let idle = || client.http.lock().unwrap().idle.len();
+        let settle = async || {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        };
+        client.keep(open().await, Class::Bulk, 0);
+        settle().await;
+        assert_eq!(idle(), 1);
+
+        // Its answer was read, and it is on its way back when another one is lost.
+        client.keep(open().await, Class::Bulk, 0);
+        client.lost(0);
+        settle().await;
+        assert!(client.kept(Class::Bulk).is_none());
+
+        // A new one stays, also when one from before is lost as well.
+        client.keep(open().await, Class::Bulk, 1);
+        settle().await;
+        client.lost(0);
+        assert_eq!(client.kept(Class::Bulk).unwrap().1, 1);
     }
 }
