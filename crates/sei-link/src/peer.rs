@@ -219,6 +219,8 @@ pub struct Peer {
 struct Care {
     /// The relay in use.
     relay: Mutex<Option<RelayConfig>>,
+    /// Whether the endpoint was opened without it, or gave it up, until it may be asked again.
+    away: watch::Sender<bool>,
     stun: Mutex<Option<String>>,
     known: Mutex<Option<Known>>,
     /// The network may be another one.
@@ -232,8 +234,8 @@ struct Care {
 /// What outlasts an endpoint: a device opens a new one each time that it tries again.
 #[derive(Default)]
 struct Past {
-    /// A relay that is left alone.
-    rest: Option<Rest>,
+    /// Relays that are left alone, each with one grant. A Space can try another one under its key.
+    rests: Vec<Rest>,
     /// On which network, by the address there, an endpoint was opened anew last.
     anew: Option<IpAddr>,
 }
@@ -249,8 +251,9 @@ static PAST: LazyLock<Mutex<HashMap<EndpointId, Past>>> = LazyLock::new(Mutex::d
 /// Why `relay` is left alone now, if it is. Another grant can change its answer.
 fn rests(key: EndpointId, relay: &RelayConfig) -> Option<String> {
     let past = PAST.lock().unwrap();
-    let rest = past.get(&key)?.rest.as_ref()?;
-    (rest.relay == *relay && SystemTime::now() < rest.until).then(|| rest.why.clone())
+    let mut rests = past.get(&key)?.rests.iter();
+    let rest = rests.find(|rest| rest.relay == *relay && SystemTime::now() < rest.until)?;
+    Some(rest.why.clone())
 }
 
 /// How it goes with `relay`. A refusal that lasts is remembered at once: a device that hears of it can
@@ -260,15 +263,19 @@ fn answer(key: EndpointId, relay: &RelayConfig, told: &[endpoint::RelayStatus]) 
         return RelayState::Refused(why);
     }
     let state = state(&relay.url, told);
+    let now = SystemTime::now();
     if let RelayState::Refused(why) = &state
-        && let Some(until) = until(why, SystemTime::now())
+        && let Some(until) = until(why, now)
     {
         let rest = Rest {
             relay: relay.clone(),
             why: why.clone(),
             until,
         };
-        PAST.lock().unwrap().entry(key).or_default().rest = Some(rest);
+        let mut past = PAST.lock().unwrap();
+        let rests = &mut past.entry(key).or_default().rests;
+        rests.retain(|old| old.until > now && old.relay != *relay);
+        rests.push(rest);
     }
     state
 }
@@ -458,6 +465,8 @@ impl Peer {
         if rests(endpoint.id(), &config).is_none() {
             let url = config.url.clone();
             endpoint.insert_relay(url, Arc::new(config)).await;
+        } else {
+            self.care.away.send_replace(true);
         }
         Ok(())
     }
@@ -749,7 +758,9 @@ async fn open(
     care: &Arc<Care>,
 ) -> Result<Endpoint, LinkError> {
     let id = key.public();
+    let asked = relay.is_some();
     let relay = relay.filter(|relay| rests(id, relay).is_none());
+    care.away.send_replace(asked && relay.is_none());
     let stun = care.stun.lock().unwrap().clone();
     let known = match stun {
         Some(server) => find_out(listen, &server).await?,
@@ -897,18 +908,19 @@ async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
     let watch = async {
         let mut addresses = endpoint.watch_addr();
         let mut relays = endpoint.home_relay_status();
+        let mut away = care.away.subscribe();
         let mut last = (SystemTime::now(), Instant::now());
         // Whether it is connected to the relay, and whether it ever was.
         let (mut has, mut had) = (false, false);
         loop {
-            let resting =
-                (PAST.lock().unwrap().get(&endpoint.id())).is_some_and(|p| p.rest.is_some());
             // On a phone the system tells the application, and each look at the clock costs power.
-            let ticks = resting || !cfg!(any(target_os = "android", target_os = "ios"));
+            let ticks =
+                *away.borrow_and_update() || !cfg!(any(target_os = "android", target_os = "ios"));
             let look = tokio::select! {
                 () = care.look.notified() => true,
                 Ok(_) = addresses.updated() => true,
                 Ok(_) = relays.updated() => false,
+                Ok(()) = away.changed() => false,
                 () = tokio::time::sleep(TICK), if ticks => {
                     let now = (SystemTime::now(), Instant::now());
                     let slept = slept((last.0, now.0), (last.1, now.1), TICK);
@@ -964,21 +976,17 @@ async fn leave_alone(endpoint: &Endpoint, care: &Care, told: &[endpoint::RelaySt
     let Some(relay) = care.relay.lock().unwrap().clone() else {
         return;
     };
-    // Another endpoint with this key can have another relay.
-    let over = {
-        let mut past = PAST.lock().unwrap();
-        let ends = |rest: &mut Rest| rest.relay == relay && rest.until <= SystemTime::now();
-        past.get_mut(&id).and_then(|past| past.rest.take_if(ends))
-    };
-    if over.is_some() {
-        endpoint
-            .insert_relay(relay.url.clone(), Arc::new(relay))
-            .await;
+    if *care.away.borrow() {
+        if rests(id, &relay).is_none() {
+            let url = relay.url.clone();
+            endpoint.insert_relay(url, Arc::new(relay)).await;
+            care.away.send_replace(false);
+        }
         return;
     }
     let _ = answer(id, &relay, told);
-    // Once it is given up, nothing more is told of it.
-    if !told.is_empty() && rests(id, &relay).is_some() {
+    if rests(id, &relay).is_some() {
+        care.away.send_replace(true);
         endpoint.remove_relay(&relay.url).await;
     }
 }
@@ -1295,6 +1303,8 @@ fn lost(e: &ConnectionError) -> LinkError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroh_relay::server::{self, Access, AccessControl, ClientRequest, Server, ServerConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     #[test]
     fn only_a_refusal_that_lasts_is_waited_for() {
@@ -1313,6 +1323,89 @@ mod tests {
         assert_eq!(until("blocked", now), Some(now + BLOCKED));
         assert_eq!(until("space-offline", now), None);
         assert_eq!(until("expired", now), None);
+    }
+
+    /// Says why it lets nobody in, for as long as there is a reason, and counts who asks.
+    #[derive(Clone, Debug, Default)]
+    struct Gate(Arc<Mutex<Option<String>>>, Arc<AtomicUsize>);
+
+    impl AccessControl for Gate {
+        async fn on_connect(&self, _: &ClientRequest) -> Access {
+            self.1.fetch_add(1, Relaxed);
+            match self.0.lock().unwrap().clone() {
+                Some(why) => Access::Deny { reason: Some(why) },
+                None => Access::Allow,
+            }
+        }
+    }
+
+    async fn relay(gate: &Gate) -> (Server, Relay) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+        let mut config = server::RelayConfig::from_http_listener(listener).unwrap();
+        config.access = Arc::new(gate.clone());
+        config.relay_urls = Some(server::RelayUrls::new([url.parse().unwrap()]).unwrap());
+        let mut all = ServerConfig::default();
+        all.relay = Some(config);
+        let grant = Some("granted".into());
+        (Server::spawn(all).await.unwrap(), Relay::new(url, grant))
+    }
+
+    /// A Space tries another relay under the key that it waits at this one with.
+    #[tokio::test]
+    async fn a_relay_is_used_again_on_its_day_whatever_another_one_said_meanwhile() {
+        let tomorrow = time::OffsetDateTime::now_utc().date().next_day().unwrap();
+        let why = format!("month-used-up: open again on {tomorrow}");
+        let gates = [Gate::default(), Gate::default()];
+        for gate in &gates {
+            *gate.0.lock().unwrap() = Some(why.clone());
+        }
+        let (_one, first) = relay(&gates[0]).await;
+        let (_two, second) = relay(&gates[1]).await;
+        let (key, here) = (
+            sei_crypto::random().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let peer = Peer::bind(&key, Some(&[here]), Some(&first), true)
+            .await
+            .unwrap();
+        let refused = RelayState::Refused(why);
+        assert_eq!(peer.relay_answer().await, refused);
+        // The relay is given up by now.
+        tokio::time::sleep(TICK).await;
+        let trial = Peer::bind(&key, Some(&[]), Some(&second), false)
+            .await
+            .unwrap();
+        assert_eq!(trial.relay_answer().await, refused);
+        trial.close().await;
+
+        let id = peer.endpoint().id();
+        let other = Relay::new(first.url.clone(), Some("another".into()));
+        assert_eq!(rests(id, &config(&other).unwrap()), None);
+        // Its day comes.
+        *gates[0].0.lock().unwrap() = None;
+        let soon = Duration::from_secs(4);
+        let its = config(&first).unwrap();
+        for rest in &mut PAST.lock().unwrap().get_mut(&id).unwrap().rests {
+            if rest.relay == its {
+                rest.until = SystemTime::now() + soon;
+            }
+        }
+        let asked = gates[0].1.load(Relaxed);
+        tokio::time::sleep(soon - Duration::from_secs(1)).await;
+        assert_eq!(gates[0].1.load(Relaxed), asked);
+        let connected = async {
+            while peer.relay() != RelayState::Connected {
+                tokio::time::sleep(PAUSE).await;
+            }
+        };
+        timeout(Duration::from_secs(20), connected)
+            .await
+            .expect("it is used again");
+        // The other one is still left alone, which gives this one nothing to look at the clock for.
+        assert!(rests(id, &config(&second).unwrap()).is_some());
+        assert!(!*peer.care.away.borrow());
+        peer.close().await;
     }
 
     #[test]
