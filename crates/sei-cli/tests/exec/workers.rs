@@ -422,8 +422,8 @@ fn another_public_address_of_the_space_ends_no_turn_and_nobody_has_to_do_anythin
     (runtime.block_on(sei_client::pair(device.path(), &link, "work", "app", kind))).unwrap();
     let _inside = runtime.enter();
     let following = sei_client::Client::new(device.path(), Some("work")).follow(&session, None);
-    // How often it caught up, and what it saw.
-    let seen = Arc::new(Mutex::new((0, Vec::new())));
+    // How often it caught up, what it saw, and how that ended.
+    let seen = Arc::new(Mutex::new((0, Vec::new(), None)));
     let own = seen.clone();
     let follower = runtime.spawn(async move {
         while let Some((what, _)) = following.next().await.unwrap() {
@@ -433,6 +433,7 @@ fn another_public_address_of_the_space_ends_no_turn_and_nobody_has_to_do_anythin
                 sei_client::Seen::Event { event, .. } => {
                     own.1.push(event["id"].as_str().unwrap().to_owned());
                 }
+                sei_client::Seen::Settled { status } => own.2 = Some(status),
                 _ => {}
             }
         }
@@ -468,7 +469,10 @@ fn another_public_address_of_the_space_ends_no_turn_and_nobody_has_to_do_anythin
     let prompts = prompts.iter().filter(|line| line.starts_with("prompt:"));
     assert_eq!(prompts.count(), 1);
     wait_for("the device to see the end", || follower.is_finished());
-    assert_eq!(seen.lock().unwrap().1, sdk::history(home, &session));
+    runtime.block_on(follower).unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.1, sdk::history(home, &session));
+    assert_eq!(seen.2.as_deref(), Some("idle"));
 }
 
 #[test]

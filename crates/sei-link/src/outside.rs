@@ -2,6 +2,7 @@
 //! sides know theirs, everything goes through that relay. So a peer asks a public server, by STUN.
 use crate::peer::private;
 use std::{
+    io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Duration,
 };
@@ -74,9 +75,12 @@ pub(crate) fn next(
 /// Ask `server` how `socket` is seen there. `None` if there is no answer in time.
 pub(crate) async fn ask(socket: UdpSocket, server: &str, patience: Duration) -> Option<Seen> {
     let asked = async {
-        let server = lookup_host(server).await.ok()?.find(SocketAddr::is_ipv4)?;
-        // Then only its answers arrive.
-        socket.connect(server).await.ok()?;
+        let reach = || async {
+            let server = lookup_host(server).await?.find(SocketAddr::is_ipv4);
+            // Then only its answers arrive.
+            socket.connect(server.ok_or(io::ErrorKind::NotFound)?).await
+        };
+        at_last(reach).await;
         let from = socket.local_addr().ok()?;
         let id = sei_crypto::random::<12>().ok()?;
         let request = [&[0, 1, 0, 0], &COOKIE[..], &id].concat();
@@ -106,6 +110,14 @@ pub(crate) async fn ask(socket: UdpSocket, server: &str, patience: Duration) -> 
     let seen = timeout(patience, asked).await.ok().flatten()?;
     // Whoever is on the way could lead others into this network.
     (!private(seen.at.ip()) && seen.at.port() != 0).then_some(seen)
+}
+
+/// Do this until it works, as while a network comes up. A question to a name server that got lost is
+/// asked again as well: the system waits for longer than anybody does here.
+async fn at_last<F: Future<Output = io::Result<()>>>(work: impl Fn() -> F) {
+    while !matches!(timeout(Duration::from_secs(1), work()).await, Ok(Ok(()))) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// The address in an answer to the request with this `id`.
@@ -176,6 +188,21 @@ mod tests {
 
     fn say_at(port: u16) -> Next {
         Next::Say(SocketAddr::new(at("9.9.9.9:0").ip(), port))
+    }
+
+    #[tokio::test]
+    async fn a_name_that_is_not_found_at_once_is_looked_for_again() {
+        let tries = std::cell::Cell::new(0);
+        let work = || async {
+            tries.set(tries.get() + 1);
+            match tries.get() {
+                1 | 2 => Err(io::ErrorKind::NotFound.into()),
+                3 => std::future::pending().await,
+                _ => Ok(()),
+            }
+        };
+        timeout(LATER, at_last(work)).await.unwrap();
+        assert_eq!(tries.get(), 4);
     }
 
     #[test]
