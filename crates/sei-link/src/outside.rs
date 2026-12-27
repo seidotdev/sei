@@ -112,11 +112,21 @@ pub(crate) async fn ask(socket: UdpSocket, server: &str, patience: Duration) -> 
     (!private(seen.at.ip()) && seen.at.port() != 0).then_some(seen)
 }
 
-/// Do this until it works, as while a network comes up. A question to a name server that got lost is
-/// asked again as well: the system waits for longer than anybody does here.
+/// Do this until it works, as while a network comes up. After a second it is done a second time as
+/// well: a question to a name server that got lost is not answered, but a slow answer still counts.
 async fn at_last<F: Future<Output = io::Result<()>>>(work: impl Fn() -> F) {
-    while !matches!(timeout(Duration::from_secs(1), work()).await, Ok(Ok(()))) {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    let tries = async || {
+        while work().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let later = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tries().await;
+    };
+    tokio::select! {
+        () = tries() => {}
+        () = later => {}
     }
 }
 
@@ -203,6 +213,15 @@ mod tests {
         };
         timeout(LATER, at_last(work)).await.unwrap();
         assert_eq!(tries.get(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_name_server_that_takes_its_time_is_waited_for() {
+        let slow = || async {
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+            Ok(())
+        };
+        timeout(LATER, at_last(slow)).await.unwrap();
     }
 
     #[test]
