@@ -173,7 +173,7 @@ impl Network {
     }
 
     /// The same, and since when they have been these, in milliseconds since 1970. After a start that
-    /// is now. If the clock was put back before that, it can be earlier than what was said before.
+    /// is now. 0 if that could not be written down: then a device keeps the time that it knows.
     pub(super) async fn placed(&self, shared: &Shared) -> (Paths, i64) {
         // Held while looking: whoever looked first must not be the one that has the later time.
         let mut placed = self.placed.lock().await;
@@ -186,7 +186,13 @@ impl Network {
         };
         match &*placed {
             Some(known) if known.0 == paths => known.clone(),
-            _ => placed.insert((paths, self.stamp())).clone(),
+            _ => match self.stamp(shared) {
+                Ok(since) => placed.insert((paths, since)).clone(),
+                Err(e) => {
+                    crate::log!("sei: no time for the addresses of this Space: {e}");
+                    (paths, 0)
+                }
+            },
         }
     }
 

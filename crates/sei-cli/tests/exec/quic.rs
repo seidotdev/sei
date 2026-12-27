@@ -599,6 +599,43 @@ async fn a_link_that_was_kept_does_not_lead_a_device_back() {
     assert_eq!(phone.known.paths.relay_url.as_deref(), Some(&*second));
 }
 
+/// A daemon whose clock was a year ahead left the time of an address behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn addresses_stay_in_order_after_the_clock_was_put_back() {
+    let (dir, _repo, _project) = space();
+    let dir = dir.path();
+    let (first, second) = (relay(None, None).0, relay(None, None).0);
+    configure(dir, Some(&first));
+    let ahead = (now() + 365 * 24 * 60 * 60) * 1000;
+    sei_link::identity::write_private(&dir.join("space/addressed-at"), &ahead, false).unwrap();
+    let log = dir.join("turns.log");
+    let daemon = resident(dir, &log);
+    let (mut phone, _) = Phone::paired(dir, false).await;
+    let link = async || {
+        let made = here(dir, "space.address", json!({})).await.unwrap();
+        notice::decode::<notice::Notice>(notice::LINK, made["link"].as_str().unwrap()).unwrap()
+    };
+    let old = link().await;
+    phone.come().await.unwrap();
+    let away = phone.known.clone();
+    drop(daemon);
+
+    let _daemon = resident(dir, &log);
+    let set = here(dir, "space.set_relay", json!({ "url": second })).await;
+    assert_eq!(set.unwrap()["relay"], *second);
+    let new = link().await;
+    // One that heard nothing since then takes the new link at once.
+    let led = away.follow(&new).unwrap();
+    assert_eq!(led.paths.relay_url.as_deref(), Some(&*second));
+    // One that heard of the new address is not led back.
+    phone.known = led;
+    phone.come().await.unwrap();
+    assert_eq!(phone.known.paths.relay_url.as_deref(), Some(&*second));
+    assert!(phone.known.follow(&old).is_err());
+    let known = json!(phone.known);
+    assert!(known["addressed_at"].as_u64() > Some(ahead), "{known}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_worker_keeps_a_link_that_came_while_the_space_was_greeting_it() {
     let (dir, _repo, _project) = space();

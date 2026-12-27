@@ -4,7 +4,7 @@ use super::*;
 use data_encoding::{BASE64, HEXLOWER};
 use sei_crypto::PublicKey;
 use sei_link::{
-    identity::Host,
+    identity::{Host, read_private, write_private},
     notice,
     offer::{Offer, Pair, Paths},
 };
@@ -26,6 +26,8 @@ const TRIES: u8 = 5;
 const OFFERS: usize = 16;
 /// The relay that `sei space set-relay` chose. In an earlier version it could be empty.
 pub(super) const RELAY_ON: &str = "relay-on";
+/// The last time that was given out for an address of this Space.
+const ADDRESSED: &str = "addressed-at";
 
 /// An invitation that nobody has used yet.
 struct Open {
@@ -61,8 +63,8 @@ pub(super) struct Network {
     enrolling: Arc<()>,
     /// Where this Space was when somebody last asked, and since when.
     pub(super) placed: tokio::sync::Mutex<Option<(Paths, i64)>>,
-    /// The last time that was given out for an address.
-    stamped: Mutex<i64>,
+    /// Held to give out a time for an address.
+    stamping: Mutex<()>,
     /// Told whenever devices, invitations or the relay switch changed.
     pub(super) changed: watch::Sender<()>,
     pub(super) reached: watch::Sender<Option<peers::Reached>>,
@@ -91,7 +93,7 @@ impl Network {
             offers: Mutex::default(),
             enrolling: Arc::default(),
             placed: Default::default(),
-            stamped: Default::default(),
+            stamping: Default::default(),
             changed: Default::default(),
             reached: Default::default(),
             here: Mutex::default(),
@@ -99,12 +101,18 @@ impl Network {
         }
     }
 
-    /// Milliseconds since 1970, and more than any before, even if the clock was put back.
-    // shortcut: only until the daemon ends. Keep the last one in the Space if clocks prove to need it.
-    pub(super) fn stamp(&self) -> i64 {
-        let mut last = self.stamped.lock().unwrap();
-        *last = jiff::Timestamp::now().as_millisecond().max(*last + 1);
-        *last
+    /// Milliseconds since 1970, and more than any before, even if the clock was put back. It is written
+    /// down first, so the next daemon knows of it too.
+    pub(super) fn stamp(&self, shared: &Shared) -> io::Result<i64> {
+        let _one = self.stamping.lock().unwrap();
+        let file = shared.path.join(ADDRESSED);
+        let last: i64 = match read_private(&file) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            read => read?,
+        };
+        let next = (jiff::Timestamp::now().as_millisecond()).max(last.saturating_add(1));
+        write_private(&file, &next, true)?;
+        Ok(next)
     }
 
     /// The Space's keys. They are made with the first invitation, not before.
@@ -205,7 +213,7 @@ pub(super) async fn address(shared: &View) -> Result<Value, SeiError> {
         space_id: shared.store.space_id().await?.to_string(),
         generation: shared.store.facts()?.generation,
         // Before looking, so that it is not later than a change which it does not have in it.
-        at: network.stamp(),
+        at: network.stamp(shared).map_err(internal)?,
         paths: network.paths(shared).await,
     };
     if address.paths == Paths::default() {
