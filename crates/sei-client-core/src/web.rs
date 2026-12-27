@@ -30,12 +30,15 @@ pub(crate) fn wrong(e: impl std::fmt::Display) -> String {
     thrown(Error::refused(ErrorCode::InvalidParams, &e.to_string()))
 }
 
-/// What to keep after the Space answered `ready`.
+/// What to keep after the Space answered `ready` to a page that knew `known`, and that has `kept` by
+/// now.
 #[wasm_bindgen]
-pub fn learned(known: &str, ready: &str) -> Result<String, String> {
+pub fn learned(known: &str, ready: &str, kept: &str) -> Result<String, String> {
     let known: Known = serde_json::from_str(known).map_err(wrong)?;
     let ready: Value = serde_json::from_str(ready).map_err(wrong)?;
-    let (known, _) = known.learned(&ready).map_err(wrong)?;
+    let kept: Known = serde_json::from_str(kept).map_err(wrong)?;
+    let (now, _) = known.learned(&ready).map_err(wrong)?;
+    let known = now.or_newer(&known, &kept);
     serde_json::to_string(&known).map_err(wrong)
 }
 

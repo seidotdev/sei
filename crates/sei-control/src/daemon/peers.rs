@@ -169,12 +169,27 @@ impl Network {
 
     /// Where devices can find this Space now.
     pub(super) async fn paths(&self, shared: &Shared) -> Paths {
-        Paths {
+        self.placed(shared).await.0
+    }
+
+    /// The same, and since when they have been these, in milliseconds since 1970. After a start that
+    /// is now, which is later than whatever was said before.
+    pub(super) async fn placed(&self, shared: &Shared) -> (Paths, i64) {
+        // Held while looking: whoever looked first must not be the one that has the later time.
+        let mut placed = self.placed.lock().await;
+        let paths = Paths {
             relay_url: self.meeting(shared).map(|at| at.theirs),
             addresses: match self.reached().await {
                 Some(now) if now.trouble.is_none() => now.peer.addresses().await,
                 _ => Vec::new(),
             },
+        };
+        match &*placed {
+            Some(known) if known.0 == paths => known.clone(),
+            _ => {
+                let now = jiff::Timestamp::now().as_millisecond();
+                placed.insert((paths, now)).clone()
+            }
         }
     }
 

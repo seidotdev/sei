@@ -400,14 +400,15 @@ pub fn learn(home: &Path, name: &str, is: &Value) -> io::Result<()> {
 
 /// Returns what is known now.
 fn learned(home: &(impl Place + ?Sized), known: &Known, is: &Value) -> io::Result<Known> {
-    let (now, _) = known.learned(is)?;
+    let (mut now, _) = known.learned(is)?;
     if now != *known {
-        change(home, |file| {
+        now = change(home, |file| {
             let same = |k: &&mut Known| k.name == known.name && k.endpoint == known.endpoint;
             if let Some(found) = file.spaces.iter_mut().find(same) {
+                now = now.or_newer(known, found);
                 found.clone_from(&now);
             }
-            Ok(())
+            Ok(now)
         })?;
     }
     Ok(now)

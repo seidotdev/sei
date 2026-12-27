@@ -562,6 +562,44 @@ async fn devices_come_through_the_relay_that_the_space_names_and_follow_it_to_an
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_that_was_kept_does_not_lead_a_device_back() {
+    let (dir, _repo, _project) = space();
+    let dir = dir.path();
+    let (first, second) = (relay(None, None).0, relay(None, None).0);
+    configure(dir, Some(&first));
+    let _daemon = resident(dir, &dir.join("turns.log"));
+    let (mut phone, _) = Phone::paired(dir, false).await;
+    let link = async || {
+        let made = here(dir, "space.address", json!({})).await.unwrap();
+        notice::decode::<notice::Notice>(notice::LINK, made["link"].as_str().unwrap()).unwrap()
+    };
+    let to = async |url: &str| {
+        let set = here(dir, "space.set_relay", json!({ "url": url })).await;
+        assert_eq!(set.unwrap()["relay"], *url);
+    };
+    let at_first = link().await;
+    to(&second).await;
+    let at_second = link().await;
+    phone.come().await.unwrap();
+    assert_eq!(phone.known.paths.relay_url.as_deref(), Some(&*second));
+    assert!(phone.known.follow(&at_first).is_err());
+
+    // Back at the first one, which the device heard of before.
+    to(&first).await;
+    phone.come().await.unwrap();
+    assert!(phone.known.follow(&at_second).is_err());
+    // It learns nothing new by coming again, so there is nothing to write down.
+    let known = phone.known.clone();
+    phone.come().await.unwrap();
+    assert!(phone.known == known);
+
+    // While it is away, a link still leads it on.
+    to(&second).await;
+    follow_link(&mut phone, dir).await;
+    assert_eq!(phone.known.paths.relay_url.as_deref(), Some(&*second));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_from_before_the_upgrade_goes_on_as_itself() {
     let (dir, _repo, _project) = space();
     let dir = dir.path();

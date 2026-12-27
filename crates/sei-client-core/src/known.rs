@@ -37,7 +37,8 @@ struct Itself {
     /// The key its host signs with.
     signing: String,
     generation: i64,
-    /// When the last signed address was made that was taken over.
+    /// Since when the Space has been where it is known to be, by the clock of its host. One of an
+    /// earlier version does not say so in its greeting.
     #[serde(default)]
     addressed_at: i64,
 }
@@ -149,12 +150,11 @@ impl Known {
             now.grant = Some(grant.to_owned());
             now.provisional = None;
         }
-        if let Ok(itself) = serde_json::from_value::<Itself>(is.clone()) {
-            let addressed_at = self.is.as_ref().map_or(0, |is| is.addressed_at);
-            now.is = Some(Itself {
-                addressed_at,
-                ..itself
-            });
+        if let Ok(mut itself) = serde_json::from_value::<Itself>(is.clone()) {
+            if itself.addressed_at == 0 {
+                itself.addressed_at = self.is.as_ref().map_or(0, |is| is.addressed_at);
+            }
+            now.is = Some(itself);
         }
         let moved = serde_json::from_value(is["moved"].clone()).ok();
         if let Some(handoff) = &moved {
@@ -162,12 +162,76 @@ impl Known {
         }
         Ok((now, moved.is_some()))
     }
+
+    /// Which of the two to keep: this, learned by a connection that began when `before` was known, or
+    /// what is `kept` by now. Something else may have learned more in the meantime.
+    pub fn or_newer(self, before: &Self, kept: &Self) -> Self {
+        let age = |known: &Self| (known.is.as_ref()).map(|is| (is.generation, is.addressed_at));
+        // If nothing did, this is newer whatever the clock of the host says.
+        match kept == before || age(&self) >= age(kept) {
+            true => self,
+            false => kept.clone(),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notice::{Keys, Request};
+    use crate::notice::{Address, Keys, Request};
+    use serde_json::json;
+
+    #[test]
+    fn what_the_space_said_last_is_not_undone_by_what_is_older() {
+        let (transport, signing) = (Signer::generate().unwrap(), Signer::generate().unwrap());
+        let at = |port: u16| Paths {
+            addresses: vec![([127, 0, 0, 1], port).into()],
+            ..Paths::default()
+        };
+        let known: Known = serde_json::from_value(json!({
+            "name": "work", "device_key": "", "endpoint": BASE64.encode(&transport.public()),
+            "addresses": at(1).addresses,
+        }))
+        .unwrap();
+        let says = |port, since: Option<i64>| {
+            json!({
+                "space_id": "spc_one", "signing": BASE64.encode(&signing.public()),
+                "generation": 1, "paths": at(port), "addressed_at": since,
+            })
+        };
+        let hears = |known: &Known, port, since| known.learned(&says(port, since)).unwrap().0;
+        let link = |port, at_ms| {
+            let address = Address {
+                space_id: "spc_one".into(),
+                generation: 1,
+                at: at_ms,
+                paths: at(port),
+            };
+            Notice::new(vec![], &address, &signing, None).unwrap()
+        };
+        let known = hears(&known, 1, Some(10));
+
+        let later = hears(&known, 3, Some(30));
+        assert!(later.follow(&link(2, 20)).is_err());
+        assert_eq!(later.follow(&link(4, 40)).unwrap().paths, at(4));
+        // It went to 2 and came back while this device was away.
+        assert!(hears(&known, 1, Some(30)).follow(&link(2, 20)).is_err());
+
+        // An earlier version says no time, so what is known of it stays.
+        let mut old = says(5, None);
+        old.as_object_mut().unwrap().remove("addressed_at");
+        let old = later.learned(&old).unwrap().0;
+        assert_eq!(old.paths, at(5));
+        assert!(old.follow(&link(2, 20)).is_err());
+
+        // Two connections at the same time, and the one that heard less is done last.
+        let slow = hears(&known, 2, Some(20));
+        assert!(slow.or_newer(&known, &later) == later);
+        assert!(later.clone().or_newer(&known, &hears(&known, 2, Some(20))) == later);
+        // The clock of the host was put back. What it says now is still what holds.
+        let back = hears(&later, 6, Some(5));
+        assert_eq!(back.or_newer(&later, &later).paths, at(6));
+    }
 
     #[test]
     fn only_a_move_of_that_space_by_its_host_leads_elsewhere() {

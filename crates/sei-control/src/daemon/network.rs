@@ -59,6 +59,8 @@ pub(super) struct Network {
     offers: Mutex<HashMap<String, Open>>,
     /// Held while an invitation that is used up becomes a device.
     enrolling: Arc<()>,
+    /// Where this Space was when somebody last asked, and since when.
+    pub(super) placed: tokio::sync::Mutex<Option<(Paths, i64)>>,
     /// Told whenever devices, invitations or the relay switch changed.
     pub(super) changed: watch::Sender<()>,
     pub(super) reached: watch::Sender<Option<peers::Reached>>,
@@ -86,6 +88,7 @@ impl Network {
             host: Default::default(),
             offers: Mutex::default(),
             enrolling: Arc::default(),
+            placed: Default::default(),
             changed: Default::default(),
             reached: Default::default(),
             here: Mutex::default(),
@@ -190,6 +193,7 @@ pub(super) async fn address(shared: &View) -> Result<Value, SeiError> {
     let address = notice::Address {
         space_id: shared.store.space_id().await?.to_string(),
         generation: shared.store.facts()?.generation,
+        // Before looking, so that it is not later than a change which it does not have in it.
         at: jiff::Timestamp::now().as_millisecond(),
         paths: network.paths(shared).await,
     };
@@ -547,7 +551,7 @@ pub(super) async fn revoke(view: &View, params: &Value) -> Result<Value, SeiErro
 pub(super) async fn greeting(shared: &Shared, id: DeviceId) -> Result<Value, SeiError> {
     let devices = shared.store.devices().await?;
     let device = devices.into_iter().find(|device| device.id == id);
-    let mut paths = shared.network.paths(shared).await;
+    let (mut paths, since) = shared.network.placed(shared).await;
     if let Some(url) = shared.network.page_of(id) {
         paths.relay_url = Some(url);
     }
@@ -563,6 +567,7 @@ pub(super) async fn greeting(shared: &Shared, id: DeviceId) -> Result<Value, Sei
         "generation": shared.store.facts()?.generation,
         "signing": host.keys().signing,
         "paths": paths,
+        "addressed_at": since,
     });
     if let Some(Held::Moved(handoff)) = &shared.held {
         greeting["moved"] = json!(handoff);
