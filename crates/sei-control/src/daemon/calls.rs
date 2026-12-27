@@ -7,7 +7,6 @@ use sei_store::CallStore;
 use sei_types::{
     id::{DeviceId, EffectId, EventId, PhysicalSessionId, QueueItemId},
     policy::IN_PANEL,
-    schema::QueueItemStatus,
     store::{Attach, CallAnswer, ClientCall, InputOrigin, NewCall, QueueInput},
 };
 
@@ -237,13 +236,6 @@ pub(super) async fn go_on(
     else {
         return Ok(None);
     };
-    let queue = shared.store.queue(session).await?;
-    if let Some(next) = queue
-        .iter()
-        .find(|one| one.status == QueueItemStatus::Pending)
-    {
-        return Ok(Some(next.queue_item_id));
-    }
     let by = open.iter().rev().find_map(|one| one.by.as_deref());
     let by: Option<DeviceId> = by.and_then(|by| by.parse().ok());
     let offer = match offer {
