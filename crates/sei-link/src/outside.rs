@@ -44,21 +44,15 @@ pub(crate) enum Next {
 }
 
 /// What follows when another socket than that of the peer, which is at `port`, was `seen`.
-/// `returned` is whether the relay was lost before that, and `tried` whether an endpoint was opened
-/// anew on this network already.
+/// `lost` is whether the relay or a direct way was lost before that, and `tried` whether an endpoint
+/// was opened anew on this network already.
 ///
 /// An address that was measured stays while the network does, and opening anew leads to that again
 /// at most once.
-pub(crate) fn next(
-    known: Option<Known>,
-    seen: Seen,
-    port: u16,
-    returned: bool,
-    tried: bool,
-) -> Next {
+pub(crate) fn next(known: Option<Known>, seen: Seen, port: u16, lost: bool, tried: bool) -> Next {
     let stays = match known {
         // Some networks give each socket another address, so a difference alone says little.
-        Some(known) => known.from == seen.from.ip() && (known.at.ip() == seen.at.ip() || !returned),
+        Some(known) => known.from == seen.from.ip() && (known.at.ip() == seen.at.ip() || !lost),
         None => false,
     };
     if stays {

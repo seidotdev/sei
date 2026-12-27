@@ -27,6 +27,7 @@ use crate::{
     local::LinkError,
     outside::{self, Known, Next},
 };
+use futures_util::StreamExt;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayProtocolVersion,
     RelayUrl, SecretKey, TransportAddr, Watcher,
@@ -230,10 +231,35 @@ struct Care {
     known: Mutex<Option<Known>>,
     /// The network may be another one.
     look: Notify,
+    /// Told when a connection that was dialed has no direct way any more. Behind a router, as in a
+    /// virtual machine, nothing else says at once that the network is another one. One that was let
+    /// in does not count: to open anew without the relay leaves the other side waiting for 30 s.
+    fell_back: watch::Sender<()>,
     /// Whether only a new endpoint finds out its address. One that others connect to is replaced by
     /// its owner, and any other one closes, which has the next call open another.
     outdated: watch::Sender<bool>,
     accepts: bool,
+}
+
+impl Care {
+    /// Have the public address looked at when this connection falls back to the relay.
+    fn mind(self: &Arc<Self>, over: &endpoint::Connection) {
+        let mut events = over.path_events();
+        let mut before = selected(over).is_some_and(|at| at.is_ip());
+        let (over, care) = (over.weak_handle(), self.clone());
+        tokio::spawn(async move {
+            while events.next().await.is_some() {
+                let Some(over) = over.upgrade().filter(|over| over.close_reason().is_none()) else {
+                    return;
+                };
+                let direct = selected(&over).is_some_and(|at| at.is_ip());
+                if before && !direct {
+                    care.fell_back.send_replace(());
+                }
+                before = direct;
+            }
+        });
+    }
 }
 
 /// What outlasts an endpoint: a device opens a new one each time that it tries again.
@@ -624,6 +650,7 @@ impl Peer {
             )),
             e => e,
         })?;
+        self.care.mind(&inner);
         Ok(Connection {
             inner,
             protocol,
@@ -938,6 +965,7 @@ async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
         let mut addresses = endpoint.watch_addr();
         let mut relays = endpoint.home_relay_status();
         let mut away = care.away.subscribe();
+        let mut fell_back = care.fell_back.subscribe();
         let mut last = (SystemTime::now(), Instant::now());
         // Whether it is connected to the relay, and whether it ever was.
         let (mut has, mut had) = (false, false);
@@ -945,8 +973,13 @@ async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
             // On a phone the system tells the application, and each look at the clock costs power.
             let ticks =
                 *away.borrow_and_update() || !cfg!(any(target_os = "android", target_os = "ios"));
+            let mut lost = false;
             let look = tokio::select! {
                 () = care.look.notified() => true,
+                Ok(()) = fell_back.changed() => {
+                    lost = true;
+                    true
+                }
                 Ok(_) = addresses.updated() => true,
                 Ok(_) = relays.updated() => false,
                 Ok(()) = away.changed() => false,
@@ -972,7 +1005,12 @@ async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
             had |= has;
             if look || returned || (arrived && care.known.lock().unwrap().is_none()) {
                 tokio::time::sleep(SETTLE).await;
-                find_again(&endpoint, &care, returned).await;
+                // All connections lose their ways to one change, and that is looked at once.
+                lost |= fell_back.has_changed().unwrap_or(false);
+                fell_back.mark_unchanged();
+                // The library would notice only at its next ping that this link is dead as well.
+                let stuck = lost && has && !returned;
+                find_again(&endpoint, &care, returned || lost, stuck).await;
                 last = (SystemTime::now(), Instant::now());
             }
         }
@@ -1020,8 +1058,9 @@ async fn leave_alone(endpoint: &Endpoint, care: &Care, told: &[endpoint::RelaySt
     }
 }
 
-/// See whether the endpoint has another public address by now. Without an answer all stays.
-async fn find_again(endpoint: &Endpoint, care: &Care, returned: bool) {
+/// See whether the endpoint has another public address by now. Without an answer all stays. `stuck` is
+/// whether its link to the relay is still the one from before.
+async fn find_again(endpoint: &Endpoint, care: &Care, lost: bool, stuck: bool) {
     let sockets = endpoint.bound_sockets();
     let stun = care.stun.lock().unwrap().clone();
     let own = sockets.iter().find(|at| at.is_ipv4());
@@ -1041,7 +1080,13 @@ async fn find_again(endpoint: &Endpoint, care: &Care, returned: bool) {
         let last = past.get(&id).and_then(|past| past.anew.get(&relay));
         last.is_some_and(|(network, _)| *network == from)
     };
-    match outside::next(known, seen, own.port(), returned, tried) {
+    let next = match outside::next(known, seen, own.port(), lost, tried) {
+        // No link outlasts the public address that it went through. If this machine's own address is
+        // another one too, the library sees to that itself.
+        Next::Say(_) if stuck && known.is_some_and(|known| known.from == from) => Next::Anew,
+        next => next,
+    };
+    match next {
         Next::Stay => {}
         Next::Say(at) => {
             if let Some(old) = known {
@@ -1064,6 +1109,13 @@ async fn find_again(endpoint: &Endpoint, care: &Care, returned: bool) {
             }
         }
     }
+}
+
+/// Where what is sent over a connection goes now.
+fn selected(over: &endpoint::Connection) -> Option<TransportAddr> {
+    let paths = over.paths();
+    let path = (paths.iter().find(|path| path.is_selected())).or_else(|| paths.iter().next())?;
+    Some(path.remote_addr().clone())
 }
 
 /// A connection to a peer that has proved to hold its key.
@@ -1100,10 +1152,7 @@ impl Connection {
 
     /// How it goes now. It can change at any time.
     pub fn way(&self) -> Option<Way> {
-        let paths = self.inner.paths();
-        let path =
-            (paths.iter().find(|path| path.is_selected())).or_else(|| paths.iter().next())?;
-        Some(match path.remote_addr() {
+        Some(match selected(&self.inner)? {
             TransportAddr::Ip(at) => way(at.ip()),
             _ => Way::Relay,
         })

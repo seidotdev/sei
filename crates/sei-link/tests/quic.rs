@@ -656,6 +656,87 @@ async fn a_public_address_is_asked_for_and_only_another_network_changes_it() {
     peer.close().await;
 }
 
+/// Behind the router of a virtual machine only the lost direct way tells of another network: its own
+/// address stays, and the relay seems to be there for long.
+#[tokio::test]
+async fn a_lost_direct_way_tells_of_another_network_that_nothing_else_shows() {
+    let one = async |space_asks: bool, moved: bool| {
+        let stun = Stun::new().await;
+        stun.say([203, 0, 113, 8], None);
+        let (server, plain) = relay(false).await;
+        let mut asks = plain.clone();
+        asks.stun = Some(stun.at.clone());
+        // Neither can send to the other, except through what is between them.
+        let v6 = vec!["[::1]:0".parse().unwrap()];
+        let (space_at, device_at, to_space, to_device) = if space_asks {
+            (here(), v6, "127.0.0.1:0", "[::1]:0")
+        } else {
+            (v6, here(), "[::1]:0", "127.0.0.1:0")
+        };
+        let (at_space, at_device) = if space_asks {
+            (&asks, &plain)
+        } else {
+            (&plain, &asks)
+        };
+        let mut running = run(Some(&space_at), Some(at_space), Limits::default()).await;
+        let device = device(Some(&device_at), Some(at_device)).await;
+        assert_eq!(device.relay_answer().await, RelayState::Connected);
+        running.space.set(device.key(), Some(1));
+        let to = *running.at.iter().find(|at| at.ip().is_loopback()).unwrap();
+        let far = tokio::net::UdpSocket::bind(to_space).await.unwrap();
+        far.connect(to).await.unwrap();
+        let near = tokio::net::UdpSocket::bind(to_device).await.unwrap();
+        running.at = vec![near.local_addr().unwrap()];
+        let between = tokio::spawn(async move {
+            let (mut from, mut one, mut other) = (None, [0; 2048], [0; 2048]);
+            loop {
+                tokio::select! {
+                    Ok((n, at)) = near.recv_from(&mut one) => {
+                        from = Some(at);
+                        let _ = far.send(&one[..n]).await;
+                    }
+                    Ok(n) = far.recv(&mut other) => if let Some(from) = from {
+                        let _ = near.send_to(&other[..n], from).await;
+                    },
+                }
+            }
+        });
+        let over = running.dial(&device, Protocol::Deck).await.unwrap();
+        let becomes = async |direct: bool| {
+            while (over.way() != Some(Way::Relay)) != direct {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(LONG, becomes(true)).await.expect("no direct way");
+        sleep(SETTLED).await;
+
+        let before = stun.count();
+        if moved {
+            stun.say([203, 0, 113, 9], None);
+        }
+        between.abort();
+        timeout(LONG, becomes(false)).await.expect("no way back");
+        // A Space that is opened anew could not tell the device so.
+        let asks = usize::from(!space_asks);
+        if asks > 0 {
+            stun.asked_after(before).await;
+        }
+        let who = if space_asks { &running.peer } else { &device };
+        // Its link to the relay went through the old address as well.
+        assert_eq!(who.is_outdated(), moved && !space_asks);
+        if !who.is_outdated() {
+            echo(&over, b"still the same").await.unwrap();
+        }
+        // One loss is one question.
+        sleep(SETTLED).await;
+        assert_eq!(stun.count(), before + asks);
+        device.close().await;
+        running.stop().await;
+        server.shutdown().await.unwrap();
+    };
+    tokio::join!(one(true, true), one(false, true), one(false, false),);
+}
+
 /// The relay goes away and comes back at the same address.
 async fn restarted(server: Server, peer: &Peer) -> Server {
     let at = server.http_addr().unwrap();
