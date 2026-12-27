@@ -1006,8 +1006,7 @@ async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
             if look || returned || (arrived && care.known.lock().unwrap().is_none()) {
                 tokio::time::sleep(SETTLE).await;
                 // All connections lose their ways to one change, and that is looked at once.
-                lost |= fell_back.has_changed().unwrap_or(false);
-                fell_back.mark_unchanged();
+                lost |= fell_back.borrow_and_update().has_changed();
                 // The library would notice only at its next ping that this link is dead as well.
                 let stuck = lost && has && !returned;
                 find_again(&endpoint, &care, returned || lost, stuck).await;

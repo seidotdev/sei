@@ -14,7 +14,7 @@ use sei_types::{error::ErrorCode, schema::DeviceKind};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, ErrorKind, Write},
     net::{SocketAddr, TcpListener},
     os::unix::fs::PermissionsExt,
     process::Child,
@@ -180,7 +180,17 @@ impl AccessControl for Door {
 
 /// The official relay, which wants a certificate from the Space. At `at`, or a free port.
 pub(super) async fn official(at: Option<SocketAddr>) -> (Server, SocketAddr, Door) {
-    let listener = TcpListener::bind(at.unwrap_or("127.0.0.1:0".parse().unwrap())).unwrap();
+    let at = at.unwrap_or("127.0.0.1:0".parse().unwrap());
+    // While it was gone, a connection of another test may have got its port.
+    let until = Instant::now() + Duration::from_secs(20);
+    let listener = loop {
+        match TcpListener::bind(at) {
+            Err(e) if e.kind() == ErrorKind::AddrInUse && Instant::now() < until => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            bound => break bound.unwrap(),
+        }
+    };
     let at = listener.local_addr().unwrap();
     let door = Door::default();
     let mut config = RelayConfig::from_http_listener(listener).unwrap();

@@ -703,7 +703,8 @@ async fn a_lost_direct_way_tells_of_another_network_that_nothing_else_shows() {
         });
         let over = running.dial(&device, Protocol::Deck).await.unwrap();
         let becomes = async |direct: bool| {
-            while (over.way() != Some(Way::Relay)) != direct {
+            // For a moment there may be no way at all.
+            while over.way().is_none_or(|way| (way != Way::Relay) != direct) {
                 sleep(Duration::from_millis(20)).await;
             }
         };
