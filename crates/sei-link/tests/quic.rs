@@ -746,12 +746,13 @@ async fn a_relay_that_blocks_is_left_alone_and_one_without_the_space_is_not() {
     }
 }
 
-/// Lets all in until it is told why not.
+/// Lets all in until it is told why not, and counts who asks.
 #[derive(Clone, Debug, Default)]
-struct Shuts(Arc<Mutex<Option<String>>>);
+struct Shuts(Arc<Mutex<Option<String>>>, Arc<AtomicUsize>);
 
 impl AccessControl for Shuts {
     async fn on_connect(&self, _: &ClientRequest) -> Access {
+        self.1.fetch_add(1, Relaxed);
         match self.0.lock().unwrap().clone() {
             Some(why) => Access::Deny { reason: Some(why) },
             None => Access::Allow,
@@ -764,7 +765,9 @@ async fn a_relay_that_stops_until_a_day_takes_no_direct_connection_with_it() {
     let door = Shuts::default();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
-    let (server, relay) = relay_with(listener, door.clone()).await;
+    let (server, mut relay) = relay_with(listener, door.clone()).await;
+    // As the official one has a name.
+    relay.url = relay.url.replace("127.0.0.1", "localhost");
     let here = run(Some(&here()), Some(&relay), Limits::default()).await;
     let phone = device(None, Some(&relay)).await;
     here.space.set(phone.key(), Some(1));
@@ -777,7 +780,7 @@ async fn a_relay_that_stops_until_a_day_takes_no_direct_connection_with_it() {
     *door.0.lock().unwrap() = Some(why.clone());
     server.shutdown().await.unwrap();
     let listener = std::net::TcpListener::bind(at).unwrap();
-    let (server, _) = relay_with(listener, door).await;
+    let (server, _) = relay_with(listener, door.clone()).await;
     let refused = RelayState::Refused(why);
     timeout(LONG, async {
         while here.peer.relay() != refused || phone.relay() != refused {
@@ -786,12 +789,16 @@ async fn a_relay_that_stops_until_a_day_takes_no_direct_connection_with_it() {
     })
     .await
     .expect("both are told");
-    // Until both have given the relay up, and longer than a way may be silent.
+    // Only what was on its way to the relay then still comes there.
+    let most = door.1.load(Relaxed) + 2;
+    // Longer than a way may be silent.
     let since = Instant::now();
     while since.elapsed() < Duration::from_secs(20) {
         echo(&over, b"the same connection").await.unwrap();
         sleep(Duration::from_millis(500)).await;
     }
+    let asked = door.1.load(Relaxed);
+    assert!(asked <= most, "{asked} of {most}");
     over.close();
     let over = here.dial(&phone, Protocol::Deck).await.unwrap();
     echo(&over, b"a new one").await.unwrap();

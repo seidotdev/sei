@@ -386,18 +386,15 @@ async fn a_space_opens_its_port_anew_once_to_find_out_its_public_address() {
     let service = Service::start();
     let (server, at, _door) = official(None).await;
     let (stun, asked) = stun();
-    let mut start = command(dir, "hang", &["daemon", "start"]);
-    start.env("SEI_TEST_LOOPBACK", "1");
-    start.env("SEI_TEST_OFFICIAL", format!("{} http://{at}", service.url));
-    assert!(
-        start
-            .env("SEI_TEST_STUN", stun)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    let _daemon = Resident(dir.to_owned());
+    let up = |more: &[&str]| {
+        let mut start = command(dir, "hang", &[&["daemon", "start"], more].concat());
+        start.env("SEI_TEST_LOOPBACK", "1");
+        start.env("SEI_TEST_OFFICIAL", format!("{} http://{at}", service.url));
+        let started = start.env("SEI_TEST_STUN", &stun).output().unwrap();
+        assert!(started.status.success());
+        Resident(dir.to_owned())
+    };
+    let daemon = up(&[]);
     let (mut near, _) = Phone::paired(dir, false).await;
     let over = near.come().await.unwrap();
     let port = near.known.paths.addresses[0].port();
@@ -430,6 +427,28 @@ async fn a_space_opens_its_port_anew_once_to_find_out_its_public_address() {
     .await;
     sleep(Duration::from_secs(2)).await;
     assert!(call(&over, "device.list", json!({})).await.is_ok());
+
+    // Nor is anybody asked offline, or with a relay of one's own.
+    let count = || asked.lock().unwrap().len();
+    drop(daemon);
+    let before = count();
+    let daemon = up(&["--offline"]);
+    near.come().await.unwrap();
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(count(), before);
+    drop(daemon);
+    let _daemon = up(&[]);
+    until("it to ask at the start", async || count() > before).await;
+    let own = super::page::relay(None, None).0;
+    let set = here(dir, "space.set_relay", json!({ "url": own })).await;
+    assert_eq!(set.unwrap()["relay"], *own);
+    until("the phone to hear of it", async || {
+        near.come().await.is_ok() && near.known.paths.relay_url.as_deref() == Some(&*own)
+    })
+    .await;
+    let before = count();
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(count(), before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

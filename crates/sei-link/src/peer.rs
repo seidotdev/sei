@@ -780,6 +780,11 @@ async fn open(
     net_report.captive_portal_check = false;
     // Empty, not disabled, without a relay: one can be added later only then.
     let map: RelayMap = relay.into_iter().collect();
+    let its = care.clone();
+    let shut = Arc::new(move |name: &str| {
+        let relay = its.relay.lock().unwrap().clone();
+        relay.is_some_and(|relay| relay.url.host_str() == Some(name) && rests(id, &relay).is_some())
+    });
     let mut builder = Endpoint::builder(presets::Minimal)
         .transport_config(transport.build())
         .secret_key(key)
@@ -789,7 +794,7 @@ async fn open(
         .portmapper_config(PortmapperConfig::Disabled)
         .net_report_config(net_report)
         .ca_tls_config(roots.map_err(io::Error::other)?)
-        .dns_resolver(DnsResolver::custom(crate::dns::SystemResolver::default()));
+        .dns_resolver(DnsResolver::custom(crate::dns::SystemResolver::new(shut)));
     if care.accepts {
         builder = builder.alpns(Protocol::ALL.map(|p| p.name().to_vec()).into());
     }
@@ -938,7 +943,8 @@ async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
 }
 
 /// Give the relay up if it said until when it refuses, and take it back then. The direct ways stay.
-/// The library asks a relay that it lost for one more minute, ever more slowly.
+/// The library asks a relay that it lost for one more minute, so its name is not looked up either.
+// shortcut: a relay that is given by its IP address is asked for that minute.
 async fn leave_alone(endpoint: &Endpoint, care: &Care, told: &[endpoint::RelayStatus]) {
     let id = endpoint.id();
     let Some(relay) = care.relay.lock().unwrap().clone() else {

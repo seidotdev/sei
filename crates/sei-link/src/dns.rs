@@ -25,7 +25,7 @@ use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use iroh::dns::{BoxIter, DnsError, Resolver, TxtRecordData};
 use n0_error::{AnyError, e};
 use std::{
-    io,
+    fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{Arc, Mutex},
 };
@@ -33,13 +33,25 @@ use std::{
 type Lookup = BoxFuture<'static, Result<Vec<IpAddr>, Arc<io::Error>>>;
 type Answer<T> = BoxFuture<'static, Result<BoxIter<T>, DnsError>>;
 
-#[derive(Debug, Default)]
 pub(crate) struct SystemResolver {
+    /// Whether a name is not to be looked up now, which keeps the library from connecting there.
+    shut: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     // iroh requests A and AAAA separately; getaddrinfo already resolves both.
     in_flight: Mutex<Option<(String, WeakShared<Lookup>)>>,
 }
 
+impl fmt::Debug for SystemResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SystemResolver")
+    }
+}
+
 impl SystemResolver {
+    pub(crate) fn new(shut: Arc<dyn Fn(&str) -> bool + Send + Sync>) -> Self {
+        let in_flight = Mutex::default();
+        Self { shut, in_flight }
+    }
+
     fn lookup(&self, host: String) -> Shared<Lookup> {
         let mut slot = self.in_flight.lock().unwrap();
         if let Some((name, pending)) = &*slot
@@ -64,6 +76,10 @@ impl SystemResolver {
         host: String,
         select: fn(IpAddr) -> Option<T>,
     ) -> Answer<T> {
+        if (self.shut)(&host) {
+            let error = AnyError::from_std(io::Error::other("this relay is left alone now"));
+            return Box::pin(async { Err(e!(DnsError::Resolve, error)) });
+        }
         let lookup = self.lookup(host);
         Box::pin(async move {
             let ips = lookup
@@ -104,6 +120,6 @@ impl Resolver for SystemResolver {
     fn clear_cache(&self) {}
 
     fn reset(&self) -> Box<dyn Resolver> {
-        Box::new(Self::default())
+        Box::new(Self::new(self.shut.clone()))
     }
 }
