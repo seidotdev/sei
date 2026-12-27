@@ -1,7 +1,8 @@
 //! Inputs that wait for their Session. One is sent at a time, and only after the one before it
 //! is known to have ended.
 use super::{
-    Result, StoreError, StorePool, attachments, authorization, dispatch, group_commit, handoff,
+    Result, StoreError, StorePool, attachments, authorization, calls, dispatch, group_commit,
+    handoff,
     project::{NOW, new_id},
     session,
 };
@@ -10,13 +11,13 @@ use sei_types::{
     event::{
         Capture, Completeness, EventContent, Message, Observation, Outcome, Phase, Source, Subject,
     },
-    id::{AgentId, EventId, PhysicalSessionId, QueueItemId},
+    id::{AgentId, EffectId, EventId, PhysicalSessionId, QueueItemId},
     sanitize::canonical_content_sha256,
     schema::{ActorKind, DiaryChannel, QueueItemStatus, QueueItemUrgency, TrustRole},
     store::{
-        DelegatedSession, DispatchRequest, DispatchTarget, HostOperation, InputOrigin, NewEvent,
-        OperationKind, QueueEntry, QueueInput, QueueStore, Steer, SteerState, StorageWrite,
-        StoreCaller, StoreResult, TurnProgress,
+        ClientCall, DelegatedSession, DispatchRequest, DispatchTarget, HostOperation, InputOrigin,
+        NewEvent, OperationKind, QueueEntry, QueueInput, QueueStore, Steer, SteerState,
+        StorageWrite, StoreCaller, StoreResult, TurnProgress,
     },
     transcript::Sourced,
 };
@@ -112,6 +113,37 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
         &json!({ "queue_item_id": id }),
     )?;
     entry(tx, id)
+}
+
+/// Whether the answers still need an input of their own is decided where it is accepted: a turn can
+/// take them along at any time.
+fn enqueue_answers(
+    tx: &Transaction<'_>,
+    set: EffectId,
+    input: &QueueInput,
+) -> Result<Option<QueueItemId>> {
+    let agent = input.session_id.to_string();
+    let open = calls::open(tx, &agent)?;
+    let Some(first) = (open.first()).filter(|one| one.set == set) else {
+        return Ok(None);
+    };
+    if !open.iter().all(ClientCall::settled) {
+        return Ok(None);
+    }
+    let queue = entries(tx, input.session_id)?;
+    // The turn that asked cannot take them.
+    let turn = running(tx, &agent)?.filter(|turn| *turn != first.turn.to_string());
+    let with = queue.iter().find(|one| match &turn {
+        Some(turn) => {
+            one.urgency == QueueItemUrgency::Queued
+                && (one.physical_session_id).is_some_and(|its| its.to_string() == *turn)
+        }
+        None => one.status == QueueItemStatus::Pending,
+    });
+    match with {
+        None if turn.is_none() => Ok(Some(enqueue(tx, input)?.queue_item_id)),
+        with => Ok(with.map(|one| one.queue_item_id)),
+    }
 }
 
 /// The turn the Session runs now, by its vendor session.
@@ -910,6 +942,16 @@ impl QueueStore for StorePool {
     async fn enqueue(&self, input: &QueueInput) -> StoreResult<QueueEntry> {
         let input = input.clone();
         self.queued(move |tx| enqueue(tx, &input)).await
+    }
+
+    async fn enqueue_answers(
+        &self,
+        set: EffectId,
+        input: &QueueInput,
+    ) -> StoreResult<Option<QueueItemId>> {
+        let input = input.clone();
+        self.queued(move |tx| enqueue_answers(tx, set, &input))
+            .await
     }
 
     async fn queue(&self, session: AgentId) -> StoreResult<Vec<QueueEntry>> {

@@ -1337,6 +1337,14 @@ pub trait QueueStore {
     /// Accept an input and its receipt in one transaction. The same key returns the same item.
     /// It starts paused while the queue is paused or an earlier input needs a review.
     async fn enqueue(&self, input: &QueueInput) -> StoreResult<QueueEntry>;
+    /// Accept an input that only says that the calls of `set` have their answers. Not if these went
+    /// to the agent already, or go with a turn that runs or an input that waits. Gives the input
+    /// that they go with, if there is one.
+    async fn enqueue_answers(
+        &self,
+        set: crate::id::EffectId,
+        input: &QueueInput,
+    ) -> StoreResult<Option<crate::id::QueueItemId>>;
     /// Inputs that are waiting, running or need a review, in order.
     async fn queue(&self, session: AgentId) -> StoreResult<Vec<QueueEntry>>;
     async fn queue_item(&self, item: crate::id::QueueItemId) -> StoreResult<QueueEntry>;

@@ -18,7 +18,8 @@ use sei_types::{
     limit::{Reached, Window},
     memory::{Memory, MemoryChange, NewNote, Note},
     schema::{
-        ActorKind, BotRole, CheckoutKind, DiaryChannel, ProjectKind, TrustRole, WorkItemKind,
+        ActorKind, BotRole, CheckoutKind, DiaryChannel, ProjectKind, QueueItemStatus, TrustRole,
+        WorkItemKind,
     },
     store::{
         BotChange, BotDraft, BotView, CallAnswer, CallProof, ChannelDraft, ChannelEvent, Choice,
@@ -6716,6 +6717,90 @@ fn wants(call: &str, about: &Value, room: u32) -> NewCall {
         input: json!({ "room": room }),
         refused: None,
     }
+}
+
+#[test]
+fn answers_get_a_message_of_their_own_only_if_nothing_else_takes_them() {
+    let s = space();
+    let bot = s.create(&draft("scout", &[s.a])).unwrap().id;
+    let ask = |turn: &DelegatedSession| {
+        let asked = NewCall {
+            call: "i1".into(),
+            question: true,
+            name: "approval".into(),
+            about: json!({ "message": "Go on?" }),
+            input: Value::Null,
+            refused: None,
+        };
+        let turn = turn.physical_session_id;
+        let set = block_on(s.pool.ask_client(bot, turn, None, vec![asked])).unwrap();
+        set[0].id
+    };
+    let answer = |id| {
+        let yes = CallAnswer::Done(json!("yes"));
+        block_on(s.pool.answer_call(id, None, true, yes)).unwrap();
+    };
+    let send = |set: EffectId| {
+        let input = QueueInput {
+            attach: Vec::new(),
+            idempotency_key: format!("calls:{set}"),
+            session_id: bot,
+            content: "The application answered.".into(),
+            pass_env: Vec::new(),
+            origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+            steer: false,
+            turn: None,
+            attended: false,
+        };
+        block_on(s.pool.enqueue_answers(set, &input)).unwrap()
+    };
+    let waiting = || {
+        let mut queue = block_on(s.pool.queue(bot)).unwrap();
+        queue.retain(|one| one.status == QueueItemStatus::Pending);
+        queue.len()
+    };
+
+    let first = s.turn(bot, "one", true);
+    let set = ask(&first);
+    assert_eq!(send(set), None, "it has no answer yet");
+    s.end(&first, Outcome::Succeeded);
+    answer(set);
+
+    // A message that waits, and then runs, takes them along.
+    let item = s.say(bot, "two", true).unwrap();
+    assert_eq!(send(set), Some(item));
+    let next = block_on(s.pool.dispatch(item)).unwrap().unwrap().0;
+    assert_eq!(send(set), Some(item));
+    // Who saw them open before that comes too late, also once that turn has ended.
+    let taken = block_on(s.pool.close_calls(bot, next.physical_session_id));
+    assert_eq!(taken.unwrap().unwrap().len(), 1);
+    assert_eq!(send(set), None);
+    let other = ask(&next);
+    s.end(&next, Outcome::Succeeded);
+    answer(other);
+    assert_eq!(send(set), None, "these are the answers to something else");
+    assert_eq!(waiting(), 0);
+
+    // A turn that never was in the queue does the same.
+    let direct = SessionResumption {
+        attach: Vec::new(),
+        idempotency_key: "direct".into(),
+        session_id: bot,
+        provider: "codex".into(),
+        model: None,
+        prompt: Some("go on".into()),
+        switch: false,
+        author: ActorKind::User,
+        rebuild: false,
+    };
+    let direct = block_on(s.pool.resume_session(&StoreCaller::Host, &direct)).unwrap();
+    assert_eq!((send(other), waiting()), (None, 0));
+
+    // It ended without them, so now they need one, and only one.
+    s.end(&direct, Outcome::Failed);
+    let own = send(other);
+    assert!(own.is_some());
+    assert_eq!((send(other), waiting()), (own, 1));
 }
 
 #[test]

@@ -94,7 +94,7 @@ fn some(db: &Connection, which: &str, value: &str) -> Result<Vec<ClientCall>> {
 }
 
 /// All that the last turn of a Session asked for, while not all of it went back.
-fn open(db: &Connection, session: &str) -> Result<Vec<ClientCall>> {
+pub(super) fn open(db: &Connection, session: &str) -> Result<Vec<ClientCall>> {
     some(db, &format!("agent_id=? AND {OPEN}"), session)
 }
 
