@@ -11,7 +11,7 @@ use sei_link::{
     offer::Offer,
     peer::{Class, Connection, Peer, Protocol, Relay},
     rpc,
-    spaces::Known,
+    spaces::{self, Known},
     streams,
 };
 use sei_relay_grant::{Verified, verify};
@@ -597,6 +597,35 @@ async fn a_link_that_was_kept_does_not_lead_a_device_back() {
     to(&second).await;
     follow_link(&mut phone, dir).await;
     assert_eq!(phone.known.paths.relay_url.as_deref(), Some(&*second));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_keeps_a_link_that_came_while_the_space_was_greeting_it() {
+    let (dir, _repo, _project) = space();
+    let dir = dir.path();
+    let (first, second) = (relay(None, None).0, relay(None, None).0);
+    configure(dir, Some(&first));
+    let _daemon = resident(dir, &dir.join("turns.log"));
+    let machine = tempfile::tempdir().unwrap();
+    let machine = machine.path();
+    let offer = Offer::parse(&invite(dir, json!({ "worker": true })).await).unwrap();
+    spaces::pair(machine, &offer, "work", "box", DeviceKind::Worker)
+        .await
+        .unwrap();
+    let (over, before) = spaces::work(machine, "work").await.unwrap();
+    let (_opener, mut asked) = streams::of(over);
+    let mut look = timeout(LONG, asked.recv()).await.unwrap().unwrap();
+    let look: Value = streams::hear(&mut look).await.unwrap();
+    assert_eq!(look["space"]["paths"]["relay_url"], *first);
+
+    let set = here(dir, "space.set_relay", json!({ "url": second })).await;
+    assert_eq!(set.unwrap()["relay"], *second);
+    let made = here(dir, "space.address", json!({})).await.unwrap();
+    let link = notice::decode(notice::LINK, made["link"].as_str().unwrap()).unwrap();
+    spaces::follow(machine, &link).unwrap();
+    spaces::learn(machine, &before, &look["space"]).unwrap();
+    let kept = spaces::list(machine).unwrap().remove(0);
+    assert_eq!(kept.paths.relay_url.as_deref(), Some(&*second));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

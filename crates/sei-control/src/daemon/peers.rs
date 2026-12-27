@@ -186,10 +186,7 @@ impl Network {
         };
         match &*placed {
             Some(known) if known.0 == paths => known.clone(),
-            _ => {
-                let now = jiff::Timestamp::now().as_millisecond();
-                placed.insert((paths, now)).clone()
-            }
+            _ => placed.insert((paths, self.stamp())).clone(),
         }
     }
 

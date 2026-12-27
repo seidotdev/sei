@@ -393,9 +393,9 @@ pub async fn retry(
     Ok(())
 }
 
-/// Remember what the Space called `name` says about where it is.
-pub fn learn(home: &Path, name: &str, is: &Value) -> io::Result<()> {
-    learned(home, &find(home, name)?, is).map(drop)
+/// Remember what a Space says about where it is, over a connection that began when `known` was known.
+pub fn learn(home: &Path, known: &Known, is: &Value) -> io::Result<()> {
+    learned(home, known, is).map(drop)
 }
 
 /// Returns what is known now.
@@ -403,8 +403,7 @@ fn learned(home: &(impl Place + ?Sized), known: &Known, is: &Value) -> io::Resul
     let (mut now, _) = known.learned(is)?;
     if now != *known {
         now = change(home, |file| {
-            let same = |k: &&mut Known| k.name == known.name && k.endpoint == known.endpoint;
-            if let Some(found) = file.spaces.iter_mut().find(same) {
+            if let Some(found) = file.spaces.iter_mut().find(|k| k.name == known.name) {
                 now = now.or_newer(known, found);
                 found.clone_from(&now);
             }
@@ -437,9 +436,14 @@ async fn stream(over: &peer::Connection, class: Class) -> Result<Near, LinkError
     Ok(ours)
 }
 
-/// Connect to the Space called `name` as a machine that works for it, for [`crate::streams`].
-pub async fn work(home: &(impl Place + ?Sized), name: &str) -> Result<peer::Connection, LinkError> {
-    reach(home, &find(home, name)?, Protocol::Worker).await
+/// Connect to the Space called `name` as a machine that works for it, for [`crate::streams`]. Also
+/// gives what was known of it then, for [`learn`].
+pub async fn work(
+    home: &(impl Place + ?Sized),
+    name: &str,
+) -> Result<(peer::Connection, Known), LinkError> {
+    let known = find(home, name)?;
+    Ok((reach(home, &known, Protocol::Worker).await?, known))
 }
 
 /// One way to a Space, and what became of it.

@@ -10,7 +10,7 @@ use crate::{
 use sei_link::{
     local::LinkError,
     peer::Class,
-    spaces,
+    spaces::{self, Known},
     streams::{self, Opener, Stream},
 };
 use sei_types::{error::ErrorCode, store::HostFacts};
@@ -193,7 +193,8 @@ async fn connect(machine: &Arc<Machine>) -> io::Error {
     let mut said = false;
     loop {
         match spaces::work(&machine.state, SPACE).await {
-            Ok(space) => {
+            Ok((space, known)) => {
+                let known = Arc::new(known);
                 let (opener, mut asked) = streams::of(space.clone());
                 *machine.space.lock().unwrap() = Some(opener);
                 let mut asks = false;
@@ -203,7 +204,7 @@ async fn connect(machine: &Arc<Machine>) -> io::Error {
                         crate::log!("sei: connected");
                         (wait, said) = (Duration::from_millis(250), false);
                     }
-                    tokio::spawn(serve(machine.clone(), stream));
+                    tokio::spawn(serve(machine.clone(), known.clone(), stream));
                 }
                 match space.closed().await {
                     LinkError::Refused(e) if !over_some_day(e.code) => {
@@ -283,13 +284,14 @@ async fn forward(machine: Arc<Machine>, requests: UnixListener) {
     }
 }
 
-async fn serve(machine: Arc<Machine>, mut stream: Stream) {
+/// `known` is what was known of the Space when the connection of `stream` began.
+async fn serve(machine: Arc<Machine>, known: Arc<Known>, mut stream: Stream) {
     let Ok(Ok(ask)) = tokio::time::timeout(streams::SOON, streams::hear::<Ask>(&mut stream)).await
     else {
         return;
     };
     let mut after = None;
-    let said = match machine.answer(ask, &mut stream, &mut after).await {
+    let said = match machine.answer(ask, &known, &mut stream, &mut after).await {
         Ok(value) => Said::Ok(value),
         Err(e) => Said::Error(e.to_string()),
     };
@@ -339,6 +341,7 @@ impl Machine {
     async fn answer(
         self: &Arc<Self>,
         ask: Ask,
+        known: &Known,
         stream: &mut Stream,
         after: &mut Option<After>,
     ) -> io::Result<Value> {
@@ -346,7 +349,7 @@ impl Machine {
         Ok(match ask {
             Ask::Look { space } => {
                 // It moved, or has another address now.
-                spaces::learn(&self.state, SPACE, &space)?;
+                spaces::learn(&self.state, known, &space)?;
                 json!(self.look().await?)
             }
             Ask::Room => json!({ "free_bytes": self.free()? }),
@@ -857,9 +860,11 @@ async fn a_file_goes_on_from_where_it_was_and_counts_only_when_it_is_right() {
         space: Mutex::default(),
         state: dir.path().to_owned(),
     });
+    let known: Known = serde_json::from_value(json!({ "name": "", "device_key": "" })).unwrap();
+    let known = Arc::new(known);
     let open = async |ask: &Ask| {
         let (mut near, far) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(serve(machine.clone(), Box::new(far)));
+        tokio::spawn(serve(machine.clone(), known.clone(), Box::new(far)));
         streams::say(&mut near, &json!(ask)).await.unwrap();
         Box::new(near) as Stream
     };

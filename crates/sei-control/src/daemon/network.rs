@@ -61,6 +61,8 @@ pub(super) struct Network {
     enrolling: Arc<()>,
     /// Where this Space was when somebody last asked, and since when.
     pub(super) placed: tokio::sync::Mutex<Option<(Paths, i64)>>,
+    /// The last time that was given out for an address.
+    stamped: Mutex<i64>,
     /// Told whenever devices, invitations or the relay switch changed.
     pub(super) changed: watch::Sender<()>,
     pub(super) reached: watch::Sender<Option<peers::Reached>>,
@@ -89,11 +91,20 @@ impl Network {
             offers: Mutex::default(),
             enrolling: Arc::default(),
             placed: Default::default(),
+            stamped: Default::default(),
             changed: Default::default(),
             reached: Default::default(),
             here: Mutex::default(),
             admitted,
         }
+    }
+
+    /// Milliseconds since 1970, and more than any before, even if the clock was put back.
+    // shortcut: only until the daemon ends. Keep the last one in the Space if clocks prove to need it.
+    pub(super) fn stamp(&self) -> i64 {
+        let mut last = self.stamped.lock().unwrap();
+        *last = jiff::Timestamp::now().as_millisecond().max(*last + 1);
+        *last
     }
 
     /// The Space's keys. They are made with the first invitation, not before.
@@ -194,7 +205,7 @@ pub(super) async fn address(shared: &View) -> Result<Value, SeiError> {
         space_id: shared.store.space_id().await?.to_string(),
         generation: shared.store.facts()?.generation,
         // Before looking, so that it is not later than a change which it does not have in it.
-        at: jiff::Timestamp::now().as_millisecond(),
+        at: network.stamp(),
         paths: network.paths(shared).await,
     };
     if address.paths == Paths::default() {

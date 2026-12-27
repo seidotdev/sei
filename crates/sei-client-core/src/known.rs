@@ -164,11 +164,12 @@ impl Known {
     }
 
     /// Which of the two to keep: this, learned by a connection that began when `before` was known, or
-    /// what is `kept` by now. Something else may have learned more in the meantime.
+    /// what is `kept` by now. Something else may have learned more in the meantime, or paired anew.
     pub fn or_newer(self, before: &Self, kept: &Self) -> Self {
         let age = |known: &Self| (known.is.as_ref()).map(|is| (is.generation, is.addressed_at));
+        let same = (&kept.device_key, &kept.endpoint) == (&before.device_key, &before.endpoint);
         // If nothing did, this is newer whatever the clock of the host says.
-        match kept == before || age(&self) >= age(kept) {
+        match kept == before || same && age(&self) >= age(kept) {
             true => self,
             false => kept.clone(),
         }
@@ -228,6 +229,13 @@ mod tests {
         let slow = hears(&known, 2, Some(20));
         assert!(slow.or_newer(&known, &later) == later);
         assert!(later.clone().or_newer(&known, &hears(&known, 2, Some(20))) == later);
+        // It was paired anew, so what the connection of before says is not for that.
+        let anew = Known {
+            device_key: "another".into(),
+            is: None,
+            ..known.clone()
+        };
+        assert!(later.clone().or_newer(&known, &anew) == anew);
         // The clock of the host was put back. What it says now is still what holds.
         let back = hears(&later, 6, Some(5));
         assert_eq!(back.or_newer(&later, &later).paths, at(6));
