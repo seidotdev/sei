@@ -51,7 +51,10 @@ pub(super) async fn does(
     what: &str,
     with: Value,
 ) -> Result<Value, (u16, String)> {
-    let (status, said) = ask(client, &input(kind, what, &with)).await.unwrap();
+    result(ask(client, &input(kind, what, &with)).await.unwrap())
+}
+
+fn result((status, said): (u16, String)) -> Result<Value, (u16, String)> {
     if status != 200 {
         let why: Value = serde_json::from_str(&said).unwrap();
         return Err((status, why["error"]["code"].as_str().unwrap().to_owned()));
@@ -320,8 +323,7 @@ fn each_right_is_given_and_taken_by_itself_on_every_way_in() {
         assert!(matches!(end, Some(Err(_))), "it looked like a proper end");
         assert!(!String::from_utf8(rest).unwrap().contains("RUN_"));
         let register = input("command", "project.register", &here);
-        let (status, said) = again(&few, &register).await.unwrap();
-        assert_eq!(status, 200, "{said}");
+        result(again(&few, &register).await.unwrap()).unwrap();
         let seen = does(&few, "query", "project.list", json!({}))
             .await
             .unwrap();
