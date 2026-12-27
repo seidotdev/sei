@@ -64,9 +64,12 @@ async fn advance(shared: &Arc<Shared>, session: AgentId) -> Result<(), SeiError>
             .into_iter()
             .find(|e| e.status == QueueItemStatus::Pending);
         let Some(next) = next else {
-            match calls::go_on(shared, session, None).await? {
-                Some(_) => continue,
-                None => return Ok(()),
+            let Some(with) = calls::go_on(shared, session, None).await? else {
+                return Ok(());
+            };
+            match shared.store.queue_item(with).await?.status {
+                QueueItemStatus::Pending => continue,
+                _ => return Ok(()),
             }
         };
         // Everything that can be refused is refused before the input counts as sent.

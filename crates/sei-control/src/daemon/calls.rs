@@ -7,8 +7,8 @@ use sei_store::CallStore;
 use sei_types::{
     id::{DeviceId, EffectId, EventId, PhysicalSessionId, QueueItemId},
     policy::IN_PANEL,
-    schema::QueueItemStatus,
-    store::{Attach, CallAnswer, ClientCall, InputOrigin, NewCall, QueueInput},
+    schema::{QueueItemStatus, QueueItemUrgency},
+    store::{Attach, CallAnswer, ClientCall, InputOrigin, NewCall, QueueEntry, QueueInput},
 };
 
 /// How many tools one message can offer, and how many calls one turn can leave open.
@@ -238,10 +238,15 @@ pub(super) async fn go_on(
         return Ok(None);
     };
     let queue = shared.store.queue(session).await?;
-    if let Some(next) = queue
-        .iter()
-        .find(|one| one.status == QueueItemStatus::Pending)
-    {
+    // One that has just been sent takes them along, and they are here until it does.
+    let takes = |one: &&QueueEntry| {
+        one.status == QueueItemStatus::Dispatched
+            && one.urgency == QueueItemUrgency::Queued
+            && one.outcome.is_none()
+            && one.physical_session_id != Some(first.turn)
+    };
+    let waits = |one: &&QueueEntry| one.status == QueueItemStatus::Pending;
+    if let Some(next) = queue.iter().find(takes).or(queue.iter().find(waits)) {
         return Ok(Some(next.queue_item_id));
     }
     let by = open.iter().rev().find_map(|one| one.by.as_deref());
