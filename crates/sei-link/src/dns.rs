@@ -27,8 +27,18 @@ use n0_error::{AnyError, e};
 use std::{
     fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::Duration,
 };
+
+/// How long, and how often, a relay that was found before is looked for: a little less than the library
+/// waits, so that it hears why. After each failure it waits twice as long before it tries again, up to 16
+/// seconds, and goes on waiting when the network is back.
+const PATIENCE: Duration = Duration::from_millis(2_500);
+const AGAIN: Duration = Duration::from_millis(250);
 
 type Lookup = BoxFuture<'static, Result<Vec<IpAddr>, Arc<io::Error>>>;
 type Answer<T> = BoxFuture<'static, Result<BoxIter<T>, DnsError>>;
@@ -38,6 +48,8 @@ pub(crate) struct SystemResolver {
     shut: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     // iroh requests A and AAAA separately; getaddrinfo already resolves both.
     in_flight: Mutex<Option<(String, WeakShared<Lookup>)>>,
+    /// Whether the relay was found before. There is one for each endpoint.
+    found: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for SystemResolver {
@@ -48,8 +60,11 @@ impl fmt::Debug for SystemResolver {
 
 impl SystemResolver {
     pub(crate) fn new(shut: Arc<dyn Fn(&str) -> bool + Send + Sync>) -> Self {
-        let in_flight = Mutex::default();
-        Self { shut, in_flight }
+        Self {
+            shut,
+            in_flight: Mutex::default(),
+            found: Arc::default(),
+        }
     }
 
     fn lookup(&self, host: String) -> Shared<Lookup> {
@@ -61,8 +76,10 @@ impl SystemResolver {
             return lookup;
         }
         let name = host.clone();
+        let found = self.found.clone();
         let lookup = async move {
-            let addresses = tokio::net::lookup_host((host, 0)).await.map_err(Arc::new)?;
+            let look = || tokio::net::lookup_host((host.as_str(), 0));
+            let addresses = patiently(&found, look).await.map_err(Arc::new)?;
             Ok(addresses.map(|addr| addr.ip()).collect())
         }
         .boxed()
@@ -120,6 +137,53 @@ impl Resolver for SystemResolver {
     fn clear_cache(&self) {}
 
     fn reset(&self) -> Box<dyn Resolver> {
-        Box::new(Self::new(self.shut.clone()))
+        Box::new(Self {
+            found: self.found.clone(),
+            ..Self::new(self.shut.clone())
+        })
+    }
+}
+
+/// Look until there is an answer. Only what was `found` before can come back: any other name is wrong.
+async fn patiently<T, F: Future<Output = io::Result<T>>>(
+    found: &AtomicBool,
+    look: impl Fn() -> F,
+) -> io::Result<T> {
+    let end = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let answer = look().await;
+        if answer.is_ok() {
+            found.store(true, Relaxed);
+        }
+        if answer.is_ok() || !found.load(Relaxed) || tokio::time::Instant::now() + AGAIN > end {
+            return answer;
+        }
+        tokio::time::sleep(AGAIN).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn only_a_name_that_was_found_before_is_looked_for_again() {
+        let (found, asked) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let from = |first: usize| {
+            asked.store(0, Relaxed);
+            let asked = &asked;
+            move || async move {
+                let n = asked.fetch_add(1, Relaxed);
+                (n >= first).then_some(n).ok_or(io::Error::other("none"))
+            }
+        };
+        assert!(patiently(&found, from(1)).await.is_err());
+        assert_eq!(patiently(&found, from(0)).await.unwrap(), 0);
+        // The network is away for a moment, and then for longer.
+        assert_eq!(patiently(&found, from(2)).await.unwrap(), 2);
+        let since = std::time::Instant::now();
+        assert!(patiently(&found, from(usize::MAX)).await.is_err());
+        assert!(since.elapsed() < Duration::from_secs(3));
     }
 }
