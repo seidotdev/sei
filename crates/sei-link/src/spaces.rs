@@ -45,7 +45,7 @@ pub struct Revoking {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
     /// Which pairing, or which Space on this machine, it was asked of: another one can get the name.
-    /// Not known for one on this machine that never answered. A device has its ID nowhere else.
+    /// Older records may not have it. They cannot stand in for a known pairing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     of: Option<String>,
 }
@@ -252,8 +252,7 @@ impl Revoking {
     }
 
     fn is_of(&self, other: &Self) -> bool {
-        let same = self.of.is_none() || other.of.is_none() || self.of == other.of;
-        same && (&self.space, &self.device_id) == (&other.space, &other.device_id)
+        self.of == other.of && self.space == other.space && self.device_id == other.device_id
     }
 }
 
@@ -644,6 +643,8 @@ mod tests {
         assert!(remember(&home, &second).unwrap());
         refused(&home, &first, "no").unwrap();
         settled(&home, &first).unwrap();
+        // An old record without a pairing must not settle a new request.
+        settled(&home, &Revoking::new("work", None, "dev_phone", "phone")).unwrap();
         assert_eq!(left(), [second]);
     }
 }

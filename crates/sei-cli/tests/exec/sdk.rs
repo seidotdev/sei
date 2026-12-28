@@ -455,6 +455,10 @@ fn a_client_goes_on_with_the_space_it_began_with_or_with_none() {
         conflict(deck::ask(named, &input).await.unwrap_err());
         let id = "dev_01J00000000000000000000000";
         conflict(named.revoke(id, "phone").await.unwrap_err());
+        // A local client must not leave a request in the replacement's folder, even with an
+        // open connection to the original Space.
+        conflict(clients[1].revoke(id, "phone").await.unwrap_err());
+        assert_eq!(sei_client::revoking(&homes[1].join("space")).unwrap(), []);
         assert_eq!(sei_client::revoking(&kept).unwrap(), []);
         // It asks over what it has open, which leads to the one it began with.
         bots(&clients[1]).await.unwrap();

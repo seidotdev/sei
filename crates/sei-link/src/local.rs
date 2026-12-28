@@ -439,6 +439,13 @@ fn answer(
     })
 }
 
+/// Resolve a local alias once and identify the folder as in the daemon greeting.
+pub fn folder_id(dir: &Path) -> io::Result<(PathBuf, Value)> {
+    let home = sei_os::fs::full(dir)?;
+    let (dev, ino) = sei_os::fs::id(&home)?;
+    Ok((home, json!({ "dev": dev, "ino": ino })))
+}
+
 /// A connection to the daemon that runs, on which nothing was said yet.
 pub async fn open(home: &Path) -> Result<Near, LinkError> {
     ours(home)?;

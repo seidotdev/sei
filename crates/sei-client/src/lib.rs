@@ -208,17 +208,38 @@ enum To {
 
 /// Which Space a folder of this machine held.
 struct Local {
-    /// One of an earlier version does not say it.
-    space: Option<String>,
-    /// The folder itself, whatever leads to it.
+    /// Older daemons do not say this. Keep the first ID that one does give us.
+    space: OnceLock<String>,
     home: Value,
 }
 
 impl Local {
-    fn is_like(&self, other: &Self) -> bool {
-        match (&self.space, &other.space) {
-            (Some(space), Some(other)) => space == other,
-            _ => self.home == other.home,
+    fn changed() -> LinkError {
+        LinkError::Refused(sei_types::error::SeiError {
+            code: ErrorCode::Conflict,
+            message: "another Space is in that folder now, so nothing was asked there".into(),
+            retryable: false,
+            details: None,
+        })
+    }
+
+    fn pin(is: &OnceLock<Self>, home: Value) -> Result<&Self, LinkError> {
+        let first = is.get_or_init(|| Local {
+            space: OnceLock::new(),
+            home: home.clone(),
+        });
+        if first.home != home {
+            return Err(Self::changed());
+        }
+        Ok(first)
+    }
+
+    fn check(is: &OnceLock<Self>, ready: &Value) -> Result<(), LinkError> {
+        let first = Self::pin(is, ready["home"].clone())?;
+        match ready["space_id"].as_str() {
+            Some(id) if first.space.get_or_init(|| id.to_owned()) == id => Ok(()),
+            None if first.space.get().is_none() => Ok(()),
+            _ => Err(Self::changed()),
         }
     }
 }
@@ -364,21 +385,18 @@ impl Client {
     /// may still get in: see [`revoking`]. It says so of this Space alone, and to be asked for it needs
     /// the right `access.manage` there. To ask again is always safe.
     pub async fn revoke(&self, device_id: &str, label: &str) -> Result<Revoked, Error> {
-        let (space, of) = self.to.pairing()?;
-        let one = Revoking::new(&space, of, device_id, label);
-        if !self.to.place(|place| spaces::remember(place, &one))? {
-            // It was forgotten just now, so this fails.
-            self.to.pairing()?;
+        let (place, one) = self.to.revocation(device_id, label)?;
+        if !spaces::remember(place.as_ref(), &one)? {
+            return Err(Local::changed().into());
         }
         let params = serde_json::json!({ "device_id": device_id });
         match self.once("device.revoke", params, None).await {
             Ok(_) => {
-                self.to.place(|place| spaces::settled(place, &one))?;
+                spaces::settled(place.as_ref(), &one)?;
                 Ok(Revoked::Yes)
             }
             Err(LinkError::Refused(e)) if !e.retryable => {
-                self.to
-                    .place(|place| spaces::refused(place, &one, &e.message))?;
+                spaces::refused(place.as_ref(), &one, &e.message)?;
                 Ok(Revoked::Refused { why: e.message })
             }
             Err(e) => Ok(Revoked::Unknown { why: e.to_string() }),
@@ -387,9 +405,8 @@ impl Client {
 
     /// Do not ask for that any more. The device may still get in.
     pub fn give_up(&self, device_id: &str) -> Result<(), Error> {
-        let (space, of) = self.to.pairing()?;
-        let one = Revoking::new(&space, of, device_id, "");
-        Ok(self.to.place(|place| spaces::settled(place, &one))?)
+        let (place, one) = self.to.revocation(device_id, "")?;
+        Ok(spaces::settled(place.as_ref(), &one)?)
     }
 
     /// Look for the Space at the official relay too, once, and remember what it says about where it is.
@@ -457,10 +474,16 @@ impl Client {
             Ok::<_, Error>(())
         };
         let stream = match &*self.to {
-            // Nothing says which Space this leads to but whoever answers there afterwards.
-            To::Here(dir, _) => {
-                let stream = local::open(dir).await?;
+            // Resolve an alias once, and require the same listener through the greeting.
+            To::Here(dir, is) => {
+                let (path, home) = local::folder_id(dir).map_err(LinkError::from)?;
+                Local::pin(is, home)?;
+                let endpoint = sei_link::uds::endpoint(&path)?;
+                let stream = local::open(&path).await?;
                 greet().await?;
+                if sei_link::uds::endpoint(&path)? != endpoint {
+                    return Err(Local::changed().into());
+                }
                 stream
             }
             // This also learns where the Space is from now on, and keeps a way open for what is urgent.
@@ -603,32 +626,38 @@ fn class(request: &http::Request<Bytes>) -> Class {
 }
 
 impl To {
-    /// The name that the pairing still has here, and which one it is. Fails if another one has it.
-    fn pairing(&self) -> Result<(String, Option<String>), LinkError> {
-        let known = match self {
-            Self::In(dir, name, pairing) => pairing.find(dir.as_path(), name)?,
-            Self::Kept(kept, name, pairing) => pairing.find(&**kept, name)?,
-            Self::Here(_, is) => {
-                let space = is.get().and_then(|is| is.space.clone());
-                return Ok((spaces::LOCAL.to_owned(), space));
+    /// Keep the same destination for the request and its answer, even if the alias moves.
+    fn revocation(
+        &self,
+        id: &str,
+        label: &str,
+    ) -> Result<(Arc<dyn spaces::Place>, Revoking), LinkError> {
+        let (place, known): (Arc<dyn spaces::Place>, _) = match self {
+            Self::In(dir, name, pairing) => {
+                (Arc::new(dir.clone()), pairing.find(dir.as_path(), name)?)
+            }
+            Self::Kept(kept, name, pairing) => (kept.clone(), pairing.find(&**kept, name)?),
+            Self::Here(dir, is) => {
+                // The folder can also be identified while its daemon is off.
+                let (path, home) = local::folder_id(dir)?;
+                let first = Local::pin(is, home)?;
+                let one = Revoking::new(spaces::LOCAL, Some(first.home.to_string()), id, label);
+                return Ok((Arc::new(path), one));
             }
         };
-        Ok((known.name.clone(), known.pairing_id().ok()))
+        let one = Revoking::new(&known.name, Some(known.pairing_id()?), id, label);
+        Ok((place, one))
     }
 
-    /// Fails if another one has the name now. What is open leads to the one before, and nobody means that
-    /// one any more.
     fn is_still_it(&self) -> Result<(), LinkError> {
-        match self.pairing() {
+        let found = match self {
+            Self::Here(..) => return Ok(()),
+            Self::In(dir, name, pairing) => pairing.find(dir.as_path(), name),
+            Self::Kept(kept, name, pairing) => pairing.find(&**kept, name),
+        };
+        match found {
             Err(LinkError::Refused(e)) => Err(LinkError::Refused(e)),
             _ => Ok(()),
-        }
-    }
-
-    fn place<T>(&self, f: impl FnOnce(&dyn spaces::Place) -> T) -> T {
-        match self {
-            Self::In(dir, ..) | Self::Here(dir, _) => f(dir),
-            Self::Kept(kept, ..) => f(&**kept),
         }
     }
 
@@ -646,24 +675,8 @@ impl To {
                         "it is not running; start it with `sei daemon start`".into(),
                     )
                 })?;
-                let now = Local {
-                    space: there.ready["space_id"].as_str().map(str::to_owned),
-                    home: there.ready["home"].clone(),
-                };
-                let first = is.get_or_init(|| Local {
-                    space: now.space.clone(),
-                    home: now.home.clone(),
-                });
-                match first.is_like(&now) {
-                    true => Ok(there),
-                    false => Err(LinkError::Refused(sei_types::error::SeiError {
-                        code: ErrorCode::Conflict,
-                        message: "another Space is in that folder now, so nothing was asked there"
-                            .into(),
-                        retryable: false,
-                        details: None,
-                    })),
-                }
+                Local::check(is, &there.ready)?;
+                Ok(there)
             }
         }
     }
