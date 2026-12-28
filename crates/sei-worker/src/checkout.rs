@@ -266,7 +266,7 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
         }
         fs::set_permissions(to, meta.permissions())
     } else if meta.file_type().is_symlink() {
-        std::os::unix::fs::symlink(fs::read_link(from)?, to)
+        sei_os::fs::link(&fs::read_link(from)?, to)
     } else if meta.is_file() {
         // On APFS this is a clone and takes no extra space.
         fs::copy(from, to).map(|_| ())
@@ -339,7 +339,7 @@ pub fn link_paths(
             fs::create_dir_all(parent)?;
         }
         if share {
-            std::os::unix::fs::symlink(&real, &to)?;
+            sei_os::fs::link(&real, &to)?;
             out.push(Linked {
                 path: path.clone(),
                 action: "shared",

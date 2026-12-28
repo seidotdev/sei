@@ -57,8 +57,8 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> io::Result<super::Program> {
             settings["env"] = json!({ "ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": token });
             let path = std::env::temp_dir().join("claude-settings.json");
             let mut file = std::fs::OpenOptions::new();
-            std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
-            let mut file = file.write(true).create(true).truncate(true).open(&path)?;
+            let file = file.write(true).create(true).truncate(true);
+            let mut file = sei_os::fs::private(file).open(&path)?;
             io::Write::write_all(&mut file, settings.to_string().as_bytes())?;
             path.display().to_string()
         }

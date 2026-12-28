@@ -354,10 +354,7 @@ async fn start(
             env.push((variable.into(), secret.into()));
         }
         let home = shared.path.join("mcp").join(&server.name);
-        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
-            .recursive(true)
-            .create(&home)
-            .map_err(|e| e.to_string())?;
+        sei_os::fs::home(&home).map_err(|e| e.to_string())?;
         let (service, program) = Program::start(client, command, args, env, &home).await?;
         Ok((service, Some(program)))
     };

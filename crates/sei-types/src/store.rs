@@ -40,6 +40,10 @@ pub struct NewEvent {
     pub occurred_at: String,
 }
 
+/// Stands in records for the user of Windows that the Space belongs to, whom no number names. On
+/// Unix nobody has it, and it lets nobody in by itself.
+pub const WINDOWS_USER: u32 = u32::MAX;
+
 /// Identity supplied by the authenticated daemon session, outside the request body.
 #[derive(Clone, Debug, Serialize)]
 pub enum StoreCaller {

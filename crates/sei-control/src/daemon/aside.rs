@@ -194,12 +194,7 @@ pub(super) fn room(
     shared: &Shared,
 ) -> Result<(std::path::PathBuf, sei_worker::harness::TurnLimits), SeiError> {
     let cwd = shared.path.join("bots/aside");
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&cwd)
-        .map_err(internal)?;
+    sei_os::fs::home(&cwd).map_err(internal)?;
     let mut limits = shared.turn_limits;
     limits.rounds = NonZeroU32::MIN;
     limits.turn_seconds = limits

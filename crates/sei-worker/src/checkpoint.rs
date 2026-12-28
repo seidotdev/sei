@@ -8,7 +8,6 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs, io,
-    os::unix::fs::{PermissionsExt, symlink},
     path::{Component, Path, PathBuf},
 };
 
@@ -517,7 +516,7 @@ pub fn manifest(
                 out.insert(
                     name,
                     Entry::File {
-                        mode: meta.permissions().mode() & 0o777,
+                        mode: mode(&meta),
                         size: meta.len(),
                         digest,
                     },
@@ -530,6 +529,17 @@ pub fn manifest(
         }
     }
     Ok(out)
+}
+
+#[cfg(unix)]
+fn mode(meta: &fs::Metadata) -> u32 {
+    std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777
+}
+
+/// Windows has none. This is what most files elsewhere have.
+#[cfg(windows)]
+fn mode(_: &fs::Metadata) -> u32 {
+    0o644
 }
 
 /// A digest of the manifest itself, to tell whether a directory still matches it.
@@ -569,10 +579,13 @@ pub fn write_manifest(
             Err(_) => {}
         }
         match entry {
-            Entry::Link { target } => symlink(target, &path)?,
+            Entry::Link { target } => sei_os::fs::link(target.as_ref(), &path)?,
             Entry::File { mode, digest, .. } => {
                 fs::write(&path, get(digest)?)?;
-                fs::set_permissions(&path, fs::Permissions::from_mode(*mode))?;
+                #[cfg(unix)]
+                fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(*mode))?;
+                #[cfg(windows)]
+                let _ = mode;
             }
         }
     }

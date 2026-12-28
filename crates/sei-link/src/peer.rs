@@ -461,7 +461,7 @@ impl Peer {
                 Some(file) => file,
                 None => {
                     let mut options = fs::OpenOptions::new();
-                    let options = crate::identity::private(options.create(true).write(true));
+                    let options = sei_os::fs::private(options.create(true).write(true));
                     let file = options.open(place)?;
                     match file.try_lock() {
                         Ok(()) => Arc::new(file),

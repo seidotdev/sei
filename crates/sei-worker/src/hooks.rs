@@ -107,9 +107,10 @@ fn command(cmd: &str, cwd: &Path) -> io::Result<Command> {
         .envs(base_env())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        // Its own group, so stopping it also stops everything it started.
-        .process_group(0);
+        .stderr(Stdio::null());
+    // Its own group, so stopping it also stops everything it started.
+    #[cfg(unix)]
+    command.process_group(0);
     Ok(command)
 }
 
@@ -268,7 +269,8 @@ impl Running {
     }
 }
 
-#[cfg(test)]
+// No checkout is worked in on Windows itself yet.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

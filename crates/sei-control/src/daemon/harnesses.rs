@@ -623,9 +623,7 @@ impl<'a> Room<'a> {
             }
             let _ = std::fs::remove_file(&outside);
             if bare {
-                use std::os::unix::fs::DirBuilderExt;
-                let mut make = std::fs::DirBuilder::new();
-                make.recursive(true).mode(0o700).create(&to)?;
+                sei_os::fs::home(&to)?;
                 return std::fs::write(to.join("beat.sh"), BEAT);
             }
             std::fs::create_dir_all(&from)?;

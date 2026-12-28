@@ -1,4 +1,5 @@
 //! The Worker's end of its link when one daemon after another goes away at the worst moment.
+#![cfg(unix)]
 use sei_link::frame;
 use sei_types::envelope::Envelope;
 use sei_worker::link::{CANCEL, Rejoin, serve};

@@ -4,6 +4,7 @@ use crate::notice::Keys;
 use data_encoding::BASE64;
 pub use sei_client_core::keys::{broken, key};
 use sei_crypto::Signer;
+use sei_os::fs::private;
 use serde::{
     Deserialize, Serialize,
     de::{DeserializeOwned, IgnoredAny},
@@ -87,37 +88,30 @@ pub fn signing(home: &Path) -> io::Result<String> {
     Ok(BASE64.encode(&signer.public()))
 }
 
-/// How a file is opened that only this user may read. On Windows, a folder in the user's profile
-/// already keeps others out.
-pub(crate) fn private(options: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
-    #[cfg(unix)]
-    {
-        use nix::fcntl::OFlag;
-        use std::os::unix::fs::OpenOptionsExt;
-        (options.mode(0o600)).custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits());
-    }
-    options
-}
-
-#[cfg(unix)]
-fn mine_alone(meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    meta.is_file() && meta.mode() & 0o077 == 0 && meta.uid() == nix::unistd::geteuid().as_raw()
-}
-
-#[cfg(windows)]
-fn mine_alone(meta: &fs::Metadata) -> bool {
-    meta.is_file()
-}
-
 /// Refuses a link, and a file that anybody else can read or that is somebody else's.
 pub fn read_private<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
+    read_if(path, sei_os::fs::is_private_file)
+}
+
+/// The same for what a client keeps. On Windows, earlier versions left it to the user's profile to
+/// keep others out, and what was paired then must stay so.
+pub(crate) fn read_kept<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
+    #[cfg(unix)]
+    return read_private(path);
+    #[cfg(windows)]
+    return read_if(path, |file| Ok(file.metadata()?.is_file()));
+}
+
+fn read_if<T: DeserializeOwned>(
+    path: &Path,
+    allowed: impl FnOnce(&fs::File) -> io::Result<bool>,
+) -> io::Result<T> {
     let mut file = private(fs::OpenOptions::new().read(true)).open(path)?;
-    if !mine_alone(&file.metadata()?) {
+    if !allowed(&file)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "{} holds private keys, so it must be your own file with mode 0600",
+                "{} holds private keys, so it must be your own file, and nobody else may read it",
                 path.display()
             ),
         ));
@@ -132,18 +126,14 @@ pub fn read_private<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
 pub fn write_private(path: &Path, value: &impl Serialize, replace: bool) -> io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", ulid::Ulid::generate()));
     let written = (|| {
-        let mut file = private(fs::OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
+        let mut file = sei_os::fs::create(&tmp)?;
         file.write_all(&serde_json::to_vec_pretty(value)?)?;
         file.sync_all()?;
         match replace {
             true => fs::rename(&tmp, path),
             false => fs::hard_link(&tmp, path),
         }?;
-        // Windows opens no folder as a file, and keeps the name by itself.
-        match cfg!(unix) {
-            true => fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all(),
-            false => Ok(()),
-        }
+        sei_os::fs::sync_folder(path.parent().unwrap_or(Path::new(".")))
     })();
     let _ = fs::remove_file(&tmp);
     written
@@ -152,21 +142,19 @@ pub fn write_private(path: &Path, value: &impl Serialize, replace: bool) -> io::
 #[test]
 fn the_keys_of_an_earlier_version_stay_and_a_way_back_is_kept() {
     let dir = tempfile::tempdir().unwrap();
+    let dir = &crate::local::prepare_home(&dir.path().join("space")).unwrap();
     let signer = Signer::generate().unwrap();
     let old = serde_json::json!({
         "noise_x25519": BASE64.encode(&[7; 32]),
         "signing_ed25519": BASE64.encode(&*signer.private()),
     });
-    write_private(&dir.path().join(FILE), &old, false).unwrap();
+    write_private(&dir.join(FILE), &old, false).unwrap();
     // To look at it changes nothing.
-    assert_eq!(
-        signing(dir.path()).unwrap(),
-        BASE64.encode(&signer.public())
-    );
-    assert!(!dir.path().join(BEFORE).exists());
-    let keys = Host::open(dir.path()).unwrap().keys();
+    assert_eq!(signing(dir).unwrap(), BASE64.encode(&signer.public()));
+    assert!(!dir.join(BEFORE).exists());
+    let keys = Host::open(dir).unwrap().keys();
     assert_eq!(keys.signing, BASE64.encode(&signer.public()));
-    assert_eq!(Host::open(dir.path()).unwrap().keys(), keys);
-    let kept: serde_json::Value = read_private(&dir.path().join(BEFORE)).unwrap();
+    assert_eq!(Host::open(dir).unwrap().keys(), keys);
+    let kept: serde_json::Value = read_private(&dir.join(BEFORE)).unwrap();
     assert_eq!(kept, old);
 }

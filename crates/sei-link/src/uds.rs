@@ -2,12 +2,15 @@
 //!
 //! Only a publisher changes the public name, by one `link` or one `rename`. An exiting daemon
 //! never removes it, so it cannot delete a successor's live socket.
+use sei_os::{
+    fs::id,
+    net::{
+        self,
+        blocking::{UnixListener, UnixStream},
+    },
+};
 use std::{
     fs, io,
-    os::unix::{
-        fs::{MetadataExt, PermissionsExt},
-        net::{UnixListener, UnixStream},
-    },
     path::{Path, PathBuf},
 };
 
@@ -51,16 +54,15 @@ pub fn publish(home: &Path) -> Result<UnixListener, PublishError> {
     let public = home.join(SOCKET);
     let (listener, cleanup) = bind(home)?;
     let private = &cleanup.0;
-    let ours = fs::symlink_metadata(private)?;
+    let ours = id(private)?;
     match fs::hard_link(private, &public) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let before = fs::symlink_metadata(&public)?;
+            let before = id(&public)?;
             if !is_dead(&public)? {
                 return Err(PublishError::Incumbent);
             }
-            let after = fs::symlink_metadata(&public)?;
-            if (after.dev(), after.ino()) != (before.dev(), before.ino()) || !is_dead(&public)? {
+            if id(&public)? != before || !is_dead(&public)? {
                 // Someone else replaced it in between. Their endpoint wins.
                 return Err(PublishError::Incumbent);
             }
@@ -68,8 +70,7 @@ pub fn publish(home: &Path) -> Result<UnixListener, PublishError> {
         }
         Err(e) => return Err(e.into()),
     }
-    let published = fs::symlink_metadata(&public)?;
-    if (published.dev(), published.ino()) != (ours.dev(), ours.ino()) {
+    if id(&public)? != ours {
         return Err(PublishError::Incumbent);
     }
     drop(cleanup);
@@ -87,8 +88,7 @@ pub fn take_over(home: &Path) -> io::Result<UnixListener> {
 
 /// Which file the public name is now.
 pub fn endpoint(home: &Path) -> io::Result<(u64, u64)> {
-    let file = fs::symlink_metadata(home.join(SOCKET))?;
-    Ok((file.dev(), file.ino()))
+    id(&home.join(SOCKET))
 }
 
 fn bind(home: &Path) -> io::Result<(UnixListener, Private)> {
@@ -98,7 +98,12 @@ fn bind(home: &Path) -> io::Result<(UnixListener, Private)> {
     ));
     let listener = UnixListener::bind(&private)?;
     let private = Private(private);
-    fs::set_permissions(&private.0, fs::Permissions::from_mode(0o600))?;
+    // On Windows it is as private as the Space's folder.
+    #[cfg(unix)]
+    fs::set_permissions(
+        &private.0,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )?;
     Ok((listener, private))
 }
 
@@ -112,10 +117,7 @@ impl Drop for Private {
 }
 
 /// Accept only peers running as this user.
-pub async fn accept(
-    listener: &tokio::net::UnixListener,
-) -> io::Result<Option<tokio::net::UnixStream>> {
+pub async fn accept(listener: &net::UnixListener) -> io::Result<Option<net::UnixStream>> {
     let (stream, _) = listener.accept().await?;
-    let same_user = stream.peer_cred()?.uid() == nix::unistd::geteuid().as_raw();
-    Ok(same_user.then_some(stream))
+    Ok((!net::is_of_another_user(&stream)).then_some(stream))
 }

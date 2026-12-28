@@ -71,12 +71,9 @@ pub(crate) fn command(
     values: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     window: Duration,
 ) -> io::Result<tokio::process::Command> {
+    sei_worker::process::runs_here()?;
     for dir in [Some(tmp), post.0.parent()].into_iter().flatten() {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+        sei_os::fs::home(dir)?;
     }
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     command.arg("work");
@@ -92,8 +89,9 @@ pub(crate) fn command(
         .env("TMPDIR", tmp)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    command.process_group(0);
     Ok(command)
 }
 
@@ -454,6 +452,10 @@ pub(crate) struct Runtime {
 }
 
 /// The Worker's process, and how to reach it.
+#[cfg_attr(
+    windows,
+    expect(clippy::large_enum_variant, reason = "no Worker is here yet")
+)]
 enum Process {
     Here {
         /// Its own for as long as the link is open.
@@ -600,7 +602,12 @@ impl Running {
 }
 
 /// Only for a Worker whose link is still open, which proves that the PID is its own.
+#[cfg_attr(
+    windows,
+    expect(unused_variables, reason = "there is no such Worker yet")
+)]
 pub(crate) fn kill(pid: u32) {
+    #[cfg(unix)]
     let _ = nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(pid as i32),
         nix::sys::signal::Signal::SIGKILL,
@@ -688,7 +695,7 @@ pub(crate) async fn rejoin(home: &Path, hosts: &Arc<Hosts>, window: Duration) ->
             Some("sock") if path.with_extension("json").exists() => {}
             Some("sock") => {
                 // Nothing is known of its turn, which is settled as lost: it must not go on.
-                if let Ok(mut stream) = tokio::net::UnixStream::connect(&path).await {
+                if let Ok(mut stream) = sei_os::net::UnixStream::connect(&path).await {
                     let _ = tell(&mut stream, LEAVE).await;
                 }
                 let _ = std::fs::remove_file(path);
@@ -853,10 +860,9 @@ impl Runtime {
                 (Process::There { remote, id, window }, greeted)
             }
             None => {
-                let stream = tokio::net::UnixStream::connect(post.socket()).await?;
-                let peer = stream.peer_cred()?;
-                if peer.uid() != nix::unistd::geteuid().as_raw()
-                    || peer.pid() != Some(record.pid as i32)
+                let stream = sei_os::net::UnixStream::connect(post.socket()).await?;
+                if sei_os::net::is_of_another_user(&stream)
+                    || sei_os::net::process_of(&stream)? != Some(record.pid)
                 {
                     return Err(io::Error::other("another process answers in its place"));
                 }
@@ -914,13 +920,12 @@ impl Runtime {
             leases: self.leases.hashes.clone(),
         };
         let write = || {
-            use std::os::unix::fs::OpenOptionsExt;
             if host.is_none() && running.post.socket().as_os_str().len() > MAX_SOCKET_PATH {
                 return Err(io::Error::other("this Space's path is too long"));
             }
             let staged = running.post.0.with_extension("new");
             let mut file = std::fs::OpenOptions::new();
-            let file = file.write(true).create(true).truncate(true).mode(0o600);
+            let file = sei_os::fs::private(file.write(true).create(true).truncate(true));
             io::Write::write_all(&mut file.open(&staged)?, &serde_json::to_vec(&record)?)?;
             std::fs::rename(staged, running.post.0.with_extension("json"))
         };
@@ -1650,6 +1655,7 @@ pub(crate) fn settlement(report: Option<&Value>, session: &DelegatedSession) -> 
 mod tests {
     use super::*;
     use sei_types::envelope::Envelope;
+    #[cfg(unix)]
     use std::str::FromStr;
 
     #[tokio::test]
@@ -1765,12 +1771,14 @@ mod tests {
         };
         let pool = StorePool::open(space).unwrap();
         pool.init_space().await.unwrap();
+        let root = std::path::absolute("/work/demo").unwrap();
+        let root = root.to_str().unwrap().to_owned();
         let registration = ProjectRegistration {
             idempotency_key: "p".into(),
             canonical_key: "git:h/a/demo".into(),
             kind: ProjectKind::Git,
             title: "Demo".into(),
-            root_path: "/work/demo".into(),
+            root_path: root.clone(),
         };
         let project = pool
             .register_project(&StoreCaller::Host, &registration)
@@ -1781,7 +1789,7 @@ mod tests {
             project_id: project.project_id,
             title: "w".into(),
             kind: CheckoutKind::LocalCheckout,
-            root_path: "/work/demo".into(),
+            root_path: root.clone(),
             branch: None,
             base_ref: None,
             managed: false,
@@ -1916,12 +1924,14 @@ mod tests {
         assert!(host.handle("worker.diary", read).await.is_err());
     }
 
+    // Windows does not say which process answers, so nobody is joined there.
+    #[cfg(unix)]
     #[tokio::test]
     async fn only_the_worker_on_record_with_its_turn_is_joined() {
         let dir = tempfile::tempdir().unwrap();
         let (_pool, session) = delegated(&dir.path().join("space")).await;
         let post = Post(dir.path().join("w"));
-        let listener = tokio::net::UnixListener::bind(post.socket()).unwrap();
+        let listener = sei_os::net::UnixListener::bind(post.socket()).unwrap();
         let turn = session.physical_session_id.to_string();
         // Who answers says it has `says`. Returns what it was told, if anything.
         let join = async |pid: u32, says: &str| {

@@ -398,9 +398,7 @@ pub(super) fn input_origin(
     origin: InputOrigin,
 ) -> Result<Option<String>> {
     match origin {
-        // The socket's peer check proved this UID. A copied Space may hold another user's.
-        #[cfg(unix)]
-        InputOrigin::LocalUser(uid) if uid == nix::unistd::geteuid().as_raw() => Ok(None),
+        InputOrigin::LocalUser(uid) if super::owner::is_here(tx, uid)? => Ok(None),
         InputOrigin::LocalUser(_) => Err(StoreError::Forbidden),
         InputOrigin::Host {} => tx
             .prepare_cached("SELECT 1 FROM agents WHERE id=? AND kind='bot'")?

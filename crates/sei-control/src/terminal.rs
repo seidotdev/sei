@@ -5,6 +5,7 @@ use sei_link::{
     frame,
     terminal::{MARK, Said},
 };
+use sei_os::net::UnixStream;
 use sei_store::{WorkspaceStore, sqlite::StorePool};
 use sei_types::{
     error::{ErrorCode, SeiError},
@@ -18,13 +19,11 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     fs, io,
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
-    net::UnixStream,
     sync::{mpsc, watch},
     task::AbortHandle,
 };
@@ -112,11 +111,7 @@ impl Terminals {
                 "the workspace's directory is gone",
             ));
         }
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(self.home.join("run/pty"))
-            .map_err(internal)?;
+        sei_os::fs::home(&self.home.join("run/pty")).map_err(internal)?;
         let mut surface = WorkspaceSurface {
             id,
             workspace_id: workspace.workspace_id,

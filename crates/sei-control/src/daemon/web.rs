@@ -22,6 +22,7 @@ use iroh_relay::{
     },
 };
 use sei_link::peer::RelayState;
+use sei_os::net::UnixStream;
 use sei_relay_grant::{Error, PROVISIONAL_SECONDS, Verified, verify};
 use sei_types::envelope::{Flag, Position};
 use std::{convert::Infallible, net::Ipv4Addr, path::Component, sync::OnceLock};
@@ -234,8 +235,8 @@ pub(super) async fn open(
 /// Returns without an error once nobody is there any more who asked for it. Before that, they are
 /// told where the page is, with a link for a browser that is not paired yet.
 async fn serve(
-    read: &tokio::net::unix::ReadHalf<'_>,
-    write: &mut tokio::net::unix::WriteHalf<'_>,
+    read: &sei_os::net::ReadHalf<'_>,
+    write: &mut sei_os::net::WriteHalf<'_>,
     shared: &View,
     id: &str,
     params: &Value,

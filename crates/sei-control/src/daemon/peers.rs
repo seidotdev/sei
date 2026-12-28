@@ -11,6 +11,7 @@ use sei_link::{
     peer::{Class, Connection, Peer, Protocol, Relay, RelayState, Stream, private},
     streams::Opener,
 };
+use sei_os::net::UnixStream;
 use sei_relay_grant::SigningKey;
 use sei_store::DeviceStore;
 use sei_types::{
@@ -102,12 +103,19 @@ fn sockets(listen: Option<SocketAddr>, offline: bool) -> Vec<SocketAddr> {
 
 /// This machine's addresses on its local networks and Tailscale.
 pub(super) fn own_addresses() -> impl Iterator<Item = IpAddr> {
+    #[cfg(unix)]
     let found = nix::ifaddrs::getifaddrs().into_iter().flatten();
+    #[cfg(unix)]
     let found = found.filter_map(|found| {
         let address = found.address?;
         let v4 = address.as_sockaddr_in().map(|a| IpAddr::from(a.ip()));
         v4.or_else(|| address.as_sockaddr_in6().map(|a| a.ip().into()))
     });
+    #[cfg(windows)]
+    let found = ipconfig::get_adapters().into_iter().flatten();
+    #[cfg(windows)]
+    let found = (found.filter(|of| of.oper_status() == ipconfig::OperStatus::IfOperStatusUp))
+        .flat_map(|of| of.ip_addresses().to_vec());
     // Without its zone, a link-local address leads nowhere.
     found.filter(|ip| {
         private(*ip)

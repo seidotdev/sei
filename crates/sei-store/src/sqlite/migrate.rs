@@ -80,7 +80,34 @@ fn layout(db: &Connection) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+/// Whether the database keeps its log beside it. SQLite makes the two files for that by itself, and
+/// of what an elevated process makes, Windows calls the administrators the owner. So they are there
+/// before SQLite looks.
+#[cfg(windows)]
+fn make_sidecars(path: &Path) -> Result<bool> {
+    use std::io::{ErrorKind, Read};
+    let mut header = [0; 20];
+    match fs::File::open(path).and_then(|mut file| file.read_exact(&mut header)) {
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::UnexpectedEof) => {
+            return Ok(false);
+        }
+        read => read?,
+    }
+    if header[18..] != [2, 2] {
+        return Ok(false);
+    }
+    for ext in ["db-wal", "db-shm"] {
+        match sei_os::fs::create(&path.with_extension(ext)) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn read_only(path: &Path) -> Result<Connection> {
+    #[cfg(windows)]
+    make_sidecars(path)?;
     Ok(Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -116,7 +143,7 @@ pub(super) fn wal(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const REMOTE: &str = "network filesystem";
 
 /// Why no database can be kept on this kind of filesystem. Windows does not see the locks that
@@ -154,6 +181,17 @@ pub(super) fn local(home: &Path) -> Result<()> {
         );
         if let Some(why) = unfit {
             return Err(StoreError::UnsupportedDirectory(why.into()));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let real = home.canonicalize()?;
+        // Also where a drive letter or a link leads to another computer, or into Linux.
+        let is_here = matches!(real.components().next(), Some(Component::Prefix(first))
+            if matches!(first.kind(), Prefix::VerbatimDisk(_) | Prefix::Disk(_)));
+        if !is_here {
+            return Err(StoreError::UnsupportedDirectory(REMOTE.into()));
         }
     }
     Ok(())
@@ -229,6 +267,9 @@ pub(super) fn inspect(path: &Path) -> Result<i64> {
     {
         return Err(StoreError::Reconcile);
     }
+    if version > 0 {
+        super::owner::check(&reader, version)?;
+    }
     Ok(version)
 }
 
@@ -239,7 +280,7 @@ pub(super) fn rehearse(path: &Path, scratch: &Path) -> Result<()> {
     if version == 0 || version == DATABASE_VERSION {
         return Ok(());
     }
-    let copy = tempfile::NamedTempFile::new_in(scratch)?;
+    let copy = super::pool::temporary(scratch)?;
     let space = super::maintenance::Maintenance::new(path.to_owned(), RESERVE);
     super::pool::copy(&read_only(path)?, copy.path(), || space.check_space())?;
     let mut db = Connection::open(copy.path())?;
@@ -252,14 +293,35 @@ pub(super) fn kept_copy(path: &Path) -> PathBuf {
     path.with_extension("db.before-upgrade")
 }
 
+/// Open a database to write to it, after `first`, and have it keep its log beside it.
+pub(super) fn with_log(
+    path: &Path,
+    first: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<Connection> {
+    let connect = || Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE);
+    #[cfg(windows)]
+    let had_log = make_sidecars(path)?;
+    let db = connect()?;
+    first(&db)?;
+    wal(&db)?;
+    #[cfg(windows)]
+    if !had_log {
+        drop(db);
+        make_sidecars(path)?;
+        return Ok(connect()?);
+    }
+    Ok(db)
+}
+
 pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
     let version = inspect(path)?;
     super::pool::private_file(path)?;
-    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    if version == 0 {
-        db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA application_id=0x53454931;")?;
-    }
-    wal(&db)?;
+    let mut db = with_log(path, |db| {
+        if version == 0 {
+            db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA application_id=0x53454931;")?;
+        }
+        Ok(())
+    })?;
     configure(&db, true)?;
     if version < DATABASE_VERSION {
         if version > 0 {
@@ -282,7 +344,7 @@ pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
 }
 
 /// Each leads from one version to the next. One that was published is never changed.
-const LATER: [&str; 34] = [
+const LATER: [&str; 35] = [
     RUN_ENGINE,
     include_str!("../../migrations/0003_session_seals.sql"),
     include_str!("../../migrations/0004_governance_ledgers.sql"),
@@ -317,6 +379,7 @@ const LATER: [&str; 34] = [
     include_str!("../../migrations/0033_plugin_retries.sql"),
     include_str!("../../migrations/0034_request_devices.sql"),
     include_str!("../../migrations/0035_endpoint_id.sql"),
+    include_str!("../../migrations/0036_local_owner.sql"),
 ];
 
 /// How many of [`LATER`] a database of this version has behind it. The first leads to version 3.
@@ -342,8 +405,26 @@ fn install_schema(db: &mut Connection, version: i64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(super) fn check_sidecars(path: &Path) -> Result<()> {
+    for ext in ["db-wal", "db-shm"] {
+        let mut options = fs::OpenOptions::new();
+        match sei_os::fs::private(options.read(true)).open(path.with_extension(ext)) {
+            Ok(file) if sei_os::fs::is_private_file(&file)? => {}
+            Ok(_) => {
+                return Err(StoreError::UnsupportedDirectory(
+                    "others on this computer get at what belongs to the database".into(),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 pub(super) fn check_sidecars(_path: &Path) -> Result<()> {
-    #[cfg(unix)]
     for ext in ["db-wal", "db-shm"] {
         use std::os::unix::fs::PermissionsExt;
         match fs::symlink_metadata(_path.with_extension(ext)) {
@@ -647,6 +728,7 @@ mod tests {
         all
     }
 
+    #[cfg_attr(windows, ignore = "an older Space is nobody's there")]
     #[test]
     fn what_a_device_set_up_outlives_the_upgrade_and_goes_on_under_its_new_key() {
         use futures_lite::future::block_on;
@@ -764,6 +846,7 @@ mod tests {
         assert!(copies.len() == 1 && copies[0].needed && copies[0].sessions.len() == 1);
     }
 
+    #[cfg_attr(windows, ignore = "an older Space is nobody's there")]
     #[test]
     fn a_device_that_was_revoked_does_not_come_back_by_replacing_it() {
         use futures_lite::future::block_on;

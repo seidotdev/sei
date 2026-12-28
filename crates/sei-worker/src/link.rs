@@ -12,6 +12,7 @@ use crate::{
     verify::{Status, Verification},
 };
 use sei_link::frame;
+use sei_os::net::{UnixListener, UnixStream};
 use sei_types::{
     envelope::{Envelope, Reply},
     error::{ErrorCode, SeiError},
@@ -28,7 +29,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::UnixListener,
     sync::{Notify, mpsc, watch},
 };
 
@@ -124,7 +124,7 @@ impl Rejoin {
         })
     }
 
-    async fn next(&self) -> Option<tokio::net::UnixStream> {
+    async fn next(&self) -> Option<UnixStream> {
         tokio::time::timeout(self.window, async {
             loop {
                 match sei_link::uds::accept(&self.listener).await {

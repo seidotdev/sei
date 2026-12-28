@@ -11,9 +11,8 @@ use sei_types::{
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -215,11 +214,10 @@ struct Reading<'a> {
 /// file is refused as a whole. Only a last line that was never finished is left out.
 pub fn read(format: Format, path: &Path, redactor: &Arc<Redactor>) -> Result<Native, String> {
     // Without this, opening a pipe would wait for its other end.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| e.to_string())?;
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, nix::libc::O_NONBLOCK);
+    let file = (options.read(true).open(path)).map_err(|e| e.to_string())?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("not a regular file".into());
     }
@@ -1274,17 +1272,12 @@ pub fn install(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let staged = dir.join(format!(".sei-{}", ulid::Ulid::generate()));
     let written = (|| {
-        let mut file = File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&staged)?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        let mut file = sei_os::fs::create(&staged)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::hard_link(&staged, path)
     })();
     let _ = fs::remove_file(&staged);
     written?;
-    File::open(dir)?.sync_all()
+    sei_os::fs::sync_folder(dir)
 }

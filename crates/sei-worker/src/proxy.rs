@@ -1,6 +1,7 @@
 //! This Worker's way to the credentials the daemon keeps. Its harness talks to an address on
 //! this machine, and everything said there is passed on to the daemon as it is. Neither this
 //! process nor anything it starts ever has a credential, only permissions that Sei made up.
+use sei_os::net::UnixStream;
 use sei_types::policy::ModelApi;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -15,7 +16,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, UnixStream},
+    net::TcpListener,
 };
 
 /// The variable that carries [`Given`]. A harness never sees it.
@@ -102,7 +103,7 @@ impl Local {
         // The way out of a sandbox that has no network at all.
         #[cfg(target_os = "linux")]
         {
-            let inside = tokio::net::UnixListener::bind(beside(&std::env::temp_dir()))?;
+            let inside = sei_os::net::UnixListener::bind(beside(&std::env::temp_dir()))?;
             let socket = Arc::new(given.socket.clone());
             tokio::spawn(async move {
                 loop {

@@ -1,0 +1,32 @@
+[package]
+name = "sei-os"
+version = "0.2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "What Sei needs of an operating system, where each has its own way"
+
+[lints]
+workspace = true
+
+[features]
+net = ["dep:socket2", "dep:tokio", "tokio/net"]
+signal = ["dep:tokio", "tokio/signal"]
+
+[dependencies]
+tokio = { version = "1", features = ["macros"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", features = ["feature", "fs", "hostname", "user"] }
+
+[target.'cfg(windows)'.dependencies]
+dunce = "1"
+getrandom = "0.4"
+socket2 = { version = "0.6", optional = true }
+winapi-util = "0.1"
+windows-permissions = "0.2.4"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }

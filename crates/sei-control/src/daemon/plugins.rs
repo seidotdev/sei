@@ -1104,7 +1104,7 @@ pub(super) async fn told(
 
 /// The user asks a plugin for something.
 pub(super) async fn call(
-    stream: &mut tokio::net::UnixStream,
+    stream: &mut sei_os::net::UnixStream,
     shared: &Arc<Shared>,
     id: String,
     params: &Value,

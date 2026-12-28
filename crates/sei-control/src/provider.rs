@@ -13,7 +13,6 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
     fs, io,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -275,6 +274,19 @@ impl Config {
 /// A file's identity: a changed CLI is asked for its version again.
 type Stamp = (u64, u64, i64, i64);
 
+#[cfg(unix)]
+fn stamp(m: &fs::Metadata) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    (m.ino(), m.size(), m.mtime(), m.mtime_nsec())
+}
+
+#[cfg(windows)]
+fn stamp(m: &fs::Metadata) -> Stamp {
+    use std::os::windows::fs::MetadataExt;
+    let changed = m.last_write_time() as i64;
+    (m.creation_time(), m.file_size(), changed, 0)
+}
+
 pub struct Providers {
     home: PathBuf,
     offline: Arc<AtomicBool>,
@@ -496,7 +508,7 @@ impl Providers {
             })?,
         };
         let stamp = fs::metadata(&path)
-            .map(|m| (m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
+            .map(|m| stamp(&m))
             .map_err(|e| unready(format!("{}: {e}", path.display())))?;
         let known = self.versions.lock().unwrap().get(&path).cloned();
         let version = match known {

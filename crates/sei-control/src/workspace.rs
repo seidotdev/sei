@@ -19,7 +19,6 @@ use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -670,15 +669,8 @@ impl Workspaces {
         let dir = self.home.join("audit");
         let path = dir.join(file);
         blocking(move || {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&dir)?;
-            let mut f = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(path)?;
+            sei_os::fs::home(&dir)?;
+            let mut f = sei_os::fs::append(&path)?;
             let mut line = serde_json::to_vec(&entry).map_err(io::Error::other)?;
             line.push(b'\n');
             f.write_all(&line)?;

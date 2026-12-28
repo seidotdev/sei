@@ -261,12 +261,7 @@ pub(super) async fn ready(
         .path
         .join("bots")
         .join(summary.session_id.to_string());
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&cwd)
-        .map_err(internal)?;
+    sei_os::fs::home(&cwd).map_err(internal)?;
     Ok(Ready {
         place: Place {
             project: None,

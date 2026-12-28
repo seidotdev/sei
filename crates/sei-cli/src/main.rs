@@ -29,7 +29,6 @@ use sei_link::local::{self, Connection, LinkError};
 use sei_types::error::{ErrorCode, SeiError};
 use serde_json::{Value, json};
 use std::{
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Stdio},
 };
@@ -1222,8 +1221,7 @@ fn main() -> ExitCode {
             }
             Command_::Work { rejoin, window } => {
                 let mut terminate =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .map_err(|e| (1, e.to_string()))?;
+                    sei_os::signal::Terminate::new().map_err(|e| (1, e.to_string()))?;
                 let stop = async move {
                     terminate.recv().await;
                 };
@@ -1244,7 +1242,8 @@ fn main() -> ExitCode {
                 env_stdin,
                 replaces,
             } => {
-                // Detach from the launching terminal's session.
+                // Detach from the launching terminal's session. On Windows it was started without.
+                #[cfg(unix)]
                 let _ = nix::unistd::setsid();
                 let ambient = launch_env(env_stdin).map_err(|e| (1, e.to_string()))?;
                 sei_control::daemon::run(&home, explicit, offline, replaces, ambient)
@@ -1553,7 +1552,7 @@ async fn diary(home: &Path, action: Diary) -> Result<(), (u8, String)> {
 }
 
 fn here() -> std::io::Result<String> {
-    let cwd = std::env::current_dir()?.canonicalize()?;
+    let cwd = sei_os::fs::full(&std::env::current_dir()?)?;
     Ok(cwd.to_string_lossy().into_owned())
 }
 
@@ -2257,14 +2256,10 @@ async fn foreground(
         }
     }
     let interrupted = async {
-        use tokio::signal::unix::{SignalKind, signal};
-        let (Ok(mut int), Ok(mut term)) = (
-            signal(SignalKind::interrupt()),
-            signal(SignalKind::terminate()),
-        ) else {
+        let Ok(mut term) = sei_os::signal::Terminate::new() else {
             return std::future::pending().await;
         };
-        tokio::select! { _ = int.recv() => {}, _ = term.recv() => {} }
+        tokio::select! { Ok(()) = tokio::signal::ctrl_c() => {}, () = term.recv() => {} }
     };
     let mut result = tokio::select! {
         result = call(&mut connection) => result.map_err(fail),
@@ -2347,7 +2342,7 @@ fn launch_env(from_stdin: bool) -> std::io::Result<std::collections::HashMap<Str
     use std::io::Read;
     if !from_stdin {
         return Ok(std::env::vars()
-            .filter(|(k, _)| !sei_worker::process::BASE_ENV.contains(&k.as_str()))
+            .filter(|(k, _)| !sei_worker::process::is_base(k))
             .collect());
     }
     let mut text = String::new();
@@ -2385,7 +2380,7 @@ fn launch_with(home: &Path, args: &[&str]) -> Result<Child, LinkError> {
     sei_control::Config::read(home)?;
     sei_control::daemon::check_database(home).map_err(LinkError::Refused)?;
     let ambient: std::collections::BTreeMap<String, String> = std::env::vars()
-        .filter(|(k, _)| !sei_worker::process::BASE_ENV.contains(&k.as_str()))
+        .filter(|(k, _)| !sei_worker::process::is_base(k))
         .collect();
     let mut command = Command::new(std::env::current_exe()?);
     command
@@ -2398,16 +2393,58 @@ fn launch_with(home: &Path, args: &[&str]) -> Result<Child, LinkError> {
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     // A run's temporary directory goes with the run, and so does what uses it.
     if std::env::var_os("SEI_CLI_RUN").is_some() {
         command.env_remove("TMPDIR");
     }
-    let mut child = command.spawn()?;
+    let mut child = spawn_apart(&mut command)?;
     let mut stdin = child.stdin.take().expect("piped");
     stdin.write_all(&serde_json::to_vec(&ambient).map_err(std::io::Error::from)?)?;
     Ok(child)
+}
+
+#[cfg(unix)]
+fn spawn_apart(command: &mut Command) -> std::io::Result<Child> {
+    command.spawn()
+}
+
+/// Without a console, whose window could be closed, and outside of what may end with whoever
+/// started this command, such as an SSH session. Where the last is not allowed, it ends with that.
+#[cfg(windows)]
+fn spawn_apart(command: &mut Command) -> std::io::Result<Child> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED: u32 = 0x0000_0008;
+    const NEW_GROUP: u32 = 0x0000_0200;
+    const OUT_OF_THE_JOB: u32 = 0x0100_0000;
+    keep_streams_from_children();
+    match command
+        .creation_flags(DETACHED | NEW_GROUP | OUT_OF_THE_JOB)
+        .spawn()
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            command.creation_flags(DETACHED | NEW_GROUP).spawn()
+        }
+        started => started,
+    }
+}
+
+/// A program started here gets every handle that may be inherited. If that were the pipe this
+/// command writes to, whoever reads it would wait until the daemon ends.
+#[cfg(windows)]
+fn keep_streams_from_children() {
+    use filedescriptor::{FileDescriptor, StdioDescriptor};
+    use std::{io, os::windows::io::AsRawHandle};
+    // Both may be one handle, which is closed once.
+    let one = io::stdout().as_raw_handle() == io::stderr().as_raw_handle();
+    let out = FileDescriptor::redirect_stdio(&io::stdout(), StdioDescriptor::Stdout);
+    let err = FileDescriptor::redirect_stdio(&io::stderr(), StdioDescriptor::Stderr);
+    if one {
+        std::mem::forget(err);
+    }
+    drop(out);
 }
 
 async fn start(home: &Path, offline: bool) -> Result<(), LinkError> {

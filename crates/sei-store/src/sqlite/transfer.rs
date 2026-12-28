@@ -97,8 +97,8 @@ pub(super) fn recover(pool: &StorePool) -> Result<()> {
                 fs::remove_file(path)?;
                 continue;
             }
-            let record: Revocation =
-                serde_json::from_slice(&fs::read(&path)?).map_err(|_| StoreError::Reconcile)?;
+            let record: Revocation = serde_json::from_slice(&super::blob_fs::read_record(&path)?)
+                .map_err(|_| StoreError::Reconcile)?;
             if record.version != 1 || path.file_stem() != Some(record.device_id.as_ref()) {
                 return Err(StoreError::Reconcile);
             }

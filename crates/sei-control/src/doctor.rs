@@ -25,9 +25,9 @@ pub async fn check(home: &Path, version: &str, service: Option<&Value>) -> Check
     let mut findings = Vec::new();
     let mut say = |finding, text: String| findings.push((finding, text));
 
-    let system = nix::sys::utsname::uname().ok();
-    let system = |part: fn(&nix::sys::utsname::UtsName) -> &std::ffi::OsStr| {
-        system.as_ref().and_then(|name| plain(part(name).to_str()?))
+    let system = sei_os::kind().ok();
+    let system = |part: fn(&sei_os::Kind) -> Option<&String>| {
+        system.as_ref().and_then(|kind| plain(part(kind)?))
     };
     let config = Config::read(home);
     let settings = match &config {
@@ -143,8 +143,8 @@ pub async fn check(home: &Path, version: &str, service: Option<&Value>) -> Check
 
     let report = json!({
         "report": 1, "sei": version,
-        "system": { "name": system(|n| n.sysname()), "release": system(|n| n.release()),
-            "machine": system(|n| n.machine()) },
+        "system": { "name": system(|k| Some(&k.system)), "release": system(|k| k.release.as_ref()),
+            "machine": system(|k| Some(&k.machine)) },
         "settings": settings, "service": running, "database": database, "harnesses": harnesses,
     });
     Checked { findings, report }

@@ -4,10 +4,11 @@
 use crate::process::{Guard, base_env, command};
 use sei_types::error::{ErrorCode, SeiError};
 use serde::Serialize;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     ffi::OsStr,
     fs, io,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -118,9 +119,12 @@ fn locate(program: &str) -> Option<(PathBuf, bool)> {
         .map(|dir| dir.join(program))
         .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir()))
         .collect();
-    let runs = |p: &PathBuf| {
-        fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
+    #[cfg(unix)]
+    let can = |m: &fs::Metadata| m.permissions().mode() & 0o111 != 0;
+    // Windows goes by the name, which was given.
+    #[cfg(windows)]
+    let can = |_: &fs::Metadata| true;
+    let runs = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.is_file() && can(&m));
     match there.iter().find(|p| runs(p)) {
         Some(p) => Some((p.clone(), true)),
         None => there.into_iter().next().map(|p| (p, false)),

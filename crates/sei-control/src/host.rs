@@ -13,6 +13,7 @@ use sei_link::{
     spaces::{self, Known},
     streams::{self, Opener, Stream},
 };
+use sei_os::net::{UnixListener, UnixStream};
 use sei_types::{error::ErrorCode, store::HostFacts};
 use sei_worker::{
     carry::{self, State},
@@ -24,7 +25,6 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io::{self, SeekFrom},
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -34,7 +34,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncSeekExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
     process::Child,
     sync::watch,
 };
@@ -134,10 +133,7 @@ fn no(why: impl Into<String>) -> io::Error {
 }
 
 fn private(dir: &Path) -> io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
+    sei_os::fs::home(dir)
 }
 
 /// Serve the Space that this machine is paired with, for as long as `stop` does not resolve.
@@ -147,6 +143,7 @@ pub async fn run(
     share: Share,
     stop: impl Future<Output = ()>,
 ) -> io::Result<()> {
+    sei_worker::process::runs_here()?;
     private(state)?;
     let state = state.canonicalize()?;
     let lock = File::create(state.join("lock"))?;
@@ -466,9 +463,10 @@ impl Machine {
     }
 
     fn free(&self) -> io::Result<u64> {
-        let space = nix::sys::statvfs::statvfs(&self.state)?;
-        #[allow(clippy::unnecessary_cast)] // it is narrower on macOS
-        Ok(space.blocks_available() as u64 * space.fragment_size() as u64)
+        #[cfg(unix)]
+        return sei_os::fs::free(&self.state);
+        #[cfg(windows)]
+        return Err(io::ErrorKind::Unsupported.into());
     }
 
     async fn look(&self) -> io::Result<HostFacts> {
@@ -724,8 +722,7 @@ impl Machine {
         let near = UnixStream::connect(post.socket())
             .await
             .map_err(|_| no("that Worker is gone"))?;
-        let pid = (near.peer_cred()?.pid())
-            .and_then(|pid| u32::try_from(pid).ok())
+        let pid = (sei_os::net::process_of(&near)?)
             .ok_or_else(|| no("nobody knows which process that is"))?;
         // One that was suspended says nothing.
         sei_worker::process::suspend(pid, false).await?;

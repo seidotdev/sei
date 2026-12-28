@@ -1,4 +1,6 @@
 //! Workspace checkouts against real git repositories in disposable directories.
+// There is no project on Windows itself yet.
+#![cfg(unix)]
 use sei_control::workspace::{Disk, HookState, Workspaces};
 use sei_store::{ProjectStore, sqlite::StorePool};
 use sei_types::{

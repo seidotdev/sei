@@ -16,7 +16,7 @@ use sei_types::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
+    fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
@@ -358,7 +358,7 @@ fn present_readers(tx: &Transaction<'_>, scope: &PurgeScope) -> Result<Vec<Agent
 fn authorize(tx: &Transaction<'_>, caller: &StoreCaller, readers: &[AgentId]) -> Result<()> {
     match caller {
         StoreCaller::Host => Err(StoreError::Forbidden),
-        StoreCaller::Local { uid } if *uid == nix::unistd::geteuid().as_raw() => Ok(()),
+        StoreCaller::Local { uid } if super::owner::is_here(tx, *uid)? => Ok(()),
         StoreCaller::Local { .. } => Err(StoreError::Forbidden),
         StoreCaller::Device { id, member_id } => {
             let auth = authorization::device_authority(tx, *id, member_id)?;
@@ -439,6 +439,9 @@ fn take_grant(
     let StoreCaller::Local { uid } = caller else {
         return Ok(());
     };
+    if !super::owner::is_here(tx, *uid)? {
+        return Err(StoreError::PurgeNotAllowed);
+    }
     let grant = req.grant.as_deref().ok_or(StoreError::PurgeNotAllowed)?;
     let taken = tx.execute(
         "UPDATE purge_grants SET used_by_key=?1 WHERE id=?2 AND space_id=?3 AND local_uid=?4 AND scope_sha256=?5 AND vendor_copies=?7
@@ -858,20 +861,12 @@ const PURGE: &str = "purge";
 pub(super) fn record_dir(home: &Path, name: &str, create: bool) -> Result<Option<PathBuf>> {
     let dir = home.join(name);
     if create {
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&dir) {
-            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
-            _ => File::open(dir.parent().unwrap_or(home))?.sync_all()?,
-        }
+        sei_os::fs::folder(&dir)?;
+        sei_os::fs::sync_folder(dir.parent().unwrap_or(home))?;
     }
-    match fs::symlink_metadata(&dir) {
-        Ok(m) if m.is_dir() => Ok(Some(dir)),
-        Ok(_) => Err(StoreError::Reconcile),
+    match super::blob_fs::is_fit(&dir) {
+        Ok(true) => Ok(Some(dir)),
+        Ok(false) => Err(StoreError::Reconcile),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -903,14 +898,7 @@ pub(super) fn publish_record(dir: &Path, name: &str, bytes: &[u8]) -> Published 
     let tmp = target.with_extension("tmp");
     let staged = (|| -> Result<()> {
         let _ = fs::remove_file(&tmp);
-        let mut options = File::options();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = options.open(&tmp)?;
+        let mut file = sei_os::fs::create(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
@@ -930,7 +918,7 @@ pub(super) fn publish_record(dir: &Path, name: &str, bytes: &[u8]) -> Published 
         Err(_) if fs::read(&target).is_ok_and(|there| there == bytes) => {}
         Err(_) => return Published::Unknown,
     }
-    match File::open(dir).and_then(|d| d.sync_all()) {
+    match sei_os::fs::sync_folder(dir) {
         Ok(()) => Published::Yes,
         Err(_) => Published::Unknown,
     }
@@ -984,6 +972,9 @@ impl PurgeStore for StorePool {
                 return Err(StoreError::Forbidden);
             };
             pool.read(|db| {
+                if !super::owner::is_here(db, uid)? {
+                    return Err(StoreError::PurgeNotAllowed);
+                }
                 db.query_row(
                     "SELECT scope_sha256,vendor_copies,expires_at,used_by_key IS NOT NULL FROM purge_grants WHERE id=? AND local_uid=?",
                     (&id, uid),
@@ -1254,15 +1245,13 @@ impl StorePool {
                 let path = home.join("blobs").join(blob_key);
                 match fs::remove_file(&path) {
                     Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-                    _ => File::open(path.parent().unwrap())
-                        .and_then(|d| d.sync_all())
-                        .or_else(|e| {
-                            if e.kind() == ErrorKind::NotFound {
-                                Ok(())
-                            } else {
-                                Err(e)
-                            }
-                        })?,
+                    _ => sei_os::fs::sync_folder(path.parent().unwrap()).or_else(|e| {
+                        if e.kind() == ErrorKind::NotFound {
+                            Ok(())
+                        } else {
+                            Err(e)
+                        }
+                    })?,
                 }
             }
             super::mirror::rebuild(self, manifest.scope.readers())?;
@@ -1354,7 +1343,7 @@ pub(super) fn recover(pool: &StorePool) -> Result<()> {
         }
         names.sort();
         for (index, name) in names.iter().enumerate() {
-            let manifest = Manifest::decode(&fs::read(dir.join(name))?)?;
+            let manifest = Manifest::decode(&super::blob_fs::read_record(&dir.join(name))?)?;
             if *name != file_name(index as u64 + 1) || manifest.order != index as u64 + 1 {
                 // A gap or a stray file means the record set cannot be trusted.
                 return Err(StoreError::Reconcile);
@@ -1493,6 +1482,7 @@ mod tests {
                        VALUES('{DEVICE}','hst_01ARZ3NDEKTSV4RRFFQ69G5FAV','owner','phone','ios','key','owner',
                        '[{{\"permission\":\"history.purge\",\"target\":{{\"agent\":\"{A}\"}}}}]','local_approval','now');"
                 ))?;
+                tx.execute("UPDATE space_state SET local_owner=?", [super::super::owner::of_new()?])?;
                 Ok(())
             })
             .unwrap();

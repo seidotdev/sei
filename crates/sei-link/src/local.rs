@@ -1,15 +1,16 @@
 //! Find the local daemon for one Space directory, starting it on demand.
-#[cfg(unix)]
 use crate::uds;
 use crate::{
     blob::{self, Taken, Taking},
     frame,
-    identity::private,
     peer::{self, Way},
     terminal::{self, Said},
 };
 use sei_client_core::rpc::{self, Heard, Told};
-#[cfg(unix)]
+use sei_os::{
+    fs::private,
+    net::{UnixStream, blocking::UnixListener},
+};
 use sei_types::envelope::Reply;
 use sei_types::{
     envelope::Envelope,
@@ -24,37 +25,23 @@ use std::{
     process::Child,
     time::Duration,
 };
-#[cfg(unix)]
-use tokio::{net::UnixStream, time::Instant};
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, timeout},
+};
 
 /// A connection within this machine.
-#[cfg(unix)]
 pub type Near = UnixStream;
-#[cfg(windows)]
-pub type Near = tokio::io::DuplexStream;
-
-/// Both ends of a new one.
-pub(crate) fn near() -> io::Result<(Near, Near)> {
-    #[cfg(unix)]
-    return UnixStream::pair();
-    #[cfg(windows)]
-    return Ok(tokio::io::duplex(256 * 1024));
-}
 
 pub use sei_client_core::rpc::PROTOCOL_VERSION;
-#[cfg(unix)]
 const POLL: Duration = Duration::from_millis(25);
 // Measured cold start: 31 ms median, 271 ms worst over 20 launches including first-time
 // migration. The bound leaves room for slow disks and large upgrades.
-#[cfg(unix)]
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a daemon may take to greet before it is asked over another connection. macOS can
 /// leave one open that nobody holds, when the daemon is killed as the client connects.
-#[cfg(unix)]
 const GREETING: Duration = Duration::from_secs(1);
 /// How long a client that leaves waits for the daemon to notice.
-#[cfg(unix)]
 const DEPARTURE: Duration = Duration::from_secs(1);
 /// How long after what goes through it a connection to another machine may take to end.
 const WHY: Duration = Duration::from_millis(500);
@@ -124,20 +111,11 @@ pub struct Connection {
 
 /// Leave only once the daemon has taken note. An on-demand daemon has then decided whether it
 /// exits, and the next command does not catch it, and its older environment, on the way out.
-#[cfg(unix)]
 impl Drop for Connection {
     fn drop(&mut self) {
-        use std::os::fd::AsFd;
         // Only its carrier is left then, which says goodbye for the whole process if it is the last.
         self.far = None;
-        let Ok(fd) = self.stream.as_fd().try_clone_to_owned() else {
-            return;
-        };
-        let mut stream = std::os::unix::net::UnixStream::from(fd);
-        let _ = stream.shutdown(std::net::Shutdown::Write);
-        let _ = stream.set_nonblocking(false);
-        let _ = stream.set_read_timeout(Some(DEPARTURE));
-        let _ = io::copy(&mut stream, &mut io::sink());
+        sei_os::net::leave(&self.stream, DEPARTURE);
     }
 }
 
@@ -463,25 +441,28 @@ fn answer(
 
 /// A connection to the daemon that runs, on which nothing was said yet.
 pub async fn open(home: &Path) -> Result<Near, LinkError> {
-    #[cfg(unix)]
-    return Ok(UnixStream::connect(home.join(uds::SOCKET)).await?);
-    #[cfg(windows)]
-    return Err(connect(home, false, None)
-        .await
-        .err()
-        .unwrap_or_else(closed));
+    ours(home)?;
+    Ok(UnixStream::connect(home.join(uds::SOCKET)).await?)
 }
 
 /// Create the Space directory as a private directory.
 pub fn prepare_home(home: &Path) -> io::Result<PathBuf> {
-    let mut dir = fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
-    dir.recursive(true).create(home.join("run"))?;
-    home.canonicalize()
+    sei_os::fs::home(home)?;
+    sei_os::fs::folder(&home.join("run"))?;
+    sei_os::fs::full(home)
 }
 
-#[cfg(unix)]
+/// On Windows nothing tells who answers on a socket, so nobody else may be able to put one there.
+fn ours(home: &Path) -> Result<(), LinkError> {
+    match cfg!(unix) || sei_os::fs::is_private_folder(home)? {
+        true => Ok(()),
+        false => Err(LinkError::Unreachable(format!(
+            "others can change {}, so it cannot hold a Space; use a new folder",
+            home.display()
+        ))),
+    }
+}
+
 enum Probe {
     Ready(Box<Connection>),
     Missing,
@@ -489,8 +470,8 @@ enum Probe {
     Leaving,
 }
 
-#[cfg(unix)]
 async fn probe(home: &Path, keep_alive: bool, patience: Duration) -> Result<Probe, LinkError> {
+    ours(home)?;
     let stream = match UnixStream::connect(home.join(uds::SOCKET)).await {
         Ok(stream) => stream,
         Err(e)
@@ -529,9 +510,8 @@ async fn probe(home: &Path, keep_alive: bool, patience: Duration) -> Result<Prob
         Err(e) => return Err(e),
     }
     // A path alias or a moved socket must not reach another Space.
-    use std::os::unix::fs::MetadataExt;
-    let meta = fs::metadata(home)?;
-    if connection.ready["home"] != json!({ "dev": meta.dev(), "ino": meta.ino() }) {
+    let (dev, ino) = sei_os::fs::id(home)?;
+    if connection.ready["home"] != json!({ "dev": dev, "ino": ino }) {
         return Err(LinkError::WrongSpace);
     }
     Ok(Probe::Ready(Box::new(connection)))
@@ -553,19 +533,9 @@ pub async fn connect(
     keep_alive: bool,
     start: Option<&'static Launcher>,
 ) -> Result<Option<Connection>, LinkError> {
-    #[cfg(unix)]
-    return connect_holding(home, keep_alive, start, None).await;
-    #[cfg(windows)]
-    {
-        let _ = (home, keep_alive, start);
-        Err(LinkError::Unreachable(
-            "a Space does not run on Windows itself; pair with one in WSL or on another machine"
-                .into(),
-        ))
-    }
+    connect_holding(home, keep_alive, start, None).await
 }
 
-#[cfg(unix)]
 /// Have the daemon `successor` starts take over from the one that runs now, or `None` when no
 /// daemon runs. Work gets `wait` to end first; what still runs then goes on under the new one.
 /// Until that has the Space, the old one can go on as before, and does if anything fails.
@@ -589,7 +559,7 @@ pub async fn replace(
         }));
     }
     // Held until the next daemon answers, so that nobody else starts one in between.
-    let lock = start_lock(&home.canonicalize()?, Instant::now() + START_TIMEOUT).await?;
+    let lock = start_lock(&sei_os::fs::full(home)?, Instant::now() + START_TIMEOUT).await?;
     let request = json!({ "generation": old.generation(), "wait_secs": wait.as_secs() });
     old.call("daemon.drain", request).await?;
     let child = successor(home, old.generation(), &status)?;
@@ -598,13 +568,9 @@ pub async fn replace(
     Ok(Some((status, new.expect("started"))))
 }
 
-#[cfg(unix)]
 /// For a daemon that replaces the one of launch `generation`: put its endpoint in that one's
 /// place, where requests queue from then on, and have the other leave.
-pub async fn take_over(
-    home: &Path,
-    generation: &str,
-) -> Result<std::os::unix::net::UnixListener, LinkError> {
+pub async fn take_over(home: &Path, generation: &str) -> Result<UnixListener, LinkError> {
     let mut old = UnixStream::connect(home.join(uds::SOCKET)).await?;
     let listener = uds::take_over(home)?;
     let request = Envelope::Request {
@@ -628,7 +594,6 @@ pub async fn take_over(
     }
 }
 
-#[cfg(unix)]
 async fn connect_holding(
     home: &Path,
     keep_alive: bool,
@@ -637,7 +602,7 @@ async fn connect_holding(
 ) -> Result<Option<Connection>, LinkError> {
     let home = match start {
         Some(_) => prepare_home(home)?,
-        None => match home.canonicalize() {
+        None => match sei_os::fs::full(home) {
             Ok(home) => home,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -684,7 +649,6 @@ async fn connect_holding(
     }
 }
 
-#[cfg(unix)]
 async fn start_lock(home: &Path, deadline: Instant) -> Result<fs::File, LinkError> {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
@@ -705,10 +669,10 @@ async fn start_lock(home: &Path, deadline: Instant) -> Result<fs::File, LinkErro
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
+    use sei_os::net::UnixListener;
 
     /// The next request, less the parts that belong to one connection.
     async fn asked(stream: &mut UnixStream) -> (String, Value) {
@@ -733,17 +697,17 @@ mod tests {
 
     async fn greet(stream: &mut UnixStream, home: &Path) {
         let (id, _) = asked(stream).await;
-        let meta = fs::metadata(home).unwrap();
+        let (dev, ino) = sei_os::fs::id(home).unwrap();
         let result = json!({ "protocol_version": PROTOCOL_VERSION,
-            "home": { "dev": meta.dev(), "ino": meta.ino() } });
+            "home": { "dev": dev, "ino": ino } });
         answer(stream, id, json!({ "ok": true, "result": result })).await;
     }
 
     #[tokio::test]
     async fn a_request_that_a_closing_daemon_refused_goes_to_the_next_one_once() {
         let dir = tempfile::tempdir().unwrap();
-        let home = prepare_home(dir.path()).unwrap();
-        let listener = tokio::net::UnixListener::bind(home.join(uds::SOCKET)).unwrap();
+        let home = prepare_home(&dir.path().join("space")).unwrap();
+        let listener = UnixListener::bind(home.join(uds::SOCKET)).unwrap();
         let refused = SeiError {
             code: ErrorCode::DaemonShuttingDown,
             message: "the daemon is shutting down".into(),
@@ -787,8 +751,8 @@ mod tests {
     async fn only_a_request_that_can_be_told_apart_is_sent_again_after_a_lost_connection() {
         for key in [Some("k".to_owned()), None] {
             let dir = tempfile::tempdir().unwrap();
-            let home = prepare_home(dir.path()).unwrap();
-            let listener = tokio::net::UnixListener::bind(home.join(uds::SOCKET)).unwrap();
+            let home = prepare_home(&dir.path().join("space")).unwrap();
+            let listener = UnixListener::bind(home.join(uds::SOCKET)).unwrap();
             let daemon = async {
                 let mut seen = 0;
                 loop {
@@ -817,11 +781,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_client_leaves_only_after_the_daemon_saw_it_go() {
         let dir = tempfile::tempdir().unwrap();
-        let home = prepare_home(dir.path()).unwrap();
-        let listener = tokio::net::UnixListener::bind(home.join(uds::SOCKET)).unwrap();
+        let home = prepare_home(&dir.path().join("space")).unwrap();
+        let listener = UnixListener::bind(home.join(uds::SOCKET)).unwrap();
         let client = async { connect(&home, false, None).await.unwrap().unwrap() };
         let daemon = async {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -829,12 +793,13 @@ mod tests {
             stream
         };
         let (connection, stream) = tokio::join!(client, daemon);
-        let stream = stream.into_std().unwrap();
-        stream.set_nonblocking(false).unwrap();
         let (tell, noted) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            io::copy(&mut &stream, &mut io::sink()).unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+        tokio::spawn(async move {
+            let mut stream = stream;
+            tokio::io::copy(&mut stream, &mut tokio::io::sink())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
             tell.send(()).unwrap();
         });
         drop(connection);
@@ -844,8 +809,8 @@ mod tests {
     #[tokio::test]
     async fn a_connection_that_nobody_answers_is_given_up_for_another() {
         let dir = tempfile::tempdir().unwrap();
-        let home = prepare_home(dir.path()).unwrap();
-        let listener = tokio::net::UnixListener::bind(home.join(uds::SOCKET)).unwrap();
+        let home = prepare_home(&dir.path().join("space")).unwrap();
+        let listener = UnixListener::bind(home.join(uds::SOCKET)).unwrap();
         let daemon = async {
             let (silent, _) = listener.accept().await.unwrap();
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -861,8 +826,8 @@ mod tests {
     #[tokio::test]
     async fn a_daemon_that_leaves_before_reading_the_greeting_is_asked_again() {
         let dir = tempfile::tempdir().unwrap();
-        let home = prepare_home(dir.path()).unwrap();
-        let listener = tokio::net::UnixListener::bind(home.join(uds::SOCKET)).unwrap();
+        let home = prepare_home(&dir.path().join("space")).unwrap();
+        let listener = UnixListener::bind(home.join(uds::SOCKET)).unwrap();
         let daemon = async {
             let (leaving, _) = listener.accept().await.unwrap();
             leaving.readable().await.unwrap();

@@ -7,6 +7,7 @@ use sei_link::{
     local::{LinkError, PROTOCOL_VERSION},
     uds,
 };
+use sei_os::net::UnixStream;
 use sei_store::{
     CheckpointStore, EffectStore, ProjectStore, ResultStore, SessionStore, TakeoverStore,
     WorkspaceStore,
@@ -22,15 +23,11 @@ use sei_types::{
 use serde_json::{Value, json};
 use std::{
     io,
-    os::unix::fs::MetadataExt,
     path::Path,
     sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
-use tokio::{
-    net::UnixStream,
-    sync::{Notify, broadcast::error::RecvError},
-};
+use tokio::sync::{Notify, broadcast::error::RecvError};
 
 pub(crate) use race::candidates;
 pub(crate) use review::named as reviewer;
@@ -199,7 +196,7 @@ struct Shared {
     stops: tokio::sync::watch::Sender<()>,
     /// The file this daemon's endpoint is, and a new listener when that had to be put back.
     endpoint: Mutex<(u64, u64)>,
-    relisten: Mutex<Option<tokio::net::UnixListener>>,
+    relisten: Mutex<Option<sei_os::net::UnixListener>>,
     generation: String,
     home: Value,
     path: std::path::PathBuf,
@@ -808,7 +805,7 @@ impl Shared {
         let back = uds::take_over(&self.path).and_then(|listener| {
             listener.set_nonblocking(true)?;
             *ours = uds::endpoint(&self.path)?;
-            tokio::net::UnixListener::from_std(listener)
+            sei_os::net::UnixListener::from_std(listener)
         });
         match back {
             Ok(listener) => {
@@ -877,7 +874,7 @@ pub async fn run(
     let store = open(home, taken.is_some()).await?;
     // Every Space has its `@sei` from the start.
     let space = store.init_space().await.map_err(DaemonError::Init)?;
-    let home = home.canonicalize().map_err(DaemonError::Io)?;
+    let home = sei_os::fs::full(home).map_err(DaemonError::Io)?;
     sei_worker::sandbox::share(&home, &config.sandbox.read).map_err(DaemonError::Io)?;
     let held = crate::transfer::held(&home, &store).map_err(DaemonError::Init)?;
     // Turns that their Workers still have go on. Every other one that the previous daemon left
@@ -963,8 +960,8 @@ pub async fn run(
     };
     let endpoint = uds::endpoint(&home).map_err(DaemonError::Io)?;
     listener.set_nonblocking(true).map_err(DaemonError::Io)?;
-    let mut listener = tokio::net::UnixListener::from_std(listener).map_err(DaemonError::Io)?;
-    let meta = std::fs::metadata(&home).map_err(DaemonError::Io)?;
+    let mut listener = sei_os::net::UnixListener::from_std(listener).map_err(DaemonError::Io)?;
+    let (dev, ino) = sei_os::fs::id(&home).map_err(DaemonError::Io)?;
     let idle = secs("SEI_IDLE_UNLOAD_SECS", sei_worker::session::IDLE);
     let days = config.archive_after_days.map_or(30, |days| days.get());
     let archive_after = secs("SEI_ARCHIVE_SECS", DAY * days);
@@ -1016,7 +1013,7 @@ pub async fn run(
         endpoint: Mutex::new(endpoint),
         relisten: Mutex::default(),
         generation,
-        home: json!({ "dev": meta.dev(), "ino": meta.ino() }),
+        home: json!({ "dev": dev, "ino": ino }),
         path: home.clone(),
         hosts,
         store: store.clone(),
@@ -1099,8 +1096,7 @@ pub async fn run(
         estop::enforce(&shared).await.map_err(DaemonError::Init)?;
     }
     let mut terminals = shared.workspaces.terminals.count.subscribe();
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(DaemonError::Io)?;
+    let mut terminate = sei_os::signal::Terminate::new().map_err(DaemonError::Io)?;
     let grace = tokio::time::sleep(FIRST_CLIENT);
     tokio::pin!(grace);
     let sweeping = tokio::spawn(sweep(shared.clone()));
@@ -1122,10 +1118,10 @@ pub async fn run(
     loop {
         tokio::select! {
             accepted = uds::accept(&listener) => {
-                if let Ok(Some(stream)) = accepted
-                    && let Ok(peer) = stream.peer_cred()
-                {
-                    connections.spawn(serve(stream, shared.clone(), Caller::Local(peer.uid())));
+                // Only this user's come this far.
+                if let Ok(Some(stream)) = accepted {
+                    let caller = Caller::Local(sei_store::sqlite::local_user());
+                    connections.spawn(serve(stream, shared.clone(), caller));
                 }
             }
             Some((stream, device)) = devices.recv() => {
@@ -1135,7 +1131,7 @@ pub async fn run(
             _ = terminals.changed() => {}
             // Once over, it would be ready again on every pass.
             _ = &mut grace, if !grace.is_elapsed() => shared.update(|life| life.seen_client = true),
-            _ = terminate.recv() => shared.update(|life| life.phase = Phase::Stopping),
+            () = terminate.recv() => shared.update(|life| life.phase = Phase::Stopping),
             Some(_) = connections.join_next() => {}
         }
         if let Some(back) = shared.relisten.lock().unwrap().take() {
@@ -4584,7 +4580,7 @@ pub(crate) fn error(code: ErrorCode, message: &str) -> SeiError {
 
 /// Resolves when the peer closes the connection. Clients wait for each reply, so any data
 /// arriving meanwhile is a protocol error and also ends the call.
-async fn closed(stream: &tokio::net::unix::ReadHalf<'_>) {
+async fn closed(stream: &sei_os::net::ReadHalf<'_>) {
     let mut probe = [0u8; 1];
     loop {
         if stream.readable().await.is_err() {

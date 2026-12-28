@@ -1,4 +1,5 @@
 //! Vendor session files in and out. The shapes are those of files the real CLIs wrote.
+#![cfg(unix)]
 use sei_types::{event::LossManifest, transcript::*};
 use sei_worker::{
     native::{Format, Native, Target, install, pair, portable, read, write},

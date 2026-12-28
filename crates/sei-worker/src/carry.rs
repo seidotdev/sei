@@ -263,7 +263,8 @@ pub fn adopt(repo: &Path, new: &State) -> io::Result<()> {
     }
 }
 
-#[cfg(test)]
+// No checkout is worked in on Windows itself yet.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

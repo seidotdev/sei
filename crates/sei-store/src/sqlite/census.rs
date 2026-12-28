@@ -45,7 +45,7 @@ pub struct Census {
 pub(super) fn take(home: &Path) -> Result<(Census, Option<super::StoreError>)> {
     let refused = super::StorePool::inspect(home).err();
     // It is opened only by a path without links.
-    let home = home.canonicalize().unwrap_or_else(|_| home.into());
+    let home = sei_os::fs::full(home).unwrap_or_else(|_| home.into());
     let path = home.join("sei.db");
     let mut census = Census {
         supported_format: migrate::DATABASE_VERSION,

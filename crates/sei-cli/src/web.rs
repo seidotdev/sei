@@ -20,9 +20,12 @@ pub async fn run(home: &Path, port: u16) -> Result<(), LinkError> {
         );
         // Without the link: other users of this machine can see what a program is started with.
         if !std::mem::replace(&mut opened, true) && std::io::stdout().is_terminal() {
-            let opener = match cfg!(target_os = "macos") {
-                true => "open",
-                false => "xdg-open",
+            let opener = if cfg!(windows) {
+                "explorer.exe"
+            } else if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
             };
             let mut browser = std::process::Command::new(opener);
             let browser = browser.arg(url).stdin(Stdio::null());

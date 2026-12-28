@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -87,7 +86,7 @@ impl Setup {
             |name: &str| (spec.env.iter()).find_map(|(k, v)| (k == name).then(|| Path::new(v)));
         let folder = of("TMPDIR").map_or_else(std::env::temp_dir, Path::to_owned);
         let setup = Self(folder.join(format!("pi-{}", uuid::Uuid::new_v4())));
-        fs::DirBuilder::new().mode(0o700).create(&setup.0)?;
+        sei_os::fs::folder(&setup.0)?;
         let tools = diary::tools(false).into_iter().map(|tool| {
             let made = json!({ "description": tool.description,
                 "properties": tool.schema["properties"], "required": tool.schema["required"] });

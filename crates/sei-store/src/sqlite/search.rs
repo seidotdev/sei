@@ -106,10 +106,8 @@ impl SearchDb {
         let path = pool.path.with_file_name("search.db");
         private_file(&path)?;
         super::migrate::check_sidecars(&path)?;
-        let writer = Connection::open(&path)?;
-        writer.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON;",
-        )?;
+        let writer = super::migrate::with_log(&path, |_| Ok(()))?;
+        writer.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON;")?;
         writer.busy_timeout(Duration::from_secs(5))?;
         writer.execute_batch(SCHEMA)?;
         let reader = Connection::open_with_flags(
@@ -734,6 +732,7 @@ mod tests {
                        VALUES('{DEVICE}','hst_01ARZ3NDEKTSV4RRFFQ69G5FAV','owner','phone','ios','key','owner',
                        '[{{\"permission\":\"history.purge\",\"target\":{{\"agent\":\"{A}\"}}}}]','local_approval','now');"
                 ))?;
+                tx.execute("UPDATE space_state SET local_owner=?", [super::super::owner::of_new()?])?;
                 Ok(())
             })
             .unwrap();
@@ -860,11 +859,10 @@ mod tests {
         let long = format!("{} needle {}", "x".repeat(500), "y".repeat(500));
         let ids = append(&pool, &["plain needle", &long, MARKER]);
         let path = pool.path.with_file_name("search.db");
-        fs::write(
-            &path,
-            "not a database at all, but long enough to be read as one",
-        )
-        .unwrap();
+        let mut file = sei_os::fs::create(&path).unwrap();
+        let text = "not a database at all, but long enough to be read as one";
+        std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+        drop(file);
         // 23:30 UTC on Dec 20 is Dec 21 in Paris.
         let db = SearchDb::open(&pool, "Europe/Paris").unwrap();
         block_on(db.flush()).unwrap();

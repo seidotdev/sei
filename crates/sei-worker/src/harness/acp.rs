@@ -42,7 +42,7 @@ const ANSWER: Duration = Duration::from_secs(60);
 /// How OpenCode is started, if it may be. It has a server of its own for its parts to talk to.
 pub fn arguments(spec: &TurnSpec) -> io::Result<super::Program> {
     // The unit tests' stand-in runs no tool. No build that can be installed has this line.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if spec.program == tests::fixture() {
         return Ok(Default::default());
     }
@@ -722,5 +722,6 @@ fn output(call: &ToolCall) -> String {
     }
 }
 
-#[cfg(test)]
+// No engine runs on Windows itself yet.
+#[cfg(all(test, unix))]
 mod tests;

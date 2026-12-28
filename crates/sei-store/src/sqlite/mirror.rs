@@ -39,7 +39,7 @@ fn start_of(day: Date, tz: &TimeZone) -> Result<i64> {
 fn diary_dir(home: &str, create: bool) -> Result<Option<PathBuf>> {
     let home = Path::new(home);
     let unsafe_home = || StoreError::UnsupportedDirectory("unsafe mirror directory".into());
-    if !home.is_absolute() || home.canonicalize().map_err(|_| unsafe_home())? != home {
+    if !home.is_absolute() || sei_os::fs::full(home).map_err(|_| unsafe_home())? != home {
         return Err(unsafe_home());
     }
     let dir = home.join("diary");
@@ -48,13 +48,7 @@ fn diary_dir(home: &str, create: bool) -> Result<Option<PathBuf>> {
         Ok(_) => return Err(unsafe_home()),
         Err(e) if e.kind() == ErrorKind::NotFound && !create => return Ok(None),
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(&dir)?;
+            sei_os::fs::home(&dir)?;
         }
         Err(e) => return Err(e.into()),
     }
@@ -64,6 +58,10 @@ fn diary_dir(home: &str, create: bool) -> Result<Option<PathBuf>> {
         if fs::symlink_metadata(&dir)?.permissions().mode() & 0o077 != 0 {
             return Err(unsafe_home());
         }
+    }
+    #[cfg(windows)]
+    if !super::blob_fs::is_fit(&dir)? {
+        return Err(unsafe_home());
     }
     Ok(Some(dir))
 }
@@ -126,20 +124,13 @@ fn render(pool: &StorePool, agent: AgentId, day: Date, tz: &TimeZone) -> Result<
 }
 
 fn sync_dir(dir: &Path) -> Result<()> {
-    File::open(dir)?.sync_all()?;
+    sei_os::fs::sync_folder(dir)?;
     Ok(())
 }
 
 fn private_temp(path: &Path) -> Result<File> {
     let _ = fs::remove_file(path);
-    let mut options = File::options();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    Ok(options.open(path)?)
+    Ok(sei_os::fs::create(path)?)
 }
 
 /// Replace one day's file. The caller holds the mirror lock.
@@ -357,7 +348,7 @@ mod tests {
     fn setup(enabled: bool) -> (tempfile::TempDir, StorePool, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let pool = StorePool::open(&dir.path().join("space")).unwrap();
-        let home = dir.path().canonicalize().unwrap().join("bot");
+        let home = sei_os::fs::full(dir.path()).unwrap().join("bot");
         fs::create_dir(&home).unwrap();
         let path = home.to_str().unwrap().to_owned();
         pool.writer
@@ -540,6 +531,8 @@ mod tests {
             mirror(&pool, "../escape", "UTC").unwrap_err().code,
             ErrorCode::InvalidParams
         );
+        #[cfg(windows)]
+        drop(dir);
         #[cfg(unix)]
         {
             let outside = dir.path().join("outside");

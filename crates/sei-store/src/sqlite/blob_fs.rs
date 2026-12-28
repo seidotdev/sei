@@ -1,4 +1,5 @@
 use super::StorePool;
+use sei_os::fs::{folder, private, sync_folder};
 use sei_types::{
     error::{ErrorCode, SeiError},
     store::{BlobStore, StoreResult},
@@ -31,19 +32,9 @@ fn directory(home: &Path, parts: &[&str], create: bool) -> io::Result<PathBuf> {
     for component in parts {
         dir.push(component);
         if create {
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            match builder.create(&dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            }
+            folder(&dir)?;
         }
-        if !fs::symlink_metadata(&dir)?.is_dir() {
+        if !is_fit(&dir)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid blob directory",
@@ -51,6 +42,27 @@ fn directory(home: &Path, parts: &[&str], create: bool) -> io::Result<PathBuf> {
         }
     }
     Ok(dir)
+}
+
+/// Whether it is a folder, and not a link to one. On Windows it also has to be private by itself:
+/// the folder around it keeps nobody out there who knows its name.
+pub(super) fn is_fit(dir: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    return Ok(fs::symlink_metadata(dir)?.is_dir());
+    #[cfg(windows)]
+    return sei_os::fs::is_private_folder(dir);
+}
+
+/// Read a record that is beside the database.
+pub(super) fn read_record(path: &Path) -> io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    return fs::read(path);
+    #[cfg(windows)]
+    {
+        let mut content = Vec::new();
+        open_private(path)?.read_to_end(&mut content)?;
+        Ok(content)
+    }
 }
 
 pub(super) fn open_private(path: &Path) -> io::Result<File> {
@@ -61,24 +73,17 @@ pub(super) fn open_private(path: &Path) -> io::Result<File> {
             "invalid blob object",
         ));
     }
-    let mut options = File::options();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
+    let file = private(File::options().read(true)).open(path)?;
     let opened = file.metadata()?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if opened.permissions().mode() & 0o777 != 0o600 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "blob must be private",
-            ));
-        }
+    let private = std::os::unix::fs::PermissionsExt::mode(&opened.permissions()) & 0o777 == 0o600;
+    #[cfg(windows)]
+    let private = sei_os::fs::is_private_file(&file)?;
+    if !private {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "blob must be private",
+        ));
     }
     if !opened.is_file() {
         return Err(io::Error::new(
@@ -107,14 +112,7 @@ static CLAIM: Mutex<()> = Mutex::new(());
 /// Restart the collection grace period of an object that a new record may reference.
 fn touch(path: &Path) -> io::Result<()> {
     let _claim = CLAIM.lock().unwrap();
-    let mut options = File::options();
-    options.write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    options
+    private(File::options().write(true))
         .open(path)?
         .set_modified(std::time::SystemTime::now())
 }
@@ -144,7 +142,7 @@ pub(super) fn release(home: &Path, name: &str, grace: Duration) -> io::Result<bo
         return Ok(false);
     }
     fs::remove_file(&path)?;
-    File::open(&dir)?.sync_all()?;
+    sync_folder(&dir)?;
     Ok(true)
 }
 
@@ -194,7 +192,7 @@ fn put(home: &Path, bytes: &[u8]) -> io::Result<[u8; 32]> {
     let dir = shard(home, &name, true)?;
     let path = dir.join(name);
     let create = || -> io::Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        let mut file = super::pool::temporary(&dir)?;
         file.write_all(bytes)?;
         file.as_file().sync_all()?;
         match file.persist_noclobber(&path) {
@@ -216,9 +214,8 @@ fn put(home: &Path, bytes: &[u8]) -> io::Result<[u8; 32]> {
 }
 
 fn sync_up(dir: &Path, home: &Path) -> io::Result<()> {
-    #[cfg(unix)]
     for ancestor in dir.ancestors() {
-        File::open(ancestor)?.sync_all()?;
+        sync_folder(ancestor)?;
         if ancestor == home {
             break;
         }
@@ -235,14 +232,7 @@ pub(super) fn place_seal(home: &Path, key: &str, bytes: &[u8]) -> io::Result<()>
     let parts: Vec<&str> = ["blobs"].into_iter().chain(key.split('/')).collect();
     let (name, parts) = parts.split_last().expect("a key names a file");
     let dir = directory(home, parts, true)?;
-    let mut options = File::options();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(&staged)?;
+    let mut file = sei_os::fs::create(&staged)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     sync_up(staged.parent().expect("it is in a directory"), home)?;
@@ -278,7 +268,7 @@ pub(super) fn settle_seal(home: &Path, unnamed: Option<&String>) -> io::Result<(
         }
     }
     fs::remove_file(seals.join(STAGED))?;
-    File::open(seals)?.sync_all()
+    sync_folder(&seals)
 }
 
 impl BlobStore for StorePool {

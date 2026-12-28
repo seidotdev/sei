@@ -12,7 +12,6 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, BufRead, Read},
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
@@ -31,6 +30,7 @@ pub(crate) const PROGRAMS: [&str; 6] = [
 /// The way out that this process offers to what it starts in a sandbox.
 struct Reach {
     /// Of the proxy, on this machine.
+    #[cfg_attr(windows, expect(dead_code, reason = "there are no sandboxes yet"))]
     port: u16,
     /// What this process alone writes, to be read inside.
     files: PathBuf,
@@ -285,7 +285,6 @@ impl Sandbox {
     /// Stands for the program at `path` and all that was installed with it, as it is on disk now.
     /// Whatever is written there makes it another one, also if it says the same version.
     pub fn print(space: &Path, path: &Path) -> io::Result<String> {
-        use std::os::unix::fs::MetadataExt;
         let real = path.canonicalize()?;
         let mut left = Self::needed(space, &real)?.0;
         left.push(real);
@@ -296,14 +295,7 @@ impl Sandbox {
             let about = fs::symlink_metadata(&path)?;
             sum.update(path.as_os_str().as_encoded_bytes());
             // Nobody can set the last one, so it tells even what was made to look the same.
-            let told = [
-                about.mode().into(),
-                about.ino(),
-                about.size(),
-                about.ctime() as u64,
-                about.ctime_nsec() as u64,
-            ];
-            for n in told {
+            for n in told(&path, &about)? {
                 sum.update(n.to_le_bytes());
             }
             if about.is_dir() {
@@ -471,6 +463,32 @@ struct Needs {
     path: Vec<PathBuf>,
 }
 
+/// What tells one state of a file from another.
+#[cfg(unix)]
+fn told(_: &Path, about: &fs::Metadata) -> io::Result<[u64; 5]> {
+    use std::os::unix::fs::MetadataExt;
+    Ok([
+        about.mode().into(),
+        about.ino(),
+        about.size(),
+        about.ctime() as u64,
+        about.ctime_nsec() as u64,
+    ])
+}
+
+/// What tells one state of a file from another. Whoever writes it can set the last two back.
+#[cfg(windows)]
+fn told(path: &Path, about: &fs::Metadata) -> io::Result<[u64; 5]> {
+    use std::os::windows::fs::MetadataExt;
+    Ok([
+        about.file_attributes().into(),
+        sei_os::fs::id(path)?.1,
+        about.file_size(),
+        about.creation_time(),
+        about.last_write_time(),
+    ])
+}
+
 /// Try whether sandboxes made below `space` would hold.
 pub fn works(space: &Path) -> io::Result<()> {
     let _one = CHANGING.lock().unwrap();
@@ -536,10 +554,7 @@ fn fill(sandbox: &Sandbox, source: &Path, branch: &str, base: &str) -> io::Resul
     // What an attempt that did not finish left. Nothing ran in it.
     sandbox.remove_dir()?;
     for dir in [&sandbox.repo, &sandbox.home(), &sandbox.tmp()] {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+        sei_os::fs::home(dir)?;
     }
     let commit = format!("{base}^{{commit}}");
     let commit = git(source, &["rev-parse", "--verify", &commit])?;
@@ -729,6 +744,24 @@ mod system {
     }
 }
 
+/// Windows has none yet, and nothing runs there without one.
+#[cfg(windows)]
+mod system {
+    use super::{Needs, OsString, Path, Sandbox, io};
+
+    pub const HINT: &str = "";
+    pub const UNLOCK: [(&str, &str); 0] = [];
+    pub const START: [&str; 0] = [];
+
+    pub fn given(_: &Path) -> bool {
+        false
+    }
+
+    pub fn line(_: &Sandbox, _: &Needs, _: &Path) -> io::Result<Vec<OsString>> {
+        Err(crate::process::runs_here().expect_err("this is Windows"))
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod system {
     use super::{Needs, OsString, Path, PathBuf, REACH, Sandbox, fs, io};
@@ -830,15 +863,19 @@ pub async fn inside(port: u16, socket: PathBuf, program: Vec<OsString>) -> io::R
     let passing = crate::proxy::accept(listener, socket);
     tokio::select! {
         status = child.wait() => {
-            use std::os::unix::process::ExitStatusExt;
             let status = status?;
-            Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or_default()))
+            #[cfg(unix)]
+            let signal = std::os::unix::process::ExitStatusExt::signal(&status).unwrap_or_default();
+            // There every process ends with a code.
+            #[cfg(windows)]
+            let signal = 0;
+            Ok(status.code().unwrap_or(128 + signal))
         }
         () = passing => unreachable!("it accepts for ever"),
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

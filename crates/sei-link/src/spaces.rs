@@ -3,7 +3,7 @@
 use crate::{
     frame,
     identity::{self, broken},
-    local::{Connection, LinkError, Near, near},
+    local::{Connection, LinkError, Near},
     notice::Notice,
     offer::Offer,
     peer::{self, Class, Peer, Protocol, Relay, RelayState, Way},
@@ -45,7 +45,7 @@ pub trait Place: Send + Sync {
 
 impl Place for Path {
     fn read(&self) -> io::Result<File> {
-        match identity::read_private(&self.join(FILE)) {
+        match identity::read_kept(&self.join(FILE)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(File::default()),
             read => read,
         }
@@ -432,7 +432,7 @@ pub async fn join(
 /// A new stream on `over`, as a connection within this machine.
 async fn stream(over: &peer::Connection, class: Class) -> Result<Near, LinkError> {
     let (stream, over) = (over.open(class).await?, over.clone());
-    let (ours, mut theirs) = near()?;
+    let (ours, mut theirs) = Near::pair()?;
     tokio::spawn(async move {
         let _ = over.carry(stream, &mut theirs).await;
         over.leave().await;

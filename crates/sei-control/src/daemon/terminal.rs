@@ -317,7 +317,7 @@ pub(super) struct Typing {
 }
 
 struct Line {
-    to: Option<tokio::net::unix::OwnedWriteHalf>,
+    to: Option<sei_os::net::OwnedWriteHalf>,
     lately: std::collections::VecDeque<[u8; 32]>,
 }
 

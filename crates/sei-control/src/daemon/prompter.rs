@@ -5,6 +5,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, header, server::conn::http1};
 use hyper_util::rt::TokioIo;
+use sei_os::net::UnixListener;
 use sei_proxy::through;
 use sei_types::policy::ModelApi;
 use serde_json::{Value, json};
@@ -14,7 +15,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use tokio::net::UnixListener;
 
 /// Largest question that is read.
 const MOST: usize = 32 << 20;
@@ -95,6 +95,7 @@ impl Prompter {
     /// Take questions until this is dropped.
     pub async fn listen(self: Arc<Self>, at: &Path) -> std::io::Result<()> {
         let listener = UnixListener::bind(at)?;
+        #[cfg(unix)]
         std::fs::set_permissions(at, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         loop {
             let (stream, _) = listener.accept().await?;

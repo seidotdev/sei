@@ -21,12 +21,12 @@ iroh-relay = { version = "~1.7.0", default-features = false, features = ["server
 image = { version = "=0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jiff = "1.0.3"
 jsonschema = { version = "0.61.2", default-features = false }
-nix = { version = "0.31", features = ["dir", "feature", "fs", "net", "signal", "user"] }
 ring = "0.17"
 rutis = "0.25.2"
 rmcp = { version = "3.9.0", default-features = false, features = ["client", "transport-async-rw"] }
 sei-crypto = { path = "../sei-crypto" }
 sei-link = { path = "../sei-link" }
+sei-os = { path = "../sei-os", features = ["net", "signal"] }
 sei-plugin = { path = "../sei-plugin" }
 sei-proxy = { path = "../sei-proxy" }
 # No crate that is published can use it: it comes from a git repository.
@@ -47,6 +47,12 @@ async-imap = { version = "0.12.0", default-features = false, features = ["runtim
 mail-parser = { version = "1.0.6", default-features = false }
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", features = ["dir", "fs", "net", "signal"] }
+
+[target.'cfg(windows)'.dependencies]
+ipconfig = "0.3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

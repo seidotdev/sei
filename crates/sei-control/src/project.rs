@@ -19,6 +19,8 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 
 /// `git:<host/path>[#subdir:<rel>]` for a repository with a remote, else `dir:<host>:<hash>`.
 pub fn identify(path: &Path, host: HostId) -> io::Result<Identity> {
+    // Without Git, a repository would pass for a plain folder.
+    sei_worker::process::runs_here()?;
     let root = path.canonicalize()?;
     if !root.is_dir() {
         return Err(io::Error::new(
@@ -125,7 +127,7 @@ const LOCAL_INSTRUCTIONS: u64 = 64 * 1024;
 /// The user's own instructions for this project, from `AGENTS.local.md` in its root. A managed
 /// worktree lacks the file, because git ignores it; nothing is copied there.
 pub fn local_instructions(root: &Path) -> io::Result<Option<String>> {
-    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    use std::io::Read;
     let root = root.canonicalize()?;
     let path = match root.join("AGENTS.local.md").canonicalize() {
         Ok(path) => path,
@@ -136,11 +138,7 @@ pub fn local_instructions(root: &Path) -> io::Result<Option<String>> {
     if !path.starts_with(&root) {
         return Err(io::Error::other("it links to a file outside the project"));
     }
-    let flags = nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags.bits())
-        .open(&path)?;
+    let file = sei_os::fs::private(std::fs::OpenOptions::new().read(true)).open(&path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("it is not a regular file"));
     }

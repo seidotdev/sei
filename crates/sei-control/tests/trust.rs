@@ -1,6 +1,8 @@
+// There is no project on Windows itself yet.
+#![cfg(unix)]
 use sei_control::trust::{self, TrustError};
 use sei_types::store::RegisteredProject;
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{fs, path::Path};
 
 fn project(root: &Path, key: &str) -> RegisteredProject {
     RegisteredProject {
@@ -83,14 +85,7 @@ fn untrusted_repo_blocks_sei_json_hooks_services_tasks_until_approved() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(
-        fs::metadata(home.join("trusted-repos.json"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
+    assert!(sei_os::fs::is_private(&home.join("trusted-repos.json")).unwrap());
     assert_eq!(
         snapshot(&root),
         before,
