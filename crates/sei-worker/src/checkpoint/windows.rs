@@ -42,6 +42,23 @@ fn pin(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Windows reports both directory symlinks and junctions as links. Ask Git how it sees
+/// this leaf today, without an index entry that could hide the change. Directories end in '/'.
+fn git_link(root: &Path, name: &str) -> io::Result<bool> {
+    let empty = ScratchIndex::new(root)?;
+    let args = [
+        "--literal-pathspecs",
+        "ls-files",
+        "-z",
+        "--others",
+        "--directory",
+        "--",
+        name,
+    ];
+    let listed = git(root, &empty.env(), &args)?;
+    Ok(listed.strip_suffix(&[0]) == Some(name.as_bytes()))
+}
+
 pub(crate) struct Folders<'a> {
     root: &'a Path,
     pinned: BTreeMap<String, File>,
@@ -95,6 +112,7 @@ impl<'a> Folders<'a> {
             }
             let path = self.root.join(at);
             match fs::symlink_metadata(&path) {
+                Ok(meta) if leaf && meta.is_symlink() && git_link(self.root, at)? => break,
                 Ok(meta) if meta.file_attributes() & REPARSE_POINT != 0 => {
                     if writing {
                         return Err(denied(format!(
@@ -331,5 +349,72 @@ mod tests {
             paths.next().unwrap().unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn a_tracked_symbolic_link_stays_in_a_snapshot() {
+        tracked_link(false);
+    }
+
+    #[test]
+    fn a_directory_symlink_is_a_leaf_and_never_a_parent() {
+        tracked_link(true);
+    }
+
+    fn tracked_link(directory: bool) {
+        use super::super::{capture, restore_in_place};
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = &dir.path().join("repo");
+        fs::create_dir(root).unwrap();
+        let run = |args: &[&str]| {
+            let id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            git(root, &[], &[&id[..], args].concat()).unwrap()
+        };
+        run(&["init", "-q"]);
+        run(&["config", "core.symlinks", "true"]);
+        let alias = root.join("alias");
+        let outside = dir.path().join("outside");
+        let target = if directory {
+            "../outside"
+        } else {
+            "../outside/mine"
+        };
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("mine"), "original").unwrap();
+        let linked = if directory {
+            symlink_dir(target, &alias)
+        } else {
+            symlink_file(target, &alias)
+        };
+        if let Err(e) = &linked
+            && e.raw_os_error() == Some(1314)
+        {
+            eprintln!("creating a symbolic link requires Developer Mode or the symlink privilege");
+            return;
+        }
+        linked.unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "first"]);
+        let head = run(&["ls-tree", "-r", "HEAD"]);
+        assert!(head.starts_with(b"120000 "));
+        let before = capture(root, "before", None).unwrap();
+        assert_eq!(run(&["ls-tree", "-r", &before.tree]), head);
+        assert!(Folders::files(root, &["alias/mine".into()]).is_err());
+        may_become(root, "HEAD", &before.commit).unwrap();
+
+        if directory {
+            fs::remove_dir(&alias).unwrap();
+        } else {
+            fs::remove_file(&alias).unwrap();
+        }
+        fs::write(&alias, "regular").unwrap();
+        let after = capture(root, "after", None).unwrap();
+        restore_in_place(&before, &after).unwrap();
+        assert_eq!(fs::read_link(&alias).unwrap(), Path::new(target));
+        restore_in_place(&after, &before).unwrap();
+        assert_eq!(fs::read(&alias).unwrap(), b"regular");
+        assert_eq!(fs::read(outside.join("mine")).unwrap(), b"original");
     }
 }
