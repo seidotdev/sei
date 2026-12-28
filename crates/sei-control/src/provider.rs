@@ -446,11 +446,10 @@ impl Providers {
             return Ok(view);
         }
         self.online()?;
-        let scratch = self
-            .home
-            .join(crate::daemon::TMP)
+        let scratch = sei_os::fs::below(&self.home, crate::daemon::TMP)
+            .map_err(|e| refuse(ErrorCode::Internal, e.to_string()))?
             .join(ulid::Ulid::generate().to_string());
-        let made = fs::create_dir_all(&scratch);
+        let made = fs::create_dir(&scratch);
         let installed = match made {
             Ok(()) => harness.install(&scratch).await,
             Err(e) => Err(refuse(ErrorCode::Internal, e.to_string())),

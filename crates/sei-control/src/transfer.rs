@@ -281,7 +281,7 @@ pub fn export(home: &Path, file: &Path, passphrase: &str, to: To) -> Result<(), 
     }
     let facts = pool.facts()?;
     // The daemon empties this directory when it starts.
-    let scratch = home.join(crate::daemon::TMP);
+    let scratch = sei_os::fs::below(home, crate::daemon::TMP).map_err(failed)?;
     let scratch = scratch.join(format!("export-{}", ulid::Ulid::generate()));
     let done = (|| {
         sei_os::fs::home(&scratch).map_err(failed)?;

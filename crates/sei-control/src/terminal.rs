@@ -111,7 +111,7 @@ impl Terminals {
                 "the workspace's directory is gone",
             ));
         }
-        sei_os::fs::home(&self.home.join("run/pty")).map_err(internal)?;
+        sei_os::fs::below(&self.home, "run/pty").map_err(internal)?;
         let mut surface = WorkspaceSurface {
             id,
             workspace_id: workspace.workspace_id,

@@ -445,10 +445,13 @@ pub async fn open(home: &Path) -> Result<Near, LinkError> {
     Ok(UnixStream::connect(home.join(uds::SOCKET)).await?)
 }
 
-/// Create the Space directory as a private directory.
+/// Create the Space directory as a private directory, with those in it that a daemon empties when it
+/// starts.
 pub fn prepare_home(home: &Path) -> io::Result<PathBuf> {
     sei_os::fs::home(home)?;
-    sei_os::fs::folder(&home.join("run"))?;
+    for own in ["run/tmp", "run/w"] {
+        sei_os::fs::below(home, own)?;
+    }
     sei_os::fs::full(home)
 }
 

@@ -152,6 +152,9 @@ pub async fn run(
     let config = crate::Config::read(&state)?;
     sandbox::share(&state, &config.sandbox.read)?;
     share.hold(&state)?;
+    for own in [crate::daemon::TMP, Post::DIR] {
+        sei_os::fs::below(&state, own)?;
+    }
     if Post::at(&state, "0123456789").socket().as_os_str().len() > crate::worker::MAX_SOCKET_PATH {
         return Err(no(
             "the path of that directory is too long; choose a shorter one",
@@ -696,8 +699,9 @@ impl Machine {
             given["socket"] = json!(self.state.join(PROXY));
             values.push((sei_worker::proxy::VARIABLE.into(), given.to_string().into()));
         }
+        let tmp = sei_os::fs::below(&self.state, crate::daemon::TMP)?.join(id);
+        sei_os::fs::below(&self.state, Post::DIR)?;
         let post = Post::at(&self.state, id);
-        let tmp = self.state.join(crate::daemon::TMP).join(id);
         let window = Duration::from_secs(window);
         let mut child = command(&post, &tmp, values, window)?.spawn()?;
         let gone = || no("the Worker exited at start");

@@ -729,7 +729,8 @@ impl Runtime {
         window: Duration,
     ) -> io::Result<sei_worker::session::Loaded<Self>> {
         let id = short(session);
-        let tmp = home.join(crate::daemon::TMP).join(&id);
+        let tmp = sei_os::fs::below(home, crate::daemon::TMP)?.join(&id);
+        sei_os::fs::below(home, Post::DIR)?;
         let post = Post::at(home, &id);
         let mut child = command(&post, &tmp, values, window)?.spawn()?;
         let pid = child
@@ -773,7 +774,7 @@ impl Runtime {
         let hold = Arc::<Hold>::default();
         let link = Link::over(read, write, &hold, Vec::new());
         let post = Post::at(home, &id);
-        std::fs::create_dir_all(home.join(Post::DIR))?;
+        sei_os::fs::below(home, Post::DIR)?;
         let process = Process::There { remote, id, window };
         Ok(Self::fresh(
             session,

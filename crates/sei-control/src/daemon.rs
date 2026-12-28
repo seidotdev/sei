@@ -827,8 +827,7 @@ pub fn check_database(home: &Path) -> Result<(), SeiError> {
 /// serve it.
 pub fn check_upgrade(home: &Path) -> Result<(), DaemonError> {
     crate::provider::Config::read(home).map_err(DaemonError::Config)?;
-    let scratch = home.join(TMP);
-    std::fs::create_dir_all(&scratch).map_err(DaemonError::Io)?;
+    let scratch = sei_os::fs::below(home, TMP).map_err(DaemonError::Io)?;
     StorePool::rehearse_upgrade(home, &scratch).map_err(DaemonError::Store)
 }
 
@@ -946,11 +945,8 @@ pub async fn run(
     // daemon answers already: what was purged is out of reach since it was confirmed.
     let _ = tokio::time::timeout(Duration::from_secs(2), finish_purges(&home, &store)).await;
     // This daemon alone holds the Space now, so what no Worker uses was left by a dead one.
-    for file in std::fs::read_dir(home.join(TMP))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    let scratch = sei_os::fs::below(&home, TMP).map_err(DaemonError::Io)?;
+    for file in std::fs::read_dir(scratch).into_iter().flatten().flatten() {
         let path = file.path();
         if joined.iter().any(|(l, _)| l.runtime.tmp() == Some(&path)) {
             continue;

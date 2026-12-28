@@ -438,6 +438,38 @@ fn a_socket_that_leads_to_another_space_is_refused() {
 }
 
 #[cfg(unix)]
+/// Sei empties a folder of its own when it starts, and only that.
+#[test]
+fn nothing_outside_of_a_space_is_removed_through_a_link_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    for (n, part) in ["run", "run/tmp"].into_iter().enumerate() {
+        let (home, outside) = (
+            dir.path().join(format!("s{n}")),
+            dir.path().join(format!("o{n}")),
+        );
+        let start = || sei(Some(&home), dir.path(), &["daemon", "start"]);
+        let stop = || sei(Some(&home), dir.path(), &["daemon", "stop"]);
+        assert!(start().status.success());
+        assert!(stop().status.success());
+        wait_exit(&home);
+        for kept in ["old", "tmp/old"] {
+            fs::create_dir_all(outside.join(kept)).unwrap();
+            fs::write(outside.join(kept).join("theirs"), "").unwrap();
+        }
+        fs::remove_dir_all(home.join(part)).unwrap();
+        folder_link(&outside, &home.join(part));
+        let started = start();
+        // Whether or not it says no.
+        let _ = stop();
+        for kept in ["old/theirs", "tmp/old/theirs"] {
+            assert!(outside.join(kept).exists(), "{part}: {kept}");
+        }
+        assert!(!started.status.success(), "{part}");
+        let why = String::from_utf8_lossy(&started.stderr).into_owned();
+        assert!(why.contains("run"), "{why}");
+    }
+}
+
 #[test]
 fn back_to_back_commands_wait_for_the_previous_daemon_to_leave() {
     let dir = tempfile::tempdir().unwrap();

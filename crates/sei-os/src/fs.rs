@@ -50,6 +50,12 @@ mod system {
         Ok(about.is_dir() && is_ours(&about))
     }
 
+    /// In one that is private, so its mode does not matter.
+    pub fn is_own_folder(at: &Path) -> io::Result<bool> {
+        let about = fs::symlink_metadata(at)?;
+        Ok(about.is_dir() && about.uid() == nix::unistd::geteuid().as_raw())
+    }
+
     pub fn is_private_file(file: &File) -> io::Result<bool> {
         Ok(is_ours(&file.metadata()?))
     }
@@ -218,6 +224,8 @@ mod system {
         Ok(folder.metadata()?.is_dir() && is_private_file(&folder)?)
     }
 
+    pub use is_private_folder as is_own_folder;
+
     /// Whether it is ours, and nobody but us and Windows itself gets at it.
     pub fn is_private_file(file: &File) -> io::Result<bool> {
         let us = current_process_sid()?;
@@ -267,6 +275,24 @@ pub fn folder(at: &Path) -> io::Result<()> {
 /// Make the folder `at` for this user alone, and what it is in. One that is there stays as it is.
 pub fn home(at: &Path) -> io::Result<()> {
     system::home(at)
+}
+
+/// Make the folders that `path` names, one in another, in `home`, which is this user's alone. Fails if
+/// one of them is a link or somebody else's: it could lead anywhere, and what is in it is removed.
+pub fn below(home: &Path, path: &str) -> io::Result<PathBuf> {
+    let mut at = home.to_owned();
+    for name in path.split('/') {
+        at.push(name);
+        folder(&at)?;
+        if !system::is_own_folder(&at)? {
+            let why = format!(
+                "{} is a link or not yours alone; remove it and try again",
+                at.display()
+            );
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+        }
+    }
+    Ok(at)
 }
 
 /// Open a file for this user alone, inside of a folder that is. A link is not followed.

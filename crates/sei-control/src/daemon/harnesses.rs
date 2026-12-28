@@ -566,7 +566,7 @@ impl<'a> Room<'a> {
         api: ModelApi,
     ) -> Result<Self, SeiError> {
         let key = network::random()?;
-        let work = shared.path.join(TMP);
+        let work = sei_os::fs::below(&shared.path, TMP).map_err(internal)?;
         // Always the same ones outside of a sandbox: Codex notes in the user's settings each
         // folder that it was in.
         let (source, at) = match chain.hold {
