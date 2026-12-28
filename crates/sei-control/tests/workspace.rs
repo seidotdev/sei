@@ -1,5 +1,7 @@
 //! Workspace checkouts against real git repositories in disposable directories.
-use sei_control::workspace::{Disk, HookState, Workspaces};
+#[cfg(unix)]
+use sei_control::workspace::HookState;
+use sei_control::workspace::{Disk, Workspaces};
 use sei_store::{ProjectStore, sqlite::StorePool};
 use sei_types::{
     error::ErrorCode,

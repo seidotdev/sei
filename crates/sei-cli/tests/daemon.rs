@@ -584,9 +584,16 @@ fn windows_itself_says_that_it_runs_no_agent_yet() {
         assert!(out.status.success(), "{out:?}");
     }
     let out = run(&["project", "add", folder.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    let project: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let project = project["project_id"].as_str().unwrap();
+    let out = run(&["exec", "--project", project, "hello"]);
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{out:?}");
-    assert!(said.contains("Windows"), "{said}");
+    assert!(
+        said.contains("Windows itself cannot run programs yet"),
+        "{said}"
+    );
 }
 
 /// Two folders are the two machines. What a Space on Unix does is tested with its agents.
