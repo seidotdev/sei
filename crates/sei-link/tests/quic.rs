@@ -388,6 +388,38 @@ async fn a_device_that_is_revoked_while_it_connects_does_not_stay() {
     here.stop().await;
 }
 
+/// The Space may begin work with a device before that is told so.
+#[tokio::test]
+async fn a_space_is_not_opened_anew_while_a_device_comes_in() {
+    let here = run(Some(&here()), None, Limits::default()).await;
+    let phone = device(None, None).await;
+    here.space.set(phone.key(), Some(1));
+    let held = Arc::new(Held::default());
+    *here.space.held.lock().unwrap() = Some(held.clone());
+    let over = here.dial(&phone, Protocol::Deck).await.unwrap();
+    timeout(SOON, held.found.notified()).await.unwrap();
+    here.peer.renew_if_idle();
+    assert!(!here.peer.is_outdated());
+    held.go.notify_one();
+    echo(&over, b"hello").await.unwrap();
+
+    over.close();
+    let idle = async {
+        while !here.peer.is_outdated() {
+            here.peer.renew_if_idle();
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(LONG, idle).await.expect("it is not opened anew");
+    // Whoever comes now is not begun with.
+    let asked = here.space.asked.load(Relaxed);
+    if let Ok(late) = here.dial(&phone, Protocol::Deck).await {
+        assert!(matches!(ended(&late).await, LinkError::Unreachable(_)));
+    }
+    assert_eq!(here.space.asked.load(Relaxed), asked);
+    here.stop().await;
+}
+
 /// The notice of this one's revocation is told together with a hundred later ones.
 #[tokio::test]
 async fn no_revocation_is_missed_when_many_come_at_once() {

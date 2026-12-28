@@ -216,9 +216,13 @@ pub async fn serve<H: Host>(
                             () = place.lost() => {}
                         }
                     };
+                    // Before the host hears of it, which may begin work with it at once.
+                    let Some(guest) = guests.enter() else {
+                        return who.close();
+                    };
                     if let Some(access) = meet(&*host, &who, over).await {
                         drop(place);
-                        let _counted = guests.mind(&who);
+                        guest.mind(&who);
                         serve_paired(&host, &who, access, changed, ends).await;
                     }
                 });

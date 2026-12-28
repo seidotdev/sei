@@ -51,10 +51,7 @@ use std::{
     fs, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{
-        Arc, LazyLock, Mutex, OnceLock, Weak,
-        atomic::{AtomicUsize, Ordering::Relaxed},
-    },
+    sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
     time::{Duration, Instant, SystemTime},
 };
 use tokio::{
@@ -249,31 +246,46 @@ struct Care {
     guests: Arc<Guests>,
 }
 
-/// The paired devices that a Space serves at one relay.
-#[derive(Default)]
+/// Those that a Space has let in at one relay.
 pub(crate) struct Guests {
-    here: AtomicUsize,
+    /// `None` once it is to be opened anew: whoever comes then finds the next one.
+    here: Mutex<Option<usize>>,
     /// Told when one of them has no direct way any more.
     lost: watch::Sender<()>,
 }
 
+impl Default for Guests {
+    fn default() -> Self {
+        let (here, lost) = (Mutex::new(Some(0)), watch::Sender::default());
+        Self { here, lost }
+    }
+}
+
 impl Guests {
-    /// Count this one until the result is dropped.
-    pub(crate) fn mind(self: &Arc<Self>, over: &Connection) -> Guest {
-        self.here.fetch_add(1, Relaxed);
-        let its = self.clone();
-        when_it_falls_back(&over.inner, move || {
-            its.lost.send_replace(());
-        });
-        Guest(self.clone())
+    /// Let one more in, which counts until the result is dropped.
+    pub(crate) fn enter(self: &Arc<Self>) -> Option<Guest> {
+        *self.here.lock().unwrap().as_mut()? += 1;
+        Some(Guest(self.clone()))
     }
 }
 
 pub(crate) struct Guest(Arc<Guests>);
 
+impl Guest {
+    /// Tell when this one has no direct way any more.
+    pub(crate) fn mind(&self, over: &Connection) {
+        let all = self.0.clone();
+        when_it_falls_back(&over.inner, move || {
+            all.lost.send_replace(());
+        });
+    }
+}
+
 impl Drop for Guest {
     fn drop(&mut self) {
-        self.0.here.fetch_sub(1, Relaxed);
+        if let Some(here) = &mut *self.0.here.lock().unwrap() {
+            *here -= 1;
+        }
     }
 }
 
@@ -602,9 +614,11 @@ impl Peer {
         self.care.guests.lost.subscribe()
     }
 
-    /// Have the owner open this one anew, if it serves nobody.
+    /// Have the owner open this one anew, if nobody is here. From then on it lets nobody in.
     pub fn renew_if_idle(&self) {
-        if self.care.guests.here.load(Relaxed) == 0 {
+        let mut here = self.care.guests.here.lock().unwrap();
+        if *here == Some(0) {
+            *here = None;
             self.care.outdated.send_replace(true);
         }
     }
