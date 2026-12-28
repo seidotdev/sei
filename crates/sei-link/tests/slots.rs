@@ -6,6 +6,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr, endpoin
 use sei_crypto::PublicKey;
 use sei_link::{
     host::{self, Answer, Host, Limits},
+    local::LinkError,
     peer::{Class, Connection, Peer, Protocol, Stream},
 };
 use std::{
@@ -18,6 +19,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     net::UdpSocket,
     sync::watch,
     task::JoinSet,
@@ -48,7 +50,10 @@ impl Host for Space {
         who.closed().await;
     }
 
-    async fn stream(&self, _: &Connection, _: Class, _: Stream) {}
+    async fn stream(&self, _: &Connection, _: Class, stream: Stream) {
+        let (mut read, mut write) = tokio::io::split(stream);
+        let _ = tokio::io::copy(&mut read, &mut write).await;
+    }
 }
 
 struct Running {
@@ -244,6 +249,14 @@ async fn hold_many(here: &Running, many: usize) -> JoinSet<()> {
     all
 }
 
+async fn echo(over: &Connection) -> Result<[u8; 5], LinkError> {
+    let mut stream = over.open(Class::Control).await?;
+    stream.write_all(b"hello").await?;
+    let mut back = [0; 5];
+    stream.read_exact(&mut back).await?;
+    Ok(back)
+}
+
 /// Few places, and more that want them, so that it does not hang on how fast this machine is.
 async fn paired_devices_get_in(attack: impl AsyncFnOnce(&Running) -> JoinSet<()>) {
     let limits = Limits {
@@ -261,11 +274,8 @@ async fn paired_devices_get_in(attack: impl AsyncFnOnce(&Running) -> JoinSet<()>
             loop {
                 let made = device.connection(&here.key, &far, Protocol::Deck);
                 let over = made.await.unwrap();
-                // One that lost its place hears of it within a round trip, and comes again.
-                if timeout(Duration::from_millis(300), over.closed())
-                    .await
-                    .is_err()
-                {
+                // Only the Space can answer. One that lost its place comes again.
+                if echo(&over).await.is_ok_and(|back| back == *b"hello") {
                     break;
                 }
             }

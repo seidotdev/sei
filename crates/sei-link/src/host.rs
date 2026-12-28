@@ -73,6 +73,7 @@ pub trait Host: Send + Sync + 'static {
 #[derive(Clone, Copy)]
 pub struct Limits {
     /// Connections at once that have yet to say who they are, and as many again that pair.
+    /// None counts as one: whoever comes is always let in.
     pub unknown: usize,
     /// Time for each, from its first packet.
     pub patience: Duration,
