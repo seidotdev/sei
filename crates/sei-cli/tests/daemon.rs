@@ -526,7 +526,14 @@ fn a_space_from_a_newer_version_is_refused_with_a_reason_and_left_alone() {
     let kept = [&path, &log].map(|f| fs::read(f).unwrap());
     drop(db);
     for (file, bytes) in [&path, &log].into_iter().zip(&kept) {
-        let _ = fs::remove_file(file);
+        // Windows can still have it in use for a moment after whoever had it open has ended.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(e) = fs::remove_file(file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            assert!(Instant::now() < deadline, "{e}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
         std::io::Write::write_all(&mut sei_os::fs::create(file).unwrap(), bytes).unwrap();
     }
     assert!(!kept[1].is_empty());
