@@ -43,6 +43,7 @@ pub fn is_dead(path: &Path) -> io::Result<bool> {
         {
             Ok(true)
         }
+        Err(e) if net::is_ending(&e) => Ok(false),
         Err(e) => Err(e),
     }
 }

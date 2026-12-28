@@ -11,6 +11,13 @@ pub mod blocking {
     pub use std::os::unix::net::{UnixListener, UnixStream};
 }
 
+/// Whether `connect` failed because who listened there is just being ended, which Windows calls a
+/// lack of buffers. It passes.
+pub fn is_ending(connect: &std::io::Error) -> bool {
+    const WSAENOBUFS: i32 = 10055;
+    cfg!(windows) && connect.raw_os_error() == Some(WSAENOBUFS)
+}
+
 /// Say that nothing more comes on `stream`, and give the other end up to `within` to close it too.
 pub fn leave(stream: &UnixStream, within: std::time::Duration) {
     let Ok(mut stream) = twin(stream) else {

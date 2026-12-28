@@ -459,7 +459,10 @@ pub(crate) struct Runtime {
 /// The Worker's process, and how to reach it.
 #[cfg_attr(
     windows,
-    expect(clippy::large_enum_variant, reason = "there is one for each Worker, not many")
+    expect(
+        clippy::large_enum_variant,
+        reason = "there is one for each Worker, not many"
+    )
 )]
 enum Process {
     Here {

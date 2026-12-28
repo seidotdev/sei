@@ -494,6 +494,7 @@ async fn probe(home: &Path, keep_alive: bool, patience: Duration) -> Result<Prob
         }
         // Linux says so when the listener closed with this client still in its queue.
         Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(Probe::Leaving),
+        Err(e) if sei_os::net::is_ending(&e) => return Ok(Probe::Leaving),
         Err(e) => return Err(LinkError::Unreachable(e.to_string())),
     };
     let mut connection = Connection::over(stream);

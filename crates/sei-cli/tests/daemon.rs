@@ -315,7 +315,10 @@ fn after_a_crash_or_an_upgrade_there_is_one_daemon_again() {
     first.wait().unwrap();
     drop(connection);
     assert!(home.join(uds::SOCKET).symlink_metadata().is_ok());
-    assert!(!running(&home));
+    // Windows frees what a process had open a moment after it is gone.
+    let ended = Instant::now();
+    wait_exit(&home);
+    eprintln!("GONE AFTER {:?}", ended.elapsed());
     let starters = [(); 4].map(|()| {
         let home = home.clone();
         std::thread::spawn(move || {
