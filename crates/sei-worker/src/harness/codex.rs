@@ -20,10 +20,15 @@ use sei_types::{
     store::{Cause, HandoverState, Opened, Said},
 };
 use serde_json::{Value, json};
-use std::{io, path::PathBuf, pin::Pin, sync::Arc};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{Arc, Mutex},
+};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream},
-    process::ChildStdin,
+    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, DuplexStream},
+    process::{ChildStdin, ChildStdout},
 };
 
 /// The name under which Codex knows Sei as its model provider.
@@ -33,6 +38,11 @@ pub fn arguments(spec: &TurnSpec) -> super::Program {
     let mut args = ["app-server", "--listen", "stdio://"]
         .map(String::from)
         .to_vec();
+    if cfg!(windows) {
+        // The one of its sandboxes there that needs no administrator. By name, so that the one that
+        // was tried out is the one in use, and no weaker one takes its place.
+        args.extend(["-c", "windows.sandbox=\"mxc\""].map(String::from));
+    }
     let Some(model) = spec.model_proxy() else {
         return (args, Vec::new());
     };
@@ -58,6 +68,7 @@ async fn offer(
     mut codex: ChildStdin,
     tools: Vec<diary::Tool>,
     delegates: bool,
+    (cwd, given): (PathBuf, Given),
 ) -> io::Result<()> {
     let mut client = BufReader::new(client);
     let mut line = Vec::new();
@@ -67,15 +78,24 @@ async fn offer(
             return Ok(());
         }
         let frame = serde_json::from_slice::<Value>(&line).ok();
-        let start = frame.filter(|frame| frame["method"] == "thread/start");
-        if let Some(mut frame) = start {
-            let tools = tools.iter().map(|tool| {
-                json!({ "type": "function", "name": tool.name,
-                    "description": tool.description, "inputSchema": tool.schema })
-            });
-            frame["params"]["dynamicTools"] = tools.collect();
-            if delegates {
-                frame["params"]["environments"] = json!([]);
+        let opens = |frame: &Value| {
+            ["thread/start", "thread/resume"].contains(&frame["method"].as_str().unwrap_or(""))
+        };
+        if let Some(mut frame) = frame.filter(opens) {
+            if frame["method"] == "thread/start" {
+                let tools = tools.iter().map(|tool| {
+                    json!({ "type": "function", "name": tool.name,
+                        "description": tool.description, "inputSchema": tool.schema })
+                });
+                frame["params"]["dynamicTools"] = tools.collect();
+                if delegates {
+                    frame["params"]["environments"] = json!([]);
+                }
+            }
+            if cfg!(windows) {
+                // A thread that is resumed would keep the folders that it had.
+                frame["params"]["runtimeWorkspaceRoots"] = json!([cwd]);
+                given.lock().unwrap().asked = frame["id"].clone();
             }
             codex.write_all(format!("{frame}\n").as_bytes()).await?;
             break;
@@ -83,6 +103,40 @@ async fn offer(
         codex.write_all(&line).await?;
     }
     tokio::io::copy_buf(&mut client, &mut codex).await.map(drop)
+}
+
+/// What Codex says that a thread was given, as it came: the library drops what it does not know.
+#[derive(Default)]
+struct Answer {
+    /// The ID of the request.
+    asked: Value,
+    said: Value,
+}
+type Given = Arc<Mutex<Answer>>;
+
+/// Pass on what Codex says, and note the answer about the thread on the way.
+async fn listen(codex: ChildStdout, mut client: DuplexStream, given: Given) -> io::Result<()> {
+    let mut codex = BufReader::new(codex);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if codex.read_until(b'\n', &mut line).await? == 0 {
+            return Ok(());
+        }
+        let asked = given.lock().unwrap().asked.clone();
+        let frame = (!asked.is_null()).then(|| serde_json::from_slice::<Value>(&line).ok());
+        let answer =
+            (frame.flatten()).filter(|frame| frame["id"] == asked && frame.get("method").is_none());
+        let done = answer.is_some();
+        if let Some(mut frame) = answer {
+            given.lock().unwrap().said = frame["result"].take();
+        }
+        client.write_all(&line).await?;
+        if done {
+            break;
+        }
+    }
+    tokio::io::copy_buf(&mut codex, &mut client).await.map(drop)
 }
 
 pub struct Session {
@@ -169,29 +223,70 @@ fn params<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, (NotSent, io::E
     serde_json::from_value(v).map_err(unavailable)
 }
 
-/// On Windows, Codex says nothing when its sandbox is not set up: it only reads then, and runs
-/// without one what is allowed. So nothing begins before it says that the sandbox is ready.
+/// On Windows, Codex says nothing when it has no sandbox: it only reads then, and runs without one
+/// what is allowed. So nothing begins before it says that the sandbox is ready.
 async fn guarded(connection: &Connection) -> Result<(), (NotSent, io::Error)> {
     let asked = connection.raw_request("windowsSandbox/readiness", None);
     let status = asked.await.map_err(unavailable)?["status"].take();
     match status == "ready" {
         true => Ok(()),
-        false => Err(unavailable(
-            "Codex's sandbox is not set up on this machine. Start `codex` once and let it set that \
-             up, then try again",
-        )),
+        false => Err(unavailable(format!(
+            "Codex's own sandbox is not ready on this machine; Codex says {status}"
+        ))),
     }
 }
 
-/// Whether a thread is held as it was asked to be.
-fn is_held(thread: &Value, sandbox: &str) -> Result<(), (NotSent, io::Error)> {
-    let got = thread["sandbox"]["type"].as_str().unwrap_or("nothing");
-    match (got, sandbox) {
-        ("readOnly", "read-only") | ("workspaceWrite", "workspace-write") => Ok(()),
-        _ => Err(unavailable(format!(
-            "Codex was asked for its sandbox {sandbox} and gave {got}"
-        ))),
+/// Whether a thread got what it was asked for and no more: the user's own settings, and what a
+/// resumed thread had before, can add to it. What Codex does not say counts as wrong.
+fn is_held(
+    given: &Value,
+    spec: &TurnSpec,
+    asks: &str,
+    sandbox: &str,
+) -> Result<(), (NotSent, io::Error)> {
+    let wrong = |what: &str, got: &Value| {
+        Err(unavailable(format!(
+            "Codex gives this thread other rights than Sei asked for, so nothing was sent: {what} is \
+             {got}"
+        )))
+    };
+    let at = sei_os::fs::id(&spec.cwd).map_err(unavailable)?;
+    let is_here = |path: &Value| {
+        let id = path.as_str().map(|path| sei_os::fs::id(Path::new(path)));
+        id.is_some_and(|id| id.is_ok_and(|id| id == at))
+    };
+    let only_here = |all: &Value| all.as_array().is_some_and(|all| all.iter().all(is_here));
+    let held = &given["sandbox"];
+    let kind = match sandbox {
+        "read-only" => "readOnly",
+        _ => "workspaceWrite",
+    };
+    if held["type"] != kind {
+        return wrong("its sandbox", &held["type"]);
     }
+    if kind == "workspaceWrite" && !only_here(&held["writableRoots"]) {
+        return wrong(
+            "where it may write besides the project",
+            &held["writableRoots"],
+        );
+    }
+    // The user may have opened the network for a Session, never for a Bot.
+    if spec.delegates && held["networkAccess"] != false {
+        return wrong("its network", &held["networkAccess"]);
+    }
+    if !is_here(&given["cwd"]) {
+        return wrong("its folder", &given["cwd"]);
+    }
+    if !only_here(&given["runtimeWorkspaceRoots"]) {
+        return wrong("its folders", &given["runtimeWorkspaceRoots"]);
+    }
+    if given["approvalPolicy"] != asks {
+        return wrong("when it asks", &given["approvalPolicy"]);
+    }
+    if given["approvalsReviewer"] != "user" {
+        return wrong("who approves", &given["approvalsReviewer"]);
+    }
+    Ok(())
 }
 
 impl Session {
@@ -212,10 +307,26 @@ impl Session {
         // has a process group of its own.
         let exit = tokio::spawn(parts.wait_exit);
         let (client, passed_on) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(offer(passed_on, parts.stdin, spec.tools(), spec.delegates));
+        let given = Given::default();
+        let place = (spec.cwd.clone(), given.clone());
+        tokio::spawn(offer(
+            passed_on,
+            parts.stdin,
+            spec.tools(),
+            spec.delegates,
+            place,
+        ));
+        let stdout: Box<dyn AsyncRead + Send + Unpin> = match cfg!(windows) {
+            true => {
+                let (said, passed_on) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(listen(parts.stdout, passed_on, given.clone()));
+                Box::new(said)
+            }
+            false => Box::new(parts.stdout),
+        };
         let parts = ChildParts {
             stdin: client,
-            stdout: parts.stdout,
+            stdout,
             stderr: parts.stderr,
             wait_exit: Box::pin(async move { exit.await? }),
         };
@@ -279,7 +390,7 @@ impl Session {
             let started = started.map_err(unavailable)?;
             let thread = reply(started.response).unwrap_or_default();
             if cfg!(windows) {
-                is_held(&thread, sandbox)?;
+                is_held(&given.lock().unwrap().said, spec, asks, sandbox)?;
             }
             let opened = about(&connection, &thread).await;
             return Ok((
@@ -330,7 +441,7 @@ impl Session {
         }
         let history = history.unwrap_or_default();
         if cfg!(windows) {
-            is_held(&history, sandbox)?;
+            is_held(&given.lock().unwrap().said, spec, asks, sandbox)?;
         }
         let opened = about(&connection, &history).await;
         Ok((

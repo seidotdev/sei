@@ -19,10 +19,14 @@ not), used (report the JSON token counts behind it), calls and uncounted (ask th
 $FAKE_TURNS_LOG.calls says, each answer but the last with three commands, one after the other;
 `uncounted` reports no tokens), web (make the requests behind it, see fake_web.py). On Windows
 `windows-sandbox` beside this file says what became of its sandbox there: a readiness other than
-`ready`, or `lost` when it says ready and then only reads. With FAKE_TURNS_LOG set, every turn/start appends a
+`ready`, or a JSON object of what it says about a thread in place of the truth, where null leaves
+that out. With FAKE_TURNS_LOG set, every turn/start appends a
 line to that file, outside the workspace."""
-import json, os, queue, re, subprocess, sys, threading, time
+import io, json, os, queue, re, subprocess, sys, threading, time
 sys.dont_write_bytecode = True
+for pipe in (sys.stdin, sys.stdout):
+    if isinstance(pipe, io.TextIOWrapper):
+        pipe.reconfigure(encoding="utf-8")
 import fake_trial
 import fake_web
 
@@ -45,9 +49,16 @@ def windows_sandbox():
         return "ready"
 
 def held(params):
-    # What the real one answers about the sandbox that it was asked for.
-    asked = {"read-only": "readOnly", "workspace-write": "workspaceWrite"}.get(params.get("sandbox"), "dangerFullAccess")
-    return {"type": "readOnly" if windows_sandbox() == "lost" else asked}
+    # What the real one answers about the rights that it was asked for.
+    box = {"type": "readOnly", "networkAccess": False}
+    if params.get("sandbox") == "workspace-write":
+        box = {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False}
+    said = {"cwd": params.get("cwd"), "runtimeWorkspaceRoots": params.get("runtimeWorkspaceRoots"),
+            "approvalPolicy": params.get("approvalPolicy"),
+            "approvalsReviewer": params.get("approvalsReviewer"), "sandbox": box}
+    if windows_sandbox().startswith("{"):
+        said.update(json.loads(windows_sandbox()))
+    return {name: one for name, one in said.items() if one is not None}
 
 mode = os.environ.get("FAKE_CODEX", "edit")
 cwd = os.getcwd()
@@ -436,7 +447,7 @@ for line in sys.stdin:
         send({"id": ident, "result": {"userAgent": "codex_cli_rs/0.179.0 (fake)"}})
     elif method == "windowsSandbox/readiness":
         said = windows_sandbox()
-        send({"id": ident, "result": {"status": "ready" if said == "lost" else said}})
+        send({"id": ident, "result": {"status": "ready" if said.startswith("{") else said}})
     elif method == "config/read":
         send({"id": ident, "result": {"config": {"developer_instructions": os.environ.get("FAKE_OWN")}, "origins": {}}})
     elif method == "account/read":
@@ -487,7 +498,7 @@ for line in sys.stdin:
             sent("model:" + message["params"]["model"])
         if message["params"].get("developerInstructions"):
             sent("instructions:" + message["params"]["developerInstructions"])
-        send({"id": ident, "result": dict(about, thread={"id": thread}, sandbox=held(message["params"]), model=message["params"].get("model") or "gpt-fake")})
+        send({"id": ident, "result": dict(about, **held(message["params"]), thread={"id": thread}, model=message["params"].get("model") or "gpt-fake")})
     elif method == "thread/resume":
         reviewer = message["params"].get("approvalsReviewer")
         thread = message["params"]["threadId"]
@@ -501,7 +512,7 @@ for line in sys.stdin:
             # Rolled back or replaced: the same ID, without the turn Sei knows.
             changed = os.environ.get("FAKE_TURNS_LOG", "") and os.path.exists(os.environ["FAKE_TURNS_LOG"] + ".changed")
             turns = [] if changed else [{"id": "u1", "status": "completed", "items": []}]
-            send({"id": ident, "result": dict(about, thread={"id": thread, "turns": turns}, sandbox=held(message["params"]), model=message["params"].get("model") or "gpt-fake")})
+            send({"id": ident, "result": dict(about, **held(message["params"]), thread={"id": thread, "turns": turns}, model=message["params"].get("model") or "gpt-fake")})
     elif method == "turn/start":
         # A prompt of `fake:<mode>` picks this turn's behavior, for a daemon already running.
         prompt = (message.get("params", {}).get("input") or [{}])[0].get("text", "")

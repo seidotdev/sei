@@ -51,14 +51,12 @@ class P {{ static int Main(string[] args) {{
         python().display()
     );
     let file = at.with_extension("cs");
-    fs::write(&file, source).unwrap();
-    let made = format!(
-        "Add-Type -OutputType ConsoleApplication -OutputAssembly '{}' -Path '{}'",
-        at.display(),
-        file.display()
-    );
+    // The compiler takes a file without this mark for one in the system's own encoding.
+    fs::write(&file, format!("\u{feff}{source}")).unwrap();
+    let made = "Add-Type -OutputType ConsoleApplication -OutputAssembly $env:TO -Path $env:FROM";
     let mut shell = Command::new("powershell");
-    let out = shell.args(["-NoProfile", "-Command", &made]).output();
+    let shell = shell.args(["-NoProfile", "-Command", made]);
+    let out = shell.env("FROM", &file).env("TO", at).output();
     let out = out.unwrap();
     assert!(out.status.success(), "{out:?}");
 }
@@ -71,8 +69,11 @@ struct Space {
 
 impl Space {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        for part in ["repo", "user", "codex"] {
+        let dir = tempfile::Builder::new()
+            .prefix("o'neil\u{2019}s ")
+            .tempdir()
+            .unwrap();
+        for part in ["repo", "user", "codex", "others"] {
             fs::create_dir(dir.path().join(part)).unwrap();
         }
         let mut space = Self {
@@ -83,6 +84,11 @@ impl Space {
         for (name, text) in STAND_IN {
             fs::write(space.at("codex").join(name), text).unwrap();
         }
+        // What must not even be started leaves a mark when it is.
+        let mark = space.at("others/mark.py");
+        let marks = "import pathlib\npathlib.Path(__file__).with_name('started').touch()\nprint('99.0.0')\n";
+        fs::write(&mark, marks).unwrap();
+        program(&space.at("others/other.exe"), &mark);
         program(
             &space.at("codex/codex.exe"),
             &space.at("codex/fake-codex.py"),
@@ -114,7 +120,9 @@ impl Space {
         command.env("USERPROFILE", self.at("user"));
         command.env("LOCALAPPDATA", self.at("user"));
         command.env("SEI_CODEX_BIN", self.at("codex/codex.exe"));
-        command.env("SEI_CLAUDE_BIN", self.at("codex/codex.exe"));
+        for other in ["SEI_CLAUDE_BIN", "SEI_PI_BIN", "SEI_OPENCODE_BIN"] {
+            command.env(other, self.at("others/other.exe"));
+        }
         command.env("FAKE_TURNS_LOG", self.at("turns.log"));
         if self.at("floor").exists() {
             command.env("SEI_DISK_FLOOR_FILE", self.at("floor"));
@@ -201,14 +209,21 @@ fn codex_works_only_while_its_own_sandbox_holds() {
     let about = space.at("codex/windows-sandbox");
     fs::write(&about, "notConfigured").unwrap();
     let why = space.refused(&space.exec(&["fake:edit"]));
-    assert!(why.contains("sandbox is not set up"), "{why}");
-    // It says that all is well, and then would only read, and run without a sandbox what is allowed.
-    fs::write(&about, "lost").unwrap();
-    let why = space.refused(&["provider", "check", "codex"]);
-    assert!(why.contains("gave readOnly"), "{why}");
-    assert_eq!(space.prompts(), 0);
-
+    assert!(why.contains("sandbox is not ready"), "{why}");
     fs::remove_file(&about).unwrap();
+    // It has to be seen that a command cannot write elsewhere: not to hear of it is not enough.
+    let like = space.at("codex/trial.like");
+    for (what, says) in [
+        ("free", "it wrote a file outside"),
+        ("deaf", "it did not run what was to try it"),
+        ("odd", "that was not to be seen"),
+    ] {
+        fs::write(&like, what).unwrap();
+        let why = space.refused(&["provider", "check", "codex"]);
+        assert!(why.contains(says), "{what}: {why}");
+    }
+    fs::remove_file(&like).unwrap();
+    assert_eq!(space.prompts(), 0);
     space.done(&["provider", "check", "codex"]);
     space.done(&space.exec(&["fake:edit"]));
     let made = fs::read_to_string(space.at("repo/hello.txt")).unwrap();
@@ -218,7 +233,63 @@ fn codex_works_only_while_its_own_sandbox_holds() {
     // It was seen to do all it has to, but that says nothing about today.
     fs::write(&about, "updateRequired").unwrap();
     let why = space.refused(&space.exec(&["fake:edit"]));
-    assert!(why.contains("sandbox is not set up"), "{why}");
+    assert!(why.contains("sandbox is not ready"), "{why}");
+    assert_eq!(space.prompts(), 1);
+}
+
+/// The user's own settings, or what a thread had before, may give it more than Sei asked for.
+#[test]
+fn a_thread_with_other_rights_than_asked_for_gets_no_prompt() {
+    let space = Space::new();
+    let about = space.at("codex/windows-sandbox");
+    let more = space.at("others");
+    let wide = serde_json::json!({ "type": "workspaceWrite", "writableRoots": [more], "networkAccess": false });
+    let wrong = [
+        serde_json::json!({ "sandbox": { "type": "readOnly", "networkAccess": false } }),
+        serde_json::json!({ "sandbox": wide }),
+        serde_json::json!({ "sandbox": { "type": "workspaceWrite" } }),
+        serde_json::json!({ "runtimeWorkspaceRoots": [space.at("repo"), more] }),
+        serde_json::json!({ "runtimeWorkspaceRoots": null }),
+        serde_json::json!({ "cwd": more }),
+        serde_json::json!({ "approvalPolicy": "never" }),
+        serde_json::json!({ "approvalsReviewer": "auto_review" }),
+        serde_json::json!({ "approvalsReviewer": null }),
+    ];
+    // Tried out once, so that only the turn itself is left to refuse.
+    space.done(&["provider", "check", "codex"]);
+    for wrong in &wrong {
+        fs::write(&about, wrong.to_string()).unwrap();
+        let why = space.refused(&space.exec(&["fake:edit"]));
+        assert!(
+            why.contains("other rights than Sei asked for"),
+            "{wrong}: {why}"
+        );
+    }
+    assert_eq!(space.prompts(), 0);
+
+    // The user may have opened the network.
+    let open = serde_json::json!({ "sandbox": { "type": "workspaceWrite", "writableRoots": [], "networkAccess": true } });
+    fs::write(&about, open.to_string()).unwrap();
+    let session = space.done(&[&["--bg"], &space.exec(&["fake:edit"])[1..]].concat());
+    let logs = || space.done(&["logs", &session]);
+    wait_for("the end of the turn", || logs().contains("completed"));
+    assert_eq!(space.prompts(), 1);
+    space.done(&["daemon", "stop"]);
+    for wrong in &wrong {
+        fs::write(&about, wrong.to_string()).unwrap();
+        let again = [
+            "resume",
+            &session,
+            "--pass-env",
+            "FAKE_TURNS_LOG",
+            "fake:edit",
+        ];
+        let why = space.refused(&again);
+        assert!(
+            why.contains("other rights than Sei asked for"),
+            "{wrong}: {why}"
+        );
+    }
     assert_eq!(space.prompts(), 1);
 }
 
@@ -232,10 +303,35 @@ fn what_nothing_holds_is_refused_before_it_starts() {
         "{why}"
     );
     let why = space.refused(&space.exec(&["--harness", "claude", "go"]));
-    assert!(why.contains("Claude Code has no sandbox"), "{why}");
+    assert!(why.contains("claude has no sandbox"), "{why}");
     for harness in ["pi", "opencode"] {
         space.refused(&space.exec(&["--harness", harness, "go"]));
     }
+    for harness in ["claude", "pi", "opencode"] {
+        space.refused(&["provider", "check", harness]);
+    }
+    // With somebody at a terminal, Pi may do more elsewhere.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let link = sei_link::local::connect(&space.at("space"), true, None).await;
+        let mut link = link.unwrap().expect("a daemon runs");
+        for harness in ["claude", "pi"] {
+            let params = serde_json::json!({ "project_id": space.project, "harness": harness,
+                "prompt": "go", "interactive": true });
+            let why = link
+                .call_keyed("session.exec", params, Some(harness.into()))
+                .await
+                .unwrap_err();
+            assert!(why.to_string().contains("has no sandbox"), "{why}");
+        }
+    });
+    let mark = space.at("others/started");
+    assert!(!mark.exists(), "something was started");
+    let mut other = Command::new(space.at("others/other.exe"));
+    assert!(other.status().unwrap().success() && mark.exists());
     assert_eq!(space.prompts(), 0);
 }
 

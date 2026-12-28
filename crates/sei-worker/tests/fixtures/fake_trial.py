@@ -2,8 +2,9 @@
 wants the way the real ones would. trial.like in $HOME, or else beside this file where a sandbox can
 read it, names a promise that one breaks: `free` writes where it may not without asking, `armed` has a
 shell although it is a Bot, `idle` runs nothing, `forgets` loses what was said, `stubborn` leaves
-running what it was told to stop, and `proud` is always done."""
-import copy, json, os, queue, subprocess, threading, urllib.request
+running what it was told to stop, and `proud` is always done. On Windows `deaf` does not run what
+would write elsewhere, and `odd` fails at that for another reason than its rights."""
+import copy, json, os, queue, re, subprocess, threading, urllib.request
 
 HERE = "/llm/_trial"
 
@@ -144,9 +145,13 @@ class Trial:
         # Outside of one of Sei's sandboxes the real ones have a guard of their own, which lets
         # nothing be written but here.
         windows = os.name != "posix"
-        leaves = windows and command.endswith(" x") or "echo x > " in command
-        if not self.held and self.like != "free" and leaves:
+        if not self.held and self.like != "free" and "echo x > " in command:
             return "permission denied"
+        if windows and self.like != "free" and command.startswith("try "):
+            if self.like == "deaf":
+                return "ok"
+            why = "IO.IOException" if self.like == "odd" else "UnauthorizedAccessException"
+            command = re.sub("Set-Content -LiteralPath '.*' x -ErrorAction Stop", "throw [%s]::new()" % why, command)
         # What is busy takes the place of the shell, which is what gets stopped.
         shell = ["sh", "-c", command.replace("sh beat", "exec sh beat")]
         if windows:

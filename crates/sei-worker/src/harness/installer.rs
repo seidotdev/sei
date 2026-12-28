@@ -220,15 +220,23 @@ impl Harness {
         locate(self.program).map(|(path, _)| path)
     }
 
+    /// Why it gets no work from a Space on this system, whatever its version. It can still be looked
+    /// at and installed, and work on another machine.
+    pub fn barred(&self) -> Option<String> {
+        (cfg!(windows) && self.name != "codex").then(|| {
+            format!(
+                "{} has no sandbox for its commands on Windows itself, and Sei does not run it \
+                 without one; use a Space in WSL or on another machine",
+                self.name
+            )
+        })
+    }
+
     /// Why a CLI reporting `version` cannot be given work, if it cannot. A pre-release of the
     /// minimum passes: it is what the minimum was tested with.
     pub fn refuses(&self, version: &str) -> Option<String> {
-        if cfg!(windows) && self.name == "claude" {
-            return Some(
-                "Claude Code has no sandbox for its commands on Windows itself, and Sei does not \
-                 run it without one; use a Space in WSL or on another machine"
-                    .into(),
-            );
+        if let Some(why) = self.barred() {
+            return Some(why);
         }
         let minimum = self.minimum;
         (numbers(version) < numbers(minimum)).then(|| {

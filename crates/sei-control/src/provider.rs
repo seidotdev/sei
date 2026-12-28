@@ -498,6 +498,9 @@ impl Providers {
     ) -> Result<(PathBuf, String), SeiError> {
         let harness = installer::named(name)?;
         let unready = |why: String| refuse(ErrorCode::ProviderPreflightFailed, why);
+        if let Some(why) = harness.barred() {
+            return Err(unready(why));
+        }
         let path = match told {
             Some(path) => path.into(),
             None => harness.path().ok_or_else(|| {

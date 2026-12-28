@@ -563,6 +563,11 @@ impl Runtime {
             let why = "a Bot runs on codex or claude, whose own tools can be turned off";
             return Err(unavailable(io::Error::other(why)));
         }
+        if cfg!(windows) && !matches!(spec.engine, Engine::Codex) {
+            return Err(unavailable(io::Error::other(
+                "only codex runs on Windows itself",
+            )));
+        }
         if let Some(sandbox) = Sandbox::of(&spec.cwd).map_err(unavailable)? {
             if let Some(why) = spec.kept_out() {
                 return Err(unavailable(io::Error::other(why)));
