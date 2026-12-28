@@ -219,16 +219,22 @@ async fn connect(machine: &Arc<Machine>) -> io::Error {
                 }
                 // Whoever keeps it keeps its endpoint, which goes on asking the relay.
                 *machine.space.lock().unwrap() = None;
-                match space.closed().await {
+                let why = match space.closed().await {
                     LinkError::Refused(e) if !over_some_day(e.code) => {
                         return no(e.to_string());
                     }
-                    why @ LinkError::TurnedAway(_) => {
-                        decided(why);
-                        turned = Some((*known).clone());
+                    why @ LinkError::TurnedAway(_) => Some(why),
+                    why => {
+                        if asks {
+                            crate::log!("sei: the connection ended: {why}");
+                        }
+                        // Said while it went on directly. Its endpoint knows that, and ends with it.
+                        space.turned_away()
                     }
-                    why if asks => crate::log!("sei: the connection ended: {why}"),
-                    _ => {}
+                };
+                if let Some(why) = why {
+                    decided(why);
+                    turned = Some((*known).clone());
                 }
             }
             Err(LinkError::Refused(e)) if !over_some_day(e.code) => {

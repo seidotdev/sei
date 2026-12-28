@@ -462,6 +462,58 @@ fn a_machine_that_a_relay_blocks_asks_no_relay_again_and_still_finds_the_space_d
     assert_eq!((refused(), turned()), (before, 2));
 }
 
+/// The connection does not end for it, so the machine has to keep it in mind until that one ends.
+#[test]
+fn a_machine_that_a_relay_refuses_while_it_is_direct_asks_no_relay_afterwards() {
+    let (dir, _project, _log, _service, up) = ready();
+    let home = dir.path();
+    drop(up);
+    let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = format!("listen = \"{}\"", free.local_addr().unwrap());
+    drop(free);
+    let config = home.join("space/config.toml");
+    let is = fs::read_to_string(&config).unwrap();
+    fs::write(&config, is.replace("listen = \"127.0.0.1:0\"", &port)).unwrap();
+
+    let runtime = deck::runtime();
+    let service = relay::Service::start();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap().to_string();
+    let (at, wire) = runtime.block_on(sdk::wire(at));
+    // The library goes on for a minute with one that is given by its address.
+    let at = at.replace("127.0.0.1", "localhost");
+    let (_server, door) = runtime.block_on(relay::official_as(listener, &at));
+    let start = || {
+        let mut start = command(home, "hang", &["daemon", "start"]);
+        start.env("SEI_TEST_LOOPBACK", "1");
+        start.env("SEI_TEST_OFFICIAL", format!("{} {at}", service.url));
+        assert!(start.output().unwrap().status.success());
+        Resident(home.to_owned())
+    };
+    let up = start();
+    relay::sign_in(home, &service, 7);
+    let one = Machine::new(home, "one");
+    let said = |what: &str| {
+        let log = fs::read_to_string(one.dir.path().join("run.log"));
+        log.unwrap().matches(what).count()
+    };
+    let counts = || (said("sei: connected"), said("asks no relay any more"));
+    // Unlike `blocked`, no later endpoint of this process knows of that by itself.
+    door.shut("bad-grant");
+    wire.cut.notify_waiters();
+    wait_for("the relay to say so", || door.refused() > 0);
+    std::thread::sleep(Duration::from_secs(1));
+    let before = door.refused();
+    assert_eq!(counts(), (1, 0), "it goes on directly");
+
+    drop(up);
+    wait_for("it to say so", || counts().1 == 1);
+    std::thread::sleep(Duration::from_secs(4));
+    let _up = start();
+    wait_for("it to be there again", || counts().0 == 2);
+    assert_eq!((door.refused(), counts()), (before, (2, 1)));
+}
+
 /// As when the Space's laptop goes to another network: its relay is lost for a moment, it has another
 /// public address then, and to find that out its port is opened anew under everybody.
 #[test]

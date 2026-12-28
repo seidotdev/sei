@@ -146,8 +146,8 @@ impl Service {
 pub(super) struct Book {
     pub(super) here: HashSet<[u8; 32]>,
     pub(super) away: Vec<([u8; 32], &'static str)>,
-    /// Lets no device in any more.
-    blocks: bool,
+    /// Lets no device in any more, for this reason.
+    blocks: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -155,7 +155,11 @@ pub(super) struct Door(pub(super) Arc<Mutex<Book>>);
 
 impl Door {
     pub(super) fn block(&self) {
-        self.0.lock().unwrap().blocks = true;
+        self.shut("blocked");
+    }
+
+    pub(super) fn shut(&self, why: &'static str) {
+        self.0.lock().unwrap().blocks = Some(why);
     }
 
     /// How often it turned somebody away.
@@ -176,7 +180,7 @@ impl AccessControl for Door {
                 book.here.insert(who);
                 return Access::Allow;
             }
-            Some(Ok(Verified::Device { .. })) if book.blocks => "blocked",
+            Some(Ok(Verified::Device { .. })) if let Some(why) = book.blocks => why,
             Some(Ok(Verified::Device { space } | Verified::Provisional { space, .. }))
                 if book.here.contains(&space) =>
             {

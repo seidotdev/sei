@@ -188,7 +188,7 @@ fn may_leave(peer: &Peer) -> bool {
 }
 
 /// What the relay of `peer` decided about this device, if it did.
-fn decision(peer: &Peer) -> Option<String> {
+pub(crate) fn decision(peer: &Peer) -> Option<String> {
     match peer.relay() {
         RelayState::Refused(why) if !may_go_elsewhere(&why) => Some(why),
         _ => None,

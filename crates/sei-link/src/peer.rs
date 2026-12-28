@@ -1268,6 +1268,12 @@ impl Connection {
         self.lost(&self.inner.closed().await)
     }
 
+    /// What the relay decided about this device, also if the connection ended for another reason.
+    pub fn turned_away(&self) -> Option<LinkError> {
+        let why = crate::route::decision(self.peer.as_ref()?)?;
+        Some(turned_away(&why))
+    }
+
     fn lost(&self, e: &ConnectionError) -> LinkError {
         match (e, self.decided.get()) {
             (ConnectionError::LocallyClosed, Some(why)) => turned_away(why),
