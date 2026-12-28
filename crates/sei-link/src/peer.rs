@@ -227,6 +227,9 @@ struct Care {
     relay: Mutex<Option<RelayConfig>>,
     /// Whether the endpoint was opened without it, or gave it up, until it may be asked again.
     away: watch::Sender<bool>,
+    /// What the relay decided about this device without an end to it. This peer does not ask it again:
+    /// another grant or another relay comes with another peer, and so does whoever tries anew.
+    decided: OnceLock<String>,
     /// Where to ask for the public address, and the relay that this is for.
     stun: Mutex<Option<(String, String)>>,
     known: Mutex<Option<Known>>,
@@ -243,6 +246,11 @@ struct Care {
 }
 
 impl Care {
+    /// Whether `relay` is left alone now by the endpoint `id`.
+    fn rests(&self, id: EndpointId, relay: &RelayConfig) -> bool {
+        self.decided.get().is_some() || rests(id, relay).is_some()
+    }
+
     /// Have the public address looked at when this connection falls back to the relay.
     fn mind(self: &Arc<Self>, over: &endpoint::Connection) {
         let mut events = over.path_events();
@@ -580,6 +588,9 @@ impl Peer {
     pub fn relay(&self) -> RelayState {
         let relay = self.care.relay.lock().unwrap().clone();
         relay.map_or(RelayState::Off, |relay| {
+            if let Some(why) = self.care.decided.get() {
+                return RelayState::Refused(why.clone());
+            }
             let endpoint = self.endpoint();
             answer(endpoint.id(), &relay, &endpoint.home_relay_status().get())
         })
@@ -756,7 +767,7 @@ impl Peer {
     ) -> Result<endpoint::Connection, LinkError> {
         let relay = self.care.relay.lock().unwrap().clone();
         // To name one that is left alone would have it asked again.
-        let relay = relay.filter(|relay| rests(self.endpoint().id(), relay).is_none());
+        let relay = relay.filter(|relay| !self.care.rests(self.endpoint().id(), relay));
         let relay = relay.map(|relay| TransportAddr::Relay(relay.url));
         let direct_ways = direct.iter().copied().map(TransportAddr::Ip);
         let ways: Vec<_> = direct_ways.chain(relay).collect();
@@ -848,7 +859,7 @@ async fn open(
 ) -> Result<Endpoint, LinkError> {
     let id = key.public();
     let asked = relay.is_some();
-    let relay = relay.filter(|relay| rests(id, relay).is_none());
+    let relay = relay.filter(|relay| !care.rests(id, relay));
     care.away.send_replace(asked && relay.is_none());
     let stun = care.stun.lock().unwrap().clone();
     let stun = stun.filter(|_| listen.is_none_or(|all| all.iter().any(SocketAddr::is_ipv4)));
@@ -896,7 +907,7 @@ async fn open(
     let its = care.clone();
     let shut = Arc::new(move |name: &str| {
         let relay = its.relay.lock().unwrap().clone();
-        relay.is_some_and(|relay| relay.url.host_str() == Some(name) && rests(id, &relay).is_some())
+        relay.is_some_and(|relay| relay.url.host_str() == Some(name) && its.rests(id, &relay))
     });
     let mut builder = Endpoint::builder(presets::Minimal)
         .transport_config(transport.build())
@@ -1089,7 +1100,8 @@ async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
     }
 }
 
-/// Give the relay up if it said until when it refuses, and take it back then. The direct ways stay.
+/// Give the relay up if it said until when it refuses, and take it back then. A device gives it up for
+/// good if it decided something else about it. The direct ways stay.
 /// The library asks a relay that it lost for one more minute, so its name is not looked up either.
 // shortcut: a relay that is given by its IP address is asked for that minute.
 async fn leave_alone(endpoint: &Endpoint, care: &Care, told: &[endpoint::RelayStatus]) {
@@ -1098,15 +1110,21 @@ async fn leave_alone(endpoint: &Endpoint, care: &Care, told: &[endpoint::RelaySt
         return;
     };
     if *care.away.borrow() {
-        if rests(id, &relay).is_none() {
+        if !care.rests(id, &relay) {
             let url = relay.url.clone();
             endpoint.insert_relay(url, Arc::new(relay)).await;
             care.away.send_replace(false);
         }
         return;
     }
-    let _ = answer(id, &relay, told);
-    if rests(id, &relay).is_some() {
+    if let RelayState::Refused(why) = answer(id, &relay, told)
+        && !care.accepts
+        && !may_go_elsewhere(&why)
+        && rests(id, &relay).is_none()
+    {
+        let _ = care.decided.set(why);
+    }
+    if care.rests(id, &relay) {
         care.away.send_replace(true);
         endpoint.remove_relay(&relay.url).await;
     }

@@ -927,12 +927,20 @@ async fn a_relay_that_blocks_is_left_alone_and_one_without_the_space_is_not() {
     }
 }
 
-/// Lets all in until it is told why not, and counts who asks.
+/// Lets all in until it is told why not, and counts who asks. The one with the key in the last field
+/// is always let in and does not count.
 #[derive(Clone, Debug, Default)]
-struct Shuts(Arc<Mutex<Option<String>>>, Arc<AtomicUsize>);
+struct Shuts(
+    Arc<Mutex<Option<String>>>,
+    Arc<AtomicUsize>,
+    Arc<Mutex<Option<PublicKey>>>,
+);
 
 impl AccessControl for Shuts {
-    async fn on_connect(&self, _: &ClientRequest) -> Access {
+    async fn on_connect(&self, request: &ClientRequest) -> Access {
+        if *self.2.lock().unwrap() == Some(*request.endpoint_id().as_bytes()) {
+            return Access::Allow;
+        }
         self.1.fetch_add(1, Relaxed);
         match self.0.lock().unwrap().clone() {
             Some(why) => Access::Deny { reason: Some(why) },
@@ -1612,6 +1620,7 @@ async fn pour(
 /// A Space that waits at some of its two relays, and the folder of a device that knows both.
 struct Split {
     home: std::path::PathBuf,
+    key: PublicKey,
     /// What it sees at each relay where it waits.
     at: Vec<Arc<Greeted>>,
     _running: (tempfile::TempDir, watch::Sender<()>, watch::Sender<bool>),
@@ -1655,14 +1664,20 @@ impl Split {
                 host::serve(&peer, space, changed, closing, Limits::default()).await
             });
         }
-        let endpoint = data_encoding::BASE64.encode(&public.unwrap_or_else(key_of_nobody));
+        let key_of_space = public.unwrap_or_else(key_of_nobody);
+        let endpoint = data_encoding::BASE64.encode(&key_of_space);
         let known = json!({ "spaces": [{ "name": "work", "key": endpoint, "endpoint": endpoint,
             "device_key": data_encoding::BASE64.encode(&key()),
             "addresses": addresses, "relay_url": relays[0], "other_relays": [relays[1]] }] });
         local::prepare_home(&home).unwrap();
         identity::write_private(&home.join(spaces::FILE), &known, true).unwrap();
         let _running = (folder, told, closing);
-        Self { home, at, _running }
+        Self {
+            home,
+            key: key_of_space,
+            at,
+            _running,
+        }
     }
 
     async fn connect(&self) -> Result<local::Connection, LinkError> {
@@ -1680,28 +1695,45 @@ impl Split {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_a_relay_decides_takes_no_direct_connection_with_it() {
-    let (first, other) = (Meets::new(None).await, Meets::new(None).await);
-    let split = Split::listening(Some(&here()), [&first.url, &other.url], &[&first]).await;
-    let mut over = split.connect().await.unwrap();
-    timeout(LONG, async {
-        while over.way() == Some(Way::Relay) {
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("it goes directly");
-    let (before, elsewhere) = (first.asked(), other.asked());
-    *first.door.0.lock().unwrap() = Some("blocked".into());
-    first.cut.send_replace(());
-    // Longer than it takes to look elsewhere.
-    assert!(
-        timeout(Duration::from_secs(12), over.hear("nothing"))
-            .await
-            .is_err(),
-        "it ended"
-    );
-    assert!(first.asked() > before, "the relay said so");
-    assert_eq!((split.ended(0), other.asked()), (vec![false], elsewhere));
+    let one = async |why: &str| {
+        let (first, other) = (Meets::new(None).await, Meets::new(None).await);
+        // The library goes on for a minute with one that is given by its address.
+        let urls = [&first, &other].map(|relay| relay.url.replace("127.0.0.1", "localhost"));
+        let split = Split::listening(Some(&here()), [&urls[0], &urls[1]], &[&first]).await;
+        let mut over = split.connect().await.unwrap();
+        timeout(LONG, async {
+            while over.way() == Some(Way::Relay) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("it goes directly");
+        let (before, elsewhere) = (first.asked(), other.asked());
+        // A Space goes on asking: nobody sits there to try again.
+        *first.door.2.lock().unwrap() = Some(split.key);
+        *first.door.0.lock().unwrap() = Some(why.into());
+        first.cut.send_replace(());
+        timeout(LONG, async {
+            while first.asked() == before {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the relay says so");
+        // What was on its way still arrives.
+        sleep(SOON * 2).await;
+        let asked = first.asked();
+        // Longer than it takes to look elsewhere.
+        assert!(
+            timeout(Duration::from_secs(20), over.hear("nothing"))
+                .await
+                .is_err(),
+            "it ended: {why}"
+        );
+        assert_eq!(first.asked(), asked, "it is left alone: {why}");
+        assert_eq!((split.ended(0), other.asked()), (vec![false], elsewhere));
+    };
+    tokio::join!(one("blocked"), one("bad-grant"), one("something new"));
 }
 
 fn tomorrow(word: &str) -> String {
