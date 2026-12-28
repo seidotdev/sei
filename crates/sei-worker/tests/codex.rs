@@ -435,6 +435,26 @@ async fn an_unconfirmed_prompt_is_unknown_and_a_changed_thread_is_sent_nothing()
     assert_eq!(sent(dir.path()), ["resume:t1"]);
 }
 
+/// Sei asks for the user, but an organization's rules for Codex go first, and Codex says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_that_somebody_else_approves_for_is_sent_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    for who in ["auto_review", "unsaid"] {
+        std::fs::write(log(dir.path()) + ".reviewer", who).unwrap();
+        for (thread, opened) in [(None, "start"), (Some("t1"), "resume:t1")] {
+            let _ = std::fs::remove_file(log(dir.path()) + ".sent");
+            let (mut spec, _outs) = logged(dir.path(), "edit");
+            spec.resume_thread_id = thread.map(Into::into);
+            let why = match run_turn(&mut None, spec, pending()).await {
+                Ok(outcome) => format!("{:?} {:?}", outcome.not_sent, outcome.end),
+                Err(e) => e.to_string(),
+            };
+            assert_eq!(sent(dir.path()), [opened], "{who}");
+            assert!(why.contains("asks the user"), "{why}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn project_instructions_come_after_the_users_own() {
     let dir = tempfile::tempdir().unwrap();

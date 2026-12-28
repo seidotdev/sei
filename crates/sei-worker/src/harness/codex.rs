@@ -169,6 +169,18 @@ fn params<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, (NotSent, io::E
     serde_json::from_value(v).map_err(unavailable)
 }
 
+/// Whether it is the user who approves in a thread that asks. An organization's rules for Codex go
+/// before what Sei asked for, and an answer that does not say counts as somebody else.
+fn asks_user(thread: &Value, asks: &str) -> Result<(), (NotSent, io::Error)> {
+    match &thread["approvalsReviewer"] {
+        who if asks == "never" || who == "user" => Ok(()),
+        who => Err(unavailable(format!(
+            "Sei asks the user before Codex goes beyond its sandbox, and in this thread Codex has {who} \
+             approve that, so nothing was sent"
+        ))),
+    }
+}
+
 impl Session {
     pub async fn open(
         child: tokio::process::Child,
@@ -249,7 +261,9 @@ impl Session {
             let account = connection.subscribe_global();
             let started = connection.thread_start(params(settings)?).await;
             let started = started.map_err(unavailable)?;
-            let opened = about(&connection, &reply(started.response).unwrap_or_default()).await;
+            let thread = reply(started.response).unwrap_or_default();
+            asks_user(&thread, asks)?;
+            let opened = about(&connection, &thread).await;
             return Ok((
                 Self {
                     connection,
@@ -296,7 +310,9 @@ impl Session {
                 ));
             }
         }
-        let opened = about(&connection, &history.unwrap_or_default()).await;
+        let history = history.unwrap_or_default();
+        asks_user(&history, asks)?;
+        let opened = about(&connection, &history).await;
         Ok((
             Self {
                 connection,
