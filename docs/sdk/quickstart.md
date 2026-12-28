@@ -148,6 +148,23 @@ let (one, two) = tokio::join!(
 - **A `Client` stays with one pairing.** If the user forgets a Space and gives its name to another one, a `Client` that was used before fails with `CONFLICT`, and nothing goes to the new Space. Make a new `Client` then.
 - **An address proves nothing.** If another Space answers at a known address, such as after Linux was installed anew, the connection fails. Pair with that one if you want it.
 
+#### Revoke a device in several Spaces
+
+A lost phone has to be revoked in each Space that knows it. Let the user choose the Spaces and the device in each: it has another ID everywhere, and two devices can have the same name. Then ask each Space, and show each answer:
+
+```rust
+match windows.revoke(&device_id, "phone").await? {
+    Revoked::Yes => println!("shut out"),
+    Revoked::Refused { why } => println!("still gets in: {why}"),
+    Revoked::Unknown { why } => println!("may still get in: {why}"),
+}
+```
+
+- **Only `Yes` means that it is done**, and only in that Space. Its connections have ended there and it cannot come back. Do not say that the phone is revoked as long as one of the Spaces did not say so.
+- **What is not done is kept.** `revoking(dir)` lists it, also after your application was restarted. Show it, and call `revoke` again when the user asks to. That is safe even if the first request arrived. `give_up` takes it off the list, and the device keeps its access.
+- **A Space that is off cannot be told.** The device gets in as soon as that Space runs again. If your application starts that Space itself, use `sei daemon start --revoke <device-id>`, which does it before any device can connect. Do not start a Space only for this without asking the user.
+- **It needs the right `access.manage`** in each of these Spaces.
+
 `Client::new("~/.sei", None)`, with the full path, uses the Space on this machine. No pairing is needed there. It does not start Sei: use `sei daemon start`.
 
 The library works on macOS, iOS, Linux, Android and Windows. On Windows, a Space runs in WSL 2 or on another machine, and your application pairs with it.

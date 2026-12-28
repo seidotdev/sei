@@ -883,6 +883,9 @@ enum Daemon {
         /// ends a Linux in which no command runs, and the service with it: this one prevents that.
         #[arg(long)]
         hold: bool,
+        /// Revoke this device before any device can connect. Give it more than once for several.
+        #[arg(long, value_name = "DEVICE_ID")]
+        revoke: Vec<sei_types::id::DeviceId>,
     },
     /// Stop the service.
     Stop,
@@ -920,6 +923,8 @@ enum Daemon {
         /// Take over from the daemon of this launch.
         #[arg(long, value_name = "GENERATION")]
         replaces: Option<String>,
+        #[arg(long)]
+        revoke: Vec<sei_types::id::DeviceId>,
     },
 }
 
@@ -1241,12 +1246,13 @@ fn main() -> ExitCode {
                 offline,
                 env_stdin,
                 replaces,
+                revoke,
             } => {
                 // Detach from the launching terminal's session. On Windows it was started without.
                 #[cfg(unix)]
                 let _ = nix::unistd::setsid();
                 let ambient = launch_env(env_stdin).map_err(|e| (1, e.to_string()))?;
-                sei_control::daemon::run(&home, explicit, offline, replaces, ambient)
+                sei_control::daemon::run(&home, explicit, offline, replaces, &revoke, ambient)
                     .await
                     .map_err(|e| (e.exit_code(), e.to_string()))
             }
@@ -1254,9 +1260,10 @@ fn main() -> ExitCode {
                 offline,
                 no_worker,
                 hold,
+                revoke,
             } => {
                 async {
-                    start(&home, offline).await?;
+                    start(&home, offline, &revoke).await?;
                     if no_worker {
                         call(&home, "worker.drain", json!({ "worker": "local" }), None).await?;
                     }
@@ -2366,15 +2373,10 @@ fn space_home(flag: Option<PathBuf>) -> Option<PathBuf> {
 /// base environment, so nothing it runs inherits credentials; the rest of this environment goes
 /// over stdin into its memory, for the variables an Owner approves per project.
 fn launch(home: &Path) -> Result<Child, LinkError> {
-    launch_with(home, &[])
+    launch_with(home, &[""; 0])
 }
 
-/// It is offline from its first moment, not from when it is told so.
-fn launch_offline(home: &Path) -> Result<Child, LinkError> {
-    launch_with(home, &["--offline"])
-}
-
-fn launch_with(home: &Path, args: &[&str]) -> Result<Child, LinkError> {
+fn launch_with(home: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<Child, LinkError> {
     use std::io::Write;
     // The daemon has no terminal to explain a bad configuration or a newer Space on.
     sei_control::Config::read(home)?;
@@ -2447,8 +2449,24 @@ fn keep_streams_from_children() {
     drop(out);
 }
 
-async fn start(home: &Path, offline: bool) -> Result<(), LinkError> {
-    let start: &local::Launcher = if offline { &launch_offline } else { &launch };
+async fn start(
+    home: &Path,
+    offline: bool,
+    revoke: &[sei_types::id::DeviceId],
+) -> Result<(), LinkError> {
+    // It is offline, and lets in none of those, from its first moment and not from when it is told so.
+    let mut args: Vec<_> = offline
+        .then(|| "--offline".to_owned())
+        .into_iter()
+        .collect();
+    args.extend(
+        revoke
+            .iter()
+            .flat_map(|id| ["--revoke".to_owned(), id.to_string()]),
+    );
+    // Once for the whole process.
+    let start: &'static local::Launcher =
+        Box::leak(Box::new(move |home: &Path| launch_with(home, &args)));
     let mut connection = local::connect(home, false, Some(start))
         .await?
         .expect("started");
@@ -2460,6 +2478,12 @@ async fn start(home: &Path, offline: bool) -> Result<(), LinkError> {
         )
         .await?;
     println!("Sei daemon running (launch {generation}).");
+    // It may have run already.
+    for id in revoke {
+        let params = json!({ "device_id": id });
+        connection.call("device.revoke", params).await?;
+        println!("Revoked {id}.");
+    }
     Ok(())
 }
 

@@ -29,7 +29,25 @@ pub struct File {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     current: Option<String>,
     spaces: Vec<Known>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    revoking: Vec<Revoking>,
 }
+
+/// A device that a Space was to revoke, and that it did not say it has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Revoking {
+    /// What the Space is called here. [`LOCAL`] is the one on this machine.
+    pub space: String,
+    pub device_id: String,
+    /// What the device was called there, to show it while the Space cannot be asked.
+    pub label: String,
+    /// Why the Space said no. Else it is not known whether it heard of this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// No other Space can have this name.
+pub const LOCAL: &str = "local";
 
 /// Where Spaces are remembered: in a folder of Sei's, or where an application wants them.
 pub trait Place: Send + Sync {
@@ -157,7 +175,7 @@ pub struct Pairing(OnceLock<Known>);
 
 impl Pairing {
     /// What is known of the Space called `name`, which has to be the one of the first time.
-    fn find(&self, home: &(impl Place + ?Sized), name: &str) -> Result<Known, LinkError> {
+    pub fn find(&self, home: &(impl Place + ?Sized), name: &str) -> Result<Known, LinkError> {
         let known = find(home, name)?;
         match known.is_paired_like(self.0.get_or_init(|| known.clone())) {
             true => Ok(known),
@@ -174,9 +192,37 @@ pub fn remove(home: &(impl Place + ?Sized), name: &str) -> io::Result<()> {
     find(home, name)?;
     change(home, |file| {
         file.spaces.retain(|known| known.name != name);
+        file.revoking.retain(|one| one.space != name);
         file.current.take_if(|current| current == name);
         Ok(())
     })
+}
+
+pub fn revoking(home: &(impl Place + ?Sized)) -> io::Result<Vec<Revoking>> {
+    Ok(home.read()?.revoking)
+}
+
+/// Remember `one` in place of what was remembered of that device.
+pub fn remember(home: &(impl Place + ?Sized), one: &Revoking) -> io::Result<()> {
+    change(home, |file| {
+        file.revoking.retain(|old| !old.is_of(one));
+        file.revoking.push(one.clone());
+        Ok(())
+    })
+}
+
+/// It is revoked, or nobody wants that any more.
+pub fn settled(home: &(impl Place + ?Sized), one: &Revoking) -> io::Result<()> {
+    change(home, |file| {
+        file.revoking.retain(|old| !old.is_of(one));
+        Ok(())
+    })
+}
+
+impl Revoking {
+    fn is_of(&self, other: &Self) -> bool {
+        (&self.space, &self.device_id) == (&other.space, &other.device_id)
+    }
 }
 
 /// The Space that commands use when none is named, if it is another machine's.
@@ -187,7 +233,7 @@ pub fn current(home: &Path) -> io::Result<Option<String>> {
 /// Use a Space from now on. `local` is the one on this machine.
 pub fn switch(home: &Path, name: &str) -> io::Result<()> {
     let current = match name {
-        "local" => None,
+        LOCAL => None,
         name => Some(find(home, name)?.name),
     };
     change(home, |file| {
@@ -280,7 +326,7 @@ pub async fn pair(
         let there = file.spaces.iter().position(|known| known.name == name);
         // One from before keys changed is of no use, so this takes its place.
         let taken = there.is_some_and(|at| !file.spaces[at].endpoint.is_empty());
-        if name == "local" || name.is_empty() || taken {
+        if name == LOCAL || name.is_empty() || taken {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("the name {name:?} is taken; choose another one with --name"),

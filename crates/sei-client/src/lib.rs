@@ -18,7 +18,7 @@ use sei_client_core::{
     rpc::Heard,
 };
 pub use sei_client_core::{follow::Seen, push};
-pub use sei_link::spaces::Vault;
+pub use sei_link::spaces::{Revoking, Vault};
 use sei_link::{
     local::{self, Connection, LinkError},
     notice,
@@ -147,9 +147,30 @@ pub fn spaces(dir: &Path) -> Result<Vec<Paired>, Error> {
     all(dir)
 }
 
-/// Forget a Space in `dir`. The Space goes on knowing this device until that is revoked there.
+/// The devices that Spaces were asked to revoke with [`Client::revoke`], and did not say they have. This
+/// also holds after the application started again.
+pub fn revoking(dir: &Path) -> Result<Vec<Revoking>, Error> {
+    Ok(spaces::revoking(dir)?)
+}
+
+/// Forget a Space in `dir`, and what it was still to revoke. The Space goes on knowing this device until that is revoked there.
 pub fn forget(dir: &Path, name: &str) -> Result<(), Error> {
     Ok(spaces::remove(dir, name)?)
+}
+
+/// What became of a request to revoke a device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum Revoked {
+    Yes,
+    /// The Space said no, so the device still gets in.
+    Refused {
+        why: String,
+    },
+    /// The Space did not answer. It may have heard, or not.
+    Unknown {
+        why: String,
+    },
 }
 
 /// One Space. Requests can be made at the same time. Once it was used it stays with that pairing: if
@@ -221,6 +242,11 @@ impl Kept {
     /// As [`spaces`] does.
     pub fn spaces(&self) -> Result<Vec<Paired>, Error> {
         all(&*self.0)
+    }
+
+    /// As [`revoking`] does.
+    pub fn revoking(&self) -> Result<Vec<Revoking>, Error> {
+        Ok(spaces::revoking(&*self.0)?)
     }
 
     /// As [`forget`] does.
@@ -313,6 +339,44 @@ impl Client {
         let mut idle = self.idle.lock().unwrap();
         idle.retain(Connection::is_open);
         idle
+    }
+
+    /// Have the Space revoke a device, and say whether it did: only then are all connections of that
+    /// device ended and none is let in. Until then this is kept, so that nobody forgets that the device
+    /// may still get in: see [`revoking`]. It says so of this Space alone, and to be asked for it needs
+    /// the right `access.manage` there. To ask again is always safe.
+    pub async fn revoke(&self, device_id: &str, label: &str) -> Result<Revoked, Error> {
+        let mut one = Revoking {
+            space: self.to.pairing()?,
+            device_id: device_id.to_owned(),
+            label: label.to_owned(),
+            refused: None,
+        };
+        self.to.place(|place| spaces::remember(place, &one))?;
+        let params = serde_json::json!({ "device_id": device_id });
+        match self.once("device.revoke", params, None).await {
+            Ok(_) => {
+                self.to.place(|place| spaces::settled(place, &one))?;
+                Ok(Revoked::Yes)
+            }
+            Err(LinkError::Refused(e)) if !e.retryable => {
+                one.refused = Some(e.message.clone());
+                self.to.place(|place| spaces::remember(place, &one))?;
+                Ok(Revoked::Refused { why: e.message })
+            }
+            Err(e) => Ok(Revoked::Unknown { why: e.to_string() }),
+        }
+    }
+
+    /// Do not ask for that any more. The device may still get in.
+    pub fn give_up(&self, device_id: &str) -> Result<(), Error> {
+        let one = Revoking {
+            space: self.to.pairing()?,
+            device_id: device_id.to_owned(),
+            label: String::new(),
+            refused: None,
+        };
+        Ok(self.to.place(|place| spaces::settled(place, &one))?)
     }
 
     /// Look for the Space at the official relay too, once, and remember what it says about where it is.
@@ -507,6 +571,22 @@ fn class(request: &http::Request<Bytes>) -> Class {
 }
 
 impl To {
+    /// The name that the pairing still has here.
+    fn pairing(&self) -> Result<String, LinkError> {
+        Ok(match self {
+            Self::In(dir, name, pairing) => pairing.find(dir.as_path(), name)?.name,
+            Self::Kept(kept, name, pairing) => pairing.find(&**kept, name)?.name,
+            Self::Here(_) => spaces::LOCAL.to_owned(),
+        })
+    }
+
+    fn place<T>(&self, f: impl FnOnce(&dyn spaces::Place) -> T) -> T {
+        match self {
+            Self::In(dir, ..) | Self::Here(dir) => f(dir),
+            Self::Kept(kept, ..) => f(&**kept),
+        }
+    }
+
     async fn connect(&self, class: Class) -> Result<Connection, LinkError> {
         match self {
             Self::In(dir, name, pairing) => {

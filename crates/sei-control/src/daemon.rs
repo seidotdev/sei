@@ -17,7 +17,7 @@ use sei_types::{
     envelope::{Envelope, Flag, Reply},
     error::{ErrorCode, SeiError},
     id::{AgentId, DeviceId, HostId, ProjectId, WorkspaceId},
-    schema::{CheckoutKind, GrantTarget, Permission},
+    schema::{CheckoutKind, GrantTarget, Permission, RevocationReason},
     store::{Choice, ProjectRegistration, SessionDelegation, StoreCaller},
 };
 use serde_json::{Value, json};
@@ -853,12 +853,14 @@ async fn open(home: &Path, succeeds: bool) -> Result<StorePool, DaemonError> {
 /// `replaces` is the launch of the daemon this one takes over from, which has agreed to it.
 /// `ambient` is the launching environment less the base variables. It stays in memory: only
 /// the names an Owner approved for a project reach that project's Worker.
-/// `offline` keeps it off the public network, whatever the configuration says.
+/// `offline` keeps it off the public network, whatever the configuration says. The devices `revoke` are
+/// revoked before any device can connect.
 pub async fn run(
     home: &Path,
     explicit: bool,
     offline: bool,
     replaces: Option<String>,
+    revoke: &[DeviceId],
     ambient: std::collections::HashMap<String, String>,
 ) -> Result<(), DaemonError> {
     let config = crate::provider::Config::read(home).map_err(DaemonError::Config)?;
@@ -874,6 +876,14 @@ pub async fn run(
     let store = open(home, taken.is_some()).await?;
     // Every Space has its `@sei` from the start.
     let space = store.init_space().await.map_err(DaemonError::Init)?;
+    use sei_store::DeviceStore as _;
+    for device in (store.devices().await).map_err(DaemonError::Init)? {
+        // Whoever asked is told of one that is not there once this runs.
+        if revoke.contains(&device.id) && device.revoked_at.is_none() {
+            let done = store.revoke_device(device.id, RevocationReason::ManualRevoke);
+            done.await.map_err(DaemonError::Init)?;
+        }
+    }
     let home = sei_os::fs::full(home).map_err(DaemonError::Io)?;
     sei_worker::sandbox::share(&home, &config.sandbox.read).map_err(DaemonError::Io)?;
     let held = crate::transfer::held(&home, &store).map_err(DaemonError::Init)?;

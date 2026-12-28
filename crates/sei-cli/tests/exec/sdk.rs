@@ -1,6 +1,6 @@
 //! The client library against a real daemon, over a network that fails.
 use super::*;
-use sei_client::{Client, DeviceKind, Error, Kept, Seen};
+use sei_client::{Client, DeviceKind, Error, Kept, Revoked, Seen};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
@@ -399,6 +399,118 @@ fn what_is_meant_for_one_of_two_spaces_never_gets_to_the_other() {
         assert!(anew.call("bot.list", json!({}), None).await.is_ok());
         assert_eq!(known.len(), 2);
         assert!(windows.call("bot.list", json!({}), None).await.is_ok());
+    });
+}
+
+/// A phone was lost that two Spaces know, and one of them is off.
+#[test]
+fn a_device_is_revoked_only_where_the_space_says_so() {
+    let spaces = [space(), space()];
+    let homes = [spaces[0].0.path(), spaces[1].0.path()];
+    let start = |home: &Path| resident(home, &home.join("turns.log"));
+    homes.iter().for_each(|home| remote::configure(home, None));
+    let _on = start(homes[0]);
+    let off = start(homes[1]);
+    let [desk, phone, other] = [0; 3].map(|_| tempfile::tempdir().unwrap());
+    let runtime = deck::runtime();
+    runtime.block_on(async {
+        let ids = |home: &Path| -> Vec<String> {
+            let all = remote::devices(home).into_iter();
+            all.filter(|device| device["label"] == "phone")
+                .map(|device| device["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        for (home, name) in homes.iter().zip(["on", "off"]) {
+            let join = async |dir: &Path, label: &str, allow: &[&str]| {
+                let link = remote::invite(home, allow);
+                let pair = sei_client::pair(dir, &link, name, label, DeviceKind::Ios);
+                pair.await.unwrap();
+            };
+            join(desk.path(), "desk", &["--allow", "all"]).await;
+            join(phone.path(), "phone", &[]).await;
+        }
+        let (on, off_id) = (ids(homes[0])[0].clone(), ids(homes[1])[0].clone());
+        // Another one of the same name, that may only read.
+        let link = remote::invite(homes[0], &["--allow", "workspace.read"]);
+        let pair = sei_client::pair(other.path(), &link, "on", "phone", DeviceKind::Ios);
+        pair.await.unwrap();
+        let works = async |dir: &Path, name: &str| {
+            let client = Client::new(dir, Some(name));
+            client.call("bot.list", json!({}), None).await.is_ok()
+        };
+        let revoke = async |dir: &Path, name: &str, id: &str| {
+            let client = Client::new(dir, Some(name));
+            client.revoke(id, "phone").await.unwrap()
+        };
+        let left = |dir: &Path| sei_client::revoking(dir).unwrap();
+
+        // Who may not do that is told so, and nothing changes.
+        let said = revoke(other.path(), "on", &on).await;
+        assert!(matches!(said, Revoked::Refused { .. }), "{said:?}");
+        assert!(left(other.path())[0].refused.is_some());
+        assert!(works(phone.path(), "on").await);
+        let client = Client::new(other.path(), Some("on"));
+        client.give_up(&on).unwrap();
+        assert_eq!(left(other.path()), []);
+
+        let seen = |home: &Path, id: &str| {
+            let all = remote::devices(home).into_iter();
+            let device = all.into_iter().find(|device| device["id"] == id).unwrap();
+            (
+                device["last_seen_at"].clone(),
+                !device["revoked_at"].is_null(),
+            )
+        };
+        let (before, _) = seen(homes[1], &off_id);
+        drop(off);
+        let said = revoke(desk.path(), "off", &off_id).await;
+        assert!(matches!(said, Revoked::Unknown { .. }), "{said:?}");
+        assert_eq!(revoke(desk.path(), "on", &on).await, Revoked::Yes);
+        assert!(!works(phone.path(), "on").await);
+        assert!(works(other.path(), "on").await);
+        // The application starts again, and knows which one is still to be done.
+        let still = left(desk.path());
+        assert_eq!((&*still[0].space, &*still[0].device_id), ("off", &*off_id));
+        assert_eq!((&*still[0].label, &still[0].refused), ("phone", &None));
+        assert_eq!(still.len(), 1);
+
+        // Whoever starts that Space can have it done before the phone gets in, which tries all the time.
+        let tries = {
+            let dir = phone.path().to_owned();
+            tokio::spawn(async move {
+                let client = Client::new(dir, Some("off"));
+                while !matches!(
+                    client.call("bot.list", json!({}), None).await,
+                    Err(Error::Refused { code, .. }) if code == "DEVICE_REVOKED"
+                ) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        let stop = Resident(homes[1].to_owned());
+        // Nobody asks for it once this runs.
+        let args = ["daemon", "run", "--revoke", &off_id];
+        let mut up = command(homes[1], "hang", &args).spawn().unwrap();
+        let shut_out = tokio::time::timeout(Duration::from_secs(60), tries).await;
+        shut_out.expect("it is let in").unwrap();
+        let (last, revoked) = seen(homes[1], &off_id);
+        assert!(revoked && last == before, "it got in: {last} {before}");
+        // It runs already.
+        let args = ["daemon", "start", "--revoke", &off_id];
+        let (code, _, why) = remote::run(homes[1], &args);
+        assert_eq!(code, 0, "{why}");
+        // To ask again is safe, and now that Space says so.
+        assert_eq!(revoke(desk.path(), "off", &off_id).await, Revoked::Yes);
+        assert_eq!(left(desk.path()), []);
+        let unknown = [
+            "daemon",
+            "start",
+            "--revoke",
+            "dev_01J00000000000000000000000",
+        ];
+        assert_ne!(remote::run(homes[1], &unknown).0, 0);
+        drop(stop);
+        up.wait().unwrap();
     });
 }
 
