@@ -144,8 +144,9 @@ fn locate(program: &str) -> Option<(PathBuf, bool)> {
     let can = |m: &fs::Metadata| m.permissions().mode() & 0o111 != 0;
     #[cfg(windows)]
     let can = |_: &fs::Metadata| true;
-    let is_script = |p: &PathBuf| p.extension().is_some_and(|end| end == "cmd");
-    let runs = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.is_file() && can(&m)) && !is_script(p);
+    let runs = |p: &PathBuf| {
+        fs::metadata(p).is_ok_and(|m| m.is_file() && can(&m)) && check_program(p).is_ok()
+    };
     match there.iter().find(|p| runs(p)) {
         Some(p) => Some((p.clone(), true)),
         None => there.into_iter().next().map(|p| (p, false)),
@@ -185,8 +186,26 @@ fn expired(status: &[u8], now: jiff::Timestamp) -> bool {
     status["authMethod"] == "claude.ai" && until.is_some_and(|until| until <= now)
 }
 
-/// The version `program` reports.
+const ONLY_EXE: &str = "only a program (.exe) can be run here, not a script such as npm makes; the \
+                        vendor's own installer brings one";
+
+/// Check both discovered paths and explicit overrides before consulting the version cache.
+pub fn check_program(program: &Path) -> Result<(), &'static str> {
+    if cfg!(windows)
+        && !(program.is_absolute()
+            && program
+                .extension()
+                .is_some_and(|end| end.eq_ignore_ascii_case("exe")))
+    {
+        return Err(ONLY_EXE);
+    }
+    Ok(())
+}
+
+/// The version `program` reports. On Windows a script would go to a shell that reads a prompt as its
+/// own language, so it is not even asked.
 pub async fn version(program: &Path) -> Result<String, String> {
+    check_program(program)?;
     match ask(program, &["--version"]).await {
         Ok(out) if out.status.success() => version_in(&String::from_utf8_lossy(&out.stdout))
             .ok_or_else(|| "it reports no version".into()),
@@ -222,9 +241,7 @@ impl Harness {
                 installed_version: None,
                 signed_in: None,
                 unusable: Some(match cfg!(windows) {
-                    true => "only a program (.exe) can be run here, not a script such as npm \
-                             makes; the vendor's own installer brings one"
-                        .into(),
+                    true => ONLY_EXE.into(),
                     false => "the file there cannot be run".into(),
                 }),
             });
@@ -397,6 +414,9 @@ pub(super) async fn download(url: &str) -> Result<Vec<u8>, SeiError> {
 /// Run a vendor's own program to its end, in a group that never outlives this call.
 async fn run(program: &Path, args: &[&OsStr]) -> Result<(), SeiError> {
     let mut command = command(program, &[], Path::new("/"), &base_env()).map_err(internal)?;
+    // The Windows installer checks this even when the parent had a minimal environment.
+    #[cfg(windows)]
+    command.env("OS", "Windows_NT");
     command.args(args).stdin(std::process::Stdio::null());
     let (child, guard) = crate::process::start(command).map_err(internal)?;
     let ended = tokio::time::timeout(RUN, child.wait_with_output()).await;

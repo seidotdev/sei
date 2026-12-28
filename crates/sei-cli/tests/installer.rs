@@ -41,6 +41,7 @@ impl Machine {
         );
         let install = format!(
             r#"$ErrorActionPreference = "Stop"
+if ($env:OS -ne "Windows_NT") {{ exit 1 }}
 Get-ChildItem env: | Out-File "$env:USERPROFILE\installer.env"
 $bin = "$env:LOCALAPPDATA\Programs\OpenAI\Codex\bin"
 New-Item -ItemType Directory -Force $bin | Out-Null
@@ -105,7 +106,9 @@ fn vendor_programs_are_found_and_installed_and_what_is_there_stays() {
         &m.at("bin/codex.exe"),
         r#"Console.WriteLine("codex-cli 0.180.0");"#,
     );
-    fs::write(m.at("bin/claude.cmd"), "@echo 9.9.9").unwrap();
+    let ran = m.at("ran");
+    let script = format!("@echo 9.9.9\r\n@echo ran>\"{}\"\r\n", ran.display());
+    fs::write(m.at("bin/claude.cmd"), script).unwrap();
     let kept = m.json(&["provider", "install", "codex"]);
     assert_eq!(kept["changed"], false);
     assert_eq!(kept["installed_version"], "0.180.0");
@@ -116,6 +119,7 @@ fn vendor_programs_are_found_and_installed_and_what_is_there_stays() {
         script["unusable"].as_str().unwrap().contains("script"),
         "{script}"
     );
+    assert!(!ran.exists());
     let pi = m.sei(&["provider", "install", "pi"]);
     assert!(!pi.status.success());
     assert_eq!(m.fetched(), "");
@@ -142,4 +146,19 @@ fn vendor_programs_are_found_and_installed_and_what_is_there_stays() {
     let failed = m.sei(&["provider", "install", "claude"]);
     let said = String::from_utf8_lossy(&failed.stderr);
     assert!(said.contains("did not return an installer"), "{said}");
+}
+
+#[tokio::test]
+async fn version_checks_never_run_a_command_script() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("codex.CmD");
+    let ran = dir.path().join("ran");
+    fs::write(
+        &script,
+        format!("@echo ran>\"{}\"\r\n@echo 9.9.9\r\n", ran.display()),
+    )
+    .unwrap();
+    let result = sei_worker::harness::installer::version(&script).await;
+    assert!(!ran.exists(), "the version check ran the script");
+    assert!(result.unwrap_err().contains(".exe"));
 }

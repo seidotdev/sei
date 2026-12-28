@@ -507,6 +507,7 @@ impl Providers {
                 ))
             })?,
         };
+        installer::check_program(&path).map_err(|why| unready(why.into()))?;
         let stamp = fs::metadata(&path)
             .map(|m| stamp(&m))
             .map_err(|e| unready(format!("{}: {e}", path.display())))?;
