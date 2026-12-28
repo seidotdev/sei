@@ -238,7 +238,9 @@ impl Session {
             true => ("never", "danger-full-access"),
             false => ("on-request", "workspace-write"),
         };
-        let mut settings = json!({ "cwd": spec.cwd, "approvalPolicy": asks, "sandbox": sandbox });
+        // Without a reviewer, newer versions approve by themselves on the user's own login.
+        let mut settings = json!({ "cwd": spec.cwd, "approvalPolicy": asks,
+            "approvalsReviewer": "user", "sandbox": sandbox });
         if spec.instructions.is_some() || spec.delegates {
             // This setting replaces the user's own, so theirs goes first. When theirs cannot be
             // read, the turn does not run without them.
