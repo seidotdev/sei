@@ -131,6 +131,8 @@ pub(crate) enum Ended {
     Parked,
     /// The machine it was on has been away for too long.
     Lost,
+    /// It was ended because the disk was nearly full and nothing could make it stand still.
+    Full,
 }
 
 /// A `WorkerOnly` connection reaches only the Worker methods; every management method is
@@ -998,12 +1000,22 @@ impl Runtime {
         self.running.as_ref().map(|r| r.tmp.as_path())
     }
 
-    /// Have what still works after a turn stand still, or go on.
-    pub(crate) async fn pause(&mut self, on: bool) {
-        if let Some(running) = &self.running
-            && matches!(running.process, Process::Here { .. })
-        {
-            running.process.suspend(on).await;
+    /// Have what still works after a turn stand still, or go on. `false` when it could only be
+    /// ended, and is to be unloaded.
+    pub(crate) async fn pause(&mut self, on: bool) -> bool {
+        let Some(running) = &self.running else {
+            return true;
+        };
+        match &running.process {
+            Process::There { .. } => true,
+            process if process.can_be_held() => {
+                process.suspend(on).await;
+                true
+            }
+            process => {
+                process.kill().await;
+                false
+            }
         }
     }
 
@@ -1030,6 +1042,16 @@ impl Runtime {
         let mut leaving = host.leaving.clone();
         let mut brake = host.brake.clone();
         let mut activity = activity;
+        // Nothing could hold it once it works, so it does not begin before there is room.
+        if let (Some(_), false, Some(brake)) =
+            (&activity, running.process.can_be_held(), &mut brake)
+        {
+            let mut cancel = turn.cancel.subscribe();
+            tokio::select! {
+                _ = brake.wait_for(|low| !*low) => {}
+                _ = cancel.wait_for(|cancelled| *cancelled) => {}
+            }
+        }
         let ended = loop {
             let mut cancel = turn.cancel.subscribe();
             let mut hold = turn.hold.subscribe();
@@ -1051,10 +1073,16 @@ impl Runtime {
             };
             // Another machine looks after its own disk.
             let mut brake = (brake.as_mut()).filter(|_| matches!(process, Process::Here { .. }));
+            let full = std::sync::atomic::AtomicBool::new(false);
             let braked = async {
                 while let Some(brake) = &mut brake
                     && brake.wait_for(|low| *low).await.is_ok()
                 {
+                    if !process.can_be_held() {
+                        full.store(true, std::sync::atomic::Ordering::Relaxed);
+                        process.kill().await;
+                        break;
+                    }
                     process.suspend(true).await;
                     let _ = brake.wait_for(|low| !*low).await;
                     // An emergency stop may hold it for longer.
@@ -1078,6 +1106,11 @@ impl Runtime {
                 && matches!(ended, Ok(Ended::Gone) | Err(_))
             {
                 tree.end().await;
+            }
+            if full.load(std::sync::atomic::Ordering::Relaxed)
+                && matches!(ended, Ok(Ended::Gone) | Err(_))
+            {
+                break Ok(Ended::Full);
             }
             let Process::There { remote, id, window } = &running.process else {
                 break ended;

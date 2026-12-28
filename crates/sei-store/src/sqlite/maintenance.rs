@@ -182,10 +182,17 @@ impl Maintenance {
             )));
         } else if let Ok(Some(free)) = self.short(false) {
             let free = mb(free);
-            problems.push(Problem::new("space", format!(
-                "The disk is nearly full: {free} MB are free. The agents that work on this machine \
-                 stand still until there is more room. Free some; they then go on by themselves."
-            )));
+            let agents = if cfg!(windows) {
+                "What agents ran on this machine was ended, and nothing new begins until there is \
+                 more room. Free some; then ask again for what was interrupted."
+            } else {
+                "The agents that work on this machine stand still until there is more room. Free \
+                 some; they then go on by themselves."
+            };
+            problems.push(Problem::new(
+                "space",
+                format!("The disk is nearly full: {free} MB are free. {agents}"),
+            ));
         }
         if status.wal_bytes > LOG {
             let log = mb(status.wal_bytes);

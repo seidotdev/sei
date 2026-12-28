@@ -2060,6 +2060,7 @@ async fn one_turn(
     };
     let candidate = host.candidate;
     let away = matches!(report, Ok(crate::worker::Ended::Lost));
+    let full = matches!(report, Ok(crate::worker::Ended::Full));
     if matches!(report, Ok(crate::worker::Ended::Parked)) {
         let mut loaded = lease.loaded().take().expect("still loaded");
         loaded.runtime.context["candidate"] = json!(candidate);
@@ -2106,6 +2107,12 @@ async fn one_turn(
             "{} was away for too long; what the turn did there is not used",
             there.name
         );
+    }
+    if full {
+        settlement.outcome = sei_types::event::Outcome::Interrupted;
+        settlement.reason = "the disk is nearly full, so the turn was ended; what it changed is \
+                             kept, and it is not tried again by itself"
+            .into();
     }
     // The check has not judged a turn that only stopped at a limit.
     let rest = limit.and_then(|limit| tasks::rest(limit, place, gate));
@@ -2634,7 +2641,8 @@ pub(crate) const BRAKE: Duration = Duration::from_secs(2);
 pub(crate) const FLOOR: &str = "SEI_DISK_FLOOR_FILE";
 
 /// Have all that agents run stand still while the disk is nearly full: one command that writes
-/// without an end would otherwise take the room that Sei needs to store what happened.
+/// without an end would otherwise take the room that Sei needs to store what happened. On Windows
+/// it is ended, as nothing there can make it stand still.
 async fn brake(shared: Arc<Shared>, floor: Option<String>) {
     let mut low = false;
     // Held as long as the work in them stands still, so that no turn begins there.
@@ -2653,8 +2661,11 @@ async fn brake(shared: Arc<Shared>, floor: Option<String>) {
                     && let Some(loaded) = lease.loaded()
                     && loaded.hold.count() > 0
                 {
-                    loaded.runtime.pause(true).await;
-                    left.push((session, lease));
+                    if loaded.runtime.pause(true).await {
+                        left.push((session, lease));
+                    } else if let Some(loaded) = lease.loaded().take() {
+                        unload(&shared, loaded).await;
+                    }
                 }
             }
         }
@@ -2678,7 +2689,11 @@ async fn brake(shared: Arc<Shared>, floor: Option<String>) {
             }
         }
         if low != was {
-            let now = if low { "stands still" } else { "goes on" };
+            let now = match low {
+                true if cfg!(windows) => "was ended",
+                true => "stands still",
+                false => "goes on",
+            };
             crate::log!("sei: what agents run here {now}, for the room that the disk has");
         }
     }
