@@ -435,23 +435,44 @@ async fn an_unconfirmed_prompt_is_unknown_and_a_changed_thread_is_sent_nothing()
     assert_eq!(sent(dir.path()), ["resume:t1"]);
 }
 
-/// Sei asks for the user, but an organization's rules for Codex go first, and Codex says so.
+/// Sei asks for the user, or that nobody is asked, but an organization's rules for Codex go first,
+/// and Codex says so.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_that_somebody_else_approves_for_is_sent_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    for who in ["auto_review", "unsaid"] {
-        std::fs::write(log(dir.path()) + ".reviewer", who).unwrap();
+    let bot = dir.path().join("bots/b");
+    std::fs::create_dir_all(&bot).unwrap();
+    let cases = [
+        (false, "reviewer", "auto_review"),
+        (false, "reviewer", "unsaid"),
+        (true, "policy", "on-request"),
+        (true, "policy", "unsaid"),
+        // Nobody is asked, so it does not matter who it would be.
+        (true, "reviewer", "auto_review"),
+    ];
+    for (delegates, what, says) in cases {
+        let place = if delegates { bot.as_path() } else { dir.path() };
+        let told = format!("{}.{what}", log(place));
+        std::fs::write(&told, says).unwrap();
         for (thread, opened) in [(None, "start"), (Some("t1"), "resume:t1")] {
-            let _ = std::fs::remove_file(log(dir.path()) + ".sent");
-            let (mut spec, _outs) = logged(dir.path(), "edit");
+            let _ = std::fs::remove_file(log(place) + ".sent");
+            let (mut spec, _outs) = logged(place, "edit");
+            spec.delegates = delegates;
             spec.resume_thread_id = thread.map(Into::into);
             let why = match run_turn(&mut None, spec, pending()).await {
                 Ok(outcome) => format!("{:?} {:?}", outcome.not_sent, outcome.end),
                 Err(e) => e.to_string(),
             };
-            assert_eq!(sent(dir.path()), [opened], "{who}");
-            assert!(why.contains("asks the user"), "{why}");
+            let sent = sent(place);
+            assert_eq!(sent[0], opened, "{what} {says}: {why}");
+            if delegates && what == "reviewer" {
+                assert!(sent[1].starts_with("prompt:"), "{sent:?} {why}");
+                continue;
+            }
+            assert_eq!(sent.len(), 1, "{what} {says}: {sent:?}");
+            assert!(why.contains("so nothing was sent"), "{why}");
         }
+        std::fs::remove_file(told).unwrap();
     }
 }
 

@@ -169,14 +169,19 @@ fn params<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, (NotSent, io::E
     serde_json::from_value(v).map_err(unavailable)
 }
 
-/// Whether it is the user who approves in a thread that asks. An organization's rules for Codex go
-/// before what Sei asked for, and an answer that does not say counts as somebody else.
+/// Whether it is the user who approves in a thread, or nobody where Sei asked for that. An
+/// organization's rules for Codex go before what Sei asked for, and an answer that does not say
+/// counts as something else.
 fn asks_user(thread: &Value, asks: &str) -> Result<(), (NotSent, io::Error)> {
-    match &thread["approvalsReviewer"] {
-        who if asks == "never" || who == "user" => Ok(()),
-        who => Err(unavailable(format!(
-            "Sei asks the user before Codex goes beyond its sandbox, and in this thread Codex has {who} \
-             approve that, so nothing was sent"
+    let (what, got, wanted) = match asks {
+        "never" => ("when it asks", &thread["approvalPolicy"], asks),
+        _ => ("who approves", &thread["approvalsReviewer"], "user"),
+    };
+    match got == wanted {
+        true => Ok(()),
+        false => Err(unavailable(format!(
+            "Codex runs this thread in another way than Sei asked for, so nothing was sent: {what} is \
+             {got} and not {wanted}"
         ))),
     }
 }
