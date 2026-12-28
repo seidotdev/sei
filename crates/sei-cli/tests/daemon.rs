@@ -452,7 +452,7 @@ fn nothing_outside_of_a_space_is_removed_through_a_link_in_it() {
         assert!(start().status.success());
         assert!(stop().status.success());
         wait_exit(&home);
-        for kept in ["old", "tmp/old"] {
+        for kept in ["old", "tmp/old", "w"] {
             fs::create_dir_all(outside.join(kept)).unwrap();
             fs::write(outside.join(kept).join("theirs"), "").unwrap();
         }
@@ -461,7 +461,13 @@ fn nothing_outside_of_a_space_is_removed_through_a_link_in_it() {
         let started = start();
         // Whether or not it says no.
         let _ = stop();
-        for kept in ["old/theirs", "tmp/old/theirs"] {
+        // A daemon started directly must not remove files while looking for old Workers.
+        assert!(
+            !sei(Some(&home), dir.path(), &["daemon", "run"])
+                .status
+                .success()
+        );
+        for kept in ["old/theirs", "tmp/old/theirs", "w/theirs"] {
             assert!(outside.join(kept).exists(), "{part}: {kept}");
         }
         assert!(!started.status.success(), "{part}");

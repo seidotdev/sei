@@ -883,7 +883,8 @@ pub async fn run(
             done.await.map_err(DaemonError::Init)?;
         }
     }
-    let home = sei_os::fs::full(home).map_err(DaemonError::Io)?;
+    // A direct launch also removes stale Worker records before it empties the temporary folder.
+    let home = sei_link::local::prepare_home(home).map_err(DaemonError::Io)?;
     sei_worker::sandbox::share(&home, &config.sandbox.read).map_err(DaemonError::Io)?;
     let held = crate::transfer::held(&home, &store).map_err(DaemonError::Init)?;
     // Turns that their Workers still have go on. Every other one that the previous daemon left
