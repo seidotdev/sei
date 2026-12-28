@@ -145,6 +145,15 @@ impl Used {
         }
     }
 
+    /// The process between the host and the shell.
+    fn first(&mut self) -> u32 {
+        self.types(
+            "$own = Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\"; \
+             '<{0}={1}>' -f 'first', $own.ParentProcessId",
+        );
+        self.says("first").parse().unwrap()
+    }
+
     /// Start a program that goes on for ten minutes, and give its process ID.
     fn starts(&mut self) -> u32 {
         // The line itself does not have what is looked for.
@@ -218,17 +227,24 @@ fn a_shell_that_ends_leaves_what_has_a_window_of_its_own() {
     );
 }
 
-/// The first process in a terminal is between the host and the shell.
+#[test]
+fn if_the_first_process_dies_the_rest_does_not_go_on() {
+    let space = Space::new();
+    let mut used = Used::at(&space, &space.open());
+    let first = used.first();
+    let child = Started(used.starts());
+    drop(Started(first));
+    assert_ne!(used.ends(), None);
+    assert!(!is_there(child.0));
+    assert_eq!(space.done(&["terminal", "list"]), "");
+}
+
 #[test]
 fn closing_ends_all_even_if_the_first_process_hangs() {
     let space = Space::new();
     let id = space.open();
     let mut used = Used::at(&space, &id);
-    used.types(
-        "$own = Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\"; \
-         '<{0}={1}>' -f 'first', $own.ParentProcessId",
-    );
-    let first: u32 = used.says("first").parse().unwrap();
+    let first = used.first();
     let child = Started(used.starts());
     let hang = format!(
         "$t = Add-Type -PassThru -Name N -Namespace W -MemberDefinition \

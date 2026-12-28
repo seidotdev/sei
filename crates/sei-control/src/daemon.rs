@@ -1100,7 +1100,7 @@ pub async fn run(
     if shared.held.is_none() {
         lose_commands(&shared, None, shared.slots.keys()).await;
         (shared.workspaces.terminals.adopt().await).map_err(DaemonError::Init)?;
-        estop::enforce(&shared).await.map_err(DaemonError::Init)?;
+        let (_, _logged) = estop::enforce(&shared).await.map_err(DaemonError::Init)?;
     }
     let mut terminals = shared.workspaces.terminals.count.subscribe();
     let mut terminate = sei_os::signal::Terminate::new().map_err(DaemonError::Io)?;
@@ -1218,7 +1218,9 @@ pub async fn run(
     shared.workspaces.running.stop_all().await;
     if !leaving {
         observe::last(&shared).await;
-        shared.workspaces.terminals.stop(|_| true).await;
+        if let Err(e) = shared.workspaces.terminals.stop(|_| true).await {
+            crate::log!("sei: {}", e.message);
+        }
     }
     shared.workspaces.terminals.leave();
     drop(store);

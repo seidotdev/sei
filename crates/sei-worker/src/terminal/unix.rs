@@ -45,6 +45,11 @@ pub fn begin(_: &mut impl Write) -> io::Result<()> {
 
 pub fn over(_: &Host) {}
 
+/// Whether nothing is left to end once the first process is gone, which is the shell itself.
+pub fn is_over(_: &Host) -> bool {
+    true
+}
+
 /// Send `signal` to everything in this terminal but its first process and what that leads.
 /// The first process still runs, so whatever has this terminal is ours.
 fn signal_others(host: &Host, first: Pid, signal: Signal) -> bool {

@@ -18,7 +18,10 @@ use std::{
     io::{self, Read, Write},
     num::NonZeroU16,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{Notify, mpsc, watch};
@@ -107,6 +110,8 @@ struct Host {
     /// Daemons connected now, and when the last one left.
     owners: watch::Sender<usize>,
     stop: watch::Sender<bool>,
+    /// Whether the first process said that what it had started came to its end.
+    done: AtomicBool,
     /// How what ran in it ended, once it has.
     ended: watch::Sender<Option<Option<u32>>>,
 }
@@ -232,6 +237,7 @@ pub async fn host(spec: Spec) -> io::Result<()> {
         keys,
         owners: watch::Sender::new(0),
         stop: watch::Sender::new(false),
+        done: AtomicBool::new(false),
         ended: watch::Sender::new(None),
     });
     // The terminal's own reads and writes block, each in a thread that ends with this process.
@@ -266,6 +272,13 @@ pub async fn host(spec: Spec) -> io::Result<()> {
     loop {
         let alone = *owners.borrow_and_update() == 0;
         tokio::select! {
+            // Whoever wants it closed wants an end of all in it, also when it just ends by itself.
+            biased;
+            _ = stop.changed() => break,
+            exit = &mut exit => {
+                code = Some(exit.ok().flatten());
+                break;
+            }
             accepted = uds::accept(&listener) => {
                 if let Ok(Some(stream)) = accepted {
                     connections.spawn(serve(host.clone(), stream));
@@ -274,14 +287,9 @@ pub async fn host(spec: Spec) -> io::Result<()> {
             Some(_) = connections.join_next() => {}
             _ = owners.changed() => {}
             () = tokio::time::sleep(spec.window), if alone => break,
-            _ = stop.changed() => break,
-            exit = &mut exit => {
-                code = Some(exit.ok().flatten());
-                break;
-            }
         }
     }
-    if code.is_none() {
+    if code.is_none() || !system::is_over(&host) {
         system::end(&host, first, &mut exit).await;
         // It did not end by itself, so its code says nothing.
         code = Some(None);
@@ -321,7 +329,14 @@ async fn serve(host: Arc<Host>, mut stream: UnixStream) -> io::Result<()> {
     let role: Value = serde_json::from_slice(&role)?;
     if role["keep"] == true {
         // Only Windows asks. Nobody is served before the first process is where it can be ended.
-        return say(&mut stream, json!({})).await;
+        say(&mut stream, json!({})).await?;
+        if let Some(body) = frame::read_body(&mut stream).await?
+            && serde_json::from_slice::<Value>(&body)?["done"] == true
+        {
+            host.done.store(true, Ordering::Release);
+            say(&mut stream, json!({})).await?;
+        }
+        return Ok(());
     }
     if role["owner"] == true {
         return own(&host, stream).await;

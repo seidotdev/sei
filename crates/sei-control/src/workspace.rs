@@ -659,7 +659,7 @@ impl Workspaces {
             Err(_) => Vec::new(),
         };
         let mut stopped = self.running.stop(&key, true).await;
-        stopped.extend(self.terminals.stop_in(id, true).await);
+        stopped.extend(self.terminals.stop_in(id, true).await?);
         let workspace = self.store.settle_workspace(id).await?;
         Ok(json!({ "workspace": workspace, "hooks": hooks, "stopped": stopped }))
     }
@@ -793,7 +793,7 @@ impl Workspaces {
         }
         let key = id.to_string();
         self.running.stop(&key, false).await;
-        self.terminals.stop_in(id, false).await;
+        self.terminals.stop_in(id, false).await?;
         let disk = if !view.managed {
             Disk::Kept {
                 why: "user_directory",

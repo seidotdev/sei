@@ -12,7 +12,7 @@ use sei_os::net::UnixStream;
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use tokio::signal::windows::{ctrl_break, ctrl_c};
@@ -75,11 +75,16 @@ pub fn over(host: &Host) {
     std::thread::spawn(move || drop(pty));
 }
 
-/// End what runs in the terminal.
-pub async fn end(host: &Arc<Host>, job: Guard, exit: &mut Exit) {
+/// Whether nothing is left to end once the first process is gone: only when the shell came to its
+/// end before, and nobody wants the terminal closed. What has a window of its own then goes on.
+pub fn is_over(host: &Host) -> bool {
+    host.done.load(Ordering::Acquire) && !*host.stop.borrow()
+}
+
+/// End what runs in the terminal. Once the job is empty, the first process is gone as well.
+pub async fn end(host: &Arc<Host>, job: Guard, _: &mut Exit) {
     over(host);
     job.stop(LEAVE, Duration::ZERO).await;
-    let _ = exit.await;
 }
 
 /// Run `program` in the console of this process, once the host at `socket` has this process in its
@@ -94,9 +99,11 @@ pub async fn keep(socket: &Path, program: &[String]) -> io::Result<u32> {
     if frame::read_body(&mut host).await?.is_none() {
         return Err(failed("the terminal's host is gone"));
     }
-    drop(host);
     let status = (tokio::process::Command::new(program).args(args))
         .status()
         .await?;
+    // Without a word of it, the host ends all that is left.
+    frame::write_body(&mut host, br#"{"done":true}"#).await?;
+    frame::read_body(&mut host).await?;
     Ok(status.code().map_or(1, i32::cast_unsigned))
 }
