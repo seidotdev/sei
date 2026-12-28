@@ -714,8 +714,13 @@ async fn a_lost_direct_way_tells_of_another_network_that_nothing_else_shows() {
         if moved {
             stun.say([203, 0, 113, 9], None);
         }
+        let mut lost_ways = running.peer.lost_ways();
         between.abort();
         timeout(LONG, becomes(false)).await.expect("no way back");
+        // The Space hears of it, for what it has at other relays. Whoever serves somebody stays.
+        let told = timeout(LONG, lost_ways.changed()).await;
+        told.expect("the Space was not told").unwrap();
+        running.peer.renew_if_idle();
         // A Space that is opened anew could not tell the device so.
         let asks = usize::from(!space_asks);
         if asks > 0 {
@@ -731,6 +736,13 @@ async fn a_lost_direct_way_tells_of_another_network_that_nothing_else_shows() {
         sleep(SETTLED).await;
         assert_eq!(stun.count(), before + asks);
         device.close().await;
+        let idle = async {
+            while !running.peer.is_outdated() {
+                running.peer.renew_if_idle();
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(LONG, idle).await.expect("it is not opened anew");
         running.stop().await;
         server.shutdown().await.unwrap();
     };

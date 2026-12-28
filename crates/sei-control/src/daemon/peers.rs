@@ -33,6 +33,9 @@ const HANDOVER: Duration = Duration::from_secs(3);
 /// How long the Space still answers at a relay that it left, for devices that are to hear where it
 /// went. One that lost its connection tries again every half minute at least.
 pub(super) const BEHIND: Duration = Duration::from_secs(60);
+/// Within what time a dead link to a relay is noticed there: 15 s to the next ping and 5 s for its
+/// answer.
+const CHECKED: Duration = Duration::from_secs(20);
 /// How long connections may take to end by themselves.
 pub(super) const LEAVING: Duration = Duration::from_secs(2);
 /// The longest text with which somebody nobody knows asks to be paired.
@@ -348,6 +351,8 @@ pub(super) struct Up {
     meeting: Option<Meeting>,
     closing: watch::Sender<bool>,
     serving: tokio::task::JoinHandle<()>,
+    since: Instant,
+    lost_ways: watch::Receiver<()>,
 }
 
 impl Up {
@@ -367,6 +372,8 @@ impl Up {
             async move { host::serve(&peer, door, changed, closing, Limits::default()).await }
         });
         Ok(Self {
+            since: Instant::now(),
+            lost_ways: peer.lost_ways(),
             reached: Reached {
                 peer,
                 trouble: None,
@@ -592,6 +599,17 @@ pub(super) async fn run(shared: Arc<Shared>) {
                 let all = peers.iter().map(|peer| Box::pin(peer.outdated()));
                 futures_util::future::select_all(all).await;
             }, if !peers.is_empty() => {}
+            // The network may have another public address, and then no link to a relay works any more.
+            // The library notices within CHECKED. A device that was cut off looks at another relay
+            // before that, so those that serve nobody are opened anew.
+            () = async {
+                let all = up.iter_mut().chain(&mut more).map(|up| Box::pin(up.lost_ways.changed()));
+                let _ = futures_util::future::select_all(all).await;
+            }, if !peers.is_empty() => {
+                for up in up.iter().chain(&more).filter(|up| up.since.elapsed() > CHECKED) {
+                    up.reached.peer.renew_if_idle();
+                }
+            }
             () = async { tokio::time::sleep_until(again.expect("checked")).await },
                 if again.is_some() => {}
             () = async { let _ = closing.wait_for(|closing| *closing).await; } => {

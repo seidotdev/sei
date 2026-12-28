@@ -51,7 +51,10 @@ use std::{
     fs, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
+    sync::{
+        Arc, LazyLock, Mutex, OnceLock, Weak,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
     time::{Duration, Instant, SystemTime},
 };
 use tokio::{
@@ -243,6 +246,35 @@ struct Care {
     /// its owner, and any other one closes, which has the next call open another.
     outdated: watch::Sender<bool>,
     accepts: bool,
+    guests: Arc<Guests>,
+}
+
+/// The paired devices that a Space serves at one relay.
+#[derive(Default)]
+pub(crate) struct Guests {
+    here: AtomicUsize,
+    /// Told when one of them has no direct way any more.
+    lost: watch::Sender<()>,
+}
+
+impl Guests {
+    /// Count this one until the result is dropped.
+    pub(crate) fn mind(self: &Arc<Self>, over: &Connection) -> Guest {
+        self.here.fetch_add(1, Relaxed);
+        let its = self.clone();
+        when_it_falls_back(&over.inner, move || {
+            its.lost.send_replace(());
+        });
+        Guest(self.clone())
+    }
+}
+
+pub(crate) struct Guest(Arc<Guests>);
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        self.0.here.fetch_sub(1, Relaxed);
+    }
 }
 
 impl Care {
@@ -253,22 +285,30 @@ impl Care {
 
     /// Have the public address looked at when this connection falls back to the relay.
     fn mind(self: &Arc<Self>, over: &endpoint::Connection) {
-        let mut events = over.path_events();
-        let mut before = selected(over).is_some_and(|at| at.is_ip());
-        let (over, care) = (over.weak_handle(), self.clone());
-        tokio::spawn(async move {
-            while events.next().await.is_some() {
-                let Some(over) = over.upgrade().filter(|over| over.close_reason().is_none()) else {
-                    return;
-                };
-                let direct = selected(&over).is_some_and(|at| at.is_ip());
-                if before && !direct {
-                    care.fell_back.send_replace(());
-                }
-                before = direct;
-            }
+        let care = self.clone();
+        when_it_falls_back(over, move || {
+            care.fell_back.send_replace(());
         });
     }
+}
+
+/// Tell each time that a connection has no direct way any more, only the relay.
+fn when_it_falls_back(over: &endpoint::Connection, tell: impl Fn() + Send + 'static) {
+    let mut events = over.path_events();
+    let mut before = selected(over).is_some_and(|at| at.is_ip());
+    let over = over.weak_handle();
+    tokio::spawn(async move {
+        while events.next().await.is_some() {
+            let Some(over) = over.upgrade().filter(|over| over.close_reason().is_none()) else {
+                return;
+            };
+            let direct = selected(&over).is_some_and(|at| at.is_ip());
+            if before && !direct {
+                tell();
+            }
+            before = direct;
+        }
+    });
 }
 
 /// What outlasts an endpoint: a device opens a new one each time that it tries again.
@@ -555,6 +595,22 @@ impl Peer {
     pub async fn outdated(&self) {
         let mut told = self.care.outdated.subscribe();
         let _ = told.wait_for(|outdated| *outdated).await;
+    }
+
+    /// Told from now on when a device that is served here has no direct way any more.
+    pub fn lost_ways(&self) -> watch::Receiver<()> {
+        self.care.guests.lost.subscribe()
+    }
+
+    /// Have the owner open this one anew, if it serves nobody.
+    pub fn renew_if_idle(&self) {
+        if self.care.guests.here.load(Relaxed) == 0 {
+            self.care.outdated.send_replace(true);
+        }
+    }
+
+    pub(crate) fn guests(&self) -> Arc<Guests> {
+        self.care.guests.clone()
     }
 
     pub fn is_outdated(&self) -> bool {

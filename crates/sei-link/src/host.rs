@@ -196,7 +196,7 @@ pub async fn serve<H: Host>(
                 // one during the handshake. Many changes are told as one, and never as none.
                 let mut changed = changed.clone();
                 changed.mark_unchanged();
-                let (host, mut ends) = (host.clone(), ends.clone());
+                let (host, guests, mut ends) = (host.clone(), peer.guests(), ends.clone());
                 connections.spawn(async move {
                     let made = tokio::select! {
                         made = timeout_at(deadline, incoming) => made,
@@ -218,6 +218,7 @@ pub async fn serve<H: Host>(
                     };
                     if let Some(access) = meet(&*host, &who, over).await {
                         drop(place);
+                        let _counted = guests.mind(&who);
                         serve_paired(&host, &who, access, changed, ends).await;
                     }
                 });
