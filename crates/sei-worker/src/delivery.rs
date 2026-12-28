@@ -481,6 +481,10 @@ pub fn apply(project: &Path, line: &str, commit: &str) -> io::Result<()> {
             "something else was delivered since; look at it again",
         ));
     }
+    #[cfg(windows)]
+    let root = crate::checkpoint::toplevel(project)?;
+    #[cfg(windows)]
+    let _folders = crate::checkpoint::merging(&root, commit)?;
     git(project, &["merge", "--ff-only", "--quiet", commit]).map(drop)
 }
 

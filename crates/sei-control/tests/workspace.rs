@@ -138,6 +138,47 @@ fn junction(at: &Path, to: &Path) {
     assert!(made.unwrap().status.success());
 }
 
+#[cfg(windows)]
+#[test]
+fn neither_an_explicit_path_nor_a_delivery_follows_a_junction() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo(dir.path(), "repo", &[("a", "initial")]);
+    let outside = dir.path().join("elsewhere");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("mine"), "mine").unwrap();
+    git(&root, &["switch", "-qc", "next"]);
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/new"), "new").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "deliver"]);
+    let next = git(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["update-ref", "refs/sei/integration/main", &next]);
+    git(&root, &["switch", "-q", "main"]);
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    junction(&root.join("src"), &outside);
+    let paths = ["src".to_owned()];
+    assert!(sei_worker::checkpoint::with_paths(&root, &head, &paths, "test").is_err());
+    assert!(sei_worker::checkpoint::put_back(&root, &next, &paths, &root).is_err());
+    let sub = root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    assert!(sei_worker::delivery::apply(&sub, "main", &next).is_err());
+    assert!(sei_worker::delivery::apply(&root, "main", &next).is_err());
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), head);
+    assert!(!outside.join("new").exists());
+    assert_eq!(read(&outside.join("mine")), "mine");
+    fs::remove_dir(root.join("src")).unwrap();
+    assert!(sei_worker::checkpoint::put_back(&root, &next, &paths, &root).is_err());
+    assert!(!root.join("src").exists());
+    sei_worker::delivery::apply(&root, "main", &next).unwrap();
+    assert_eq!(read(&root.join("src/new")), "new");
+    let file = ["src/new".to_owned()];
+    assert!(sei_worker::checkpoint::put_back(&root, "missing-tree", &file, &root).is_err());
+    assert_eq!(read(&root.join("src/new")), "new");
+    fs::write(root.join("src/new"), "modified").unwrap();
+    sei_worker::checkpoint::put_back(&root, &next, &file, &root).unwrap();
+    assert_eq!(read(&root.join("src/new")), "new");
+}
+
 /// Neither going back nor deleting a worktree reaches through a junction that was made in it.
 #[cfg(windows)]
 #[tokio::test]

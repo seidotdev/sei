@@ -1048,8 +1048,16 @@ impl Runtime {
         {
             let mut cancel = turn.cancel.subscribe();
             tokio::select! {
-                _ = brake.wait_for(|low| !*low) => {}
-                _ = cancel.wait_for(|cancelled| *cancelled) => {}
+                biased;
+                _ = cancel.wait_for(|cancelled| *cancelled) => {
+                    // Do not hand out the pending claim just to send a cancel after it.
+                    return Ok(Ended::Reported(json!({
+                        "outcome": { "end": { "status": "cancelled" } }
+                    })));
+                }
+                room = brake.wait_for(|low| !*low) => {
+                    room.map_err(|_| io::Error::other("disk monitoring stopped"))?;
+                }
             }
         }
         let ended = loop {
@@ -1751,6 +1759,67 @@ mod tests {
     use sei_types::envelope::Envelope;
     #[cfg(unix)]
     use std::str::FromStr;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cancelling_while_waiting_for_disk_space_never_answers_a_claim_with_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, session) = delegated(&dir.path().join("space")).await;
+        let (daemon, mut worker) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(daemon);
+        let hold = Arc::default();
+        let mut link = Link::over(reader, writer, &hold, Vec::new());
+        link.claim = Some("ready".into());
+        let process = Process::Here {
+            pid: 0,
+            child: None,
+            tree: None,
+        };
+        let mut loaded = Runtime::fresh(
+            &session,
+            None,
+            String::new(),
+            Vec::new(),
+            process,
+            link,
+            hold,
+            dir.path().join("tmp"),
+            Post::at(dir.path(), "test"),
+        );
+        let queues = watch::channel(()).0;
+        let turn = crate::live::Turn::new(session.session_id, session.physical_session_id, true);
+        let mut host = TurnHost::new(
+            &pool,
+            &session,
+            turn.clone(),
+            &queues,
+            None,
+            watch::channel(false).1,
+            "UTC",
+        );
+        let (_low, brake) = watch::channel(true);
+        host.brake = Some(brake);
+        let mut given = false;
+        {
+            let run = loaded
+                .runtime
+                .turn(Some(json!({"prompt":"never"})), &mut host, &mut given);
+            tokio::pin!(run);
+            tokio::select! {
+                biased;
+                _ = &mut run => panic!("did not wait for disk space"),
+                () = tokio::task::yield_now() => turn.stop(),
+            }
+            tokio::select! {
+                biased;
+                frame = frame::read(&mut worker) => panic!("sent {frame:?}"),
+                end = &mut run => assert!(matches!(end, Ok(Ended::Reported(r)) if r["outcome"]["end"]["status"] == "cancelled")),
+                () = tokio::time::sleep(Duration::from_secs(5)) => panic!("did not stop"),
+            }
+        }
+        assert!(!given);
+        loaded.runtime.leave();
+    }
 
     #[tokio::test]
     async fn worker_role_connection_is_confined_to_worker_only_methods() {
