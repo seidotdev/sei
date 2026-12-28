@@ -114,7 +114,6 @@ struct Rights {
     cwd: Value,
     runtime_workspace_roots: Value,
     approval_policy: Value,
-    approvals_reviewer: Value,
 }
 
 /// What is read of a message. The rest can be a long history.
@@ -267,6 +266,18 @@ async fn guarded(connection: &Connection) -> Result<(), (NotSent, io::Error)> {
     }
 }
 
+/// Whether it is the user who approves in a thread that asks. An organization's rules for Codex go
+/// before what Sei asked for, and an answer that does not say counts as somebody else.
+fn asks_user(thread: &Value, asks: &str) -> Result<(), (NotSent, io::Error)> {
+    match &thread["approvalsReviewer"] {
+        who if asks == "never" || who == "user" => Ok(()),
+        who => Err(unavailable(format!(
+            "Sei asks the user before Codex goes beyond its sandbox, and in this thread Codex has {who} \
+             approve that, so nothing was sent"
+        ))),
+    }
+}
+
 /// Whether a thread got what it was asked for and no more: the user's own settings, and what a
 /// resumed thread had before, can add to it. What Codex does not say counts as wrong.
 fn is_held(
@@ -313,9 +324,6 @@ fn is_held(
     }
     if given.approval_policy != asks {
         return wrong("when it asks", &given.approval_policy);
-    }
-    if given.approvals_reviewer != "user" {
-        return wrong("who approves", &given.approvals_reviewer);
     }
     Ok(())
 }
@@ -423,6 +431,7 @@ impl Session {
             if cfg!(windows) {
                 is_held(&given.lock().unwrap().said, spec, asks, sandbox)?;
             }
+            asks_user(&thread, asks)?;
             let opened = about(&connection, &thread).await;
             return Ok((
                 Self {
@@ -474,6 +483,7 @@ impl Session {
         if cfg!(windows) {
             is_held(&given.lock().unwrap().said, spec, asks, sandbox)?;
         }
+        asks_user(&history, asks)?;
         let opened = about(&connection, &history).await;
         Ok((
             Self {

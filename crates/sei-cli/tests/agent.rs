@@ -261,10 +261,7 @@ fn a_thread_with_other_rights_than_asked_for_gets_no_prompt() {
     for wrong in &wrong {
         fs::write(&about, wrong.to_string()).unwrap();
         let why = space.refused(&space.exec(&["fake:edit"]));
-        assert!(
-            why.contains("other rights than Sei asked for"),
-            "{wrong}: {why}"
-        );
+        assert!(why.contains("so nothing was sent"), "{wrong}: {why}");
     }
     assert_eq!(space.prompts(), 0);
 
@@ -286,10 +283,7 @@ fn a_thread_with_other_rights_than_asked_for_gets_no_prompt() {
             "fake:edit",
         ];
         let why = space.refused(&again);
-        assert!(
-            why.contains("other rights than Sei asked for"),
-            "{wrong}: {why}"
-        );
+        assert!(why.contains("so nothing was sent"), "{wrong}: {why}");
     }
     assert_eq!(space.prompts(), 1);
 }
