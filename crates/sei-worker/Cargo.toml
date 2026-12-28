@@ -41,6 +41,8 @@ portable-pty = "0.9.0"
 vt100 = "0.18.1"
 
 [target.'cfg(windows)'.dependencies]
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
 process-wrap = { version = "11.1.0", default-features = false, features = ["creation-flags", "job-object", "kill-on-drop", "tokio1"] }
 
 [dev-dependencies]

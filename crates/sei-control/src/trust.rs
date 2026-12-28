@@ -9,16 +9,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[cfg(unix)]
 mod walk;
-#[cfg(unix)]
 pub use walk::review;
-
-/// There is no project on Windows itself yet.
-#[cfg(windows)]
-pub fn review(_: &Path) -> io::Result<Review> {
-    Err(sei_worker::process::runs_here().expect_err("this is Windows"))
-}
 
 const FILE: &str = "trusted-repos.json";
 

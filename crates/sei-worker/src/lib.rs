@@ -4,7 +4,6 @@ pub mod carry;
 pub mod checkout;
 pub mod checkpoint;
 pub mod delivery;
-#[cfg_attr(windows, path = "files/windows.rs")]
 pub mod files;
 #[cfg(target_os = "linux")]
 mod filter;
