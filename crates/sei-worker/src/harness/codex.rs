@@ -133,7 +133,7 @@ struct Answer {
 }
 type Given = Arc<Mutex<Answer>>;
 
-/// Longest message that is taken, as in the library.
+/// Longest message that is taken, as in the library, without the end of its line.
 const MAX_FRAME: usize = 64 << 20;
 
 /// Pass on what Codex says, and note the answer about the thread on the way.
@@ -151,7 +151,7 @@ async fn listen(
         if most.read_until(b'\n', &mut line).await? == 0 {
             return Ok(());
         }
-        if line.len() > MAX_FRAME {
+        if line.strip_suffix(b"\n").unwrap_or(&line).len() > MAX_FRAME {
             return Err(io::Error::other("Codex sent a message that is too long"));
         }
         let asked = given.lock().unwrap().asked.clone();
@@ -1059,15 +1059,26 @@ impl ServerRequestHandler for Approvals {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn a_message_without_an_end_is_neither_kept_nor_passed_on() {
-        let (client, mut passed_on) = tokio::io::duplex(64);
-        let codex = tokio::io::repeat(b'x').take(MAX_FRAME as u64 + 4096);
-        let heard = listen(codex, client, Given::default());
-        let heard = tokio::time::timeout(std::time::Duration::from_secs(20), heard).await;
-        assert!(heard.expect("it takes all of it").is_err());
+    /// What is passed on of a message of that length.
+    async fn passed_on(length: usize, end: &'static [u8]) -> (io::Result<()>, usize) {
+        let (client, mut passed_on) = tokio::io::duplex(1 << 20);
+        let codex = tokio::io::repeat(b'x').take(length as u64).chain(end);
         let mut rest = Vec::new();
-        passed_on.read_to_end(&mut rest).await.unwrap();
-        assert!(rest.is_empty());
+        let heard = listen(codex, client, Given::default());
+        let (heard, read) = tokio::join!(heard, passed_on.read_to_end(&mut rest));
+        read.unwrap();
+        (heard, rest.len())
+    }
+
+    #[tokio::test]
+    async fn a_message_that_is_too_long_is_neither_kept_nor_passed_on() {
+        let (heard, passed) = passed_on(MAX_FRAME, b"\n").await;
+        assert!(heard.is_ok());
+        assert_eq!(passed, MAX_FRAME + 1);
+        for (more, end) in [(1, &b"\n"[..]), (4096, b"")] {
+            let (heard, passed) = passed_on(MAX_FRAME + more, end).await;
+            assert!(heard.is_err());
+            assert_eq!(passed, 0);
+        }
     }
 }
