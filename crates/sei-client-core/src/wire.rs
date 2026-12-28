@@ -29,11 +29,12 @@ pub const REFUSED: u32 = 1;
 pub const STRANGER: u8 = 48;
 
 /// Whether another relay may be tried after one that said no with `why`: only if it says that the
-/// Space is not there, or that it is closed for everybody. Anything else can be about this device or
-/// its account, and that is not to be got around.
+/// Space is not there, that it is closed for everybody, or that the account used its share of this
+/// relay, which has another one there. Anything else can be about this device or its account, and
+/// that is not to be got around.
 pub fn may_go_elsewhere(why: &str) -> bool {
     let word = why.split(':').next().unwrap_or_default();
-    matches!(word, "space-offline" | "relay-used-up")
+    matches!(word, "space-offline" | "relay-used-up" | "share-used-up")
 }
 
 /// Why the Space closed a connection for good.

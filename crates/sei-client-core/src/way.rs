@@ -97,11 +97,17 @@ pub struct Way {
 
 impl Way {
     /// Wait until the Space does not answer here any more, and does at another of its relays. That one
-    /// is tried first from then on.
+    /// is tried first from then on. What the relay here decided about this device keeps it here.
     async fn better_elsewhere(&self) {
         let answers = || {
             let heard = self.over.stats().frame_rx;
             heard.acks + heard.path_acks
+        };
+        let mut relays = self.endpoint.home_relay_status();
+        let mut stays = || {
+            let relays = relays.get();
+            let said = relays.first().and_then(|relay| relay.auth_denied_reason());
+            said.is_some_and(|why| !may_go_elsewhere(why))
         };
         let (mut before, mut silent) = (0, 0);
         loop {
@@ -113,6 +119,9 @@ impl Way {
                 continue;
             }
             silent = 0;
+            if stays() {
+                continue;
+            }
             let others = self.known.paths.relays().filter(|url| **url != self.url);
             for url in others {
                 // This protocol does nothing there by itself.
@@ -120,7 +129,7 @@ impl Way {
                     continue;
                 };
                 probe.close().await;
-                if answers() == before {
+                if answers() == before && !stays() {
                     let at = (self.known.endpoint.clone(), url.clone());
                     LAST.with_borrow_mut(|last| last.insert(at.0, at.1));
                     return;
@@ -277,8 +286,12 @@ async fn reach(known: &Known, protocol: &[u8]) -> Result<Way, String> {
                 return Ok(way);
             }
             Err((why, elsewhere)) => {
+                // A decision tells more than that nobody was found before.
+                if !elsewhere {
+                    return Err(why);
+                }
                 let why = first.get_or_insert(why);
-                if !more || !elsewhere {
+                if !more {
                     return Err(why.clone());
                 }
             }

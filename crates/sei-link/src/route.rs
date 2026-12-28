@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, Weak},
     time::Duration,
 };
 use tokio::time::{sleep, timeout};
@@ -46,12 +46,12 @@ impl Route {
         for (n, relay) in order.iter().enumerate() {
             let peer = self.peer(relay).await?;
             let more = n + 1 < order.len();
-            match self.dial(&peer, protocol, more).await {
+            match self.dial(&peer, &self.direct, protocol, more).await {
                 Ok(over) => {
                     LAST.lock().unwrap().insert(self.host, relay.url.clone());
                     if protocol != Protocol::Pair {
                         let (at, over) = (relay.url.clone(), over.seen_from_afar());
-                        tokio::spawn(self.stand_by(at, over));
+                        tokio::spawn(self.stand_by(at, Arc::downgrade(&peer), over));
                     }
                     return Ok(over);
                 }
@@ -85,10 +85,11 @@ impl Route {
     async fn dial(
         &self,
         peer: &Arc<Peer>,
+        direct: &[SocketAddr],
         protocol: Protocol,
         more: bool,
     ) -> Result<Connection, LinkError> {
-        let dial = peer.connection(&self.host, &self.direct, protocol);
+        let dial = peer.connection(&self.host, direct, protocol);
         if !more {
             return dial.await;
         }
@@ -108,8 +109,10 @@ impl Route {
 
     /// The library takes half a minute to give a connection up, and nothing is lost if it recovers.
     /// So this one ends only after the Space has answered at another relay. Whoever used it then comes
-    /// again, and finds that one first.
-    async fn stand_by(self, at: String, over: Afar) {
+    /// again, and finds that one first. What the relay of `peer` decided about this device keeps it
+    /// where it is.
+    async fn stand_by(self, at: String, peer: Weak<Peer>, over: Afar) {
+        let stays = || peer.upgrade().is_none_or(|peer| !passes(&peer));
         let (mut before, mut silent) = (0, 0);
         loop {
             sleep(LISTEN).await;
@@ -123,17 +126,21 @@ impl Route {
                 continue;
             }
             silent = 0;
+            if stays() {
+                continue;
+            }
             for relay in self.relays.iter().filter(|relay| relay.url != at) {
                 let Ok(peer) = self.peer(relay).await else {
                     continue;
                 };
                 // This protocol does nothing there by itself. A machine that runs Sessions would take
-                // the place of the one that is there.
-                let Ok(probe) = self.dial(&peer, Protocol::Pair, true).await else {
+                // the place of the one that is there. An answer that came directly would say nothing of
+                // the relay.
+                let Ok(probe) = self.dial(&peer, &[], Protocol::Pair, true).await else {
                     continue;
                 };
                 probe.close();
-                if over.answers() == Some(before) {
+                if over.answers() == Some(before) && !stays() {
                     LAST.lock().unwrap().insert(self.host, relay.url.clone());
                     over.close();
                     sleep(HANDOVER).await;
@@ -147,8 +154,13 @@ impl Route {
 
 /// Whether another relay may be tried after the one of `peer` did not lead to the Space.
 fn may_leave(peer: &Peer) -> bool {
+    passes(peer) && !peer.relay_taken()
+}
+
+/// Whether the relay of `peer` did not say no to this device in particular.
+fn passes(peer: &Peer) -> bool {
     match peer.relay() {
         RelayState::Refused(why) => may_go_elsewhere(&why),
-        _ => !peer.relay_taken(),
+        _ => true,
     }
 }

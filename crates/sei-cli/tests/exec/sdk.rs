@@ -32,7 +32,7 @@ pub(super) struct Trouble {
     pub(super) came: AtomicUsize,
     pub(super) spared: AtomicUsize,
     /// End what goes over it now.
-    cut: tokio::sync::Notify,
+    pub(super) cut: tokio::sync::Notify,
 }
 
 /// A way to `to` that can fail.

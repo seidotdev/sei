@@ -1545,6 +1545,8 @@ struct Meets {
     url: String,
     door: Shuts,
     silent: watch::Sender<bool>,
+    /// Ends all that goes through it now.
+    cut: watch::Sender<()>,
     _server: Server,
 }
 
@@ -1558,21 +1560,29 @@ impl Meets {
         let port = outer.local_addr().unwrap().port();
         let (_server, relay) = relay_as(inner, door.clone(), port).await;
         let silent = watch::Sender::new(false);
-        let hush = silent.clone();
+        let cut = watch::Sender::new(());
+        let (hush, cuts) = (silent.clone(), cut.clone());
         tokio::spawn(async move {
             while let Ok((near, _)) = outer.accept().await {
                 let Ok(far) = tokio::net::TcpStream::connect(to).await else {
                     return;
                 };
                 let ((nr, nw), (fr, fw)) = (near.into_split(), far.into_split());
-                tokio::spawn(pour(nr, fw, hush.subscribe()));
-                tokio::spawn(pour(fr, nw, hush.subscribe()));
+                let (there, back) = (hush.subscribe(), hush.subscribe());
+                let mut cut = cuts.subscribe();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = async { tokio::join!(pour(nr, fw, there), pour(fr, nw, back)) } => {}
+                        _ = cut.changed() => {}
+                    }
+                });
             }
         });
         Self {
             url: relay.url,
             door,
             silent,
+            cut,
             _server,
         }
     }
@@ -1663,6 +1673,7 @@ async fn a_space_is_found_at_the_other_one_of_its_relays_and_there_first_from_th
         let says = match what {
             "it is not there" => Some("space-offline".to_owned()),
             "the relay is used up" => Some(tomorrow("relay-used-up")),
+            "the share is used up" => Some(tomorrow("share-used-up")),
             _ => None,
         };
         let first = Meets::new(says.as_deref()).await;
@@ -1709,6 +1720,7 @@ async fn a_space_is_found_at_the_other_one_of_its_relays_and_there_first_from_th
     tokio::join!(
         one("it is not there"),
         one("the relay is used up"),
+        one("the share is used up"),
         one("the relay is gone"),
         one("the relay is silent"),
     );
@@ -1735,7 +1747,6 @@ async fn what_one_relay_decided_about_a_device_is_not_got_around_at_the_other() 
         "expired".into(),
         "sign-in-needed".into(),
         "something of a later version".into(),
-        tomorrow("share-used-up"),
         // It does not say whose month that was.
         tomorrow("month-used-up"),
     ];
@@ -1786,5 +1797,30 @@ async fn a_connection_moves_to_the_other_relay_only_when_the_space_answers_there
         assert!(split.at[1].seen.lock().unwrap().is_empty());
         drop(over);
     };
-    tokio::join!(nothing_wrong, first_falls_silent, both_fall_silent);
+    // What the relay says to all who come again after it lost them.
+    let first_says = async |why: String, moves: bool| {
+        let (first, other, split) = both().await;
+        let _over = split.connect().await.unwrap();
+        let before = other.asked();
+        *first.door.0.lock().unwrap() = Some(why.clone());
+        first.cut.send_replace(());
+        let since = Instant::now();
+        let moved = || !split.at[1].seen.lock().unwrap().is_empty();
+        // Longer than it takes to move, and shorter than the library waits.
+        while !moved() && since.elapsed() < Duration::from_secs(16) {
+            sleep(Duration::from_millis(100)).await;
+            // It waits for as long as the way it has is silent.
+            let _ = timeout(SOON, spaces::connect(&*split.home, "work")).await;
+        }
+        assert_eq!(moved(), moves, "{why}");
+        assert_eq!(other.asked() > before, moves, "{why}");
+    };
+    tokio::join!(
+        nothing_wrong,
+        first_falls_silent,
+        both_fall_silent,
+        first_says(tomorrow("share-used-up"), true),
+        first_says("blocked".into(), false),
+        first_says("something of a later version".into(), false),
+    );
 }

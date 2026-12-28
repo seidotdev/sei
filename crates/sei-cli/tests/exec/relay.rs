@@ -146,6 +146,8 @@ impl Service {
 pub(super) struct Book {
     pub(super) here: HashSet<[u8; 32]>,
     pub(super) away: Vec<([u8; 32], &'static str)>,
+    /// Lets no device in any more.
+    blocks: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -163,6 +165,7 @@ impl AccessControl for Door {
                 book.here.insert(who);
                 return Access::Allow;
             }
+            Some(Ok(Verified::Device { .. })) if book.blocks => "blocked",
             Some(Ok(Verified::Device { space } | Verified::Provisional { space, .. }))
                 if book.here.contains(&space) =>
             {
@@ -771,4 +774,86 @@ async fn a_space_waits_at_both_official_relays_and_an_application_that_loses_one
     // It is told there, and has no way then.
     assert!(elsewhere.come().await.is_err());
     assert_eq!(elsewhere.known.paths.relays().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_web_page_goes_on_at_the_other_official_relay_when_the_first_falls_silent() {
+    page_at_two_relays(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_web_page_that_one_official_relay_blocks_does_not_go_to_the_other() {
+    page_at_two_relays(true).await;
+}
+
+/// `SEI_WEB_SDK` is a folder where the npm package is installed; see `scripts/check-web.sh`.
+async fn page_at_two_relays(blocks: bool) {
+    let Some(app) = std::env::var_os("SEI_WEB_SDK").map(PathBuf::from) else {
+        eprintln!("skipped: SEI_WEB_SDK is not set");
+        return;
+    };
+    let (dir, _repo, project) = space();
+    let dir = dir.path();
+    allow(dir, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let _far = super::remote::configure_far(dir, None);
+    let service = Service::start();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (first, wire) = super::sdk::wire(listener.local_addr().unwrap().to_string()).await;
+    let (_one, door) = official_as(listener, &first).await;
+    let (_two, at, _) = official(None).await;
+    let other = format!("http://{at}");
+    let log = dir.join("turns.log");
+    let mut start = command(dir, "hang", &["daemon", "start"]);
+    start.env("SEI_TEST_LOOPBACK", "1");
+    let both = format!("{} {first} {other}", service.url);
+    start.env("SEI_TEST_OFFICIAL", both);
+    let started = start.env("FAKE_TURNS_LOG", &log).output().unwrap();
+    assert!(started.status.success(), "{}", text(&started.stderr));
+    let _daemon = Resident(dir.to_owned());
+    sign_in(dir, &service, 7);
+    let (_phone, _) = Phone::paired(dir, true).await;
+    until("both to be used", async || {
+        let is = status(dir).await;
+        is["state"] == "connected" && is["others"][0]["state"] == "connected"
+    })
+    .await;
+
+    let session = busy(dir, &project, "fake:hold it", &log);
+    let silence = dir.join("silence");
+    let knows = json!({
+        "session": session,
+        "link": super::remote::invite(dir, &[]),
+        "other": other,
+        "blocks": blocks,
+        "silence": silence,
+    });
+    // Only the page is to lose what comes from there, not the Space.
+    let came = wire.came.load(Ordering::SeqCst);
+    wire.spared.store(came, Ordering::SeqCst);
+    let page = tokio::task::spawn_blocking(move || {
+        super::page::node(&app, "relays.mjs", include_str!("relays.mjs"), &knows)
+    });
+    let falls = async {
+        while !silence.exists() {
+            sleep(Duration::from_millis(20)).await;
+        }
+        if blocks {
+            door.0.lock().unwrap().blocks = true;
+            wire.cut.notify_waiters();
+        } else {
+            wire.deaf.store(true, Ordering::SeqCst);
+        }
+        std::future::pending::<()>().await;
+    };
+    let told = tokio::select! {
+        told = page => told.unwrap(),
+        () = falls => unreachable!(),
+    };
+    if blocks {
+        return;
+    }
+    assert_eq!(waiting(dir, &session).len(), 1, "it was sent twice");
+    assert_eq!(told["events"], json!(super::sdk::history(dir, &session)));
+    let took = told["took"].as_f64().unwrap();
+    assert!(took < LONG.as_millis() as f64, "{took} ms");
 }

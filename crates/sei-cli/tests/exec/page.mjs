@@ -87,11 +87,17 @@ await refused(pair("nothing"), "INVALID_PARAMS", false);
 const nowhere = changed(link, { relay_url: undefined, grant: undefined });
 await refused(pair(nowhere), "HOST_UNREACHABLE", false, "no_relay");
 assert.deepEqual(opened, [], "it asks no relay that nobody named");
-const through = (relay_url) => pair(changed(link, { relay_url }));
+const through = (relay_url, ...other_relays) =>
+  pair(changed(link, { relay_url, other_relays }));
 await Promise.all([
   refused(through(relays.expired), "HOST_UNREACHABLE", false, "link_expired"),
   refused(through(relays.offline), "HOST_UNREACHABLE", true, "space_offline"),
   refused(through(relays.closed), "HOST_UNREACHABLE", false, "relay_refused"),
+  // Of two relays, what one decided tells more, and is not got around.
+  refused(through(relays.offline, relays.expired), "HOST_UNREACHABLE", false, "link_expired"),
+  refused(through(relays.share, relays.expired), "HOST_UNREACHABLE", false, "link_expired"),
+  refused(through(relays.closed, relays.expired), "HOST_UNREACHABLE", false, "relay_refused"),
+  refused(through(relays.offline, relays.empty), "HOST_UNREACHABLE", true, "space_offline"),
   // It lets the page in, and the Space is not there.
   refused(through(relays.empty), "HOST_UNREACHABLE", true, "space_offline"),
   refused(through("http://127.0.0.1:1"), "HOST_UNREACHABLE", true, "relay_unreachable"),
