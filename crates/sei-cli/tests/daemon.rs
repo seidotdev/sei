@@ -74,7 +74,8 @@ fn folder_link(to: &Path, at: &Path) {
     {
         let made = Command::new("cmd")
             .args(["/c", "mklink", "/J"])
-            .arg(at)
+            // It takes what follows a / for an option.
+            .arg(at.components().collect::<std::path::PathBuf>())
             .arg(to)
             .output();
         assert!(made.unwrap().status.success());
@@ -437,7 +438,6 @@ fn a_socket_that_leads_to_another_space_is_refused() {
     wait_exit(&one);
 }
 
-#[cfg(unix)]
 /// Sei empties a folder of its own when it starts, and only that.
 #[test]
 fn nothing_outside_of_a_space_is_removed_through_a_link_in_it() {
@@ -470,6 +470,7 @@ fn nothing_outside_of_a_space_is_removed_through_a_link_in_it() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn back_to_back_commands_wait_for_the_previous_daemon_to_leave() {
     let dir = tempfile::tempdir().unwrap();
