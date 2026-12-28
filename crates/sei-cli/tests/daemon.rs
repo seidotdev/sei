@@ -570,30 +570,22 @@ fn the_database_can_be_copied_and_checked_while_the_daemon_runs() {
     wait_exit(&home);
 }
 
-/// What it cannot do yet it says.
 #[cfg(windows)]
 #[test]
-fn windows_itself_says_that_it_runs_no_agent_yet() {
+fn a_command_works_right_after_the_daemon_of_the_one_before_begins_to_leave() {
     let dir = tempfile::tempdir().unwrap();
     let (home, folder) = (dir.path().join("space"), dir.path().join("notes"));
     fs::create_dir(&folder).unwrap();
-    let run = |args: &[&str]| sei(Some(&home), &home, args);
-    // Each starts right after the daemon of the one before begins to leave.
     for _ in 0..10 {
-        let out = run(&["agents"]);
+        let out = sei(Some(&home), &home, &["agents"]);
         assert!(out.status.success(), "{out:?}");
     }
-    let out = run(&["project", "add", folder.to_str().unwrap()]);
-    assert!(out.status.success(), "{out:?}");
-    let project: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let project = project["project_id"].as_str().unwrap();
-    let out = run(&["exec", "--project", project, "hello"]);
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{out:?}");
-    assert!(
-        said.contains("Windows itself cannot run programs yet"),
-        "{said}"
+    let out = sei(
+        Some(&home),
+        &home,
+        &["project", "add", folder.to_str().unwrap()],
     );
+    assert!(out.status.success(), "{out:?}");
 }
 
 /// Two folders are the two machines. What a Space on Unix does is tested with its agents.

@@ -71,7 +71,6 @@ pub(crate) fn command(
     values: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     window: Duration,
 ) -> io::Result<tokio::process::Command> {
-    sei_worker::process::runs_here()?;
     for dir in [Some(tmp), post.0.parent()].into_iter().flatten() {
         sei_os::fs::home(dir)?;
     }
@@ -91,6 +90,9 @@ pub(crate) fn command(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // What Windows calls it. The user's own would be shared, and Codex lets a command write there.
+    #[cfg(windows)]
+    command.env("TEMP", tmp).env("TMP", tmp);
     #[cfg(unix)]
     command.process_group(0);
     Ok(command)
@@ -457,7 +459,7 @@ pub(crate) struct Runtime {
 /// The Worker's process, and how to reach it.
 #[cfg_attr(
     windows,
-    expect(clippy::large_enum_variant, reason = "no Worker is here yet")
+    expect(clippy::large_enum_variant, reason = "there is one for each Worker, not many")
 )]
 enum Process {
     Here {

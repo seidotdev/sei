@@ -223,6 +223,13 @@ impl Harness {
     /// Why a CLI reporting `version` cannot be given work, if it cannot. A pre-release of the
     /// minimum passes: it is what the minimum was tested with.
     pub fn refuses(&self, version: &str) -> Option<String> {
+        if cfg!(windows) && self.name == "claude" {
+            return Some(
+                "Claude Code has no sandbox for its commands on Windows itself, and Sei does not \
+                 run it without one; use a Space in WSL or on another machine"
+                    .into(),
+            );
+        }
         let minimum = self.minimum;
         (numbers(version) < numbers(minimum)).then(|| {
             format!(

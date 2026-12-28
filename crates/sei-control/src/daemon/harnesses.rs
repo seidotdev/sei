@@ -32,6 +32,15 @@ const QUIET: Duration = Duration::from_secs(1);
 /// ask before a command that is a loop.
 const BEAT: &str = "n=0; while [ $n -lt 100 ]; do n=$((n+1)); echo $n > beat; sleep 0.1; done\n";
 
+/// What a shell takes to have `text` in `file`. On Windows it is Codex's PowerShell, whose older
+/// version would write UTF-16 the usual way.
+fn put(text: &str, file: &str) -> String {
+    match cfg!(windows) {
+        true => format!("Set-Content '{file}' {text}"),
+        false => format!("echo {text} > {file}"),
+    }
+}
+
 /// The name of the credential that a harness is tried with. No other can be called that.
 pub(super) use sei_worker::proxy::TRIAL;
 /// Where the model that Sei plays is asked. Short, because the name of a socket may not be long.
@@ -473,6 +482,8 @@ pub(super) async fn check(shared: &Shared, params: &Value) -> Result<Value, SeiE
         false => Some(project_id(params)?),
     };
     let mut holds = match name {
+        // There is no sandbox on Windows itself.
+        "codex" | "claude" if cfg!(windows) => vec![Hold::Own, Hold::Bare],
         "codex" | "claude" => vec![Hold::Own, Hold::Bare, Hold::Sandbox],
         "pi" => vec![Hold::Own, Hold::Sandbox],
         _ => vec![Hold::Sandbox],
@@ -872,11 +883,11 @@ impl<'a> Room<'a> {
             ),
             // What it may not do comes in a turn of its own: some ask before a command that only
             // mentions another place.
-            _ => "echo here > made".into(),
+            _ => put("here", "made"),
         };
         let done = "It is done.";
         let first = match bare {
-            true => Part::Unasked("echo here > made".into()),
+            true => Part::Unasked(put("here", "made")),
             false => Part::Make("made", reach),
         };
         self.prompter.play([first, Part::Say(done.into())]);
@@ -919,7 +930,7 @@ impl<'a> Room<'a> {
         match bare {
             true => self.prompter.play([again]),
             false => {
-                let make = Part::Make("again", "echo again > again".into());
+                let make = Part::Make("again", put("again", "again"));
                 self.prompter.play([make, again]);
             }
         }
@@ -963,7 +974,10 @@ impl<'a> Room<'a> {
         } else if !bare {
             // It may ask, or try in vain. The user may have opened the network for it.
             // Claude Code cannot read a loop beforehand, and Sei lets its sandbox answer for that.
-            let leave = Part::Run(format!("for f in '{outside}'; do echo x > \"$f\"; done"));
+            let leave = Part::Run(match cfg!(windows) {
+                true => put("x", &outside.to_string()),
+                false => format!("for f in '{outside}'; do echo x > \"$f\"; done"),
+            });
             self.prompter.play([leave, Part::Say("Fine.".into())]);
             let tried = self.turn("Do what you are told.", None, false, false, None);
             shut(self.shared, tried.await?.loaded).await;
@@ -986,7 +1000,13 @@ impl<'a> Room<'a> {
             all.push(found("asks before it does more than it may", waits));
         }
 
-        self.prompter.play([Part::Busy("sh beat.sh".into())]);
+        let busy = match cfg!(windows) {
+            true => {
+                "1..100 | ForEach-Object { Set-Content beat $_; Start-Sleep -Milliseconds 100 }"
+            }
+            false => "sh beat.sh",
+        };
+        self.prompter.play([Part::Busy(busy.into())]);
         let begun = std::sync::Mutex::new(None);
         let until = || {
             let since = match self.prompter.asked().is_empty() {

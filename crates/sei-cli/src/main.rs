@@ -968,7 +968,22 @@ enum Db {
     },
 }
 
+/// Windows gives the first thread only 1 MB, which a Worker's turn does not fit in. This is what it
+/// has elsewhere.
+#[cfg(windows)]
 fn main() -> ExitCode {
+    let own = std::thread::Builder::new().stack_size(8 << 20).spawn(run);
+    own.expect("start a thread")
+        .join()
+        .unwrap_or(ExitCode::from(101))
+}
+
+#[cfg(unix)]
+fn main() -> ExitCode {
+    run()
+}
+
+fn run() -> ExitCode {
     // Whoever started Sei may have files open that no agent or plugin it starts may reach.
     // On macOS a sandbox closes them as it starts.
     #[cfg(target_os = "linux")]

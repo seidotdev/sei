@@ -2317,6 +2317,12 @@ async fn run_turn(
             None => return not_sent("config.toml has no such agent any more"),
         }
     }
+    if cfg!(windows) && host.there.is_none() && !wanted.is_empty() {
+        return not_sent(
+            "a credential of config.toml cannot be used in a Space on Windows itself yet: nothing \
+             there keeps it from the other programs",
+        );
+    }
     wanted.sort_by(|a, b| a.name.cmp(&b.name));
     let mut cwd = place.cwd.clone();
     let mut program = place.program.to_string_lossy().into_owned();

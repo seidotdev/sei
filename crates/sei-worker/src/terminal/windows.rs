@@ -44,7 +44,7 @@ pub fn command(socket: &Path, program: Option<(&String, &[String])>) -> io::Resu
 /// What a host is started through. A given program is a harness's own screen, and none runs here.
 pub fn starts(spec: &Spec) -> io::Result<tokio::process::Command> {
     if !spec.program.is_empty() {
-        process::runs_here()?;
+        return Err(process::unheld("an agent's own screen"));
     }
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     command.creation_flags(process::CREATE_NO_WINDOW);

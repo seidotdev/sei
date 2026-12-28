@@ -181,17 +181,15 @@ pub fn limit(slice: &str, cpus: Option<u32>, memory: Option<u64>) -> io::Result<
     }
 }
 
-/// No agent runs on Windows itself yet, nor a terminal or a plugin. Git and the approved commands of
-/// a repository do.
-pub fn runs_here() -> io::Result<()> {
-    match cfg!(unix) {
-        true => Ok(()),
-        false => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "a Space on Windows itself cannot run programs yet; use one in WSL or on another \
-             machine",
-        )),
-    }
+/// Why `what` is refused by a Space on Windows itself, which has nothing yet to hold it with.
+#[cfg(windows)]
+pub fn unheld(what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{what} cannot run in a Space on Windows itself yet; use one in WSL or on another machine"
+        ),
+    )
 }
 
 /// What `program` is started through in `cwd`: as [`scoped`], and inside the sandbox when `cwd`

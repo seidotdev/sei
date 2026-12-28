@@ -111,7 +111,7 @@ mod system {
     use super::*;
 
     pub fn line(_: &Room<'_>, _: &[PathBuf]) -> io::Result<Line> {
-        Err(crate::process::runs_here().expect_err("this is Windows"))
+        Err(crate::process::unheld("a plugin"))
     }
 }
 

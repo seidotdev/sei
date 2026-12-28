@@ -169,6 +169,31 @@ fn params<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, (NotSent, io::E
     serde_json::from_value(v).map_err(unavailable)
 }
 
+/// On Windows, Codex says nothing when its sandbox is not set up: it only reads then, and runs
+/// without one what is allowed. So nothing begins before it says that the sandbox is ready.
+async fn guarded(connection: &Connection) -> Result<(), (NotSent, io::Error)> {
+    let asked = connection.raw_request("windowsSandbox/readiness", None);
+    let status = asked.await.map_err(unavailable)?["status"].take();
+    match status == "ready" {
+        true => Ok(()),
+        false => Err(unavailable(
+            "Codex's sandbox is not set up on this machine. Start `codex` once and let it set that \
+             up, then try again",
+        )),
+    }
+}
+
+/// Whether a thread is held as it was asked to be.
+fn is_held(thread: &Value, sandbox: &str) -> Result<(), (NotSent, io::Error)> {
+    let got = thread["sandbox"]["type"].as_str().unwrap_or("nothing");
+    match (got, sandbox) {
+        ("readOnly", "read-only") | ("workspaceWrite", "workspace-write") => Ok(()),
+        _ => Err(unavailable(format!(
+            "Codex was asked for its sandbox {sandbox} and gave {got}"
+        ))),
+    }
+}
+
 impl Session {
     pub async fn open(
         child: tokio::process::Child,
@@ -204,6 +229,9 @@ impl Session {
             .from_child_parts(parts)
             .await
             .map_err(unavailable)?;
+        if cfg!(windows) {
+            guarded(&connection).await?;
+        }
         // In Sei's sandbox nothing is left to ask for, and another one does not start in it.
         let (asks, sandbox) = match spec.isolated() {
             _ if spec.delegates => ("never", "read-only"),
@@ -247,7 +275,11 @@ impl Session {
             let account = connection.subscribe_global();
             let started = connection.thread_start(params(settings)?).await;
             let started = started.map_err(unavailable)?;
-            let opened = about(&connection, &reply(started.response).unwrap_or_default()).await;
+            let thread = reply(started.response).unwrap_or_default();
+            if cfg!(windows) {
+                is_held(&thread, sandbox)?;
+            }
+            let opened = about(&connection, &thread).await;
             return Ok((
                 Self {
                     connection,
@@ -294,7 +326,11 @@ impl Session {
                 ));
             }
         }
-        let opened = about(&connection, &history.unwrap_or_default()).await;
+        let history = history.unwrap_or_default();
+        if cfg!(windows) {
+            is_held(&history, sandbox)?;
+        }
+        let opened = about(&connection, &history).await;
         Ok((
             Self {
                 connection,

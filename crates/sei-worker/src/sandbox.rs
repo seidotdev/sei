@@ -744,7 +744,7 @@ mod system {
     }
 }
 
-/// Windows has none yet, and nothing runs there without one.
+/// Windows has none yet, and nothing that is to be in one runs there.
 #[cfg(windows)]
 mod system {
     use super::{Needs, OsString, Path, Sandbox, io};
@@ -758,7 +758,7 @@ mod system {
     }
 
     pub fn line(_: &Sandbox, _: &Needs, _: &Path) -> io::Result<Vec<OsString>> {
-        Err(crate::process::runs_here().expect_err("this is Windows"))
+        Err(crate::process::unheld("a workspace that is a sandbox"))
     }
 }
 

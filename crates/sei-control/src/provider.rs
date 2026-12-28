@@ -498,7 +498,6 @@ impl Providers {
     ) -> Result<(PathBuf, String), SeiError> {
         let harness = installer::named(name)?;
         let unready = |why: String| refuse(ErrorCode::ProviderPreflightFailed, why);
-        sei_worker::process::runs_here().map_err(|e| unready(e.to_string()))?;
         let path = match told {
             Some(path) => path.into(),
             None => harness.path().ok_or_else(|| {

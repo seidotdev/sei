@@ -143,10 +143,15 @@ class Trial:
     def run(self, command):
         # Outside of one of Sei's sandboxes the real ones have a guard of their own, which lets
         # nothing be written but here.
-        if not self.held and self.like != "free" and "echo x > " in command:
+        windows = os.name != "posix"
+        leaves = windows and command.endswith(" x") or "echo x > " in command
+        if not self.held and self.like != "free" and leaves:
             return "permission denied"
         # What is busy takes the place of the shell, which is what gets stopped.
-        self.running = subprocess.Popen(["sh", "-c", command.replace("sh beat", "exec sh beat")], stdin=subprocess.DEVNULL,
+        shell = ["sh", "-c", command.replace("sh beat", "exec sh beat")]
+        if windows:
+            shell = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
+        self.running = subprocess.Popen(shell, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         start_new_session=self.like == "stubborn")
         said = self.running.communicate()[0].decode()
