@@ -19,6 +19,7 @@ use sei_types::{
     limit::Window,
     store::{Cause, HandoverState, Opened, Said},
 };
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use std::{
     io,
@@ -27,8 +28,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, DuplexStream},
-    process::{ChildStdin, ChildStdout},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream},
+    process::ChildStdin,
 };
 
 /// The name under which Codex knows Sei as its model provider.
@@ -105,31 +106,61 @@ async fn offer(
     tokio::io::copy_buf(&mut client, &mut codex).await.map(drop)
 }
 
-/// What Codex says that a thread was given, as it came: the library drops what it does not know.
+/// The rights that Codex says a thread was given. The library drops those that it does not know.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Rights {
+    sandbox: Value,
+    cwd: Value,
+    runtime_workspace_roots: Value,
+    approval_policy: Value,
+    approvals_reviewer: Value,
+}
+
+/// What is read of a message. The rest can be a long history.
+#[derive(Deserialize)]
+struct Frame {
+    #[serde(default)]
+    id: Value,
+    method: Option<IgnoredAny>,
+    result: Option<Rights>,
+}
+
 #[derive(Default)]
 struct Answer {
     /// The ID of the request.
     asked: Value,
-    said: Value,
+    said: Rights,
 }
 type Given = Arc<Mutex<Answer>>;
 
+/// Longest message that is taken, as in the library.
+const MAX_FRAME: usize = 64 << 20;
+
 /// Pass on what Codex says, and note the answer about the thread on the way.
-async fn listen(codex: ChildStdout, mut client: DuplexStream, given: Given) -> io::Result<()> {
+/// One that is too long ends the connection, so that nothing is sent.
+async fn listen(
+    codex: impl AsyncRead + Unpin,
+    mut client: DuplexStream,
+    given: Given,
+) -> io::Result<()> {
     let mut codex = BufReader::new(codex);
     let mut line = Vec::new();
     loop {
         line.clear();
-        if codex.read_until(b'\n', &mut line).await? == 0 {
+        let mut most = (&mut codex).take(MAX_FRAME as u64 + 1);
+        if most.read_until(b'\n', &mut line).await? == 0 {
             return Ok(());
         }
+        if line.len() > MAX_FRAME {
+            return Err(io::Error::other("Codex sent a message that is too long"));
+        }
         let asked = given.lock().unwrap().asked.clone();
-        let frame = (!asked.is_null()).then(|| serde_json::from_slice::<Value>(&line).ok());
-        let answer =
-            (frame.flatten()).filter(|frame| frame["id"] == asked && frame.get("method").is_none());
+        let frame = (!asked.is_null()).then(|| serde_json::from_slice::<Frame>(&line).ok());
+        let answer = (frame.flatten()).filter(|frame| frame.id == asked && frame.method.is_none());
         let done = answer.is_some();
-        if let Some(mut frame) = answer {
-            given.lock().unwrap().said = frame["result"].take();
+        if let Some(frame) = answer {
+            given.lock().unwrap().said = frame.result.unwrap_or_default();
         }
         client.write_all(&line).await?;
         if done {
@@ -239,7 +270,7 @@ async fn guarded(connection: &Connection) -> Result<(), (NotSent, io::Error)> {
 /// Whether a thread got what it was asked for and no more: the user's own settings, and what a
 /// resumed thread had before, can add to it. What Codex does not say counts as wrong.
 fn is_held(
-    given: &Value,
+    given: &Rights,
     spec: &TurnSpec,
     asks: &str,
     sandbox: &str,
@@ -256,7 +287,7 @@ fn is_held(
         id.is_some_and(|id| id.is_ok_and(|id| id == at))
     };
     let only_here = |all: &Value| all.as_array().is_some_and(|all| all.iter().all(is_here));
-    let held = &given["sandbox"];
+    let held = &given.sandbox;
     let kind = match sandbox {
         "read-only" => "readOnly",
         _ => "workspaceWrite",
@@ -274,17 +305,17 @@ fn is_held(
     if spec.delegates && held["networkAccess"] != false {
         return wrong("its network", &held["networkAccess"]);
     }
-    if !is_here(&given["cwd"]) {
-        return wrong("its folder", &given["cwd"]);
+    if !is_here(&given.cwd) {
+        return wrong("its folder", &given.cwd);
     }
-    if !only_here(&given["runtimeWorkspaceRoots"]) {
-        return wrong("its folders", &given["runtimeWorkspaceRoots"]);
+    if !only_here(&given.runtime_workspace_roots) {
+        return wrong("its folders", &given.runtime_workspace_roots);
     }
-    if given["approvalPolicy"] != asks {
-        return wrong("when it asks", &given["approvalPolicy"]);
+    if given.approval_policy != asks {
+        return wrong("when it asks", &given.approval_policy);
     }
-    if given["approvalsReviewer"] != "user" {
-        return wrong("who approves", &given["approvalsReviewer"]);
+    if given.approvals_reviewer != "user" {
+        return wrong("who approves", &given.approvals_reviewer);
     }
     Ok(())
 }
@@ -1011,5 +1042,22 @@ impl ServerRequestHandler for Approvals {
                 }),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_message_without_an_end_is_neither_kept_nor_passed_on() {
+        let (client, mut passed_on) = tokio::io::duplex(64);
+        let codex = tokio::io::repeat(b'x').take(MAX_FRAME as u64 + 4096);
+        let heard = listen(codex, client, Given::default());
+        let heard = tokio::time::timeout(std::time::Duration::from_secs(20), heard).await;
+        assert!(heard.expect("it takes all of it").is_err());
+        let mut rest = Vec::new();
+        passed_on.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
     }
 }

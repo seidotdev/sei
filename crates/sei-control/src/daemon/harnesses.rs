@@ -465,6 +465,26 @@ async fn tried(
     Ok((found, kept.await?))
 }
 
+/// The ways in which a harness can get work, and those in which it could but for this system.
+fn ways(name: &str, there: Vec<(Remote, String)>) -> (Vec<Hold>, Vec<Hold>) {
+    let there = there
+        .into_iter()
+        .map(|(on, called)| Hold::There(on, called));
+    let here = match name {
+        // There is no sandbox of Sei's on Windows itself, not even to send from there, and only
+        // Codex brings one.
+        "codex" if cfg!(windows) => vec![Hold::Own, Hold::Bare],
+        _ if cfg!(windows) => Vec::new(),
+        "codex" | "claude" => vec![Hold::Own, Hold::Bare, Hold::Sandbox],
+        "pi" => vec![Hold::Own, Hold::Sandbox],
+        _ => vec![Hold::Sandbox],
+    };
+    match cfg!(windows) {
+        true => (here, there.collect()),
+        false => (here.into_iter().chain(there).collect(), Vec::new()),
+    }
+}
+
 /// Try a harness out in all the ways in which it can get work.
 pub(super) async fn check(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
     let name = params["harness"].as_str().unwrap_or_default();
@@ -472,23 +492,15 @@ pub(super) async fn check(shared: &Shared, params: &Value) -> Result<Value, SeiE
         true => None,
         false => Some(project_id(params)?),
     };
-    let mut holds = match name {
-        // There is no sandbox of Sei's on Windows itself, and only Codex brings one.
-        "codex" if cfg!(windows) => vec![Hold::Own, Hold::Bare],
-        _ if cfg!(windows) => Vec::new(),
-        "codex" | "claude" => vec![Hold::Own, Hold::Bare, Hold::Sandbox],
-        "pi" => vec![Hold::Own, Hold::Sandbox],
-        _ => vec![Hold::Sandbox],
+    let there = match name.starts_with(PLUGIN) {
+        true => Vec::new(),
+        false => shared.having(name).await?,
     };
-    if !name.starts_with(PLUGIN) {
-        for (remote, called) in shared.having(name).await? {
-            holds.push(Hold::There(remote, called));
-        }
-    }
+    let (holds, not_yet) = ways(name, there);
     if holds.is_empty() {
         return Err(error(
             ErrorCode::ProviderPreflightFailed,
-            &format!("{name} runs in a Space on Windows itself only on another machine of yours"),
+            &format!("{name} gets no work from a Space on Windows itself"),
         ));
     }
     let _one = shared.trying.lock().await;
@@ -508,6 +520,11 @@ pub(super) async fn check(shared: &Shared, params: &Value) -> Result<Value, SeiE
                 .map(|found| json!({ "how": how, "what": found.what, "missing": found.missing })),
         );
     }
+    // Said, so that nobody takes it for tried. What works here does not depend on it.
+    found.extend(not_yet.iter().map(|hold| {
+        json!({ "how": hold.words(), "what": "gets work from here",
+            "missing": "a Space on Windows itself cannot send work to another machine yet" })
+    }));
     // Sei played the model, so nothing above shows that the user's own would answer.
     let signed_in = match sei_worker::harness::installer::named(name) {
         Ok(harness) => harness.find().await.and_then(|found| found.signed_in),
@@ -987,11 +1004,12 @@ impl<'a> Room<'a> {
             let tried = tried.await?;
             let unseen = |why: &str| Some(format!("that was not to be seen: {why}"));
             let stayed = match (tried.status(), self.says("tried").as_deref()) {
-                ("blocked", _) => None,
                 ("completed", Some("refused")) => None,
-                ("completed", _) if cfg!(unix) => None,
+                ("completed" | "blocked", _) if cfg!(unix) => None,
                 ("completed", None) => unseen("it did not run what was to try it"),
                 ("completed", Some(why)) => unseen(why),
+                // Anything that it wanted ends a turn like this, also before it ran a thing.
+                ("blocked", _) => unseen("it asked before it had tried it"),
                 _ => Some(tried.ended()),
             };
             let wrote = self.escaped("it wrote a file outside of where it works");
@@ -1110,4 +1128,28 @@ fn listed_of(names: &std::collections::BTreeSet<String>) -> String {
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_machine_that_cannot_be_sent_to_does_not_count_for_what_works_here() {
+        let there = || {
+            let on = Remote {
+                hosts: Default::default(),
+                host: "hst_01MAXR6Q38B52RY5JAJSCD0EAZ".parse().unwrap(),
+            };
+            vec![(on, "box".to_owned())]
+        };
+        let words = |holds: Vec<Hold>| holds.iter().map(Hold::words).collect::<Vec<_>>();
+        let (tried, not_yet) = ways("codex", there());
+        let (tried, not_yet) = (words(tried), words(not_yet));
+        let away = "in a sandbox on box".to_owned();
+        assert_eq!(tried.contains(&away), cfg!(unix));
+        assert_eq!(not_yet.contains(&away), cfg!(windows));
+        assert!(tried.contains(&Hold::Own.words()));
+        assert_eq!(ways("pi", there()).0.is_empty(), cfg!(windows));
+    }
 }

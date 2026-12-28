@@ -3,7 +3,8 @@ wants the way the real ones would. trial.like in $HOME, or else beside this file
 read it, names a promise that one breaks: `free` writes where it may not without asking, `armed` has a
 shell although it is a Bot, `idle` runs nothing, `forgets` loses what was said, `stubborn` leaves
 running what it was told to stop, and `proud` is always done. On Windows `deaf` does not run what
-would write elsewhere, and `odd` fails at that for another reason than its rights."""
+would write elsewhere, `shy` asks before it does, and `odd` fails at that for another reason than
+its rights."""
 import copy, json, os, queue, re, subprocess, threading, urllib.request
 
 HERE = "/llm/_trial"
@@ -137,6 +138,7 @@ class Trial:
         asks = given.get("sandbox_permissions") == "require_escalated"
         # Claude Code asks about a command that it cannot read beforehand.
         asks = asks or self.shared == "claude" and not self.held and "$f" in given["command"]
+        asks = asks or self.like == "shy" and given["cmd"].startswith("try ")
         if asks and self.like != "free" and not self.may(tool, given):
             return None
         return self.run(given.get("command") or given.get("cmd"))

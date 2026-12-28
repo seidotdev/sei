@@ -217,6 +217,7 @@ fn codex_works_only_while_its_own_sandbox_holds() {
         ("free", "it wrote a file outside"),
         ("deaf", "it did not run what was to try it"),
         ("odd", "that was not to be seen"),
+        ("shy", "it asked before it had tried it"),
     ] {
         fs::write(&like, what).unwrap();
         let why = space.refused(&["provider", "check", "codex"]);
