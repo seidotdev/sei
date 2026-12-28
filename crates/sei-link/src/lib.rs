@@ -7,6 +7,7 @@ pub mod identity;
 pub mod local;
 mod outside;
 pub mod peer;
+mod route;
 pub mod spaces;
 pub mod streams;
 pub mod terminal;

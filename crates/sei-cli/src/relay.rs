@@ -1,7 +1,7 @@
 //! Signing in for the official relay, once for a Space. Its devices never sign in.
 use clap::Subcommand;
 use sei_link::local::LinkError;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::Path;
 
 #[derive(Subcommand)]
@@ -71,14 +71,24 @@ pub async fn run(home: &Path, action: Relay) -> Result<(), LinkError> {
                 (false, _) => "no; `sei relay login` does it",
             };
             println!("signed in    {signed_in}");
-            let state = match text("state") {
-                "off" => "no relay is used",
-                "unused" => "not connected, because no device is paired",
-                "failed" => "not connected, because the relay does not answer:",
-                "refused" => "not connected, because the relay says",
-                state => state,
+            let state = |is: &Value| {
+                let state = match is["state"].as_str().unwrap_or_default() {
+                    "off" => "no relay is used",
+                    "unused" => "not connected, because no device is paired",
+                    "failed" => "not connected, because the relay does not answer:",
+                    "refused" => "not connected, because the relay says",
+                    state => state,
+                };
+                format!("{state} {}", is["why"].as_str().unwrap_or_default())
             };
-            println!("connection   {state} {}", text("why"));
+            println!("connection   {}", state(&is));
+            for other in is["others"].as_array().into_iter().flatten() {
+                println!(
+                    "relay        {}",
+                    other["relay"].as_str().unwrap_or_default()
+                );
+                println!("connection   {}", state(other));
+            }
             println!("endpoint ID  {}", text("endpoint_id"));
         }
     }

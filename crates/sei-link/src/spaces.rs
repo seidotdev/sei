@@ -7,6 +7,7 @@ use crate::{
     notice::Notice,
     offer::Offer,
     peer::{self, Class, Peer, Protocol, Relay, RelayState, Way},
+    route::Route,
 };
 pub use sei_client_core::known::Known;
 use sei_types::{error::ErrorCode, schema::DeviceKind};
@@ -21,6 +22,9 @@ use std::{
 pub const FILE: &str = "spaces.json";
 /// The relay that the Owner of a Space has to sign in for. Without that nobody is led to it.
 pub const OFFICIAL: &str = "https://relay.sei.dev";
+/// Every official relay. A Space that signed in waits at all of them, and shows its certificate to no
+/// other one. An earlier version knows the first only.
+pub const OFFICIALS: &[&str] = &[OFFICIAL];
 
 /// All that is remembered about Spaces, with the keys for them.
 #[derive(Default, Serialize, Deserialize)]
@@ -292,11 +296,12 @@ pub fn follow(home: &(impl Place + ?Sized), notice: &Notice) -> io::Result<Strin
     })
 }
 
-/// The relay to look for the Space at. Only the Space names one: a device goes to no relay by
+/// The relays to look for the Space at. Only the Space names them: a device goes to no relay by
 /// itself.
-fn relay(known: &Known) -> Option<Relay> {
-    let url = known.paths.relay_url.clone()?;
-    Some(Relay::new(url, known.relay_grant().map(str::to_owned)))
+fn relays(known: &Known) -> Vec<Relay> {
+    let grant = known.relay_grant();
+    let at = |url: &String| Relay::new(url.clone(), grant.map(str::to_owned));
+    known.paths.relays().map(at).collect()
 }
 
 /// The connection of this process to the Space, made if there is none.
@@ -306,25 +311,35 @@ async fn reach(
     protocol: Protocol,
 ) -> Result<peer::Connection, LinkError> {
     let (key, host) = known.endpoint_keys()?;
-    let relay = relay(known);
-    if known.paths.addresses.is_empty() && relay.is_none() {
+    let mut relays = relays(known);
+    if known.paths.addresses.is_empty() && relays.is_empty() {
         return Err(LinkError::Unreachable(
             "no address of that Space is known here, such as after it moved to another machine. \
              Run `sei space link` where it is now, and `sei space add` with that link here"
                 .into(),
         ));
     }
-    let hint = match &relay {
-        None => Some(format!(
+    let hint = match relays.is_empty() {
+        true => Some(format!(
             "It uses no relay, as far as is known here, so it was only looked for on the local \
              network and Tailscale. Go back there, or run `sei relay login` on its machine and then \
              `sei space retry {}` here. If it has a relay of your own, `sei space link` there gives \
              a link that leads this device to it",
             known.name
         )),
-        Some(_) => None,
+        false => None,
     };
-    let peer = Peer::shared(&key, home.folder()?.as_deref(), relay).await?;
+    if relays.len() > 1 {
+        let route = Route {
+            key,
+            host,
+            direct: known.paths.addresses.clone(),
+            folder: home.folder()?,
+            relays,
+        };
+        return route.take(protocol).await;
+    }
+    let peer = Peer::shared(&key, home.folder()?.as_deref(), relays.pop()).await?;
     let made = (peer.connection(&host, &known.paths.addresses, protocol)).await;
     made.map_err(|e| match (e, hint) {
         (LinkError::Unreachable(why), Some(hint)) => {
@@ -456,25 +471,27 @@ pub async fn connect_for(
         let now = learned(home, &known, &connection.ready)?;
         // Another relay, or another grant for it, takes a new connection. This one would end under
         // whoever uses it once somebody asks for that.
-        if now.endpoint == known.endpoint && relay(&now) == relay(&known) {
+        if now.endpoint == known.endpoint && relays(&now) == relays(&known) {
             return Ok(connection);
         }
     }
     Err(why)
 }
 
-/// Look for the Space called `name` at the relay `official` too, once, because somebody asked for that,
-/// and remember what it says about where it is. No device goes there by itself: the Space may have
-/// signed in there while this device was away, and that relay learns of this device now.
+/// Look for the Space called `name` at the relays in `official` too, once, because somebody asked for
+/// that, and remember what it says about where it is. No device goes there by itself: the Space may
+/// have signed in there while this device was away, and those relays learn of this device now.
 pub async fn retry(
     home: &(impl Place + ?Sized),
     name: &str,
     pairing: &Pairing,
-    official: &str,
+    official: &[impl AsRef<str>],
 ) -> Result<(), LinkError> {
     let known = pairing.find(home, name)?;
     let mut there = known.clone();
-    there.paths.relay_url = Some(official.to_owned());
+    let mut official = official.iter().map(|url| url.as_ref().to_owned());
+    there.paths.relay_url = official.next();
+    there.paths.other_relays = official.collect();
     let found = async {
         let over = reach(home, &there, Protocol::Deck).await?;
         Connection::greet(stream(&over, Class::Control).await?, over.clone()).await
@@ -569,9 +586,11 @@ pub async fn probe(
         }
     });
     let mut probes = futures_util::future::join_all(direct).await;
-    if let Some(relay) = relay(&known) {
+    let relays = relays(&known);
+    for relay in relays.clone() {
         let address = relay.url.clone();
-        let peer = Peer::shared(&key, home.folder()?.as_deref(), Some(relay)).await?;
+        let folder = home.folder()?;
+        let peer = Peer::shared_among(&key, folder.as_deref(), Some(relay), &relays).await?;
         let result = match peer.relay_answer().await {
             RelayState::Connected => "lets this device in".into(),
             RelayState::Refused(why) => format!("does not let this device in: {why}"),

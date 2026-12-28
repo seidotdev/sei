@@ -4,7 +4,7 @@ use sei_client::{Client, DeviceKind, Error, Kept, Revoked, Seen};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -25,15 +25,18 @@ impl sei_client::Vault for Vault {
 
 /// How a way fails.
 #[derive(Default)]
-struct Trouble {
+pub(super) struct Trouble {
     /// What comes back is lost, for as long as this is so.
-    deaf: AtomicBool,
+    pub(super) deaf: AtomicBool,
+    /// So many came until now, and only the later ones have that trouble.
+    pub(super) came: AtomicUsize,
+    pub(super) spared: AtomicUsize,
     /// End what goes over it now.
     cut: tokio::sync::Notify,
 }
 
 /// A way to `to` that can fail.
-async fn wire(to: String) -> (String, Arc<Trouble>) {
+pub(super) async fn wire(to: String) -> (String, Arc<Trouble>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
     let trouble = Arc::<Trouble>::default();
@@ -41,16 +44,21 @@ async fn wire(to: String) -> (String, Arc<Trouble>) {
     tokio::spawn(async move {
         while let Ok((near, _)) = listener.accept().await {
             let (to, how) = (to.clone(), how.clone());
+            let number = how.came.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
+                let is_deaf = || {
+                    let later = number >= how.spared.load(Ordering::SeqCst);
+                    later && how.deaf.load(Ordering::SeqCst)
+                };
                 let far = tokio::net::TcpStream::connect(to).await.unwrap();
                 let (mut near_read, mut near_write) = near.into_split();
                 let (mut far_read, mut far_write) = far.into_split();
                 let back = async {
                     let (mut buffer, mut lost) = (vec![0; 64 * 1024], false);
                     while let Ok(n @ 1..) = far_read.read(&mut buffer).await {
-                        lost |= how.deaf.load(Ordering::SeqCst);
+                        lost |= is_deaf();
                         // Once something is missing, the rest is of no use.
-                        if lost && !how.deaf.load(Ordering::SeqCst) {
+                        if lost && !is_deaf() {
                             return;
                         }
                         if !lost && near_write.write_all(&buffer[..n]).await.is_err() {

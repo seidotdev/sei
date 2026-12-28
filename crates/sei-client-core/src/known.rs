@@ -275,6 +275,7 @@ mod tests {
             paths: Paths {
                 addresses: vec!["127.0.0.1:1".parse().unwrap()],
                 relay_url: Some("https://relay.example".into()),
+                other_relays: vec!["https://other.example".into()],
             },
             is: Some(Itself {
                 space_id: "spc_one".into(),
@@ -300,8 +301,8 @@ mod tests {
             .unwrap();
         assert_eq!(moved.endpoint, keys(&next).endpoint);
         assert_eq!(
-            (&moved.paths.addresses, &moved.paths.relay_url),
-            (&there, &None)
+            (&moved.paths.addresses, moved.paths.relays().next()),
+            (&there, None)
         );
         assert!(moved.relay_grant().is_none());
         for (wrong, signer) in [

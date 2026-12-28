@@ -977,7 +977,8 @@ pub async fn run(
     let loopback = cfg!(debug_assertions) && ambient.contains_key("SEI_TEST_LOOPBACK");
     let official = ambient.get("SEI_TEST_OFFICIAL").filter(|_| loopback);
     if let Some((service, relay)) = official.and_then(|both| both.split_once(' ')) {
-        (network.service, network.official) = (service.into(), relay.into());
+        network.service = service.into();
+        network.official = relay.split(' ').map(Into::into).collect();
     }
     let stun = ambient.get("SEI_TEST_STUN").filter(|_| loopback);
     network.stun = stun.map(Into::into);

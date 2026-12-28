@@ -206,13 +206,13 @@ pub(super) async fn collect(shared: &View, params: &Value) -> Result<Value, SeiE
     let lead = network.lead(shared, || {
         write_private(&shared.path.join(peers::CERTIFICATE), &certificate, true)?;
         // What the Owner did last counts, also after choosing a relay of their own.
-        match network.meeting(shared) {
-            Some(at) if at.theirs == network.official => Ok(()),
-            _ => network.choose(shared, &network.official),
+        match network.meetings(shared).first() {
+            Some(at) if at.theirs == network.official[0] => Ok(()),
+            _ => network.choose(shared, &network.official[0]),
         }
     });
     lead.await.map_err(internal)?;
-    Ok(json!({ "relay": network.official }))
+    Ok(json!({ "relay": network.official[0] }))
 }
 
 /// Leave the official relay, and forget the certificate.
@@ -223,18 +223,28 @@ pub(super) fn logout(shared: &View) -> Result<Value, SeiError> {
         gone => gone.map(|()| true).map_err(internal),
     };
     let was = gone(peers::CERTIFICATE)?;
-    if network.chosen(shared).as_ref() == Some(&network.official) {
+    if (network.chosen(shared)).is_some_and(|url| network.official.contains(&url)) {
         gone(network::RELAY_ON)?;
     }
     network.changed.send_replace(());
-    let relay = network.meeting(shared).map(|at| at.theirs);
-    Ok(json!({ "signed_out": was, "relay": relay }))
+    let relay = network.meetings(shared).into_iter().next();
+    Ok(json!({ "signed_out": was, "relay": relay.map(|at| at.theirs) }))
+}
+
+fn told(now: RelayState) -> (&'static str, Option<String>) {
+    match now {
+        RelayState::Connected => ("connected", None),
+        RelayState::Refused(why) => ("refused", Some(why)),
+        RelayState::Off | RelayState::Connecting => ("connecting", None),
+        RelayState::Failed(why) => ("failed", Some(why)),
+    }
 }
 
 pub(super) async fn status(shared: &View) -> Result<Value, SeiError> {
     let network = &shared.network;
     let key = network.host(&shared.path).await.map_err(internal)?;
-    let relay = network.meeting(shared).map(|at| at.theirs);
+    let mut relays = network.meetings(shared).into_iter().map(|at| at.theirs);
+    let (relay, others) = (relays.next(), relays);
     let (state, why) = if relay.is_none() {
         ("off", None)
     } else if !network::wanted(shared).await? {
@@ -245,15 +255,20 @@ pub(super) async fn status(shared: &View) -> Result<Value, SeiError> {
             Some(now) => now.peer.relay_answer().await,
             None => RelayState::Failed("the Space opened no way to it".into()),
         };
-        match now {
-            RelayState::Connected => ("connected", None),
-            RelayState::Refused(why) => ("refused", Some(why)),
-            RelayState::Off | RelayState::Connecting => ("connecting", None),
-            RelayState::Failed(why) => ("failed", Some(why)),
-        }
+        told(now)
     };
+    let mut beside = Vec::new();
+    for url in others.filter(|_| state != "unused") {
+        let all = network.beside.lock().unwrap().clone();
+        let (state, why) = match all.into_iter().find(|(at, _)| *at == url) {
+            Some((_, peer)) => told(peer.relay_answer().await),
+            None => told(RelayState::Connecting),
+        };
+        beside.push(json!({ "relay": url, "state": state, "why": why }));
+    }
+    let official = relay.as_ref() == Some(&network.official[0]);
     Ok(
-        json!({ "relay": relay, "official": relay.as_ref() == Some(&network.official),
+        json!({ "relay": relay, "official": official, "others": beside,
         "signed_in": network.certificate(shared).is_some(), "state": state, "why": why,
         "endpoint_id": HEXLOWER.encode(&key.transport.public()) }),
     )

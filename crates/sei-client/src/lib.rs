@@ -415,10 +415,10 @@ impl Client {
     pub async fn retry(&self) -> Result<(), Error> {
         match &*self.to {
             To::In(dir, name, pairing) => {
-                spaces::retry(dir.as_path(), name, pairing, spaces::OFFICIAL).await?;
+                spaces::retry(dir.as_path(), name, pairing, spaces::OFFICIALS).await?;
             }
             To::Kept(kept, name, pairing) => {
-                spaces::retry(&**kept, name, pairing, spaces::OFFICIAL).await?;
+                spaces::retry(&**kept, name, pairing, spaces::OFFICIALS).await?;
             }
             // No relay leads to this machine.
             To::Here(..) => drop(self.to.connect(Class::Control).await?),

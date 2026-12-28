@@ -192,14 +192,18 @@ pub(super) async fn official(at: Option<SocketAddr>) -> (Server, SocketAddr, Doo
         }
     };
     let at = listener.local_addr().unwrap();
+    let (server, door) = official_as(listener, &format!("http://{at}")).await;
+    (server, at, door)
+}
+
+async fn official_as(listener: TcpListener, url: &str) -> (Server, Door) {
     let door = Door::default();
     let mut config = RelayConfig::from_http_listener(listener).unwrap();
     config.access = Arc::new(door.clone());
-    let url = format!("http://{at}").parse().unwrap();
-    config.relay_urls = Some(RelayUrls::new([url]).unwrap());
+    config.relay_urls = Some(RelayUrls::new([url.parse().unwrap()]).unwrap());
     let mut all = ServerConfig::default();
     all.relay = Some(config);
-    (Server::spawn(all).await.unwrap(), at, door)
+    (Server::spawn(all).await.unwrap(), door)
 }
 
 fn start(dir: &Path, service: &Service, relay: &str, more: &[&str]) -> Resident {
@@ -647,4 +651,124 @@ async fn devices_find_a_space_again_after_a_move_and_after_the_relay_or_the_comp
     };
     timeout(LONG * 2, back).await.unwrap();
     stop(to);
+}
+
+/// A device that gets to one of the two only, one that knows of the first only, and an application that
+/// hears nothing any more from the relay that it uses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_waits_at_both_official_relays_and_an_application_that_loses_one_loses_nothing() {
+    let (dir, _repo, project) = space();
+    let dir = dir.path();
+    allow(dir, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let _far = super::remote::configure_far(dir, None);
+    let service = Service::start();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (first, wire) = super::sdk::wire(listener.local_addr().unwrap().to_string()).await;
+    let (_one, door) = official_as(listener, &first).await;
+    let (_two, at, other_door) = official(None).await;
+    let other = format!("http://{at}");
+    let log = dir.join("turns.log");
+    let mut start = command(dir, "hang", &["daemon", "start"]);
+    start.env("SEI_TEST_LOOPBACK", "1");
+    start.env(
+        "SEI_TEST_OFFICIAL",
+        format!("{} {first} {other}", service.url),
+    );
+    let started = start.env("FAKE_TURNS_LOG", &log).output().unwrap();
+    assert!(started.status.success(), "{}", text(&started.stderr));
+    let _daemon = Resident(dir.to_owned());
+    sign_in(dir, &service, 7);
+
+    // The certificate leads to both, after one sign-in.
+    let (old, _) = Phone::paired(dir, true).await;
+    assert_eq!(old.known.paths.relay_url.as_deref(), Some(&*first));
+    assert_eq!(old.known.paths.other_relays, std::slice::from_ref(&other));
+    let both = async || {
+        let is = status(dir).await;
+        let others = is["others"].as_array().unwrap();
+        is["state"] == "connected" && others.len() == 1 && others[0]["state"] == "connected"
+    };
+    until("both to be used", both).await;
+    let (_, told, _) = run(dir, &["relay", "status"]);
+    assert!(told.contains(&first) && told.contains(&other), "{told}");
+    let space = old.known.endpoint_keys().unwrap().1;
+    for door in [&door, &other_door] {
+        assert!(door.0.lock().unwrap().here.contains(&space));
+    }
+    // This one looks at the first only, as an earlier version does.
+    let over = old.dial(Protocol::Deck).await.unwrap();
+    call(&over, "device.list", json!({})).await.unwrap();
+    let (mut elsewhere, _) = Phone::paired(dir, true).await;
+    let mut known = elsewhere.known.clone();
+    known.paths.relay_url = Some(other.clone());
+    known.paths.other_relays.clear();
+    elsewhere.keep(known).await;
+    let there = elsewhere.dial(Protocol::Deck).await.unwrap();
+    call(&there, "device.list", json!({})).await.unwrap();
+
+    let session = busy(dir, &project, "fake:hold it", &log);
+    let device = tempfile::tempdir().unwrap();
+    let link = super::remote::invite(dir, &[]);
+    // Only the application is to lose what comes from there, not the Space.
+    let came = wire.came.load(Ordering::SeqCst);
+    wire.spared.store(came, Ordering::SeqCst);
+    let kind = sei_client::DeviceKind::Ios;
+    sei_client::pair(device.path(), &link, "work", "app", kind)
+        .await
+        .unwrap();
+    let client = sei_client::Client::new(device.path(), Some("work"));
+    let list = json!({ "target": session });
+    client.call("agent.queue_list", list, None).await.unwrap();
+    let following = client.follow(&session, None);
+    let mut seen = Vec::new();
+    let next = async |seen: &mut Vec<String>| match following.next().await.unwrap() {
+        Some((sei_client::Seen::Event { event, .. }, _)) => {
+            seen.push(event["id"].as_str().unwrap().to_owned());
+        }
+        Some(_) => {}
+        None => panic!("it ended"),
+    };
+    while seen.len() < super::sdk::history(dir, &session).len() {
+        timeout(LONG, next(&mut seen)).await.unwrap();
+    }
+
+    // The Space takes the message, and the application does not hear of that.
+    wire.deaf.store(true, Ordering::SeqCst);
+    let since = Instant::now();
+    let params = json!({ "target": session, "content": "then test it" });
+    let sent = client.call("agent.send", params, Some(sei_client::new_key()));
+    timeout(LONG, sent).await.unwrap().unwrap();
+    assert!(since.elapsed() < LONG, "{:?}", since.elapsed());
+    assert_eq!(waiting(dir, &session).len(), 1, "it was sent twice");
+    let stop = json!({ "session_id": session });
+    client.call("session.stop", stop, None).await.unwrap();
+    until("all to be seen", async || {
+        let _ = timeout(SOON, next(&mut seen)).await;
+        seen.len() >= super::sdk::history(dir, &session).len()
+    })
+    .await;
+    assert_eq!(seen, super::sdk::history(dir, &session));
+    // Whoever is where it works notices nothing.
+    assert!(!over.is_closed() && !there.is_closed());
+
+    // What the Space takes away is gone at both, and so is the way after signing out.
+    let app = devices(dir).into_iter().find(|d| d["label"] == "app");
+    let id = app.unwrap()["id"].as_str().unwrap().to_owned();
+    assert_eq!(run(dir, &["device", "revoke", &id]).0, 0);
+    let said = client.call("bot.list", json!({}), None).await;
+    assert!(
+        matches!(said, Err(sei_client::Error::Refused { .. })),
+        "{said:?}"
+    );
+    assert_eq!(run(dir, &["relay", "logout"]).0, 0);
+    for over in [&over, &there] {
+        timeout(LONG, over.closed()).await.unwrap();
+    }
+    until("both to be left", async || {
+        status(dir).await["state"] == "off"
+    })
+    .await;
+    // It is told there, and has no way then.
+    assert!(elsewhere.come().await.is_err());
+    assert_eq!(elsewhere.known.paths.relays().count(), 0);
 }

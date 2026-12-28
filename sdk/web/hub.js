@@ -8,8 +8,8 @@ let loading;
 
 /** Where a device looks for its Space, and what it shows there. */
 export function place(known) {
-  const { endpoint, relay_url, grant, provisional } = JSON.parse(known);
-  return JSON.stringify([endpoint, relay_url, grant ?? provisional]);
+  const { endpoint, relay_url, other_relays, grant, provisional } = JSON.parse(known);
+  return JSON.stringify([endpoint, relay_url, other_relays, grant ?? provisional]);
 }
 
 /**

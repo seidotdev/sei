@@ -8,7 +8,8 @@ use crate::{
     offer::Offer,
     web::{thrown, wrong},
     wire::{
-        self, DECK, DIAL, PAIR, PATH_BEAT, PATH_IDLE, REFUSED, STRANGER, STREAM_WINDOW, WINDOW,
+        self, DECK, DIAL, HEAD_START, LISTEN, PAIR, PATH_BEAT, PATH_IDLE, REFUSED, SILENT,
+        STRANGER, STREAM_WINDOW, WINDOW, may_go_elsewhere,
     },
 };
 use iroh::{
@@ -23,6 +24,7 @@ use js_sys::{Function, Uint8Array};
 use n0_future::time::{sleep, timeout};
 use sei_types::schema::DeviceKind;
 use serde_json::{Value, json};
+use std::{cell::RefCell, collections::HashMap};
 use tokio::sync::{mpsc, oneshot};
 use wasm_bindgen::prelude::*;
 
@@ -88,6 +90,45 @@ fn gone() -> String {
 pub struct Way {
     endpoint: Endpoint,
     over: Connection,
+    known: Known,
+    /// The relay that it goes through.
+    url: String,
+}
+
+impl Way {
+    /// Wait until the Space does not answer here any more, and does at another of its relays. That one
+    /// is tried first from then on.
+    async fn better_elsewhere(&self) {
+        let answers = || {
+            let heard = self.over.stats().frame_rx;
+            heard.acks + heard.path_acks
+        };
+        let (mut before, mut silent) = (0, 0);
+        loop {
+            sleep(LISTEN).await;
+            let now = answers();
+            silent = if now == before { silent + 1 } else { 0 };
+            before = now;
+            if silent < SILENT {
+                continue;
+            }
+            silent = 0;
+            let others = self.known.paths.relays().filter(|url| **url != self.url);
+            for url in others {
+                // This protocol does nothing there by itself.
+                let Ok(probe) = by(&self.known, url, PAIR, true).await else {
+                    continue;
+                };
+                probe.close().await;
+                if answers() == before {
+                    let at = (self.known.endpoint.clone(), url.clone());
+                    LAST.with_borrow_mut(|last| last.insert(at.0, at.1));
+                    return;
+                }
+                break;
+            }
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -141,9 +182,12 @@ impl Way {
         Stream { send, _end: end }
     }
 
-    /// Wait until it ended.
+    /// Wait until it ended. It is ended when another relay leads to the Space and this one does not.
     pub async fn closed(&self) {
-        self.over.closed().await;
+        tokio::select! {
+            _ = self.over.closed() => {}
+            () = self.better_elsewhere() => self.over.close(VarInt::from_u32(0), b""),
+        }
     }
 
     /// End it. The Space hears of it, as far as it can be reached.
@@ -212,22 +256,52 @@ async fn enrol(known: &Known, ask: &[u8]) -> Result<Option<Value>, String> {
     }
 }
 
+thread_local! {
+    /// Through which relay each Space was reached last.
+    static LAST: RefCell<HashMap<String, String>> = RefCell::default();
+}
+
+/// Connect through the first relay that leads to the Space. They are tried one after the other, and
+/// what one of them decided about this device is not got around at the next.
 async fn reach(known: &Known, protocol: &[u8]) -> Result<Way, String> {
-    let (key, host) = known.endpoint_keys().map_err(wrong)?;
-    let host = EndpointId::from_bytes(&host).map_err(wrong)?;
-    let Some(url) = &known.paths.relay_url else {
-        // No relay is asked that nobody named.
-        return Err(away(
-            "no_relay",
-            false,
-            "a web page reaches a Space only through a relay, and this Space uses none. Set one up \
-             on its computer, such as with `sei relay login`, and make a new link",
-        ));
-    };
+    let last = LAST.with_borrow(|last| last.get(&known.endpoint).cloned());
+    let mut urls: Vec<_> = known.paths.relays().collect();
+    urls.sort_by_key(|url| Some(*url) != last.as_ref());
+    let mut first = None;
+    for (n, url) in urls.iter().enumerate() {
+        let more = n + 1 < urls.len();
+        match by(known, url, protocol, more).await {
+            Ok(way) => {
+                let at = (known.endpoint.clone(), (*url).clone());
+                LAST.with_borrow_mut(|last| last.insert(at.0, at.1));
+                return Ok(way);
+            }
+            Err((why, elsewhere)) => {
+                let why = first.get_or_insert(why);
+                if !more || !elsewhere {
+                    return Err(why.clone());
+                }
+            }
+        }
+    }
+    // No relay is asked that nobody named.
+    Err(away(
+        "no_relay",
+        false,
+        "a web page reaches a Space only through a relay, and this Space uses none. Set one up on \
+         its computer, such as with `sei relay login`, and make a new link",
+    ))
+}
+
+/// Connect through the relay at `url`. An error says whether another one may be tried.
+async fn by(known: &Known, url: &str, protocol: &[u8], more: bool) -> Result<Way, (String, bool)> {
+    let never = |why: String| (why, false);
+    let (key, host) = known.endpoint_keys().map_err(|e| never(wrong(e)))?;
+    let host = EndpointId::from_bytes(&host).map_err(|e| never(wrong(e)))?;
     // Neither the address nor the parser's message: whatever is in the text could be in them.
     let relay = (url.parse::<RelayUrl>().ok())
         .filter(|url| matches!(url.scheme(), "https" | "http"))
-        .ok_or_else(|| wrong("the relay's address is not valid"))?;
+        .ok_or_else(|| never(wrong("the relay's address is not valid")))?;
     let mut config = RelayConfig::new(relay.clone(), None);
     if let Some(grant) = known.relay_grant() {
         config = config.with_auth_token(grant.to_owned());
@@ -247,10 +321,15 @@ async fn reach(known: &Known, protocol: &[u8]) -> Result<Way, String> {
         .min_relay_protocol_version(RelayProtocolVersion::V3)
         .bind()
         .await
-        .map_err(|e| thrown(crate::Error::Broken(e.to_string())))?;
+        .map_err(|e| never(thrown(crate::Error::Broken(e.to_string()))))?;
     let to = EndpointAddr::new(host).with_relay_url(relay);
-    match meet(&endpoint, to, protocol).await {
-        Ok(over) => Ok(Way { endpoint, over }),
+    match meet(&endpoint, to, protocol, more).await {
+        Ok(over) => Ok(Way {
+            endpoint,
+            over,
+            known: known.clone(),
+            url: url.to_owned(),
+        }),
         Err(why) => {
             endpoint.close().await;
             Err(why)
@@ -263,34 +342,42 @@ async fn meet(
     endpoint: &Endpoint,
     to: EndpointAddr,
     protocol: &[u8],
-) -> Result<Connection, String> {
+    more: bool,
+) -> Result<Connection, (String, bool)> {
     let mut relays = endpoint.home_relay_status();
     let dial = endpoint.connect(to, protocol);
-    let end = sleep(DIAL);
+    let end = sleep(if more { HEAD_START } else { DIAL });
     tokio::pin!(dial, end);
     loop {
         let now = relays.get();
         let relay = now.first();
         if let Some(why) = relay.and_then(|relay| relay.auth_denied_reason()) {
-            return Err(turned_away(why));
+            return Err((turned_away(why), may_go_elsewhere(why)));
         }
         let there = relay.is_some_and(|relay| relay.is_connected());
-        let late = || match there {
-            true => away(
-                "space_offline",
-                true,
-                "the Space's computer does not answer: it is not online now, or cannot reach the \
+        let late = || {
+            let why = match there {
+                true => away(
+                    "space_offline",
+                    true,
+                    "the Space's computer does not answer: it is not online now, or cannot reach the \
                  relay",
-            ),
-            false => away("relay_unreachable", true, "the relay cannot be reached"),
+                ),
+                false => away("relay_unreachable", true, "the relay cannot be reached"),
+            };
+            (why, true)
         };
+        if more && relay.is_some_and(|relay| !relay.is_connected() && relay.last_error().is_some())
+        {
+            return Err(late());
+        }
         tokio::select! {
             made = &mut dial => return made.map_err(|e| match e {
                 ConnectError::Connection { source, .. }
                 | ConnectError::Connecting {
                     source: ConnectingError::ConnectionError { source, .. },
                     ..
-                } if !matches!(source, ConnectionError::TimedOut) => lost(&source),
+                } if !matches!(source, ConnectionError::TimedOut) => (lost(&source), false),
                 _ => late(),
             }),
             () = &mut end => return Err(late()),

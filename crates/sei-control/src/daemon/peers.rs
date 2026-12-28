@@ -60,30 +60,47 @@ pub(super) fn is_old(url: &str) -> bool {
 }
 
 /// One chosen with `sei space set-relay` goes before the one in `config.toml`, and that before the
-/// official one. Without a certificate the official one is none, whoever names it.
+/// official ones. Of these the Space waits at all, and only they are shown the certificate. Without
+/// it they are none, whoever names them.
 fn choose(
-    official: &str,
+    official: &[String],
     chosen: Option<&str>,
     config: Option<&crate::provider::Relay>,
     certificate: Option<String>,
-) -> Option<Meeting> {
+) -> Vec<Meeting> {
     let bare = |url: &str| url.trim_end_matches('/').to_owned();
-    let of_use = |url: &str| !is_old(url) && (certificate.is_some() || bare(url) != official);
-    let at = |url: &str, public: &str| {
-        let grant = certificate.clone().filter(|_| bare(url) == official);
-        Meeting {
-            ours: Relay::new(bare(url), grant),
-            theirs: bare(public),
-        }
+    let is_official = |url: &str| official.contains(&bare(url));
+    let of_use = |url: &str| !is_old(url) && (certificate.is_some() || !is_official(url));
+    let own = |url: &str, public: &str| {
+        let ours = Relay::new(bare(url), None);
+        let theirs = bare(public);
+        vec![Meeting { ours, theirs }]
+    };
+    let all = || {
+        let at = |url: &String| Meeting {
+            ours: Relay::new(url.clone(), certificate.clone()),
+            theirs: url.clone(),
+        };
+        official.iter().map(at).collect()
     };
     if let Some(url) = chosen.filter(|url| of_use(url)) {
-        return Some(at(url, url));
+        return if is_official(url) {
+            all()
+        } else {
+            own(url, url)
+        };
     }
     if let Some(relay) = config.filter(|relay| of_use(&relay.endpoint)) {
         let public = (relay.public_endpoint.as_deref()).filter(|url| !is_old(url));
-        return Some(at(&relay.endpoint, public.unwrap_or(&relay.endpoint)));
+        return match is_official(&relay.endpoint) {
+            true => all(),
+            false => own(&relay.endpoint, public.unwrap_or(&relay.endpoint)),
+        };
     }
-    certificate.is_some().then(|| at(official, official))
+    match certificate {
+        Some(_) => all(),
+        None => Vec::new(),
+    }
 }
 
 /// Where devices can connect directly: everywhere, unless `listen` says where. A Space that is to
@@ -137,18 +154,32 @@ pub(crate) fn will_answer(listen: Option<SocketAddr>) -> Vec<SocketAddr> {
 }
 
 impl Network {
-    pub(super) fn meeting(&self, shared: &Shared) -> Option<Meeting> {
+    /// The relays that this Space waits at.
+    pub(super) fn meetings(&self, shared: &Shared) -> Vec<Meeting> {
         if shared.providers.offline() {
-            return None;
+            return Vec::new();
         }
         let chosen = self.chosen(shared);
         let certificate = self.certificate(shared);
         let config = self.relay.as_ref();
-        let mut meeting = choose(&self.official, chosen.as_deref(), config, certificate)?;
-        if self.stun.is_some() && meeting.ours.url == self.official {
-            meeting.ours.stun.clone_from(&self.stun);
+        let mut meetings = choose(&self.official, chosen.as_deref(), config, certificate);
+        let first = meetings
+            .first_mut()
+            .filter(|at| at.ours.url == self.official[0]);
+        if let Some(first) = first.filter(|_| self.stun.is_some()) {
+            first.ours.stun.clone_from(&self.stun);
         }
-        Some(meeting)
+        meetings
+    }
+
+    /// The same for devices, with these addresses.
+    fn led(&self, shared: &Shared, addresses: Vec<SocketAddr>) -> Paths {
+        let mut relays = self.meetings(shared).into_iter().map(|at| at.theirs);
+        Paths {
+            addresses,
+            relay_url: relays.next(),
+            other_relays: relays.collect(),
+        }
     }
 
     /// Wait at the relay at `url` from now on, whatever `config.toml` says.
@@ -186,13 +217,11 @@ impl Network {
     pub(super) async fn placed(&self, shared: &Shared) -> io::Result<(Paths, i64)> {
         // Held while looking: whoever looked first must not be the one that has the later time.
         let mut placed = self.placed.lock().await;
-        let paths = Paths {
-            relay_url: self.meeting(shared).map(|at| at.theirs),
-            addresses: match self.reached().await {
-                Some(now) if now.trouble.is_none() => now.peer.addresses().await,
-                _ => Vec::new(),
-            },
+        let addresses = match self.reached().await {
+            Some(now) if now.trouble.is_none() => now.peer.addresses().await,
+            _ => Vec::new(),
         };
+        let paths = self.led(shared, addresses);
         match &*placed {
             Some(known) if known.0 == paths => Ok(known.clone()),
             known => match self.stamp(shared) {
@@ -200,7 +229,7 @@ impl Network {
                 // What was last said has a time of its own, and the relay in it still leads here.
                 Err(e) => known
                     .clone()
-                    .filter(|(old, _)| old.relay_url.is_some() && old.relay_url == paths.relay_url)
+                    .filter(|(old, _)| old.relay_url.is_some() && old.relays().eq(paths.relays()))
                     .ok_or(e),
             },
         }
@@ -222,12 +251,7 @@ impl Network {
         };
         let since = self.stamp(shared)?;
         change()?;
-        let relay_url = self.meeting(shared).map(|at| at.theirs);
-        let paths = Paths {
-            relay_url,
-            addresses,
-        };
-        *placed = Some((paths, since));
+        *placed = Some((self.led(shared, addresses), since));
         drop(placed);
         self.changed.send_replace(());
         Ok(())
@@ -401,6 +425,17 @@ impl Up {
         Ok(Some(up))
     }
 
+    /// Wait at one more relay. The port that devices know is taken by the first, so here they come
+    /// directly to another one, which they hear of through this relay.
+    async fn beside(shared: &Arc<Shared>, meeting: &Meeting) -> Result<Self, LinkError> {
+        let mut sockets = sockets(shared.network.listen, false);
+        sockets.iter_mut().for_each(|at| at.set_port(0));
+        match Self::at(shared, &sockets, Some(meeting), None).await {
+            Err(_) => Self::at(shared, &[], Some(meeting), None).await,
+            up => up,
+        }
+    }
+
     /// Whether the sockets that could not be opened can be now.
     fn can_do_better(&self, shared: &Shared) -> bool {
         let sockets = sockets(shared.network.listen, shared.providers.offline());
@@ -429,10 +464,13 @@ pub(super) async fn run(shared: Arc<Shared>) {
     let mut changed = network.changed.subscribe();
     let mut closing = shared.closing.subscribe();
     let mut up: Option<Up> = None;
+    // At the other relays, if there is more than one.
+    let mut more: Vec<Up> = Vec::new();
     // At relays that this Space left, and until when.
     let mut behind: Vec<(Instant, Up)> = Vec::new();
     // Since when there is something to open, and whether it was said why that does not work.
     let (mut since, mut said) = (None, false);
+    let mut said_more = false;
     tell_outdated(shared);
     loop {
         changed.mark_unchanged();
@@ -445,13 +483,16 @@ pub(super) async fn run(shared: Arc<Shared>) {
         };
         shared.update(|life| life.remote = open);
         let mut again = network.expire();
-        let meeting = open.then(|| network.meeting(shared)).flatten();
-        // A relay serves only the newest connection with a key.
-        let same = |old: &Meeting| {
-            meeting
-                .as_ref()
-                .is_some_and(|new| new.ours.url == old.ours.url)
+        let mut meetings = if open {
+            network.meetings(shared)
+        } else {
+            Vec::new()
         };
+        // A relay serves only the newest connection with a key.
+        let urls: Vec<_> = meetings.iter().map(|at| at.ours.url.clone()).collect();
+        let same = |old: &Meeting| urls.contains(&old.ours.url);
+        let others = meetings.split_off(meetings.len().min(1));
+        let meeting = meetings.pop();
         let stays = open && !shared.providers.offline();
         let mut ends: Vec<_> = behind
             .extract_if(.., |(until, old)| {
@@ -464,17 +505,23 @@ pub(super) async fn run(shared: Arc<Shared>) {
             let other = now.meeting.is_some() && now.meeting != meeting;
             !open || other || now.can_do_better(shared) || now.reached.peer.is_outdated()
         });
-        let left = ended.as_ref().and_then(|old| old.meeting.clone());
-        if let Some(old) = ended {
+        let gone = more.extract_if(.., |now| {
+            let stays = now.meeting.as_ref().is_some_and(|at| others.contains(at));
+            !stays || now.reached.peer.is_outdated()
+        });
+        let gone: Vec<_> = gone.collect();
+        let left = ended.iter().chain(&gone);
+        let left: Vec<_> = left.filter_map(|old| old.meeting.clone()).collect();
+        if ended.is_some() {
             network.reached.send_replace(None);
-            ends.push(old);
         }
+        ends.extend(ended.into_iter().chain(gone));
         futures_util::future::join_all(ends.into_iter().map(|old| old.end(network))).await;
         // Whoever comes again to the relay that it knows is told there of the new one.
-        if let Some(left) = left.filter(|left| stays && !same(left))
-            && let Ok(there) = Up::at(shared, &[], Some(&left), None).await
-        {
-            behind.push((Instant::now() + network.behind, there));
+        for left in left.iter().filter(|left| stays && !same(left)) {
+            if let Ok(there) = Up::at(shared, &[], Some(left), None).await {
+                behind.push((Instant::now() + network.behind, there));
+            }
         }
         if let (Some(now), Some(new)) = (&mut up, &meeting)
             && now.meeting.is_none()
@@ -505,6 +552,26 @@ pub(super) async fn run(shared: Arc<Shared>) {
                 }
             }
         }
+        // After the first one, which has to get the port that devices know.
+        let there =
+            |more: &[Up], at: &Meeting| more.iter().any(|up| up.meeting.as_ref() == Some(at));
+        for at in others.iter().filter(|_| up.is_some()) {
+            if there(&more, at) {
+                continue;
+            }
+            match Up::beside(shared, at).await {
+                Ok(begun) => more.push(begun),
+                Err(e) => {
+                    if !std::mem::replace(&mut said_more, true) {
+                        crate::log!("sei: another relay is not used yet: {e}");
+                    }
+                    soon(Duration::from_secs(1));
+                }
+            }
+        }
+        *network.beside.lock().unwrap() = (more.iter())
+            .filter_map(|up| Some((up.meeting.as_ref()?.theirs.clone(), up.reached.peer.clone())))
+            .collect();
         match &up {
             Some(now) => {
                 (since, said) = (None, false);
@@ -515,14 +582,20 @@ pub(super) async fn run(shared: Arc<Shared>) {
             None if !open => since = None,
             None => {}
         }
+        let peers: Vec<_> = (up.iter().chain(&more))
+            .map(|up| up.reached.peer.clone())
+            .collect();
         tokio::select! {
             _ = changed.changed() => {}
-            () = async { up.as_ref().expect("checked").reached.peer.outdated().await },
-                if up.is_some() => {}
+            // Of none it must not even be built.
+            () = async {
+                let all = peers.iter().map(|peer| Box::pin(peer.outdated()));
+                futures_util::future::select_all(all).await;
+            }, if !peers.is_empty() => {}
             () = async { tokio::time::sleep_until(again.expect("checked")).await },
                 if again.is_some() => {}
             () = async { let _ = closing.wait_for(|closing| *closing).await; } => {
-                let all = up.into_iter().chain(behind.into_iter().map(|(_, old)| old));
+                let all = up.into_iter().chain(more).chain(behind.into_iter().map(|(_, old)| old));
                 futures_util::future::join_all(all.map(|up| up.end(network))).await;
                 return;
             }
@@ -530,8 +603,8 @@ pub(super) async fn run(shared: Arc<Shared>) {
     }
 }
 
-/// What a device may do, and the relay it was told of. When either changes, it comes again.
-type Access = (Vec<Vec<DeviceGrant>>, Option<Meeting>);
+/// What a device may do, and the relays it was told of. When either changes, it comes again.
+type Access = (Vec<Vec<DeviceGrant>>, Vec<Meeting>);
 
 /// Where devices come in, and the address of the small relay if it is the one for pages on this
 /// machine.
@@ -584,7 +657,7 @@ impl Host for Door {
                 tokio::spawn(hosts::serve(shared.clone(), opener, device.id));
             }
         }
-        Answer::Paired((access, shared.network.meeting(shared)))
+        Answer::Paired((access, shared.network.meetings(shared)))
     }
 
     async fn pair(&self, who: &Connection) {
@@ -614,7 +687,10 @@ impl Host for Door {
             Ok(id) => network::greeting(shared, id).await.map(|mut is| {
                 is["device_id"] = json!(id);
                 if let Some(url) = &self.1 {
-                    is["paths"]["relay_url"] = json!(url);
+                    is["paths"] = json!(Paths {
+                        relay_url: Some(url.clone()),
+                        ..Paths::default()
+                    });
                 }
                 is
             }),
@@ -666,6 +742,7 @@ pub(super) async fn set_relay(shared: &View, params: &Value) -> Result<Value, Se
     }
     let certificate = network.certificate(shared);
     let relay = choose(&network.official, Some(url), None, certificate);
+    let relay = relay.into_iter().next();
     let signs_in = || {
         error(
             ErrorCode::Conflict,
@@ -673,9 +750,9 @@ pub(super) async fn set_relay(shared: &View, params: &Value) -> Result<Value, Se
         )
     };
     let relay = relay.ok_or_else(signs_in)?;
-    let now = network.meeting(shared);
+    let now = network.meetings(shared);
     // A second connection with the Space's key would take the place of the first one.
-    if now.is_none_or(|now| now.ours != relay.ours) {
+    if now.iter().all(|now| now.ours != relay.ours) {
         let key = network
             .host(&shared.path)
             .await
@@ -718,8 +795,8 @@ mod tests {
         let old = relay("wss://old.example", None);
         let certificate = || Some("signed".to_owned());
         let at = |chosen, config, certificate| {
-            choose(OFFICIAL, chosen, config, certificate)
-                .map(|at| (at.ours.url, at.ours.grant.is_some(), at.theirs))
+            let all = choose(&[OFFICIAL.into()], chosen, config, certificate);
+            (all.into_iter().next()).map(|at| (at.ours.url, at.ours.grant.is_some(), at.theirs))
         };
         let is = |ours: &str, shows, theirs: &str| Some((ours.into(), shows, theirs.into()));
         assert_eq!(at(None, None, None), None);
@@ -740,6 +817,27 @@ mod tests {
             at(Some("https://it.example"), Some(&own), certificate()),
             chosen
         );
+
+        let both = [OFFICIAL.to_owned(), "https://other.example".to_owned()];
+        let at = |chosen, certificate| {
+            let all = choose(&both, chosen, None, certificate).into_iter();
+            all.map(|at| (at.ours.url, at.ours.grant.is_some()))
+                .collect::<Vec<_>>()
+        };
+        let shown = both.clone().map(|url| (url, true));
+        assert_eq!(at(None, certificate()), shown);
+        // Whichever was named, and with nothing that only looks like one of them.
+        assert_eq!(at(Some("https://other.example/"), certificate()), shown);
+        assert_eq!(at(Some(&both[1]), None), []);
+        for like in [
+            "https://other.example:444",
+            "http://other.example",
+            "https://other.example.evil.test",
+            "https://other.example/x",
+            "https://it@other.example",
+        ] {
+            assert_eq!(at(Some(like), certificate()), [(like.into(), false)]);
+        }
     }
 
     #[test]

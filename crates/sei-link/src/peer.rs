@@ -319,7 +319,7 @@ fn until(why: &str, now: SystemTime) -> Option<SystemTime> {
     let (word, more) = why.split_once(':').unwrap_or((why, ""));
     match word {
         "blocked" => Some(now + BLOCKED),
-        "month-used-up" => {
+        "month-used-up" | "relay-used-up" | "share-used-up" => {
             let day = more.trim().strip_prefix("open again on ")?;
             let form = time::macros::format_description!("[year]-[month]-[day]");
             let day = time::Date::parse(day, form).ok()?;
@@ -332,9 +332,9 @@ fn until(why: &str, now: SystemTime) -> Option<SystemTime> {
     }
 }
 
-/// The one peer of this process for a key of a device, and its hold on the relay. One that is still
-/// saying goodbye leaves that to the next.
-type Slot = Arc<tokio::sync::Mutex<(Weak<Peer>, Weak<fs::File>)>>;
+/// The peers of this process for a key of a device, one for each relay of its Space, and their hold on
+/// the relays. One that is still saying goodbye leaves that to the next.
+type Slot = Arc<tokio::sync::Mutex<(Vec<Weak<Peer>>, Weak<fs::File>)>>;
 static PEERS: LazyLock<Mutex<HashMap<PublicKey, Slot>>> = LazyLock::new(Mutex::default);
 
 /// Say that this machine changed networks or woke up, to every peer that a device uses here. On a
@@ -342,8 +342,8 @@ static PEERS: LazyLock<Mutex<HashMap<PublicKey, Slot>>> = LazyLock::new(Mutex::d
 pub async fn network_change() {
     let slots: Vec<Slot> = PEERS.lock().unwrap().values().cloned().collect();
     for slot in slots {
-        let peer = slot.lock().await.0.upgrade();
-        if let Some(peer) = peer {
+        let peers: Vec<_> = (slot.lock().await.0.iter().filter_map(Weak::upgrade)).collect();
+        for peer in peers {
             peer.endpoint().network_change().await;
             peer.care.look.notify_one();
         }
@@ -423,16 +423,37 @@ impl Peer {
         folder: Option<&Path>,
         relay: Option<Relay>,
     ) -> Result<Arc<Self>, LinkError> {
+        Self::shared_among(key, folder, relay, &[]).await
+    }
+
+    /// The same for a Space that waits at all the relays in `among`. A peer at one of the others stays.
+    pub(crate) async fn shared_among(
+        key: &[u8; 32],
+        folder: Option<&Path>,
+        relay: Option<Relay>,
+        among: &[Relay],
+    ) -> Result<Arc<Self>, LinkError> {
         let public = *SecretKey::from_bytes(key).public().as_bytes();
         let slot = (PEERS.lock().unwrap().entry(public).or_default()).clone();
         let mut slot = slot.lock().await;
-        let (one, held) = &mut *slot;
-        if let Some(peer) = one.upgrade().filter(|peer| !peer.endpoint().is_closed()) {
-            if peer.wanted == relay && !peer.is_outdated() {
-                peer.take_relay(held).await?;
-                return Ok(peer);
+        let (all, held) = &mut *slot;
+        let mut found = None;
+        for peer in std::mem::take(all).iter().filter_map(Weak::upgrade) {
+            let its = peer.wanted == relay;
+            if peer.endpoint().is_closed() {
+                continue;
+            } else if its && !peer.is_outdated() {
+                all.push(Arc::downgrade(&peer));
+                found = Some(peer);
+            } else if !its && peer.wanted.as_ref().is_some_and(|at| among.contains(at)) {
+                all.push(Arc::downgrade(&peer));
+            } else {
+                peer.close().await;
             }
-            peer.close().await;
+        }
+        if let Some(peer) = found {
+            peer.take_relay(held).await?;
+            return Ok(peer);
         }
         // The relay comes a little later, but only before there is a socket can its port be asked for.
         let stun = relay.as_ref().and_then(Relay::asks);
@@ -444,8 +465,25 @@ impl Peer {
         });
         peer.take_relay(held).await?;
         let peer = Arc::new(peer);
-        *one = Arc::downgrade(&peer);
+        all.push(Arc::downgrade(&peer));
         Ok(peer)
+    }
+
+    /// The connection to `host` that this process has already, through whichever of these relays.
+    pub(crate) async fn standing(
+        key: &[u8; 32],
+        among: &[Relay],
+        host: &PublicKey,
+        protocol: Protocol,
+    ) -> Option<Connection> {
+        let public = *SecretKey::from_bytes(key).public().as_bytes();
+        let slot = PEERS.lock().unwrap().get(&public).cloned()?;
+        let slot = slot.lock().await;
+        let mut all = slot.0.iter().filter_map(Weak::upgrade);
+        all.find_map(|peer| {
+            let fits = peer.wanted.as_ref().is_some_and(|at| among.contains(at));
+            peer.found(host, protocol).filter(|_| fits)
+        })
     }
 
     /// Use the relay that was asked for, unless another process does. `before` is this one's hold on it.
@@ -477,7 +515,7 @@ impl Peer {
     }
 
     /// Whether another process uses the relay that this peer should.
-    fn relay_taken(&self) -> bool {
+    pub(crate) fn relay_taken(&self) -> bool {
         self.wanted.is_some() && self.care.relay.lock().unwrap().is_none()
     }
 
@@ -572,6 +610,22 @@ impl Peer {
             };
             if closed {
                 return RelayState::Failed(failed.unwrap_or_else(|| "no answer in time".into()));
+            }
+        }
+    }
+
+    /// Wait until it is known that the relay cannot lead anywhere now, and say why: it failed, or it
+    /// refuses with something that `passes`.
+    pub(crate) async fn relay_of_no_use(&self, passes: impl Fn(&str) -> bool) -> String {
+        let mut told = self.endpoint().home_relay_status();
+        loop {
+            match self.relay() {
+                RelayState::Failed(why) => return why,
+                RelayState::Refused(why) if passes(&why) => return why,
+                _ => {}
+            }
+            if told.updated().await.is_err() {
+                std::future::pending::<()>().await;
             }
         }
     }
@@ -1190,6 +1244,11 @@ impl Connection {
         lost(&self.inner.closed().await)
     }
 
+    /// To see how it goes without keeping it.
+    pub(crate) fn seen_from_afar(&self) -> Afar {
+        Afar(self.inner.weak_handle())
+    }
+
     /// End it for good. The other side is told why.
     pub(crate) fn refuse(&self, why: &SeiError) {
         // A long one is cut off on its way, and then says only that it was a refusal.
@@ -1291,6 +1350,24 @@ impl Connection {
     }
 }
 
+/// A connection that somebody else keeps.
+pub(crate) struct Afar(WeakConnectionHandle);
+
+impl Afar {
+    /// How many times the other side has answered until now. `None` once it ended.
+    pub(crate) fn answers(&self) -> Option<u64> {
+        let over = self.0.upgrade()?;
+        let heard = over.stats().frame_rx;
+        (over.close_reason().is_none()).then_some(heard.acks + heard.path_acks)
+    }
+
+    pub(crate) fn close(&self) {
+        if let Some(over) = self.0.upgrade() {
+            over.close(VarInt::from_u32(AGAIN), b"");
+        }
+    }
+}
+
 /// The class that a stream begins with. One of a newer version waits behind the others.
 pub(crate) async fn classed((send, mut recv): (SendStream, RecvStream)) -> Option<(Class, Stream)> {
     let mut first = [0];
@@ -1321,7 +1398,7 @@ fn late() -> LinkError {
     LinkError::Unreachable("it did not answer in time".into())
 }
 
-fn turned_away(why: &str) -> LinkError {
+pub(crate) fn turned_away(why: &str) -> LinkError {
     LinkError::Unreachable(format!(
         "it is not on this network, and the relay does not let this device through to it now: {why}"
     ))
@@ -1406,6 +1483,8 @@ mod tests {
         );
         assert_eq!(until(&format!("{month}soon"), now), None);
         assert_eq!(until("month-used-up", now), None);
+        let share = "share-used-up: open again on 2027-01-01";
+        assert_eq!(until(share, now), Some(new_year));
         assert_eq!(until("blocked", now), Some(now + BLOCKED));
         assert_eq!(until("space-offline", now), None);
         assert_eq!(until("expired", now), None);

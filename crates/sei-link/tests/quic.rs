@@ -102,6 +102,15 @@ async fn relay_with(
     access: impl AccessControl,
 ) -> (Server, Relay) {
     let port = listener.local_addr().unwrap().port();
+    relay_as(listener, access, port).await
+}
+
+/// One that everybody comes to by another port than its own.
+async fn relay_as(
+    listener: std::net::TcpListener,
+    access: impl AccessControl,
+    port: u16,
+) -> (Server, Relay) {
     let names = ["127.0.0.1", "localhost"].map(|name| format!("http://{name}:{port}"));
     let mut config = RelayConfig::from_http_listener(listener).unwrap();
     config.access = Arc::new(access);
@@ -1286,6 +1295,8 @@ async fn a_peer_that_is_still_saying_goodbye_leaves_the_relay_to_the_next() {
 #[derive(Default)]
 struct Greeted {
     ready: Value,
+    /// It answers the first one too.
+    steady: bool,
     seen: Mutex<Vec<Connection>>,
     /// Done before it answers.
     before: Option<Box<dyn Fn() + Send + Sync>>,
@@ -1306,7 +1317,7 @@ impl Host for Greeted {
             seen.push(from.clone());
             seen.len()
         };
-        if seen == 1 {
+        if seen == 1 && !self.steady {
             return from.close();
         }
         let Ok(Some(Envelope::Request { id, .. })) = frame::read(&mut stream).await else {
@@ -1527,4 +1538,253 @@ async fn a_second_process_with_the_same_key_leaves_the_relay_to_the_first() {
     near.stop().await;
     far.stop().await;
     server.shutdown().await.unwrap();
+}
+
+/// A relay behind a wire that can fall silent, and what it says to all who come.
+struct Meets {
+    url: String,
+    door: Shuts,
+    silent: watch::Sender<bool>,
+    _server: Server,
+}
+
+impl Meets {
+    async fn new(says: Option<&str>) -> Self {
+        let door = Shuts::default();
+        *door.0.lock().unwrap() = says.map(str::to_owned);
+        let inner = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = inner.local_addr().unwrap();
+        let outer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = outer.local_addr().unwrap().port();
+        let (_server, relay) = relay_as(inner, door.clone(), port).await;
+        let silent = watch::Sender::new(false);
+        let hush = silent.clone();
+        tokio::spawn(async move {
+            while let Ok((near, _)) = outer.accept().await {
+                let Ok(far) = tokio::net::TcpStream::connect(to).await else {
+                    return;
+                };
+                let ((nr, nw), (fr, fw)) = (near.into_split(), far.into_split());
+                tokio::spawn(pour(nr, fw, hush.subscribe()));
+                tokio::spawn(pour(fr, nw, hush.subscribe()));
+            }
+        });
+        Self {
+            url: relay.url,
+            door,
+            silent,
+            _server,
+        }
+    }
+
+    fn asked(&self) -> usize {
+        self.door.1.load(Relaxed)
+    }
+}
+
+async fn pour(
+    mut from: impl AsyncReadExt + Unpin,
+    mut to: impl AsyncWriteExt + Unpin,
+    mut silent: watch::Receiver<bool>,
+) {
+    let mut some = vec![0; 64 << 10];
+    while let Ok(n @ 1..) = from.read(&mut some).await {
+        let _ = silent.wait_for(|silent| !silent).await;
+        if to.write_all(&some[..n]).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// A Space that waits at some of its two relays, and the folder of a device that knows both.
+struct Split {
+    home: std::path::PathBuf,
+    /// What it sees at each relay where it waits.
+    at: Vec<Arc<Greeted>>,
+    _running: (tempfile::TempDir, watch::Sender<()>, watch::Sender<bool>),
+}
+
+impl Split {
+    async fn new(relays: [&str; 2], waits_at: &[&Meets]) -> Self {
+        let space = key();
+        let folder = tempfile::tempdir().unwrap();
+        let home = folder.path().join("home");
+        let (told, closing) = (watch::Sender::new(()), watch::Sender::new(false));
+        let paths = json!({ "relay_url": relays[0], "other_relays": [relays[1]] });
+        let (mut at, mut public) = (Vec::new(), None);
+        for relay in waits_at {
+            let relay = Relay::new(relay.url.clone(), None);
+            let peer = Peer::bind(&space, NONE, Some(&relay), true).await.unwrap();
+            assert_eq!(peer.relay_answer().await, RelayState::Connected);
+            public = Some(peer.key());
+            let ready = json!({ "protocol_version": rpc::PROTOCOL_VERSION, "paths": paths });
+            let space = Arc::new(Greeted {
+                ready,
+                steady: true,
+                ..Greeted::default()
+            });
+            at.push(space.clone());
+            let (changed, closing) = (told.subscribe(), closing.subscribe());
+            tokio::spawn(async move {
+                host::serve(&peer, space, changed, closing, Limits::default()).await
+            });
+        }
+        let endpoint = data_encoding::BASE64.encode(&public.unwrap_or_else(key_of_nobody));
+        let known = json!({ "spaces": [{ "name": "work", "key": endpoint, "endpoint": endpoint,
+            "device_key": data_encoding::BASE64.encode(&key()),
+            "relay_url": relays[0], "other_relays": [relays[1]] }] });
+        local::prepare_home(&home).unwrap();
+        identity::write_private(&home.join(spaces::FILE), &known, true).unwrap();
+        let _running = (folder, told, closing);
+        Self { home, at, _running }
+    }
+
+    async fn connect(&self) -> Result<local::Connection, LinkError> {
+        timeout(LONG, spaces::connect(&*self.home, "work"))
+            .await
+            .unwrap()
+    }
+
+    /// Whether each connection that was made at the relay with this number ended.
+    fn ended(&self, at: usize) -> Vec<bool> {
+        let seen = self.at[at].seen.lock().unwrap();
+        seen.iter().map(Connection::is_closed).collect()
+    }
+}
+
+fn tomorrow(word: &str) -> String {
+    let day = time::OffsetDateTime::now_utc().date().next_day().unwrap();
+    format!("{word}: open again on {day}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_is_found_at_the_other_one_of_its_relays_and_there_first_from_then_on() {
+    let one = async |what: &str| {
+        let says = match what {
+            "it is not there" => Some("space-offline".to_owned()),
+            "the relay is used up" => Some(tomorrow("relay-used-up")),
+            _ => None,
+        };
+        let first = Meets::new(says.as_deref()).await;
+        let other = Meets::new(None).await;
+        let mut url = first.url.clone();
+        match what {
+            // Nobody answers at this port.
+            "the relay is gone" => url = "http://127.0.0.1:1".into(),
+            "the relay is silent" => drop(first.silent.send_replace(true)),
+            _ => {}
+        }
+        let split = Split::new([&url, &other.url], &[&other]).await;
+        let since = Instant::now();
+        let over = split
+            .connect()
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let most = match what {
+            // Nothing tells the one from the other: the library does not say that it gave a relay up.
+            "the relay is silent" | "the relay is gone" => 6,
+            _ => 3,
+        };
+        assert!(
+            since.elapsed() < SOON * most,
+            "{what}: {:?}",
+            since.elapsed()
+        );
+        drop(over);
+        // The last use of it ends the connection. The next one goes where the Space was found.
+        timeout(LONG, async {
+            while !split.ended(0)[0] {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // Whoever looked at the first one takes two seconds or so to leave it.
+        sleep(SOON * 4).await;
+        let before = first.asked();
+        split.connect().await.unwrap();
+        sleep(SOON).await;
+        assert_eq!(first.asked(), before, "{what}");
+    };
+    tokio::join!(
+        one("it is not there"),
+        one("the relay is used up"),
+        one("the relay is gone"),
+        one("the relay is silent"),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_one_relay_decided_about_a_device_is_not_got_around_at_the_other() {
+    let one = async |why: String| {
+        let (first, other) = (Meets::new(Some(&why)).await, Meets::new(None).await);
+        let split = Split::new([&first.url, &other.url], &[&other]).await;
+        let before = other.asked();
+        for _ in 0..2 {
+            let said = split.connect().await.map(drop);
+            let Err(LinkError::Unreachable(said)) = said else {
+                panic!("{why}: {said:?}");
+            };
+            assert!(said.contains(&why), "{said}");
+        }
+        assert_eq!(other.asked(), before, "{why}");
+    };
+    let says = [
+        "blocked".into(),
+        "bad-grant".into(),
+        "expired".into(),
+        "sign-in-needed".into(),
+        "something of a later version".into(),
+        tomorrow("share-used-up"),
+        // It does not say whose month that was.
+        tomorrow("month-used-up"),
+    ];
+    futures_util::future::join_all(says.map(one)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_moves_to_the_other_relay_only_when_the_space_answers_there_and_not_here() {
+    let both = async || {
+        let (first, other) = (Meets::new(None).await, Meets::new(None).await);
+        let split = Split::new([&first.url, &other.url], &[&first, &other]).await;
+        (first, other, split)
+    };
+    let nothing_wrong = async {
+        let (_first, other, split) = both().await;
+        let before = other.asked();
+        let _over = split.connect().await.unwrap();
+        // Nobody says anything all this time.
+        sleep(Duration::from_secs(12)).await;
+        assert_eq!((split.ended(0), other.asked()), (vec![false], before));
+    };
+    let first_falls_silent = async {
+        let (first, _other, split) = both().await;
+        let _over = split.connect().await.unwrap();
+        first.silent.send_replace(true);
+        let since = Instant::now();
+        let mut open = split.connect().await.map(drop);
+        while split.at[1].seen.lock().unwrap().is_empty() {
+            assert!(since.elapsed() < SOON * 12, "it stays: {open:?}");
+            sleep(Duration::from_millis(100)).await;
+            open = split.connect().await.map(drop);
+        }
+        open.unwrap();
+    };
+    let both_fall_silent = async {
+        let (first, other, split) = both().await;
+        let over = split.connect().await.unwrap();
+        for relay in [&first, &other] {
+            relay.silent.send_replace(true);
+        }
+        sleep(Duration::from_secs(14)).await;
+        for relay in [&first, &other] {
+            relay.silent.send_replace(false);
+        }
+        sleep(Duration::from_secs(4)).await;
+        // Nothing was better, so nothing was lost.
+        assert_eq!(split.ended(0), [false]);
+        assert!(split.at[1].seen.lock().unwrap().is_empty());
+        drop(over);
+    };
+    tokio::join!(nothing_wrong, first_falls_silent, both_fall_silent);
 }

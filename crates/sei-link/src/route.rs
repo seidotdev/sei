@@ -1,0 +1,154 @@
+//! Which of its relays a Space is reached through, when it waits at more than one.
+use crate::{
+    local::LinkError,
+    peer::{self, Afar, Connection, Peer, Protocol, Relay, RelayState},
+};
+use sei_client_core::wire::{HEAD_START, LISTEN, SILENT, may_go_elsewhere};
+use sei_crypto::PublicKey;
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
+use tokio::time::{sleep, timeout};
+
+/// How long the way that was just tried stays open for whoever is to use it now.
+const HANDOVER: Duration = Duration::from_secs(30);
+
+/// Through which relay each Space was reached last.
+// shortcut: only as long as the process runs. A command that starts while the first relay is gone
+// looks there first, for a few seconds.
+static LAST: LazyLock<Mutex<HashMap<PublicKey, String>>> = LazyLock::new(Mutex::default);
+
+/// Who looks for whom, and where.
+pub(crate) struct Route {
+    pub key: [u8; 32],
+    pub host: PublicKey,
+    pub direct: Vec<SocketAddr>,
+    pub folder: Option<PathBuf>,
+    pub relays: Vec<Relay>,
+}
+
+impl Route {
+    /// The connection that there is, or a new one through the first relay that leads to the Space.
+    /// They are tried one after the other: of two that arrive, the later one would count there.
+    pub(crate) async fn take(self, protocol: Protocol) -> Result<Connection, LinkError> {
+        let standing = Peer::standing(&self.key, &self.relays, &self.host, protocol);
+        if let Some(over) = standing.await {
+            return Ok(over);
+        }
+        let mut order: Vec<_> = self.relays.iter().collect();
+        let last = LAST.lock().unwrap().get(&self.host).cloned();
+        order.sort_by_key(|relay| Some(&relay.url) != last.as_ref());
+        let mut failed: Vec<(&str, String)> = Vec::new();
+        for (n, relay) in order.iter().enumerate() {
+            let peer = self.peer(relay).await?;
+            let more = n + 1 < order.len();
+            match self.dial(&peer, protocol, more).await {
+                Ok(over) => {
+                    LAST.lock().unwrap().insert(self.host, relay.url.clone());
+                    if protocol != Protocol::Pair {
+                        let (at, over) = (relay.url.clone(), over.seen_from_afar());
+                        tokio::spawn(self.stand_by(at, over));
+                    }
+                    return Ok(over);
+                }
+                Err(LinkError::Unreachable(why)) if more && may_leave(&peer) => {
+                    failed.push((&relay.url, why));
+                }
+                Err(LinkError::Unreachable(why)) => {
+                    failed.push((&relay.url, why));
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        failed.dedup_by(|a, b| a.1 == b.1);
+        Err(LinkError::Unreachable(match &*failed {
+            [(_, why)] => why.clone(),
+            all => {
+                let all: Vec<_> = all.iter().map(|(at, why)| format!("{at}: {why}")).collect();
+                all.join(". ")
+            }
+        }))
+    }
+
+    async fn peer(&self, relay: &Relay) -> Result<Arc<Peer>, LinkError> {
+        let folder = self.folder.as_deref();
+        Peer::shared_among(&self.key, folder, Some(relay.clone()), &self.relays).await
+    }
+
+    /// Reach the Space through the relay of `peer`, or directly. With `more` relays to try, one that
+    /// fails or knows nothing of the Space is left at once, and one that is silent after a while.
+    async fn dial(
+        &self,
+        peer: &Arc<Peer>,
+        protocol: Protocol,
+        more: bool,
+    ) -> Result<Connection, LinkError> {
+        let dial = peer.connection(&self.host, &self.direct, protocol);
+        if !more {
+            return dial.await;
+        }
+        let late = tokio::select! {
+            made = timeout(HEAD_START, dial) => match made {
+                Ok(made) => return made,
+                Err(_) => "it did not answer in time".to_owned(),
+            },
+            why = peer.relay_of_no_use(may_go_elsewhere) => why,
+        };
+        // Whatever the relay said tells more.
+        Err(match peer.relay() {
+            RelayState::Refused(why) => peer::turned_away(&why),
+            _ => LinkError::Unreachable(late),
+        })
+    }
+
+    /// The library takes half a minute to give a connection up, and nothing is lost if it recovers.
+    /// So this one ends only after the Space has answered at another relay. Whoever used it then comes
+    /// again, and finds that one first.
+    async fn stand_by(self, at: String, over: Afar) {
+        let (mut before, mut silent) = (0, 0);
+        loop {
+            sleep(LISTEN).await;
+            // It is asked for a sign of life all the time, also while nobody says anything.
+            let Some(answers) = over.answers() else {
+                return;
+            };
+            silent = if answers == before { silent + 1 } else { 0 };
+            before = answers;
+            if silent < SILENT {
+                continue;
+            }
+            silent = 0;
+            for relay in self.relays.iter().filter(|relay| relay.url != at) {
+                let Ok(peer) = self.peer(relay).await else {
+                    continue;
+                };
+                // This protocol does nothing there by itself. A machine that runs Sessions would take
+                // the place of the one that is there.
+                let Ok(probe) = self.dial(&peer, Protocol::Pair, true).await else {
+                    continue;
+                };
+                probe.close();
+                if over.answers() == Some(before) {
+                    LAST.lock().unwrap().insert(self.host, relay.url.clone());
+                    over.close();
+                    sleep(HANDOVER).await;
+                    return;
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Whether another relay may be tried after the one of `peer` did not lead to the Space.
+fn may_leave(peer: &Peer) -> bool {
+    match peer.relay() {
+        RelayState::Refused(why) => may_go_elsewhere(&why),
+        _ => !peer.relay_taken(),
+    }
+}

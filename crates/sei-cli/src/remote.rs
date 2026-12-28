@@ -24,12 +24,12 @@ pub fn choose(home: &Path, name: Option<String>) -> io::Result<()> {
     Ok(())
 }
 
-/// The official relay. Tests have one of their own.
-fn official() -> String {
+/// The official relays. Tests have their own.
+fn official() -> Vec<String> {
     let test = |name| std::env::var(name).ok().filter(|_| cfg!(debug_assertions));
     let own = test("SEI_TEST_LOOPBACK").and_then(|_| test("SEI_TEST_OFFICIAL"));
-    let own = own.and_then(|both| Some(both.split_once(' ')?.1.to_owned()));
-    own.unwrap_or_else(|| spaces::OFFICIAL.into())
+    let own = own.map(|all| all.split(' ').skip(1).map(str::to_owned).collect());
+    own.unwrap_or_else(|| spaces::OFFICIALS.iter().map(|&url| url.into()).collect())
 }
 
 pub fn chosen() -> Option<&'static str> {
@@ -297,7 +297,7 @@ pub async fn space(home: &Path, action: Space) -> Result<(), LinkError> {
                         "has to be paired again since the upgrade: use the same name for it".into(),
                     ],
                     false => (known.paths.addresses.iter().map(ToString::to_string))
-                        .chain(known.paths.relay_url)
+                        .chain(known.paths.relays().cloned())
                         .collect(),
                 };
                 let mark = match Some(&known.name) == current.as_ref() {

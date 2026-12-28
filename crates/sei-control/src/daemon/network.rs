@@ -50,7 +50,9 @@ pub(super) struct Network {
     pub(super) origins: Vec<String>,
     pub(super) relay: Option<crate::provider::Relay>,
     /// The relay that the Owner has to sign in for, and where.
-    pub(super) official: String,
+    pub(super) official: Vec<String>,
+    /// Where the Space waits beside the relay of `reached`.
+    pub(super) beside: Mutex<Vec<(String, Arc<sei_link::peer::Peer>)>>,
     pub(super) service: String,
     /// Whom tests ask in place of the public server that goes with the official relay.
     pub(super) stun: Option<String>,
@@ -87,7 +89,8 @@ impl Network {
             names: config.host_names.clone(),
             origins: config.web_origins.clone(),
             relay: config.relay.clone(),
-            official: sei_link::spaces::OFFICIAL.into(),
+            official: (sei_link::spaces::OFFICIALS.iter().map(|&url| url.into())).collect(),
+            beside: Mutex::default(),
             behind: peers::BEHIND,
             service: relay::SERVICE.into(),
             stun: None,
@@ -587,7 +590,7 @@ pub(super) async fn greeting(shared: &Shared, id: DeviceId) -> Result<Value, Sei
     let placed = placed.inspect_err(|e| crate::log!("sei: devices hear of no new address: {e}"));
     let (mut paths, since) = placed.ok().unzip();
     if let (Some(paths), Some(url)) = (&mut paths, shared.network.page_of(id)) {
-        paths.relay_url = Some(url);
+        (paths.relay_url, paths.other_relays) = (Some(url), Vec::new());
     }
     let host = shared.network.host(&shared.path).await.map_err(internal)?;
     let grant = match &device {
