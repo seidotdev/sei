@@ -542,7 +542,7 @@ impl Peer {
         let slot = slot.lock().await;
         let mut all = slot.0.iter().filter_map(Weak::upgrade);
         all.find_map(|peer| {
-            let fits = peer.wanted.as_ref().is_some_and(|at| among.contains(at));
+            let fits = (peer.wanted.as_ref()).map_or(among.is_empty(), |at| among.contains(at));
             peer.found(host, protocol).filter(|_| fits)
         })
     }
@@ -1489,10 +1489,10 @@ impl Afar {
         (over.close_reason().is_none()).then_some(heard.acks + heard.path_acks)
     }
 
-    pub(crate) fn is_direct(&self) -> bool {
+    pub(crate) fn is_at_relay(&self) -> bool {
         let over = self.0.upgrade();
         over.and_then(|over| selected(&over))
-            .is_some_and(|at| at.is_ip())
+            .is_some_and(|at| at.is_relay())
     }
 
     pub(crate) fn close(&self) {

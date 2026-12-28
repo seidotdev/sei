@@ -311,13 +311,19 @@ async fn directly(
     protocol: Protocol,
 ) -> Result<peer::Connection, LinkError> {
     let (key, host) = known.endpoint_keys()?;
-    let direct = &known.paths.addresses;
+    let direct = known.paths.addresses.clone();
     if direct.is_empty() {
         let why = "no address leads to that Space directly, as far as is known here";
         return Err(LinkError::Unreachable(why.into()));
     }
-    let peer = Peer::shared(&key, home.folder()?.as_deref(), None).await?;
-    peer.connection(&host, direct, protocol).await
+    let route = Route {
+        key,
+        host,
+        direct,
+        folder: home.folder()?,
+        relays: Vec::new(),
+    };
+    route.take(protocol).await
 }
 
 /// The connection of this process to the Space, made if there is none.

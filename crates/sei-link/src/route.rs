@@ -1,7 +1,12 @@
-//! Which of its relays a Space is reached through, when it waits at more than one.
+//! Which way leads to a Space: at one of its addresses, or through one of its relays.
 use crate::{
     local::LinkError,
     peer::{self, Afar, Connection, Peer, Protocol, Relay, RelayState},
+};
+use futures_util::{
+    StreamExt,
+    future::{Either, select},
+    stream::FuturesUnordered,
 };
 use iroh::{Watcher, endpoint::RelayStatus};
 use sei_client_core::wire::{HEAD_START, LISTEN, SILENT, may_go_elsewhere};
@@ -10,6 +15,7 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
+    pin::pin,
     sync::{Arc, LazyLock, Mutex, Weak},
     time::Duration,
 };
@@ -23,6 +29,14 @@ const HANDOVER: Duration = Duration::from_secs(30);
 // looks there first, for a few seconds.
 static LAST: LazyLock<Mutex<HashMap<PublicKey, String>>> = LazyLock::new(Mutex::default);
 
+/// Another way than the one that is silent.
+enum Found {
+    Nothing,
+    Directly,
+    /// The relay, and the peer that is there.
+    Through(String, Arc<Peer>),
+}
+
 /// Who looks for whom, and where.
 pub(crate) struct Route {
     pub key: [u8; 32],
@@ -34,34 +48,41 @@ pub(crate) struct Route {
 
 impl Route {
     /// The connection that there is, or a new one through the first relay that leads to the Space.
-    /// They are tried one after the other: of two that arrive, the later one would count there.
+    /// They are tried one after the other: of two that arrive, the later one would count there. The
+    /// direct addresses are tried with each, and alone if there is no relay.
     pub(crate) async fn take(self, protocol: Protocol) -> Result<Connection, LinkError> {
         let standing = Peer::standing(&self.key, &self.relays, &self.host, protocol);
         if let Some(over) = standing.await {
             return Ok(over);
         }
-        let mut order: Vec<_> = self.relays.iter().collect();
+        let mut order: Vec<_> = self.relays.iter().map(Some).collect();
         let last = LAST.lock().unwrap().get(&self.host).cloned();
-        order.sort_by_key(|relay| Some(&relay.url) != last.as_ref());
+        order.sort_by_key(|relay| relay.map(|relay| &relay.url) != last.as_ref());
+        if order.is_empty() {
+            order.push(None);
+        }
         let mut failed: Vec<(&str, String)> = Vec::new();
         for (n, relay) in order.iter().enumerate() {
-            let peer = self.peer(relay).await?;
+            let peer = self.peer(*relay).await?;
+            let at = relay.map_or("", |relay| &relay.url);
             let more = n + 1 < order.len();
             match self.dial(&peer, &self.direct, protocol, more).await {
                 Ok(over) => {
-                    LAST.lock().unwrap().insert(self.host, relay.url.clone());
+                    if relay.is_some() {
+                        LAST.lock().unwrap().insert(self.host, at.into());
+                    }
                     if protocol != Protocol::Pair {
-                        let (at, told) = (relay.url.clone(), peer.endpoint().home_relay_status());
+                        let (at, told) = (at.to_owned(), peer.endpoint().home_relay_status());
                         let (peer, over) = (Arc::downgrade(&peer), over.seen_from_afar());
                         tokio::spawn(self.stand_by(at, peer, told, over));
                     }
                     return Ok(over);
                 }
                 Err(LinkError::Unreachable(why)) if more && may_leave(&peer) => {
-                    failed.push((&relay.url, why));
+                    failed.push((at, why));
                 }
                 Err(LinkError::Unreachable(why)) => {
-                    failed.push((&relay.url, why));
+                    failed.push((at, why));
                     break;
                 }
                 Err(e) => return Err(e),
@@ -77,9 +98,9 @@ impl Route {
         }))
     }
 
-    async fn peer(&self, relay: &Relay) -> Result<Arc<Peer>, LinkError> {
+    async fn peer(&self, relay: Option<&Relay>) -> Result<Arc<Peer>, LinkError> {
         let folder = self.folder.as_deref();
-        Peer::shared_among(&self.key, folder, Some(relay.clone()), &self.relays).await
+        Peer::shared_among(&self.key, folder, relay.cloned(), &self.relays).await
     }
 
     /// Reach the Space through the relay of `peer`, or directly. With `more` relays to try, one that
@@ -110,11 +131,11 @@ impl Route {
     }
 
     /// The library takes half a minute to give a connection up, and nothing is lost if it recovers.
-    /// So this one ends only after the Space has answered at another relay. Whoever used it then comes
-    /// again, and finds that one first.
+    /// So this one ends only after the Space has answered at one of its addresses or another relay.
+    /// Whoever used it then comes again, and gets there.
     ///
-    /// What a relay decides about this device ends it at once, unless it goes on directly. Whoever used
-    /// it hears that.
+    /// What a relay decides about this device ends it at once, unless it goes on directly or can do so
+    /// at another address. Whoever used it hears that.
     async fn stand_by(
         self,
         at: String,
@@ -140,7 +161,7 @@ impl Route {
                 before = answers;
             }
             if let Some(why) = decided()
-                && (silent >= SILENT || !over.is_direct())
+                && over.is_at_relay()
             {
                 return over.end(why);
             }
@@ -148,27 +169,65 @@ impl Route {
                 continue;
             }
             silent = 0;
-            for relay in self.relays.iter().filter(|relay| relay.url != at) {
-                let Ok(other) = self.peer(relay).await else {
-                    continue;
-                };
-                let leads = self.leads(&other, &relay.url).await;
-                if over.answers() != Some(before) {
-                    break;
+            // A relay can take long to fail, and none of them has a say about the other ways.
+            let elsewhere = async {
+                match decided() {
+                    Some(why) => Err(why),
+                    None => self.elsewhere(&at).await,
                 }
-                match leads {
-                    Ok(true) if decided().is_none() => {
-                        LAST.lock().unwrap().insert(self.host, relay.url.clone());
-                        over.close();
-                        sleep(HANDOVER).await;
-                        return;
-                    }
-                    Ok(true) => break,
-                    Err(LinkError::TurnedAway(why)) => return over.end(why),
-                    _ => {}
+            };
+            let (directly, elsewhere) = (pin!(self.answers_directly()), pin!(elsewhere));
+            let found = match select(directly, elsewhere).await {
+                Either::Left((true, _)) => Ok(Found::Directly),
+                Either::Left((false, elsewhere)) => elsewhere.await,
+                Either::Right((through @ Ok(Found::Through(..)), _)) => through,
+                Either::Right((other, directly)) => match directly.await {
+                    true => Ok(Found::Directly),
+                    false => other,
+                },
+            };
+            if over.answers() != Some(before) {
+                continue;
+            }
+            match found {
+                Ok(Found::Directly) => return over.close(),
+                Ok(Found::Through(url, _peer)) if decided().is_none() => {
+                    LAST.lock().unwrap().insert(self.host, url);
+                    over.close();
+                    sleep(HANDOVER).await;
+                    return;
                 }
+                Ok(_) => {}
+                Err(why) => return over.end(why),
             }
         }
+    }
+
+    /// Whether the Space answers at one of its addresses now.
+    async fn answers_directly(&self) -> bool {
+        let looks = self.direct.iter().map(|at| peer::answers(&self.host, *at));
+        let mut looks: FuturesUnordered<_> = looks.collect();
+        while let Some(answers) = looks.next().await {
+            if answers {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The first relay but the one `at` that leads to the Space, or what one decided about this device.
+    async fn elsewhere(&self, at: &str) -> Result<Found, String> {
+        for relay in self.relays.iter().filter(|relay| relay.url != at) {
+            let Ok(other) = self.peer(Some(relay)).await else {
+                continue;
+            };
+            match self.leads(&other, &relay.url).await {
+                Ok(true) => return Ok(Found::Through(relay.url.clone(), other)),
+                Err(LinkError::TurnedAway(why)) => return Err(why),
+                _ => {}
+            }
+        }
+        Ok(Found::Nothing)
     }
 
     /// Whether the Space answers through the relay of `peer`, which is at `url`.

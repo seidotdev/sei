@@ -40,7 +40,7 @@ use sei_types::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     net::{Ipv4Addr, SocketAddr},
     process::Stdio,
     sync::{
@@ -1981,4 +1981,117 @@ async fn a_connection_moves_to_the_other_relay_only_when_the_space_answers_there
         first_says("blocked".into(), false),
         first_says("something of a later version".into(), false),
     );
+}
+
+/// Leads to the UDP port `to` from another one, once it is told to.
+async fn leads_to(to: SocketAddr) -> (SocketAddr, Arc<Notify>) {
+    let near = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (at, open) = (near.local_addr().unwrap(), Arc::new(Notify::new()));
+    let opened = open.clone();
+    tokio::spawn(async move {
+        opened.notified().await;
+        let (near, mut each) = (
+            Arc::new(near),
+            HashMap::<_, Arc<tokio::net::UdpSocket>>::new(),
+        );
+        let mut some = [0; 2048];
+        while let Ok((n, from)) = near.recv_from(&mut some).await {
+            if let Entry::Vacant(new) = each.entry(from) {
+                let far = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                far.connect(to).await.unwrap();
+                new.insert(far.clone());
+                let near = near.clone();
+                tokio::spawn(async move {
+                    let mut some = [0; 2048];
+                    while let Ok(n) = far.recv(&mut some).await {
+                        let _ = near.send_to(&some[..n], from).await;
+                    }
+                });
+            }
+            let _ = each[&from].send(&some[..n]).await;
+        }
+    });
+    (at, open)
+}
+
+/// As when the local network is gone and Tailscale is not, while the relays do not work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_connection_is_replaced_by_one_to_another_address_whatever_the_relays_do() {
+    let one = async |what: &str| {
+        let (first, other) = (Meets::new(None).await, Meets::new(None).await);
+        for relay in [&first, &other] {
+            relay.silent.send_replace(what == "silent");
+        }
+        let space = key();
+        // On this machine a device finds each address by itself, so the way that is lost is one to a
+        // Space that is gone without a word, and the other one leads to the same Space elsewhere.
+        let gone = tokio::runtime::Builder::new_multi_thread();
+        let gone = { gone }.worker_threads(1).enable_all().build().unwrap();
+        let bind = || async move { Peer::bind(&space, Some(&here()), None, true).await.unwrap() };
+        let before = gone.spawn(bind()).await.unwrap();
+        let after = bind().await;
+        let at = before.addresses().await[0];
+        let (later, open) = leads_to(after.addresses().await[0]).await;
+        let relays = match what {
+            "none" => json!({}),
+            _ => json!({ "relay_url": first.url, "other_relays": [other.url] }),
+        };
+        let mut paths = relays;
+        paths["addresses"] = json!([at, later]);
+        let ready = json!({ "protocol_version": rpc::PROTOCOL_VERSION, "paths": paths });
+        let greeted = || {
+            Arc::new(Greeted {
+                ready: ready.clone(),
+                steady: true,
+                ..Greeted::default()
+            })
+        };
+        let public = data_encoding::BASE64.encode(&after.key());
+        let (told, closing) = (watch::Sender::new(()), watch::Sender::new(false));
+        let serve = |peer: Peer| {
+            let (space, changed, closing) = (greeted(), told.subscribe(), closing.subscribe());
+            async move { host::serve(&peer, space, changed, closing, Limits::default()).await }
+        };
+        gone.spawn(serve(before));
+        tokio::spawn(serve(after));
+        let folder = tempfile::tempdir().unwrap();
+        let home = folder.path().join("home");
+        let mut known = json!({ "name": "work", "key": public, "endpoint": public,
+            "device_key": data_encoding::BASE64.encode(&key()) });
+        let all = known.as_object_mut().unwrap();
+        all.extend(paths.as_object().unwrap().clone());
+        local::prepare_home(&home).unwrap();
+        identity::write_private(
+            &home.join(spaces::FILE),
+            &json!({ "spaces": [known] }),
+            true,
+        )
+        .unwrap();
+
+        let mut over = spaces::connect(&*home, "work").await.unwrap();
+        if what == "one says no" {
+            let asked = first.asked();
+            *first.door.0.lock().unwrap() = Some("blocked".into());
+            first.cut.send_replace(());
+            while first.asked() == asked {
+                sleep(Duration::from_millis(20)).await;
+            }
+            sleep(SOON).await;
+        }
+        gone.shutdown_background();
+        open.notify_one();
+        // The library itself takes half a minute.
+        let ended = timeout(SOON * 15, over.hear("nothing")).await;
+        let ended = ended
+            .unwrap_or_else(|_| panic!("{what}: it stays"))
+            .map(drop);
+        assert!(
+            !matches!(ended, Err(LinkError::TurnedAway(_))),
+            "{what}: {ended:?}"
+        );
+        let next = timeout(SOON * 5, spaces::connect(&*home, "work")).await;
+        next.unwrap_or_else(|_| panic!("{what}: it takes long"))
+            .unwrap();
+    };
+    tokio::join!(one("silent"), one("one says no"), one("none"));
 }
