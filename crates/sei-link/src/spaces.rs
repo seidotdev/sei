@@ -304,6 +304,22 @@ fn relays(known: &Known) -> Vec<Relay> {
     known.paths.relays().map(at).collect()
 }
 
+/// The same without any relay.
+async fn directly(
+    home: &(impl Place + ?Sized),
+    known: &Known,
+    protocol: Protocol,
+) -> Result<peer::Connection, LinkError> {
+    let (key, host) = known.endpoint_keys()?;
+    let direct = &known.paths.addresses;
+    if direct.is_empty() {
+        let why = "no address leads to that Space directly, as far as is known here";
+        return Err(LinkError::Unreachable(why.into()));
+    }
+    let peer = Peer::shared(&key, home.folder()?.as_deref(), None).await?;
+    peer.connection(&host, direct, protocol).await
+}
+
 /// The connection of this process to the Space, made if there is none.
 async fn reach(
     home: &(impl Place + ?Sized),
@@ -320,10 +336,8 @@ async fn reach(
                 .into(),
         ));
     }
-    let folder = home.folder()?;
     if relays.is_empty() {
-        let peer = Peer::shared(&key, folder.as_deref(), None).await?;
-        let made = peer.connection(&host, &direct, protocol).await;
+        let made = directly(home, known, protocol).await;
         return made.map_err(|e| match e {
             LinkError::Unreachable(why) => LinkError::Unreachable(format!(
                 "{why}. It uses no relay, as far as is known here, so it was only looked for on the \
@@ -339,7 +353,7 @@ async fn reach(
         key,
         host,
         direct,
-        folder,
+        folder: home.folder()?,
         relays,
     };
     route.take(protocol).await.map_err(|e| match e {
@@ -546,12 +560,27 @@ async fn stream(over: &peer::Connection, class: Class) -> Result<Near, LinkError
 
 /// Connect to the Space called `name` as a machine that works for it, for [`crate::streams`]. Also
 /// gives what was known of it then, for [`learn`].
+///
+/// `turned` is how the Space was known when a relay decided against this machine. As long as that stays
+/// so, no relay is asked: nobody sits here who would hear of it, and it would go on for ever.
 pub async fn work(
     home: &(impl Place + ?Sized),
     name: &str,
+    turned: &mut Option<Known>,
 ) -> Result<(peer::Connection, Known), LinkError> {
     let known = find(home, name)?;
-    Ok((reach(home, &known, Protocol::Worker).await?, known))
+    if turned
+        .as_ref()
+        .is_some_and(|then| relays(then) == relays(&known))
+    {
+        return Ok((directly(home, &known, Protocol::Worker).await?, known));
+    }
+    *turned = None;
+    let made = reach(home, &known, Protocol::Worker).await;
+    if let Err(LinkError::TurnedAway(_)) = made {
+        *turned = Some(known.clone());
+    }
+    Ok((made?, known))
 }
 
 /// One way to a Space, and what became of it.

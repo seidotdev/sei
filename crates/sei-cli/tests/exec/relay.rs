@@ -153,6 +153,17 @@ pub(super) struct Book {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Door(pub(super) Arc<Mutex<Book>>);
 
+impl Door {
+    pub(super) fn block(&self) {
+        self.0.lock().unwrap().blocks = true;
+    }
+
+    /// How often it turned somebody away.
+    pub(super) fn refused(&self) -> usize {
+        self.0.lock().unwrap().away.len()
+    }
+}
+
 impl AccessControl for Door {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         let who = *request.endpoint_id().as_bytes();
@@ -199,7 +210,7 @@ pub(super) async fn official(at: Option<SocketAddr>) -> (Server, SocketAddr, Doo
     (server, at, door)
 }
 
-async fn official_as(listener: TcpListener, url: &str) -> (Server, Door) {
+pub(super) async fn official_as(listener: TcpListener, url: &str) -> (Server, Door) {
     let door = Door::default();
     let mut config = RelayConfig::from_http_listener(listener).unwrap();
     config.access = Arc::new(door.clone());
@@ -838,7 +849,7 @@ async fn page_at_two_relays(blocks: bool) {
             sleep(Duration::from_millis(20)).await;
         }
         if blocks {
-            door.0.lock().unwrap().blocks = true;
+            door.block();
             wire.cut.notify_waiters();
         } else {
             wire.deaf.store(true, Ordering::SeqCst);

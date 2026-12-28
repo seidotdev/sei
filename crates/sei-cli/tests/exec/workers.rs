@@ -386,6 +386,82 @@ fn a_machine_waits_for_its_space_while_another_one_answers_there() {
     wait_for("it to be back", || said("sei: connected") == 2);
 }
 
+/// Nobody sits there who could do something about it, so it would go on for ever.
+#[test]
+fn a_machine_that_a_relay_blocks_asks_no_relay_again_and_still_finds_the_space_directly() {
+    let (dir, _project, _log, _service, up) = ready();
+    let home = dir.path();
+    drop(up);
+    // Until then only the relays lead to the Space: somebody else has its port.
+    let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let at = taken.local_addr().unwrap();
+    let config = home.join("space/config.toml");
+    let is = fs::read_to_string(&config).unwrap();
+    let with = is.replace("listen = \"127.0.0.1:0\"", &format!("listen = \"{at}\""));
+    assert_ne!(is, with);
+    fs::write(&config, with).unwrap();
+
+    let runtime = deck::runtime();
+    let service = relay::Service::start();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let first = listener.local_addr().unwrap().to_string();
+    let (first, wire) = runtime.block_on(sdk::wire(first));
+    let (_one, door) = runtime.block_on(relay::official_as(listener, &first));
+    let (_two, other, other_door) = runtime.block_on(relay::official(None));
+    let start = || {
+        let mut start = command(home, "hang", &["daemon", "start"]);
+        start.env("SEI_TEST_LOOPBACK", "1");
+        let both = format!("{} {first} http://{other}", service.url);
+        start.env("SEI_TEST_OFFICIAL", both);
+        assert!(start.output().unwrap().status.success());
+        Resident(home.to_owned())
+    };
+    let up = start();
+    relay::sign_in(home, &service, 7);
+    let one = Machine::new(home, "one");
+    let said = |what: &str| {
+        let log = fs::read_to_string(one.dir.path().join("run.log"));
+        log.unwrap().matches(what).count()
+    };
+    let connected = || said("sei: connected");
+    let turned = || said("asks no relay any more");
+    let refused = || door.refused() + other_door.refused();
+    // What was on its way when the connection ended still arrives.
+    let settled = || {
+        std::thread::sleep(Duration::from_secs(1));
+        refused()
+    };
+    assert_eq!((connected(), turned()), (1, 0));
+
+    door.block();
+    other_door.block();
+    wire.cut.notify_waiters();
+    wait_for("it to say so", || turned() == 1);
+    assert_eq!(said("blocked"), 1);
+    let before = settled();
+    // Four times or more it looked for the Space by then.
+    std::thread::sleep(Duration::from_secs(8));
+    assert_eq!((refused(), turned(), connected()), (before, 1, 1));
+
+    let forge = |change: &dyn Fn(&mut Value)| {
+        let known = one.state().join("spaces.json");
+        let mut file: Value = serde_json::from_slice(&fs::read(&known).unwrap()).unwrap();
+        change(&mut file["spaces"][0]);
+        fs::write(&known, file.to_string()).unwrap();
+    };
+    // The Space has another way in for it, or gave it another grant.
+    forge(&|known| known["other_relays"] = json!([]));
+    wait_for("it to ask once more", || turned() == 2);
+    let before = settled();
+
+    drop(up);
+    drop(taken);
+    let _up = start();
+    forge(&|known| known["addresses"] = json!([at]));
+    wait_for("it to be there again", || connected() == 2);
+    assert_eq!((refused(), turned()), (before, 2));
+}
+
 /// As when the Space's laptop goes to another network: its relay is lost for a moment, it has another
 /// public address then, and to find that out its port is opened anew under everybody.
 #[test]
@@ -721,7 +797,7 @@ fn a_machine_with_another_version_gets_no_work() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let asked = runtime.block_on(async {
         use sei_link::{peer::Class, spaces, streams};
-        let (opener, mut asked) = streams::of(spaces::work(&state, "work").await.unwrap().0);
+        let (opener, mut asked) = streams::of(spaces::work(&state, "work", &mut None).await.unwrap().0);
         let mut stream = asked.recv().await.unwrap();
         let look: Value = streams::hear(&mut stream).await.unwrap();
         assert_eq!(look["op"], "look");

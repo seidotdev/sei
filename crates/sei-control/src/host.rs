@@ -195,9 +195,15 @@ pub async fn run(
 /// Stay connected. Returns why it does not make sense any more.
 async fn connect(machine: &Arc<Machine>) -> io::Error {
     let mut wait = Duration::from_millis(250);
-    let mut said = None;
+    let (mut said, mut turned) = (false, None);
+    let decided = |why: LinkError| {
+        crate::log!(
+            "sei: {why}. This machine asks no relay any more until it gets another grant or starts again. \
+             Until then it looks for the Space directly."
+        );
+    };
     loop {
-        match spaces::work(&machine.state, SPACE).await {
+        match spaces::work(&machine.state, SPACE, &mut turned).await {
             Ok((space, known)) => {
                 let known = Arc::new(known);
                 let (opener, mut asked) = streams::of(space.clone());
@@ -207,13 +213,19 @@ async fn connect(machine: &Arc<Machine>) -> io::Error {
                     // It is let in: whoever is not is asked nothing.
                     if !std::mem::replace(&mut asks, true) {
                         crate::log!("sei: connected");
-                        (wait, said) = (Duration::from_millis(250), None);
+                        (wait, said) = (Duration::from_millis(250), false);
                     }
                     tokio::spawn(serve(machine.clone(), known.clone(), stream));
                 }
+                // Whoever keeps it keeps its endpoint, which goes on asking the relay.
+                *machine.space.lock().unwrap() = None;
                 match space.closed().await {
                     LinkError::Refused(e) if !over_some_day(e.code) => {
                         return no(e.to_string());
+                    }
+                    why @ LinkError::TurnedAway(_) => {
+                        decided(why);
+                        turned = Some((*known).clone());
                     }
                     why if asks => crate::log!("sei: the connection ended: {why}"),
                     _ => {}
@@ -222,11 +234,8 @@ async fn connect(machine: &Arc<Machine>) -> io::Error {
             Err(LinkError::Refused(e)) if !over_some_day(e.code) => {
                 return no(e.to_string());
             }
-            // Once for each kind: that a relay decided against this machine is news. That one is not asked
-            // again, but the Space may be found directly some day.
-            Err(e)
-                if said.replace(std::mem::discriminant(&e)) != Some(std::mem::discriminant(&e)) =>
-            {
+            Err(why @ LinkError::TurnedAway(_)) => decided(why),
+            Err(e) if turned.is_none() && !std::mem::replace(&mut said, true) => {
                 crate::log!("sei: the Space is out of reach, trying again: {e}");
             }
             Err(_) => {}
