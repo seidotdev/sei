@@ -36,6 +36,19 @@ pub fn identify(path: &Path, host: HostId) -> io::Result<Identity> {
         .and_then(|top| sei_os::fs::full(Path::new(&top)).ok());
     let local = || format!("dir:{host}:{:x}", Sha256::digest(root_path.as_bytes()));
     let Some(top) = top else {
+        // A broken or unavailable Git must not put repository metadata in folder snapshots.
+        for dir in root.ancestors() {
+            match dir.join(".git").symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+                Ok(_) => {
+                    return Err(io::Error::other(format!(
+                        "Git could not identify the checkout at {}. Check that Git is installed and can read this repository.",
+                        dir.display()
+                    )));
+                }
+            }
+        }
         return Ok(Identity {
             canonical_key: local(),
             kind: ProjectKind::Folder,
@@ -152,6 +165,21 @@ pub fn local_instructions(root: &Path) -> io::Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::normalize_remote;
+
+    #[test]
+    fn an_unreadable_repository_is_not_registered_as_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = "hst_01J00000000000000000000000".parse().unwrap();
+        let sub = dir.path().join("src");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(matches!(
+            super::identify(&sub, host).unwrap().kind,
+            super::ProjectKind::Folder
+        ));
+        std::fs::write(dir.path().join(".git"), "gitdir: missing").unwrap();
+        assert!(super::identify(dir.path(), host).is_err());
+        assert!(super::identify(&sub, host).is_err());
+    }
 
     #[test]
     fn remote_spellings_of_one_repository_share_a_key() {
