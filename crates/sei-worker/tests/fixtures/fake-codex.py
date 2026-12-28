@@ -374,10 +374,13 @@ def started():
     except (KeyError, OSError):
         return 0
 
-asked, answers = [], {}
+asked, answers, reviewer = [], {}, None
 resumed = False
 
 def ask():
+    if reviewer != "user":
+        # On the user's own login the real one approves by itself, unless it is told who does.
+        return finish("completed")
     asked.append("s%d" % len(asked))
     send({"id": asked[-1], "method": "item/commandExecution/requestApproval",
           "params": {"threadId": thread, "turnId": "u1", "itemId": "i1", "command": wanted, "cwd": "/",
@@ -428,6 +431,7 @@ for line in sys.stdin:
             continue
         send({"id": ident, "result": {}})
     elif method == "thread/start":
+        reviewer = message["params"].get("approvalsReviewer")
         given = message["params"]
         its_tools = {"sei_board", "sei_propose_task"} & {t["name"] for t in given.get("dynamicTools", [])}
         others = (given.get("config") or {}).get("web_search") != "disabled" or given.get("environments") != []
@@ -461,6 +465,7 @@ for line in sys.stdin:
             sent("instructions:" + message["params"]["developerInstructions"])
         send({"id": ident, "result": dict(about, thread={"id": thread}, model=message["params"].get("model") or "gpt-fake")})
     elif method == "thread/resume":
+        reviewer = message["params"].get("approvalsReviewer")
         thread = message["params"]["threadId"]
         refuse = os.environ.get("FAKE_TURNS_LOG", "") and os.path.exists(os.environ["FAKE_TURNS_LOG"] + ".refuse")
         if os.environ.get("FAKE_RESUME") == "fail" or refuse or thread not in ["t%d%s" % (n + 1, suffix) for n in range(max(started(), 1))]:
