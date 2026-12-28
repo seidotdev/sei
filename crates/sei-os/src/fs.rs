@@ -81,7 +81,7 @@ mod system {
     const FOLDER_TOO: u32 = 0x0200_0000;
     const READ_CONTROL: u32 = 0x0002_0000;
     const WRITE_OWNER: u32 = 0x0008_0000;
-    const CHANGE_CONTROL: u32 = READ_CONTROL | WRITE_OWNER | 0x0004_0000;
+    const CHANGE_CONTROL: u32 = READ_CONTROL | 0x0004_0000;
     const READ_AND_WRITE: u32 = 0xC000_0000;
     const LIST: u32 = 1;
 
@@ -122,31 +122,41 @@ mod system {
 
     /// Let in us and Windows itself and nobody else, whatever the folder above allows.
     fn protect(it: &mut File, passed_on: &str) -> io::Result<()> {
+        own(it)?;
         let us = current_process_sid()?;
         let us = ConvertSidToStringSid(&us)?;
         let us = us.to_string_lossy();
-        let wanted = format!("O:{us}D:P(A;{passed_on};FA;;;{us})(A;{passed_on};FA;;;SY)");
+        let wanted = format!("D:P(A;{passed_on};FA;;;{us})(A;{passed_on};FA;;;SY)");
         let wanted: LocalBox<SecurityDescriptor> = wanted.parse()?;
         SetSecurityInfo(
             it,
             SeObjectType::SE_FILE_OBJECT,
-            SecurityInformation::Owner
-                | SecurityInformation::Dacl
-                | SecurityInformation::ProtectedDacl,
-            wanted.owner(),
+            SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+            None,
             None,
             wanted.dacl(),
             None,
         )
     }
 
+    /// An owner may always say who gets in, but not who owns it: that takes a right of its own, which
+    /// only an elevated process needs.
+    fn to_change(options: &mut OpenOptions, at: &Path, access: u32) -> io::Result<File> {
+        match options.access_mode(access | WRITE_OWNER).open(at) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                options.access_mode(access).open(at)
+            }
+            opened => opened,
+        }
+    }
+
     /// Nobody else can have it open meanwhile, or have put anything in before.
     fn keep_to_us(at: &Path) -> io::Result<()> {
-        let mut folder = OpenOptions::new()
-            .access_mode(CHANGE_CONTROL | LIST)
+        let mut options = OpenOptions::new();
+        options
             .share_mode(0)
-            .custom_flags(FOLDER_TOO | REPARSE_POINT)
-            .open(at)?;
+            .custom_flags(FOLDER_TOO | REPARSE_POINT);
+        let mut folder = to_change(&mut options, at, CHANGE_CONTROL | LIST)?;
         protect(&mut folder, "OICI")?;
         drop(folder);
         match fs::read_dir(at)?.next() {
@@ -164,8 +174,7 @@ mod system {
     pub fn create(at: &Path) -> io::Result<File> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        options.access_mode(READ_AND_WRITE | WRITE_OWNER);
-        let mut file = private(&mut options).open(at)?;
+        let mut file = to_change(private(&mut options), at, READ_AND_WRITE)?;
         match own(&mut file).and_then(|()| is_private_file(&file)) {
             Ok(true) => return Ok(file),
             made => {
@@ -175,8 +184,7 @@ mod system {
             }
         }
         // In a folder that others get at. Nobody can have it open before it is ours alone.
-        options.access_mode(CHANGE_CONTROL).share_mode(0);
-        let mut file = options.open(at)?;
+        let mut file = to_change(options.share_mode(0), at, CHANGE_CONTROL)?;
         let made = protect(&mut file, "");
         drop(file);
         let made = made.and_then(|()| {

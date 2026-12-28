@@ -25,6 +25,18 @@ fn open_to_all(at: &std::path::Path) {
     grant(at, "*S-1-1-0:(R)");
 }
 
+/// As at the top of a disk: everybody may make and change files, but not say who else gets at them.
+/// It makes a difference only to a process that is not elevated.
+#[cfg(windows)]
+fn let_all_change(at: &std::path::Path) {
+    grant(at, "*S-1-1-0:(OI)(CI)(M)");
+    let done = std::process::Command::new("icacls")
+        .args([at.as_os_str(), "/inheritance:r".as_ref()])
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
+
 #[cfg(windows)]
 fn grant(at: &std::path::Path, what: &str) {
     let done = std::process::Command::new("icacls")
@@ -40,7 +52,7 @@ fn a_home_and_all_in_it_are_for_one_user() {
     // Whatever the folder around it allows, which goes on to what is made in it.
     #[cfg(windows)]
     {
-        grant(dir.path(), "*S-1-1-0:(OI)(CI)(F)");
+        let_all_change(dir.path());
         fs::create_dir(dir.path().join("other")).unwrap();
         assert!(!is_private(&dir.path().join("other")).unwrap());
     }
@@ -90,7 +102,7 @@ fn a_home_and_all_in_it_are_for_one_user() {
 fn a_file_is_for_one_user_also_in_a_folder_for_all() {
     let dir = tempfile::tempdir().unwrap();
     #[cfg(windows)]
-    grant(dir.path(), "*S-1-1-0:(OI)(CI)(F)");
+    let_all_change(dir.path());
     let at = dir.path().join("copy");
     let mut new = create(&at).unwrap();
     new.write_all(b"secret").unwrap();
