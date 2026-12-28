@@ -1188,8 +1188,10 @@ pub async fn run(
     let _ = tokio::time::timeout(Duration::from_secs(5), channels::stop_all(&shared)).await;
     tools::stop_all(&shared).await;
     plugins::stop_all(&shared).await;
-    // What devices were told last still has to get out.
-    if tokio::time::timeout(Duration::from_secs(1), &mut reachable)
+    // What devices were told last still has to get out, and then that this one leaves: who does not hear
+    // that goes on waiting for it, also when the next one is there.
+    let farewell = peers::LEAVING + Duration::from_secs(1);
+    if tokio::time::timeout(farewell, &mut reachable)
         .await
         .is_err()
     {

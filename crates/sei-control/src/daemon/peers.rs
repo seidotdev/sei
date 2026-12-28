@@ -34,7 +34,7 @@ const HANDOVER: Duration = Duration::from_secs(3);
 /// went. One that lost its connection tries again every half minute at least.
 pub(super) const BEHIND: Duration = Duration::from_secs(60);
 /// How long connections may take to end by themselves.
-const LEAVING: Duration = Duration::from_secs(2);
+pub(super) const LEAVING: Duration = Duration::from_secs(2);
 /// The longest text with which somebody nobody knows asks to be paired.
 const MAX_ASK: u32 = 8 << 10;
 

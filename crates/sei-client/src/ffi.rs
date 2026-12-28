@@ -119,6 +119,12 @@ fn paired(dir: String) -> Result<Vec<String>, Error> {
     crate::paired(&PathBuf::from(dir))
 }
 
+/// The Spaces that are remembered in `dir`, and which each says it is. None of them is asked.
+#[uniffi::export]
+fn spaces(dir: String) -> Result<Vec<crate::Paired>, Error> {
+    crate::spaces(&PathBuf::from(dir))
+}
+
 /// Forget a Space in `dir`. The Space goes on knowing this device until that is revoked there.
 #[uniffi::export]
 fn forget(dir: String, name: String) -> Result<(), Error> {
@@ -183,6 +189,10 @@ impl SeiKept {
 
     pub fn paired(&self) -> Result<Vec<String>, Error> {
         self.0.paired()
+    }
+
+    pub fn spaces(&self) -> Result<Vec<crate::Paired>, Error> {
+        self.0.spaces()
     }
 
     /// The Space goes on knowing this device until that is revoked there.

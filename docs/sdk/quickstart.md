@@ -127,6 +127,27 @@ If the Space went to another relay or machine while your application was away, l
 
 If the user asks to try again, call `sei.retry()`. It looks for the Space at the official relay too, once, and remembers what it finds: the owner may have signed in there meanwhile. Never call it by yourself. A device that nobody asked goes to no relay that its Space did not name.
 
+### Several Spaces
+
+One application can be paired with several Spaces, such as one on Windows and one in the Linux on it. Each has its own `Client`, with its own connections: when one Space stops, the others go on.
+
+```rust
+for space in sei_client::spaces(dir)? {
+    println!("{} is {:?}", space.name, space.space_id);
+}
+
+let (windows, linux) = (Client::new(dir, Some("windows")), Client::new(dir, Some("linux")));
+let (one, two) = tokio::join!(
+    windows.call("project.list", serde_json::json!({}), None),
+    linux.call("project.list", serde_json::json!({}), None),
+);
+```
+
+- **Show the user where something is.** Both Spaces can have a project of the same name and a Bot called `@sei`.
+- **Keep the `space_id`** with a draft, a link or anything else that belongs to a Space, not only the name. It needs no connection. It is what that Space says of itself, so it tells your own Spaces apart but proves nothing.
+- **A `Client` stays with one pairing.** If the user forgets a Space and gives its name to another one, a `Client` that was used before fails with `CONFLICT`, and nothing goes to the new Space. Make a new `Client` then.
+- **An address proves nothing.** If another Space answers at a known address, such as after Linux was installed anew, the connection fails. Pair with that one if you want it.
+
 `Client::new("~/.sei", None)`, with the full path, uses the Space on this machine. No pairing is needed there. It does not start Sei: use `sei daemon start`.
 
 The library works on macOS, iOS, Linux, Android and Windows. On Windows, a Space runs in WSL 2 or on another machine, and your application pairs with it.
@@ -145,7 +166,7 @@ wsl.exe --shell-type login -- sei device pair --json --allow workspace.read,work
 Take `link` from the answer of the second one and give it to `pair`. It works once, for 5 minutes. Then connect with `Client::new(dir, Some("name"))`, as to any other Space.
 
 - **Ask for the [rights](../cli/commands.md#rights-of-a-device) that you need.** Coming from the same computer gives a device none: Windows and Linux are kept apart here, and the connection is encrypted and authenticated as any other.
-- **Choose a `dir` in the user's own folder,** such as in `%LOCALAPPDATA%`. The key of this device is in it, and Windows lets nobody else in there but administrators. In a folder elsewhere, such as on `D:`, other users of that computer can normally read it. Sei does not notice that on Windows.
+- **Let Sei make the `dir`.** The key of this device is in it, so a new folder lets in nobody but this user and Windows itself, also on another disk such as `D:`. A folder that is already there stays as it is, and Sei does not notice if other users can read it. One in the user's own folder, such as in `%LOCALAPPDATA%`, is safe in both cases.
 - **Closing your application leaves Sei running.** Start `--hold` so that it outlives your windows. Every window, and every other application, uses the same Space.
 - **For a new version,** install it in Linux and run `wsl.exe --shell-type login -- sei daemon upgrade`. Only one of the two versions ever writes. `--hold` goes on.
 - **Never open the files of a Space from Windows,** such as through `\\wsl.localhost`. Windows does not see the locks on them.
@@ -186,6 +207,8 @@ while let seen = try await following.next() {
 **To keep the key in the system's keychain**, write a `SeiVault` with `load` and `save`, which keep one text. Then use `SeiKept(vault: yours)` instead of the folder: it has `pair`, and `client(space:)` gives you the `SeiClient`. In Rust these are `Vault` and `Kept`.
 
 **Call `networkChange()` when the phone changes networks or your application comes back to the front.** The system tells only your application about that. Without the call, a connection finds the better way late, or breaks.
+
+`spaces(dir:)` gives the name and `spaceId` of [every Space](#several-spaces) that is paired, and so does `spaces()` of a `SeiKept`.
 
 `findAgain(dir:link:)` takes over a new address of the Space, from a link that `sei space link` prints. `retry()` of a `SeiClient` looks for the Space at the official relay once. Call it only when the user asks to try again.
 

@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
 };
 
 pub const FILE: &str = "spaces.json";
@@ -148,6 +148,25 @@ fn find(home: &(impl Place + ?Sized), name: &str) -> io::Result<Known> {
             format!("this machine is not paired with a Space called {name}"),
         )
     })
+}
+
+/// The pairing that somebody goes on with. A name can be given to another Space later, which is not to
+/// get what was meant for the first one.
+#[derive(Default)]
+pub struct Pairing(OnceLock<Known>);
+
+impl Pairing {
+    /// What is known of the Space called `name`, which has to be the one of the first time.
+    fn find(&self, home: &(impl Place + ?Sized), name: &str) -> Result<Known, LinkError> {
+        let known = find(home, name)?;
+        match known.is_paired_like(self.0.get_or_init(|| known.clone())) {
+            true => Ok(known),
+            false => Err(LinkError::Refused(peer::error(
+                ErrorCode::Conflict,
+                &format!("{name} was paired anew meanwhile, so nothing was asked there"),
+            ))),
+        }
+    }
 }
 
 /// Forget a Space here. It goes on knowing this device until that is revoked there.
@@ -328,27 +347,20 @@ async fn enrol(
 
 /// Connect to the Space called `name`, as its device. It is followed to where it moved.
 pub async fn connect(home: &(impl Place + ?Sized), name: &str) -> Result<Connection, LinkError> {
-    connect_for(home, name, Class::Control).await
+    connect_for(home, name, &Pairing::default(), Class::Control).await
 }
 
-/// The same for what is not to hold up the rest.
+/// The same for one that goes on with a pairing, and for what is not to hold up the rest.
 pub async fn connect_for(
     home: &(impl Place + ?Sized),
     name: &str,
+    pairing: &Pairing,
     class: Class,
 ) -> Result<Connection, LinkError> {
     let mut why = LinkError::Unreachable("it moves around".into());
-    let mut first = None;
     // More moves than that were not made while a device was away.
     for _ in 0..8 {
-        let known = find(home, name)?;
-        if !known.is_paired_like(first.get_or_insert_with(|| known.clone())) {
-            // Whoever asks again after a lost connection would ask by the name too.
-            return Err(LinkError::Refused(peer::error(
-                ErrorCode::Conflict,
-                &format!("{name} was paired anew just now, so nothing was asked there"),
-            )));
-        }
+        let known = pairing.find(home, name)?;
         let over = reach(home, &known, Protocol::Deck).await?;
         let greeted = async { Connection::greet(stream(&over, class).await?, over.clone()).await };
         let connection = match greeted.await {
@@ -380,9 +392,10 @@ pub async fn connect_for(
 pub async fn retry(
     home: &(impl Place + ?Sized),
     name: &str,
+    pairing: &Pairing,
     official: &str,
 ) -> Result<(), LinkError> {
-    let known = find(home, name)?;
+    let known = pairing.find(home, name)?;
     let mut there = known.clone();
     there.paths.relay_url = Some(official.to_owned());
     let found = async {
@@ -423,9 +436,10 @@ fn learned(home: &(impl Place + ?Sized), known: &Known, is: &Value) -> io::Resul
 pub async fn join(
     home: &(impl Place + ?Sized),
     name: &str,
+    pairing: &Pairing,
     class: Class,
 ) -> Result<Near, LinkError> {
-    let over = reach(home, &find(home, name)?, Protocol::Deck).await?;
+    let over = reach(home, &pairing.find(home, name)?, Protocol::Deck).await?;
     stream(&over, class).await
 }
 

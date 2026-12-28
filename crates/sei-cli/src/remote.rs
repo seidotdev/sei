@@ -319,7 +319,7 @@ pub async fn space(home: &Path, action: Space) -> Result<(), LinkError> {
             }
         }
         Space::Retry { name } => {
-            spaces::retry(home, &name, &official()).await?;
+            spaces::retry(home, &name, &spaces::Pairing::default(), &official()).await?;
             println!("{name} answers. This device knows where it is from now on.");
         }
         Space::SetRelay { url } => {

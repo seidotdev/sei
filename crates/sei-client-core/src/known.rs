@@ -163,6 +163,11 @@ impl Known {
         Ok((now, moved.is_some()))
     }
 
+    /// Which Space it says it is: the same on every device, also after it moved.
+    pub fn space_id(&self) -> Option<&str> {
+        self.is.as_ref().map(|is| is.space_id.as_str())
+    }
+
     /// Whether both are from one pairing, wherever the Space moved since. Each pairing has a key of
     /// its own.
     pub fn is_paired_like(&self, other: &Self) -> bool {

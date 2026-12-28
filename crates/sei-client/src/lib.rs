@@ -24,7 +24,7 @@ use sei_link::{
     notice,
     offer::Offer,
     peer::{self, Class},
-    spaces,
+    spaces::{self, Pairing},
 };
 use sei_types::error::ErrorCode;
 pub use sei_types::schema::DeviceKind;
@@ -121,12 +121,39 @@ pub fn paired(dir: &Path) -> Result<Vec<String>, Error> {
     Ok(spaces::list(dir)?.into_iter().map(|s| s.name).collect())
 }
 
+/// A Space that this device is paired with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct Paired {
+    /// What it is called here.
+    pub name: String,
+    /// Which one it says it is: the same on every device, also after it moved. Keep this, and not the
+    /// name, with what belongs to the Space, such as a draft or a link. `None` before it answered.
+    pub space_id: Option<String>,
+}
+
+fn all(place: &(impl spaces::Place + ?Sized)) -> Result<Vec<Paired>, Error> {
+    let spaces = spaces::list(place)?.into_iter();
+    Ok(spaces
+        .map(|known| Paired {
+            space_id: known.space_id().map(str::to_owned),
+            name: known.name,
+        })
+        .collect())
+}
+
+/// The Spaces that are remembered in `dir`. None of them is asked.
+pub fn spaces(dir: &Path) -> Result<Vec<Paired>, Error> {
+    all(dir)
+}
+
 /// Forget a Space in `dir`. The Space goes on knowing this device until that is revoked there.
 pub fn forget(dir: &Path, name: &str) -> Result<(), Error> {
     Ok(spaces::remove(dir, name)?)
 }
 
-/// One Space. Requests can be made at the same time.
+/// One Space. Requests can be made at the same time. Once it was used it stays with that pairing: if
+/// the name is given to another one later, everything fails with `CONFLICT` and nothing is asked there.
 #[derive(Clone)]
 pub struct Client {
     to: Arc<To>,
@@ -154,8 +181,8 @@ const MOST_KEPT: usize = 4;
 enum To {
     /// The one that the folder itself holds, on this machine.
     Here(PathBuf),
-    In(PathBuf, String),
-    Kept(Arc<spaces::Kept>, String),
+    In(PathBuf, String, Pairing),
+    Kept(Arc<spaces::Kept>, String, Pairing),
 }
 
 /// The Spaces of an application that keeps them, and the keys for them, itself.
@@ -191,13 +218,22 @@ impl Kept {
             .collect())
     }
 
+    /// As [`spaces`] does.
+    pub fn spaces(&self) -> Result<Vec<Paired>, Error> {
+        all(&*self.0)
+    }
+
     /// As [`forget`] does.
     pub fn forget(&self, name: &str) -> Result<(), Error> {
         Ok(spaces::remove(&*self.0, name)?)
     }
 
     pub fn client(&self, space: &str) -> Client {
-        Client::to(To::Kept(self.0.clone(), space.to_owned()))
+        Client::to(To::Kept(
+            self.0.clone(),
+            space.to_owned(),
+            Pairing::default(),
+        ))
     }
 }
 
@@ -207,7 +243,7 @@ impl Client {
     pub fn new(dir: impl Into<PathBuf>, space: Option<&str>) -> Self {
         let dir = dir.into();
         Self::to(match space {
-            Some(name) => To::In(dir, name.to_owned()),
+            Some(name) => To::In(dir, name.to_owned(), Pairing::default()),
             None => To::Here(dir),
         })
     }
@@ -284,8 +320,12 @@ impl Client {
     /// was away. By itself a device goes to no relay that its Space did not name.
     pub async fn retry(&self) -> Result<(), Error> {
         match &*self.to {
-            To::In(dir, name) => spaces::retry(dir.as_path(), name, spaces::OFFICIAL).await?,
-            To::Kept(kept, name) => spaces::retry(&**kept, name, spaces::OFFICIAL).await?,
+            To::In(dir, name, pairing) => {
+                spaces::retry(dir.as_path(), name, pairing, spaces::OFFICIAL).await?;
+            }
+            To::Kept(kept, name, pairing) => {
+                spaces::retry(&**kept, name, pairing, spaces::OFFICIAL).await?;
+            }
             // No relay leads to this machine.
             To::Here(_) => drop(self.to.connect(Class::Control).await?),
         }
@@ -469,8 +509,12 @@ fn class(request: &http::Request<Bytes>) -> Class {
 impl To {
     async fn connect(&self, class: Class) -> Result<Connection, LinkError> {
         match self {
-            Self::In(dir, name) => spaces::connect_for(dir.as_path(), name, class).await,
-            Self::Kept(kept, name) => spaces::connect_for(&**kept, name, class).await,
+            Self::In(dir, name, pairing) => {
+                spaces::connect_for(dir.as_path(), name, pairing, class).await
+            }
+            Self::Kept(kept, name, pairing) => {
+                spaces::connect_for(&**kept, name, pairing, class).await
+            }
             Self::Here(dir) => (local::connect(dir, false, None).await?).ok_or_else(|| {
                 LinkError::Unreachable("it is not running; start it with `sei daemon start`".into())
             }),
@@ -482,8 +526,8 @@ impl To {
     /// A connection on which nothing was said yet.
     async fn open(&self, class: Class) -> Result<local::Near, LinkError> {
         match self {
-            Self::In(dir, name) => spaces::join(dir.as_path(), name, class).await,
-            Self::Kept(kept, name) => spaces::join(&**kept, name, class).await,
+            Self::In(dir, name, pairing) => spaces::join(dir.as_path(), name, pairing, class).await,
+            Self::Kept(kept, name, pairing) => spaces::join(&**kept, name, pairing, class).await,
             Self::Here(dir) => local::open(dir).await,
         }
     }
