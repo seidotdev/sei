@@ -587,11 +587,10 @@ impl Runtime {
         let services = (spec.proxy.iter()).flat_map(|p| p.services().chain(p.git()));
         env.extend(services.map(|(name, value)| (name.into(), value.into())));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let child = process::command(&spec.program, &args, &spec.cwd, &env)
-            .and_then(|mut command| command.spawn())
-            .map_err(unavailable)?;
         // If this Worker dies, the guard stops the vendor and what it runs.
-        let guard = Guard::new(&child).map_err(unavailable)?;
+        let (child, guard) = process::command(&spec.program, &args, &spec.cwd, &env)
+            .and_then(process::start)
+            .map_err(unavailable)?;
         // The daemon then waits for this group to be gone.
         let _ = spec.out.send(Out::Process(guard.id())).await;
         let opened = match spec.engine {

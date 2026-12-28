@@ -16,7 +16,7 @@ use sei_types::{
 };
 use sei_worker::{
     plugin::{Room, over, start},
-    process::Guard,
+    process::{self, Guard},
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -688,16 +688,16 @@ fn launch(
     project: Option<&std::path::Path>,
 ) -> std::io::Result<Launched> {
     let own = tempfile::tempdir()?;
-    let mut placed = start(&Room {
+    let placed = start(&Room {
         space: &shared.path,
         plugin: &plugin::place(&shared.path, digest),
         program,
         project,
         own: own.path(),
     })?;
-    let child = placed.command.spawn()?;
+    let (child, guard) = process::start(placed.command)?;
     Ok(Launched {
-        guard: Guard::new(&child)?,
+        guard,
         child,
         place: placed.plugin,
         project: placed.project,

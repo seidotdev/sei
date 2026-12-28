@@ -1,6 +1,6 @@
 //! Repository hooks and services from `sei.json`. The caller parses the bytes the Owner
 //! approved; nothing here reads the repository's configuration from disk.
-use crate::process::{Guard, base_env};
+use crate::process::{Guard, base_env, start};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, io, path::Path, process::Stdio, time::Duration};
 use tokio::{
@@ -161,8 +161,7 @@ impl Running {
     ) -> io::Result<Vec<HookRun>> {
         let mut runs = Vec::new();
         for hook in hooks {
-            let mut child = command(&hook.cmd, cwd)?.spawn()?;
-            let guard = Guard::new(&child)?;
+            let (mut child, guard) = start(command(&hook.cmd, cwd)?)?;
             if hook.background {
                 self.track(
                     workspace,
@@ -208,8 +207,7 @@ impl Running {
         cwd: &Path,
     ) -> io::Result<()> {
         for service in services {
-            let child = command(&service.cmd, cwd)?.spawn()?;
-            let guard = Guard::new(&child)?;
+            let (child, guard) = start(command(&service.cmd, cwd)?)?;
             self.track(
                 workspace,
                 service.name.clone(),

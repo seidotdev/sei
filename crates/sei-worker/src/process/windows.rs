@@ -1,44 +1,228 @@
-//! No program runs on Windows itself yet, so there is none to hold together or to end.
-use super::runs_here;
-use std::{convert::Infallible, io, path::Path, time::Duration};
-use tokio::process::Child;
+//! Processes that belong together, as Windows has them: job objects.
+use process_wrap::tokio::{ChildWrapper, CommandWrap, CreationFlags, JobObject, KillOnDrop};
+use std::{
+    any::Any, io, os::windows::io::BorrowedHandle, path::Path, pin::Pin, process::ExitStatus,
+    process::Stdio, sync::Mutex, time::Duration,
+};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
-/// There is none yet.
+/// A console program gets no window of its own.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A job that this process owns. What a member starts is a member too and cannot leave. Windows ends
+/// all of them when this is dropped, and also when this process dies.
 #[derive(Debug)]
-pub struct Guard(Infallible);
+pub struct Guard {
+    id: u32,
+    job: Mutex<Box<dyn ChildWrapper>>,
+}
+
+/// Start `command` as the first member of a job. It does nothing before it is in there.
+pub fn start(command: Command) -> io::Result<(Child, Guard)> {
+    let mut command = CommandWrap::from(command);
+    command
+        .wrap(CreationFlags(CREATE_NO_WINDOW))
+        .wrap(JobObject)
+        .wrap(KillOnDrop);
+    let mut job =
+        command.spawn_with_child(|command| Ok(Box::new(First(Some(command.spawn()?)))))?;
+    let first: &mut dyn Any = job.inner_mut();
+    let first = first
+        .downcast_mut::<First>()
+        .and_then(|first| first.0.take());
+    let gone = || io::Error::other("the process is already gone");
+    let child = first.ok_or_else(gone)?;
+    let id = child.id().ok_or_else(gone)?;
+    Ok((
+        child,
+        Guard {
+            id,
+            job: Mutex::new(job),
+        },
+    ))
+}
 
 impl Guard {
-    pub fn new(_: &Child) -> io::Result<Self> {
-        Err(runs_here().expect_err("this is Windows"))
-    }
-
+    /// The process ID of the first member.
     pub fn id(&self) -> u32 {
-        match self.0 {}
+        self.id
     }
 
+    /// Whether the job still has a member that runs.
     pub async fn is_needed(&self) -> bool {
-        match self.0 {}
+        !self.is_empty()
     }
 
-    pub async fn stop(self, _: Duration, _: Duration) {
-        match self.0 {}
+    /// Wait up to `leave` for the members to go by themselves, and end those left. Windows has no
+    /// way to ask a program without a window to stop, so there is no time for that.
+    pub async fn stop(self, leave: Duration, _: Duration) {
+        if !self.empty_within(leave).await {
+            let _ = self.job.lock().expect("never poisoned").start_kill();
+            // They hold their files until they are gone.
+            self.empty_within(Duration::from_secs(5)).await;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        let mut job = self.job.lock().expect("never poisoned");
+        matches!(job.try_wait(), Ok(Some(_)))
+    }
+
+    async fn empty_within(&self, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        while !self.is_empty() {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
     }
 }
 
-/// Never seen.
-pub async fn gone_within(_: u32, _: Duration) -> bool {
-    false
+/// The first member, until whoever started it takes it out. Then only the job is asked about.
+#[derive(Debug)]
+struct First(Option<Child>);
+
+impl ChildWrapper for First {
+    fn inner(&self) -> &dyn ChildWrapper {
+        self
+    }
+    fn inner_mut(&mut self) -> &mut dyn ChildWrapper {
+        self
+    }
+    fn into_inner(self: Box<Self>) -> Box<dyn ChildWrapper> {
+        self
+    }
+    fn process_handle(&self) -> Option<BorrowedHandle<'_>> {
+        self.0.as_ref()?.process_handle()
+    }
+    fn stdin(&mut self) -> &mut Option<ChildStdin> {
+        unreachable!("whoever started it has it")
+    }
+    fn stdout(&mut self) -> &mut Option<ChildStdout> {
+        unreachable!("whoever started it has it")
+    }
+    fn stderr(&mut self) -> &mut Option<ChildStderr> {
+        unreachable!("whoever started it has it")
+    }
+    fn id(&self) -> Option<u32> {
+        self.0.as_ref()?.id()
+    }
+    fn start_kill(&mut self) -> io::Result<()> {
+        self.0.as_mut().map_or(Ok(()), Child::start_kill)
+    }
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        (self.0.as_mut()).map_or(Ok(Some(ExitStatus::default())), Child::try_wait)
+    }
+    fn wait(&mut self) -> Pin<Box<dyn Future<Output = io::Result<ExitStatus>> + Send + '_>> {
+        Box::pin(async {
+            match &mut self.0 {
+                Some(child) => child.wait().await,
+                None => Ok(ExitStatus::default()),
+            }
+        })
+    }
 }
 
-/// Not known, which is no reason to say that it is gone.
-pub fn is_there(_: u32) -> bool {
-    true
+/// Wait until the first member of a job is gone, and say whether that was seen. Only for a job whose
+/// owner has died: Windows ends all members then. The ID may be another process's by now, which can
+/// make the answer `false`, never `true`, wrongly.
+pub async fn gone_within(id: u32, limit: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        if tokio::task::spawn_blocking(move || !is_there(id))
+            .await
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
+/// Whether a process has this ID, whoever's it is. Where that cannot be found out, one has.
+pub fn is_there(pid: u32) -> bool {
+    let mut look = std::process::Command::new("tasklist");
+    std::os::windows::process::CommandExt::creation_flags(&mut look, CREATE_NO_WINDOW);
+    let out = (look
+        .args(["/NH", "/FO", "CSV", "/FI"])
+        .arg(format!("PID eq {pid}")))
+    .stdin(Stdio::null())
+    .output();
+    out.map_or(true, |out| {
+        // What it says when there is none is in the user's language.
+        !out.status.success()
+            || String::from_utf8_lossy(&out.stdout).contains(&format!("\",\"{pid}\",\""))
+    })
+}
+
+/// Remove a temporary directory that a job had to itself. A process holds its files for a moment
+/// after it was ended.
 pub async fn clear(dir: &Path) -> io::Result<()> {
+    for _ in 0..20 {
+        match tokio::fs::remove_dir_all(dir).await {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {}
+            done => return done,
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     tokio::fs::remove_dir_all(dir).await
 }
 
+/// Windows has no documented way to do that, so nothing was seen to stand still.
 pub async fn suspend(_: u32, _: bool) -> io::Result<bool> {
-    runs_here().map(|()| false)
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use super::*;
+
+    /// A process whose own child outlives it, and the ID of that child.
+    async fn parentless(dir: &Path) -> (Guard, u32) {
+        let script = "$p = Start-Process ping -ArgumentList '-n','60','127.0.0.1' -PassThru \
+                      -WindowStyle Hidden; Set-Content -Path pid -Value $p.Id";
+        let args = ["-NoProfile", "-NonInteractive", "-Command", script];
+        let mut command = tokio::process::Command::new("powershell");
+        command
+            .args(args)
+            .current_dir(dir)
+            .env_clear()
+            .envs(base_env());
+        let (mut first, guard) = start(command).unwrap();
+        assert_eq!(first.id(), Some(guard.id()));
+        assert!(first.wait().await.unwrap().success());
+        let left = std::fs::read_to_string(dir.join("pid")).unwrap();
+        let left = left.trim().parse().unwrap();
+        assert!(is_there(left));
+        (guard, left)
+    }
+
+    #[tokio::test]
+    async fn what_a_process_left_behind_ends_with_its_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let (guard, left) = parentless(dir.path()).await;
+        assert!(guard.is_needed().await);
+        guard.stop(Duration::ZERO, Duration::ZERO).await;
+        assert!(!is_there(left));
+
+        let (guard, left) = parentless(dir.path()).await;
+        assert!(!gone_within(left, Duration::from_millis(100)).await);
+        drop(guard);
+        assert!(gone_within(left, Duration::from_secs(5)).await);
+    }
+
+    #[tokio::test]
+    async fn one_that_ends_by_itself_is_waited_for_and_keeps_its_exit_code() {
+        let mut command = tokio::process::Command::new("cmd");
+        command.args(["/c", "exit 7"]);
+        let (mut first, guard) = start(command).unwrap();
+        assert_eq!(first.wait().await.unwrap().code(), Some(7));
+        guard.stop(Duration::from_secs(5), Duration::ZERO).await;
+    }
 }

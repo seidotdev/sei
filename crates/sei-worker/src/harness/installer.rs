@@ -1,7 +1,7 @@
 //! Which vendor CLIs this machine has, and the vendor's own way to add or update one. A CLI
 //! that is already there is never replaced: Sei looks first, and nothing here deletes a file
 //! it did not create.
-use crate::process::{Guard, base_env, command};
+use crate::process::{base_env, command};
 use sei_types::error::{ErrorCode, SeiError};
 use serde::Serialize;
 #[cfg(unix)]
@@ -342,12 +342,8 @@ pub(super) async fn download(url: &str) -> Result<Vec<u8>, SeiError> {
 /// Run a vendor's own program to its end, in a group that never outlives this call.
 async fn run(program: &Path, args: &[&OsStr]) -> Result<(), SeiError> {
     let mut command = command(program, &[], Path::new("/"), &base_env()).map_err(internal)?;
-    let child = command
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .spawn()
-        .map_err(internal)?;
-    let guard = Guard::new(&child).map_err(internal)?;
+    command.args(args).stdin(std::process::Stdio::null());
+    let (child, guard) = crate::process::start(command).map_err(internal)?;
     let ended = tokio::time::timeout(RUN, child.wait_with_output()).await;
     guard.stop(Duration::ZERO, Duration::from_secs(1)).await;
     let failed = |why: String| error(ErrorCode::ProviderPreflightFailed, why);

@@ -40,6 +40,9 @@ nix = { version = "0.31", features = ["dir", "fs", "signal"] }
 portable-pty = "0.9.0"
 vt100 = "0.18.1"
 
+[target.'cfg(windows)'.dependencies]
+process-wrap = { version = "11.1.0", default-features = false, features = ["creation-flags", "job-object", "kill-on-drop", "tokio1"] }
+
 [dev-dependencies]
 sei-types = { path = "../sei-types" }
 serde_json.workspace = true

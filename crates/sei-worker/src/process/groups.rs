@@ -23,9 +23,16 @@ pub struct Guard {
     guard: Child,
 }
 
+/// Start `command`, which leads a group of its own, and guard that.
+pub fn start(mut command: Command) -> io::Result<(Child, Guard)> {
+    let child = command.spawn()?;
+    let guard = Guard::new(&child)?;
+    Ok((child, guard))
+}
+
 impl Guard {
     /// Guard the group `leader` was started to lead. `leader` must not have been waited on.
-    pub fn new(leader: &Child) -> io::Result<Self> {
+    fn new(leader: &Child) -> io::Result<Self> {
         let group = leader
             .id()
             .and_then(|pid| i32::try_from(pid).ok())

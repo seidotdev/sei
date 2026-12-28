@@ -1,8 +1,5 @@
 //! The acceptance check a turn is verified against, frozen before the turn starts.
-use crate::{
-    process::{Guard, command},
-    stream::Redactor,
-};
+use crate::{process::command, stream::Redactor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -295,10 +292,14 @@ pub async fn run(
         return v;
     }
     let start = Instant::now();
-    let spawned = command(Path::new("/bin/sh"), &["-c", &check.command], root, env)
-        .and_then(|mut command| command.stdin(std::process::Stdio::null()).spawn());
-    let mut child = match spawned {
-        Ok(child) => child,
+    let spawned = command(Path::new("/bin/sh"), &["-c", &check.command], root, env).and_then(
+        |mut command| {
+            command.stdin(std::process::Stdio::null());
+            crate::process::start(command)
+        },
+    );
+    let (mut child, guard) = match spawned {
+        Ok(started) => started,
         Err(e) => {
             return Verification::not_run(
                 Status::Unverified,
@@ -311,15 +312,6 @@ pub async fn run(
         ("stdout", tokio::spawn(tail(child.stdout.take()))),
         ("stderr", tokio::spawn(tail(child.stderr.take()))),
     ];
-    let guard = match Guard::new(&child) {
-        Ok(guard) => guard,
-        Err(e) => {
-            return Verification::not_run(
-                Status::Unverified,
-                format!("the check could not start: {e}"),
-            );
-        }
-    };
     started(guard.id()).await;
     let (status, reason, exit_code) = tokio::select! {
         ended = child.wait() => match ended {
