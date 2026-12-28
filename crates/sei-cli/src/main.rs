@@ -2413,21 +2413,22 @@ fn spawn_apart(command: &mut Command) -> std::io::Result<Child> {
     command.spawn()
 }
 
-/// Without a console, whose window could be closed, and outside of what may end with whoever
+/// Without the console of this command, whose window could be closed, and outside of what may end with whoever
 /// started this command, such as an SSH session. Where the last is not allowed, it ends with that.
 #[cfg(windows)]
 fn spawn_apart(command: &mut Command) -> std::io::Result<Child> {
     use std::os::windows::process::CommandExt;
-    const DETACHED: u32 = 0x0000_0008;
+    // It has a console that nobody sees. With none at all, each program it starts would open one.
+    const NO_WINDOW: u32 = 0x0800_0000;
     const NEW_GROUP: u32 = 0x0000_0200;
     const OUT_OF_THE_JOB: u32 = 0x0100_0000;
     keep_streams_from_children();
     match command
-        .creation_flags(DETACHED | NEW_GROUP | OUT_OF_THE_JOB)
+        .creation_flags(NO_WINDOW | NEW_GROUP | OUT_OF_THE_JOB)
         .spawn()
     {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            command.creation_flags(DETACHED | NEW_GROUP).spawn()
+            command.creation_flags(NO_WINDOW | NEW_GROUP).spawn()
         }
         started => started,
     }

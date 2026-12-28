@@ -99,7 +99,7 @@ pub struct HookRun {
 }
 
 fn command(cmd: &str, cwd: &Path) -> io::Result<Command> {
-    let mut command = crate::process::confined("sh", cwd)?;
+    let mut command = crate::process::confined(crate::process::shell()?, cwd)?;
     command
         .args(["-c", cmd])
         // Repository commands get no credentials from the daemon's environment.

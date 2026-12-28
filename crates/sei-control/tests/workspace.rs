@@ -1,7 +1,5 @@
 //! Workspace checkouts against real git repositories in disposable directories.
-#[cfg(unix)]
-use sei_control::workspace::HookState;
-use sei_control::workspace::{Disk, Workspaces};
+use sei_control::workspace::{Disk, HookState, Workspaces};
 use sei_store::{ProjectStore, sqlite::StorePool};
 use sei_types::{
     error::ErrorCode,
@@ -739,15 +737,14 @@ async fn multi_repo_task_folder_rolls_back_on_partial_creation_failure() {
     assert!(file.exists());
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn approved_hooks_run_from_the_snapshot_and_settle_stops_marked_services() {
     let s = space();
     let config = r#"{
         "hooks": {"setup": [{"cmd": "echo set > setup-ran"}], "onSettle": [{"cmd": "echo s > settled"}],
                   "teardown": [{"cmd": "echo t > ../../torn-$PPID"}]},
-        "services": [{"name": "web", "cmd": "exec sleep 311", "stopOnSettle": true},
-                     {"name": "db", "cmd": "exec sleep 312"}]
+        "services": [{"name": "web", "cmd": "while :; do echo x >>../../web; sleep 0.1; done", "stopOnSettle": true},
+                     {"name": "db", "cmd": "while :; do echo x >>../../db; sleep 0.1; done"}]
     }"#;
     let root = repo(&s.dir, "app", &[("sei.json", config)]);
     let project = s.project(&root, "app").await;
@@ -791,30 +788,23 @@ async fn approved_hooks_run_from_the_snapshot_and_settle_stops_marked_services()
         second.hooks
     );
     assert!(cwd.join("setup-ran").exists());
-    let alive = |arg: &str| {
-        Command::new("pgrep")
-            .args(["-f", arg])
-            .output()
-            .unwrap()
-            .status
-            .success()
+    let beside = cwd.parent().unwrap().parent().unwrap().to_owned();
+    // It writes all the time.
+    let alive = async |service: &str| {
+        let wrote = || fs::metadata(beside.join(service)).map_or(0, |file| file.len());
+        let before = wrote();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        wrote() > before
     };
-    // One that is just becoming the service has no command line for a moment.
-    for service in ["sleep 311", "sleep 312"] {
-        let started = std::time::Instant::now();
-        while !alive(service) {
-            assert!(started.elapsed().as_secs() < 5, "{service} did not start");
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    }
+    assert!(alive("web").await && alive("db").await);
 
     s.workspaces
         .settle(second.workspace.workspace_id)
         .await
         .unwrap();
     assert!(cwd.join("settled").exists());
-    assert!(!alive("sleep 311"), "stop-on-settle service left running");
-    assert!(alive("sleep 312"));
+    assert!(!alive("web").await, "stop-on-settle service left running");
+    assert!(alive("db").await);
 
     s.own(&second.workspace.checkout_id.to_string());
     fs::remove_file(cwd.join("setup-ran")).unwrap();
@@ -829,7 +819,7 @@ async fn approved_hooks_run_from_the_snapshot_and_settle_stops_marked_services()
         )
         .await
         .unwrap();
-    assert!(!alive("sleep 312"), "archive stops every service");
+    assert!(!alive("db").await, "archive stops every service");
 }
 
 trait View {
@@ -1413,7 +1403,6 @@ async fn plain_directory_rolls_back_by_manifest_and_isolates_outside_changes() {
     assert_eq!(s.store.checkpoints(ws).await.unwrap().len(), count);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn approved_worktree_paths_are_shared_or_copied_and_previews_stay_on_loopback() {
     let s = space();
@@ -1445,7 +1434,10 @@ async fn approved_worktree_paths_are_shared_or_copied_and_previews_stay_on_loopb
     fs::write(root.join(".env.local"), "TOKEN=synthetic-marker").unwrap();
     fs::create_dir_all(root.join(".cache/deep")).unwrap();
     fs::write(root.join(".cache/deep/blob"), "c").unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink("/etc", root.join("escape")).unwrap();
+    #[cfg(windows)]
+    junction(&root.join("escape"), Path::new("C:\\Windows"));
     // Untracked but not ignored: the user's work in progress, not shared state.
     fs::write(root.join("draft.txt"), "wip").unwrap();
     let project = s.project(&root, "app").await;
@@ -1497,7 +1489,11 @@ async fn approved_worktree_paths_are_shared_or_copied_and_previews_stay_on_loopb
             .map(|l| l.action)
             .unwrap_or("absent")
     };
+    #[cfg(windows)]
+    assert_eq!(action(".vscode"), "skipped");
+    #[cfg(unix)]
     assert_eq!(action(".vscode"), "shared");
+    #[cfg(unix)]
     assert_eq!(
         fs::read_link(wt.join(".vscode")).unwrap(),
         root.join(".vscode").canonicalize().unwrap()

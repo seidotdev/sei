@@ -5,7 +5,7 @@ pub use groups::*;
 use std::{
     ffi::{OsStr, OsString},
     io,
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
 };
 use tokio::process::Command;
@@ -101,7 +101,13 @@ pub fn base_env() -> Vec<(OsString, OsString)> {
     let usual = std::env::home_dir()
         .map(|home| home.join(".local/bin"))
         .into_iter()
-        .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(Into::into));
+        .chain(
+            // On Windows these would be on whatever disk is current, where others may make them.
+            (["/opt/homebrew/bin", "/usr/local/bin"]
+                .map(Into::into)
+                .into_iter())
+            .filter(|_| cfg!(unix)),
+        );
     for dir in usual {
         if !dirs.contains(&dir) {
             dirs.push(dir);
@@ -163,7 +169,8 @@ pub fn limit(slice: &str, cpus: Option<u32>, memory: Option<u64>) -> io::Result<
     }
 }
 
-/// No program runs on Windows itself yet: nothing there would hold it, or end all that it starts.
+/// No agent runs on Windows itself yet, nor a terminal or a plugin. Git and the approved commands of
+/// a repository do.
 pub fn runs_here() -> io::Result<()> {
     match cfg!(unix) {
         true => Ok(()),
@@ -178,7 +185,6 @@ pub fn runs_here() -> io::Result<()> {
 /// What `program` is started through in `cwd`: as [`scoped`], and inside the sandbox when `cwd`
 /// is in one. Nothing may start a program there in another way.
 pub fn confined(program: impl AsRef<OsStr>, cwd: &Path) -> io::Result<Command> {
-    runs_here()?;
     let mut command = match Sandbox::of(cwd)? {
         None => scoped(program),
         Some(sandbox) => {
@@ -190,6 +196,28 @@ pub fn confined(program: impl AsRef<OsStr>, cwd: &Path) -> io::Result<Command> {
     };
     command.current_dir(cwd);
     Ok(command)
+}
+
+/// The shell that runs what a repository names. On Windows it is the one that comes with Git: what
+/// is called `bash` there is usually the way into WSL, and would start it.
+pub fn shell() -> io::Result<PathBuf> {
+    if cfg!(unix) {
+        return Ok("/bin/sh".into());
+    }
+    let missing = |why: String| {
+        let message =
+            format!("commands need the shell of Git for Windows, which was not found{why}");
+        io::Error::new(io::ErrorKind::NotFound, message)
+    };
+    let mut git = std::process::Command::new("git");
+    git.arg("--exec-path").env_clear().envs(base_env());
+    let out = git.output().map_err(|e| missing(format!(": {e}")))?;
+    let at = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    // `<Git>/mingw64/libexec/git-core`
+    (Path::new(&at).ancestors().nth(3))
+        .map(|git| git.join("bin").join("sh.exe"))
+        .filter(|shell| shell.is_absolute() && shell.is_file())
+        .ok_or_else(|| missing(String::new()))
 }
 
 /// Git in `dir` with only the base environment: no credentials, and no `GIT_DIR`-style variables
