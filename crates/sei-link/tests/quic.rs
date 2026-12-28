@@ -435,25 +435,15 @@ async fn those_nobody_knows_take_few_places_and_not_for_long() {
         while here.space.asked.load(Relaxed) < 2 {
             sleep(Duration::from_millis(5)).await;
         }
-        let full = here.dial(&second, Protocol::Pair).await;
-        assert!(
-            matches!(full.map(drop), Err(LinkError::Unreachable(why)) if why.contains("too many"))
-        );
         if expires {
             let end = timeout(SOON * 2, waiting.closed())
                 .await
                 .expect("it keeps its place");
             assert!(matches!(end, LinkError::Unreachable(_)));
-        } else {
-            first.close().await;
         }
-        timeout(SOON, async {
-            while here.dial(&second, Protocol::Pair).await.is_err() {
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the place is not free again");
+        let _new = here.dial(&second, Protocol::Pair).await.unwrap();
+        // It goes to whoever comes, or a stranger could keep it for as long as it may.
+        assert!(matches!(ended(&waiting).await, LinkError::Unreachable(_)));
         echo(&inside, b"still here").await.unwrap();
         second.close().await;
         here.stop().await;
@@ -1273,15 +1263,45 @@ async fn whoever_comes_at_a_bad_moment_is_let_in_a_little_later() {
     };
     let here = run(Some(&here()), None, limits).await;
     let (first, second) = (device(None, None).await, device(None, None).await);
-    let _waiting = here.dial(&first, Protocol::Pair).await.unwrap();
-    while here.space.asked.load(Relaxed) < 1 {
-        sleep(Duration::from_millis(5)).await;
-    }
-    let full = here.dial(&second, Protocol::Pair).await;
-    assert!(full.is_err());
-    let made = second.connection(&here.key, &here.at, Protocol::Pair);
-    timeout(LONG, made).await.unwrap().unwrap();
+    let comes = async |device: &Arc<Peer>| {
+        here.space.set(device.key(), Some(1));
+        loop {
+            let made = device.connection(&here.key, &here.at, Protocol::Deck);
+            let over = made.await.unwrap();
+            if echo(&over, b"hello").await.is_ok() {
+                break;
+            }
+            // It lost its place when only its own side was done. Whoever uses it comes again then.
+            sleep(Duration::from_millis(200)).await;
+        }
+    };
+    // One of them takes the only place from the other, which comes again.
+    let both = async { tokio::join!(comes(&first), comes(&second)) };
+    timeout(LONG, both).await.unwrap();
     here.stop().await;
+}
+
+#[tokio::test]
+async fn strangers_on_a_relay_keep_no_device_out() {
+    let (server, relay) = relay(true).await;
+    let limits = Limits {
+        unknown: 4,
+        patience: LONG,
+    };
+    let here = run(NONE, Some(&relay), limits).await;
+    let (mut strangers, mut waiting) = (Vec::new(), Vec::new());
+    for _ in 0..12 {
+        let stranger = device(NONE, Some(&relay)).await;
+        waiting.push(here.dial(&stranger, Protocol::Pair).await.unwrap());
+        strangers.push(stranger);
+    }
+    let device = device(NONE, Some(&relay)).await;
+    here.space.set(device.key(), Some(1));
+    let over = here.dial(&device, Protocol::Deck).await.unwrap();
+    echo(&over, b"hello").await.unwrap();
+    assert_eq!(waiting.iter().filter(|one| !one.is_closed()).count(), 4);
+    here.stop().await;
+    server.shutdown().await.unwrap();
 }
 
 #[tokio::test]
