@@ -813,9 +813,8 @@ impl Workspaces {
                 if let [only] = &list[..]
                     && let Some(sandbox) = Sandbox::of(Path::new(&only.worktree_path))?
                 {
-                    return Ok(
-                        sandbox.complete() && sandbox.repo().starts_with(sandboxes.canonicalize()?)
-                    );
+                    return Ok(sandbox.complete()
+                        && sandbox.repo().starts_with(sei_os::fs::full(&sandboxes)?));
                 }
                 Ok(!list.is_empty()
                     && list.iter().all(|m| {

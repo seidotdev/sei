@@ -196,7 +196,6 @@ pub fn confined(program: impl AsRef<OsStr>, cwd: &Path) -> io::Result<Command> {
 /// to redirect it. In a sandbox it runs inside, because the repository's own settings name
 /// programs that Git starts.
 pub fn git(dir: &Path) -> io::Result<std::process::Command> {
-    runs_here()?;
     let mut git = match Sandbox::of(dir)? {
         None => std::process::Command::new("git"),
         Some(sandbox) => {

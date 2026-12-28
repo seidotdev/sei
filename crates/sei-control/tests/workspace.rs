@@ -1,6 +1,4 @@
 //! Workspace checkouts against real git repositories in disposable directories.
-// There is no project on Windows itself yet.
-#![cfg(unix)]
 use sei_control::workspace::{Disk, HookState, Workspaces};
 use sei_store::{ProjectStore, sqlite::StorePool};
 use sei_types::{
@@ -50,6 +48,7 @@ fn repo(dir: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
         }
         fs::write(root.join(path), body).unwrap();
     }
+    git(&root, &["config", "core.autocrlf", "false"]);
     git(&root, &["add", "-A"]);
     git(&root, &["commit", "-qm", "init"]);
     let origin = dir.join(format!("{name}.git"));
@@ -72,7 +71,7 @@ struct Space {
 
 fn space() -> Space {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().canonicalize().unwrap();
+    let path = sei_os::fs::full(dir.path()).unwrap();
     let home = path.join("space");
     let store = StorePool::open(&home).unwrap();
     let workspaces = Workspaces::new(home.clone(), store.clone());
@@ -126,6 +125,76 @@ impl Space {
 }
 
 const ACTOR: Option<&str> = Some("owner@local");
+
+/// Any user may make one of these, and most programs take it for a folder.
+#[cfg(windows)]
+fn junction(at: &Path, to: &Path) {
+    let made = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([at, to])
+        .output();
+    assert!(made.unwrap().status.success());
+}
+
+/// Neither going back nor deleting a worktree reaches through a junction that was made in it.
+#[cfg(windows)]
+#[tokio::test]
+async fn what_a_junction_leads_to_is_left_alone() {
+    let s = space();
+    let files = [
+        ("a.txt", "0"),
+        ("src/c.txt", "c"),
+        (".gitignore", "node_modules/\n"),
+    ];
+    let root = repo(&s.dir, "app", &files);
+    let outside = s.dir.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("mine.txt"), "mine").unwrap();
+    let kept = || {
+        assert_eq!(read(&outside.join("mine.txt")), "mine");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+    };
+    let project = s.project(&root, "app").await;
+    let (ws, wt, agent) = s.workspace(project, CheckoutKind::Worktree, "k").await;
+    let cps = s.checkpoints();
+    cps.baseline(ws, agent).await.unwrap();
+    let base = s.store.checkpoints(ws).await.unwrap()[0].id;
+
+    // One new, one ignored, one in a new folder, one back to the start, and one in place of a
+    // folder that Git knows.
+    fs::create_dir(wt.join("new")).unwrap();
+    fs::write(wt.join("new/b.txt"), "b").unwrap();
+    fs::remove_dir_all(wt.join("src")).unwrap();
+    for name in ["linked", "node_modules", "new\\deep", "src"] {
+        junction(&wt.join(name), &outside);
+    }
+    junction(&wt.join("round"), &wt);
+    fs::write(wt.join("a.txt"), "1").unwrap();
+    let turn = (cps.capture(ws, agent, CheckpointKind::TurnEnd, None)).await;
+    let turn = turn.unwrap().refs_json["gitRef"].clone();
+    let had = ["ls-tree", "-r", "--name-only", turn.as_str().unwrap()];
+    assert_eq!(git(&wt, &had), ".gitignore\na.txt\nnew/b.txt");
+
+    // The folder that it had is behind a junction now.
+    let refused = cps.rollback(base).await.unwrap_err();
+    assert!(refused.message.contains("src is a link"), "{refused:?}");
+    assert_eq!(read(&wt.join("a.txt")), "1");
+    kept();
+    fs::remove_dir(wt.join("src")).unwrap();
+    let back = cps.rollback(base).await.unwrap();
+    assert_eq!(back["mode"], "in_place", "{back}");
+    assert_eq!(read(&wt.join("a.txt")), "0");
+    assert_eq!(read(&wt.join("src/c.txt")), "c");
+    assert!(!wt.join("new/b.txt").exists());
+    kept();
+
+    let done = s
+        .workspaces
+        .archive(&StoreCaller::Host, ws, ACTOR, "done", true);
+    let done = done.await.unwrap();
+    assert!(!wt.exists(), "{:?}", done.disk);
+    kept();
+}
 
 #[tokio::test]
 async fn worktree_creation_writes_metadata_never_index_and_isolates_siblings() {
@@ -650,7 +719,7 @@ async fn multi_repo_task_folder_rolls_back_on_partial_creation_failure() {
     s.own(&folder.checkout_id.to_string());
     let member = Path::new(&folder.root_path).join("web/web");
     git(&member, &["worktree", "add", "-q", "--detach", "../helper"]);
-    let beside = member.with_file_name("helper").canonicalize().unwrap();
+    let beside = sei_os::fs::full(&member.with_file_name("helper")).unwrap();
     fs::write(beside.join("found.txt"), "draft").unwrap();
     let archived = (s.workspaces)
         .archive(
@@ -663,10 +732,12 @@ async fn multi_repo_task_folder_rolls_back_on_partial_creation_failure() {
         .await;
     let lost = archived.unwrap_err().details.unwrap()["losses"].to_string();
     let file = beside.join("found.txt");
-    assert!(lost.contains(file.to_str().unwrap()), "{lost}");
+    let named = serde_json::json!(file).to_string();
+    assert!(lost.contains(&named), "{lost}");
     assert!(file.exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn approved_hooks_run_from_the_snapshot_and_settle_stops_marked_services() {
     let s = space();
@@ -1280,6 +1351,7 @@ async fn plain_directory_rolls_back_by_manifest_and_isolates_outside_changes() {
     let root = s.dir.join("notes");
     fs::create_dir_all(root.join("sub")).unwrap();
     fs::write(root.join("sub/a.md"), "a0").unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink("sub/a.md", root.join("link")).unwrap();
     let project = s
         .store
@@ -1311,6 +1383,7 @@ async fn plain_directory_rolls_back_by_manifest_and_isolates_outside_changes() {
     assert_eq!(back["mode"], "in_place", "{back}");
     assert_eq!(read(&root.join("sub/a.md")), "a0");
     assert!(!root.join("new.md").exists());
+    #[cfg(unix)]
     assert_eq!(
         fs::read_link(root.join("link")).unwrap(),
         Path::new("sub/a.md")
@@ -1325,7 +1398,10 @@ async fn plain_directory_rolls_back_by_manifest_and_isolates_outside_changes() {
     assert_eq!(read(&dir.join("sub/a.md")), "a0");
 
     // A link out of the directory is refused, and nothing is recorded.
+    #[cfg(unix)]
     std::os::unix::fs::symlink("../../etc/passwd", root.join("sub/out")).unwrap();
+    #[cfg(windows)]
+    junction(&root.join("sub").join("out"), &s.dir);
     let count = s.store.checkpoints(ws).await.unwrap().len();
     let e = cps
         .capture(ws, agent, CheckpointKind::Manual, None)
@@ -1335,6 +1411,7 @@ async fn plain_directory_rolls_back_by_manifest_and_isolates_outside_changes() {
     assert_eq!(s.store.checkpoints(ws).await.unwrap().len(), count);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn approved_worktree_paths_are_shared_or_copied_and_previews_stay_on_loopback() {
     let s = space();
@@ -1497,6 +1574,7 @@ async fn approved_worktree_paths_are_shared_or_copied_and_previews_stay_on_loopb
     let _ = Command::new("pkill").args(["-f", "sleep 31[34]"]).status();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn worktree_include_blocks_copy_on_untrusted_repo_and_cleans_on_failure() {
     use std::os::unix::fs::PermissionsExt;
@@ -1566,7 +1644,7 @@ async fn checkpoint_refs_follow_the_data_contract_and_diff_reads_without_recordi
     assert_eq!(r["headSha"], git(&wt, &["rev-parse", "HEAD"]));
     assert_eq!(
         r["repoPath"],
-        wt.canonicalize().unwrap().to_string_lossy().as_ref()
+        sei_os::fs::full(&wt).unwrap().to_string_lossy().as_ref()
     );
     // Against the baseline: a.txt changed (1 line out, 2 in) and b.txt was added.
     assert_eq!(

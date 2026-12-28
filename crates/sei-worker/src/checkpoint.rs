@@ -89,7 +89,9 @@ pub fn toplevel(dir: &Path) -> io::Result<PathBuf> {
     if let Some(sandbox) = Sandbox::of(dir)? {
         return Ok(sandbox.repo().to_owned());
     }
-    Ok(text(git(dir, &[], &["rev-parse", "--show-toplevel"])?).into())
+    // Git has its own way to write one on Windows, and this is compared with others.
+    let top = text(git(dir, &[], &["rev-parse", "--show-toplevel"])?);
+    sei_os::fs::full(Path::new(&top))
 }
 
 /// Which of `paths` below `dir` Git leaves out of everything it records.
@@ -197,8 +199,98 @@ fn tree_of(root: &Path, head: Option<&str>) -> io::Result<String> {
         Some(h) => git(root, &index.env(), &["read-tree", h])?,
         None => git(root, &index.env(), &["read-tree", "--empty"])?,
     };
-    git(root, &index.env(), &["add", "-A", "--", "."])?;
+    let away = junctions(root, &index)?;
+    let out: Vec<_> = (away.iter())
+        .map(|name| format!(":(exclude,literal){name}"))
+        .collect();
+    if !away.is_empty() {
+        // What it had there before has made room for the junction.
+        let mut args = vec!["--literal-pathspecs", "rm", "-r", "-q", "--cached"];
+        args.extend(["--ignore-unmatch", "--"]);
+        args.extend(away.iter().map(String::as_str));
+        git(root, &index.env(), &args)?;
+    }
+    let mut args = vec!["add", "-A", "--", "."];
+    args.extend(out.iter().map(String::as_str));
+    git(root, &index.env(), &args)?;
     Ok(text(git(root, &index.env(), &["write-tree"])?))
+}
+
+/// The junctions in the work tree that Git would go through. It takes one for a folder, so what it
+/// leads to would be recorded, and later changed and deleted, as if it were in the repository.
+// shortcut: all of them go on one command line, which fails on Windows from about 32,000
+// characters; give them to Git in a file if anybody has that many outside of ignored folders.
+fn junctions(root: &Path, index: &ScratchIndex) -> io::Result<Vec<String>> {
+    let mut found = Vec::new();
+    if cfg!(unix) {
+        return Ok(found);
+    }
+    let names = git(root, &index.env(), &["ls-files", "-z"])?;
+    let new = ["ls-files", "-z", "-o", "--directory", "--exclude-standard"];
+    let new = git(root, &index.env(), &new)?;
+    let mut seen = BTreeMap::new();
+    let mut look: Vec<String> = Vec::new();
+    for name in listed(&names).chain(listed(&new)) {
+        match junction_on(root, &name, &mut seen) {
+            Some(at) => found.push(at),
+            None if name.ends_with('/') => look.push(name),
+            None => {}
+        }
+    }
+    // Git says of a new folder only that it is there.
+    while let Some(folder) = look.pop() {
+        for entry in fs::read_dir(root.join(&folder))? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let name = format!("{folder}{}", entry.file_name().to_string_lossy());
+            if kind.is_symlink() {
+                found.push(name);
+            } else if kind.is_dir() {
+                look.push(name + "/");
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    Ok(found)
+}
+
+fn listed(names: &[u8]) -> impl Iterator<Item = String> {
+    let names = names.split(|byte| *byte == 0).filter(|n| !n.is_empty());
+    names.map(|name| String::from_utf8_lossy(name).into_owned())
+}
+
+/// The first folder on the way to `name` that is really a link to another one.
+fn junction_on(root: &Path, name: &str, seen: &mut BTreeMap<String, bool>) -> Option<String> {
+    (name.match_indices('/')).find_map(|(end, _)| {
+        let at = &name[..end];
+        let away = *seen.entry(at.to_owned()).or_insert_with(|| {
+            fs::symlink_metadata(root.join(at)).is_ok_and(|about| about.is_symlink())
+        });
+        away.then(|| at.to_owned())
+    })
+}
+
+/// Whether Git can turn the work tree from one commit into another without leaving it.
+pub(crate) fn may_become(root: &Path, from: &str, to: &str) -> io::Result<()> {
+    let changed = ["diff", "--no-renames", "--name-only", "-z", from, to];
+    no_junction(root, listed(&git(root, &[], &changed)?))
+}
+
+/// Git follows no link when it changes a work tree, except for a junction on Windows. So nothing is
+/// changed there if one of `names` is behind one.
+fn no_junction(root: &Path, names: impl IntoIterator<Item = String>) -> io::Result<()> {
+    let mut seen = BTreeMap::new();
+    let mut names = names.into_iter().filter(|_| cfg!(windows));
+    match names.find_map(|name| junction_on(root, &name, &mut seen)) {
+        None => Ok(()),
+        Some(at) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{at} is a link to another folder, and nothing is changed there; remove it first"
+            ),
+        )),
+    }
 }
 
 /// The tree of the work tree as it is now, built in a private index; nothing is pinned.
@@ -224,6 +316,7 @@ pub fn with_paths(repo: &Path, commit: &str, paths: &[String], id: &str) -> io::
     let root = toplevel(repo)?;
     let index = ScratchIndex::new(&root)?;
     git(&root, &index.env(), &["read-tree", commit])?;
+    no_junction(&root, paths.iter().cloned())?;
     let mut args = vec!["--literal-pathspecs", "add", "-A", "--"];
     args.extend(paths.iter().map(String::as_str));
     git(&root, &index.env(), &args)?;
@@ -246,6 +339,7 @@ pub fn with_paths(repo: &Path, commit: &str, paths: &[String], id: &str) -> io::
 /// Write `paths` into the checkout `into` as they are in `commit` of `repo`, and remove those that
 /// it does not have. Git follows no link on the way, so nothing outside of `into` is touched.
 pub fn put_back(repo: &Path, commit: &str, paths: &[String], into: &Path) -> io::Result<()> {
+    no_junction(into, paths.iter().cloned())?;
     let index = ScratchIndex::new(repo)?;
     let tree = format!("--work-tree={}", into.to_string_lossy());
     let there: Vec<&String> = (paths.iter())
@@ -387,6 +481,7 @@ pub fn restore_in_place(target: &GitSnapshot, current: &GitSnapshot) -> io::Resu
     }
     // Git itself deletes and writes, so that it happens where the repository is, and through no
     // link that was put in the way.
+    may_become(root, &current.commit, &target.commit)?;
     let index = ScratchIndex::new(root)?;
     git(root, &index.env(), &["read-tree", &current.commit])?;
     git(
@@ -492,7 +587,7 @@ pub fn manifest(
             let name = rel
                 .to_str()
                 .ok_or_else(|| refuse(format!("{} is not UTF-8", rel.display())))?
-                .to_owned();
+                .replace(std::path::MAIN_SEPARATOR, "/");
             let kind = entry.file_type()?;
             if out.len() >= MAX_ENTRIES {
                 return Err(refuse(format!("more than {MAX_ENTRIES} entries")));

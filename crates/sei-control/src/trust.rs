@@ -104,9 +104,7 @@ struct Approval {
 }
 
 fn self_granting(home: &Path, project: &RegisteredProject) -> io::Result<bool> {
-    Ok(home
-        .canonicalize()?
-        .starts_with(Path::new(&project.root_path).canonicalize()?))
+    Ok(sei_os::fs::full(home)?.starts_with(sei_os::fs::full(Path::new(&project.root_path))?))
 }
 
 fn load(home: &Path) -> io::Result<Approvals> {

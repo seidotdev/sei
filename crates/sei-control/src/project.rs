@@ -19,9 +19,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 
 /// `git:<host/path>[#subdir:<rel>]` for a repository with a remote, else `dir:<host>:<hash>`.
 pub fn identify(path: &Path, host: HostId) -> io::Result<Identity> {
-    // Without Git, a repository would pass for a plain folder.
-    sei_worker::process::runs_here()?;
-    let root = path.canonicalize()?;
+    let root = sei_os::fs::full(path)?;
     if !root.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -35,7 +33,7 @@ pub fn identify(path: &Path, host: HostId) -> io::Result<Identity> {
         .unwrap_or("project")
         .to_owned();
     let top = git(&root, &["rev-parse", "--show-toplevel"])
-        .and_then(|top| Path::new(&top).canonicalize().ok());
+        .and_then(|top| sei_os::fs::full(Path::new(&top)).ok());
     let local = || format!("dir:{host}:{:x}", Sha256::digest(root_path.as_bytes()));
     let Some(top) = top else {
         return Ok(Identity {
@@ -128,8 +126,8 @@ const LOCAL_INSTRUCTIONS: u64 = 64 * 1024;
 /// worktree lacks the file, because git ignores it; nothing is copied there.
 pub fn local_instructions(root: &Path) -> io::Result<Option<String>> {
     use std::io::Read;
-    let root = root.canonicalize()?;
-    let path = match root.join("AGENTS.local.md").canonicalize() {
+    let root = sei_os::fs::full(root)?;
+    let path = match sei_os::fs::full(&root.join("AGENTS.local.md")) {
         Ok(path) => path,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),

@@ -180,7 +180,7 @@ async fn records(
                 let env = |name: &str| (name == "HOME").then(|| home.display().to_string());
                 // What runs in there could have put a link in the way.
                 let inside = |path: &PathBuf| {
-                    let real = path.parent().and_then(|dir| dir.canonicalize().ok());
+                    let real = path.parent().and_then(|dir| sei_os::fs::full(dir).ok());
                     real.is_some_and(|dir| dir.starts_with(home))
                 };
                 found.extend(format.records(env, &id).ok()?.into_iter().filter(inside));
