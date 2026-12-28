@@ -402,6 +402,74 @@ fn what_is_meant_for_one_of_two_spaces_never_gets_to_the_other() {
     });
 }
 
+/// Nothing of the first Space ended meanwhile, so what was open to it still is.
+#[test]
+fn a_client_goes_on_with_the_space_it_began_with_or_with_none() {
+    let spaces = [space(), space()];
+    let homes = [spaces[0].0.path(), spaces[1].0.path()];
+    let up = homes.map(|home| {
+        remote::configure(home, None);
+        resident(home, &home.join("turns.log"))
+    });
+    let device = tempfile::tempdir().unwrap();
+    let kept = device.path().join("space");
+    // What was the folder of one Space is that of the other one now.
+    let here = device.path().join("here");
+    let lead_to = |home: &Path| {
+        let _ = fs::remove_file(&here);
+        std::os::unix::fs::symlink(home.join("space"), &here).unwrap();
+    };
+    lead_to(homes[0]);
+    deck::runtime().block_on(async {
+        let pair = async |home: &Path| {
+            let link = remote::invite(home, &[]);
+            let pair = sei_client::pair(&kept, &link, "work", "app", DeviceKind::Desktop);
+            pair.await.unwrap();
+        };
+        pair(homes[0]).await;
+        let clients = [
+            Client::new(&kept, Some("work")),
+            Client::new(&here, None),
+            // This one keeps nothing open.
+            Client::new(&here, None),
+        ];
+        let bots = async |client: &Client| client.call("bot.list", json!({}), None).await;
+        let input = json!({});
+        for client in &clients[..2] {
+            bots(client).await.unwrap();
+            let _ = deck::ask(client, &input).await.unwrap();
+        }
+        let last = &clients[2];
+        let nothing = last.follow("ses_x", None).next().await.unwrap_err();
+        assert!(!matches!(nothing, Error::Unreachable { .. }), "{nothing:?}");
+
+        sei_client::forget(&kept, "work").unwrap();
+        pair(homes[1]).await;
+        lead_to(homes[1]);
+        let conflict = |e: Error| match e {
+            Error::Refused { code, .. } => assert_eq!(code, "CONFLICT"),
+            e => panic!("{e:?}"),
+        };
+        let named = &clients[0];
+        conflict(bots(named).await.unwrap_err());
+        conflict(deck::ask(named, &input).await.unwrap_err());
+        let id = "dev_01J00000000000000000000000";
+        conflict(named.revoke(id, "phone").await.unwrap_err());
+        assert_eq!(sei_client::revoking(&kept).unwrap(), []);
+        // It asks over what it has open, which leads to the one it began with.
+        bots(&clients[1]).await.unwrap();
+        conflict(bots(last).await.unwrap_err());
+        conflict(deck::ask(last, &input).await.unwrap_err());
+        for client in &clients {
+            conflict(client.follow("ses_x", None).next().await.unwrap_err());
+        }
+        // Whoever begins now is with the new one.
+        bots(&Client::new(&kept, Some("work"))).await.unwrap();
+        bots(&Client::new(&here, None)).await.unwrap();
+    });
+    drop(up);
+}
+
 /// A phone was lost that two Spaces know, and one of them is off.
 #[test]
 fn a_device_is_revoked_only_where_the_space_says_so() {
@@ -502,13 +570,23 @@ fn a_device_is_revoked_only_where_the_space_says_so() {
         // To ask again is safe, and now that Space says so.
         assert_eq!(revoke(desk.path(), "off", &off_id).await, Revoked::Yes);
         assert_eq!(left(desk.path()), []);
-        let unknown = [
-            "daemon",
-            "start",
-            "--revoke",
-            "dev_01J00000000000000000000000",
-        ];
-        assert_ne!(remote::run(homes[1], &unknown).0, 0);
+        // One that is not there does not keep the next one in.
+        let link = remote::invite(homes[1], &[]);
+        let pair = sei_client::pair(other.path(), &link, "off", "third", DeviceKind::Ios);
+        pair.await.unwrap();
+        assert!(works(other.path(), "off").await);
+        let all = remote::devices(homes[1]);
+        let third = all
+            .iter()
+            .find(|device| device["label"] == "third")
+            .unwrap();
+        let third = third["id"].as_str().unwrap();
+        let unknown = "dev_01J00000000000000000000000";
+        let args = ["daemon", "start", "--revoke", unknown, "--revoke", third];
+        let (code, said, why) = remote::run(homes[1], &args);
+        assert!(code != 0 && why.contains(unknown), "{why}");
+        assert!(said.contains(third), "{said}");
+        assert!(!works(other.path(), "off").await);
         drop(stop);
         up.wait().unwrap();
     });

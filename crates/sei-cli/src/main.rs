@@ -2478,13 +2478,26 @@ async fn start(
         )
         .await?;
     println!("Sei daemon running (launch {generation}).");
-    // It may have run already.
+    // It may have run already. One that fails does not keep the others in.
+    let (mut failed, mut why) = (Vec::new(), None);
     for id in revoke {
         let params = json!({ "device_id": id });
-        connection.call("device.revoke", params).await?;
-        println!("Revoked {id}.");
+        match connection.call("device.revoke", params).await {
+            Ok(_) => println!("Revoked {id}."),
+            Err(e) => {
+                failed.push(format!("{id} was not revoked: {e}"));
+                why.get_or_insert(e);
+            }
+        }
     }
-    Ok(())
+    match why {
+        None => Ok(()),
+        Some(LinkError::Refused(e)) => Err(LinkError::Refused(SeiError {
+            message: failed.join("\n"),
+            ..e
+        })),
+        Some(_) => Err(LinkError::Unreachable(failed.join("\n"))),
+    }
 }
 
 /// Return once the Space has no service any more. Another version may take over meanwhile.

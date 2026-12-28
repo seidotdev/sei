@@ -44,6 +44,10 @@ pub struct Revoking {
     /// Why the Space said no. Else it is not known whether it heard of this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// Which pairing, or which Space on this machine, it was asked of: another one can get the name.
+    /// Not known for one on this machine that never answered. A device has its ID nowhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    of: Option<String>,
 }
 
 /// No other Space can have this name.
@@ -202,11 +206,28 @@ pub fn revoking(home: &(impl Place + ?Sized)) -> io::Result<Vec<Revoking>> {
     Ok(home.read()?.revoking)
 }
 
-/// Remember `one` in place of what was remembered of that device.
-pub fn remember(home: &(impl Place + ?Sized), one: &Revoking) -> io::Result<()> {
+/// Remember `one` in place of what was remembered of that device, and say whether that was done: not if
+/// its Space was forgotten.
+pub fn remember(home: &(impl Place + ?Sized), one: &Revoking) -> io::Result<bool> {
     change(home, |file| {
+        let known = (file.spaces.iter()).any(|known| {
+            known.name == one.space && one.of.is_some() && known.pairing_id().ok() == one.of
+        });
+        if !known && one.space != LOCAL {
+            return Ok(false);
+        }
         file.revoking.retain(|old| !old.is_of(one));
         file.revoking.push(one.clone());
+        Ok(true)
+    })
+}
+
+/// The Space said no, unless this was settled or given up meanwhile.
+pub fn refused(home: &(impl Place + ?Sized), one: &Revoking, why: &str) -> io::Result<()> {
+    change(home, |file| {
+        if let Some(kept) = file.revoking.iter_mut().find(|old| old.is_of(one)) {
+            kept.refused = Some(why.to_owned());
+        }
         Ok(())
     })
 }
@@ -220,8 +241,19 @@ pub fn settled(home: &(impl Place + ?Sized), one: &Revoking) -> io::Result<()> {
 }
 
 impl Revoking {
+    pub fn new(space: &str, of: Option<String>, device_id: &str, label: &str) -> Self {
+        Self {
+            space: space.to_owned(),
+            device_id: device_id.to_owned(),
+            label: label.to_owned(),
+            refused: None,
+            of,
+        }
+    }
+
     fn is_of(&self, other: &Self) -> bool {
-        (&self.space, &self.device_id) == (&other.space, &other.device_id)
+        let same = self.of.is_none() || other.of.is_none() || self.of == other.of;
+        same && (&self.space, &self.device_id) == (&other.space, &other.device_id)
     }
 }
 
@@ -556,4 +588,62 @@ pub async fn probe(
     }
     let made = connect(home, name).await.map(|made| made.way());
     Ok((probes, made))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Memory(Mutex<Option<String>>);
+
+    impl Vault for Memory {
+        fn load(&self) -> io::Result<Option<String>> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn save(&self, text: &str) -> io::Result<()> {
+            *self.0.lock().unwrap() = Some(text.to_owned());
+            Ok(())
+        }
+    }
+
+    /// Another request may have been answered first, or the name may be another Space's by then.
+    #[test]
+    fn a_late_no_brings_nothing_back() {
+        let home = Kept::new(Memory::default());
+        let endpoint = sei_crypto::Signer::generate().unwrap().public();
+        let offer = Offer {
+            endpoint: data_encoding::BASE64.encode(&endpoint),
+            ..Offer::default()
+        };
+        let pair = || {
+            let known = Known::new("work", &offer).unwrap();
+            let of = known.pairing_id().unwrap();
+            change(&home, |file| {
+                file.spaces.push(known);
+                Ok(())
+            })
+            .unwrap();
+            Revoking::new("work", Some(of), "dev_phone", "phone")
+        };
+        let left = || revoking(&home).unwrap();
+        let first = pair();
+        assert!(remember(&home, &first).unwrap());
+        refused(&home, &first, "no").unwrap();
+        assert_eq!(left()[0].refused.as_deref(), Some("no"));
+        settled(&home, &first).unwrap();
+        refused(&home, &first, "no").unwrap();
+        assert_eq!(left(), []);
+
+        assert!(remember(&home, &first).unwrap());
+        remove(&home, "work").unwrap();
+        let second = pair();
+        refused(&home, &first, "no").unwrap();
+        assert!(!remember(&home, &first).unwrap());
+        assert_eq!(left(), []);
+        assert!(remember(&home, &second).unwrap());
+        refused(&home, &first, "no").unwrap();
+        settled(&home, &first).unwrap();
+        assert_eq!(left(), [second]);
+    }
 }

@@ -32,7 +32,7 @@ use serde_json::Value;
 use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::{Duration, SystemTime},
 };
 use tokio::{io::copy_bidirectional, net::TcpListener, sync::mpsc, task::JoinSet};
@@ -173,8 +173,8 @@ pub enum Revoked {
     },
 }
 
-/// One Space. Requests can be made at the same time. Once it was used it stays with that pairing: if
-/// the name is given to another one later, everything fails with `CONFLICT` and nothing is asked there.
+/// One Space. Requests can be made at the same time. Once it was used it stays with that one: if the
+/// name or the folder is another one's later, everything fails with `CONFLICT` and nothing is asked there.
 #[derive(Clone)]
 pub struct Client {
     to: Arc<To>,
@@ -201,9 +201,26 @@ const MOST_KEPT: usize = 4;
 
 enum To {
     /// The one that the folder itself holds, on this machine.
-    Here(PathBuf),
+    Here(PathBuf, OnceLock<Local>),
     In(PathBuf, String, Pairing),
     Kept(Arc<spaces::Kept>, String, Pairing),
+}
+
+/// Which Space a folder of this machine held.
+struct Local {
+    /// One of an earlier version does not say it.
+    space: Option<String>,
+    /// The folder itself, whatever leads to it.
+    home: Value,
+}
+
+impl Local {
+    fn is_like(&self, other: &Self) -> bool {
+        match (&self.space, &other.space) {
+            (Some(space), Some(other)) => space == other,
+            _ => self.home == other.home,
+        }
+    }
 }
 
 /// The Spaces of an application that keeps them, and the keys for them, itself.
@@ -270,7 +287,7 @@ impl Client {
         let dir = dir.into();
         Self::to(match space {
             Some(name) => To::In(dir, name.to_owned(), Pairing::default()),
-            None => To::Here(dir),
+            None => To::Here(dir, OnceLock::new()),
         })
     }
 
@@ -313,6 +330,7 @@ impl Client {
         params: Value,
         key: Option<String>,
     ) -> Result<Value, LinkError> {
+        self.to.is_still_it()?;
         let idle = self.idle().pop();
         let mut connection = match idle {
             Some(connection) => connection,
@@ -346,13 +364,12 @@ impl Client {
     /// may still get in: see [`revoking`]. It says so of this Space alone, and to be asked for it needs
     /// the right `access.manage` there. To ask again is always safe.
     pub async fn revoke(&self, device_id: &str, label: &str) -> Result<Revoked, Error> {
-        let mut one = Revoking {
-            space: self.to.pairing()?,
-            device_id: device_id.to_owned(),
-            label: label.to_owned(),
-            refused: None,
-        };
-        self.to.place(|place| spaces::remember(place, &one))?;
+        let (space, of) = self.to.pairing()?;
+        let one = Revoking::new(&space, of, device_id, label);
+        if !self.to.place(|place| spaces::remember(place, &one))? {
+            // It was forgotten just now, so this fails.
+            self.to.pairing()?;
+        }
         let params = serde_json::json!({ "device_id": device_id });
         match self.once("device.revoke", params, None).await {
             Ok(_) => {
@@ -360,8 +377,8 @@ impl Client {
                 Ok(Revoked::Yes)
             }
             Err(LinkError::Refused(e)) if !e.retryable => {
-                one.refused = Some(e.message.clone());
-                self.to.place(|place| spaces::remember(place, &one))?;
+                self.to
+                    .place(|place| spaces::refused(place, &one, &e.message))?;
                 Ok(Revoked::Refused { why: e.message })
             }
             Err(e) => Ok(Revoked::Unknown { why: e.to_string() }),
@@ -370,12 +387,8 @@ impl Client {
 
     /// Do not ask for that any more. The device may still get in.
     pub fn give_up(&self, device_id: &str) -> Result<(), Error> {
-        let one = Revoking {
-            space: self.to.pairing()?,
-            device_id: device_id.to_owned(),
-            label: String::new(),
-            refused: None,
-        };
+        let (space, of) = self.to.pairing()?;
+        let one = Revoking::new(&space, of, device_id, "");
         Ok(self.to.place(|place| spaces::settled(place, &one))?)
     }
 
@@ -391,7 +404,7 @@ impl Client {
                 spaces::retry(&**kept, name, pairing, spaces::OFFICIAL).await?;
             }
             // No relay leads to this machine.
-            To::Here(_) => drop(self.to.connect(Class::Control).await?),
+            To::Here(..) => drop(self.to.connect(Class::Control).await?),
         }
         Ok(())
     }
@@ -405,6 +418,7 @@ impl Client {
         request: http::Request<Bytes>,
     ) -> Result<http::Response<Incoming>, Error> {
         use hyper::header::{HOST, HeaderValue};
+        self.to.is_still_it()?;
         let class = class(&request);
         let mut request = request.map(Full::new);
         (request.headers_mut()).insert(HOST, HeaderValue::from_static("sei"));
@@ -434,12 +448,30 @@ impl Client {
 
     /// A new connection for HTTP.
     async fn dial(&self, class: Class) -> Result<SendRequest<Full<Bytes>>, Error> {
-        // This also learns where the Space is from now on, and keeps a way open for what is urgent.
-        if self.idle().is_empty() {
+        let greet = async || {
             let greeted = self.to.connect(Class::Control).await?;
-            self.idle.lock().unwrap().push(greeted);
-        }
-        let stream = TokioIo::new(self.to.open(class).await?);
+            let mut idle = self.idle();
+            if idle.is_empty() {
+                idle.push(greeted);
+            }
+            Ok::<_, Error>(())
+        };
+        let stream = match &*self.to {
+            // Nothing says which Space this leads to but whoever answers there afterwards.
+            To::Here(dir, _) => {
+                let stream = local::open(dir).await?;
+                greet().await?;
+                stream
+            }
+            // This also learns where the Space is from now on, and keeps a way open for what is urgent.
+            _ => {
+                if self.idle().is_empty() {
+                    greet().await?;
+                }
+                self.to.open(class).await?
+            }
+        };
+        let stream = TokioIo::new(stream);
         let made = hyper::client::conn::http1::handshake(stream).await;
         let (to, connection) = made.map_err(|e| Error::Unreachable { why: e.to_string() })?;
         tokio::spawn(connection.with_upgrades());
@@ -571,18 +603,31 @@ fn class(request: &http::Request<Bytes>) -> Class {
 }
 
 impl To {
-    /// The name that the pairing still has here.
-    fn pairing(&self) -> Result<String, LinkError> {
-        Ok(match self {
-            Self::In(dir, name, pairing) => pairing.find(dir.as_path(), name)?.name,
-            Self::Kept(kept, name, pairing) => pairing.find(&**kept, name)?.name,
-            Self::Here(_) => spaces::LOCAL.to_owned(),
-        })
+    /// The name that the pairing still has here, and which one it is. Fails if another one has it.
+    fn pairing(&self) -> Result<(String, Option<String>), LinkError> {
+        let known = match self {
+            Self::In(dir, name, pairing) => pairing.find(dir.as_path(), name)?,
+            Self::Kept(kept, name, pairing) => pairing.find(&**kept, name)?,
+            Self::Here(_, is) => {
+                let space = is.get().and_then(|is| is.space.clone());
+                return Ok((spaces::LOCAL.to_owned(), space));
+            }
+        };
+        Ok((known.name.clone(), known.pairing_id().ok()))
+    }
+
+    /// Fails if another one has the name now. What is open leads to the one before, and nobody means that
+    /// one any more.
+    fn is_still_it(&self) -> Result<(), LinkError> {
+        match self.pairing() {
+            Err(LinkError::Refused(e)) => Err(LinkError::Refused(e)),
+            _ => Ok(()),
+        }
     }
 
     fn place<T>(&self, f: impl FnOnce(&dyn spaces::Place) -> T) -> T {
         match self {
-            Self::In(dir, ..) | Self::Here(dir) => f(dir),
+            Self::In(dir, ..) | Self::Here(dir, _) => f(dir),
             Self::Kept(kept, ..) => f(&**kept),
         }
     }
@@ -595,9 +640,31 @@ impl To {
             Self::Kept(kept, name, pairing) => {
                 spaces::connect_for(&**kept, name, pairing, class).await
             }
-            Self::Here(dir) => (local::connect(dir, false, None).await?).ok_or_else(|| {
-                LinkError::Unreachable("it is not running; start it with `sei daemon start`".into())
-            }),
+            Self::Here(dir, is) => {
+                let there = (local::connect(dir, false, None).await?).ok_or_else(|| {
+                    LinkError::Unreachable(
+                        "it is not running; start it with `sei daemon start`".into(),
+                    )
+                })?;
+                let now = Local {
+                    space: there.ready["space_id"].as_str().map(str::to_owned),
+                    home: there.ready["home"].clone(),
+                };
+                let first = is.get_or_init(|| Local {
+                    space: now.space.clone(),
+                    home: now.home.clone(),
+                });
+                match first.is_like(&now) {
+                    true => Ok(there),
+                    false => Err(LinkError::Refused(sei_types::error::SeiError {
+                        code: ErrorCode::Conflict,
+                        message: "another Space is in that folder now, so nothing was asked there"
+                            .into(),
+                        retryable: false,
+                        details: None,
+                    })),
+                }
+            }
         }
     }
 }
@@ -608,7 +675,7 @@ impl To {
         match self {
             Self::In(dir, name, pairing) => spaces::join(dir.as_path(), name, pairing, class).await,
             Self::Kept(kept, name, pairing) => spaces::join(&**kept, name, pairing, class).await,
-            Self::Here(dir) => local::open(dir).await,
+            Self::Here(dir, _) => local::open(dir).await,
         }
     }
 }

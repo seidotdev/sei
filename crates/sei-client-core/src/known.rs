@@ -174,6 +174,12 @@ impl Known {
         self.device_key == other.device_key
     }
 
+    /// What tells this pairing from any other, and is no secret.
+    pub fn pairing_id(&self) -> io::Result<String> {
+        let ours = Signer::from_private(&key(&self.device_key)?);
+        Ok(BASE64.encode(&ours.public()))
+    }
+
     /// Which of the two to keep: this, learned by a connection that began when `before` was known, or
     /// what is `kept` by now. Something else may have learned more in the meantime, or paired anew.
     pub fn or_newer(self, before: &Self, kept: &Self) -> Self {

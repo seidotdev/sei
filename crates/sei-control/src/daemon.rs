@@ -1375,11 +1375,19 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
         return;
     }
     let _guard = keep_alive.then(|| Departure(shared.clone()));
+    let space = match sei_store::DeviceStore::space_id(&shared.store).await {
+        Ok(space) => space,
+        Err(e) => {
+            let _ = reply(&mut stream, id, Err(e)).await;
+            return;
+        }
+    };
     let mut ready = json!({
         "protocol_version": PROTOCOL_VERSION,
         "daemon_version": env!("CARGO_PKG_VERSION"),
         "launch_generation": shared.generation,
         "home": shared.home,
+        "space_id": space,
         "server_capabilities": [],
     });
     let ready = match caller {
