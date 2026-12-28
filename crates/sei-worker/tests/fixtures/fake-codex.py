@@ -54,7 +54,7 @@ def held(params):
     if params.get("sandbox") == "workspace-write":
         box = {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False}
     said = {"cwd": params.get("cwd"), "runtimeWorkspaceRoots": params.get("runtimeWorkspaceRoots"),
-            "approvalPolicy": params.get("approvalPolicy"),
+            "approvalPolicy": None if policy == "unsaid" else policy,
             "approvalsReviewer": None if reviewer == "unsaid" else reviewer, "sandbox": box}
     if windows_sandbox().startswith("{"):
         said.update(json.loads(windows_sandbox()))
@@ -412,7 +412,8 @@ resumed = False
 def ask():
     if reviewer != "user":
         # On the user's own login the real one approves by itself, unless it is told who does. An
-        # organization can have it do so all the same, which $FAKE_TURNS_LOG.reviewer stands for.
+        # organization can have it do so all the same, which $FAKE_TURNS_LOG.reviewer stands for, and
+        # have it ask when it should not, as in .policy.
         return finish("completed")
     asked.append("s%d" % len(asked))
     send({"id": asked[-1], "method": "item/commandExecution/requestApproval",
@@ -468,6 +469,7 @@ for line in sys.stdin:
         send({"id": ident, "result": {}})
     elif method == "thread/start":
         reviewer = state("reviewer") or message["params"].get("approvalsReviewer")
+        policy = state("policy") or message["params"].get("approvalPolicy")
         given = message["params"]
         its_tools = {"sei_board", "sei_propose_task"} & {t["name"] for t in given.get("dynamicTools", [])}
         others = (given.get("config") or {}).get("web_search") != "disabled" or given.get("environments") != []
@@ -502,6 +504,7 @@ for line in sys.stdin:
         send({"id": ident, "result": dict(about, **held(message["params"]), thread={"id": thread}, model=message["params"].get("model") or "gpt-fake")})
     elif method == "thread/resume":
         reviewer = state("reviewer") or message["params"].get("approvalsReviewer")
+        policy = state("policy") or message["params"].get("approvalPolicy")
         thread = message["params"]["threadId"]
         refuse = os.environ.get("FAKE_TURNS_LOG", "") and os.path.exists(os.environ["FAKE_TURNS_LOG"] + ".refuse")
         if os.environ.get("FAKE_RESUME") == "fail" or refuse or thread not in ["t%d%s" % (n + 1, suffix) for n in range(max(started(), 1))]:
