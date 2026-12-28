@@ -179,8 +179,8 @@ impl Terminals {
                 said = frame::read_body(&mut read) => said.ok().flatten(),
                 () = telling => None,
             };
-            // On disconnect, leave the surface for a retry or adoption by the next daemon.
-            // Dropping the sender without a receipt wakes waiters with an error.
+            // A disconnect closes the sender without a receipt. Keep the surface counted:
+            // otherwise an on-demand daemon would exit and the next call could clean up.
             let how = reply.as_deref().and_then(ending);
             if let Some(code) = how.as_ref().and_then(|v| v.get("exit_code"))
                 && (code.is_null() || code.as_u64().is_some_and(|n| u32::try_from(n).is_ok()))
@@ -189,9 +189,9 @@ impl Terminals {
                     crate::log!("sei: a closed terminal is still listed: {}", e.message);
                 }
                 open.lock().unwrap().remove(&id);
+                count.send_modify(|n| *n -= 1);
                 over.send_replace(true);
             }
-            count.send_modify(|n| *n -= 1);
         });
         let task = task.abort_handle();
         all.insert(
@@ -363,11 +363,13 @@ mod tests {
 
         told(&all, &listener, &at, Some(r#"{"exit_code":null}"#), true).await;
         assert_eq!(all.stop(|_| true).await.unwrap(), ["terminal: build"]);
+        assert_eq!(*all.count.borrow(), 0);
         for last in [None, Some("{}"), Some(r#"{"exit_code":"bad"}"#)] {
             let id = told(&all, &listener, &at, last, true).await;
             let workspace = all.get(id).unwrap().workspace_id;
             assert!(all.stop_in(workspace, true).await.is_err());
             assert!(all.get(id).is_some(), "lost without an end receipt");
+            assert_ne!(*all.count.borrow(), 0, "the daemon must not exit as idle");
             assert!(all.stop_in(workspace, false).await.is_err());
         }
         let silent = told(&all, &listener, &at, None, false).await;
