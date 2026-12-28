@@ -21,10 +21,14 @@ use iroh::{
     },
 };
 use js_sys::{Function, Uint8Array};
-use n0_future::time::{sleep, timeout};
+use n0_future::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout};
 use sei_types::schema::DeviceKind;
 use serde_json::{Value, json};
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 use tokio::sync::{mpsc, oneshot};
 use wasm_bindgen::prelude::*;
 
@@ -93,25 +97,40 @@ pub struct Way {
     known: Known,
     /// The relay that it goes through.
     url: String,
+    /// What a relay said, if this side ended the connection for that.
+    decided: Rc<OnceCell<String>>,
 }
 
 impl Way {
     /// Wait until the Space does not answer here any more, and does at another of its relays. That one
-    /// is tried first from then on. What the relay here decided about this device keeps it here.
+    /// is tried first from then on. Or until a relay decides about this device: whoever uses this way
+    /// hears that, and no other relay gets around it.
     async fn better_elsewhere(&self) {
         let answers = || {
             let heard = self.over.stats().frame_rx;
             heard.acks + heard.path_acks
         };
         let mut relays = self.endpoint.home_relay_status();
-        let mut stays = || {
+        let mut decision = || {
             let relays = relays.get();
-            let said = relays.first().and_then(|relay| relay.auth_denied_reason());
-            said.is_some_and(|why| !may_go_elsewhere(why))
+            let why = relays.first()?.auth_denied_reason()?;
+            (!may_go_elsewhere(why)).then(|| turned_away(why))
         };
+        let mut told = self.endpoint.home_relay_status();
+        let mut listen = interval_at(Instant::now() + LISTEN, LISTEN);
+        listen.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let (mut before, mut silent) = (0, 0);
         loop {
-            sleep(LISTEN).await;
+            let look = tokio::select! {
+                _ = listen.tick() => true,
+                Ok(_) = told.updated() => false,
+            };
+            if let Some(why) = decision() {
+                return self.decide(why);
+            }
+            if !look {
+                continue;
+            }
             let now = answers();
             silent = if now == before { silent + 1 } else { 0 };
             before = now;
@@ -119,24 +138,35 @@ impl Way {
                 continue;
             }
             silent = 0;
-            if stays() {
-                continue;
-            }
             let others = self.known.paths.relays().filter(|url| **url != self.url);
             for url in others {
                 // This protocol does nothing there by itself.
-                let Ok(probe) = by(&self.known, url, PAIR, true).await else {
-                    continue;
+                let there = by(&self.known, url, PAIR, true).await;
+                let there = match there {
+                    Ok(probe) => {
+                        probe.close().await;
+                        Ok(())
+                    }
+                    Err(why) => Err(why),
                 };
-                probe.close().await;
-                if answers() == before && !stays() {
-                    let at = (self.known.endpoint.clone(), url.clone());
-                    LAST.with_borrow_mut(|last| last.insert(at.0, at.1));
-                    return;
+                if answers() != before {
+                    break;
                 }
-                break;
+                match (decision(), there) {
+                    (Some(why), _) | (None, Err((why, false))) => return self.decide(why),
+                    (None, Ok(())) => {
+                        let at = (self.known.endpoint.clone(), url.clone());
+                        LAST.with_borrow_mut(|last| last.insert(at.0, at.1));
+                        return;
+                    }
+                    (None, Err(_)) => {}
+                }
             }
         }
+    }
+
+    fn decide(&self, why: String) {
+        let _ = self.decided.set(why);
     }
 }
 
@@ -154,7 +184,7 @@ impl Way {
     pub fn open(&self, class: u8, say: Function) -> Stream {
         let (send, mut asked) = mpsc::unbounded_channel::<Vec<u8>>();
         let (end, mut ended) = oneshot::channel::<()>();
-        let over = self.over.clone();
+        let (over, decided) = (self.over.clone(), self.decided.clone());
         wasm_bindgen_futures::spawn_local(async move {
             let carried = async {
                 let (mut send, mut recv) = over.open_bi().await.map_err(|e| lost(&e))?;
@@ -186,12 +216,14 @@ impl Way {
                 Err(why) => why,
                 Ok(()) => over.close_reason().map_or_else(gone, |e| lost(&e)),
             };
+            let why = decided.get().cloned().unwrap_or(why);
             let _ = say.call1(&JsValue::NULL, &why.into());
         });
         Stream { send, _end: end }
     }
 
-    /// Wait until it ended. It is ended when another relay leads to the Space and this one does not.
+    /// Wait until it ended. It is ended when another relay leads to the Space and this one does not, and
+    /// when a relay decided that this device does not get through.
     pub async fn closed(&self) {
         tokio::select! {
             _ = self.over.closed() => {}
@@ -342,6 +374,7 @@ async fn by(known: &Known, url: &str, protocol: &[u8], more: bool) -> Result<Way
             over,
             known: known.clone(),
             url: url.to_owned(),
+            decided: Rc::default(),
         }),
         Err(why) => {
             endpoint.close().await;

@@ -50,6 +50,9 @@ const WHY: Duration = Duration::from_millis(500);
 pub enum LinkError {
     /// The daemon could not be reached or did not become ready.
     Unreachable(String),
+    /// A relay decided that this device does not get through, in these words. To ask again or somewhere
+    /// else does not help. What was asked before may have been done or not.
+    TurnedAway(String),
     /// The endpoint answered for a different directory.
     WrongSpace,
     /// The daemon refused the request.
@@ -78,6 +81,13 @@ impl std::fmt::Display for LinkError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unreachable(why) => write!(f, "the Sei daemon is unreachable: {why}"),
+            Self::TurnedAway(why) => {
+                write!(
+                    f,
+                    "the Sei daemon is unreachable: {}: {why}",
+                    peer::TURNED_AWAY
+                )
+            }
             Self::WrongSpace => f.write_str("the endpoint belongs to another Space directory"),
             Self::Refused(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "{e}"),
@@ -89,7 +99,9 @@ impl LinkError {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Refused(e) => e.code.exit_code(),
-            Self::Unreachable(_) | Self::WrongSpace => ErrorCode::HostUnreachable.exit_code(),
+            Self::Unreachable(_) | Self::TurnedAway(_) | Self::WrongSpace => {
+                ErrorCode::HostUnreachable.exit_code()
+            }
             Self::Io(_) => 1,
         }
     }
@@ -161,9 +173,10 @@ impl Connection {
     async fn why(&self, e: LinkError) -> LinkError {
         let said = matches!(&e, LinkError::Refused(e) if e.code != ErrorCode::DaemonShuttingDown);
         if let Some(far) = self.far.as_ref().filter(|_| !said)
-            && let Ok(refused @ LinkError::Refused(_)) = timeout(WHY, far.closed()).await
+            && let Ok(why @ (LinkError::Refused(_) | LinkError::TurnedAway(_))) =
+                timeout(WHY, far.closed()).await
         {
-            return refused;
+            return why;
         }
         e
     }

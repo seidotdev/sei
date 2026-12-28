@@ -311,50 +311,44 @@ async fn reach(
     protocol: Protocol,
 ) -> Result<peer::Connection, LinkError> {
     let (key, host) = known.endpoint_keys()?;
-    let mut relays = relays(known);
-    if known.paths.addresses.is_empty() && relays.is_empty() {
+    let relays = relays(known);
+    let direct = known.paths.addresses.clone();
+    if direct.is_empty() && relays.is_empty() {
         return Err(LinkError::Unreachable(
             "no address of that Space is known here, such as after it moved to another machine. \
              Run `sei space link` where it is now, and `sei space add` with that link here"
                 .into(),
         ));
     }
-    let hint = match relays.is_empty() {
-        true => Some(format!(
-            "It uses no relay, as far as is known here, so it was only looked for on the local \
-             network and Tailscale. Go back there, or run `sei relay login` on its machine and then \
-             `sei space retry {}` here. If it has a relay of your own, `sei space link` there gives \
-             a link that leads this device to it",
-            known.name
-        )),
-        false => None,
-    };
-    if relays.len() > 1 {
-        let route = Route {
-            key,
-            host,
-            direct: known.paths.addresses.clone(),
-            folder: home.folder()?,
-            relays,
-        };
-        return route.take(protocol).await;
+    let folder = home.folder()?;
+    if relays.is_empty() {
+        let peer = Peer::shared(&key, folder.as_deref(), None).await?;
+        let made = peer.connection(&host, &direct, protocol).await;
+        return made.map_err(|e| match e {
+            LinkError::Unreachable(why) => LinkError::Unreachable(format!(
+                "{why}. It uses no relay, as far as is known here, so it was only looked for on the \
+                 local network and Tailscale. Go back there, or run `sei relay login` on its machine \
+                 and then `sei space retry {}` here. If it has a relay of your own, `sei space link` \
+                 there gives a link that leads this device to it",
+                known.name
+            )),
+            e => e,
+        });
     }
-    let peer = Peer::shared(&key, home.folder()?.as_deref(), relays.pop()).await?;
-    let made = (peer.connection(&host, &known.paths.addresses, protocol)).await;
-    made.map_err(|e| match (e, hint) {
-        (LinkError::Unreachable(why), Some(hint)) => {
-            LinkError::Unreachable(format!("{why}. {hint}"))
-        }
+    let route = Route {
+        key,
+        host,
+        direct,
+        folder,
+        relays,
+    };
+    route.take(protocol).await.map_err(|e| match e {
         // What lets a device in there is good for minutes, by the clock of the Space's machine.
-        (LinkError::Unreachable(why), _)
-            if protocol == Protocol::Pair && matches!(peer.relay(), RelayState::Refused(_)) =>
-        {
-            LinkError::Unreachable(format!(
-                "{why}. If the invitation is less than 5 minutes old, the clock of the Space's \
-                 machine may be wrong"
-            ))
-        }
-        (e, _) => e,
+        LinkError::TurnedAway(why) if protocol == Protocol::Pair => LinkError::TurnedAway(format!(
+            "{why}. If the invitation is less than 5 minutes old, the clock of the Space's machine \
+             may be wrong"
+        )),
+        e => e,
     })
 }
 
@@ -417,7 +411,7 @@ async fn enrol(
             Err(LinkError::Refused(e)) => return Err(LinkError::Refused(e)),
             // The connection knows why, and what went through it does not.
             _ => match over.closed().await {
-                LinkError::Refused(e) => return Err(LinkError::Refused(e)),
+                why @ (LinkError::Refused(_) | LinkError::TurnedAway(_)) => return Err(why),
                 _ => return Ok(None),
             },
         };

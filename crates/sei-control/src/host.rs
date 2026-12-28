@@ -195,7 +195,7 @@ pub async fn run(
 /// Stay connected. Returns why it does not make sense any more.
 async fn connect(machine: &Arc<Machine>) -> io::Error {
     let mut wait = Duration::from_millis(250);
-    let mut said = false;
+    let mut said = None;
     loop {
         match spaces::work(&machine.state, SPACE).await {
             Ok((space, known)) => {
@@ -207,7 +207,7 @@ async fn connect(machine: &Arc<Machine>) -> io::Error {
                     // It is let in: whoever is not is asked nothing.
                     if !std::mem::replace(&mut asks, true) {
                         crate::log!("sei: connected");
-                        (wait, said) = (Duration::from_millis(250), false);
+                        (wait, said) = (Duration::from_millis(250), None);
                     }
                     tokio::spawn(serve(machine.clone(), known.clone(), stream));
                 }
@@ -222,7 +222,11 @@ async fn connect(machine: &Arc<Machine>) -> io::Error {
             Err(LinkError::Refused(e)) if !over_some_day(e.code) => {
                 return no(e.to_string());
             }
-            Err(e) if !std::mem::replace(&mut said, true) => {
+            // Once for each kind: that a relay decided against this machine is news. That one is not asked
+            // again, but the Space may be found directly some day.
+            Err(e)
+                if said.replace(std::mem::discriminant(&e)) != Some(std::mem::discriminant(&e)) =>
+            {
                 crate::log!("sei: the Space is out of reach, trying again: {e}");
             }
             Err(_) => {}

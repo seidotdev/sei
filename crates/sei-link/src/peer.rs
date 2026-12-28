@@ -40,7 +40,8 @@ use iroh::{
     tls::CaTlsConfig,
 };
 use sei_client_core::wire::{
-    self, DIAL, PATH_BEAT, PATH_IDLE, REFUSED, STRANGER, STREAM_WINDOW, WINDOW,
+    self, DIAL, HEAD_START, PATH_BEAT, PATH_IDLE, REFUSED, STRANGER, STREAM_WINDOW, WINDOW,
+    may_go_elsewhere,
 };
 use sei_crypto::PublicKey;
 use sei_types::error::{ErrorCode, SeiError};
@@ -50,7 +51,7 @@ use std::{
     fs, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, Weak},
+    sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
     time::{Duration, Instant, SystemTime},
 };
 use tokio::{
@@ -215,7 +216,7 @@ pub struct Peer {
     place: Option<PathBuf>,
     held: Mutex<Option<Arc<fs::File>>>,
     /// Those that [`Peer::connection`] made, for as long as anybody uses them.
-    made: Mutex<Vec<(EndpointId, Protocol, WeakConnectionHandle)>>,
+    made: Mutex<Vec<(EndpointId, Protocol, Afar)>>,
     care: Arc<Care>,
 }
 
@@ -407,7 +408,7 @@ impl Peer {
         })
     }
 
-    fn endpoint(&self) -> Endpoint {
+    pub(crate) fn endpoint(&self) -> Endpoint {
         self.endpoint.lock().unwrap().clone()
     }
 
@@ -647,23 +648,22 @@ impl Peer {
             return Ok(found);
         }
         let mut made = self.made.lock().unwrap();
-        made.push((new.inner.remote_id(), protocol, new.inner.weak_handle()));
+        made.push((new.inner.remote_id(), protocol, new.seen_from_afar()));
         Ok(new)
     }
 
     fn found(self: &Arc<Self>, host: &PublicKey, protocol: Protocol) -> Option<Connection> {
         let mut made = self.made.lock().unwrap();
-        made.retain(|(.., one)| {
-            one.upgrade()
-                .is_some_and(|one| one.close_reason().is_none())
-        });
+        made.retain(|(.., one)| one.answers().is_some());
         let mut fits = made
             .iter()
             .filter(|(to, what, _)| to.as_bytes() == host && *what == protocol);
+        let Afar(inner, decided) = &fits.next()?.2;
         Some(Connection {
-            inner: fits.next()?.2.upgrade()?,
+            inner: inner.upgrade()?,
             protocol,
             peer: Some(self.clone()),
+            decided: decided.clone(),
         })
     }
 
@@ -709,6 +709,7 @@ impl Peer {
             inner,
             protocol,
             peer: Some(self.clone()),
+            decided: Arc::default(),
         })
     }
 
@@ -1178,7 +1179,11 @@ pub struct Connection {
     protocol: Protocol,
     /// Kept as long as what goes through it.
     peer: Option<Arc<Peer>>,
+    decided: Decided,
 }
+
+/// What a relay said, if this side ended the connection for that.
+type Decided = Arc<OnceLock<String>>;
 
 /// Bytes in both directions, one of many on a connection.
 pub type Stream = Join<RecvStream, SendStream>;
@@ -1191,6 +1196,7 @@ impl Connection {
             inner,
             protocol,
             peer: None,
+            decided: Arc::default(),
         })
     }
 
@@ -1214,7 +1220,7 @@ impl Connection {
     /// Open a stream. The other side hears of it with the first bytes, which are sent at once.
     pub async fn open(&self, class: Class) -> Result<Stream, LinkError> {
         let opened = timeout(DIAL, self.inner.open_bi()).await;
-        let (mut send, recv) = opened.map_err(|_| late())?.map_err(|e| lost(&e))?;
+        let (mut send, recv) = opened.map_err(|_| late())?.map_err(|e| self.lost(&e))?;
         let _ = send.set_priority(class.priority());
         (send.write_all(&[class as u8]).await).map_err(|e| self.not_written(e))?;
         Ok(join(recv, send))
@@ -1241,12 +1247,40 @@ impl Connection {
 
     /// Wait until it ended, and say why.
     pub async fn closed(&self) -> LinkError {
-        lost(&self.inner.closed().await)
+        self.lost(&self.inner.closed().await)
+    }
+
+    fn lost(&self, e: &ConnectionError) -> LinkError {
+        match (e, self.decided.get()) {
+            (ConnectionError::LocallyClosed, Some(why)) => turned_away(why),
+            _ => lost(e),
+        }
+    }
+
+    /// Whether the other side was heard through the relay at `url`, now or in a while. An endpoint also
+    /// uses the direct addresses that it learned before.
+    pub(crate) async fn comes_through(&self, url: &str) -> bool {
+        let Ok(url) = url.parse::<RelayUrl>() else {
+            return false;
+        };
+        let heard = async {
+            loop {
+                let paths = self.inner.paths();
+                let mut at_it = (paths.iter()).filter(
+                    |path| matches!(path.remote_addr(), TransportAddr::Relay(at) if *at == url),
+                );
+                if at_it.any(|path| path.stats().udp_rx.datagrams > 0) {
+                    return;
+                }
+                tokio::time::sleep(PAUSE).await;
+            }
+        };
+        timeout(HEAD_START, heard).await.is_ok()
     }
 
     /// To see how it goes without keeping it.
     pub(crate) fn seen_from_afar(&self) -> Afar {
-        Afar(self.inner.weak_handle())
+        Afar(self.inner.weak_handle(), self.decided.clone())
     }
 
     /// End it for good. The other side is told why.
@@ -1282,14 +1316,14 @@ impl Connection {
                 ErrorCode::SlowConsumer,
                 "this side did not read what it asked for",
             ),
-            ReadError::ConnectionLost(e) => lost(&e),
+            ReadError::ConnectionLost(e) => self.lost(&e),
             e => LinkError::Unreachable(e.to_string()),
         }
     }
 
     fn not_written(&self, e: WriteError) -> LinkError {
         match e {
-            WriteError::ConnectionLost(e) => lost(&e),
+            WriteError::ConnectionLost(e) => self.lost(&e),
             e => LinkError::Unreachable(e.to_string()),
         }
     }
@@ -1351,7 +1385,7 @@ impl Connection {
 }
 
 /// A connection that somebody else keeps.
-pub(crate) struct Afar(WeakConnectionHandle);
+pub(crate) struct Afar(WeakConnectionHandle, Decided);
 
 impl Afar {
     /// How many times the other side has answered until now. `None` once it ended.
@@ -1361,10 +1395,22 @@ impl Afar {
         (over.close_reason().is_none()).then_some(heard.acks + heard.path_acks)
     }
 
+    pub(crate) fn is_direct(&self) -> bool {
+        let over = self.0.upgrade();
+        over.and_then(|over| selected(&over))
+            .is_some_and(|at| at.is_ip())
+    }
+
     pub(crate) fn close(&self) {
         if let Some(over) = self.0.upgrade() {
             over.close(VarInt::from_u32(AGAIN), b"");
         }
+    }
+
+    /// End it, and have whoever uses it hear what a relay decided.
+    pub(crate) fn end(&self, why: String) {
+        let _ = self.1.set(why);
+        self.close();
     }
 }
 
@@ -1399,10 +1445,14 @@ fn late() -> LinkError {
 }
 
 pub(crate) fn turned_away(why: &str) -> LinkError {
-    LinkError::Unreachable(format!(
-        "it is not on this network, and the relay does not let this device through to it now: {why}"
-    ))
+    match may_go_elsewhere(why) {
+        true => LinkError::Unreachable(format!("{TURNED_AWAY}: {why}")),
+        false => LinkError::TurnedAway(why.to_owned()),
+    }
 }
+
+pub(crate) const TURNED_AWAY: &str =
+    "it is not on this network, and the relay does not let this device through to it now";
 
 fn timed_out(e: &ConnectError) -> bool {
     matches!(connection(e), Some(ConnectionError::TimedOut))
@@ -1571,6 +1621,39 @@ mod tests {
         assert!(rests(id, &config(&second).unwrap()).is_some());
         assert!(!*peer.care.away.borrow());
         peer.close().await;
+    }
+
+    /// What answers directly proves nothing about the relay that is asked.
+    #[tokio::test]
+    async fn an_answer_counts_for_a_relay_only_if_it_came_through_that() {
+        let (_server, relay) = relay(&Gate::default()).await;
+        let here = ["127.0.0.1:0".parse().unwrap()];
+        for waits_there in [false, true] {
+            let at = waits_there.then_some(&relay);
+            let key = sei_crypto::random().unwrap();
+            let host = Arc::new(Peer::bind(&key, Some(&here), at, true).await.unwrap());
+            let key = sei_crypto::random().unwrap();
+            let device = Peer::bind(&key, Some(&here), Some(&relay), false).await;
+            let device = Arc::new(device.unwrap());
+            for peer in [Some(&device), waits_there.then_some(&host)]
+                .into_iter()
+                .flatten()
+            {
+                assert_eq!(peer.relay_answer().await, RelayState::Connected);
+            }
+            let (known, addresses) = (host.key(), host.addresses().await);
+            let waits = host.clone();
+            let accepts = tokio::spawn(async move { waits.accept().await.unwrap().await.unwrap() });
+            let over = device
+                .dial(&known, &addresses, Protocol::Pair)
+                .await
+                .unwrap();
+            let _held = accepts.await.unwrap();
+            assert_eq!(over.comes_through(&relay.url).await, waits_there);
+            assert_ne!(over.way(), Some(Way::Relay), "it goes directly");
+            device.close().await;
+            host.close().await;
+        }
     }
 
     #[test]

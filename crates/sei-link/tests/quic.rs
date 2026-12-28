@@ -475,7 +475,7 @@ async fn a_relay_that_says_no_is_told_from_a_slow_one_and_leaves_the_other_ways(
     let refused = away.dial(&here.key, &[], Protocol::Deck).await.map(drop);
     // Its words come without the colour they were to have.
     assert!(
-        matches!(refused, Err(LinkError::Unreachable(why)) if why.contains("no[31m such grant"))
+        matches!(refused, Err(LinkError::TurnedAway(why)) if why.contains("no[31m such grant"))
     );
     assert_eq!(
         away.relay(),
@@ -497,7 +497,7 @@ async fn a_relay_that_says_no_is_told_from_a_slow_one_and_leaves_the_other_ways(
         .dial(&here.key, &nowhere, Protocol::Deck)
         .await
         .map(drop);
-    assert!(matches!(refused, Err(LinkError::Unreachable(why)) if why.contains("such grant")));
+    assert!(matches!(refused, Err(LinkError::TurnedAway(why)) if why.contains("such grant")));
     assert!(
         since.elapsed() < Duration::from_secs(6),
         "{:?}",
@@ -913,7 +913,10 @@ async fn a_relay_that_blocks_is_left_alone_and_one_without_the_space_is_not() {
         let peer = Peer::shared(&key, None, Some(relay)).await.unwrap();
         assert_eq!(peer.relay_answer().await, refused);
         let none = peer.dial(&here.key, &[], Protocol::Deck).await.map(drop);
-        assert!(matches!(none, Err(LinkError::Unreachable(e)) if e.contains(why)));
+        let none = none.unwrap_err();
+        assert!(none.to_string().contains(why), "{none}");
+        // Only a decision is final.
+        assert_eq!(matches!(none, LinkError::TurnedAway(_)), rests, "{none}");
         assert_eq!(asked.load(Relaxed) == before, rests, "{why}");
         // The other ways are as they were.
         let over = here.dial(&peer, Protocol::Deck).await.unwrap();
@@ -1227,7 +1230,7 @@ async fn one_process_has_one_peer_for_a_key_and_a_new_grant_replaces_it() {
             .dial(&self::key_of_nobody(), &[], Protocol::Deck)
             .await
             .map(drop),
-        Err(LinkError::Unreachable(_))
+        Err(LinkError::TurnedAway(_))
     ));
     server.shutdown().await.unwrap();
 }
@@ -1616,17 +1619,30 @@ struct Split {
 
 impl Split {
     async fn new(relays: [&str; 2], waits_at: &[&Meets]) -> Self {
+        Self::listening(NONE, relays, waits_at).await
+    }
+
+    async fn listening(
+        listen: Option<&[SocketAddr]>,
+        relays: [&str; 2],
+        waits_at: &[&Meets],
+    ) -> Self {
         let space = key();
         let folder = tempfile::tempdir().unwrap();
         let home = folder.path().join("home");
         let (told, closing) = (watch::Sender::new(()), watch::Sender::new(false));
         let paths = json!({ "relay_url": relays[0], "other_relays": [relays[1]] });
-        let (mut at, mut public) = (Vec::new(), None);
+        let (mut at, mut public, mut addresses) = (Vec::new(), None, Vec::new());
         for relay in waits_at {
             let relay = Relay::new(relay.url.clone(), None);
-            let peer = Peer::bind(&space, NONE, Some(&relay), true).await.unwrap();
+            let peer = Peer::bind(&space, listen, Some(&relay), true)
+                .await
+                .unwrap();
             assert_eq!(peer.relay_answer().await, RelayState::Connected);
             public = Some(peer.key());
+            if listen != NONE {
+                addresses.extend(peer.addresses().await);
+            }
             let ready = json!({ "protocol_version": rpc::PROTOCOL_VERSION, "paths": paths });
             let space = Arc::new(Greeted {
                 ready,
@@ -1642,7 +1658,7 @@ impl Split {
         let endpoint = data_encoding::BASE64.encode(&public.unwrap_or_else(key_of_nobody));
         let known = json!({ "spaces": [{ "name": "work", "key": endpoint, "endpoint": endpoint,
             "device_key": data_encoding::BASE64.encode(&key()),
-            "relay_url": relays[0], "other_relays": [relays[1]] }] });
+            "addresses": addresses, "relay_url": relays[0], "other_relays": [relays[1]] }] });
         local::prepare_home(&home).unwrap();
         identity::write_private(&home.join(spaces::FILE), &known, true).unwrap();
         let _running = (folder, told, closing);
@@ -1660,6 +1676,32 @@ impl Split {
         let seen = self.at[at].seen.lock().unwrap();
         seen.iter().map(Connection::is_closed).collect()
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_relay_decides_takes_no_direct_connection_with_it() {
+    let (first, other) = (Meets::new(None).await, Meets::new(None).await);
+    let split = Split::listening(Some(&here()), [&first.url, &other.url], &[&first]).await;
+    let mut over = split.connect().await.unwrap();
+    timeout(LONG, async {
+        while over.way() == Some(Way::Relay) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("it goes directly");
+    let (before, elsewhere) = (first.asked(), other.asked());
+    *first.door.0.lock().unwrap() = Some("blocked".into());
+    first.cut.send_replace(());
+    // Longer than it takes to look elsewhere.
+    assert!(
+        timeout(Duration::from_secs(12), over.hear("nothing"))
+            .await
+            .is_err(),
+        "it ended"
+    );
+    assert!(first.asked() > before, "the relay said so");
+    assert_eq!((split.ended(0), other.asked()), (vec![false], elsewhere));
 }
 
 fn tomorrow(word: &str) -> String {
@@ -1734,7 +1776,7 @@ async fn what_one_relay_decided_about_a_device_is_not_got_around_at_the_other() 
         let before = other.asked();
         for _ in 0..2 {
             let said = split.connect().await.map(drop);
-            let Err(LinkError::Unreachable(said)) = said else {
+            let Err(LinkError::TurnedAway(said)) = said else {
                 panic!("{why}: {said:?}");
             };
             assert!(said.contains(&why), "{said}");
@@ -1800,11 +1842,19 @@ async fn a_connection_moves_to_the_other_relay_only_when_the_space_answers_there
     // What the relay says to all who come again after it lost them.
     let first_says = async |why: String, moves: bool| {
         let (first, other, split) = both().await;
-        let _over = split.connect().await.unwrap();
+        let mut over = split.connect().await.unwrap();
         let before = other.asked();
         *first.door.0.lock().unwrap() = Some(why.clone());
         first.cut.send_replace(());
         let since = Instant::now();
+        if !moves {
+            let said = timeout(SOON * 4, over.hear("nothing")).await.expect(&why);
+            assert!(
+                matches!(&said, Err(LinkError::TurnedAway(said)) if *said == why),
+                "{:?}",
+                said.map(drop)
+            );
+        }
         let moved = || !split.at[1].seen.lock().unwrap().is_empty();
         // Longer than it takes to move, and shorter than the library waits.
         while !moved() && since.elapsed() < Duration::from_secs(16) {
@@ -1815,8 +1865,20 @@ async fn a_connection_moves_to_the_other_relay_only_when_the_space_answers_there
         assert_eq!(moved(), moves, "{why}");
         assert_eq!(other.asked() > before, moves, "{why}");
     };
+    // The one that it uses says nothing, and the other one says no.
+    let other_says = async {
+        let (first, other, split) = both().await;
+        let mut over = split.connect().await.unwrap();
+        *other.door.0.lock().unwrap() = Some("blocked".into());
+        first.silent.send_replace(true);
+        let said = timeout(Duration::from_secs(16), over.hear("nothing"))
+            .await
+            .unwrap();
+        assert!(matches!(&said, Err(LinkError::TurnedAway(said)) if said == "blocked"));
+    };
     tokio::join!(
         nothing_wrong,
+        other_says,
         first_falls_silent,
         both_fall_silent,
         first_says(tomorrow("share-used-up"), true),

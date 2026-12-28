@@ -699,6 +699,10 @@ async fn follow(to: Arc<To>, mut follow: Follow, tell: mpsc::Sender<Told>) {
     let mut lost = 0;
     loop {
         let ended = attend(&to, &mut follow, &tell, &mut lost).await;
+        if let Err(e @ LinkError::TurnedAway(_)) = ended {
+            let _ = tell.send(Err(e.into())).await;
+            return;
+        }
         let ended = ended.map_err(|e| match e {
             LinkError::Refused(e) => sei_client_core::Error::Refused(e),
             // Nothing in the file will change by itself.

@@ -17,7 +17,7 @@ The library for Swift and Kotlin is not in a public registry yet: [build it](#bu
 
 - **Pair.** It answers an invitation from `sei device pair` with a key of its own. The invitation works once.
 - **Make requests.** `call` sends a method with its parameters and gives the result. The methods and results are those that `sei --json` shows.
-- **Follow a Session.** `follow` shows the history, then live text, until the Session has nothing more to do. It goes on by itself when the connection was lost. Nothing is shown twice and nothing is left out.
+- **Follow a Session.** `follow` shows the history, then live text, until the Session has nothing more to do. It goes on by itself when the connection was lost, and ends with the reason when the Space or its relay does not let this device in. Nothing is shown twice and nothing is left out.
 - **Find the Space again.** The Space tells its clients where it is. They also follow it when it [moves to another machine](../guide/security.md#restoring-or-copying-a-space).
 
 A paired device has the rights that you gave it, whatever application uses it. `sei device revoke` ends them at once.

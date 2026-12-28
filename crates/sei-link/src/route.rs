@@ -3,6 +3,7 @@ use crate::{
     local::LinkError,
     peer::{self, Afar, Connection, Peer, Protocol, Relay, RelayState},
 };
+use iroh::{Watcher, endpoint::RelayStatus};
 use sei_client_core::wire::{HEAD_START, LISTEN, SILENT, may_go_elsewhere};
 use sei_crypto::PublicKey;
 use std::{
@@ -12,7 +13,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex, Weak},
     time::Duration,
 };
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout};
 
 /// How long the way that was just tried stays open for whoever is to use it now.
 const HANDOVER: Duration = Duration::from_secs(30);
@@ -50,8 +51,9 @@ impl Route {
                 Ok(over) => {
                     LAST.lock().unwrap().insert(self.host, relay.url.clone());
                     if protocol != Protocol::Pair {
-                        let (at, over) = (relay.url.clone(), over.seen_from_afar());
-                        tokio::spawn(self.stand_by(at, Arc::downgrade(&peer), over));
+                        let (at, told) = (relay.url.clone(), peer.endpoint().home_relay_status());
+                        let (peer, over) = (Arc::downgrade(&peer), over.seen_from_afar());
+                        tokio::spawn(self.stand_by(at, peer, told, over));
                     }
                     return Ok(over);
                 }
@@ -109,58 +111,86 @@ impl Route {
 
     /// The library takes half a minute to give a connection up, and nothing is lost if it recovers.
     /// So this one ends only after the Space has answered at another relay. Whoever used it then comes
-    /// again, and finds that one first. What the relay of `peer` decided about this device keeps it
-    /// where it is.
-    async fn stand_by(self, at: String, peer: Weak<Peer>, over: Afar) {
-        let stays = || peer.upgrade().is_none_or(|peer| !passes(&peer));
+    /// again, and finds that one first.
+    ///
+    /// What a relay decides about this device ends it at once, unless it goes on directly. Whoever used
+    /// it hears that.
+    async fn stand_by(
+        self,
+        at: String,
+        peer: Weak<Peer>,
+        mut told: impl Watcher<Value = Vec<RelayStatus>>,
+        over: Afar,
+    ) {
+        let decided = || peer.upgrade().and_then(|peer| decision(&peer));
+        let mut listen = interval_at(Instant::now() + LISTEN, LISTEN);
+        listen.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let (mut before, mut silent) = (0, 0);
         loop {
-            sleep(LISTEN).await;
+            let look = tokio::select! {
+                _ = listen.tick() => true,
+                Ok(_) = told.updated() => false,
+            };
             // It is asked for a sign of life all the time, also while nobody says anything.
             let Some(answers) = over.answers() else {
                 return;
             };
-            silent = if answers == before { silent + 1 } else { 0 };
-            before = answers;
+            if look {
+                silent = if answers == before { silent + 1 } else { 0 };
+                before = answers;
+            }
+            if let Some(why) = decided()
+                && (silent >= SILENT || !over.is_direct())
+            {
+                return over.end(why);
+            }
             if silent < SILENT {
                 continue;
             }
             silent = 0;
-            if stays() {
-                continue;
-            }
             for relay in self.relays.iter().filter(|relay| relay.url != at) {
-                let Ok(peer) = self.peer(relay).await else {
+                let Ok(other) = self.peer(relay).await else {
                     continue;
                 };
-                // This protocol does nothing there by itself. A machine that runs Sessions would take
-                // the place of the one that is there. An answer that came directly would say nothing of
-                // the relay.
-                let Ok(probe) = self.dial(&peer, &[], Protocol::Pair, true).await else {
-                    continue;
-                };
-                probe.close();
-                if over.answers() == Some(before) && !stays() {
-                    LAST.lock().unwrap().insert(self.host, relay.url.clone());
-                    over.close();
-                    sleep(HANDOVER).await;
-                    return;
+                let leads = self.leads(&other, &relay.url).await;
+                if over.answers() != Some(before) {
+                    break;
                 }
-                break;
+                match leads {
+                    Ok(true) if decided().is_none() => {
+                        LAST.lock().unwrap().insert(self.host, relay.url.clone());
+                        over.close();
+                        sleep(HANDOVER).await;
+                        return;
+                    }
+                    Ok(true) => break,
+                    Err(LinkError::TurnedAway(why)) => return over.end(why),
+                    _ => {}
+                }
             }
         }
+    }
+
+    /// Whether the Space answers through the relay of `peer`, which is at `url`.
+    async fn leads(&self, peer: &Arc<Peer>, url: &str) -> Result<bool, LinkError> {
+        // This protocol does nothing there by itself. A machine that runs Sessions would take the
+        // place of the one that is there.
+        let probe = self.dial(peer, &[], Protocol::Pair, true).await?;
+        let leads = probe.comes_through(url).await;
+        probe.close();
+        Ok(leads)
     }
 }
 
 /// Whether another relay may be tried after the one of `peer` did not lead to the Space.
 fn may_leave(peer: &Peer) -> bool {
-    passes(peer) && !peer.relay_taken()
+    decision(peer).is_none() && !peer.relay_taken()
 }
 
-/// Whether the relay of `peer` did not say no to this device in particular.
-fn passes(peer: &Peer) -> bool {
+/// What the relay of `peer` decided about this device, if it did.
+fn decision(peer: &Peer) -> Option<String> {
     match peer.relay() {
-        RelayState::Refused(why) => may_go_elsewhere(&why),
-        _ => true,
+        RelayState::Refused(why) if !may_go_elsewhere(&why) => Some(why),
+        _ => None,
     }
 }

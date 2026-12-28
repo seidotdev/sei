@@ -34,7 +34,16 @@ assert(!opened.includes("other"), "it left a relay that works");
 const had = opened.length;
 await writeFile(silence, "");
 if (blocks) {
-  await sleep(14000);
+  const start = performance.now();
+  const heard = [await followed.catch((why) => why)];
+  const took = performance.now() - start;
+  heard.push(await client.call("agent.queue_list", { target: session }).catch((why) => why));
+  for (const why of heard) {
+    assert.equal(why?.details?.reason, "relay_refused", String(why));
+    assert(!why.passes && why.message.includes("blocked"), why.message);
+  }
+  assert(took < 5000, `${took} ms`);
+  await sleep(9000);
   assert(opened.length > had && !opened.includes("other"), `it got around that: ${opened}`);
   console.log("{}");
   process.exit();
