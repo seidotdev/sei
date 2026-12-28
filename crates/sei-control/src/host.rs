@@ -143,7 +143,12 @@ pub async fn run(
     share: Share,
     stop: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    sei_worker::process::runs_here()?;
+    if cfg!(windows) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows itself cannot work for a Space on another machine yet; pair WSL instead",
+        ));
+    }
     private(state)?;
     let state = state.canonicalize()?;
     let lock = File::create(state.join("lock"))?;
@@ -449,7 +454,7 @@ impl Machine {
             }
             Ask::Kill { id } => {
                 if let Some(worker) = self.at_work(&id) {
-                    crate::worker::kill(worker.pid);
+                    crate::worker::kill(worker.pid)?;
                 }
                 done
             }
@@ -792,7 +797,7 @@ impl Machine {
         let mut how = end(STOP_GRACE).await;
         if how.is_none() {
             // It has not ended, so the PID is still its own.
-            crate::worker::kill(worker.pid);
+            let _ = crate::worker::kill(worker.pid);
             how = end(STOP_GRACE).await;
         }
         let mut gone = how.is_some();

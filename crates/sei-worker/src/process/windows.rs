@@ -54,13 +54,26 @@ impl Guard {
     }
 
     /// Wait up to `leave` for the members to go by themselves, and end those left. Windows has no
-    /// way to ask a program without a window to stop, so there is no time for that.
+    /// way to ask a program without a window to stop, so there is no time for that. It returns once
+    /// all are gone, however long that takes: others then get the files that they worked on.
     pub async fn stop(self, leave: Duration, _: Duration) {
         if !self.empty_within(leave).await {
-            let _ = self.job.lock().expect("never poisoned").start_kill();
-            // They hold their files until they are gone.
-            self.empty_within(Duration::from_secs(5)).await;
+            self.end().await;
         }
+    }
+
+    /// End all members and wait until they are gone.
+    pub async fn end(&self) {
+        self.kill();
+        while !self.empty_within(Duration::from_secs(5)).await {
+            self.kill();
+        }
+    }
+
+    /// End all members. They may be there for a moment longer.
+    pub fn kill(&self) {
+        // If it fails, somebody still waits for them to be gone, and tries again.
+        let _ = self.job.lock().expect("never poisoned").start_kill();
     }
 
     fn is_empty(&self) -> bool {
@@ -214,6 +227,40 @@ mod tests {
         let (guard, left) = parentless(dir.path()).await;
         assert!(!gone_within(left, Duration::from_millis(100)).await);
         drop(guard);
+        assert!(gone_within(left, Duration::from_secs(5)).await);
+    }
+
+    /// Stands for a daemon that dies: the test below starts it, and it starts the rest.
+    #[tokio::test]
+    #[ignore = "started by another test"]
+    async fn dies_with_a_job() {
+        let dir = std::env::var_os("SEI_TEST_JOB").unwrap();
+        let (guard, _) = parentless(Path::new(&dir)).await;
+        std::fs::write(Path::new(&dir).join("ready"), "").unwrap();
+        std::future::pending::<()>().await;
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn nothing_goes_on_without_the_one_that_owns_the_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut owner = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["dies_with_a_job", "--ignored"])
+            .env("SEI_TEST_JOB", dir.path())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..200 {
+            if dir.path().join("ready").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let left = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+        let left = left.trim().parse().unwrap();
+        assert!(is_there(left));
+        owner.kill().unwrap();
+        owner.wait().unwrap();
         assert!(gone_within(left, Duration::from_secs(5)).await);
     }
 

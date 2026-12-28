@@ -1657,9 +1657,12 @@ async fn drain(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, params
                 ErrorCode::Conflict,
                 &format!(
                     "{pinned} of the turns or background jobs that run cannot go on under another \
-                     version, because this Space's path is too long or cannot be written. Nothing \
-                     was stopped, and this version goes on. `sei agents` lists what runs; wait \
-                     longer with `--wait`, or end it with `sei stop`"
+                     version, because {}. Nothing was stopped, and this version goes on. `sei \
+                     agents` lists what runs; wait longer with `--wait`, or end it with `sei stop`",
+                    match cfg!(windows) {
+                        true => "on Windows itself they end with the version that started them",
+                        false => "this Space's path is too long or cannot be written",
+                    }
                 ),
             )));
         }

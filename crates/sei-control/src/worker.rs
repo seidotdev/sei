@@ -78,7 +78,8 @@ pub(crate) fn command(
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     command.arg("work");
     let socket = post.socket();
-    if !window.is_zero() && socket.as_os_str().len() <= MAX_SOCKET_PATH {
+    // On Windows it ends with this daemon.
+    if cfg!(unix) && !window.is_zero() && socket.as_os_str().len() <= MAX_SOCKET_PATH {
         command.arg("--rejoin").arg(socket);
         command.args(["--window-secs", &window.as_secs().to_string()]);
     }
@@ -462,6 +463,10 @@ enum Process {
         pid: u32,
         /// `None` when an earlier daemon started it.
         child: Option<tokio::process::Child>,
+        /// It and all that it started, which Windows ends when this daemon is gone, however that
+        /// came. No other daemon joins it: nothing there proves which Worker a process is.
+        #[cfg(windows)]
+        tree: Option<sei_worker::process::Guard>,
     },
     There {
         remote: Remote,
@@ -484,10 +489,19 @@ impl Process {
         }
     }
 
+    /// Whether something can make it stand still. Windows has no documented way to do that.
+    fn can_be_held(&self) -> bool {
+        cfg!(unix) || matches!(self, Self::There { .. })
+    }
+
     /// Only while the link is open.
     async fn kill(&self) {
         match self {
-            Self::Here { pid, .. } => kill(*pid),
+            #[cfg(windows)]
+            Self::Here {
+                tree: Some(tree), ..
+            } => tree.kill(),
+            Self::Here { pid, .. } => drop(kill(*pid)),
             Self::There { remote, id, .. } => {
                 drop(remote.ask(&Ask::Kill { id: id.clone() }).await);
             }
@@ -534,8 +548,16 @@ impl Running {
             mut late,
             ..
         } = link;
+        #[cfg(windows)]
+        let own;
         let (pid, mut child) = match process {
+            #[cfg(unix)]
             Process::Here { pid, child } => (pid, child),
+            #[cfg(windows)]
+            Process::Here { pid, child, tree } => {
+                own = tree;
+                (pid, child)
+            }
             Process::There { remote, id, .. } => {
                 let _ = tell(&mut writer, LEAVE).await;
                 let groups = [groups.harness, groups.check];
@@ -577,11 +599,20 @@ impl Running {
         match &mut child {
             // Not waited on yet, so this is still our child.
             Some(child) if left.is_err() => drop(child.kill().await),
-            None if left.is_err() => kill(pid),
+            None if left.is_err() => drop(kill(pid)),
             _ => {}
         }
         drop(writer);
         post.remove();
+        // Nobody gets the files that it worked on before all of it is gone.
+        #[cfg(windows)]
+        let left = match own {
+            Some(tree) => {
+                tree.end().await;
+                Ok(true)
+            }
+            None => left,
+        };
         let mut clean = true;
         if !matches!(left, Ok(true)) {
             for group in [groups.harness, groups.check].into_iter().flatten() {
@@ -602,16 +633,19 @@ impl Running {
 }
 
 /// Only for a Worker whose link is still open, which proves that the PID is its own.
-#[cfg_attr(
-    windows,
-    expect(unused_variables, reason = "there is no such Worker yet")
-)]
-pub(crate) fn kill(pid: u32) {
-    #[cfg(unix)]
-    let _ = nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(pid as i32),
-        nix::sys::signal::Signal::SIGKILL,
-    );
+#[cfg(unix)]
+pub(crate) fn kill(pid: u32) -> io::Result<()> {
+    use nix::{sys::signal, unistd::Pid};
+    Ok(signal::kill(
+        Pid::from_raw(pid as i32),
+        signal::Signal::SIGKILL,
+    )?)
+}
+
+/// Nothing is ended by its PID on Windows, where that may be another process's by now.
+#[cfg(windows)]
+pub(crate) fn kill(_: u32) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// What names a Worker of this Session in paths. Short, because some tools put sockets there and
@@ -732,7 +766,11 @@ impl Runtime {
         let tmp = sei_os::fs::below(home, crate::daemon::TMP)?.join(&id);
         sei_os::fs::below(home, Post::DIR)?;
         let post = Post::at(home, &id);
-        let mut child = command(&post, &tmp, values, window)?.spawn()?;
+        let command = command(&post, &tmp, values, window)?;
+        #[cfg(unix)]
+        let mut child = { command }.spawn()?;
+        #[cfg(windows)]
+        let (mut child, tree) = sei_worker::process::start(command)?;
         let pid = child
             .id()
             .ok_or_else(|| io::Error::other("the Worker exited at start"))?;
@@ -747,6 +785,8 @@ impl Runtime {
         let process = Process::Here {
             pid,
             child: Some(child),
+            #[cfg(windows)]
+            tree: Some(tree),
         };
         Ok(Self::fresh(
             session, project, harness, env, process, link, hold, tmp, post,
@@ -845,6 +885,10 @@ impl Runtime {
     ) -> io::Result<Joined> {
         let record = tokio::fs::read(post.0.with_extension("json")).await?;
         let record: Record = serde_json::from_slice(&record)?;
+        if cfg!(windows) && record.host.is_none() {
+            let why = "on Windows itself a Worker ends with the daemon that started it";
+            return Err(io::Error::other(why));
+        }
         let hold = Arc::<Hold>::default();
         let (process, greeted) = match record.host {
             Some(host) => {
@@ -872,6 +916,8 @@ impl Runtime {
                 let process = Process::Here {
                     pid: record.pid,
                     child: None,
+                    #[cfg(windows)]
+                    tree: None,
                 };
                 (process, greeted)
             }
@@ -909,6 +955,10 @@ impl Runtime {
             Process::Here { pid, .. } => (*pid, None),
             Process::There { remote, .. } => (0, Some(remote.host)),
         };
+        if cfg!(windows) && host.is_none() {
+            self.pinned = true;
+            return;
+        }
         let record = Record {
             pid,
             host,
@@ -987,7 +1037,8 @@ impl Runtime {
             let stuck = async {
                 let _ = cancel.wait_for(|c| *c).await;
                 tokio::time::sleep(STOP_GRACE).await;
-                if *hold.borrow() {
+                // What cannot be made to stand still is ended: a stop leaves nothing that works on.
+                if *hold.borrow() && process.can_be_held() {
                     let still = process.suspend(true).await;
                     (turn.frozen).store(still, std::sync::atomic::Ordering::Relaxed);
                     let _ = hold.wait_for(|held| !*held).await;
@@ -1019,6 +1070,15 @@ impl Runtime {
                 () = braked => unreachable!(),
             };
             (turn.frozen).store(false, std::sync::atomic::Ordering::Relaxed);
+            // Before anybody hears that the turn is over.
+            #[cfg(windows)]
+            if let Process::Here {
+                tree: Some(tree), ..
+            } = &running.process
+                && matches!(ended, Ok(Ended::Gone) | Err(_))
+            {
+                tree.end().await;
+            }
             let Process::There { remote, id, window } = &running.process else {
                 break ended;
             };
