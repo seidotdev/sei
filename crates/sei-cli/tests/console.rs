@@ -217,3 +217,30 @@ fn a_shell_that_ends_leaves_what_has_a_window_of_its_own() {
         "an editor would have lost what was not saved"
     );
 }
+
+/// The first process in a terminal is between the host and the shell.
+#[test]
+fn closing_ends_all_even_if_the_first_process_hangs() {
+    let space = Space::new();
+    let id = space.open();
+    let mut used = Used::at(&space, &id);
+    used.types(
+        "$own = Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\"; \
+         '<{0}={1}>' -f 'first', $own.ParentProcessId",
+    );
+    let first: u32 = used.says("first").parse().unwrap();
+    let child = Started(used.starts());
+    let hang = format!(
+        "$t = Add-Type -PassThru -Name N -Namespace W -MemberDefinition \
+         '[DllImport(\"ntdll.dll\")] public static extern int NtSuspendProcess(IntPtr p);'; \
+         exit $t::NtSuspendProcess((Get-Process -Id {first}).Handle)"
+    );
+    // A script in a file, since the quotes in a command would not arrive.
+    let script = space.dir.path().join("hang.ps1");
+    fs::write(&script, hang).unwrap();
+    let mut shell = Command::new("powershell");
+    shell.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
+    assert!(shell.arg(&script).status().unwrap().success());
+    space.done(&["terminal", "close", &id]);
+    assert!(!is_there(child.0) && !is_there(first));
+}

@@ -99,8 +99,6 @@ struct Waiting {
 
 struct Host {
     surface: WorkspaceSurfaceId,
-    #[cfg(windows)]
-    socket: PathBuf,
     /// Locked before any viewer's `waiting`.
     shown: Mutex<(Screen, Vec<Arc<Viewer>>)>,
     /// There until the terminal is closed.
@@ -229,8 +227,6 @@ pub async fn host(spec: Spec) -> io::Result<()> {
     };
     let host = Arc::new(Host {
         surface: spec.surface,
-        #[cfg(windows)]
-        socket: spec.socket.clone(),
         shown: Mutex::new((screen, Vec::new())),
         pty: Mutex::new(Some(pair.master)),
         keys,
@@ -323,6 +319,10 @@ async fn serve(host: Arc<Host>, mut stream: UnixStream) -> io::Result<()> {
         return Ok(());
     };
     let role: Value = serde_json::from_slice(&role)?;
+    if role["keep"] == true {
+        // Only Windows asks. Nobody is served before the first process is where it can be ended.
+        return say(&mut stream, json!({})).await;
+    }
     if role["owner"] == true {
         return own(&host, stream).await;
     }

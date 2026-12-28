@@ -1,13 +1,28 @@
 //! Processes that belong together, as Windows has them: job objects.
 use process_wrap::tokio::{ChildWrapper, CommandWrap, CreationFlags, JobObject, KillOnDrop};
 use std::{
-    any::Any, io, os::windows::io::BorrowedHandle, path::Path, pin::Pin, process::ExitStatus,
-    process::Stdio, sync::Mutex, time::Duration,
+    any::Any,
+    fs::File,
+    io,
+    os::windows::io::{AsHandle, BorrowedHandle},
+    path::{Path, PathBuf},
+    pin::Pin,
+    process::ExitStatus,
+    process::Stdio,
+    sync::Mutex,
+    time::Duration,
 };
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 /// A console program gets no window of its own.
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// The PowerShell that is part of Windows.
+pub fn powershell() -> io::Result<PathBuf> {
+    let windows = std::env::var_os("SYSTEMROOT")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "SYSTEMROOT is not set"))?;
+    Ok(Path::new(&windows).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+}
 
 /// A job that this process owns. What a member starts is a member too and cannot leave. Windows ends
 /// all of them when this is dropped, and also when this process dies.
@@ -22,20 +37,10 @@ pub fn start(command: Command) -> io::Result<(Child, Guard)> {
     let mut command = CommandWrap::from(command);
     command
         .wrap(CreationFlags(CREATE_NO_WINDOW))
+        .wrap(JobObject)
         .wrap(KillOnDrop);
-    begin(command)
-}
-
-/// The same in the console of this process. Only [`Guard::stop`], [`Guard::end`] and [`Guard::kill`]
-/// end the members then: they go on when the guard is dropped.
-pub fn start_here(command: Command) -> io::Result<(Child, Guard)> {
-    begin(CommandWrap::from(command))
-}
-
-fn begin(mut command: CommandWrap) -> io::Result<(Child, Guard)> {
-    command.wrap(JobObject);
     let mut job =
-        command.spawn_with_child(|command| Ok(Box::new(First(Some(command.spawn()?)))))?;
+        command.spawn_with_child(|command| Ok(Box::new(First(Some(command.spawn()?), None))))?;
     let first: &mut dyn Any = job.inner_mut();
     let first = first
         .downcast_mut::<First>()
@@ -50,6 +55,19 @@ fn begin(mut command: CommandWrap) -> io::Result<(Child, Guard)> {
             job: Mutex::new(job),
         },
     ))
+}
+
+/// Make `process`, which is there already, the first member of a job. What it starts from now on is a
+/// member too. Only [`Guard::stop`], [`Guard::end`] and [`Guard::kill`] end them: they go on when the
+/// guard is dropped.
+pub fn hold(id: u32, process: File) -> io::Result<Guard> {
+    let mut command = CommandWrap::from(Command::new(""));
+    command.wrap(JobObject);
+    let job = command.spawn_with_child(|_| Ok(Box::new(First(None, Some(process)))))?;
+    Ok(Guard {
+        id,
+        job: Mutex::new(job),
+    })
 }
 
 impl Guard {
@@ -103,9 +121,10 @@ impl Guard {
     }
 }
 
-/// The first member, until whoever started it takes it out. Then only the job is asked about.
+/// The first member, until whoever started it takes it out, or a handle of it. Only the job is asked
+/// about then.
 #[derive(Debug)]
-struct First(Option<Child>);
+struct First(Option<Child>, Option<File>);
 
 impl ChildWrapper for First {
     fn inner(&self) -> &dyn ChildWrapper {
@@ -118,7 +137,10 @@ impl ChildWrapper for First {
         self
     }
     fn process_handle(&self) -> Option<BorrowedHandle<'_>> {
-        self.0.as_ref()?.process_handle()
+        match &self.0 {
+            Some(child) => child.process_handle(),
+            None => self.1.as_ref().map(AsHandle::as_handle),
+        }
     }
     fn stdin(&mut self) -> &mut Option<ChildStdin> {
         unreachable!("whoever started it has it")

@@ -107,10 +107,13 @@ impl Out {
         self.part.extend(bytes);
         let mut text = String::new();
         let mut part = Vec::new();
-        for chunk in self.part.utf8_chunks() {
+        let mut chunks = self.part.utf8_chunks().peekable();
+        while let Some(chunk) = chunks.next() {
             text.push_str(chunk.valid());
             match std::str::from_utf8(chunk.invalid()) {
-                Err(e) if e.error_len().is_none() => part = chunk.invalid().to_vec(),
+                Err(e) if e.error_len().is_none() && chunks.peek().is_none() => {
+                    part = chunk.invalid().to_vec();
+                }
                 Err(_) => text.push(char::REPLACEMENT_CHARACTER),
                 Ok(_) => {}
             }

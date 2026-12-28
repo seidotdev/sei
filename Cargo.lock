@@ -5379,6 +5379,7 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "data-encoding",
+ "filedescriptor",
  "futures-util",
  "git-cow",
  "http-body-util",
