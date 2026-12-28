@@ -47,6 +47,8 @@ pub const BASE_ENV: &[&str] = &[
     #[cfg(windows)]
     "PROGRAMFILES",
     #[cfg(windows)]
+    "PROCESSOR_ARCHITECTURE",
+    #[cfg(windows)]
     "USERPROFILE",
     #[cfg(windows)]
     "USERNAME",
@@ -89,6 +91,22 @@ pub fn clean_env(
     env
 }
 
+#[cfg(unix)]
+fn more_usual() -> impl Iterator<Item = PathBuf> {
+    ["/opt/homebrew/bin", "/usr/local/bin"]
+        .map(Into::into)
+        .into_iter()
+}
+
+/// Where Codex goes.
+#[cfg(windows)]
+fn more_usual() -> impl Iterator<Item = PathBuf> {
+    let own = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .into_iter();
+    own.map(|own| own.join(r"Programs\OpenAI\Codex\bin"))
+}
+
 /// The base variables of this process's environment, for a child that needs no credentials.
 /// `PATH` also gets the directories vendors install into, last, because a daemon started from
 /// the desktop or a service manager has none of the user's shell setup.
@@ -101,13 +119,7 @@ pub fn base_env() -> Vec<(OsString, OsString)> {
     let usual = std::env::home_dir()
         .map(|home| home.join(".local/bin"))
         .into_iter()
-        .chain(
-            // On Windows these would be on whatever disk is current, where others may make them.
-            (["/opt/homebrew/bin", "/usr/local/bin"]
-                .map(Into::into)
-                .into_iter())
-            .filter(|_| cfg!(unix)),
-        );
+        .chain(more_usual());
     for dir in usual {
         if !dirs.contains(&dir) {
             dirs.push(dir);

@@ -35,7 +35,10 @@ pub const NATIVE: [Harness; 3] = [
     Harness {
         name: "claude",
         program: "claude",
-        installer: "https://claude.ai/install.sh",
+        installer: match cfg!(windows) {
+            true => "https://claude.ai/install.ps1",
+            false => "https://claude.ai/install.sh",
+        },
         package: "@anthropic-ai/claude-code",
         account: Some(&["auth", "status"]),
         // The version whose frames the driver was checked against.
@@ -44,7 +47,10 @@ pub const NATIVE: [Harness; 3] = [
     Harness {
         name: "codex",
         program: "codex",
-        installer: "https://chatgpt.com/codex/install.sh",
+        installer: match cfg!(windows) {
+            true => "https://chatgpt.com/codex/install.ps1",
+            false => "https://chatgpt.com/codex/install.sh",
+        },
         package: "@openai/codex",
         account: Some(&["login", "status"]),
         // What the client library was tested against; older servers may lack methods it calls.
@@ -53,7 +59,10 @@ pub const NATIVE: [Harness; 3] = [
     Harness {
         name: "pi",
         program: "pi",
-        installer: "https://pi.dev/install.sh",
+        installer: match cfg!(windows) {
+            true => "https://pi.dev/install.ps1",
+            false => "https://pi.dev/install.sh",
+        },
         package: "@earendil-works/pi-coding-agent",
         account: None,
         // The version whose frames, and whose handling of the file gate, the driver was checked
@@ -110,21 +119,33 @@ fn internal(e: io::Error) -> SeiError {
 }
 
 /// Everything called `program` on the controlled `PATH`, the runnable first. A broken link or a
-/// file without the execute bit counts: an installer must not write over that either.
+/// file without the execute bit counts: an installer must not write over that either. On Windows a
+/// script that starts it counts like that.
+// shortcut: what npm puts on Windows is such a script, so Pi and other CLIs from there do not run.
+// Read the program that it starts out of it, once a driver can start Node itself.
 fn locate(program: &str) -> Option<(PathBuf, bool)> {
     let env = base_env();
     let path = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v)?;
     let there: Vec<PathBuf> = std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(program))
+        .flat_map(|dir| {
+            let endings: &[&str] = if cfg!(windows) {
+                &[".exe", ".cmd"]
+            } else {
+                &[""]
+            };
+            endings
+                .iter()
+                .map(move |end| dir.join(format!("{program}{end}")))
+        })
         .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir()))
         .collect();
     #[cfg(unix)]
     let can = |m: &fs::Metadata| m.permissions().mode() & 0o111 != 0;
-    // Windows goes by the name, which was given.
     #[cfg(windows)]
     let can = |_: &fs::Metadata| true;
-    let runs = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.is_file() && can(&m));
+    let is_script = |p: &PathBuf| p.extension().is_some_and(|end| end == "cmd");
+    let runs = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.is_file() && can(&m)) && !is_script(p);
     match there.iter().find(|p| runs(p)) {
         Some(p) => Some((p.clone(), true)),
         None => there.into_iter().next().map(|p| (p, false)),
@@ -200,7 +221,12 @@ impl Harness {
                 path,
                 installed_version: None,
                 signed_in: None,
-                unusable: Some("the file there cannot be run".into()),
+                unusable: Some(match cfg!(windows) {
+                    true => "only a program (.exe) can be run here, not a script such as npm \
+                             makes; the vendor's own installer brings one"
+                        .into(),
+                    false => "the file there cannot be run".into(),
+                }),
             });
         }
         let (version, signed_in) = tokio::join!(version(&path), async {
@@ -246,29 +272,58 @@ impl Harness {
                 format!("{} is already at {}", self.name, path.display()),
             ));
         }
+        if cfg!(windows) && self.name == "pi" {
+            return Err(error(
+                ErrorCode::ProviderPreflightFailed,
+                "Pi comes only as a script on Windows, which Sei cannot run yet",
+            ));
+        }
         let script = download(self.installer).await?;
-        if !script.starts_with(b"#!") {
+        // The vendors' scripts for PowerShell end at their first error.
+        let is_script = match cfg!(windows) {
+            true => String::from_utf8_lossy(&script).contains("$ErrorActionPreference = "),
+            false => script.starts_with(b"#!"),
+        };
+        if !is_script {
             return Err(error(
                 ErrorCode::HostUnreachable,
                 format!("{} did not return an installer", self.installer),
             ));
         }
-        let file = scratch.join(format!("install-{}.sh", self.name));
+        let end = if cfg!(windows) { "ps1" } else { "sh" };
+        let file = scratch.join(format!("install-{}.{end}", self.name));
         fs::write(&file, &script).map_err(internal)?;
-        // The vendors' scripts name `sh` or `bash` themselves; both take the file as is.
-        let shell = match script.split(|b| *b == b'\n').next() {
-            Some(first) if first.ends_with(b"bash") => "bash",
-            _ => "sh",
+        #[cfg(unix)]
+        let ran = {
+            // The vendors' scripts name `sh` or `bash` themselves; both take the file as is.
+            let shell = match script.split(|b| *b == b'\n').next() {
+                Some(first) if first.ends_with(b"bash") => "bash",
+                _ => "sh",
+            };
+            run(Path::new("/usr/bin/env"), &[shell.as_ref(), file.as_ref()]).await
         };
-        let ran = run(Path::new("/usr/bin/env"), &[shell.as_ref(), file.as_ref()]).await;
+        #[cfg(windows)]
+        let ran = {
+            // The policy is for this one process: it would else refuse any script.
+            let how = [
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ];
+            let mut args: Vec<&OsStr> = how.iter().map(OsStr::new).collect();
+            args.push(file.as_ref());
+            run(&crate::process::powershell().map_err(internal)?, &args).await
+        };
         let _ = fs::remove_file(&file);
         ran?;
         self.find().await.ok_or_else(|| {
             error(
                 ErrorCode::ProviderPreflightFailed,
                 format!(
-                    "the installer finished, but {} is not on PATH, in ~/.local/bin or in a \
-                     Homebrew directory",
+                    "the installer finished, but {} is not on PATH or where installers usually \
+                     put it",
                     self.program
                 ),
             )
