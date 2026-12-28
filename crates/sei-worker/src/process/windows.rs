@@ -7,7 +7,7 @@ use std::{
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 /// A console program gets no window of its own.
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A job that this process owns. What a member starts is a member too and cannot leave. Windows ends
 /// all of them when this is dropped, and also when this process dies.
@@ -22,8 +22,18 @@ pub fn start(command: Command) -> io::Result<(Child, Guard)> {
     let mut command = CommandWrap::from(command);
     command
         .wrap(CreationFlags(CREATE_NO_WINDOW))
-        .wrap(JobObject)
         .wrap(KillOnDrop);
+    begin(command)
+}
+
+/// The same in the console of this process. Only [`Guard::stop`], [`Guard::end`] and [`Guard::kill`]
+/// end the members then: they go on when the guard is dropped.
+pub fn start_here(command: Command) -> io::Result<(Child, Guard)> {
+    begin(CommandWrap::from(command))
+}
+
+fn begin(mut command: CommandWrap) -> io::Result<(Child, Guard)> {
+    command.wrap(JobObject);
     let mut job =
         command.spawn_with_child(|command| Ok(Box::new(First(Some(command.spawn()?)))))?;
     let first: &mut dyn Any = job.inner_mut();

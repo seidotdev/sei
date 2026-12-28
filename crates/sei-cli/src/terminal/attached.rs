@@ -1,69 +1,38 @@
 //! A terminal in this one.
 use crate::{fail, open};
-use nix::sys::termios::{SetArg, Termios, cfmakeraw, tcgetattr, tcsetattr};
 use sei_link::terminal::Said;
 use sei_types::id::WorkspaceSurfaceId;
-use std::{
-    io::{self, IsTerminal, Read, Write},
-    path::Path,
-    time::Duration,
-};
-use tokio::{
-    signal::unix::{SignalKind, signal},
-    sync::mpsc,
-};
+use std::{io, path::Path, time::Duration};
+use tokio::sync::mpsc;
+
+#[cfg(unix)]
+#[path = "attached/unix.rs"]
+mod screen;
+#[cfg(windows)]
+#[path = "attached/windows.rs"]
+mod screen;
+pub(super) use screen::size;
+use screen::{Changed, Raw};
 
 /// Ctrl-], as in telnet.
 const LEAVE: u8 = 0x1d;
 /// How long the last keys may take to arrive.
 const LAST: Duration = Duration::from_secs(5);
 /// Whatever the other terminal had switched on is off again in this one.
-const RESTORE: &[u8] =
-    b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1l\
+const RESTORE: &str = "\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1l\
     \x1b>\x1b[?25h\x1b[m\r\n";
-
-pub(super) fn size() -> Option<(u16, u16)> {
-    let size = rustix::termios::tcgetwinsize(io::stdout()).ok()?;
-    (size.ws_col > 0 && size.ws_row > 0).then_some((size.ws_col, size.ws_row))
-}
-
-/// Passes every key on until dropped, also those that would stop this command.
-struct Raw(Option<Termios>);
-
-impl Raw {
-    fn enter() -> io::Result<Self> {
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            return Ok(Self(None));
-        }
-        let before = tcgetattr(io::stdin())?;
-        let mut raw = before.clone();
-        cfmakeraw(&mut raw);
-        tcsetattr(io::stdin(), SetArg::TCSANOW, &raw)?;
-        Ok(Self(Some(before)))
-    }
-}
-
-impl Drop for Raw {
-    fn drop(&mut self) {
-        if let Some(before) = &self.0 {
-            let _ = io::stdout().write_all(RESTORE);
-            let _ = io::stdout().flush();
-            let _ = tcsetattr(io::stdin(), SetArg::TCSANOW, before);
-        }
-    }
-}
 
 pub(super) async fn attach(home: &Path, id: WorkspaceSurfaceId) -> Result<(), (u8, String)> {
     let mut connection = open(home).await.map_err(fail)?;
     let raw = Raw::enter().map_err(|e| (1, e.to_string()))?;
-    let interactive = raw.0.is_some();
+    let interactive = raw.is_some();
     let (say, said) = mpsc::channel(16);
     let (leave, mut left) = mpsc::channel::<()>(1);
     let typed = say.clone();
     // It blocks in its read, so it ends with this process.
     std::thread::spawn(move || {
         let mut keys = [0; 4096];
-        while let Ok(n @ 1..) = io::stdin().read(&mut keys) {
+        while let Some(n @ 1..) = screen::read(&mut keys, interactive) {
             let keys = &keys[..n];
             let end = keys.iter().position(|k| interactive && *k == LEAVE);
             let frame = Said::Data(&keys[..end.unwrap_or(n)]).frame(id);
@@ -80,9 +49,9 @@ pub(super) async fn attach(home: &Path, id: WorkspaceSurfaceId) -> Result<(), (u
         std::mem::forget(leave);
     });
     if interactive {
-        let mut changed = signal(SignalKind::window_change()).map_err(|e| (1, e.to_string()))?;
+        let mut changed = Changed::new().map_err(|e| (1, e.to_string()))?;
         tokio::spawn(async move {
-            while changed.recv().await.is_some() {
+            while changed.wait().await.is_some() {
                 if let Some((cols, rows)) = size()
                     && say.send(Said::Resize(cols, rows).frame(id)).await.is_err()
                 {
@@ -91,13 +60,12 @@ pub(super) async fn attach(home: &Path, id: WorkspaceSurfaceId) -> Result<(), (u
             }
         });
     }
+    let mut out = screen::Out::new(interactive);
     let using = connection.terminal(id, size().filter(|_| interactive), said, |said| {
         let (Said::Data(bytes) | Said::Redraw(bytes)) = said else {
             return Ok(());
         };
-        let mut out = io::stdout().lock();
-        out.write_all(bytes)?;
-        out.flush()
+        out.show(bytes)
     });
     tokio::pin!(using);
     let (leaving, over) = tokio::select! {

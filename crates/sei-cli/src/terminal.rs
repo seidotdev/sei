@@ -5,24 +5,8 @@ use sei_types::id::WorkspaceSurfaceId;
 use serde_json::json;
 use std::path::Path;
 
-#[cfg(unix)]
 mod attached;
-#[cfg(unix)]
 use attached::{attach, size};
-
-#[cfg(windows)]
-fn size() -> Option<(u16, u16)> {
-    None
-}
-
-/// shortcut: the console of Windows needs calls of its own; add them with the first terminal there.
-#[cfg(windows)]
-async fn attach(_: &Path, _: WorkspaceSurfaceId) -> Result<(), (u8, String)> {
-    Err((
-        1,
-        "`sei` on Windows itself cannot show a terminal yet".into(),
-    ))
-}
 
 #[derive(Subcommand)]
 pub enum Terminal {

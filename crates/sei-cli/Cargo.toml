@@ -36,6 +36,7 @@ nix = { version = "0.31", features = ["process", "term"] }
 rustix = { version = "1", features = ["termios"] }
 
 [target.'cfg(windows)'.dependencies]
+crossterm_winapi = "0.9.1"
 filedescriptor = "0.8"
 
 [target.'cfg(target_os = "linux")'.dependencies]

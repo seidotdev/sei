@@ -21,6 +21,5 @@ pub mod sandbox;
 pub mod served;
 pub mod session;
 pub mod stream;
-#[cfg_attr(windows, path = "terminal/windows.rs")]
 pub mod terminal;
 pub mod verify;

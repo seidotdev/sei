@@ -373,6 +373,15 @@ enum Command_ {
         #[arg(last = true, required = true)]
         program: Vec<std::ffi::OsString>,
     },
+    /// Keep together what runs in one terminal. Started by its host.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    PtyKeep {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(last = true)]
+        program: Vec<String>,
+    },
     /// Host one terminal. Started by the daemon.
     #[command(hide = true)]
     PtyHost {
@@ -1198,6 +1207,12 @@ fn main() -> ExitCode {
                 return feed::run(&home, feed::Feed::needs_you(json)).await;
             }
             Command_::Terminal { action } => return terminal::run(&home, action).await,
+            #[cfg(windows)]
+            Command_::PtyKeep { socket, program } => {
+                let code = (sei_worker::terminal::keep(&socket, &program).await)
+                    .map_err(|e| (1, e.to_string()))?;
+                std::process::exit(code.cast_signed());
+            }
             Command_::PtyHost {
                 surface,
                 socket,
