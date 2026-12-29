@@ -537,11 +537,21 @@ async fn cleanup_names_work_that_git_status_does_not_show() {
     git(&wt, &["commit", "-qm", "use lib"]);
     git(&wt, &["push", "-q", "origin", "HEAD"]);
     assert!(lost("unpushed").await.ends_with("in lib"));
+    // Its repository is still there when it is not checked out, and when nothing names it.
+    git(&wt, &["submodule", "--quiet", "deinit", "-f", "lib"]);
+    assert!(lost("unpushed").await.ends_with("in lib"));
+    git(&wt, &["rm", "-q", "lib"]);
+    git(&wt, &["commit", "-qm", "no lib"]);
+    git(&wt, &["push", "-q", "origin", "HEAD"]);
+    assert!(lost("unpushed").await.ends_with("in lib"));
     assert!(wt.exists());
 
+    let own = git(&wt, &["rev-parse", "--absolute-git-dir"]);
+    let own = format!("{}/modules/lib", own.trim());
+    let push = ["push", "-q", "origin", "HEAD:refs/heads/kept"];
     git(
-        &wt.join("lib"),
-        &["push", "-q", "origin", "HEAD:refs/heads/kept"],
+        &root,
+        &[&["--git-dir", &own, "--work-tree", &own], &push[..]].concat(),
     );
     assert!(matches!(archive().await.unwrap().disk, Disk::Deleted));
 }

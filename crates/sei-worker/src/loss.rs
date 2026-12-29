@@ -131,6 +131,34 @@ const UNFINISHED: [&str; 6] = [
     "BISECT_LOG",
 ];
 
+const LOG: [&str; 4] = ["log", "--max-count=50", "--format=%h %s", "HEAD"];
+/// After `LOG`: what a repository holds that no server has.
+const WHOLE: [&str; 4] = ["--exclude=refs/sei/*", "--all", "--not", "--remotes"];
+
+/// The repositories of submodules under `at`, a `modules` directory of Git. They stay there when
+/// the submodule is not checked out any more, and go with the checkout.
+fn modules(at: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(at) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        // A name can have slashes in it, so a directory need not be a repository.
+        if path.join("HEAD").exists() || path.join("objects").exists() {
+            modules(&path.join("modules"), found)?;
+            found.push(path);
+        } else {
+            modules(&path, found)?;
+        }
+    }
+    Ok(())
+}
+
 /// Without a `branch`, the whole repository of `wt` goes with it.
 fn fill(loss: &mut Loss, wt: &Path, branch: Option<&str>) -> std::io::Result<()> {
     loss.uncommitted = uncommitted(wt)?;
@@ -150,9 +178,7 @@ fn fill(loss: &mut Loss, wt: &Path, branch: Option<&str>) -> std::io::Result<()>
             loss.uncommitted.push(format!("{name} (not finished)"));
         }
     }
-    let mut args: Vec<String> = ["log", "--max-count=50", "--format=%h %s", "HEAD"]
-        .map(str::to_owned)
-        .into();
+    let mut args = LOG.map(str::to_owned).to_vec();
     match branch {
         Some(branch) if crate::sandbox::Sandbox::of(wt)?.is_none() => {
             // The branch goes too, and `HEAD` need not be on it.
@@ -164,15 +190,27 @@ fn fill(loss: &mut Loss, wt: &Path, branch: Option<&str>) -> std::io::Result<()>
             // Every name after `--not` is excluded: commits that no other ref holds.
             args.extend(others.into_iter().map(str::to_owned));
         }
-        _ => {
-            args.extend(["--exclude=refs/sei/*", "--all", "--not", "--remotes"].map(str::to_owned))
-        }
+        _ => args.extend(WHOLE.map(str::to_owned)),
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    loss.unpushed
-        .extend(git(wt, &args)?.lines().map(str::to_owned));
-    // A submodule's repository is kept with the worktree. Its commits can be on no server while
-    // `git status` calls it clean.
+    let mut commits = git(wt, &args)?;
+    let mut kept = Vec::new();
+    let own = git(wt, &["rev-parse", "--absolute-git-dir"])?;
+    modules(&Path::new(&own).join("modules"), &mut kept)?;
+    for repo in &kept {
+        // Its settings name a directory for its files that can be gone.
+        let repo = repo.to_string_lossy();
+        let mut args = vec!["--git-dir", &repo, "--work-tree", &repo];
+        args.extend(LOG.iter().chain(&WHOLE));
+        commits.push('\n');
+        commits.push_str(&git(wt, &args)?);
+    }
+    for commit in commits.lines().filter(|c| !c.is_empty()) {
+        if !loss.unpushed.iter().any(|known| known == commit) {
+            loss.unpushed.push(commit.to_owned());
+        }
+    }
+    // `git status` calls a submodule clean whatever it is in the middle of.
     for entry in git(wt, &["ls-files", "--stage", "-z"])?.split('\0') {
         if let Some((mode, name)) = entry.split_once('\t')
             && mode.starts_with("160000 ")
