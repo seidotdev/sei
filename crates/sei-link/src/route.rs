@@ -12,7 +12,7 @@ use iroh::{Watcher, endpoint::RelayStatus};
 use sei_client_core::wire::{HEAD_START, LISTEN, SILENT, may_go_elsewhere};
 use sei_crypto::PublicKey;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     path::PathBuf,
     pin::pin,
@@ -34,6 +34,13 @@ const AGAIN: Duration = Duration::from_secs(1);
 // shortcut: only as long as the process runs. A command that starts while the first relay is gone
 // looks there first, for a few seconds.
 static LAST: LazyLock<Mutex<HashMap<PublicKey, String>>> = LazyLock::new(Mutex::default);
+
+/// The Spaces that a direct way led to. Where there never was one, no other relay is asked for it.
+static NEAR: LazyLock<Mutex<HashSet<PublicKey>>> = LazyLock::new(Mutex::default);
+
+/// After how many times [`LISTEN`] without a direct way it is looked for one at the other relays. From
+/// then on it waits twice as long each time.
+const RELAYED: u32 = 2;
 
 /// Another way than the one that is silent.
 enum Found {
@@ -166,6 +173,7 @@ impl Route {
         let mut listen = interval_at(Instant::now() + LISTEN, LISTEN);
         listen.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let (mut before, mut silent) = (0, 0);
+        let (mut relayed, mut next) = (0, RELAYED);
         loop {
             let look = tokio::select! {
                 _ = listen.tick() => true,
@@ -183,6 +191,25 @@ impl Route {
                 && over.is_at_relay()
             {
                 return over.end(why);
+            }
+            if look && !over.is_at_relay() {
+                NEAR.lock().unwrap().insert(self.host);
+                (relayed, next) = (0, RELAYED);
+            } else if look && silent == 0 && NEAR.lock().unwrap().contains(&self.host) {
+                relayed += 1;
+                if relayed == next {
+                    next *= 2;
+                    let used = peer.upgrade().and_then(|peer| peer.wanted().cloned());
+                    if let Some(Found::Through(url, _peer)) = self.directly_elsewhere(used).await
+                        && over.is_at_relay()
+                        && decided().is_none()
+                    {
+                        LAST.lock().unwrap().insert(self.host, url);
+                        over.close();
+                        sleep(HANDOVER).await;
+                        return;
+                    }
+                }
             }
             if silent < SILENT {
                 continue;
@@ -228,6 +255,30 @@ impl Route {
                 Err(why) => return over.end(why),
             }
         }
+    }
+
+    /// Another relay than the one that is `used` through which a direct way to the Space is found. A
+    /// Space does not open itself anew under those it serves, so one of its endpoints can have a wrong
+    /// public address for long while the other one has the right one. It does once they have left.
+    async fn directly_elsewhere(&self, used: Option<Relay>) -> Option<Found> {
+        let used = used?;
+        let looks = self.relays.iter().filter(|relay| relay.url != used.url);
+        let looks = looks.map(|relay| async {
+            let direct = async {
+                let (peer, probe) = self.look(relay, &[], |_| ()).await.ok()?;
+                probe.becomes_direct().await;
+                probe.close();
+                Some(Found::Through(relay.url.clone(), peer))
+            };
+            timeout(HEAD_START, direct).await.ok()?
+        });
+        let mut looks: FuturesUnordered<_> = looks.collect();
+        while let Some(found) = looks.next().await {
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
     }
 
     /// Whether the Space answers at one of its addresses now.

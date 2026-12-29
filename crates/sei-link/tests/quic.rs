@@ -874,6 +874,11 @@ async fn a_peer_that_nobody_tells_its_address_opens_anew_once_and_works_without(
     stun.asked_after(before).await;
     assert!(!second.is_outdated());
     assert_eq!(second.relay(), RelayState::Connected);
+    // Another network. In a virtual machine its own address stays.
+    sleep(SETTLED).await;
+    stun.say([203, 0, 113, 9], Some(62_000));
+    let server = restarted(server, &second).await;
+    timeout(LONG, second.outdated()).await.unwrap();
     second.close().await;
     server.shutdown().await.unwrap();
 }
@@ -898,13 +903,62 @@ async fn a_peer_that_opens_anew_waits_longer_for_its_address() {
     let second = second.unwrap();
     assert!(is_at(&second, "203.0.113.8:61000").await);
     second.close().await;
-    // Only that once: whatever opens later is not held up.
+    // Whatever opens later is not held up for that long.
     *stun.says.lock().unwrap() = None;
     let since = Instant::now();
-    let third = Peer::shared(&key, None, Some(relay)).await.unwrap();
+    let third = Peer::shared(&key, None, Some(relay.clone())).await.unwrap();
     assert!(since.elapsed() < Duration::from_millis(1_500));
     third.close().await;
+    // There was an answer before, so it waits a little.
+    let slow = async {
+        sleep(Duration::from_millis(500)).await;
+        stun.say([203, 0, 113, 8], Some(61_000));
+    };
+    let (fourth, ()) = tokio::join!(Peer::shared(&key, None, Some(relay)), slow);
+    let fourth = fourth.unwrap();
+    assert!(is_at(&fourth, "203.0.113.8:61000").await);
+    fourth.close().await;
     server.shutdown().await.unwrap();
+}
+
+/// Behind a router that changes ports only a new endpoint has the right address, and whoever is let in
+/// before that is known would keep the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_comes_right_after_a_change_does_not_keep_the_old_address() {
+    let stun = Stun::new().await;
+    stun.say([203, 0, 113, 8], Some(61_000));
+    let (server, plain) = relay(false).await;
+    let mut asks = plain.clone();
+    asks.stun = Some(stun.at.clone());
+    let here = run(Some(&self::here()), Some(&asks), Limits::default()).await;
+    let phone = device(NONE, Some(&plain)).await;
+    here.space.set(phone.key(), Some(1));
+    sleep(SETTLED).await;
+    stun.say([203, 0, 113, 7], Some(63_000));
+    let comes = async {
+        // Nothing of it is there while the relay is away.
+        while here.peer.relay() == RelayState::Connected {
+            sleep(Duration::from_millis(20)).await;
+        }
+        loop {
+            if let Ok(over) = phone.dial(&here.key, &[], Protocol::Deck).await {
+                let _ = echo(&over, b"hello").await;
+                over.closed().await;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let anew = async {
+        let _server = restarted(server, &here.peer).await;
+        let anew = timeout(SOON * 12, here.peer.outdated()).await;
+        anew.expect("it keeps the old address");
+    };
+    tokio::select! {
+        () = comes => {}
+        () = anew => {}
+    }
+    phone.close().await;
+    here.stop().await;
 }
 
 /// What else happens under the key of a Space before its endpoint is opened anew leaves it that time:
@@ -2224,6 +2278,76 @@ async fn a_space_that_was_opened_anew_at_the_same_relay_is_soon_found_there_agai
     assert!(ended.expect("it stays").is_err());
     let next = timeout(SOON * 3, spaces::connect(&*home, "work")).await;
     next.expect("it takes long").unwrap();
+    later.shutdown_background();
+}
+
+/// A Space keeps an endpoint with a wrong public address as long as somebody uses it, and by then the
+/// one at its other relay can be reached directly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_that_lost_its_direct_way_moves_to_where_there_is_one() {
+    let (first, other) = (Meets::new(None).await, Meets::new(None).await);
+    let space = key();
+    let paths = json!({ "relay_url": first.url, "other_relays": [other.url] });
+    let ready = json!({ "protocol_version": rpc::PROTOCOL_VERSION, "paths": paths });
+    let (told, closing) = (watch::Sender::new(()), watch::Sender::new(false));
+    let open = async |meets: &Meets, listen: Vec<SocketAddr>| {
+        let relay = Relay::new(meets.url.clone(), None);
+        let runtime = tokio::runtime::Builder::new_multi_thread();
+        let runtime = { runtime }.worker_threads(1).enable_all().build().unwrap();
+        let bind = async move {
+            let peer = Peer::bind(&space, Some(&listen), Some(&relay), true).await;
+            peer.unwrap()
+        };
+        let peer = runtime.spawn(bind).await.unwrap();
+        let public = data_encoding::BASE64.encode(&peer.key());
+        assert_eq!(peer.relay_answer().await, RelayState::Connected);
+        let host = Arc::new(Greeted {
+            ready: ready.clone(),
+            steady: true,
+            ..Greeted::default()
+        });
+        let (seen, changed, closing) = (host.clone(), told.subscribe(), closing.subscribe());
+        runtime.spawn(async move {
+            host::serve(&peer, host, changed, closing, Limits::default()).await;
+        });
+        (runtime, seen, public)
+    };
+    let (gone, before, public) = open(&other, here()).await;
+    let folder = tempfile::tempdir().unwrap();
+    let home = folder.path().join("home");
+    let mut known = json!({ "name": "work", "key": public, "endpoint": public,
+        "device_key": data_encoding::BASE64.encode(&key()) });
+    let all = known.as_object_mut().unwrap();
+    all.extend(paths.as_object().unwrap().clone());
+    local::prepare_home(&home).unwrap();
+    let file = home.join(spaces::FILE);
+    identity::write_private(&file, &json!({ "spaces": [known] }), true).unwrap();
+    let arrives = async |at: &Greeted, most: u32| {
+        let arrived = async {
+            let mut kept = None;
+            while at.seen.lock().unwrap().is_empty() {
+                // It uses the connection that there is, for as long as somebody has it.
+                if let Ok(Ok(over)) = timeout(SOON * 5, spaces::connect(&*home, "work")).await {
+                    kept = Some(over);
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+            kept
+        };
+        timeout(SOON * most, arrived).await.ok().flatten()
+    };
+    let _over = arrives(&before, 10).await.expect("no way");
+    sleep(SOON * 5).await;
+    let way = before.seen.lock().unwrap()[0].way();
+    assert!(way.is_some_and(|way| way != Way::Relay), "{way:?}");
+
+    let (at_relay, there, _) = open(&first, Vec::new()).await;
+    gone.shutdown_background();
+    let _over = arrives(&there, 20).await.expect("it does not come");
+    let (later, back, _) = open(&other, here()).await;
+    let moved = arrives(&back, 16).await;
+    moved.expect("it stays at the relay");
+    at_relay.shutdown_background();
     later.shutdown_background();
 }
 

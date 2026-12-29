@@ -198,6 +198,11 @@ pub async fn serve<H: Host>(
                 changed.mark_unchanged();
                 let (host, guests, mut ends) = (host.clone(), peer.guests(), ends.clone());
                 connections.spawn(async move {
+                    // Told so before it is let in, it comes again by itself, and nothing that it says
+                    // is lost.
+                    if guests.sure().await {
+                        return incoming.refuse();
+                    }
                     let made = tokio::select! {
                         made = timeout_at(deadline, incoming) => made,
                         () = place.lost() => return,

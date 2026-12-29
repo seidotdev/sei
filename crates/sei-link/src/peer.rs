@@ -81,6 +81,8 @@ const LEFT: Duration = Duration::from_millis(500);
 
 /// How long the events of one change of the network take to end.
 const SETTLE: Duration = Duration::from_secs(1);
+/// How long those who come in wait at most for a Space that looks at its network.
+const UNSURE: Duration = Duration::from_secs(2);
 /// Who tells a public address where the official relay cannot.
 const STUN: &str = "stun.cloudflare.com:3478";
 /// How often to look at the clocks.
@@ -253,6 +255,8 @@ pub(crate) struct Guests {
     lost: watch::Sender<()>,
     /// Told when the last one left, if the Space waited for that to be opened anew.
     left: Notify,
+    /// Whether it is being found out if it is to be opened anew.
+    unsure: watch::Sender<bool>,
 }
 
 #[derive(Default)]
@@ -277,6 +281,18 @@ impl Guests {
         }
         here.count += 1;
         Some(Guest(self.clone(), None))
+    }
+
+    /// Wait until it is known whether it is opened anew. Whoever came in before that would keep it from
+    /// that, and then nobody reaches it directly. Returns whether it is.
+    pub(crate) async fn sure(&self) -> bool {
+        let mut unsure = self.unsure.subscribe();
+        let _ = timeout(UNSURE, unsure.wait_for(|unsure| !unsure)).await;
+        self.here.lock().unwrap().shut
+    }
+
+    fn idle(&self) -> bool {
+        self.here.lock().unwrap().count == 0
     }
 
     fn heard(&self) -> Heard {
@@ -378,9 +394,11 @@ struct Past {
     /// Relays that are left alone, each with one grant. A Space can try another one under its key.
     rests: Vec<Rest>,
     /// For each relay, as a Space can have an endpoint at another one too: on which network, by the
-    /// address there, an endpoint was opened anew last, and whether the one that follows from that is
-    /// still to come.
-    anew: HashMap<String, (IpAddr, bool)>,
+    /// address there and the public one, an endpoint was opened anew last, and whether the one that
+    /// follows from that is still to come.
+    anew: HashMap<String, ((IpAddr, IpAddr), bool)>,
+    /// Whether a public address was ever told.
+    seen: bool,
 }
 
 struct Rest {
@@ -1020,15 +1038,19 @@ async fn open(
         let last = past.get(&id).and_then(|past| past.anew.get(relay));
         last.is_some_and(|(_, follows)| *follows)
     });
-    let patience = if follows {
-        outside::LATER
-    } else {
-        outside::AT_START
+    let answered = PAST.lock().unwrap().get(&id).is_some_and(|past| past.seen);
+    let patience = match (follows, answered) {
+        (true, _) => outside::LATER,
+        (_, true) => outside::AGAIN,
+        _ => outside::AT_START,
     };
     let known = match &stun {
         Some((server, _)) => find_out(listen, server, patience).await?,
         None => None,
     };
+    if known.is_some() {
+        PAST.lock().unwrap().entry(id).or_default().seen = true;
+    }
     let asked = known.map(|(_, at)| {
         // The port that was asked for, also where any would do.
         let mut listen =
@@ -1230,14 +1252,23 @@ async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
             let returned = arrived && had;
             had |= has;
             if look || returned || (arrived && care.known.lock().unwrap().is_none()) {
+                let unasked = care.known.lock().unwrap().is_none();
+                let asks = care.stun.lock().unwrap().is_some();
+                let unsure = asks && (lost || returned || unasked);
+                care.guests.unsure.send_replace(unsure);
                 let heard = care.guests.heard();
-                tokio::time::sleep(SETTLE).await;
+                // A relay that answers again shows that the network is there, and nobody else has
+                // anything to lose.
+                if !arrived || !care.accepts || !care.guests.idle() {
+                    tokio::time::sleep(SETTLE).await;
+                }
                 // All connections lose their ways to one change, and that is looked at once.
                 lost |= fell_back.borrow_and_update().has_changed();
                 lost |= guests_lost.borrow_and_update().has_changed();
                 // The library would notice only at its next ping that this link is dead as well.
                 let stuck = lost && has && !returned && !left;
                 find_again(&endpoint, &care, returned || lost, stuck, &heard).await;
+                care.guests.unsure.send_replace(false);
                 last = (SystemTime::now(), Instant::now());
             }
         }
@@ -1332,10 +1363,12 @@ async fn find_again(endpoint: &Endpoint, care: &Care, lost: bool, stuck: bool, h
     };
     let (known, from) = (*care.known.lock().unwrap(), seen.from.ip());
     let id = endpoint.id();
+    // In a virtual machine its own address is the same on each network.
+    let here = (from, seen.at.ip());
     let tried = {
         let past = PAST.lock().unwrap();
         let last = past.get(&id).and_then(|past| past.anew.get(&relay));
-        last.is_some_and(|(network, _)| *network == from)
+        last.is_some_and(|(network, _)| *network == here)
     };
     let mut next = outside::next(known, seen, own.port(), lost, tried);
     // No link outlasts the public address that it went through. If this machine's own address is
@@ -1359,7 +1392,8 @@ async fn find_again(endpoint: &Endpoint, care: &Care, lost: bool, stuck: bool, h
             {
                 let mut past = PAST.lock().unwrap();
                 let past = past.entry(id).or_default();
-                past.anew.insert(relay, (from, true));
+                past.seen = true;
+                past.anew.insert(relay, (here, true));
             }
             care.outdated.send_replace(true);
             if !care.accepts {
@@ -1466,6 +1500,13 @@ impl Connection {
         match (e, self.decided.get()) {
             (ConnectionError::LocallyClosed, Some(why)) => turned_away(why),
             _ => lost(e),
+        }
+    }
+
+    /// Wait until it has a direct way.
+    pub(crate) async fn becomes_direct(&self) {
+        while self.way().is_none_or(|way| way == Way::Relay) {
+            tokio::time::sleep(PAUSE).await;
         }
     }
 
