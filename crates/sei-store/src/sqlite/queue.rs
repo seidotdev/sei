@@ -213,21 +213,20 @@ const WAKE: &str = "Sei: something came back in work that you lead, or was chang
 in it says what, and what happened there since. Then either go on with it or tell the person what \
 came of it. Do not repeat work that it shows as done.";
 
-/// Put what wakes `agent` first once it has waited for ten minutes or for five turns of a person.
-/// A message from another Session waits on, unless a duty is told of with it.
-fn end_wait(tx: &Transaction<'_>, agent: &str) -> Result<()> {
-    tx.execute(
-        "UPDATE agent_queue_items AS q SET position=position-1
-           -(SELECT max(position)-min(position) FROM agent_queue_items WHERE agent_id=?1 AND status='pending')
-         WHERE agent_id=?1 AND origin_host=1 AND status='pending'
-           AND (sender_ref IS NULL OR EXISTS(SELECT 1 FROM coordination_duties d WHERE d.admitted_ref=q.id))
-           AND EXISTS(SELECT 1 FROM agent_queue_items o WHERE o.agent_id=?1 AND o.status='pending' AND o.position<q.position)
-           AND (created_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now','-10 minutes')
-             OR 5<=(SELECT count(*) FROM agent_queue_items h JOIN timeline_events e ON e.id=h.input_event_id
-                    WHERE h.agent_id=?1 AND h.origin_host=0 AND h.urgency='queued' AND e.occurred_at>=q.created_at))",
-        [agent],
-    )?;
-    Ok(())
+/// Choose the same input for preparation and dispatch. Count turns that actually started,
+/// including guidance that became a separate turn, even if it was queued before the wake.
+fn due_wake(db: &rusqlite::Connection, agent: &str) -> Result<Option<String>> {
+    Ok(db.prepare_cached(
+        "SELECT q.id FROM agent_queue_items q
+         WHERE q.agent_id=?1 AND q.status='pending' AND q.origin_host=1
+           AND (q.sender_ref IS NULL OR EXISTS(SELECT 1 FROM coordination_duties d WHERE d.admitted_ref=q.id))
+           AND (q.created_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now','-10 minutes')
+             OR EXISTS(SELECT 1 FROM agent_queue_items h JOIN timeline_events e ON e.id=h.input_event_id
+                       WHERE h.agent_id=?1 AND h.status='dispatched' AND h.origin_host=0 AND h.urgency='queued'
+                         AND julianday(e.occurred_at)>=julianday(q.created_at)
+                       LIMIT 1 OFFSET 4))
+         ORDER BY q.position,q.id LIMIT 1",
+    )?.query_row([agent], |r| r.get(0)).optional()?)
 }
 
 /// Queue what wakes `lead`, or find what waits there already. Not when its queue is held, or it
@@ -693,10 +692,11 @@ fn entries(tx: &rusqlite::Connection, agent: AgentId) -> Result<Vec<QueueEntry>>
            WHERE d.agent_id=?1 AND d.status='dispatched' AND d.urgency='queued' ORDER BY i.seq DESC LIMIT 1)
            OR (q.status='dispatched' AND q.urgency='steer' AND e.physical_session_id=(
              SELECT active_physical_session_id FROM agents WHERE id=?1)))
-         ORDER BY e.seq IS NULL, q.position, q.id",
+         ORDER BY e.seq IS NULL, q.id IS NOT ?2, q.position, q.id",
     )?;
+    let agent = agent.to_string();
     let ids: Vec<String> = query
-        .query_map([agent.to_string()], |r| r.get(0))?
+        .query_map((&agent, due_wake(tx, &agent)?), |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut all = Vec::new();
     for id in ids {
@@ -846,7 +846,16 @@ fn dispatch(tx: &Transaction<'_>, item: QueueItemId) -> Result<Option<(Delegated
     let queued = entry(tx, item)?;
     let agent = queued.session_id;
     unwake(tx, &agent.to_string(), false)?;
-    end_wait(tx, &agent.to_string())?;
+    // The final dispatch check also enforces physical queue order. Move only the due input
+    // under this transaction, after any concurrent enqueue, reorder or steer conversion.
+    if let Some(wake) = due_wake(tx, &agent.to_string())? {
+        tx.execute(
+            "WITH head AS (SELECT min(position) AS pos FROM agent_queue_items WHERE agent_id=?1 AND status='pending')
+             UPDATE agent_queue_items SET position=(SELECT pos-1 FROM head)
+             WHERE id=?2 AND position>(SELECT pos FROM head)",
+            (agent.to_string(), wake),
+        )?;
+    }
     let head: Option<Head> = tx
         .query_row(
             "SELECT id,origin_device_id,origin_local_uid,origin_host,sender_ref FROM agent_queue_items

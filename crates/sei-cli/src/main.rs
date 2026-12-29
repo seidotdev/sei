@@ -2228,18 +2228,6 @@ async fn stop_session(
     turn: Option<String>,
 ) -> Result<(), (u8, String)> {
     let mut connection = open(home).await.map_err(fail)?;
-    // An older daemon would not read the turn, and would stop whatever runs.
-    let can = connection.ready["server_capabilities"].as_array();
-    if turn.is_some()
-        && !can.is_some_and(|can| can.iter().any(|can| can == sei_link::rpc::STOP_TURN))
-    {
-        return Err((
-            1,
-            "nothing was stopped: the Sei that runs there cannot stop only one turn. Upgrade it, \
-             or leave out --turn"
-                .into(),
-        ));
-    }
     let result = connection
         .call(
             "session.stop",

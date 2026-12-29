@@ -286,6 +286,20 @@ impl Connection {
         params: Value,
         idempotency_key: Option<String>,
     ) -> Result<String, LinkError> {
+        // Check this connection, including after a retry on a different daemon.
+        if method == "session.stop"
+            && !params["expected_turn_id"].is_null()
+            && !self.ready["server_capabilities"]
+                .as_array()
+                .is_some_and(|caps| caps.iter().any(|cap| cap == rpc::STOP_TURN))
+        {
+            return Err(LinkError::Refused(SeiError {
+                code: ErrorCode::InvalidParams,
+                message: "Nothing was stopped. Upgrade the daemon to stop a specific turn.".into(),
+                retryable: false,
+                details: None,
+            }));
+        }
         self.next += 1;
         let id = self.next.to_string();
         let request = rpc::request(id.clone(), method, params, idempotency_key);
@@ -725,6 +739,28 @@ mod tests {
         let result = json!({ "protocol_version": PROTOCOL_VERSION,
             "home": { "dev": dev, "ino": ino } });
         answer(stream, id, json!({ "ok": true, "result": result })).await;
+    }
+
+    #[tokio::test]
+    async fn an_older_daemon_never_receives_a_turn_specific_stop() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let mut client = Connection::over(stream);
+        let home = tempfile::tempdir().unwrap();
+        let (ready, ()) = tokio::join!(client.hello(false), greet(&mut peer, home.path()));
+        client.ready = ready.unwrap();
+        let target = json!({ "session_id": "s", "expected_turn_id": "t" });
+        let stop = client.ask("session.stop", target, None).await;
+        assert!(matches!(stop, Err(LinkError::Refused(_))));
+        let bare = json!({ "session_id": "s" });
+        client
+            .ask("session.stop", bare.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            asked(&mut peer).await.1,
+            json!(["session.stop", null, bare])
+        );
+        drop(peer);
     }
 
     #[tokio::test]

@@ -149,7 +149,7 @@ fn modules(at: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
         }
         let path = entry.path();
         // A name can have slashes in it, so a directory need not be a repository.
-        if path.join("HEAD").exists() || path.join("objects").exists() {
+        if path.join("HEAD").try_exists()? || path.join("objects").try_exists()? {
             modules(&path.join("modules"), found)?;
             found.push(path);
         } else {
@@ -199,8 +199,10 @@ fn fill(loss: &mut Loss, wt: &Path, branch: Option<&str>) -> std::io::Result<()>
     modules(&Path::new(&own).join("modules"), &mut kept)?;
     for repo in &kept {
         // Its settings name a directory for its files that can be gone.
-        let repo = repo.to_string_lossy();
-        let mut args = vec!["--git-dir", &repo, "--work-tree", &repo];
+        let repo = repo.to_str().ok_or_else(|| {
+            std::io::Error::other("cannot inspect a submodule with a non-UTF-8 Git directory")
+        })?;
+        let mut args = vec!["--git-dir", repo, "--work-tree", repo];
         args.extend(LOG.iter().chain(&WHOLE));
         commits.push('\n');
         commits.push_str(&git(wt, &args)?);

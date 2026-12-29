@@ -1817,14 +1817,17 @@ fn a_person_goes_before_a_wake_up_five_times_or_for_ten_minutes() {
             let mut waits = queue().into_iter();
             let head = waits.find(|e| e.status == QueueItemStatus::Pending);
             let head = head.unwrap().queue_item_id;
-            // The daemon looks again when another one is first by then.
-            if let Some((turn, _)) = block_on(s.pool.dispatch(head)).unwrap() {
-                if head == wake {
-                    return had;
-                }
-                s.end(&turn, Outcome::Succeeded);
-                had += 1;
+            if had == wait_ends_after || had == 5 {
+                assert_eq!(head, wake, "the daemon must prepare the wake next");
+                // Even a new human input between selection and dispatch cannot defer it.
+                s.say(bot, "just arrived", true).unwrap();
             }
+            let (turn, _) = block_on(s.pool.dispatch(head)).unwrap().unwrap();
+            if head == wake {
+                return had;
+            }
+            s.end(&turn, Outcome::Succeeded);
+            had += 1;
         }
     };
     assert_eq!(turns(false, 99), 5);
