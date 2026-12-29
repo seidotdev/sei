@@ -1779,6 +1779,30 @@ fn a_lead_is_woken_once_for_all_and_after_the_person() {
 }
 
 #[test]
+fn a_person_goes_before_a_wake_up_five_times_or_for_ten_minutes() {
+    for waited in [false, true] {
+        let s = space();
+        let (bot, _, session) = led(&s);
+        let held = s.take_over(&session.to_string());
+        s.give_back(&held).unwrap();
+        assert_eq!(block_on(s.pool.wake_leads()).unwrap().len(), 1);
+        let queue = || block_on(s.pool.queue(bot)).unwrap();
+        let wake = queue()[0].queue_item_id;
+        let ahead = || queue().iter().position(|e| e.queue_item_id == wake);
+        for n in 1..=7 {
+            s.say(bot, &format!("word {n}"), true).unwrap();
+            let most = if waited { 2 } else { 5 };
+            assert_eq!(ahead(), Some(n.min(most)), "{waited} {n}");
+            if waited && n == 2 {
+                let sql = "UPDATE agent_queue_items SET
+                    created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-11 minutes') WHERE id=?";
+                s.db().execute(sql, [wake.to_string()]).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn bot_dialogue_gets_open_items_after_compaction_and_ordinary_completions_call_no_model() {
     let s = space();
     let bot = s.create(&draft("lead", &[s.a])).unwrap().id;

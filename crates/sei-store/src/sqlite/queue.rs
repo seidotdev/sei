@@ -73,10 +73,12 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
     // Guidance goes to the running turn, whatever waits behind that.
     let steer = input.steer && running.is_some();
     let held = !steer && (blocked(tx, input.session_id)? || exists(tx, &agent, "status='paused'")?);
-    // What a person says goes before what Sei has to say.
+    // What a person says goes before what Sei has to say, unless that has waited long enough.
     tx.execute(
-        "UPDATE agent_queue_items SET position=(SELECT max(position)+2 FROM agent_queue_items WHERE agent_id=?1)
-         WHERE agent_id=?1 AND origin_host=1 AND status='pending'",
+        &format!(
+            "UPDATE agent_queue_items AS q SET position=(SELECT max(position)+2 FROM agent_queue_items WHERE agent_id=?1)
+             WHERE agent_id=?1 AND {MOVES_BACK}"
+        ),
         [&agent],
     )?;
     let from = match input.origin {
@@ -94,7 +96,7 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
         &format!(
             "INSERT INTO agent_queue_items(id,agent_id,position,channel,sender_ref,origin_device_id,
                origin_local_uid,content,pass_env_json,status,urgency,target_task_id,model_config_json,attended,attachments_json,created_at,updated_at)
-             VALUES(?1,?2,(SELECT coalesce(max(position),0)+1 FROM agent_queue_items WHERE agent_id=?2 AND NOT (origin_host=1 AND status='pending')),
+             VALUES(?1,?2,(SELECT coalesce(max(position),0)+1 FROM agent_queue_items q WHERE agent_id=?2 AND NOT ({MOVES_BACK})),
                'cli',?3,?4,?5,?6,?7,?8,?9,(SELECT id FROM work_items WHERE active_agent_id=?2 AND ?9='steer'),?10,?11,?12,{NOW},{NOW})"
         ),
         (id.to_string(), &agent, sender, device, uid, &input.content, json!(input.pass_env).to_string(),
@@ -209,6 +211,14 @@ pub(super) fn check_bypass(tx: &Transaction<'_>, agent: AgentId, rebuild: bool) 
 const WAKE: &str = "Sei: something came back in work that you lead, or was changed in it. Call sei_board first: `waiting` \
 in it says what, and what happened there since. Then either go on with it or tell the person what \
 came of it. Do not repeat work that it shows as done.";
+
+/// Whether an input `q` of Sei still lets a person go first: until five messages went ahead of it,
+/// or for ten minutes.
+const MOVES_BACK: &str = "q.origin_host=1 AND q.status='pending'
+    AND q.created_at>strftime('%Y-%m-%dT%H:%M:%fZ','now','-10 minutes')
+    AND (SELECT count(*) FROM agent_queue_items h WHERE h.agent_id=q.agent_id AND h.origin_host=0
+           AND h.urgency='queued' AND h.status IN ('pending','dispatched')
+           AND h.created_at>=q.created_at AND h.position<q.position)<5";
 
 /// Queue what wakes `lead`, or find what waits there already. Not when its queue is held, or it
 /// could not take it.
