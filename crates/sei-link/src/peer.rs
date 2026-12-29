@@ -1478,6 +1478,12 @@ fn selected(over: &endpoint::Connection) -> Option<TransportAddr> {
     Some(path.remote_addr().clone())
 }
 
+/// Whether the way that was chosen is direct, of all that are open: which of them is chosen and which
+/// are direct. One that is merely open does not count.
+fn chosen(mut open: impl Iterator<Item = (bool, bool)>) -> Option<bool> {
+    open.find_map(|(chosen, direct)| chosen.then_some(direct))
+}
+
 /// A connection to a peer that has proved to hold its key.
 #[derive(Clone)]
 pub struct Connection {
@@ -1583,23 +1589,27 @@ impl Connection {
 
     /// A path that is merely available is not enough to replace a working connection.
     pub(crate) fn is_direct(&self) -> bool {
-        self.inner
-            .paths()
-            .iter()
-            .any(|path| path.is_selected() && path.remote_addr().is_ip())
+        self.way_chosen() == Some(true)
     }
 
-    /// Whether it has no need of a relay now. A new one cannot say so for a moment.
-    pub(crate) async fn goes_directly(&self) -> bool {
+    fn way_chosen(&self) -> Option<bool> {
+        let paths = self.inner.paths();
+        let open = paths.iter();
+        chosen(open.map(|path| (path.is_selected(), path.remote_addr().is_ip())))
+    }
+
+    /// Whether it has no need of a relay now. A new one cannot say so for a moment, and `None` is one
+    /// that still has not chosen its way after that.
+    pub(crate) async fn goes_directly(&self) -> Option<bool> {
         let known = async {
             loop {
-                if let Some(at) = selected(&self.inner) {
-                    return at.is_ip();
+                if let Some(direct) = self.way_chosen() {
+                    return direct;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
-        timeout(PAUSE, known).await.unwrap_or(false)
+        timeout(PAUSE, known).await.ok()
     }
 
     /// Wait until it has a direct way.
@@ -1883,6 +1893,22 @@ mod tests {
         assert!(futures_util::poll!(std::pin::pin!(next())).is_pending());
         drop(waiting.await);
         assert!(lock.upgrade().is_none());
+    }
+
+    /// The library opens a way before it chooses one.
+    #[test]
+    fn a_direct_way_that_is_only_open_is_not_the_one_in_use() {
+        let [direct, relay] = [true, false];
+        assert_eq!(chosen([].into_iter()), None);
+        assert_eq!(chosen([(false, direct)].into_iter()), None);
+        assert_eq!(
+            chosen([(false, direct), (true, relay)].into_iter()),
+            Some(false)
+        );
+        assert_eq!(
+            chosen([(false, relay), (true, direct)].into_iter()),
+            Some(true)
+        );
     }
 
     #[test]
