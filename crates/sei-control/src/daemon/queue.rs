@@ -76,7 +76,7 @@ async fn advance(shared: &Arc<Shared>, session: AgentId) -> Result<(), SeiError>
         let ready = match ready(shared, session, &next).await {
             Ok(ready) => ready,
             Err(e) => {
-                shared.store.pause_queue(session).await?;
+                shared.store.pause_queue(session, None).await?;
                 return Err(e);
             }
         };
@@ -144,7 +144,7 @@ pub(super) async fn send_with(
         }
         Some(_) => return Err(invalid("urgency is queued or steer")),
     };
-    let turn = turn_id(params)?;
+    let turn = turn_id(&params["turn"])?;
     if turn.is_some() && !steer {
         return Err(invalid("only guidance is for one turn"));
     }
@@ -350,7 +350,9 @@ pub(super) async fn steer(shared: &View, params: &Value) -> Result<Value, SeiErr
             "this harness takes no input during a turn; the input still waits for its own",
         ));
     }
-    let steered = shared.store.steer(entry.queue_item_id, turn_id(params)?);
+    let steered = shared
+        .store
+        .steer(entry.queue_item_id, turn_id(&params["turn"])?);
     let entry = steered.await.map_err(|e| match e.code {
         ErrorCode::Conflict => error(
             ErrorCode::Conflict,
@@ -412,14 +414,17 @@ async fn session(shared: &Shared, params: &Value) -> Result<AgentId, SeiError> {
     Ok(listener(&shared.store, target).await?.session_id)
 }
 
-fn turn_id(params: &Value) -> Result<Option<PhysicalSessionId>, SeiError> {
-    let turn = &params["turn"];
+pub(super) fn turn_id(turn: &Value) -> Result<Option<PhysicalSessionId>, SeiError> {
     if turn.is_null() {
         return Ok(None);
     }
     let id = turn.as_str().and_then(|id| id.parse().ok());
-    id.map(Some)
-        .ok_or_else(|| error(ErrorCode::InvalidParams, "turn must be a full turn ID"))
+    id.map(Some).ok_or_else(|| {
+        error(
+            ErrorCode::InvalidParams,
+            "a turn must be named by its full ID",
+        )
+    })
 }
 
 fn item_id(id: &Value) -> Result<QueueItemId, SeiError> {

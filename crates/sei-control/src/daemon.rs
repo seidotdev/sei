@@ -3118,10 +3118,21 @@ async fn handle(
                         "stop needs a full Session ID; names never stop work",
                     )
                 })?;
+            let expected = queue::turn_id(&params["expected_turn_id"])?;
+            let only = |running: Option<sei_types::id::PhysicalSessionId>| match expected {
+                Some(turn) if running != Some(turn) => Err(SeiError {
+                    details: Some(json!({ "current_turn_id": running })),
+                    ..error(
+                        ErrorCode::Conflict,
+                        "nothing was stopped: that turn is over",
+                    )
+                }),
+                _ => Ok(()),
+            };
             // First, or the next input would start as soon as this turn ends.
             {
                 use sei_store::QueueStore;
-                shared.store.pause_queue(session).await?;
+                only(shared.store.pause_queue(session, expected).await?)?;
                 shared.queues.send_replace(());
             }
             let mut summary = listener(&shared.store, &session.to_string()).await?;
@@ -3166,6 +3177,8 @@ async fn handle(
                     "background_stopped": background, "status": summary.status, "run": run }),
                 );
             };
+            // It may have ended by itself, and somebody may have started another one.
+            only(Some(turn.request))?;
             turn.stop();
             let mut done = turn.done.subscribe();
             let _ = done.wait_for(Option::is_some).await;

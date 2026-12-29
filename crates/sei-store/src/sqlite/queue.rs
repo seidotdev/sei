@@ -1003,8 +1003,21 @@ impl QueueStore for StorePool {
         self.queued(move |tx| review(tx, item)).await
     }
 
-    async fn pause_queue(&self, session: AgentId) -> StoreResult<()> {
-        self.queued(move |tx| pause(tx, session)).await
+    async fn pause_queue(
+        &self,
+        session: AgentId,
+        turn: Option<PhysicalSessionId>,
+    ) -> StoreResult<Option<PhysicalSessionId>> {
+        self.queued(move |tx| {
+            let running = running(tx, &session.to_string())?
+                .map(|id| id.parse().map_err(|_| StoreError::Reconcile))
+                .transpose()?;
+            if turn.is_none() || turn == running {
+                pause(tx, session)?;
+            }
+            Ok(running)
+        })
+        .await
     }
 
     async fn dispatch(&self, item: QueueItemId) -> StoreResult<Option<(DelegatedSession, String)>> {

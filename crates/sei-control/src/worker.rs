@@ -1690,6 +1690,10 @@ fn new_event(
 /// How the host settles a turn from the Worker's report, or from its absence.
 pub(crate) fn settlement(report: Option<&Value>, session: &DelegatedSession) -> TurnSettlement {
     let outcome = report.map(|r| &r["outcome"]);
+    // A harness that names a blank thread has named none.
+    let opened = outcome
+        .and_then(|o| o["thread_id"].as_str())
+        .filter(|id| !id.trim().is_empty());
     if let Some(why) = outcome.and_then(|o| o["not_sent"].as_str()) {
         return TurnSettlement {
             outcome: Outcome::NotRun,
@@ -1700,8 +1704,7 @@ pub(crate) fn settlement(report: Option<&Value>, session: &DelegatedSession) -> 
             // Kept unless the vendor said the thread is gone, so a later try can continue it.
             // One that was opened in its place got nothing worth continuing.
             native_thread_id: session.resume_thread_id.clone().filter(|thread| {
-                let opened = outcome.and_then(|o| o["thread_id"].as_str());
-                matches!(why, "over_budget" | "circuit_open")
+                matches!(why, "over_budget" | "circuit_open" | "not_started")
                     || why == "unavailable" && opened.is_none_or(|opened| opened == thread)
             }),
             turn_id: None,
@@ -1747,9 +1750,7 @@ pub(crate) fn settlement(report: Option<&Value>, session: &DelegatedSession) -> 
     TurnSettlement {
         outcome: outcome_kind,
         reason,
-        native_thread_id: outcome
-            .and_then(|o| o["thread_id"].as_str())
-            .map(str::to_owned),
+        native_thread_id: opened.map(str::to_owned),
         turn_id: outcome
             .and_then(|o| o["turn_id"].as_str())
             .map(str::to_owned),
@@ -1985,6 +1986,31 @@ mod tests {
             .await
             .unwrap();
         (pool, session)
+    }
+
+    #[tokio::test]
+    async fn a_thread_is_given_up_only_when_the_vendor_says_it_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_pool, mut session) = delegated(&dir.path().join("space")).await;
+        session.resume_thread_id = Some("t1".into());
+        let kept = |outcome: Value| {
+            settlement(Some(&json!({ "outcome": outcome })), &session).native_thread_id
+        };
+        for why in ["not_started", "unavailable", "over_budget", "circuit_open"] {
+            for blank in [json!(null), json!(""), json!(" ")] {
+                let outcome = json!({ "not_sent": why, "thread_id": blank });
+                assert_eq!(kept(outcome).as_deref(), Some("t1"), "{why} {blank}");
+            }
+        }
+        for why in ["thread_gone", "history_changed", "handover_lost"] {
+            assert_eq!(kept(json!({ "not_sent": why })), None, "{why}");
+        }
+        let done = json!({ "end": { "status": "completed" }, "thread_id": " " });
+        assert_eq!(
+            kept(done),
+            None,
+            "a blank name must not replace the known one"
+        );
     }
 
     #[tokio::test]

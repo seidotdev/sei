@@ -1096,6 +1096,22 @@ mod queue {
     }
 
     #[test]
+    fn a_stop_meant_for_a_turn_that_is_over_leaves_the_next_one_and_the_queue_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, first) = open(&dir.path().join("space"));
+        send(&pool, &first, "a", "a");
+        let waits = send(&pool, &first, "b", "b");
+        end(&pool, &first, Outcome::Succeeded, Some("u1"));
+        let (second, _) = next(&pool, &first).unwrap();
+        let running = Some(second.physical_session_id);
+        let stop = |turn| block_on(pool.pause_queue(first.session_id, turn)).unwrap();
+        assert_eq!(stop(Some(first.physical_session_id)), running);
+        assert_eq!(status(&pool, waits), Pending);
+        assert_eq!(stop(running), running);
+        assert_eq!(status(&pool, waits), Paused);
+    }
+
+    #[test]
     fn a_request_already_let_in_stops_at_its_next_step_once_its_device_is_revoked() {
         use sei_store::{BranchStore, DeviceStore, TimelineStore};
         use sei_types::schema::{GrantTarget, PairedDevice, Permission, RevocationReason};
@@ -1136,7 +1152,7 @@ mod queue {
             ]
         };
         assert!(all(&reads).iter().all(Result::is_ok));
-        block_on(writes.pause_queue(first.session_id)).unwrap();
+        block_on(writes.pause_queue(first.session_id, None)).unwrap();
         block_on(writes.resume_queue(first.session_id)).unwrap();
         // What it may do is part of what is checked, not only who it is.
         let err = block_on(pool.acting(reader, write, target, false).recall(waits)).unwrap_err();

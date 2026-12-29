@@ -1368,7 +1368,12 @@ pub trait QueueStore {
     /// nothing about the outcome and never sends the input again.
     async fn review(&self, item: crate::id::QueueItemId) -> StoreResult<QueueEntry>;
     /// Keep the waiting inputs from being sent until the queue is resumed.
-    async fn pause_queue(&self, session: AgentId) -> StoreResult<()>;
+    /// With `turn`, only while that one runs. Returns the turn that does.
+    async fn pause_queue(
+        &self,
+        session: AgentId,
+        turn: Option<PhysicalSessionId>,
+    ) -> StoreResult<Option<PhysicalSessionId>>;
     /// Check the origin's current rights, then commit the input, its dispatch intent and a new
     /// vendor session together. `None` when it is not the first waiting input or nothing may
     /// be sent now. An input whose origin lost its rights is paused instead.

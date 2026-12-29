@@ -153,6 +153,27 @@ fn every_run_of_a_task_uses_its_session_and_a_fresh_start_tells_the_model_nothin
 }
 
 #[test]
+fn a_stop_for_another_turn_stops_nothing() {
+    let (dir, project, log, _up) = ready();
+    let dir = dir.path();
+    let task = create(dir, &project, &["Long fake:hang"]);
+    let (code, result, said) = run(dir, &task, &["--no-wait"]);
+    assert_eq!(code, 0, "{said}");
+    let id = result["session"]["session_id"].as_str().unwrap();
+    let turn = result["session"]["physical_session_id"].as_str().unwrap();
+    wait_for("the run to be at work", || !turns(&log).is_empty());
+    let other = "psn_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let out = sei(dir, "hang", &["stop", id, "--turn", other]);
+    assert!(!out.status.success());
+    let said = text(&out.stderr);
+    assert!(said.contains("nothing was stopped"), "{said}");
+    assert_eq!(ended(dir, &task), ["running"]);
+    let out = sei(dir, "hang", &["stop", id, "--turn", turn]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    wait_for("the run to end", || ended(dir, &task) == ["cancelled"]);
+}
+
+#[test]
 fn a_task_has_one_run_at_a_time_and_one_nobody_saw_end_is_looked_at_first() {
     let (dir, project, log, _up) = ready();
     let dir = dir.path();

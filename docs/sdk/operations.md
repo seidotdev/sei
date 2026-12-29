@@ -160,7 +160,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `agent.queue_recall` | command | `workspace.write` | `queue_item_id` | Take a message back that was not sent yet |
 | `agent.queue_resume` | command | `workspace.write` * | `target`, `reviewed?`, `discard?` | Send on after a stop. `reviewed` names the message whose end nobody knows and that you looked at; `discard` drops all that waits |
 | `agent.steer` | command | `workspace.write` * | `queue_item_id`, `turn?` | Make a waiting message guidance for the turn under way |
-| `session.stop` | command | `workspace.write` | `session_id` | Stop the turn and what it left in the background. Takes a full ID |
+| `session.stop` | command | `workspace.write` | `session_id`, `expected_turn_id?` | Stop the turn and what it left in the background. Takes a full ID. With `expected_turn_id`, a turn that is over is refused with `CONFLICT` and `current_turn_id` in the details, and nothing is stopped or paused. A stop button sends the turn it was shown for |
 | `agent.ask` | observe | `workspace.write` * | `target`, `mode`, `question`, `earlier?`, `harness?`, `model?` | Ask in private. `mode` is `ephemeral` for a Bot, or `btw` beside any Session. Nothing is kept. `earlier` lists pairs of a question and its answer |
 | `agent.switch_provider` | command | `workspace.write` * | `target`, `harness`, `model?` | Go on with another coding CLI from the next turn on. For a Bot, use `bot.change` with `choose` |
 | `agent.fork` | command | `workspace.write` | `target`, `at_seq`, `code?` | A new Session with the history up to there, and with the files as they were if `code` |

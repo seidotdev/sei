@@ -331,6 +331,9 @@ enum Command_ {
     /// Stop the running turn of one Session. Only a full Session ID is accepted.
     Stop {
         session_id: String,
+        /// Only if this turn still runs; else nothing is stopped or paused.
+        #[arg(long, value_name = "ID")]
+        turn: Option<String>,
     },
     /// Continue a Session's vendor thread with another prompt, sent once it resumed.
     Resume {
@@ -1176,7 +1179,7 @@ fn run() -> ExitCode {
                 follow: live,
                 positions,
             } => return follow(&home, &target, live, positions).await,
-            Command_::Stop { session_id } => return stop_session(&home, &session_id).await,
+            Command_::Stop { session_id, turn } => return stop_session(&home, &session_id, turn).await,
             Command_::Resume {
                 session_id,
                 prompt,
@@ -1687,7 +1690,8 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             let text = |v: &serde_json::Value| line(v.as_str().unwrap_or_default());
             println!("{}  {}", text(&to["session_id"]), next_line(&to["next"]));
             if now && to["status"] == "running" {
-                return stop_session(home, to["session_id"].as_str().unwrap_or_default()).await;
+                return stop_session(home, to["session_id"].as_str().unwrap_or_default(), None)
+                    .await;
             }
             return Ok(());
         }
@@ -2218,10 +2222,17 @@ fn waited(item: &serde_json::Value) -> Result<(), (u8, String)> {
     Err((1, format!("{}{next}", queue_line(item))))
 }
 
-async fn stop_session(home: &Path, session_id: &str) -> Result<(), (u8, String)> {
+async fn stop_session(
+    home: &Path,
+    session_id: &str,
+    turn: Option<String>,
+) -> Result<(), (u8, String)> {
     let mut connection = open(home).await.map_err(fail)?;
     let result = connection
-        .call("session.stop", json!({ "session_id": session_id }))
+        .call(
+            "session.stop",
+            json!({ "session_id": session_id, "expected_turn_id": turn }),
+        )
         .await
         .map_err(fail)?;
     println!("{result}");
