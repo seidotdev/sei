@@ -473,6 +473,80 @@ async fn worktree_creation_writes_metadata_never_index_and_isolates_siblings() {
 }
 
 #[tokio::test]
+async fn cleanup_names_work_that_git_status_does_not_show() {
+    let s = space();
+    let root = repo(&s.dir, "app", &[("a.txt", "a")]);
+    let lib = repo(&s.dir, "lib", &[("b.txt", "b")]);
+    let project = s.project(&root, "app").await;
+    let made = (s.workspaces)
+        .create(
+            &StoreCaller::Host,
+            project,
+            Some("task".into()),
+            CheckoutKind::Worktree,
+            false,
+            None,
+            vec![],
+            "k1".into(),
+        )
+        .await;
+    let w = made.unwrap().workspace;
+    let wt = PathBuf::from(&w.root_path);
+    s.own(&w.checkout_id.to_string());
+    let archive =
+        || (s.workspaces).archive(&StoreCaller::Host, w.workspace_id, ACTOR, "done", false);
+    let lost = async |what: &str| {
+        let e = archive().await.expect_err(what);
+        let lost = e.details.unwrap()["losses"][0].clone();
+        assert!(
+            lost[what].as_array().is_some_and(|l| l.len() == 1),
+            "{lost}"
+        );
+        lost[what][0].as_str().unwrap().to_owned()
+    };
+
+    // The commits of its branch, while something else is checked out.
+    git(&wt, &["commit", "-qm", "on the branch", "--allow-empty"]);
+    git(&wt, &["checkout", "-q", "--detach", "HEAD~1"]);
+    assert!(lost("unpushed").await.ends_with("on the branch"));
+    git(&wt, &["checkout", "-q", w.branch.as_deref().unwrap()]);
+    git(&wt, &["push", "-q", "origin", "HEAD"]);
+
+    // A merge that changes no file and is not finished.
+    git(&root, &["commit", "-qm", "elsewhere", "--allow-empty"]);
+    let other = git(&root, &["rev-parse", "HEAD"]);
+    git(
+        &wt,
+        &["merge", "-q", "--no-commit", "--no-ff", other.trim()],
+    );
+    assert_eq!(lost("uncommitted").await, "MERGE_HEAD (not finished)");
+    git(&wt, &["merge", "--abort"]);
+
+    // A commit in a submodule whose own server never got it.
+    let from = lib.to_str().unwrap();
+    let allow = "protocol.file.allow=always";
+    git(
+        &wt,
+        &["-c", allow, "submodule", "--quiet", "add", from, "lib"],
+    );
+    git(
+        &wt.join("lib"),
+        &["commit", "-qm", "in lib", "--allow-empty"],
+    );
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-qm", "use lib"]);
+    git(&wt, &["push", "-q", "origin", "HEAD"]);
+    assert!(lost("unpushed").await.ends_with("in lib"));
+    assert!(wt.exists());
+
+    git(
+        &wt.join("lib"),
+        &["push", "-q", "origin", "HEAD:refs/heads/kept"],
+    );
+    assert!(matches!(archive().await.unwrap().disk, Disk::Deleted));
+}
+
+#[tokio::test]
 async fn shared_checkout_archive_enforces_refcount_loss_manifest_actor_and_quarantine() {
     let s = space();
     let root = repo(&s.dir, "app", &[("a.txt", "a")]);

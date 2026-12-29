@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Loss {
     pub path: String,
-    /// Changed, staged, untracked, assume-unchanged and skip-worktree files.
+    /// Changed, staged, untracked, assume-unchanged and skip-worktree files, and what Git is in
+    /// the middle of.
     pub uncommitted: Vec<String>,
     /// Commits only this checkout's branch holds: on no remote, tag or other branch.
     pub unpushed: Vec<String>,
@@ -46,7 +47,9 @@ pub fn inspect(root: &Path, wt: &Path, branch: &str) -> Loss {
         path: wt.to_string_lossy().into_owned(),
         ..Loss::default()
     };
-    if let Err(e) = fill(&mut loss, wt, branch).and_then(|()| inner(&mut loss, root, wt, branch)) {
+    if let Err(e) =
+        fill(&mut loss, wt, Some(branch)).and_then(|()| inner(&mut loss, root, wt, branch))
+    {
         loss.unreadable = Some(e.to_string());
     }
     loss
@@ -65,26 +68,31 @@ fn inner(loss: &mut Loss, root: &Path, wt: &Path, branch: &str) -> std::io::Resu
         .filter(|at| *at != wt && at.starts_with(&root))
         .collect();
     for at in found {
-        let mut held = Loss::default();
-        fill(&mut held, &at, branch)?;
-        let name = at.strip_prefix(&wt).unwrap_or(&at);
-        let files = held.uncommitted.iter();
-        let files = files.map(|file| {
-            let file = name.join(file).to_string_lossy().into_owned();
-            match name.is_relative() {
-                true => file.replace(std::path::MAIN_SEPARATOR, "/"),
-                false => file,
-            }
-        });
-        loss.uncommitted.extend(files);
-        for commit in held.unpushed {
-            if !loss.unpushed.contains(&commit) {
-                loss.unpushed.push(commit);
-            }
-        }
+        add(loss, &at, Some(branch), at.strip_prefix(&wt).unwrap_or(&at))?;
     }
     loss.uncommitted.truncate(LIMIT);
     loss.unpushed.truncate(LIMIT);
+    Ok(())
+}
+
+/// Add what the checkout `at` holds, its files under `name`.
+fn add(loss: &mut Loss, at: &Path, branch: Option<&str>, name: &Path) -> std::io::Result<()> {
+    let mut held = Loss::default();
+    fill(&mut held, at, branch)?;
+    let files = held.uncommitted.iter();
+    let files = files.map(|file| {
+        let file = name.join(file).to_string_lossy().into_owned();
+        match name.is_relative() {
+            true => file.replace(std::path::MAIN_SEPARATOR, "/"),
+            false => file,
+        }
+    });
+    loss.uncommitted.extend(files);
+    for commit in held.unpushed {
+        if !loss.unpushed.contains(&commit) {
+            loss.unpushed.push(commit);
+        }
+    }
     Ok(())
 }
 
@@ -113,7 +121,18 @@ pub fn uncommitted(wt: &Path) -> std::io::Result<Vec<String>> {
     Ok(paths)
 }
 
-fn fill(loss: &mut Loss, wt: &Path, branch: &str) -> std::io::Result<()> {
+/// What Git keeps of a command it is in the middle of. A rebase also holds the changes it put aside.
+const UNFINISHED: [&str; 6] = [
+    "rebase-merge",
+    "rebase-apply",
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+];
+
+/// Without a `branch`, the whole repository of `wt` goes with it.
+fn fill(loss: &mut Loss, wt: &Path, branch: Option<&str>) -> std::io::Result<()> {
     loss.uncommitted = uncommitted(wt)?;
     // `ls-files -v` marks assume-unchanged with a lower-case tag and skip-worktree with `S`.
     for line in git(wt, &["ls-files", "-v"])?.lines() {
@@ -123,42 +142,46 @@ fn fill(loss: &mut Loss, wt: &Path, branch: &str) -> std::io::Result<()> {
             loss.uncommitted.push(file.to_owned());
         }
     }
-    if crate::sandbox::Sandbox::of(wt)?.is_some() {
-        // Its whole repository goes with it, not only this branch.
-        let args = [
-            "log",
-            "--max-count=50",
-            "--format=%h %s",
-            "--exclude=refs/sei/*",
-            "--all",
-            "HEAD",
-            "--not",
-            "--remotes",
-        ];
-        let unpushed = git(wt, &args)?;
-        loss.unpushed.extend(unpushed.lines().map(str::to_owned));
-        loss.uncommitted.truncate(LIMIT);
-        return Ok(());
+    for name in UNFINISHED {
+        if wt
+            .join(git(wt, &["rev-parse", "--git-path", name])?)
+            .exists()
+        {
+            loss.uncommitted.push(format!("{name} (not finished)"));
+        }
     }
-    let others: Vec<String> = git(wt, &["for-each-ref", "--format=%(refname)", "refs/heads"])?
-        .lines()
-        .filter(|r| *r != format!("refs/heads/{branch}"))
+    let mut args: Vec<String> = ["log", "--max-count=50", "--format=%h %s", "HEAD"]
         .map(str::to_owned)
-        .collect();
-    let mut args = vec![
-        "log".to_owned(),
-        format!("--max-count={LIMIT}"),
-        "--format=%h %s".to_owned(),
-        "HEAD".to_owned(),
-        "--not".to_owned(),
-        "--remotes".to_owned(),
-        "--tags".to_owned(),
-    ];
-    // Every name after `--not` is excluded: this branch's commits that no other ref holds.
-    args.extend(others);
+        .into();
+    match branch {
+        Some(branch) if crate::sandbox::Sandbox::of(wt)?.is_none() => {
+            // The branch goes too, and `HEAD` need not be on it.
+            let own = format!("refs/heads/{branch}");
+            let heads = git(wt, &["for-each-ref", "--format=%(refname)", "refs/heads"])?;
+            let (own, others): (Vec<&str>, Vec<&str>) = heads.lines().partition(|r| *r == own);
+            args.extend(own.into_iter().map(str::to_owned));
+            args.extend(["--not", "--remotes", "--tags"].map(str::to_owned));
+            // Every name after `--not` is excluded: commits that no other ref holds.
+            args.extend(others.into_iter().map(str::to_owned));
+        }
+        _ => {
+            args.extend(["--exclude=refs/sei/*", "--all", "--not", "--remotes"].map(str::to_owned))
+        }
+    }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     loss.unpushed
         .extend(git(wt, &args)?.lines().map(str::to_owned));
+    // A submodule's repository is kept with the worktree. Its commits can be on no server while
+    // `git status` calls it clean.
+    for entry in git(wt, &["ls-files", "--stage", "-z"])?.split('\0') {
+        if let Some((mode, name)) = entry.split_once('\t')
+            && mode.starts_with("160000 ")
+            && wt.join(name).join(".git").exists()
+        {
+            add(loss, &wt.join(name), None, Path::new(name))?;
+        }
+    }
     loss.uncommitted.truncate(LIMIT);
+    loss.unpushed.truncate(LIMIT);
     Ok(())
 }
