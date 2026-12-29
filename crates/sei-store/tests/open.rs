@@ -202,7 +202,7 @@ fn uncertain_commit_closes_the_pool_to_reads_and_writes() {
 #[test]
 fn initial_schema_guards_history_and_preserves_the_reset_boundary() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(include_str!("../migrations/0001_initial.sql"))
+    db.execute_batch(include_str!(concat!(env!("OUT_DIR"), "/0001_initial.sql")))
         .unwrap();
     db.execute("INSERT INTO work_items(id,kind,origin_role,title,created_at,updated_at) VALUES(?,'task','member','test','now','now')", [ROOT]).unwrap();
     let count = |kind: &str| {
@@ -273,7 +273,10 @@ fn initial_schema_guards_history_and_preserves_the_reset_boundary() {
 #[test]
 fn migration_matches_its_published_digest() {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(include_bytes!("../migrations/0001_initial.sql"));
+    let digest = Sha256::digest(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/0001_initial.sql"
+    )));
     assert_eq!(
         format!("{digest:x}"),
         include_str!("../migrations/0001_initial.sha256").trim()
@@ -601,10 +604,13 @@ fn populated_run_database() -> (tempfile::TempDir, std::path::PathBuf, Connectio
     sei_os::fs::home(&space).unwrap();
     let path = space.join("sei.db");
     let db = Connection::open(&path).unwrap();
-    db.execute_batch(include_str!("../migrations/0001_initial.sql"))
+    db.execute_batch(include_str!(concat!(env!("OUT_DIR"), "/0001_initial.sql")))
         .unwrap();
-    db.execute_batch(include_str!("../migrations/0002_run_engine.sql"))
-        .unwrap();
+    db.execute_batch(include_str!(concat!(
+        env!("OUT_DIR"),
+        "/0002_run_engine.sql"
+    )))
+    .unwrap();
     db.execute_batch(include_str!("fixtures/legacy_append.sql"))
         .unwrap();
     db.execute_batch("PRAGMA application_id=0x53454931; PRAGMA user_version=3;")
@@ -777,7 +783,7 @@ fn migration_0002_adds_run_engine_tables_and_work_item_columns_without_touching_
             .map(Result::unwrap)
             .collect()
     };
-    db.execute_batch(include_str!("../migrations/0001_initial.sql"))
+    db.execute_batch(include_str!(concat!(env!("OUT_DIR"), "/0001_initial.sql")))
         .unwrap();
     // A Bot, a Session of it under one Goal, and a Task written before the upgrade.
     db.execute_batch(
@@ -792,8 +798,11 @@ fn migration_0002_adds_run_engine_tables_and_work_item_columns_without_touching_
     )
     .unwrap();
     let (tables, triggers) = (names("table"), names("trigger"));
-    db.execute_batch(include_str!("../migrations/0002_run_engine.sql"))
-        .unwrap();
+    db.execute_batch(include_str!(concat!(
+        env!("OUT_DIR"),
+        "/0002_run_engine.sql"
+    )))
+    .unwrap();
     let added: Vec<_> = (names("table").into_iter())
         .filter(|name| !tables.contains(name))
         .collect();
@@ -930,10 +939,10 @@ fn migration_0002_adds_run_engine_tables_and_work_item_columns_without_touching_
 fn the_governance_migration_ends_with_34_tables() {
     let db = Connection::open_in_memory().unwrap();
     for sql in [
-        include_str!("../migrations/0001_initial.sql"),
-        include_str!("../migrations/0002_run_engine.sql"),
-        include_str!("../migrations/0003_session_seals.sql"),
-        include_str!("../migrations/0004_governance_ledgers.sql"),
+        include_str!(concat!(env!("OUT_DIR"), "/0001_initial.sql")),
+        include_str!(concat!(env!("OUT_DIR"), "/0002_run_engine.sql")),
+        include_str!(concat!(env!("OUT_DIR"), "/0003_session_seals.sql")),
+        include_str!(concat!(env!("OUT_DIR"), "/0004_governance_ledgers.sql")),
     ] {
         db.execute_batch(sql).unwrap();
     }

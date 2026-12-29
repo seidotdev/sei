@@ -1053,7 +1053,7 @@ fn upgrading_the_previous_layout_preserves_history_and_rolls_back_failed_ddl() {
     use sei_types::error::ErrorCode;
     use sha2::{Digest, Sha256};
     // Reconstruct the exact pre-proof SQL. The pinned digest guards against fixture drift.
-    let previous: String = include_str!("../migrations/0001_initial.sql")
+    let previous: String = include_str!(concat!(env!("OUT_DIR"), "/0001_initial.sql"))
         .split_inclusive('\n')
         .filter(|line| !line.contains("batch_request_sha256"))
         .collect();
@@ -1202,7 +1202,7 @@ fn interim_inline_layout_keeps_the_original_proof_and_requires_its_guard() {
     sei_os::fs::home(&old).unwrap();
     drop(db);
     let db = Connection::open(old.join("sei.db")).unwrap();
-    db.execute_batch(include_str!("../migrations/0001_initial.sql"))
+    db.execute_batch(include_str!(concat!(env!("OUT_DIR"), "/0001_initial.sql")))
         .unwrap();
     db.execute(
         "ATTACH ? AS populated",

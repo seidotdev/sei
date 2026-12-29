@@ -6,14 +6,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) const INITIAL: &str = include_str!("../../migrations/0001_initial.sql");
+pub(super) const INITIAL: &str = include_str!(concat!(env!("OUT_DIR"), "/0001_initial.sql"));
 const APPLICATION: i64 = 0x53454931;
 /// Of the format that this version of Sei writes.
 pub const DATABASE_VERSION: i64 = 2 + LATER.len() as i64;
 /// Free space that a write leaves alone.
 pub(super) const RESERVE: u64 = 128 * 1024 * 1024;
-const BATCH_PROOF: &str = include_str!("../../migrations/0001_upgrade_batch_proof.sql");
-const RUN_ENGINE: &str = include_str!("../../migrations/0002_run_engine.sql");
+const BATCH_PROOF: &str = include_str!(concat!(env!("OUT_DIR"), "/0001_upgrade_batch_proof.sql"));
+const RUN_ENGINE: &str = include_str!(concat!(env!("OUT_DIR"), "/0002_run_engine.sql"));
 
 fn legacy_needs_batch_proof(db: &Connection, version: i64) -> Result<bool> {
     let found = layout(db)?;
@@ -112,6 +112,13 @@ pub(super) fn read_only(path: &Path) -> Result<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?)
+}
+
+/// To read what belongs together, while another process may be making or upgrading it.
+fn snapshot(path: &Path) -> Result<Connection> {
+    let db = read_only(path)?;
+    db.execute_batch("BEGIN")?;
+    Ok(db)
 }
 
 pub(super) fn configure(db: &Connection, writable: bool) -> Result<()> {
@@ -244,7 +251,7 @@ pub(super) fn inspect(path: &Path) -> Result<i64> {
         Err(e) => return Err(e.into()),
     };
     check_sidecars(path)?;
-    let reader = read_only(path)?;
+    let reader = snapshot(path)?;
     let id: i64 = reader.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i64 = reader.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if id != APPLICATION && !(empty && id == 0 && version == 0) {
@@ -313,12 +320,17 @@ pub(super) fn with_log(
     Ok(db)
 }
 
+/// What makes an empty file a database of Sei's. All at once: whoever looks in between, or after a
+/// crash there, would take it for another application's.
+const MARK: &str = "BEGIN; PRAGMA auto_vacuum=INCREMENTAL; \
+                    PRAGMA application_id=0x53454931; COMMIT;";
+
 pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
     let version = inspect(path)?;
     super::pool::private_file(path)?;
     let mut db = with_log(path, |db| {
         if version == 0 {
-            db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA application_id=0x53454931;")?;
+            db.execute_batch(MARK)?;
         }
         Ok(())
     })?;
@@ -346,40 +358,40 @@ pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
 /// Each leads from one version to the next. One that was published is never changed.
 const LATER: [&str; 35] = [
     RUN_ENGINE,
-    include_str!("../../migrations/0003_session_seals.sql"),
-    include_str!("../../migrations/0004_governance_ledgers.sql"),
-    include_str!("../../migrations/0005_queue_origin.sql"),
-    include_str!("../../migrations/0006_usage_details.sql"),
-    include_str!("../../migrations/0007_fork_reset.sql"),
-    include_str!("../../migrations/0008_goal_limits.sql"),
-    include_str!("../../migrations/0009_duties.sql"),
-    include_str!("../../migrations/0010_purge_grants.sql"),
-    include_str!("../../migrations/0011_budgets.sql"),
-    include_str!("../../migrations/0012_bots.sql"),
-    include_str!("../../migrations/0013_cards.sql"),
-    include_str!("../../migrations/0014_takeover.sql"),
-    include_str!("../../migrations/0015_observed.sql"),
-    include_str!("../../migrations/0016_attention.sql"),
-    include_str!("../../migrations/0017_workers.sql"),
-    include_str!("../../migrations/0018_memory.sql"),
-    include_str!("../../migrations/0019_trace.sql"),
-    include_str!("../../migrations/0020_plugins.sql"),
-    include_str!("../../migrations/0021_plugin_hooks.sql"),
-    include_str!("../../migrations/0022_harness_checks.sql"),
-    include_str!("../../migrations/0023_plugin_requests.sql"),
-    include_str!("../../migrations/0024_plugin_versions.sql"),
-    include_str!("../../migrations/0025_plugin_notes.sql"),
-    include_str!("../../migrations/0026_plugin_panels.sql"),
-    include_str!("../../migrations/0027_attachments_accounts.sql"),
-    include_str!("../../migrations/0028_device_rights.sql"),
-    include_str!("../../migrations/0029_panels.sql"),
-    include_str!("../../migrations/0030_drafts.sql"),
-    include_str!("../../migrations/0031_client_calls.sql"),
-    include_str!("../../migrations/0032_push.sql"),
-    include_str!("../../migrations/0033_plugin_retries.sql"),
-    include_str!("../../migrations/0034_request_devices.sql"),
-    include_str!("../../migrations/0035_endpoint_id.sql"),
-    include_str!("../../migrations/0036_local_owner.sql"),
+    include_str!(concat!(env!("OUT_DIR"), "/0003_session_seals.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0004_governance_ledgers.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0005_queue_origin.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0006_usage_details.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0007_fork_reset.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0008_goal_limits.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0009_duties.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0010_purge_grants.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0011_budgets.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0012_bots.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0013_cards.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0014_takeover.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0015_observed.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0016_attention.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0017_workers.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0018_memory.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0019_trace.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0020_plugins.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0021_plugin_hooks.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0022_harness_checks.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0023_plugin_requests.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0024_plugin_versions.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0025_plugin_notes.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0026_plugin_panels.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0027_attachments_accounts.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0028_device_rights.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0029_panels.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0030_drafts.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0031_client_calls.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0032_push.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0033_plugin_retries.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0034_request_devices.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0035_endpoint_id.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0036_local_owner.sql")),
 ];
 
 /// How many of [`LATER`] a database of this version has behind it. The first leads to version 3.
@@ -446,6 +458,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_new_database_is_seis_from_its_first_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sei.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(MARK).unwrap();
+        let header = fs::read(&path).unwrap();
+        // SQLite counts there how often the file was changed.
+        assert_eq!(header[24..28], 1u32.to_be_bytes());
+        let number = |name| db.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
+        assert_eq!(number("application_id").unwrap(), APPLICATION);
+        assert_eq!(number("auto_vacuum").unwrap(), 2);
+    }
+
+    #[test]
+    fn a_database_made_meanwhile_is_not_read_as_half_of_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sei.db");
+        fs::write(&path, "").unwrap();
+        let reader = snapshot(&path).unwrap();
+        let number = |name| reader.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
+        assert_eq!(number("application_id").unwrap(), 0);
+        let maker = Connection::open(&path).unwrap();
+        maker.busy_timeout(std::time::Duration::ZERO).unwrap();
+        // It may have to wait for the reader.
+        let _ = maker.execute_batch(MARK);
+        let _ = maker.execute_batch("PRAGMA user_version=2");
+        assert_eq!(number("user_version").unwrap(), 0);
+    }
+
+    #[test]
     fn upgrading_seal_and_governance_layouts_preserves_the_deletion_boundary() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(INITIAL).unwrap();
@@ -465,8 +507,11 @@ mod tests {
         );
         assert!(db.execute("DELETE FROM timeline_events", []).is_err());
 
-        db.execute_batch(include_str!("../../migrations/0003_session_seals.sql"))
-            .unwrap();
+        db.execute_batch(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/0003_session_seals.sql"
+        )))
+        .unwrap();
         db.pragma_update(None, "user_version", 4).unwrap();
         // A catalog entry already present when the governance migration starts.
         db.execute("INSERT INTO session_seals(seal_id,agent_id,segment_id,first_seq,last_seq,last_stream_seq,
@@ -513,14 +558,14 @@ mod tests {
             .split_inclusive('\n')
             .filter(|line| !line.contains("batch_request_sha256"))
             .collect();
-        let proof = include_str!("../../migrations/0001_upgrade_batch_proof.sql");
+        let proof = include_str!(concat!(env!("OUT_DIR"), "/0001_upgrade_batch_proof.sql"));
         for initial in [INITIAL.to_owned(), legacy + proof] {
             let mut db = Connection::open_in_memory().unwrap();
             for part in [
                 initial.as_str(),
                 RUN_ENGINE,
-                include_str!("../../migrations/0003_session_seals.sql"),
-                include_str!("../../migrations/0004_governance_ledgers.sql"),
+                include_str!(concat!(env!("OUT_DIR"), "/0003_session_seals.sql")),
+                include_str!(concat!(env!("OUT_DIR"), "/0004_governance_ledgers.sql")),
                 include_str!("../../tests/fixtures/legacy_append.sql"),
             ] {
                 db.execute_batch(part).unwrap();

@@ -117,7 +117,7 @@ impl Space {
     fn sei(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_sei"));
         command.arg("--home").arg(self.at("space")).args(args);
-        command.env("USERPROFILE", self.at("user"));
+        command.env("USERPROFILE", self.at("user")).env_remove("CI");
         command.env("LOCALAPPDATA", self.at("user"));
         command.env("SEI_CODEX_BIN", self.at("codex/codex.exe"));
         for other in ["SEI_CLAUDE_BIN", "SEI_PI_BIN", "SEI_OPENCODE_BIN"] {

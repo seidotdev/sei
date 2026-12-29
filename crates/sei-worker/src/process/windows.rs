@@ -282,11 +282,17 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        for _ in 0..200 {
+        // PowerShell alone can take 20 seconds to start.
+        for _ in 0..600 {
             if dir.path().join("ready").exists() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !dir.path().join("ready").exists() {
+            owner.kill().unwrap();
+            owner.wait().unwrap();
+            panic!("the owner did not get ready");
         }
         let left = std::fs::read_to_string(dir.path().join("pid")).unwrap();
         let left = left.trim().parse().unwrap();
