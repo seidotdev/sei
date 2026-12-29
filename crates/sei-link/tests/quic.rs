@@ -2126,9 +2126,11 @@ async fn a_space_that_was_opened_anew_at_the_same_relay_is_soon_found_there_agai
 
     let mut over = spaces::connect(&*home, "work").await.unwrap();
     gone.shutdown_background();
+    // The device looks from 8 s on, and what it sent then is not sent again before it stops at 12 s.
+    sleep(Duration::from_millis(11_300)).await;
     let (later, _) = open().await;
     // The library itself takes half a minute.
-    let ended = timeout(SOON * 15, over.hear("nothing")).await;
+    let ended = timeout(SOON * 3, over.hear("nothing")).await;
     assert!(ended.expect("it stays").is_err());
     let next = timeout(SOON * 3, spaces::connect(&*home, "work")).await;
     next.expect("it takes long").unwrap();

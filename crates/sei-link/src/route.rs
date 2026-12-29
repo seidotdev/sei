@@ -27,6 +27,9 @@ const HANDOVER: Duration = Duration::from_secs(30);
 /// How long before the others the relay is asked that led to the Space last.
 const AHEAD: Duration = Duration::from_secs(1);
 
+/// How often a relay is asked for a Space that is silent.
+const AGAIN: Duration = Duration::from_secs(1);
+
 /// Through which relay each Space was reached last.
 // shortcut: only as long as the process runs. A command that starts while the first relay is gone
 // looks there first, for a few seconds.
@@ -164,7 +167,6 @@ impl Route {
             if silent < SILENT {
                 continue;
             }
-            silent = 0;
             // A relay can take long to fail, and none of them has a say about the other ways.
             let at_a_relay = async {
                 match decided() {
@@ -214,8 +216,18 @@ impl Route {
     /// The first relay that leads to the Space, or what one decided about this device. That can be the
     /// relay in use as well: a Space that was opened anew there knows nothing of an old connection.
     async fn at_a_relay(&self) -> Result<Found, String> {
-        let looks = self.relays.iter().map(|relay| async move {
+        // A Space that opens its relays anew comes there while it is looked for. What was sent before
+        // that is lost, and the library sends it again after 1, 3 and 7 s.
+        let mut looks = Vec::new();
+        for wait in (0..)
+            .map(|n| AGAIN * n)
+            .take_while(|wait| *wait < HEAD_START)
+        {
+            looks.extend(self.relays.iter().map(|relay| (wait, relay)));
+        }
+        let looks = looks.into_iter().map(|(wait, relay)| async move {
             let leads = async {
+                sleep(wait).await;
                 let (peer, probe) = self.look(relay, &[]).await?;
                 let leads = probe.comes_through(&relay.url).await;
                 probe.close();
