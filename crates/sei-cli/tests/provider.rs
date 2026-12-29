@@ -1,5 +1,6 @@
 //! Finding, installing and checking vendor CLIs, with a stand-in for `curl` and a private home:
 //! nothing here reaches the network or the CLIs installed on this machine.
+#![cfg(unix)]
 use std::{
     fs,
     os::unix::fs::PermissionsExt,

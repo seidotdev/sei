@@ -13,6 +13,7 @@ use sei_link::{
     spaces::{self, Known},
     streams::{self, Opener, Stream},
 };
+use sei_os::net::{UnixListener, UnixStream};
 use sei_types::{error::ErrorCode, store::HostFacts};
 use sei_worker::{
     carry::{self, State},
@@ -24,7 +25,6 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io::{self, SeekFrom},
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -34,7 +34,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncSeekExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
     process::Child,
     sync::watch,
 };
@@ -134,10 +133,7 @@ fn no(why: impl Into<String>) -> io::Error {
 }
 
 fn private(dir: &Path) -> io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
+    sei_os::fs::home(dir)
 }
 
 /// Serve the Space that this machine is paired with, for as long as `stop` does not resolve.
@@ -147,6 +143,12 @@ pub async fn run(
     share: Share,
     stop: impl Future<Output = ()>,
 ) -> io::Result<()> {
+    if cfg!(windows) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows itself cannot work for a Space on another machine yet; pair WSL instead",
+        ));
+    }
     private(state)?;
     let state = state.canonicalize()?;
     let lock = File::create(state.join("lock"))?;
@@ -155,6 +157,9 @@ pub async fn run(
     let config = crate::Config::read(&state)?;
     sandbox::share(&state, &config.sandbox.read)?;
     share.hold(&state)?;
+    for own in [crate::daemon::TMP, Post::DIR] {
+        sei_os::fs::below(&state, own)?;
+    }
     if Post::at(&state, "0123456789").socket().as_os_str().len() > crate::worker::MAX_SOCKET_PATH {
         return Err(no(
             "the path of that directory is too long; choose a shorter one",
@@ -190,9 +195,15 @@ pub async fn run(
 /// Stay connected. Returns why it does not make sense any more.
 async fn connect(machine: &Arc<Machine>) -> io::Error {
     let mut wait = Duration::from_millis(250);
-    let mut said = false;
+    let (mut said, mut turned) = (false, None);
+    let decided = |why: LinkError| {
+        crate::log!(
+            "sei: {why}. This machine asks no relay any more until it gets another grant or starts again. \
+             Until then it looks for the Space directly."
+        );
+    };
     loop {
-        match spaces::work(&machine.state, SPACE).await {
+        match spaces::work(&machine.state, SPACE, &mut turned).await {
             Ok((space, known)) => {
                 let known = Arc::new(known);
                 let (opener, mut asked) = streams::of(space.clone());
@@ -206,18 +217,31 @@ async fn connect(machine: &Arc<Machine>) -> io::Error {
                     }
                     tokio::spawn(serve(machine.clone(), known.clone(), stream));
                 }
-                match space.closed().await {
+                // Whoever keeps it keeps its endpoint, which goes on asking the relay.
+                *machine.space.lock().unwrap() = None;
+                let why = match space.closed().await {
                     LinkError::Refused(e) if !over_some_day(e.code) => {
                         return no(e.to_string());
                     }
-                    why if asks => crate::log!("sei: the connection ended: {why}"),
-                    _ => {}
+                    why @ LinkError::TurnedAway(_) => Some(why),
+                    why => {
+                        if asks {
+                            crate::log!("sei: the connection ended: {why}");
+                        }
+                        // Said while it went on directly. Its endpoint knows that, and ends with it.
+                        space.turned_away()
+                    }
+                };
+                if let Some(why) = why {
+                    decided(why);
+                    turned = Some((*known).clone());
                 }
             }
             Err(LinkError::Refused(e)) if !over_some_day(e.code) => {
                 return no(e.to_string());
             }
-            Err(e) if !std::mem::replace(&mut said, true) => {
+            Err(why @ LinkError::TurnedAway(_)) => decided(why),
+            Err(e) if turned.is_none() && !std::mem::replace(&mut said, true) => {
                 crate::log!("sei: the Space is out of reach, trying again: {e}");
             }
             Err(_) => {}
@@ -449,7 +473,7 @@ impl Machine {
             }
             Ask::Kill { id } => {
                 if let Some(worker) = self.at_work(&id) {
-                    crate::worker::kill(worker.pid);
+                    crate::worker::kill(worker.pid)?;
                 }
                 done
             }
@@ -466,9 +490,10 @@ impl Machine {
     }
 
     fn free(&self) -> io::Result<u64> {
-        let space = nix::sys::statvfs::statvfs(&self.state)?;
-        #[allow(clippy::unnecessary_cast)] // it is narrower on macOS
-        Ok(space.blocks_available() as u64 * space.fragment_size() as u64)
+        #[cfg(unix)]
+        return sei_os::fs::free(&self.state);
+        #[cfg(windows)]
+        return Err(io::ErrorKind::Unsupported.into());
     }
 
     async fn look(&self) -> io::Result<HostFacts> {
@@ -698,8 +723,9 @@ impl Machine {
             given["socket"] = json!(self.state.join(PROXY));
             values.push((sei_worker::proxy::VARIABLE.into(), given.to_string().into()));
         }
+        let tmp = sei_os::fs::below(&self.state, crate::daemon::TMP)?.join(id);
+        sei_os::fs::below(&self.state, Post::DIR)?;
         let post = Post::at(&self.state, id);
-        let tmp = self.state.join(crate::daemon::TMP).join(id);
         let window = Duration::from_secs(window);
         let mut child = command(&post, &tmp, values, window)?.spawn()?;
         let gone = || no("the Worker exited at start");
@@ -724,8 +750,7 @@ impl Machine {
         let near = UnixStream::connect(post.socket())
             .await
             .map_err(|_| no("that Worker is gone"))?;
-        let pid = (near.peer_cred()?.pid())
-            .and_then(|pid| u32::try_from(pid).ok())
+        let pid = (sei_os::net::process_of(&near)?)
             .ok_or_else(|| no("nobody knows which process that is"))?;
         // One that was suspended says nothing.
         sei_worker::process::suspend(pid, false).await?;
@@ -791,7 +816,7 @@ impl Machine {
         let mut how = end(STOP_GRACE).await;
         if how.is_none() {
             // It has not ended, so the PID is still its own.
-            crate::worker::kill(worker.pid);
+            let _ = crate::worker::kill(worker.pid);
             how = end(STOP_GRACE).await;
         }
         let mut gone = how.is_some();

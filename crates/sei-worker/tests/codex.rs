@@ -1,5 +1,6 @@
 //! The Codex driver against a fake `codex app-server`: transport, policy and process cleanup,
 //! without a vendor account.
+#![cfg(unix)]
 mod host;
 use sei_codex_app_server_client::ClientError;
 use sei_types::store::{Cause, Handover, Limit, Refused};

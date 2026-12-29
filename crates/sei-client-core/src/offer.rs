@@ -45,6 +45,16 @@ pub struct Paths {
     /// any relay by themselves.
     #[serde(default)]
     pub relay_url: Option<String>,
+    /// The other relays it waits at. An earlier version looks at `relay_url` only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_relays: Vec<String>,
+}
+
+impl Paths {
+    /// Every relay that it waits at.
+    pub fn relays(&self) -> impl Iterator<Item = &String> {
+        self.relay_url.iter().chain(&self.other_relays)
+    }
 }
 
 impl Offer {

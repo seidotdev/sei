@@ -598,12 +598,7 @@ fn assert_check_rejected(result: rusqlite::Result<usize>) {
 fn populated_run_database() -> (tempfile::TempDir, std::path::PathBuf, Connection) {
     let root = tempfile::tempdir().unwrap();
     let space = root.path().join("space");
-    fs::create_dir(&space).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&space, fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    sei_os::fs::home(&space).unwrap();
     let path = space.join("sei.db");
     let db = Connection::open(&path).unwrap();
     db.execute_batch(include_str!("../migrations/0001_initial.sql"))
@@ -617,6 +612,7 @@ fn populated_run_database() -> (tempfile::TempDir, std::path::PathBuf, Connectio
     (root, space, db)
 }
 
+#[cfg_attr(windows, ignore = "an older Space is nobody's there")]
 #[test]
 fn upgrading_a_populated_run_database_installs_seals_and_effect_constraints() {
     let (_root, space, db) = populated_run_database();
@@ -702,6 +698,7 @@ fn carried(db: &Connection) -> Vec<String> {
     .collect()
 }
 
+#[cfg_attr(windows, ignore = "an older Space is nobody's there")]
 #[test]
 fn an_upgrade_that_fails_leaves_the_space_and_a_copy_as_they_were() {
     let (root, space, db) = populated_run_database();

@@ -6,7 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Each needs only those before it.
-crates=(sei-transcript-ir sei-plugin sei-crypto sei-types sei-client-core sei-link sei-client)
+crates=(sei-transcript-ir sei-plugin sei-crypto sei-types sei-client-core sei-os sei-link sei-client)
 plain='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/sei-client/Cargo.toml)
 

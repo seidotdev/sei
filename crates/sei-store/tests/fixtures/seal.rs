@@ -39,8 +39,16 @@ pub fn register_pack(
     let hash = format!("{:x}", Sha256::digest(&packed));
     let key = format!("seals/{}/{}/{}.zst", &hash[..2], &hash[2..4], hash);
     let path = home.join("blobs").join(&key);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, &packed).unwrap();
+    for dir in [
+        "blobs",
+        "blobs/seals",
+        &format!("blobs/seals/{}", &hash[..2]),
+    ] {
+        sei_os::fs::folder(&home.join(dir)).unwrap();
+    }
+    sei_os::fs::folder(path.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    std::io::Write::write_all(&mut sei_os::fs::create(&path).unwrap(), &packed).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

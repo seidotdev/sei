@@ -4,36 +4,42 @@
 //! The host also keeps what the terminal shows. A viewer that falls behind, or comes back, gets
 //! that instead of the output it missed, and the program in the terminal never waits for one.
 use crate::{process::base_env, sandbox::Sandbox};
-use nix::{
-    sys::signal::{Signal, killpg},
-    unistd::Pid,
-};
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use sei_link::{
     frame,
     terminal::{self, Said},
     uds,
 };
+use sei_os::net::{UnixListener, UnixStream};
 use sei_types::id::WorkspaceSurfaceId;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
     ffi::OsString,
     io::{self, Read, Write},
     num::NonZeroU16,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
-use tokio::{
-    net::{UnixListener, UnixStream},
-    sync::{Notify, mpsc, watch},
-};
+use tokio::sync::{Notify, mpsc, watch};
+
+#[cfg(unix)]
+#[path = "terminal/unix.rs"]
+mod system;
+#[cfg(windows)]
+#[path = "terminal/windows.rs"]
+mod system;
+#[cfg(windows)]
+pub use system::keep;
 
 /// What may wait for one viewer.
 const BEHIND: usize = 512 * 1024;
-/// How long what runs may take to end when it is asked to.
-const GRACE: Duration = Duration::from_secs(2);
+
+/// How the first process ended, once it has.
+type Exit = tokio::sync::oneshot::Receiver<Option<u32>>;
 
 pub struct Spec {
     pub surface: WorkspaceSurfaceId,
@@ -98,11 +104,14 @@ struct Host {
     surface: WorkspaceSurfaceId,
     /// Locked before any viewer's `waiting`.
     shown: Mutex<(Screen, Vec<Arc<Viewer>>)>,
-    pty: Mutex<Box<dyn MasterPty + Send>>,
+    /// There until the terminal is closed.
+    pty: Mutex<Option<Box<dyn MasterPty + Send>>>,
     keys: mpsc::Sender<Vec<u8>>,
     /// Daemons connected now, and when the last one left.
     owners: watch::Sender<usize>,
     stop: watch::Sender<bool>,
+    /// Whether the first process said that what it had started came to its end.
+    done: AtomicBool,
     /// How what ran in it ended, once it has.
     ended: watch::Sender<Option<Option<u32>>>,
 }
@@ -134,7 +143,8 @@ impl Host {
         if screen.size == (cols, rows) {
             return;
         }
-        if let Err(e) = self.pty.lock().unwrap().resize(size(cols, rows)) {
+        let pty = self.pty.lock().unwrap();
+        if let Some(Err(e)) = pty.as_ref().map(|pty| pty.resize(size(cols, rows))) {
             eprintln!("sei: the terminal was not resized: {e}");
             return;
         }
@@ -160,35 +170,6 @@ impl Host {
             (false, true) => Vec::new(),
             (false, false) => vec![Said::Data(&waiting.bytes).frame(self.surface)],
         }
-    }
-
-    /// Send `signal` to everything in this terminal but its first process and what that leads.
-    /// The first process still runs, so whatever has this terminal is ours.
-    fn signal_others(&self, first: Pid, signal: Signal) -> bool {
-        let Some(tty) = self.pty.lock().unwrap().tty_name() else {
-            return false;
-        };
-        let tty = tty.strip_prefix("/dev").unwrap_or(&tty).to_owned();
-        let listed = std::process::Command::new("ps")
-            .arg("-t")
-            .arg(tty)
-            .args(["-o", "pgid=,stat="])
-            .stdin(std::process::Stdio::null())
-            .output();
-        let Ok(listed) = listed else { return false };
-        let groups: BTreeSet<i32> = String::from_utf8_lossy(&listed.stdout)
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.split_whitespace();
-                let group = fields.next()?.parse().ok()?;
-                (!fields.next()?.starts_with('Z')).then_some(group)
-            })
-            .filter(|group| *group > 1 && *group != first.as_raw())
-            .collect();
-        for group in &groups {
-            let _ = killpg(Pid::from_raw(*group), signal);
-        }
-        !groups.is_empty()
     }
 }
 
@@ -224,12 +205,7 @@ pub async fn host(spec: Spec) -> io::Result<()> {
             command.args(args);
             command
         }
-        (None, Some((program, args))) => {
-            let mut command = CommandBuilder::new(program);
-            command.args(args);
-            command
-        }
-        (None, None) => CommandBuilder::new_default_prog(),
+        (None, program) => system::command(&spec.socket, program)?,
     };
     command.cwd(cwd);
     // Only what the daemon gave this process, and no credential in a sandbox.
@@ -245,12 +221,10 @@ pub async fn host(spec: Spec) -> io::Result<()> {
     command.env("TERM", "xterm-256color");
     let mut child = pair.slave.spawn_command(command).map_err(failed)?;
     drop(pair.slave);
-    let first = (child.process_id())
-        .and_then(|id| i32::try_from(id).ok())
-        .map(Pid::from_raw)
-        .ok_or_else(|| failed("the terminal's program is gone"))?;
+    let first = system::first(&*child).ok_or_else(|| failed("the terminal's program is gone"))?;
     let mut output = pair.master.try_clone_reader().map_err(failed)?;
     let mut input = pair.master.take_writer().map_err(failed)?;
+    system::begin(&mut input)?;
     let (keys, mut typed) = mpsc::channel::<Vec<u8>>(64);
     let screen = Screen {
         parser: parser((spec.cols, spec.rows)),
@@ -259,10 +233,11 @@ pub async fn host(spec: Spec) -> io::Result<()> {
     let host = Arc::new(Host {
         surface: spec.surface,
         shown: Mutex::new((screen, Vec::new())),
-        pty: Mutex::new(pair.master),
+        pty: Mutex::new(Some(pair.master)),
         keys,
         owners: watch::Sender::new(0),
         stop: watch::Sender::new(false),
+        done: AtomicBool::new(false),
         ended: watch::Sender::new(None),
     });
     // The terminal's own reads and writes block, each in a thread that ends with this process.
@@ -297,6 +272,13 @@ pub async fn host(spec: Spec) -> io::Result<()> {
     loop {
         let alone = *owners.borrow_and_update() == 0;
         tokio::select! {
+            // Whoever wants it closed wants an end of all in it, also when it just ends by itself.
+            biased;
+            _ = stop.changed() => break,
+            exit = &mut exit => {
+                code = Some(exit.ok().flatten());
+                break;
+            }
             accepted = uds::accept(&listener) => {
                 if let Ok(Some(stream)) = accepted {
                     connections.spawn(serve(host.clone(), stream));
@@ -305,36 +287,14 @@ pub async fn host(spec: Spec) -> io::Result<()> {
             Some(_) = connections.join_next() => {}
             _ = owners.changed() => {}
             () = tokio::time::sleep(spec.window), if alone => break,
-            _ = stop.changed() => break,
-            exit = &mut exit => {
-                code = Some(exit.ok().flatten());
-                break;
-            }
         }
     }
-    if code.is_none() {
-        // The first process stays until the others are gone: it is what makes sure that they are
-        // still the ones in this terminal.
-        let h = host.clone();
-        let others = move |signal| h.signal_others(first, signal);
-        let _ = tokio::task::spawn_blocking(move || {
-            others(Signal::SIGHUP);
-            let until = std::time::Instant::now() + GRACE;
-            while others(Signal::SIGTERM) && std::time::Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            others(Signal::SIGKILL);
-        })
-        .await;
-        // Nobody else waits for it, so the ID is still its own.
-        let _ = killpg(first, Signal::SIGHUP);
-        if tokio::time::timeout(GRACE, &mut exit).await.is_err() {
-            let _ = killpg(first, Signal::SIGKILL);
-            let _ = exit.await;
-        }
+    if code.is_none() || !system::is_over(&host) {
+        system::end(&host, first, &mut exit).await;
         // It did not end by itself, so its code says nothing.
         code = Some(None);
     }
+    system::over(&host);
     // What it said last is still on the way, unless something it left behind keeps the terminal.
     let _ = tokio::time::timeout(Duration::from_millis(500), all_read).await;
     host.ended.send_replace(code);
@@ -367,6 +327,17 @@ async fn serve(host: Arc<Host>, mut stream: UnixStream) -> io::Result<()> {
         return Ok(());
     };
     let role: Value = serde_json::from_slice(&role)?;
+    if role["keep"] == true {
+        // Only Windows asks. Nobody is served before the first process is where it can be ended.
+        say(&mut stream, json!({})).await?;
+        if let Some(body) = frame::read_body(&mut stream).await?
+            && serde_json::from_slice::<Value>(&body)?["done"] == true
+        {
+            host.done.store(true, Ordering::Release);
+            say(&mut stream, json!({})).await?;
+        }
+        return Ok(());
+    }
     if role["owner"] == true {
         return own(&host, stream).await;
     }
@@ -447,7 +418,7 @@ pub fn start(
     cwd: &Path,
     env: Vec<(OsString, OsString)>,
 ) -> io::Result<tokio::process::Child> {
-    let mut command = crate::process::scoped(std::env::current_exe()?);
+    let mut command = system::starts(spec)?;
     command
         .args(["pty-host", "--surface", &spec.surface.to_string()])
         .arg("--socket")
@@ -467,6 +438,5 @@ pub fn start(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .process_group(0)
         .spawn()
 }

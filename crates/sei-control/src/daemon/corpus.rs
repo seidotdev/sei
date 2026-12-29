@@ -337,12 +337,7 @@ fn write(out: &Path, format: &str, made: Made) -> Result<Value, SeiError> {
 }
 
 fn private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut file = sei_os::fs::create(path)?;
     file.write_all(bytes)?;
     file.sync_all()
 }

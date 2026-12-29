@@ -40,6 +40,7 @@ mod mirror;
 mod native;
 mod notes;
 mod open_work;
+mod owner;
 mod patrols;
 mod project;
 mod purge;
@@ -82,6 +83,7 @@ mod usage;
 mod writer;
 
 pub use migrate::DATABASE_VERSION;
+pub use owner::local_user;
 pub use pool::StorePool;
 use sei_types::error::ErrorCode;
 
@@ -177,6 +179,10 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("a newer version of Sei wrote this; use that version for this Space")]
     NewerSchema,
+    #[error(
+        "this Space belongs to another user, or was made on another computer or system. Sei serves it only to who made it, where it was made, and changed nothing; for a new one, name a folder that is not there yet with `--home`"
+    )]
+    NotYours,
     #[error("storage outcome unknown; close the daemon and inspect the database")]
     Unknown,
     #[error("database belongs to another application or has an unsupported header")]
@@ -195,9 +201,11 @@ impl StoreError {
     pub fn code(&self) -> ErrorCode {
         match self {
             Self::Revoked => ErrorCode::DeviceRevoked,
-            Self::Forbidden | Self::Purged | Self::NotHeld | Self::PurgeNotAllowed => {
-                ErrorCode::ScopeForbidden
-            }
+            Self::Forbidden
+            | Self::NotYours
+            | Self::Purged
+            | Self::NotHeld
+            | Self::PurgeNotAllowed => ErrorCode::ScopeForbidden,
             Self::Reconcile | Self::SealedHistoryUnavailable => ErrorCode::ResyncRequired,
             Self::Conflict
             | Self::Working(_)

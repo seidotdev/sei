@@ -386,8 +386,136 @@ fn a_machine_waits_for_its_space_while_another_one_answers_there() {
     wait_for("it to be back", || said("sei: connected") == 2);
 }
 
-/// As when the Space's laptop goes to another network: its relay is lost for a moment, it has another
-/// public address then, and to find that out its port is opened anew under everybody.
+/// Nobody sits there who could do something about it, so it would go on for ever.
+#[test]
+fn a_machine_that_a_relay_blocks_asks_no_relay_again_and_still_finds_the_space_directly() {
+    let (dir, _project, _log, _service, up) = ready();
+    let home = dir.path();
+    drop(up);
+    // Until then only the relays lead to the Space: somebody else has its port.
+    let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let at = taken.local_addr().unwrap();
+    let config = home.join("space/config.toml");
+    let is = fs::read_to_string(&config).unwrap();
+    let with = is.replace("listen = \"127.0.0.1:0\"", &format!("listen = \"{at}\""));
+    assert_ne!(is, with);
+    fs::write(&config, with).unwrap();
+
+    let runtime = deck::runtime();
+    let service = relay::Service::start();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let first = listener.local_addr().unwrap().to_string();
+    let (first, wire) = runtime.block_on(sdk::wire(first));
+    let (_one, door) = runtime.block_on(relay::official_as(listener, &first));
+    let (_two, other, other_door) = runtime.block_on(relay::official(None));
+    let start = || {
+        let mut start = command(home, "hang", &["daemon", "start"]);
+        start.env("SEI_TEST_LOOPBACK", "1");
+        let both = format!("{} {first} http://{other}", service.url);
+        start.env("SEI_TEST_OFFICIAL", both);
+        assert!(start.output().unwrap().status.success());
+        Resident(home.to_owned())
+    };
+    let up = start();
+    relay::sign_in(home, &service, 7);
+    let one = Machine::new(home, "one");
+    let said = |what: &str| {
+        let log = fs::read_to_string(one.dir.path().join("run.log"));
+        log.unwrap().matches(what).count()
+    };
+    let connected = || said("sei: connected");
+    let turned = || said("asks no relay any more");
+    let refused = || door.refused() + other_door.refused();
+    // What was on its way when the connection ended still arrives.
+    let settled = || {
+        std::thread::sleep(Duration::from_secs(1));
+        refused()
+    };
+    assert_eq!((connected(), turned()), (1, 0));
+
+    door.block();
+    other_door.block();
+    wire.cut.notify_waiters();
+    wait_for("it to say so", || turned() == 1);
+    assert_eq!(said("blocked"), 1);
+    let before = settled();
+    // Four times or more it looked for the Space by then.
+    std::thread::sleep(Duration::from_secs(8));
+    assert_eq!((refused(), turned(), connected()), (before, 1, 1));
+
+    let forge = |change: &dyn Fn(&mut Value)| {
+        let known = one.state().join("spaces.json");
+        let mut file: Value = serde_json::from_slice(&fs::read(&known).unwrap()).unwrap();
+        change(&mut file["spaces"][0]);
+        fs::write(&known, file.to_string()).unwrap();
+    };
+    // The Space has another way in for it, or gave it another grant.
+    forge(&|known| known["other_relays"] = json!([]));
+    wait_for("it to ask once more", || turned() == 2);
+    let before = settled();
+
+    drop(up);
+    drop(taken);
+    let _up = start();
+    forge(&|known| known["addresses"] = json!([at]));
+    wait_for("it to be there again", || connected() == 2);
+    assert_eq!((refused(), turned()), (before, 2));
+}
+
+/// The connection does not end for it, so the machine has to keep it in mind until that one ends.
+#[test]
+fn a_machine_that_a_relay_refuses_while_it_is_direct_asks_no_relay_afterwards() {
+    let (dir, _project, _log, _service, up) = ready();
+    let home = dir.path();
+    drop(up);
+    let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = format!("listen = \"{}\"", free.local_addr().unwrap());
+    drop(free);
+    let config = home.join("space/config.toml");
+    let is = fs::read_to_string(&config).unwrap();
+    fs::write(&config, is.replace("listen = \"127.0.0.1:0\"", &port)).unwrap();
+
+    let runtime = deck::runtime();
+    let service = relay::Service::start();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap().to_string();
+    let (at, wire) = runtime.block_on(sdk::wire(at));
+    // The library goes on for a minute with one that is given by its address.
+    let at = at.replace("127.0.0.1", "localhost");
+    let (_server, door) = runtime.block_on(relay::official_as(listener, &at));
+    let start = || {
+        let mut start = command(home, "hang", &["daemon", "start"]);
+        start.env("SEI_TEST_LOOPBACK", "1");
+        start.env("SEI_TEST_OFFICIAL", format!("{} {at}", service.url));
+        assert!(start.output().unwrap().status.success());
+        Resident(home.to_owned())
+    };
+    let up = start();
+    relay::sign_in(home, &service, 7);
+    let one = Machine::new(home, "one");
+    let said = |what: &str| {
+        let log = fs::read_to_string(one.dir.path().join("run.log"));
+        log.unwrap().matches(what).count()
+    };
+    let counts = || (said("sei: connected"), said("asks no relay any more"));
+    // Unlike `blocked`, no later endpoint of this process knows of that by itself.
+    door.shut("bad-grant");
+    wire.cut.notify_waiters();
+    wait_for("the relay to say so", || door.refused() > 0);
+    std::thread::sleep(Duration::from_secs(1));
+    let before = door.refused();
+    assert_eq!(counts(), (1, 0), "it goes on directly");
+
+    drop(up);
+    wait_for("it to say so", || counts().1 == 1);
+    std::thread::sleep(Duration::from_secs(4));
+    let _up = start();
+    wait_for("it to be there again", || counts().0 == 2);
+    assert_eq!((door.refused(), counts()), (before, (2, 1)));
+}
+
+/// As when the Space's laptop goes to another network: its relay is lost for a moment, and it has another
+/// public address then. To find that out its port has to be opened anew, which waits for everybody.
 #[test]
 fn another_public_address_of_the_space_ends_no_turn_and_nobody_has_to_do_anything() {
     let (dir, project, _log, _service, up) = ready();
@@ -441,20 +569,25 @@ fn another_public_address_of_the_space_ends_no_turn_and_nobody_has_to_do_anythin
     let caught_up = || seen.lock().unwrap().0;
     wait_for("the device to look on", || caught_up() == 1);
 
+    let connected = || {
+        let log = fs::read_to_string(one.dir.path().join("run.log"));
+        log.unwrap().matches("sei: connected").count()
+    };
     let before = asked.lock().unwrap().len();
     last.store(9, Ordering::SeqCst);
     runtime.block_on(server.shutdown()).unwrap();
     let _relay = runtime.block_on(relay::official(Some(at)));
-    // From a port of its own first, and then from the one that it opens anew.
-    wait_for("the port to be opened anew", || {
+    // From a port of its own first, and only then from the one that it opens anew.
+    let anew = || {
         let asked = asked.lock().unwrap();
         asked[before..].iter().any(|port| *port != asked[before])
+    };
+    wait_for("the change to be seen", || {
+        asked.lock().unwrap().len() > before
     });
-    wait_for("the machine to be back", || {
-        let log = fs::read_to_string(one.dir.path().join("run.log"));
-        log.unwrap().matches("sei: connected").count() > 1
-    });
-    wait_for("the device to be back", || caught_up() > 1);
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(!anew(), "it is opened anew under a machine that works");
+    assert_eq!((connected(), caught_up()), (1, 1), "somebody was cut off");
     assert!(copy.join("began").exists(), "the turn waited for all that");
 
     fs::write(copy.join("go"), "").unwrap();
@@ -473,6 +606,49 @@ fn another_public_address_of_the_space_ends_no_turn_and_nobody_has_to_do_anythin
     let seen = seen.lock().unwrap();
     assert_eq!(seen.1, sdk::history(home, &session));
     assert_eq!(seen.2.as_deref(), Some("idle"));
+    drop(one);
+    wait_for("the port to be opened anew", anew);
+}
+
+/// The turn waits for its machine, which waits for the port, which has to be free for that.
+#[test]
+fn a_turn_elsewhere_does_not_keep_the_port_that_is_opened_anew() {
+    let (dir, project, _log, _service, up) = ready();
+    let home = dir.path();
+    drop(up);
+    let relays = [(); 2].map(|()| page::relay(None, None));
+    let config = home.join("space/config.toml");
+    let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let listen = free.local_addr().unwrap().to_string();
+    drop(free);
+    let is = fs::read_to_string(&config).unwrap();
+    let is = is.replace("127.0.0.1:0", &listen);
+    let relay = format!("[relay]\nendpoint = \"{}\"\n", relays[0].0);
+    fs::write(&config, is + &relay).unwrap();
+    let mut start = command(home, "hang", &["daemon", "start"]);
+    start.env("SEI_TEST_LOOPBACK", "1");
+    assert!(start.output().unwrap().status.success());
+    let _up = Resident(home.to_owned());
+    let one = Machine::new(home, "one");
+    let at = on(home, &project, "one");
+    let copy = one.copy(home, &at.1);
+    let objective = format!("fake:web {}", waits("echo x >>count"));
+    let (run, _) = task(home, &project, &at.0, &objective, &[]);
+    wait_for("it to begin", || copy.join("began").exists());
+
+    let connected = || {
+        let log = fs::read_to_string(one.dir.path().join("run.log"));
+        log.unwrap().matches("sei: connected").count()
+    };
+    let (code, _, said) = remote::run(home, &["space", "set-relay", &relays[1].0]);
+    assert_eq!(code, 0, "{said}");
+    wait_for("the machine to be there again", || connected() == 2);
+    let log = fs::read_to_string(home.join("space/daemon.log")).unwrap();
+    assert!(!log.contains("cannot connect directly"), "{log}");
+    fs::write(copy.join("go"), "").unwrap();
+    let out = run.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(fs::read_to_string(at.1.join("count")).unwrap(), "x\n");
 }
 
 #[test]
@@ -721,7 +897,7 @@ fn a_machine_with_another_version_gets_no_work() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let asked = runtime.block_on(async {
         use sei_link::{peer::Class, spaces, streams};
-        let (opener, mut asked) = streams::of(spaces::work(&state, "work").await.unwrap().0);
+        let (opener, mut asked) = streams::of(spaces::work(&state, "work", &mut None).await.unwrap().0);
         let mut stream = asked.recv().await.unwrap();
         let look: Value = streams::hear(&mut stream).await.unwrap();
         assert_eq!(look["op"], "look");

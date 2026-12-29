@@ -1,4 +1,5 @@
 //! What an installed Sei does with an engine it cannot confine: it never starts it.
+#![cfg(unix)]
 use sei_worker::harness::{Engine, NotSent, TurnLimits, TurnSpec, registry, run_turn};
 use std::{fs, future::pending, os::unix::fs::PermissionsExt};
 

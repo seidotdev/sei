@@ -23,7 +23,6 @@ use std::{
     collections::HashSet,
     fs, io,
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -98,9 +97,7 @@ fn keep(home: &Path, name: &str, value: &impl Serialize) -> Result<(), SeiError>
 fn forget(home: &Path, name: &str) -> Result<(), SeiError> {
     match fs::remove_file(home.join(name)) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(failed(e)),
-        _ => fs::File::open(home)
-            .and_then(|dir| dir.sync_all())
-            .map_err(failed),
+        _ => sei_os::fs::sync_folder(home).map_err(failed),
     }
 }
 
@@ -284,12 +281,10 @@ pub fn export(home: &Path, file: &Path, passphrase: &str, to: To) -> Result<(), 
     }
     let facts = pool.facts()?;
     // The daemon empties this directory when it starts.
-    let scratch = home.join(crate::daemon::TMP);
+    let scratch = sei_os::fs::below(home, crate::daemon::TMP).map_err(failed)?;
     let scratch = scratch.join(format!("export-{}", ulid::Ulid::generate()));
     let done = (|| {
-        (fs::DirBuilder::new().recursive(true).mode(0o700))
-            .create(&scratch)
-            .map_err(failed)?;
+        sei_os::fs::home(&scratch).map_err(failed)?;
         let mut sources = Vec::new();
         collect(home, &pool, "", &scratch, &mut sources)?;
         let mut files = Vec::new();
@@ -384,11 +379,7 @@ fn write_package(
 ) -> io::Result<()> {
     let tmp = file.with_extension(format!("{}.tmp", ulid::Ulid::generate()));
     let written = (|| {
-        let to = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let to = sei_os::fs::create(&tmp)?;
         let mut to = sei_crypto::Seal::new(io::BufWriter::new(to), passphrase.as_bytes())?;
         let head = serde_json::to_vec(manifest)?;
         let length = u32::try_from(head.len())
@@ -407,7 +398,7 @@ fn write_package(
         to.finish()?.get_ref().sync_all()?;
         fs::hard_link(&tmp, file)?;
         let parent = file.parent().filter(|dir| !dir.as_os_str().is_empty());
-        fs::File::open(parent.unwrap_or(Path::new(".")))?.sync_all()
+        sei_os::fs::sync_folder(parent.unwrap_or(Path::new(".")))
     })();
     let _ = fs::remove_file(&tmp);
     written
@@ -541,10 +532,7 @@ pub fn import(
     }
     close(pool, &stage)?;
     let history = home.join(HISTORY);
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&history)
-        .map_err(failed)?;
+    sei_os::fs::folder(&history).map_err(failed)?;
     let name = format!("{}-{transfer}", handoff.space_id);
     fs::rename(&stage, history.join(name)).map_err(failed)?;
     forget(&home, CANCELLED)?;
@@ -594,21 +582,13 @@ fn read_manifest(package: &mut impl Read) -> Result<(Manifest, Handoff), SeiErro
 }
 
 fn unpack(package: &mut impl Read, files: &[File], stage: &Path) -> Result<(), SeiError> {
-    let private = |dir: &Path| {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700).create(dir)
-    };
+    let private = sei_os::fs::home;
     private(stage).map_err(failed)?;
     for listed in files {
         let path = target(stage, &listed.path)
             .ok_or_else(|| invalid("the package has a file that belongs to no Space"))?;
         private(path.parent().expect("below the stage")).map_err(failed)?;
-        let mut to = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(failed)?;
+        let mut to = sei_os::fs::create(&path).map_err(failed)?;
         let mut hash = Sha256::new();
         let mut from = package.by_ref().take(listed.size);
         let mut buffer = vec![0; 64 * 1024];
@@ -660,10 +640,7 @@ fn take_records(records: &Path, manifest: &Manifest, stage: &Path) -> Result<(),
             }
         }
         if !there.is_empty() {
-            let mut builder = fs::DirBuilder::new();
-            (builder.recursive(true).mode(0o700))
-                .create(stage.join(part))
-                .map_err(failed)?;
+            sei_os::fs::home(&stage.join(part)).map_err(failed)?;
         }
         for name in there {
             fs::copy(records.join(part).join(&name), stage.join(part).join(&name))
@@ -691,7 +668,9 @@ fn close(pool: StorePool, dir: &Path) -> Result<(), SeiError> {
     if log > 0 {
         return Err(failed("the copied database was not closed; try again"));
     }
-    (fs::File::open(dir.join(DB)).and_then(|db| db.sync_all())).map_err(failed)
+    // Windows flushes only what may be written.
+    let db = fs::OpenOptions::new().write(true).open(dir.join(DB));
+    db.and_then(|db| db.sync_all()).map_err(failed)
 }
 
 /// Tell the machine a Space left how that ended. Gives whether the Space goes on here.

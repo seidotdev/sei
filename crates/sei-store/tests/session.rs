@@ -15,6 +15,19 @@ use sei_types::{
 use serde_json::json;
 use std::path::Path;
 
+/// Write a file as Sei does, for this user alone also where the test runs elevated on Windows.
+fn put_file(at: &std::path::Path, bytes: impl AsRef<[u8]>) {
+    let _ = std::fs::remove_file(at);
+    let mut file = sei_os::fs::create(at).unwrap();
+    std::io::Write::write_all(&mut file, bytes.as_ref()).unwrap();
+}
+
+/// A folder of a project. Nothing looks whether it is there.
+fn place(name: &str) -> String {
+    let drive = if cfg!(windows) { "C:" } else { "" };
+    format!("{drive}/work/{name}")
+}
+
 fn db(dir: &tempfile::TempDir) -> Connection {
     Connection::open(dir.path().join("space/sei.db")).unwrap()
 }
@@ -76,7 +89,7 @@ fn project(pool: &StorePool) -> sei_types::id::ProjectId {
             canonical_key: "git:h/a/demo".into(),
             kind: ProjectKind::Git,
             title: "Demo".into(),
-            root_path: "/work/demo".into(),
+            root_path: place("demo"),
         },
     ))
     .unwrap()
@@ -94,7 +107,7 @@ fn open(space: &Path) -> (StorePool, DelegatedSession) {
             project_id: project,
             title: "w".into(),
             kind: CheckoutKind::LocalCheckout,
-            root_path: "/work/demo".into(),
+            root_path: place("demo"),
             branch: None,
             base_ref: None,
             managed: false,
@@ -342,7 +355,7 @@ mod queue {
     };
 
     fn me() -> InputOrigin {
-        InputOrigin::LocalUser(nix::unistd::geteuid().as_raw())
+        InputOrigin::LocalUser(sei_store::sqlite::local_user())
     }
 
     fn input(session: &DelegatedSession, key: &str, text: &str, origin: InputOrigin) -> QueueInput {
@@ -1040,7 +1053,7 @@ mod queue {
             db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
             db.execute_batch(sql).unwrap();
         };
-        let other = InputOrigin::LocalUser(nix::unistd::geteuid().as_raw() + 1);
+        let other = InputOrigin::LocalUser(sei_store::sqlite::local_user().wrapping_add(1));
         for unknown in [device, other] {
             let err = block_on(pool.enqueue(&input(&first, "x", "x", unknown))).unwrap_err();
             assert_eq!(err.code, ErrorCode::ScopeForbidden);
@@ -1245,7 +1258,7 @@ mod queue {
             for ext in ["db-wal", "db-shm"] {
                 let _ = std::fs::remove_file(space.join("sei").with_extension(ext));
             }
-            std::fs::copy(&copy, space.join("sei.db")).unwrap();
+            put_file(&space.join("sei.db"), std::fs::read(&copy).unwrap());
             if !marked {
                 let db = Connection::open(space.join("sei.db")).unwrap();
                 db.execute("UPDATE space_state SET transfer_state='normal'", [])
@@ -1276,14 +1289,14 @@ mod queue {
         drop(pool);
 
         // Another Space's record, or a damaged one, is not worked around.
-        std::fs::create_dir(space.join("revoked")).unwrap();
+        sei_os::fs::folder(&space.join("revoked")).unwrap();
         for text in [
             "{}".to_owned(),
             json!({ "version": 1, "space_id": "spc_01ARZ3NDEKTSV4RRFFQ69G5FAZ",
             "device_id": device.id, "reason": "rotated", "revoked_at": "now" })
             .to_string(),
         ] {
-            std::fs::write(space.join(format!("revoked/{}.json", device.id)), text).unwrap();
+            put_file(&space.join(format!("revoked/{}.json", device.id)), text);
             assert!(StorePool::open(&space).is_err());
         }
     }
@@ -1886,7 +1899,7 @@ mod handover {
                 session_id: first.session_id,
                 content: "written for what is shown now".into(),
                 pass_env: Vec::new(),
-                origin: sei_types::store::InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                origin: sei_types::store::InputOrigin::LocalUser(sei_store::sqlite::local_user()),
                 attended: false,
                 steer: false,
                 turn: None,
@@ -1939,7 +1952,7 @@ mod handover {
                 session_id: first.session_id,
                 content: "go on".into(),
                 pass_env: Vec::new(),
-                origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
                 attended: false,
                 steer: false,
                 turn: None,
@@ -2291,7 +2304,7 @@ mod handover {
                 session_id: own,
                 content: "asked before".into(),
                 pass_env: Vec::new(),
-                origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
                 attended: false,
                 steer: false,
                 turn: None,
@@ -2494,7 +2507,7 @@ mod handover {
                 session_id: own,
                 content: "may have run".into(),
                 pass_env: Vec::new(),
-                origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
                 attended: false,
                 steer: false,
                 turn: None,
@@ -3229,7 +3242,7 @@ mod handover {
                 session_id: session,
                 content: "faster".into(),
                 pass_env: Vec::new(),
-                origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
                 attended: false,
                 steer: true,
                 turn: Some(first.session.physical_session_id),
@@ -5392,7 +5405,7 @@ mod handover {
                         session_id: runs.session.session_id,
                         content: "and then this".into(),
                         pass_env: Vec::new(),
-                        origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                        origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
                         attended: false,
                         steer: false,
                         turn: None,
@@ -6018,7 +6031,7 @@ mod handover {
                     session_id: turn.session_id,
                     content: "go on".into(),
                     pass_env: Vec::new(),
-                    origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+                    origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
                     attended: false,
                     steer: false,
                     turn: None,
@@ -6414,7 +6427,7 @@ mod handover {
                 fork(&pool, id, "damaged", three).unwrap_err();
                 fs::remove_file(&file).unwrap();
                 fork(&pool, id, "missing", three).unwrap_err();
-                fs::write(&file, good).unwrap();
+                crate::put_file(&file, good);
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -6535,22 +6548,19 @@ mod handover {
 
             /// Copy a Space nobody has open.
             fn copy(from: &Path, to: &Path) {
-                use std::os::unix::fs::PermissionsExt;
-                fs::create_dir_all(to).unwrap();
-                fs::set_permissions(to, fs::Permissions::from_mode(0o700)).unwrap();
+                sei_os::fs::home(to).unwrap();
                 for entry in fs::read_dir(from).unwrap() {
                     let entry = entry.unwrap();
                     let to = to.join(entry.file_name());
                     if entry.path().is_dir() {
                         copy(&entry.path(), &to);
                     } else {
-                        fs::copy(entry.path(), to).unwrap();
+                        crate::put_file(&to, fs::read(entry.path()).unwrap());
                     }
                 }
             }
 
             #[test]
-            #[cfg(unix)]
             fn seal_crash_never_loses_rows() {
                 let dir = tempfile::tempdir().unwrap();
                 let (hot, cold) = (dir.path().join("space"), dir.path().join("cold"));
@@ -6571,6 +6581,7 @@ mod handover {
                     let space = dir.path().join(at);
                     copy(if at == "committed" { &cold } else { &hot }, &space);
                     let staged = space.join("blobs/seals/next");
+                    sei_os::fs::folder(&space.join("blobs")).unwrap();
                     copy(&cold.join("blobs/seals"), &space.join("blobs/seals"));
                     if !matches!(at, "named" | "committed") {
                         fs::remove_file(named(&space)).unwrap();
@@ -6580,9 +6591,12 @@ mod handover {
                     } else {
                         bytes.len()
                     };
-                    fs::write(&staged, &bytes[..left]).unwrap();
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&staged, fs::Permissions::from_mode(0o600)).unwrap();
+                    crate::put_file(&staged, &bytes[..left]);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(&staged, fs::Permissions::from_mode(0o600)).unwrap();
+                    }
                     let pool = StorePool::open(&space).unwrap();
                     assert!(!staged.exists(), "{at}");
                     let kept = usize::from(at == "committed");
@@ -6594,6 +6608,7 @@ mod handover {
             }
 
             /// Every event's ID and digest, page by page.
+            #[cfg(unix)]
             fn pages(pool: &StorePool, id: AgentId) -> Vec<(String, String)> {
                 let mut all = Vec::new();
                 for part in block_on(pool.segments(id)).unwrap() {
@@ -6670,7 +6685,7 @@ mod handover {
 
                 fn me() -> StoreCaller {
                     StoreCaller::Local {
-                        uid: nix::unistd::geteuid().as_raw(),
+                        uid: sei_store::sqlite::local_user(),
                     }
                 }
 
@@ -6709,6 +6724,14 @@ mod handover {
                         let path = entry.unwrap().path();
                         if path.is_dir() {
                             return holds(&path, word);
+                        }
+                        // One holds numbers of pages and the other nothing, and Windows lets nobody
+                        // read what is locked.
+                        if path
+                            .extension()
+                            .is_some_and(|e| e == "db-shm" || e == "lock")
+                        {
+                            return false;
                         }
                         let bytes = fs::read(&path).unwrap();
                         let bytes = match path.extension().is_some_and(|e| e == "zst") {
@@ -7094,7 +7117,6 @@ mod handover {
                 }
 
                 #[test]
-                #[cfg(unix)]
                 fn an_older_copy_put_back_loses_a_long_session_again() {
                     let dir = tempfile::tempdir().unwrap();
                     let (space, old) = (dir.path().join("space"), dir.path().join("old"));

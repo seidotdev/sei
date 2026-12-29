@@ -6,6 +6,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, header, server::conn::http1};
 use hyper_util::rt::TokioIo;
+use sei_os::net::{UnixListener, UnixStream};
 use sei_proxy::{Credential, Egress, Kind, Refused, Secret, git as git_format, through};
 use sei_store::ProjectStore;
 use sei_types::{
@@ -26,10 +27,7 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
-use tokio::{
-    io::AsyncWriteExt,
-    net::{UnixListener, UnixStream},
-};
+use tokio::io::AsyncWriteExt;
 use url::Position;
 
 pub(super) mod git;
@@ -784,6 +782,7 @@ pub(super) fn listen(home: &Path) -> io::Result<UnixListener> {
     let staged = home.join("proxy.new");
     let _ = std::fs::remove_file(&staged);
     let listener = UnixListener::bind(&staged)?;
+    #[cfg(unix)]
     std::fs::set_permissions(&staged, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     std::fs::rename(&staged, home.join(SOCKET))?;
     Ok(listener)
@@ -808,8 +807,7 @@ pub(super) async fn run(shared: Arc<Shared>, listener: Option<UnixListener>) {
 type Current = Arc<Mutex<Option<(String, String)>>>;
 
 async fn serve(shared: Arc<Shared>, stream: UnixStream) {
-    let own = nix::unistd::geteuid().as_raw();
-    if !stream.peer_cred().is_ok_and(|peer| peer.uid() == own) {
+    if sei_os::net::is_of_another_user(&stream) {
         return;
     }
     let current = Current::default();
@@ -1166,7 +1164,13 @@ async fn one_password_is_not_asked_while_offline() {
     let why = proxy.unlock("x", &ambient).await.unwrap_err();
     assert!(why.contains("could not be started"), "{why}");
 
-    // What it hands over long after the daemon started is in no line of its log.
+    #[cfg(unix)]
+    late_secrets_are_in_no_line_of_the_log(offline).await;
+}
+
+/// What 1Password hands over long after the daemon started.
+#[cfg(all(test, unix))]
+async fn late_secrets_are_in_no_line_of_the_log(offline: Arc<AtomicBool>) {
     let bin = tempfile::tempdir().unwrap();
     let op = bin.path().join("op");
     std::fs::write(&op, "#!/bin/sh\nprintf synth-late-secret\n").unwrap();

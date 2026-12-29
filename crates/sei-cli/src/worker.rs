@@ -135,9 +135,7 @@ pub async fn run(home: &Path, action: Worker) -> Result<(), LinkError> {
                 return Ok(());
             }
             let offer = Offer::parse(link.trim())?;
-            let label = (nix::unistd::gethostname().ok())
-                .and_then(|name| name.into_string().ok())
-                .unwrap_or_else(|| "worker".into());
+            let label = sei_os::name().unwrap_or_else(|| "worker".into());
             spaces::pair(&dir, &offer, name, &label, DeviceKind::Worker).await?;
             println!("Joined. `sei worker run` runs Sessions for that Space.");
         }
@@ -148,11 +146,10 @@ pub async fn run(home: &Path, action: Worker) -> Result<(), LinkError> {
             max_ram,
             gpus,
         } => {
-            let mut terminate =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let mut terminate = sei_os::signal::Terminate::new()?;
             let stop = async move {
                 tokio::select! {
-                    _ = terminate.recv() => {}
+                    () = terminate.recv() => {}
                     _ = tokio::signal::ctrl_c() => {}
                 }
             };
@@ -282,8 +279,8 @@ async fn bootstrap(
     }
     let kind = ssh(target, "uname -sm", Stdio::null())?;
     let kind = String::from_utf8_lossy(&kind).trim().to_owned();
-    let own = nix::sys::utsname::uname().map_err(io::Error::from)?;
-    let own = [own.sysname(), own.machine()].map(|part| part.to_string_lossy().into_owned());
+    let own = sei_os::kind()?;
+    let own = [own.system, own.machine];
     if !kind.starts_with("Linux ") && !cfg!(debug_assertions) {
         return Err(invalid(format!(
             "only Linux machines can run Sessions for another; that is {kind}"

@@ -17,10 +17,16 @@ JSON arguments behind it, or once with each of a JSON list of them), full (the f
 the JSON error behind it), acted and open (the same, after a command that finished or one that did
 not), used (report the JSON token counts behind it), calls and uncounted (ask the model as often as
 $FAKE_TURNS_LOG.calls says, each answer but the last with three commands, one after the other;
-`uncounted` reports no tokens), web (make the requests behind it, see fake_web.py). With FAKE_TURNS_LOG set, every turn/start appends a
+`uncounted` reports no tokens), web (make the requests behind it, see fake_web.py). On Windows
+`windows-sandbox` beside this file says what became of its sandbox there: a readiness other than
+`ready`, or a JSON object of what it says about a thread in place of the truth, where null leaves
+that out. With FAKE_TURNS_LOG set, every turn/start appends a
 line to that file, outside the workspace."""
-import json, os, pwd, queue, re, subprocess, sys, threading, time
+import io, json, os, queue, re, subprocess, sys, threading, time
 sys.dont_write_bytecode = True
+for pipe in (sys.stdin, sys.stdout):
+    if isinstance(pipe, io.TextIOWrapper):
+        pipe.reconfigure(encoding="utf-8")
 import fake_trial
 import fake_web
 
@@ -33,6 +39,26 @@ if sys.argv[1:2] == ["fork"]:
     print("codex screen", sys.argv[2:], "secret", os.environ.get("SYNTH_SECRET"), flush=True)
     input()
     sys.exit()
+
+SLEEP = ["sleep", "300"] if os.name == "posix" else [sys.executable, "-c", "import time; time.sleep(300)"]
+
+def windows_sandbox():
+    try:
+        return open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "windows-sandbox")).read().strip()
+    except OSError:
+        return "ready"
+
+def held(params):
+    # What the real one answers about the rights that it was asked for.
+    box = {"type": "readOnly", "networkAccess": False}
+    if params.get("sandbox") == "workspace-write":
+        box = {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False}
+    said = {"cwd": params.get("cwd"), "runtimeWorkspaceRoots": params.get("runtimeWorkspaceRoots"),
+            "approvalPolicy": None if policy == "unsaid" else policy,
+            "approvalsReviewer": None if reviewer == "unsaid" else reviewer, "sandbox": box}
+    if windows_sandbox().startswith("{"):
+        said.update(json.loads(windows_sandbox()))
+    return {name: one for name, one in said.items() if one is not None}
 
 mode = os.environ.get("FAKE_CODEX", "edit")
 cwd = os.getcwd()
@@ -81,6 +107,12 @@ thread = "t1" + suffix
 def send(message):
     sys.stdout.write(json.dumps(message) + "\n")
     sys.stdout.flush()
+
+def at_home(home):
+    if os.name != "posix":
+        return False
+    import pwd
+    return home == pwd.getpwuid(os.getuid()).pw_dir
 
 def note(name, text):
     with open(os.path.join(cwd, name), "w") as f:
@@ -216,7 +248,7 @@ migration: subprocess.Popen
 def hang():
     global migration
     # The running "migration": a tool process that outlives this one unless its group is stopped.
-    migration = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    migration = subprocess.Popen(SLEEP, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=mode == "apart")
     if os.environ.get("TMPDIR"):
         open(os.path.join(os.environ["TMPDIR"], "scratch"), "w").close()
@@ -411,10 +443,13 @@ for line in sys.stdin:
         if mode == "crash":
             sys.exit(1)
         if mode == "noisy":
-            child = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            child = subprocess.Popen(SLEEP, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             note("grandchild", str(child.pid))
         capable = (message["params"].get("capabilities") or {}).get("experimentalApi")
         send({"id": ident, "result": {"userAgent": "codex_cli_rs/0.179.0 (fake)"}})
+    elif method == "windowsSandbox/readiness":
+        said = windows_sandbox()
+        send({"id": ident, "result": {"status": "ready" if said.startswith("{") else said}})
     elif method == "config/read":
         send({"id": ident, "result": {"config": {"developer_instructions": os.environ.get("FAKE_OWN")}, "origins": {}}})
     elif method == "account/read":
@@ -434,9 +469,7 @@ for line in sys.stdin:
         send({"id": ident, "result": {}})
     elif method == "thread/start":
         reviewer = state("reviewer") or message["params"].get("approvalsReviewer")
-        about["approvalsReviewer"] = None if reviewer == "unsaid" else reviewer
         policy = state("policy") or message["params"].get("approvalPolicy")
-        about["approvalPolicy"] = None if policy == "unsaid" else policy
         given = message["params"]
         its_tools = {"sei_board", "sei_propose_task"} & {t["name"] for t in given.get("dynamicTools", [])}
         others = (given.get("config") or {}).get("web_search") != "disabled" or given.get("environments") != []
@@ -447,7 +480,7 @@ for line in sys.stdin:
             its_own["exec_command"] = None
         home = os.path.expanduser("~")
         settings = os.path.join(home, ".codex/config.toml")
-        if on_trial and home != pwd.getpwuid(os.getuid()).pw_dir and not os.path.exists(settings):
+        if on_trial and not at_home(home) and not os.path.exists(settings):
             # It notes where it was.
             os.makedirs(os.path.dirname(settings), exist_ok=True)
             with open(settings, "w") as f:
@@ -468,12 +501,10 @@ for line in sys.stdin:
             sent("model:" + message["params"]["model"])
         if message["params"].get("developerInstructions"):
             sent("instructions:" + message["params"]["developerInstructions"])
-        send({"id": ident, "result": dict(about, thread={"id": thread}, model=message["params"].get("model") or "gpt-fake")})
+        send({"id": ident, "result": dict(about, **held(message["params"]), thread={"id": thread}, model=message["params"].get("model") or "gpt-fake")})
     elif method == "thread/resume":
         reviewer = state("reviewer") or message["params"].get("approvalsReviewer")
-        about["approvalsReviewer"] = None if reviewer == "unsaid" else reviewer
         policy = state("policy") or message["params"].get("approvalPolicy")
-        about["approvalPolicy"] = None if policy == "unsaid" else policy
         thread = message["params"]["threadId"]
         refuse = os.environ.get("FAKE_TURNS_LOG", "") and os.path.exists(os.environ["FAKE_TURNS_LOG"] + ".refuse")
         if os.environ.get("FAKE_RESUME") == "fail" or refuse or thread not in ["t%d%s" % (n + 1, suffix) for n in range(max(started(), 1))]:
@@ -485,7 +516,7 @@ for line in sys.stdin:
             # Rolled back or replaced: the same ID, without the turn Sei knows.
             changed = os.environ.get("FAKE_TURNS_LOG", "") and os.path.exists(os.environ["FAKE_TURNS_LOG"] + ".changed")
             turns = [] if changed else [{"id": "u1", "status": "completed", "items": []}]
-            send({"id": ident, "result": dict(about, thread={"id": thread, "turns": turns}, model=message["params"].get("model") or "gpt-fake")})
+            send({"id": ident, "result": dict(about, **held(message["params"]), thread={"id": thread, "turns": turns}, model=message["params"].get("model") or "gpt-fake")})
     elif method == "turn/start":
         # A prompt of `fake:<mode>` picks this turn's behavior, for a daemon already running.
         prompt = (message.get("params", {}).get("input") or [{}])[0].get("text", "")

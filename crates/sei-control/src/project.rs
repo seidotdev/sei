@@ -19,7 +19,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 
 /// `git:<host/path>[#subdir:<rel>]` for a repository with a remote, else `dir:<host>:<hash>`.
 pub fn identify(path: &Path, host: HostId) -> io::Result<Identity> {
-    let root = path.canonicalize()?;
+    let root = sei_os::fs::full(path)?;
     if !root.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -33,9 +33,22 @@ pub fn identify(path: &Path, host: HostId) -> io::Result<Identity> {
         .unwrap_or("project")
         .to_owned();
     let top = git(&root, &["rev-parse", "--show-toplevel"])
-        .and_then(|top| Path::new(&top).canonicalize().ok());
+        .and_then(|top| sei_os::fs::full(Path::new(&top)).ok());
     let local = || format!("dir:{host}:{:x}", Sha256::digest(root_path.as_bytes()));
     let Some(top) = top else {
+        // A broken or unavailable Git must not put repository metadata in folder snapshots.
+        for dir in root.ancestors() {
+            match dir.join(".git").symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+                Ok(_) => {
+                    return Err(io::Error::other(format!(
+                        "Git could not identify the checkout at {}. Check that Git is installed and can read this repository.",
+                        dir.display()
+                    )));
+                }
+            }
+        }
         return Ok(Identity {
             canonical_key: local(),
             kind: ProjectKind::Folder,
@@ -125,9 +138,9 @@ const LOCAL_INSTRUCTIONS: u64 = 64 * 1024;
 /// The user's own instructions for this project, from `AGENTS.local.md` in its root. A managed
 /// worktree lacks the file, because git ignores it; nothing is copied there.
 pub fn local_instructions(root: &Path) -> io::Result<Option<String>> {
-    use std::{io::Read, os::unix::fs::OpenOptionsExt};
-    let root = root.canonicalize()?;
-    let path = match root.join("AGENTS.local.md").canonicalize() {
+    use std::io::Read;
+    let root = sei_os::fs::full(root)?;
+    let path = match sei_os::fs::full(&root.join("AGENTS.local.md")) {
         Ok(path) => path,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -136,11 +149,7 @@ pub fn local_instructions(root: &Path) -> io::Result<Option<String>> {
     if !path.starts_with(&root) {
         return Err(io::Error::other("it links to a file outside the project"));
     }
-    let flags = nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags.bits())
-        .open(&path)?;
+    let file = sei_os::fs::private(std::fs::OpenOptions::new().read(true)).open(&path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("it is not a regular file"));
     }
@@ -156,6 +165,21 @@ pub fn local_instructions(root: &Path) -> io::Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::normalize_remote;
+
+    #[test]
+    fn an_unreadable_repository_is_not_registered_as_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = "hst_01J00000000000000000000000".parse().unwrap();
+        let sub = dir.path().join("src");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(matches!(
+            super::identify(&sub, host).unwrap().kind,
+            super::ProjectKind::Folder
+        ));
+        std::fs::write(dir.path().join(".git"), "gitdir: missing").unwrap();
+        assert!(super::identify(dir.path(), host).is_err());
+        assert!(super::identify(&sub, host).is_err());
+    }
 
     #[test]
     fn remote_spellings_of_one_repository_share_a_key() {

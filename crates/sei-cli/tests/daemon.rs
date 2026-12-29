@@ -4,11 +4,11 @@ use sei_link::{
     local::{self, Connection, LinkError},
     uds,
 };
+use sei_os::net::{UnixListener, UnixStream, blocking};
 use sei_types::{envelope::Envelope, error::ErrorCode};
 use serde_json::json;
 use std::{
     fs,
-    os::unix::{fs::PermissionsExt, net::UnixListener, process::CommandExt},
     path::Path,
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
@@ -27,15 +27,15 @@ fn sei(home: Option<&Path>, env_home: &Path, args: &[&str]) -> Output {
 }
 
 fn launch(home: &Path) -> Result<Child, LinkError> {
-    Ok(Command::new(SEI)
-        .arg("--home")
-        .arg(home)
-        .args(["daemon", "run"])
+    let mut command = Command::new(SEI);
+    command.arg("--home").arg(home).args(["daemon", "run"]);
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()?)
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    Ok(command.spawn()?)
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -66,6 +66,22 @@ fn wait_exit(home: &Path) {
     }
 }
 
+/// Another name of that folder, which on Windows needs no special right only as a junction.
+fn folder_link(to: &Path, at: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, at).unwrap();
+    #[cfg(windows)]
+    {
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            // It takes what follows a / for an option.
+            .arg(at.components().collect::<std::path::PathBuf>())
+            .arg(to)
+            .output();
+        assert!(made.unwrap().status.success());
+    }
+}
+
 fn running(home: &Path) -> bool {
     !uds::is_dead(&home.join(uds::SOCKET)).unwrap()
 }
@@ -82,7 +98,7 @@ fn cli_help_and_version_never_start_or_probe_daemon() {
     // An existing Space with a listening endpoint is not even probed.
     let space = dir.path().join("space");
     fs::create_dir(&space).unwrap();
-    let listener = UnixListener::bind(space.join(uds::SOCKET)).unwrap();
+    let listener = blocking::UnixListener::bind(space.join(uds::SOCKET)).unwrap();
     listener.set_nonblocking(true).unwrap();
     for args in [["-h"], ["--version"]] {
         assert!(sei(None, &space, &args).status.success());
@@ -98,11 +114,17 @@ fn cli_help_and_version_never_start_or_probe_daemon() {
 #[test]
 fn a_space_of_a_newer_sei_is_left_alone() {
     let dir = tempfile::tempdir().unwrap();
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let socket = dir.path().join(uds::SOCKET);
+    let home = dir.path().join("space");
+    local::prepare_home(&home).unwrap();
+    let socket = home.join(uds::SOCKET);
     runtime().block_on(async {
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(
+            &socket,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
         let newer = async {
             let (mut stream, _) = listener.accept().await.unwrap();
             let Ok(Some(Envelope::Request { id, .. })) = frame::read(&mut stream).await else {
@@ -113,7 +135,7 @@ fn a_space_of_a_newer_sei_is_left_alone() {
             let answer: Envelope = serde_json::from_value(answer).unwrap();
             frame::write(&mut stream, &answer).await.unwrap();
         };
-        let (said, ()) = tokio::join!(local::connect(dir.path(), false, None), newer);
+        let (said, ()) = tokio::join!(local::connect(&home, false, None), newer);
         let Err(LinkError::Refused(e)) = said else {
             panic!("it was used");
         };
@@ -131,13 +153,12 @@ fn uds_socket_enforces_0600_permissions_hello_first_and_frame_cap() {
             .success()
     );
     let socket = home.join(uds::SOCKET);
-    assert_eq!(
-        fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    #[cfg(unix)]
+    assert!(sei_os::fs::is_private(&socket).unwrap());
+    assert!(sei_os::fs::is_private_folder(&home).unwrap());
     runtime().block_on(async {
         // Any method before session.hello is refused and the connection closes.
-        let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
         let request = Envelope::Request {
             id: "1".into(),
             method: "daemon.status".into(),
@@ -154,7 +175,7 @@ fn uds_socket_enforces_0600_permissions_hello_first_and_frame_cap() {
         assert!(frame::read(&mut stream).await.unwrap().is_none());
 
         // A header above 4 MiB disconnects before any body is read.
-        let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
         stream
             .write_all(&(frame::MAX_FRAME + 1).to_be_bytes())
             .await
@@ -165,7 +186,7 @@ fn uds_socket_enforces_0600_permissions_hello_first_and_frame_cap() {
     assert!(running(&home), "bad peers do not take the daemon down");
     // One from before the versions that are still understood learns what to do.
     runtime().block_on(async {
-        let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
         let hello = Envelope::Request {
             id: "1".into(),
             method: "session.hello".into(),
@@ -180,7 +201,7 @@ fn uds_socket_enforces_0600_permissions_hello_first_and_frame_cap() {
     });
     // A client that waits between two requests is told that the next one will not run.
     runtime().block_on(async {
-        let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
         let hello = Envelope::Request {
             id: "1".into(),
             method: "session.hello".into(),
@@ -238,9 +259,8 @@ fn racing_cold_starts_through_aliases_share_one_daemon_that_exits_with_its_last_
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("space");
     let alias = dir.path().join("alias");
-    fs::create_dir(&home).unwrap();
-    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
-    std::os::unix::fs::symlink(&home, &alias).unwrap();
+    local::prepare_home(&home).unwrap();
+    folder_link(&home, &alias);
     let starters: Vec<_> = [home.clone(), alias.clone(), home.clone(), alias.clone()]
         .into_iter()
         .map(|path| {
@@ -278,6 +298,56 @@ fn racing_cold_starts_through_aliases_share_one_daemon_that_exits_with_its_last_
     std::thread::sleep(Duration::from_millis(200));
     assert!(running(&home));
     drop(last);
+    wait_exit(&home);
+}
+
+#[test]
+fn after_a_crash_or_an_upgrade_there_is_one_daemon_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("space");
+    local::prepare_home(&home).unwrap();
+    let rt = runtime();
+    let mut first = launch(&home).unwrap();
+    let connection = rt.block_on(client(&home));
+    let mut last = connection.generation().to_owned();
+    // It cannot tidy up: its endpoint and the log of its database stay.
+    first.kill().unwrap();
+    first.wait().unwrap();
+    drop(connection);
+    assert!(home.join(uds::SOCKET).symlink_metadata().is_ok());
+    // Windows frees what a process had open a moment after it is gone.
+    let ended = Instant::now();
+    wait_exit(&home);
+    eprintln!("GONE AFTER {:?}", ended.elapsed());
+    let starters = [(); 4].map(|()| {
+        let home = home.clone();
+        std::thread::spawn(move || {
+            let rt = runtime();
+            let connection = rt.block_on(client(&home));
+            (rt, connection)
+        })
+    });
+    let clients = starters.map(|t| t.join().unwrap());
+    let now = clients[0].1.generation().to_owned();
+    assert_ne!(now, last);
+    assert!(clients.iter().all(|(_, c)| c.generation() == now));
+    last = now;
+
+    let run = |args: &[&str]| sei(Some(&home), &home, args);
+    assert!(run(&["daemon", "start"]).status.success());
+    drop(clients);
+    for _ in 0..3 {
+        let out = run(&["daemon", "upgrade"]);
+        assert!(out.status.success(), "{out:?}");
+        // The next one answers at once, and nothing is there beside it.
+        let connection = rt.block_on(local::connect(&home, false, None));
+        let now = connection.unwrap().unwrap().generation().to_owned();
+        assert_ne!(now, last);
+        last = now;
+        assert!(!run(&["daemon", "run"]).status.success());
+    }
+    assert!(run(&["daemon", "db", "verify"]).status.success());
+    assert!(run(&["daemon", "stop"]).status.success());
     wait_exit(&home);
 }
 
@@ -371,6 +441,45 @@ fn a_socket_that_leads_to_another_space_is_refused() {
     wait_exit(&one);
 }
 
+/// Sei empties a folder of its own when it starts, and only that.
+#[test]
+fn nothing_outside_of_a_space_is_removed_through_a_link_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    for (n, part) in ["run", "run/tmp"].into_iter().enumerate() {
+        let (home, outside) = (
+            dir.path().join(format!("s{n}")),
+            dir.path().join(format!("o{n}")),
+        );
+        let start = || sei(Some(&home), dir.path(), &["daemon", "start"]);
+        let stop = || sei(Some(&home), dir.path(), &["daemon", "stop"]);
+        assert!(start().status.success());
+        assert!(stop().status.success());
+        wait_exit(&home);
+        for kept in ["old", "tmp/old", "w"] {
+            fs::create_dir_all(outside.join(kept)).unwrap();
+            fs::write(outside.join(kept).join("theirs"), "").unwrap();
+        }
+        fs::remove_dir_all(home.join(part)).unwrap();
+        folder_link(&outside, &home.join(part));
+        let started = start();
+        // Whether or not it says no.
+        let _ = stop();
+        // A daemon started directly must not remove files while looking for old Workers.
+        assert!(
+            !sei(Some(&home), dir.path(), &["daemon", "run"])
+                .status
+                .success()
+        );
+        for kept in ["old/theirs", "tmp/old/theirs", "w/theirs"] {
+            assert!(outside.join(kept).exists(), "{part}: {kept}");
+        }
+        assert!(!started.status.success(), "{part}");
+        let why = String::from_utf8_lossy(&started.stderr).into_owned();
+        assert!(why.contains("run"), "{why}");
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn back_to_back_commands_wait_for_the_previous_daemon_to_leave() {
     let dir = tempfile::tempdir().unwrap();
@@ -417,8 +526,15 @@ fn a_space_from_a_newer_version_is_refused_with_a_reason_and_left_alone() {
     let kept = [&path, &log].map(|f| fs::read(f).unwrap());
     drop(db);
     for (file, bytes) in [&path, &log].into_iter().zip(&kept) {
-        fs::write(file, bytes).unwrap();
-        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        // Windows can still have it in use for a moment after whoever had it open has ended.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(e) = fs::remove_file(file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            assert!(Instant::now() < deadline, "{e}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        std::io::Write::write_all(&mut sei_os::fs::create(file).unwrap(), bytes).unwrap();
     }
     assert!(!kept[1].is_empty());
     for args in [
@@ -445,7 +561,7 @@ fn the_database_can_be_copied_and_checked_while_the_daemon_runs() {
     let backup = ["daemon", "db", "backup", copy.to_str().unwrap()];
     let made = run(&backup);
     assert!(made.status.success(), "{made:?}");
-    assert_eq!(copy.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(sei_os::fs::is_private(&copy).unwrap());
     // Never in the place of another one.
     assert!(!run(&backup).status.success());
 
@@ -453,8 +569,7 @@ fn the_database_can_be_copied_and_checked_while_the_daemon_runs() {
     assert!(whole.status.success(), "{whole:?}");
     assert!(said(&whole).contains("database: whole") && said(&whole).contains("none yet"));
     for part in ["backups", "backups/auto"] {
-        fs::create_dir(home.join(part)).unwrap();
-        fs::set_permissions(home.join(part), fs::Permissions::from_mode(0o700)).unwrap();
+        sei_os::fs::folder(&home.join(part)).unwrap();
     }
     fs::write(home.join("backups/auto/1.db"), "no database").unwrap();
     let broken = run(&["daemon", "db", "verify"]);
@@ -463,4 +578,61 @@ fn the_database_can_be_copied_and_checked_while_the_daemon_runs() {
     assert!(said(&run(&["daemon", "status"])).contains("\"storage\":[]"));
     assert!(run(&["daemon", "stop"]).status.success());
     wait_exit(&home);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_command_works_right_after_the_daemon_of_the_one_before_begins_to_leave() {
+    let dir = tempfile::tempdir().unwrap();
+    let (home, folder) = (dir.path().join("space"), dir.path().join("notes"));
+    fs::create_dir(&folder).unwrap();
+    for _ in 0..10 {
+        let out = sei(Some(&home), &home, &["agents"]);
+        assert!(out.status.success(), "{out:?}");
+    }
+    let out = sei(
+        Some(&home),
+        &home,
+        &["project", "add", folder.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// Two folders are the two machines. What a Space on Unix does is tested with its agents.
+#[cfg(windows)]
+#[test]
+fn a_space_on_windows_moves_to_another_machine_of_its_user() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+    let package = dir.path().join("space.package");
+    let run = |home: &Path, args: &[&str]| {
+        let mut command = Command::new(SEI);
+        command.arg("--home").arg(home).args(args);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let _ = writeln!(child.stdin.take().unwrap(), "correct horse battery");
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    run(&from, &["agents"]);
+    wait_exit(&from);
+    let request = run(&to, &["space", "receive"]);
+    let file = package.to_str().unwrap();
+    run(&from, &["space", "export", file, "--move-to", &request]);
+    // Anybody may read what is made in this folder, unless Sei sees to it.
+    assert!(sei_os::fs::is_private(&package).unwrap());
+    run(&to, &["space", "import", file]);
+    run(&to, &["agents"]);
+    wait_exit(&to);
+    let gone = sei(Some(&from), &from, &["project", "add", "."]);
+    let said = String::from_utf8_lossy(&gone.stderr);
+    assert!(
+        said.contains("on its way") || said.contains("moved"),
+        "{said}"
+    );
 }

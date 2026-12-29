@@ -18,13 +18,13 @@ use sei_client_core::{
     rpc::Heard,
 };
 pub use sei_client_core::{follow::Seen, push};
-pub use sei_link::spaces::Vault;
+pub use sei_link::spaces::{Revoking, Vault};
 use sei_link::{
     local::{self, Connection, LinkError},
     notice,
     offer::Offer,
     peer::{self, Class},
-    spaces,
+    spaces::{self, Pairing},
 };
 use sei_types::error::ErrorCode;
 pub use sei_types::schema::DeviceKind;
@@ -32,7 +32,7 @@ use serde_json::Value;
 use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::{Duration, SystemTime},
 };
 use tokio::{io::copy_bidirectional, net::TcpListener, sync::mpsc, task::JoinSet};
@@ -121,12 +121,60 @@ pub fn paired(dir: &Path) -> Result<Vec<String>, Error> {
     Ok(spaces::list(dir)?.into_iter().map(|s| s.name).collect())
 }
 
-/// Forget a Space in `dir`. The Space goes on knowing this device until that is revoked there.
+/// A Space that this device is paired with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct Paired {
+    /// What it is called here.
+    pub name: String,
+    /// Which one it says it is: the same on every device, also after it moved. Keep this, and not the
+    /// name, with what belongs to the Space, such as a draft or a link. `None` before it answered.
+    pub space_id: Option<String>,
+}
+
+fn all(place: &(impl spaces::Place + ?Sized)) -> Result<Vec<Paired>, Error> {
+    let spaces = spaces::list(place)?.into_iter();
+    Ok(spaces
+        .map(|known| Paired {
+            space_id: known.space_id().map(str::to_owned),
+            name: known.name,
+        })
+        .collect())
+}
+
+/// The Spaces that are remembered in `dir`. None of them is asked.
+pub fn spaces(dir: &Path) -> Result<Vec<Paired>, Error> {
+    all(dir)
+}
+
+/// The devices that Spaces were asked to revoke with [`Client::revoke`], and did not say they have. This
+/// also holds after the application started again.
+pub fn revoking(dir: &Path) -> Result<Vec<Revoking>, Error> {
+    Ok(spaces::revoking(dir)?)
+}
+
+/// Forget a Space in `dir`, and what it was still to revoke. The Space goes on knowing this device until that is revoked there.
 pub fn forget(dir: &Path, name: &str) -> Result<(), Error> {
     Ok(spaces::remove(dir, name)?)
 }
 
-/// One Space. Requests can be made at the same time.
+/// What became of a request to revoke a device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum Revoked {
+    Yes,
+    /// The Space said no, so the device still gets in.
+    Refused {
+        why: String,
+    },
+    /// The Space did not answer. It may have heard, or not.
+    Unknown {
+        why: String,
+    },
+}
+
+/// One Space. Requests can be made at the same time. Once it was used it stays with that one: if the
+/// name or the folder is another one's later, everything fails with `CONFLICT` and nothing is asked there.
 #[derive(Clone)]
 pub struct Client {
     to: Arc<To>,
@@ -153,9 +201,47 @@ const MOST_KEPT: usize = 4;
 
 enum To {
     /// The one that the folder itself holds, on this machine.
-    Here(PathBuf),
-    In(PathBuf, String),
-    Kept(Arc<spaces::Kept>, String),
+    Here(PathBuf, OnceLock<Local>),
+    In(PathBuf, String, Pairing),
+    Kept(Arc<spaces::Kept>, String, Pairing),
+}
+
+/// Which Space a folder of this machine held.
+struct Local {
+    /// Older daemons do not say this. Keep the first ID that one does give us.
+    space: OnceLock<String>,
+    home: Value,
+}
+
+impl Local {
+    fn changed() -> LinkError {
+        LinkError::Refused(sei_types::error::SeiError {
+            code: ErrorCode::Conflict,
+            message: "another Space is in that folder now, so nothing was asked there".into(),
+            retryable: false,
+            details: None,
+        })
+    }
+
+    fn pin(is: &OnceLock<Self>, home: Value) -> Result<&Self, LinkError> {
+        let first = is.get_or_init(|| Local {
+            space: OnceLock::new(),
+            home: home.clone(),
+        });
+        if first.home != home {
+            return Err(Self::changed());
+        }
+        Ok(first)
+    }
+
+    fn check(is: &OnceLock<Self>, ready: &Value) -> Result<(), LinkError> {
+        let first = Self::pin(is, ready["home"].clone())?;
+        match ready["space_id"].as_str() {
+            Some(id) if first.space.get_or_init(|| id.to_owned()) == id => Ok(()),
+            None if first.space.get().is_none() => Ok(()),
+            _ => Err(Self::changed()),
+        }
+    }
 }
 
 /// The Spaces of an application that keeps them, and the keys for them, itself.
@@ -191,13 +277,27 @@ impl Kept {
             .collect())
     }
 
+    /// As [`spaces`] does.
+    pub fn spaces(&self) -> Result<Vec<Paired>, Error> {
+        all(&*self.0)
+    }
+
+    /// As [`revoking`] does.
+    pub fn revoking(&self) -> Result<Vec<Revoking>, Error> {
+        Ok(spaces::revoking(&*self.0)?)
+    }
+
     /// As [`forget`] does.
     pub fn forget(&self, name: &str) -> Result<(), Error> {
         Ok(spaces::remove(&*self.0, name)?)
     }
 
     pub fn client(&self, space: &str) -> Client {
-        Client::to(To::Kept(self.0.clone(), space.to_owned()))
+        Client::to(To::Kept(
+            self.0.clone(),
+            space.to_owned(),
+            Pairing::default(),
+        ))
     }
 }
 
@@ -207,8 +307,8 @@ impl Client {
     pub fn new(dir: impl Into<PathBuf>, space: Option<&str>) -> Self {
         let dir = dir.into();
         Self::to(match space {
-            Some(name) => To::In(dir, name.to_owned()),
-            None => To::Here(dir),
+            Some(name) => To::In(dir, name.to_owned(), Pairing::default()),
+            None => To::Here(dir, OnceLock::new()),
         })
     }
 
@@ -251,6 +351,7 @@ impl Client {
         params: Value,
         key: Option<String>,
     ) -> Result<Value, LinkError> {
+        self.to.is_still_it()?;
         let idle = self.idle().pop();
         let mut connection = match idle {
             Some(connection) => connection,
@@ -279,15 +380,48 @@ impl Client {
         idle
     }
 
+    /// Have the Space revoke a device, and say whether it did: only then are all connections of that
+    /// device ended and none is let in. Until then this is kept, so that nobody forgets that the device
+    /// may still get in: see [`revoking`]. It says so of this Space alone, and to be asked for it needs
+    /// the right `access.manage` there. To ask again is always safe.
+    pub async fn revoke(&self, device_id: &str, label: &str) -> Result<Revoked, Error> {
+        let (place, one) = self.to.revocation(device_id, label)?;
+        if !spaces::remember(place.as_ref(), &one)? {
+            return Err(Local::changed().into());
+        }
+        let params = serde_json::json!({ "device_id": device_id });
+        match self.once("device.revoke", params, None).await {
+            Ok(_) => {
+                spaces::settled(place.as_ref(), &one)?;
+                Ok(Revoked::Yes)
+            }
+            Err(LinkError::Refused(e)) if !e.retryable => {
+                spaces::refused(place.as_ref(), &one, &e.message)?;
+                Ok(Revoked::Refused { why: e.message })
+            }
+            Err(e) => Ok(Revoked::Unknown { why: e.to_string() }),
+        }
+    }
+
+    /// Do not ask for that any more. The device may still get in.
+    pub fn give_up(&self, device_id: &str) -> Result<(), Error> {
+        let (place, one) = self.to.revocation(device_id, "")?;
+        Ok(spaces::settled(place.as_ref(), &one)?)
+    }
+
     /// Look for the Space at the official relay too, once, and remember what it says about where it is.
     /// Only for when the user asks to try again: its Owner may have signed in there while this device
     /// was away. By itself a device goes to no relay that its Space did not name.
     pub async fn retry(&self) -> Result<(), Error> {
         match &*self.to {
-            To::In(dir, name) => spaces::retry(dir.as_path(), name, spaces::OFFICIAL).await?,
-            To::Kept(kept, name) => spaces::retry(&**kept, name, spaces::OFFICIAL).await?,
+            To::In(dir, name, pairing) => {
+                spaces::retry(dir.as_path(), name, pairing, spaces::OFFICIALS).await?;
+            }
+            To::Kept(kept, name, pairing) => {
+                spaces::retry(&**kept, name, pairing, spaces::OFFICIALS).await?;
+            }
             // No relay leads to this machine.
-            To::Here(_) => drop(self.to.connect(Class::Control).await?),
+            To::Here(..) => drop(self.to.connect(Class::Control).await?),
         }
         Ok(())
     }
@@ -301,6 +435,7 @@ impl Client {
         request: http::Request<Bytes>,
     ) -> Result<http::Response<Incoming>, Error> {
         use hyper::header::{HOST, HeaderValue};
+        self.to.is_still_it()?;
         let class = class(&request);
         let mut request = request.map(Full::new);
         (request.headers_mut()).insert(HOST, HeaderValue::from_static("sei"));
@@ -330,12 +465,36 @@ impl Client {
 
     /// A new connection for HTTP.
     async fn dial(&self, class: Class) -> Result<SendRequest<Full<Bytes>>, Error> {
-        // This also learns where the Space is from now on, and keeps a way open for what is urgent.
-        if self.idle().is_empty() {
+        let greet = async || {
             let greeted = self.to.connect(Class::Control).await?;
-            self.idle.lock().unwrap().push(greeted);
-        }
-        let stream = TokioIo::new(self.to.open(class).await?);
+            let mut idle = self.idle();
+            if idle.is_empty() {
+                idle.push(greeted);
+            }
+            Ok::<_, Error>(())
+        };
+        let stream = match &*self.to {
+            // Resolve an alias once, and require the same listener through the greeting.
+            To::Here(dir, is) => {
+                let (path, home) = local::folder_id(dir).map_err(LinkError::from)?;
+                Local::pin(is, home)?;
+                let endpoint = sei_link::uds::endpoint(&path)?;
+                let stream = local::open(&path).await?;
+                greet().await?;
+                if sei_link::uds::endpoint(&path)? != endpoint {
+                    return Err(Local::changed().into());
+                }
+                stream
+            }
+            // This also learns where the Space is from now on, and keeps a way open for what is urgent.
+            _ => {
+                if self.idle().is_empty() {
+                    greet().await?;
+                }
+                self.to.open(class).await?
+            }
+        };
+        let stream = TokioIo::new(stream);
         let made = hyper::client::conn::http1::handshake(stream).await;
         let (to, connection) = made.map_err(|e| Error::Unreachable { why: e.to_string() })?;
         tokio::spawn(connection.with_upgrades());
@@ -467,13 +626,58 @@ fn class(request: &http::Request<Bytes>) -> Class {
 }
 
 impl To {
+    /// Keep the same destination for the request and its answer, even if the alias moves.
+    fn revocation(
+        &self,
+        id: &str,
+        label: &str,
+    ) -> Result<(Arc<dyn spaces::Place>, Revoking), LinkError> {
+        let (place, known): (Arc<dyn spaces::Place>, _) = match self {
+            Self::In(dir, name, pairing) => {
+                (Arc::new(dir.clone()), pairing.find(dir.as_path(), name)?)
+            }
+            Self::Kept(kept, name, pairing) => (kept.clone(), pairing.find(&**kept, name)?),
+            Self::Here(dir, is) => {
+                // The folder can also be identified while its daemon is off.
+                let (path, home) = local::folder_id(dir)?;
+                let first = Local::pin(is, home)?;
+                let one = Revoking::new(spaces::LOCAL, Some(first.home.to_string()), id, label);
+                return Ok((Arc::new(path), one));
+            }
+        };
+        let one = Revoking::new(&known.name, Some(known.pairing_id()?), id, label);
+        Ok((place, one))
+    }
+
+    fn is_still_it(&self) -> Result<(), LinkError> {
+        let found = match self {
+            Self::Here(..) => return Ok(()),
+            Self::In(dir, name, pairing) => pairing.find(dir.as_path(), name),
+            Self::Kept(kept, name, pairing) => pairing.find(&**kept, name),
+        };
+        match found {
+            Err(LinkError::Refused(e)) => Err(LinkError::Refused(e)),
+            _ => Ok(()),
+        }
+    }
+
     async fn connect(&self, class: Class) -> Result<Connection, LinkError> {
         match self {
-            Self::In(dir, name) => spaces::connect_for(dir.as_path(), name, class).await,
-            Self::Kept(kept, name) => spaces::connect_for(&**kept, name, class).await,
-            Self::Here(dir) => (local::connect(dir, false, None).await?).ok_or_else(|| {
-                LinkError::Unreachable("it is not running; start it with `sei daemon start`".into())
-            }),
+            Self::In(dir, name, pairing) => {
+                spaces::connect_for(dir.as_path(), name, pairing, class).await
+            }
+            Self::Kept(kept, name, pairing) => {
+                spaces::connect_for(&**kept, name, pairing, class).await
+            }
+            Self::Here(dir, is) => {
+                let there = (local::connect(dir, false, None).await?).ok_or_else(|| {
+                    LinkError::Unreachable(
+                        "it is not running; start it with `sei daemon start`".into(),
+                    )
+                })?;
+                Local::check(is, &there.ready)?;
+                Ok(there)
+            }
         }
     }
 }
@@ -482,9 +686,9 @@ impl To {
     /// A connection on which nothing was said yet.
     async fn open(&self, class: Class) -> Result<local::Near, LinkError> {
         match self {
-            Self::In(dir, name) => spaces::join(dir.as_path(), name, class).await,
-            Self::Kept(kept, name) => spaces::join(&**kept, name, class).await,
-            Self::Here(dir) => local::open(dir).await,
+            Self::In(dir, name, pairing) => spaces::join(dir.as_path(), name, pairing, class).await,
+            Self::Kept(kept, name, pairing) => spaces::join(&**kept, name, pairing, class).await,
+            Self::Here(dir, _) => local::open(dir).await,
         }
     }
 }
@@ -495,6 +699,10 @@ async fn follow(to: Arc<To>, mut follow: Follow, tell: mpsc::Sender<Told>) {
     let mut lost = 0;
     loop {
         let ended = attend(&to, &mut follow, &tell, &mut lost).await;
+        if let Err(e @ LinkError::TurnedAway(_)) = ended {
+            let _ = tell.send(Err(e.into())).await;
+            return;
+        }
         let ended = ended.map_err(|e| match e {
             LinkError::Refused(e) => sei_client_core::Error::Refused(e),
             // Nothing in the file will change by itself.

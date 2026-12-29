@@ -1,6 +1,6 @@
 use sei_control::trust::{self, TrustError};
 use sei_types::store::RegisteredProject;
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{fs, path::Path};
 
 fn project(root: &Path, key: &str) -> RegisteredProject {
     RegisteredProject {
@@ -83,14 +83,7 @@ fn untrusted_repo_blocks_sei_json_hooks_services_tasks_until_approved() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(
-        fs::metadata(home.join("trusted-repos.json"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
+    assert!(sei_os::fs::is_private(&home.join("trusted-repos.json")).unwrap());
     assert_eq!(
         snapshot(&root),
         before,
@@ -135,6 +128,37 @@ fn refused(root: &Path) -> String {
     e.to_string()
 }
 
+/// On Windows no link is followed, and a file that cannot be named is not passed over.
+#[cfg(windows)]
+#[test]
+fn review_refuses_links_and_names_it_cannot_read() {
+    use std::os::windows::ffi::OsStringExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (root, outside) = (dir.path().join("repo"), dir.path().join("outside"));
+    fs::create_dir_all(root.join(".claude")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("SKILL.md"), "secret").unwrap();
+    let skills = root.join(".claude").join("skills");
+    let junction = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([&skills, &outside])
+        .output();
+    assert!(junction.unwrap().status.success());
+    assert!(refused(&root).contains("links are not followed"));
+    fs::remove_dir(&skills).unwrap();
+
+    fs::create_dir(&skills).unwrap();
+    assert!(trust::review(&root).unwrap().sources.is_empty());
+    let odd = std::ffi::OsString::from_wide(&[0xd800, 0x61]);
+    fs::write(skills.join(&odd), "do this").unwrap();
+    assert!(refused(&root).contains("not valid text"));
+    fs::remove_file(skills.join(&odd)).unwrap();
+
+    fs::write(root.join("sei.json"), vec![b' '; (1 << 20) + 1]).unwrap();
+    assert!(refused(&root).contains("too large"));
+}
+
+#[cfg(unix)]
 #[test]
 fn review_stays_inside_the_project_and_fails_closed() {
     use std::os::unix::fs::symlink;

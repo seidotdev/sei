@@ -89,9 +89,13 @@ struct Loopback {
 impl Loopback {
     fn dies(&self, at: &str) {
         if self.crash.as_deref() == Some(at) {
-            let me = nix::unistd::Pid::this();
-            nix::sys::signal::kill(me, nix::sys::signal::Signal::SIGKILL).unwrap();
+            #[cfg(unix)]
+            nix::sys::signal::kill(nix::unistd::Pid::this(), nix::sys::signal::SIGKILL).unwrap();
+            // Nothing of this process runs on its way out, no destructor either.
+            #[cfg(windows)]
+            std::process::abort();
             // The signal may reach another thread first; nothing more may happen here.
+            #[cfg(unix)]
             loop {
                 std::thread::park();
             }
@@ -155,12 +159,14 @@ async fn fixture(space: &Path) -> (StorePool, AgentId, EffectIntent) {
     let host = &StoreCaller::Host;
     let store = StorePool::open(space).unwrap();
     store.init_space().await.unwrap();
+    let root = std::path::absolute("/work/demo").unwrap();
+    let root = root.to_str().unwrap().to_owned();
     let project = ProjectRegistration {
         idempotency_key: "p".into(),
         canonical_key: "git:h/a/demo".into(),
         kind: ProjectKind::Git,
         title: "Demo".into(),
-        root_path: "/work/demo".into(),
+        root_path: root.clone(),
     };
     let project_id = (store.register_project(host, &project).await.unwrap()).project_id;
     let workspace = WorkspaceCreate {
@@ -168,7 +174,7 @@ async fn fixture(space: &Path) -> (StorePool, AgentId, EffectIntent) {
         project_id,
         title: "w".into(),
         kind: CheckoutKind::LocalCheckout,
-        root_path: "/work/demo".into(),
+        root_path: root.clone(),
         branch: None,
         base_ref: None,
         managed: false,
@@ -286,8 +292,12 @@ async fn die(
         .env(CRASH, given.to_string())
         .output()
         .unwrap();
-    use std::os::unix::process::ExitStatusExt;
-    assert_eq!(died.status.signal(), Some(9), "{crash}: {died:?}");
+    #[cfg(unix)]
+    let killed = std::os::unix::process::ExitStatusExt::signal(&died.status) == Some(9);
+    // What `abort` ends with: STATUS_STACK_BUFFER_OVERRUN.
+    #[cfg(windows)]
+    let killed = died.status.code() == Some(0xC000_0409_u32 as i32);
+    assert!(killed, "{crash}: {died:?}");
     let start = Instant::now();
     while receiver.count() < arrived && start.elapsed() < Duration::from_secs(5) {
         tokio::time::sleep(Duration::from_millis(5)).await;

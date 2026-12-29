@@ -19,6 +19,7 @@ use sei_link::{
     follow::{Follow, Next, Seen},
     rpc::Told,
 };
+use sei_os::net::UnixStream;
 use sei_store::{DeviceStore as _, QueueStore as _};
 use sei_types::{
     envelope::Position,

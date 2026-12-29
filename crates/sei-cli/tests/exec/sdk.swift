@@ -78,6 +78,7 @@ struct App {
         try notices()
         let (dir, link, session) = (CommandLine.arguments[1], CommandLine.arguments[2], CommandLine.arguments[3])
         try await pair(dir: dir, link: link, name: "work", label: "app", kind: .ios)
+        guard try spaces(dir: dir).first?.spaceId?.hasPrefix("spc_") == true else { fatalError("it does not say which it is") }
         guard try paired(dir: dir) == ["work"] else { fatalError("it was not remembered") }
         try await kept(session)
         let client = SeiClient(dir: dir, space: "work")

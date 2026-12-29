@@ -8,7 +8,6 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs, io,
-    os::unix::fs::{PermissionsExt, symlink},
     path::{Component, Path, PathBuf},
 };
 
@@ -90,7 +89,9 @@ pub fn toplevel(dir: &Path) -> io::Result<PathBuf> {
     if let Some(sandbox) = Sandbox::of(dir)? {
         return Ok(sandbox.repo().to_owned());
     }
-    Ok(text(git(dir, &[], &["rev-parse", "--show-toplevel"])?).into())
+    // Git has its own way to write one on Windows, and this is compared with others.
+    let top = text(git(dir, &[], &["rev-parse", "--show-toplevel"])?);
+    sei_os::fs::full(Path::new(&top))
 }
 
 /// Which of `paths` below `dir` Git leaves out of everything it records.
@@ -198,9 +199,17 @@ fn tree_of(root: &Path, head: Option<&str>) -> io::Result<String> {
         Some(h) => git(root, &index.env(), &["read-tree", h])?,
         None => git(root, &index.env(), &["read-tree", "--empty"])?,
     };
+    #[cfg(windows)]
+    windows::stage(root, &index)?;
+    #[cfg(unix)]
     git(root, &index.env(), &["add", "-A", "--", "."])?;
     Ok(text(git(root, &index.env(), &["write-tree"])?))
 }
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{may_become, merging};
 
 /// The tree of the work tree as it is now, built in a private index; nothing is pinned.
 pub fn current_tree(repo: &Path) -> io::Result<String> {
@@ -225,6 +234,8 @@ pub fn with_paths(repo: &Path, commit: &str, paths: &[String], id: &str) -> io::
     let root = toplevel(repo)?;
     let index = ScratchIndex::new(&root)?;
     git(&root, &index.env(), &["read-tree", commit])?;
+    #[cfg(windows)]
+    let _folders = windows::Folders::files(&root, paths)?;
     let mut args = vec!["--literal-pathspecs", "add", "-A", "--"];
     args.extend(paths.iter().map(String::as_str));
     git(&root, &index.env(), &args)?;
@@ -247,8 +258,14 @@ pub fn with_paths(repo: &Path, commit: &str, paths: &[String], id: &str) -> io::
 /// Write `paths` into the checkout `into` as they are in `commit` of `repo`, and remove those that
 /// it does not have. Git follows no link on the way, so nothing outside of `into` is touched.
 pub fn put_back(repo: &Path, commit: &str, paths: &[String], into: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    let (_folders, there) = windows::restoring(repo, commit, into, paths)?;
     let index = ScratchIndex::new(repo)?;
-    let tree = format!("--work-tree={}", into.to_string_lossy());
+    let tree = format!(
+        "--work-tree={}",
+        into.to_str().ok_or(io::ErrorKind::InvalidData)?
+    );
+    #[cfg(unix)]
     let there: Vec<&String> = (paths.iter())
         .filter(|path| git(repo, &[], &["cat-file", "-e", &format!("{commit}:{path}")]).is_ok())
         .collect();
@@ -388,6 +405,8 @@ pub fn restore_in_place(target: &GitSnapshot, current: &GitSnapshot) -> io::Resu
     }
     // Git itself deletes and writes, so that it happens where the repository is, and through no
     // link that was put in the way.
+    #[cfg(windows)]
+    let _folders = may_become(root, &current.commit, &target.commit)?;
     let index = ScratchIndex::new(root)?;
     git(root, &index.env(), &["read-tree", &current.commit])?;
     git(
@@ -493,7 +512,7 @@ pub fn manifest(
             let name = rel
                 .to_str()
                 .ok_or_else(|| refuse(format!("{} is not UTF-8", rel.display())))?
-                .to_owned();
+                .replace(std::path::MAIN_SEPARATOR, "/");
             let kind = entry.file_type()?;
             if out.len() >= MAX_ENTRIES {
                 return Err(refuse(format!("more than {MAX_ENTRIES} entries")));
@@ -517,7 +536,7 @@ pub fn manifest(
                 out.insert(
                     name,
                     Entry::File {
-                        mode: meta.permissions().mode() & 0o777,
+                        mode: mode(&meta),
                         size: meta.len(),
                         digest,
                     },
@@ -530,6 +549,17 @@ pub fn manifest(
         }
     }
     Ok(out)
+}
+
+#[cfg(unix)]
+fn mode(meta: &fs::Metadata) -> u32 {
+    std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777
+}
+
+/// Windows has none. This is what most files elsewhere have.
+#[cfg(windows)]
+fn mode(_: &fs::Metadata) -> u32 {
+    0o644
 }
 
 /// A digest of the manifest itself, to tell whether a directory still matches it.
@@ -569,10 +599,13 @@ pub fn write_manifest(
             Err(_) => {}
         }
         match entry {
-            Entry::Link { target } => symlink(target, &path)?,
+            Entry::Link { target } => sei_os::fs::link(target.as_ref(), &path)?,
             Entry::File { mode, digest, .. } => {
                 fs::write(&path, get(digest)?)?;
-                fs::set_permissions(&path, fs::Permissions::from_mode(*mode))?;
+                #[cfg(unix)]
+                fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(*mode))?;
+                #[cfg(windows)]
+                let _ = mode;
             }
         }
     }

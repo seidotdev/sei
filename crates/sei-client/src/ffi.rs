@@ -119,7 +119,40 @@ fn paired(dir: String) -> Result<Vec<String>, Error> {
     crate::paired(&PathBuf::from(dir))
 }
 
-/// Forget a Space in `dir`. The Space goes on knowing this device until that is revoked there.
+/// The Spaces that are remembered in `dir`, and which each says it is. None of them is asked.
+#[uniffi::export]
+fn spaces(dir: String) -> Result<Vec<crate::Paired>, Error> {
+    crate::spaces(&PathBuf::from(dir))
+}
+
+/// A device that a Space was to revoke, and that it did not say it has.
+#[derive(uniffi::Record)]
+pub struct SeiRevoking {
+    /// What the Space is called here, or `local` for the one on this machine.
+    pub space: String,
+    pub device_id: String,
+    pub label: String,
+    /// Why the Space said no. Else it is not known whether it heard of this.
+    pub refused: Option<String>,
+}
+
+fn all(revoking: Vec<crate::Revoking>) -> Vec<SeiRevoking> {
+    let all = revoking.into_iter().map(|one| SeiRevoking {
+        space: one.space,
+        device_id: one.device_id,
+        label: one.label,
+        refused: one.refused,
+    });
+    all.collect()
+}
+
+/// The devices that Spaces were asked to revoke, and did not say they have.
+#[uniffi::export]
+fn revoking(dir: String) -> Result<Vec<SeiRevoking>, Error> {
+    crate::revoking(&PathBuf::from(dir)).map(all)
+}
+
+/// Forget a Space in `dir`, and what it was still to revoke. The Space goes on knowing this device until that is revoked there.
 #[uniffi::export]
 fn forget(dir: String, name: String) -> Result<(), Error> {
     crate::forget(&PathBuf::from(dir), &name)
@@ -185,6 +218,14 @@ impl SeiKept {
         self.0.paired()
     }
 
+    pub fn spaces(&self) -> Result<Vec<crate::Paired>, Error> {
+        self.0.spaces()
+    }
+
+    pub fn revoking(&self) -> Result<Vec<SeiRevoking>, Error> {
+        self.0.revoking().map(all)
+    }
+
     /// The Space goes on knowing this device until that is revoked there.
     pub fn forget(&self, name: String) -> Result<(), Error> {
         self.0.forget(&name)
@@ -216,6 +257,16 @@ impl SeiClient {
     ) -> Result<String, Error> {
         let answer = self.0.call(&method, json(&params)?, key).await?;
         Ok(answer.to_string())
+    }
+
+    /// Have the Space revoke a device, and say whether it did. Until it did, `revoking` has it.
+    pub async fn revoke(&self, device_id: String, label: String) -> Result<crate::Revoked, Error> {
+        self.0.revoke(&device_id, &label).await
+    }
+
+    /// Do not ask for that any more. The device may still get in.
+    pub fn give_up(&self, device_id: String) -> Result<(), Error> {
+        self.0.give_up(&device_id)
     }
 
     /// Look for the Space at the official relay too, once, and remember where it is. Only for when

@@ -1,13 +1,14 @@
 //! Which vendor CLIs this machine has, and the vendor's own way to add or update one. A CLI
 //! that is already there is never replaced: Sei looks first, and nothing here deletes a file
 //! it did not create.
-use crate::process::{Guard, base_env, command};
+use crate::process::{base_env, command};
 use sei_types::error::{ErrorCode, SeiError};
 use serde::Serialize;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     ffi::OsStr,
     fs, io,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -34,7 +35,10 @@ pub const NATIVE: [Harness; 3] = [
     Harness {
         name: "claude",
         program: "claude",
-        installer: "https://claude.ai/install.sh",
+        installer: match cfg!(windows) {
+            true => "https://claude.ai/install.ps1",
+            false => "https://claude.ai/install.sh",
+        },
         package: "@anthropic-ai/claude-code",
         account: Some(&["auth", "status"]),
         // The version whose frames the driver was checked against.
@@ -43,7 +47,10 @@ pub const NATIVE: [Harness; 3] = [
     Harness {
         name: "codex",
         program: "codex",
-        installer: "https://chatgpt.com/codex/install.sh",
+        installer: match cfg!(windows) {
+            true => "https://chatgpt.com/codex/install.ps1",
+            false => "https://chatgpt.com/codex/install.sh",
+        },
         package: "@openai/codex",
         account: Some(&["login", "status"]),
         // What the client library was tested against; older servers may lack methods it calls.
@@ -52,7 +59,10 @@ pub const NATIVE: [Harness; 3] = [
     Harness {
         name: "pi",
         program: "pi",
-        installer: "https://pi.dev/install.sh",
+        installer: match cfg!(windows) {
+            true => "https://pi.dev/install.ps1",
+            false => "https://pi.dev/install.sh",
+        },
         package: "@earendil-works/pi-coding-agent",
         account: None,
         // The version whose frames, and whose handling of the file gate, the driver was checked
@@ -109,17 +119,33 @@ fn internal(e: io::Error) -> SeiError {
 }
 
 /// Everything called `program` on the controlled `PATH`, the runnable first. A broken link or a
-/// file without the execute bit counts: an installer must not write over that either.
+/// file without the execute bit counts: an installer must not write over that either. On Windows a
+/// script that starts it counts like that.
+// shortcut: what npm puts on Windows is such a script, so Pi and other CLIs from there do not run.
+// Read the program that it starts out of it, once a driver can start Node itself.
 fn locate(program: &str) -> Option<(PathBuf, bool)> {
     let env = base_env();
     let path = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v)?;
     let there: Vec<PathBuf> = std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(program))
+        .flat_map(|dir| {
+            let endings: &[&str] = if cfg!(windows) {
+                &[".exe", ".cmd"]
+            } else {
+                &[""]
+            };
+            endings
+                .iter()
+                .map(move |end| dir.join(format!("{program}{end}")))
+        })
         .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir()))
         .collect();
+    #[cfg(unix)]
+    let can = |m: &fs::Metadata| m.permissions().mode() & 0o111 != 0;
+    #[cfg(windows)]
+    let can = |_: &fs::Metadata| true;
     let runs = |p: &PathBuf| {
-        fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        fs::metadata(p).is_ok_and(|m| m.is_file() && can(&m)) && check_program(p).is_ok()
     };
     match there.iter().find(|p| runs(p)) {
         Some(p) => Some((p.clone(), true)),
@@ -160,8 +186,26 @@ fn expired(status: &[u8], now: jiff::Timestamp) -> bool {
     status["authMethod"] == "claude.ai" && until.is_some_and(|until| until <= now)
 }
 
-/// The version `program` reports.
+const ONLY_EXE: &str = "only a program (.exe) can be run here, not a script such as npm makes; the \
+                        vendor's own installer brings one";
+
+/// Check both discovered paths and explicit overrides before consulting the version cache.
+pub fn check_program(program: &Path) -> Result<(), &'static str> {
+    if cfg!(windows)
+        && !(program.is_absolute()
+            && program
+                .extension()
+                .is_some_and(|end| end.eq_ignore_ascii_case("exe")))
+    {
+        return Err(ONLY_EXE);
+    }
+    Ok(())
+}
+
+/// The version `program` reports. On Windows a script would go to a shell that reads a prompt as its
+/// own language, so it is not even asked.
 pub async fn version(program: &Path) -> Result<String, String> {
+    check_program(program)?;
     match ask(program, &["--version"]).await {
         Ok(out) if out.status.success() => version_in(&String::from_utf8_lossy(&out.stdout))
             .ok_or_else(|| "it reports no version".into()),
@@ -176,9 +220,24 @@ impl Harness {
         locate(self.program).map(|(path, _)| path)
     }
 
+    /// Why it gets no work from a Space on this system, whatever its version. It can still be looked
+    /// at and installed, and work on another machine.
+    pub fn barred(&self) -> Option<String> {
+        (cfg!(windows) && self.name != "codex").then(|| {
+            format!(
+                "{} has no sandbox for its commands on Windows itself, and Sei does not run it \
+                 without one; use a Space in WSL or on another machine",
+                self.name
+            )
+        })
+    }
+
     /// Why a CLI reporting `version` cannot be given work, if it cannot. A pre-release of the
     /// minimum passes: it is what the minimum was tested with.
     pub fn refuses(&self, version: &str) -> Option<String> {
+        if let Some(why) = self.barred() {
+            return Some(why);
+        }
         let minimum = self.minimum;
         (numbers(version) < numbers(minimum)).then(|| {
             format!(
@@ -196,7 +255,10 @@ impl Harness {
                 path,
                 installed_version: None,
                 signed_in: None,
-                unusable: Some("the file there cannot be run".into()),
+                unusable: Some(match cfg!(windows) {
+                    true => ONLY_EXE.into(),
+                    false => "the file there cannot be run".into(),
+                }),
             });
         }
         let (version, signed_in) = tokio::join!(version(&path), async {
@@ -242,29 +304,58 @@ impl Harness {
                 format!("{} is already at {}", self.name, path.display()),
             ));
         }
+        if cfg!(windows) && self.name == "pi" {
+            return Err(error(
+                ErrorCode::ProviderPreflightFailed,
+                "Pi comes only as a script on Windows, which Sei cannot run yet",
+            ));
+        }
         let script = download(self.installer).await?;
-        if !script.starts_with(b"#!") {
+        // The vendors' scripts for PowerShell end at their first error.
+        let is_script = match cfg!(windows) {
+            true => String::from_utf8_lossy(&script).contains("$ErrorActionPreference = "),
+            false => script.starts_with(b"#!"),
+        };
+        if !is_script {
             return Err(error(
                 ErrorCode::HostUnreachable,
                 format!("{} did not return an installer", self.installer),
             ));
         }
-        let file = scratch.join(format!("install-{}.sh", self.name));
+        let end = if cfg!(windows) { "ps1" } else { "sh" };
+        let file = scratch.join(format!("install-{}.{end}", self.name));
         fs::write(&file, &script).map_err(internal)?;
-        // The vendors' scripts name `sh` or `bash` themselves; both take the file as is.
-        let shell = match script.split(|b| *b == b'\n').next() {
-            Some(first) if first.ends_with(b"bash") => "bash",
-            _ => "sh",
+        #[cfg(unix)]
+        let ran = {
+            // The vendors' scripts name `sh` or `bash` themselves; both take the file as is.
+            let shell = match script.split(|b| *b == b'\n').next() {
+                Some(first) if first.ends_with(b"bash") => "bash",
+                _ => "sh",
+            };
+            run(Path::new("/usr/bin/env"), &[shell.as_ref(), file.as_ref()]).await
         };
-        let ran = run(Path::new("/usr/bin/env"), &[shell.as_ref(), file.as_ref()]).await;
+        #[cfg(windows)]
+        let ran = {
+            // The policy is for this one process: it would else refuse any script.
+            let how = [
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ];
+            let mut args: Vec<&OsStr> = how.iter().map(OsStr::new).collect();
+            args.push(file.as_ref());
+            run(&crate::process::powershell().map_err(internal)?, &args).await
+        };
         let _ = fs::remove_file(&file);
         ran?;
         self.find().await.ok_or_else(|| {
             error(
                 ErrorCode::ProviderPreflightFailed,
                 format!(
-                    "the installer finished, but {} is not on PATH, in ~/.local/bin or in a \
-                     Homebrew directory",
+                    "the installer finished, but {} is not on PATH or where installers usually \
+                     put it",
                     self.program
                 ),
             )
@@ -338,12 +429,11 @@ pub(super) async fn download(url: &str) -> Result<Vec<u8>, SeiError> {
 /// Run a vendor's own program to its end, in a group that never outlives this call.
 async fn run(program: &Path, args: &[&OsStr]) -> Result<(), SeiError> {
     let mut command = command(program, &[], Path::new("/"), &base_env()).map_err(internal)?;
-    let child = command
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .spawn()
-        .map_err(internal)?;
-    let guard = Guard::new(&child).map_err(internal)?;
+    // The Windows installer checks this even when the parent had a minimal environment.
+    #[cfg(windows)]
+    command.env("OS", "Windows_NT");
+    command.args(args).stdin(std::process::Stdio::null());
+    let (child, guard) = crate::process::start(command).map_err(internal)?;
     let ended = tokio::time::timeout(RUN, child.wait_with_output()).await;
     guard.stop(Duration::ZERO, Duration::from_secs(1)).await;
     let failed = |why: String| error(ErrorCode::ProviderPreflightFailed, why);

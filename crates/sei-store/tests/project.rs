@@ -6,13 +6,19 @@ use sei_types::{
     store::{ProjectRegistration, StoreCaller, WorkspaceCreate},
 };
 
+/// A folder of a project. Nothing looks whether it is there.
+fn place(name: &str) -> String {
+    let drive = if cfg!(windows) { "C:" } else { "" };
+    format!("{drive}/work/{name}")
+}
+
 fn request(key: &str, canonical_key: &str, title: &str) -> ProjectRegistration {
     ProjectRegistration {
         idempotency_key: key.into(),
         canonical_key: canonical_key.into(),
         kind: ProjectKind::Git,
         title: title.into(),
-        root_path: "/work/demo".into(),
+        root_path: place("demo"),
     }
 }
 
@@ -95,7 +101,7 @@ fn a_removed_project_keeps_its_history_and_restores_under_the_same_ids() {
             project_id: demo.project_id,
             title: "fix".into(),
             kind: CheckoutKind::LocalCheckout,
-            root_path: "/work/demo".into(),
+            root_path: place("demo"),
             branch: None,
             base_ref: None,
             managed: false,

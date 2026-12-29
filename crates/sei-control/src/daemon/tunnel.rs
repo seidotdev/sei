@@ -1,7 +1,7 @@
 //! A public address for what services tell, by Tailscale Funnel. The `tailscale` command runs in
 //! the foreground: Tailscale takes the address back as soon as that ends, however it does.
 use super::*;
-use sei_worker::process::{self, Guard};
+use sei_worker::process;
 use std::{net::SocketAddr, process::Stdio};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -176,8 +176,7 @@ async fn serve(
     let env = process::base_env();
     let failed = |e: io::Error| format!("cannot run {program}: {e}");
     let started = process::command(Path::new("/bin/sh"), &args, Path::new("/"), &env);
-    let mut child = started.and_then(|mut c| c.spawn()).map_err(failed)?;
-    let guard = Guard::new(&child).map_err(failed)?;
+    let (mut child, guard) = started.and_then(process::start).map_err(failed)?;
     let address = match port {
         443 => format!("https://{name}"),
         port => format!("https://{name}:{port}"),

@@ -181,13 +181,7 @@ pub(super) async fn resize(view: &View, params: &Value) -> Result<Value, SeiErro
 
 pub(super) async fn close(view: &View, params: &Value) -> Result<Value, SeiError> {
     let id = open_one(view, params)?.id;
-    view.workspaces.terminals.stop(|s| s.id == id).await;
-    if view.workspaces.terminals.get(id).is_some() {
-        return Err(error(
-            ErrorCode::Conflict,
-            "the terminal did not end in time",
-        ));
-    }
+    view.workspaces.terminals.stop(|s| s.id == id).await?;
     Ok(json!({}))
 }
 
@@ -317,7 +311,7 @@ pub(super) struct Typing {
 }
 
 struct Line {
-    to: Option<tokio::net::unix::OwnedWriteHalf>,
+    to: Option<sei_os::net::OwnedWriteHalf>,
     lately: std::collections::VecDeque<[u8; 32]>,
 }
 

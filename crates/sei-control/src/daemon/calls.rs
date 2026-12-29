@@ -260,7 +260,7 @@ pub(super) async fn go_on(
         pass_env: Vec::new(),
         origin: match by {
             Some(device) => InputOrigin::Device(device),
-            None => InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+            None => InputOrigin::LocalUser(sei_store::sqlite::local_user()),
         },
         steer: false,
         turn: None,

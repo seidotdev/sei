@@ -3,11 +3,11 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use sei_proxy::{Credential, Egress, Refused, Secret, git, through};
+#[cfg(unix)]
 use sei_types::policy::AuthRef;
 use std::{
     collections::HashMap,
     net::IpAddr,
-    os::unix::fs::PermissionsExt,
     sync::{Arc, Mutex},
 };
 use tokio::{
@@ -245,6 +245,8 @@ async fn the_credential_goes_out_in_its_header_and_never_comes_back() {
     assert!(matches!(got, Err(Refused::Lost(_))));
 }
 
+// Its stand-ins are scripts.
+#[cfg(unix)]
 #[tokio::test]
 async fn connector_rejects_plaintext_secret_and_requires_auth_ref() {
     for plain in [
@@ -306,7 +308,8 @@ async fn connector_rejects_plaintext_secret_and_requires_auth_ref() {
     let program = |name: &str, body: &str| {
         let path = dir.path().join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(path, PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
     };
     let ambient = HashMap::from([(
         "PATH".into(),

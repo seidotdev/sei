@@ -72,16 +72,13 @@ pub(crate) fn command(
     window: Duration,
 ) -> io::Result<tokio::process::Command> {
     for dir in [Some(tmp), post.0.parent()].into_iter().flatten() {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+        sei_os::fs::home(dir)?;
     }
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     command.arg("work");
     let socket = post.socket();
-    if !window.is_zero() && socket.as_os_str().len() <= MAX_SOCKET_PATH {
+    // On Windows it ends with this daemon.
+    if cfg!(unix) && !window.is_zero() && socket.as_os_str().len() <= MAX_SOCKET_PATH {
         command.arg("--rejoin").arg(socket);
         command.args(["--window-secs", &window.as_secs().to_string()]);
     }
@@ -92,8 +89,12 @@ pub(crate) fn command(
         .env("TMPDIR", tmp)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .stderr(Stdio::null());
+    // What Windows calls it. The user's own would be shared, and Codex lets a command write there.
+    #[cfg(windows)]
+    command.env("TEMP", tmp).env("TMP", tmp);
+    #[cfg(unix)]
+    command.process_group(0);
     Ok(command)
 }
 
@@ -132,6 +133,8 @@ pub(crate) enum Ended {
     Parked,
     /// The machine it was on has been away for too long.
     Lost,
+    /// It was ended because the disk was nearly full and nothing could make it stand still.
+    Full,
 }
 
 /// A `WorkerOnly` connection reaches only the Worker methods; every management method is
@@ -454,12 +457,23 @@ pub(crate) struct Runtime {
 }
 
 /// The Worker's process, and how to reach it.
+#[cfg_attr(
+    windows,
+    expect(
+        clippy::large_enum_variant,
+        reason = "there is one for each Worker, not many"
+    )
+)]
 enum Process {
     Here {
         /// Its own for as long as the link is open.
         pid: u32,
         /// `None` when an earlier daemon started it.
         child: Option<tokio::process::Child>,
+        /// It and all that it started, which Windows ends when this daemon is gone, however that
+        /// came. No other daemon joins it: nothing there proves which Worker a process is.
+        #[cfg(windows)]
+        tree: Option<sei_worker::process::Guard>,
     },
     There {
         remote: Remote,
@@ -482,10 +496,19 @@ impl Process {
         }
     }
 
+    /// Whether something can make it stand still. Windows has no documented way to do that.
+    fn can_be_held(&self) -> bool {
+        cfg!(unix) || matches!(self, Self::There { .. })
+    }
+
     /// Only while the link is open.
     async fn kill(&self) {
         match self {
-            Self::Here { pid, .. } => kill(*pid),
+            #[cfg(windows)]
+            Self::Here {
+                tree: Some(tree), ..
+            } => tree.kill(),
+            Self::Here { pid, .. } => drop(kill(*pid)),
             Self::There { remote, id, .. } => {
                 drop(remote.ask(&Ask::Kill { id: id.clone() }).await);
             }
@@ -532,8 +555,16 @@ impl Running {
             mut late,
             ..
         } = link;
+        #[cfg(windows)]
+        let own;
         let (pid, mut child) = match process {
+            #[cfg(unix)]
             Process::Here { pid, child } => (pid, child),
+            #[cfg(windows)]
+            Process::Here { pid, child, tree } => {
+                own = tree;
+                (pid, child)
+            }
             Process::There { remote, id, .. } => {
                 let _ = tell(&mut writer, LEAVE).await;
                 let groups = [groups.harness, groups.check];
@@ -575,11 +606,20 @@ impl Running {
         match &mut child {
             // Not waited on yet, so this is still our child.
             Some(child) if left.is_err() => drop(child.kill().await),
-            None if left.is_err() => kill(pid),
+            None if left.is_err() => drop(kill(pid)),
             _ => {}
         }
         drop(writer);
         post.remove();
+        // Nobody gets the files that it worked on before all of it is gone.
+        #[cfg(windows)]
+        let left = match own {
+            Some(tree) => {
+                tree.end().await;
+                Ok(true)
+            }
+            None => left,
+        };
         let mut clean = true;
         if !matches!(left, Ok(true)) {
             for group in [groups.harness, groups.check].into_iter().flatten() {
@@ -600,11 +640,19 @@ impl Running {
 }
 
 /// Only for a Worker whose link is still open, which proves that the PID is its own.
-pub(crate) fn kill(pid: u32) {
-    let _ = nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(pid as i32),
-        nix::sys::signal::Signal::SIGKILL,
-    );
+#[cfg(unix)]
+pub(crate) fn kill(pid: u32) -> io::Result<()> {
+    use nix::{sys::signal, unistd::Pid};
+    Ok(signal::kill(
+        Pid::from_raw(pid as i32),
+        signal::Signal::SIGKILL,
+    )?)
+}
+
+/// Nothing is ended by its PID on Windows, where that may be another process's by now.
+#[cfg(windows)]
+pub(crate) fn kill(_: u32) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// What names a Worker of this Session in paths. Short, because some tools put sockets there and
@@ -688,7 +736,7 @@ pub(crate) async fn rejoin(home: &Path, hosts: &Arc<Hosts>, window: Duration) ->
             Some("sock") if path.with_extension("json").exists() => {}
             Some("sock") => {
                 // Nothing is known of its turn, which is settled as lost: it must not go on.
-                if let Ok(mut stream) = tokio::net::UnixStream::connect(&path).await {
+                if let Ok(mut stream) = sei_os::net::UnixStream::connect(&path).await {
                     let _ = tell(&mut stream, LEAVE).await;
                 }
                 let _ = std::fs::remove_file(path);
@@ -722,9 +770,14 @@ impl Runtime {
         window: Duration,
     ) -> io::Result<sei_worker::session::Loaded<Self>> {
         let id = short(session);
-        let tmp = home.join(crate::daemon::TMP).join(&id);
+        let tmp = sei_os::fs::below(home, crate::daemon::TMP)?.join(&id);
+        sei_os::fs::below(home, Post::DIR)?;
         let post = Post::at(home, &id);
-        let mut child = command(&post, &tmp, values, window)?.spawn()?;
+        let command = command(&post, &tmp, values, window)?;
+        #[cfg(unix)]
+        let mut child = { command }.spawn()?;
+        #[cfg(windows)]
+        let (mut child, tree) = sei_worker::process::start(command)?;
         let pid = child
             .id()
             .ok_or_else(|| io::Error::other("the Worker exited at start"))?;
@@ -739,6 +792,8 @@ impl Runtime {
         let process = Process::Here {
             pid,
             child: Some(child),
+            #[cfg(windows)]
+            tree: Some(tree),
         };
         Ok(Self::fresh(
             session, project, harness, env, process, link, hold, tmp, post,
@@ -766,7 +821,7 @@ impl Runtime {
         let hold = Arc::<Hold>::default();
         let link = Link::over(read, write, &hold, Vec::new());
         let post = Post::at(home, &id);
-        std::fs::create_dir_all(home.join(Post::DIR))?;
+        sei_os::fs::below(home, Post::DIR)?;
         let process = Process::There { remote, id, window };
         Ok(Self::fresh(
             session,
@@ -837,6 +892,10 @@ impl Runtime {
     ) -> io::Result<Joined> {
         let record = tokio::fs::read(post.0.with_extension("json")).await?;
         let record: Record = serde_json::from_slice(&record)?;
+        if cfg!(windows) && record.host.is_none() {
+            let why = "on Windows itself a Worker ends with the daemon that started it";
+            return Err(io::Error::other(why));
+        }
         let hold = Arc::<Hold>::default();
         let (process, greeted) = match record.host {
             Some(host) => {
@@ -853,10 +912,9 @@ impl Runtime {
                 (Process::There { remote, id, window }, greeted)
             }
             None => {
-                let stream = tokio::net::UnixStream::connect(post.socket()).await?;
-                let peer = stream.peer_cred()?;
-                if peer.uid() != nix::unistd::geteuid().as_raw()
-                    || peer.pid() != Some(record.pid as i32)
+                let stream = sei_os::net::UnixStream::connect(post.socket()).await?;
+                if sei_os::net::is_of_another_user(&stream)
+                    || sei_os::net::process_of(&stream)? != Some(record.pid)
                 {
                     return Err(io::Error::other("another process answers in its place"));
                 }
@@ -865,6 +923,8 @@ impl Runtime {
                 let process = Process::Here {
                     pid: record.pid,
                     child: None,
+                    #[cfg(windows)]
+                    tree: None,
                 };
                 (process, greeted)
             }
@@ -902,6 +962,10 @@ impl Runtime {
             Process::Here { pid, .. } => (*pid, None),
             Process::There { remote, .. } => (0, Some(remote.host)),
         };
+        if cfg!(windows) && host.is_none() {
+            self.pinned = true;
+            return;
+        }
         let record = Record {
             pid,
             host,
@@ -914,13 +978,12 @@ impl Runtime {
             leases: self.leases.hashes.clone(),
         };
         let write = || {
-            use std::os::unix::fs::OpenOptionsExt;
             if host.is_none() && running.post.socket().as_os_str().len() > MAX_SOCKET_PATH {
                 return Err(io::Error::other("this Space's path is too long"));
             }
             let staged = running.post.0.with_extension("new");
             let mut file = std::fs::OpenOptions::new();
-            let file = file.write(true).create(true).truncate(true).mode(0o600);
+            let file = sei_os::fs::private(file.write(true).create(true).truncate(true));
             io::Write::write_all(&mut file.open(&staged)?, &serde_json::to_vec(&record)?)?;
             std::fs::rename(staged, running.post.0.with_extension("json"))
         };
@@ -942,12 +1005,22 @@ impl Runtime {
         self.running.as_ref().map(|r| r.tmp.as_path())
     }
 
-    /// Have what still works after a turn stand still, or go on.
-    pub(crate) async fn pause(&mut self, on: bool) {
-        if let Some(running) = &self.running
-            && matches!(running.process, Process::Here { .. })
-        {
-            running.process.suspend(on).await;
+    /// Have what still works after a turn stand still, or go on. `false` when it could only be
+    /// ended, and is to be unloaded.
+    pub(crate) async fn pause(&mut self, on: bool) -> bool {
+        let Some(running) = &self.running else {
+            return true;
+        };
+        match &running.process {
+            Process::There { .. } => true,
+            process if process.can_be_held() => {
+                process.suspend(on).await;
+                true
+            }
+            process => {
+                process.kill().await;
+                false
+            }
         }
     }
 
@@ -974,6 +1047,24 @@ impl Runtime {
         let mut leaving = host.leaving.clone();
         let mut brake = host.brake.clone();
         let mut activity = activity;
+        // Nothing could hold it once it works, so it does not begin before there is room.
+        if let (Some(_), false, Some(brake)) =
+            (&activity, running.process.can_be_held(), &mut brake)
+        {
+            let mut cancel = turn.cancel.subscribe();
+            tokio::select! {
+                biased;
+                _ = cancel.wait_for(|cancelled| *cancelled) => {
+                    // Do not hand out the pending claim just to send a cancel after it.
+                    return Ok(Ended::Reported(json!({
+                        "outcome": { "end": { "status": "cancelled" } }
+                    })));
+                }
+                room = brake.wait_for(|low| !*low) => {
+                    room.map_err(|_| io::Error::other("disk monitoring stopped"))?;
+                }
+            }
+        }
         let ended = loop {
             let mut cancel = turn.cancel.subscribe();
             let mut hold = turn.hold.subscribe();
@@ -981,7 +1072,8 @@ impl Runtime {
             let stuck = async {
                 let _ = cancel.wait_for(|c| *c).await;
                 tokio::time::sleep(STOP_GRACE).await;
-                if *hold.borrow() {
+                // What cannot be made to stand still is ended: a stop leaves nothing that works on.
+                if *hold.borrow() && process.can_be_held() {
                     let still = process.suspend(true).await;
                     (turn.frozen).store(still, std::sync::atomic::Ordering::Relaxed);
                     let _ = hold.wait_for(|held| !*held).await;
@@ -994,10 +1086,16 @@ impl Runtime {
             };
             // Another machine looks after its own disk.
             let mut brake = (brake.as_mut()).filter(|_| matches!(process, Process::Here { .. }));
+            let full = std::sync::atomic::AtomicBool::new(false);
             let braked = async {
                 while let Some(brake) = &mut brake
                     && brake.wait_for(|low| *low).await.is_ok()
                 {
+                    if !process.can_be_held() {
+                        full.store(true, std::sync::atomic::Ordering::Relaxed);
+                        process.kill().await;
+                        break;
+                    }
                     process.suspend(true).await;
                     let _ = brake.wait_for(|low| !*low).await;
                     // An emergency stop may hold it for longer.
@@ -1013,6 +1111,20 @@ impl Runtime {
                 () = braked => unreachable!(),
             };
             (turn.frozen).store(false, std::sync::atomic::Ordering::Relaxed);
+            // Before anybody hears that the turn is over.
+            #[cfg(windows)]
+            if let Process::Here {
+                tree: Some(tree), ..
+            } = &running.process
+                && matches!(ended, Ok(Ended::Gone) | Err(_))
+            {
+                tree.end().await;
+            }
+            if full.load(std::sync::atomic::Ordering::Relaxed)
+                && matches!(ended, Ok(Ended::Gone) | Err(_))
+            {
+                break Ok(Ended::Full);
+            }
             let Process::There { remote, id, window } = &running.process else {
                 break ended;
             };
@@ -1020,6 +1132,9 @@ impl Runtime {
                 break ended;
             }
             let late = std::mem::take(&mut running.link.late);
+            // What is left of a connection keeps the port of the Space, which has to open that anew
+            // before this Worker can come again.
+            running.link = Link::none();
             let found = tokio::select! {
                 biased;
                 () = left(&mut leaving) => {
@@ -1650,7 +1765,69 @@ pub(crate) fn settlement(report: Option<&Value>, session: &DelegatedSession) -> 
 mod tests {
     use super::*;
     use sei_types::envelope::Envelope;
+    #[cfg(unix)]
     use std::str::FromStr;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cancelling_while_waiting_for_disk_space_never_answers_a_claim_with_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, session) = delegated(&dir.path().join("space")).await;
+        let (daemon, mut worker) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(daemon);
+        let hold = Arc::default();
+        let mut link = Link::over(reader, writer, &hold, Vec::new());
+        link.claim = Some("ready".into());
+        let process = Process::Here {
+            pid: 0,
+            child: None,
+            tree: None,
+        };
+        let mut loaded = Runtime::fresh(
+            &session,
+            None,
+            String::new(),
+            Vec::new(),
+            process,
+            link,
+            hold,
+            dir.path().join("tmp"),
+            Post::at(dir.path(), "test"),
+        );
+        let queues = watch::channel(()).0;
+        let turn = crate::live::Turn::new(session.session_id, session.physical_session_id, true);
+        let mut host = TurnHost::new(
+            &pool,
+            &session,
+            turn.clone(),
+            &queues,
+            None,
+            watch::channel(false).1,
+            "UTC",
+        );
+        let (_low, brake) = watch::channel(true);
+        host.brake = Some(brake);
+        let mut given = false;
+        {
+            let run = loaded
+                .runtime
+                .turn(Some(json!({"prompt":"never"})), &mut host, &mut given);
+            tokio::pin!(run);
+            tokio::select! {
+                biased;
+                _ = &mut run => panic!("did not wait for disk space"),
+                () = tokio::task::yield_now() => turn.stop(),
+            }
+            tokio::select! {
+                biased;
+                frame = frame::read(&mut worker) => panic!("sent {frame:?}"),
+                end = &mut run => assert!(matches!(end, Ok(Ended::Reported(r)) if r["outcome"]["end"]["status"] == "cancelled")),
+                () = tokio::time::sleep(Duration::from_secs(5)) => panic!("did not stop"),
+            }
+        }
+        assert!(!given);
+        loaded.runtime.leave();
+    }
 
     #[tokio::test]
     async fn worker_role_connection_is_confined_to_worker_only_methods() {
@@ -1765,12 +1942,14 @@ mod tests {
         };
         let pool = StorePool::open(space).unwrap();
         pool.init_space().await.unwrap();
+        let root = std::path::absolute("/work/demo").unwrap();
+        let root = root.to_str().unwrap().to_owned();
         let registration = ProjectRegistration {
             idempotency_key: "p".into(),
             canonical_key: "git:h/a/demo".into(),
             kind: ProjectKind::Git,
             title: "Demo".into(),
-            root_path: "/work/demo".into(),
+            root_path: root.clone(),
         };
         let project = pool
             .register_project(&StoreCaller::Host, &registration)
@@ -1781,7 +1960,7 @@ mod tests {
             project_id: project.project_id,
             title: "w".into(),
             kind: CheckoutKind::LocalCheckout,
-            root_path: "/work/demo".into(),
+            root_path: root.clone(),
             branch: None,
             base_ref: None,
             managed: false,
@@ -1916,12 +2095,14 @@ mod tests {
         assert!(host.handle("worker.diary", read).await.is_err());
     }
 
+    // Windows does not say which process answers, so nobody is joined there.
+    #[cfg(unix)]
     #[tokio::test]
     async fn only_the_worker_on_record_with_its_turn_is_joined() {
         let dir = tempfile::tempdir().unwrap();
         let (_pool, session) = delegated(&dir.path().join("space")).await;
         let post = Post(dir.path().join("w"));
-        let listener = tokio::net::UnixListener::bind(post.socket()).unwrap();
+        let listener = sei_os::net::UnixListener::bind(post.socket()).unwrap();
         let turn = session.physical_session_id.to_string();
         // Who answers says it has `says`. Returns what it was told, if anything.
         let join = async |pid: u32, says: &str| {

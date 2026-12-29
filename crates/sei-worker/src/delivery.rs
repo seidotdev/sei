@@ -5,7 +5,6 @@ use crate::process;
 use std::{
     fs,
     io::{self, Write},
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -100,10 +99,7 @@ impl Lines {
     /// The lines of one project, kept in `dir`.
     pub fn open(dir: PathBuf) -> io::Result<Self> {
         if !dir.join("HEAD").exists() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&dir)?;
+            sei_os::fs::home(&dir)?;
             git(&dir, &["init", "-q", "--bare", "--template="])?;
             // Nothing that only a receipt names may be cleaned up, or lost with the power.
             git(&dir, &["config", "gc.auto", "0"])?;
@@ -485,10 +481,15 @@ pub fn apply(project: &Path, line: &str, commit: &str) -> io::Result<()> {
             "something else was delivered since; look at it again",
         ));
     }
+    #[cfg(windows)]
+    let root = crate::checkpoint::toplevel(project)?;
+    #[cfg(windows)]
+    let _folders = crate::checkpoint::merging(&root, commit)?;
     git(project, &["merge", "--ff-only", "--quiet", commit]).map(drop)
 }
 
-#[cfg(test)]
+// No checkout is worked in on Windows itself yet.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

@@ -163,10 +163,21 @@ impl Known {
         Ok((now, moved.is_some()))
     }
 
+    /// Which Space it says it is: the same on every device, also after it moved.
+    pub fn space_id(&self) -> Option<&str> {
+        self.is.as_ref().map(|is| is.space_id.as_str())
+    }
+
     /// Whether both are from one pairing, wherever the Space moved since. Each pairing has a key of
     /// its own.
     pub fn is_paired_like(&self, other: &Self) -> bool {
         self.device_key == other.device_key
+    }
+
+    /// What tells this pairing from any other, and is no secret.
+    pub fn pairing_id(&self) -> io::Result<String> {
+        let ours = Signer::from_private(&key(&self.device_key)?);
+        Ok(BASE64.encode(&ours.public()))
     }
 
     /// Which of the two to keep: this, learned by a connection that began when `before` was known, or
@@ -264,6 +275,7 @@ mod tests {
             paths: Paths {
                 addresses: vec!["127.0.0.1:1".parse().unwrap()],
                 relay_url: Some("https://relay.example".into()),
+                other_relays: vec!["https://other.example".into()],
             },
             is: Some(Itself {
                 space_id: "spc_one".into(),
@@ -289,8 +301,8 @@ mod tests {
             .unwrap();
         assert_eq!(moved.endpoint, keys(&next).endpoint);
         assert_eq!(
-            (&moved.paths.addresses, &moved.paths.relay_url),
-            (&there, &None)
+            (&moved.paths.addresses, moved.paths.relays().next()),
+            (&there, None)
         );
         assert!(moved.relay_grant().is_none());
         for (wrong, signer) in [

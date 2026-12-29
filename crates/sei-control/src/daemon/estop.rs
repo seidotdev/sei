@@ -61,8 +61,11 @@ pub(super) fn ended(shared: &Shared) -> SeiError {
     }
 }
 
-/// Bring what runs here in line with the stops in force. Doing it again changes nothing.
-pub(super) async fn enforce(shared: &Shared) -> Result<HashSet<AgentId>, SeiError> {
+/// Bring what runs here in line with the stops in force. Doing it again changes nothing. Gives who
+/// is still at work, and whether all the screens are certain to have ended.
+pub(super) async fn enforce(
+    shared: &Shared,
+) -> Result<(HashSet<AgentId>, Result<(), SeiError>), SeiError> {
     let left = at_work(shared).await?;
     for (session, turn) in shared.live.lock().unwrap().iter() {
         match left.contains(session) {
@@ -93,13 +96,16 @@ pub(super) async fn enforce(shared: &Shared) -> Result<HashSet<AgentId>, SeiErro
         }
     }
     let picked = |surface: &_| of(surface).is_some_and(|session| screens.contains(&session));
-    shared.workspaces.terminals.stop(picked).await;
+    let ended = shared.workspaces.terminals.stop(picked).await;
     if (shared.store.stops().await?.iter()).any(|stop| stop.scope == StopScope::Space) {
         tools::stop_all(shared).await;
         plugins::stop_all(shared).await;
     }
     channels::open(shared).await?;
-    Ok(left)
+    if let Err(e) = &ended {
+        crate::log!("sei: an emergency stop: {}", e.message);
+    }
+    Ok((left, ended.map(drop)))
 }
 
 fn scope(params: &Value) -> Result<StopScope, SeiError> {
@@ -134,7 +140,8 @@ pub(super) async fn trigger(
     let reaching = tokio::spawn(async move {
         let until = tokio::time::Instant::now() + REACH;
         loop {
-            let left = enforce(&shared).await?;
+            let (left, ended) = enforce(&shared).await?;
+            ended?;
             let moving = {
                 let live = shared.live.lock().unwrap();
                 (left.iter().filter_map(|session| live.get(session)))
@@ -193,7 +200,7 @@ pub(super) async fn release(
         .store
         .release(&StoreCaller::Host, &key, scope, at, &restore))
     .await?;
-    enforce(view).await?;
+    let (_, _logged) = enforce(view).await?;
     view.update(|life| life.resting = true);
     view.alarm.notify_one();
     view.queues.send_replace(());

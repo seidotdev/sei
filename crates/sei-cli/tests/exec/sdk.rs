@@ -1,10 +1,10 @@
 //! The client library against a real daemon, over a network that fails.
 use super::*;
-use sei_client::{Client, DeviceKind, Error, Kept, Seen};
+use sei_client::{Client, DeviceKind, Error, Kept, Revoked, Seen};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -25,15 +25,18 @@ impl sei_client::Vault for Vault {
 
 /// How a way fails.
 #[derive(Default)]
-struct Trouble {
+pub(super) struct Trouble {
     /// What comes back is lost, for as long as this is so.
-    deaf: AtomicBool,
+    pub(super) deaf: AtomicBool,
+    /// So many came until now, and only the later ones have that trouble.
+    pub(super) came: AtomicUsize,
+    pub(super) spared: AtomicUsize,
     /// End what goes over it now.
-    cut: tokio::sync::Notify,
+    pub(super) cut: tokio::sync::Notify,
 }
 
 /// A way to `to` that can fail.
-async fn wire(to: String) -> (String, Arc<Trouble>) {
+pub(super) async fn wire(to: String) -> (String, Arc<Trouble>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
     let trouble = Arc::<Trouble>::default();
@@ -41,16 +44,21 @@ async fn wire(to: String) -> (String, Arc<Trouble>) {
     tokio::spawn(async move {
         while let Ok((near, _)) = listener.accept().await {
             let (to, how) = (to.clone(), how.clone());
+            let number = how.came.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
+                let is_deaf = || {
+                    let later = number >= how.spared.load(Ordering::SeqCst);
+                    later && how.deaf.load(Ordering::SeqCst)
+                };
                 let far = tokio::net::TcpStream::connect(to).await.unwrap();
                 let (mut near_read, mut near_write) = near.into_split();
                 let (mut far_read, mut far_write) = far.into_split();
                 let back = async {
                     let (mut buffer, mut lost) = (vec![0; 64 * 1024], false);
                     while let Ok(n @ 1..) = far_read.read(&mut buffer).await {
-                        lost |= how.deaf.load(Ordering::SeqCst);
+                        lost |= is_deaf();
                         // Once something is missing, the rest is of no use.
-                        if lost && !how.deaf.load(Ordering::SeqCst) {
+                        if lost && !is_deaf() {
                             return;
                         }
                         if !lost && near_write.write_all(&buffer[..n]).await.is_err() {
@@ -261,6 +269,338 @@ fn one_application_uses_five_spaces_at_once_and_a_relay_that_dies_ends_none_of_i
         let known = fs::read_to_string(device.path().join("spaces.json")).unwrap();
         assert!(known.contains(&other), "{known}");
         all_answer().await;
+    });
+}
+
+/// As Windows and the Linux on it: the same project, the same device, one application.
+#[test]
+fn what_is_meant_for_one_of_two_spaces_never_gets_to_the_other() {
+    let spaces = [space(), space(), space()];
+    let homes = [0, 1, 2].map(|n: usize| spaces[n].0.path());
+    let logs = homes.map(|home| home.join("turns.log"));
+    let start = |n: usize| {
+        let origin = ["remote", "add", "origin", "https://example.com/demo.git"];
+        push::git(&spaces[n].1, &origin);
+        allow(homes[n], &spaces[n].2, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+        resident(homes[n], &logs[n])
+    };
+    remote::configure(homes[0], None);
+    remote::configure(homes[1], None);
+    let _windows = start(0);
+    let linux_daemon = start(1);
+    let sessions = [0, 1].map(|n| busy(homes[n], &spaces[n].2, "fake:hold it", &logs[n]));
+    let device = tempfile::tempdir().unwrap();
+    let kept = device.path().join("space");
+    let bots = |name: &str| remote::run(device.path(), &["--host", name, "bot", "list"]).0;
+    let runtime = deck::runtime();
+    runtime.block_on(async {
+        for (home, name) in homes.iter().zip(["windows", "linux"]) {
+            let link = remote::invite(home, &[]);
+            let pair = sei_client::pair(&kept, &link, name, "app", DeviceKind::Desktop);
+            pair.await.unwrap();
+        }
+        let known = sei_client::spaces(&kept).unwrap();
+        assert_eq!([&*known[0].name, &*known[1].name], ["windows", "linux"]);
+        assert!(known[0].space_id.is_some() && known[1].space_id.is_some());
+        assert_ne!(known[0].space_id, known[1].space_id);
+        let clients = ["windows", "linux"].map(|name| Client::new(&kept, Some(name)));
+        let [windows, linux] = &clients;
+        // Each is followed all the time, from where it was after every pause.
+        let over = [0, 1].map(|_| Arc::new(AtomicBool::new(false)));
+        let [in_windows, in_linux] = [0, 1].map(|n: usize| {
+            let (client, session) = (clients[n].clone(), sessions[n].clone());
+            let over = over[n].clone();
+            tokio::spawn(async move {
+                let (mut all, mut last) = (Vec::new(), None);
+                loop {
+                    let done = over.load(Ordering::SeqCst);
+                    let following = client.follow(&session, last.clone());
+                    while let Some((seen, cursor)) = following.next().await.unwrap() {
+                        last = cursor;
+                        if let Seen::Event { event, .. } = seen {
+                            all.push(event["id"].as_str().unwrap().to_owned());
+                        }
+                    }
+                    if done {
+                        return all;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+        });
+
+        // One of them stops, and comes back while something is sent there. The other hears nothing.
+        drop(linux_daemon);
+        let say = |client: &Client, n: usize, text: &str| {
+            let params = json!({ "target": sessions[n], "content": text });
+            let client = client.clone();
+            async move { (client.call("agent.send", params, Some(sei_client::new_key()))).await }
+        };
+        say(windows, 0, "for windows").await.unwrap();
+        let sent = tokio::spawn(say(linux, 1, "fake:hold for linux"));
+        let linux_daemon = resident(homes[1], &logs[1]);
+        // It was told that the Space left, so it does not go on waiting for that one.
+        let soon = tokio::time::timeout(Duration::from_secs(10), sent);
+        soon.await.expect("it still waits").unwrap().unwrap();
+        say(windows, 0, "for windows too").await.unwrap();
+        assert_eq!(remote::run(homes[1], &["daemon", "upgrade"]).0, 0);
+        let list = linux.call("bot.list", json!({}), None);
+        list.await.unwrap();
+        assert_eq!(waiting(homes[0], &sessions[0]).len(), 2);
+        let asked = |n: usize| {
+            let all = positions(homes[n], &sessions[n]).into_iter();
+            all.filter(|(_, _, line)| line.contains("for linux"))
+                .count()
+        };
+        assert_eq!([asked(0), asked(1)], [0, 1]);
+
+        // The Session of the other one has another ID, and stopping one leaves the other at work.
+        let stop = |n: usize| json!({ "session_id": sessions[n] });
+        assert!(windows.call("session.stop", stop(1), None).await.is_err());
+        linux.call("session.stop", stop(1), None).await.unwrap();
+        over[1].store(true, Ordering::SeqCst);
+        let all = in_linux.await.unwrap();
+        assert_eq!(all, history(homes[1], &sessions[1]));
+        assert_eq!(turns(&logs[0]).len(), 1, "it is still at work");
+        assert_eq!(waiting(homes[0], &sessions[0]).len(), 2);
+        windows.call("session.stop", stop(0), None).await.unwrap();
+        over[0].store(true, Ordering::SeqCst);
+        let all = in_windows.await.unwrap();
+        assert_eq!(all, history(homes[0], &sessions[0]));
+
+        // An address says nothing about who answers there.
+        let swap = || {
+            let file = kept.join("spaces.json");
+            let mut known: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            let [one, two] = [0, 1].map(|n| known["spaces"][n]["addresses"].take());
+            known["spaces"][0]["addresses"] = two;
+            known["spaces"][1]["addresses"] = one;
+            fs::write(&file, known.to_string()).unwrap();
+        };
+        swap();
+        assert_ne!(bots("windows"), 0);
+        assert_ne!(bots("linux"), 0);
+        swap();
+        assert_eq!(bots("linux"), 0);
+
+        // The Linux was installed anew: another Space is at the same address.
+        drop(linux_daemon);
+        let config = "space/config.toml";
+        fs::copy(homes[1].join(config), homes[2].join(config)).unwrap();
+        let _anew = start(2);
+        assert_ne!(bots("linux"), 0);
+        assert_eq!(bots("windows"), 0);
+        // It gets the name. What was open for the one before does not go to it.
+        sei_client::forget(&kept, "linux").unwrap();
+        let link = remote::invite(homes[2], &[]);
+        let pair = sei_client::pair(&kept, &link, "linux", "app", DeviceKind::Desktop);
+        pair.await.unwrap();
+        let conflict = |e: Error| matches!(e, Error::Refused { code, .. } if code == "CONFLICT");
+        assert!(conflict(say(linux, 1, "late").await.unwrap_err()));
+        assert!(conflict(
+            linux.follow(&sessions[1], None).next().await.unwrap_err()
+        ));
+        let input = json!({});
+        assert!(conflict(deck::ask(linux, &input).await.unwrap_err()));
+        let known = sei_client::spaces(&kept).unwrap();
+        let anew = Client::new(&kept, Some("linux"));
+        assert!(anew.call("bot.list", json!({}), None).await.is_ok());
+        assert_eq!(known.len(), 2);
+        assert!(windows.call("bot.list", json!({}), None).await.is_ok());
+    });
+}
+
+/// Nothing of the first Space ended meanwhile, so what was open to it still is.
+#[test]
+fn a_client_goes_on_with_the_space_it_began_with_or_with_none() {
+    let spaces = [space(), space()];
+    let homes = [spaces[0].0.path(), spaces[1].0.path()];
+    let up = homes.map(|home| {
+        remote::configure(home, None);
+        resident(home, &home.join("turns.log"))
+    });
+    let device = tempfile::tempdir().unwrap();
+    let kept = device.path().join("space");
+    // What was the folder of one Space is that of the other one now.
+    let here = device.path().join("here");
+    let lead_to = |home: &Path| {
+        let _ = fs::remove_file(&here);
+        std::os::unix::fs::symlink(home.join("space"), &here).unwrap();
+    };
+    lead_to(homes[0]);
+    deck::runtime().block_on(async {
+        let pair = async |home: &Path| {
+            let link = remote::invite(home, &[]);
+            let pair = sei_client::pair(&kept, &link, "work", "app", DeviceKind::Desktop);
+            pair.await.unwrap();
+        };
+        pair(homes[0]).await;
+        let clients = [
+            Client::new(&kept, Some("work")),
+            Client::new(&here, None),
+            // This one keeps nothing open.
+            Client::new(&here, None),
+        ];
+        let bots = async |client: &Client| client.call("bot.list", json!({}), None).await;
+        let input = json!({});
+        for client in &clients[..2] {
+            bots(client).await.unwrap();
+            let _ = deck::ask(client, &input).await.unwrap();
+        }
+        let last = &clients[2];
+        let nothing = last.follow("ses_x", None).next().await.unwrap_err();
+        assert!(!matches!(nothing, Error::Unreachable { .. }), "{nothing:?}");
+
+        sei_client::forget(&kept, "work").unwrap();
+        pair(homes[1]).await;
+        lead_to(homes[1]);
+        let conflict = |e: Error| match e {
+            Error::Refused { code, .. } => assert_eq!(code, "CONFLICT"),
+            e => panic!("{e:?}"),
+        };
+        let named = &clients[0];
+        conflict(bots(named).await.unwrap_err());
+        conflict(deck::ask(named, &input).await.unwrap_err());
+        let id = "dev_01J00000000000000000000000";
+        conflict(named.revoke(id, "phone").await.unwrap_err());
+        // A local client must not leave a request in the replacement's folder, even with an
+        // open connection to the original Space.
+        conflict(clients[1].revoke(id, "phone").await.unwrap_err());
+        assert_eq!(sei_client::revoking(&homes[1].join("space")).unwrap(), []);
+        assert_eq!(sei_client::revoking(&kept).unwrap(), []);
+        // It asks over what it has open, which leads to the one it began with.
+        bots(&clients[1]).await.unwrap();
+        conflict(bots(last).await.unwrap_err());
+        conflict(deck::ask(last, &input).await.unwrap_err());
+        for client in &clients {
+            conflict(client.follow("ses_x", None).next().await.unwrap_err());
+        }
+        // Whoever begins now is with the new one.
+        bots(&Client::new(&kept, Some("work"))).await.unwrap();
+        bots(&Client::new(&here, None)).await.unwrap();
+    });
+    drop(up);
+}
+
+/// A phone was lost that two Spaces know, and one of them is off.
+#[test]
+fn a_device_is_revoked_only_where_the_space_says_so() {
+    let spaces = [space(), space()];
+    let homes = [spaces[0].0.path(), spaces[1].0.path()];
+    let start = |home: &Path| resident(home, &home.join("turns.log"));
+    homes.iter().for_each(|home| remote::configure(home, None));
+    let _on = start(homes[0]);
+    let off = start(homes[1]);
+    let [desk, phone, other] = [0; 3].map(|_| tempfile::tempdir().unwrap());
+    let runtime = deck::runtime();
+    runtime.block_on(async {
+        let ids = |home: &Path| -> Vec<String> {
+            let all = remote::devices(home).into_iter();
+            all.filter(|device| device["label"] == "phone")
+                .map(|device| device["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        for (home, name) in homes.iter().zip(["on", "off"]) {
+            let join = async |dir: &Path, label: &str, allow: &[&str]| {
+                let link = remote::invite(home, allow);
+                let pair = sei_client::pair(dir, &link, name, label, DeviceKind::Ios);
+                pair.await.unwrap();
+            };
+            join(desk.path(), "desk", &["--allow", "all"]).await;
+            join(phone.path(), "phone", &[]).await;
+        }
+        let (on, off_id) = (ids(homes[0])[0].clone(), ids(homes[1])[0].clone());
+        // Another one of the same name, that may only read.
+        let link = remote::invite(homes[0], &["--allow", "workspace.read"]);
+        let pair = sei_client::pair(other.path(), &link, "on", "phone", DeviceKind::Ios);
+        pair.await.unwrap();
+        let works = async |dir: &Path, name: &str| {
+            let client = Client::new(dir, Some(name));
+            client.call("bot.list", json!({}), None).await.is_ok()
+        };
+        let revoke = async |dir: &Path, name: &str, id: &str| {
+            let client = Client::new(dir, Some(name));
+            client.revoke(id, "phone").await.unwrap()
+        };
+        let left = |dir: &Path| sei_client::revoking(dir).unwrap();
+
+        // Who may not do that is told so, and nothing changes.
+        let said = revoke(other.path(), "on", &on).await;
+        assert!(matches!(said, Revoked::Refused { .. }), "{said:?}");
+        assert!(left(other.path())[0].refused.is_some());
+        assert!(works(phone.path(), "on").await);
+        let client = Client::new(other.path(), Some("on"));
+        client.give_up(&on).unwrap();
+        assert_eq!(left(other.path()), []);
+
+        let seen = |home: &Path, id: &str| {
+            let all = remote::devices(home).into_iter();
+            let device = all.into_iter().find(|device| device["id"] == id).unwrap();
+            (
+                device["last_seen_at"].clone(),
+                !device["revoked_at"].is_null(),
+            )
+        };
+        let (before, _) = seen(homes[1], &off_id);
+        drop(off);
+        let said = revoke(desk.path(), "off", &off_id).await;
+        assert!(matches!(said, Revoked::Unknown { .. }), "{said:?}");
+        assert_eq!(revoke(desk.path(), "on", &on).await, Revoked::Yes);
+        assert!(!works(phone.path(), "on").await);
+        assert!(works(other.path(), "on").await);
+        // The application starts again, and knows which one is still to be done.
+        let still = left(desk.path());
+        assert_eq!((&*still[0].space, &*still[0].device_id), ("off", &*off_id));
+        assert_eq!((&*still[0].label, &still[0].refused), ("phone", &None));
+        assert_eq!(still.len(), 1);
+
+        // Whoever starts that Space can have it done before the phone gets in, which tries all the time.
+        let tries = {
+            let dir = phone.path().to_owned();
+            tokio::spawn(async move {
+                let client = Client::new(dir, Some("off"));
+                while !matches!(
+                    client.call("bot.list", json!({}), None).await,
+                    Err(Error::Refused { code, .. }) if code == "DEVICE_REVOKED"
+                ) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        let stop = Resident(homes[1].to_owned());
+        // Nobody asks for it once this runs.
+        let args = ["daemon", "run", "--revoke", &off_id];
+        let mut up = command(homes[1], "hang", &args).spawn().unwrap();
+        let shut_out = tokio::time::timeout(Duration::from_secs(60), tries).await;
+        shut_out.expect("it is let in").unwrap();
+        let (last, revoked) = seen(homes[1], &off_id);
+        assert!(revoked && last == before, "it got in: {last} {before}");
+        // It runs already.
+        let args = ["daemon", "start", "--revoke", &off_id];
+        let (code, _, why) = remote::run(homes[1], &args);
+        assert_eq!(code, 0, "{why}");
+        // To ask again is safe, and now that Space says so.
+        assert_eq!(revoke(desk.path(), "off", &off_id).await, Revoked::Yes);
+        assert_eq!(left(desk.path()), []);
+        // One that is not there does not keep the next one in.
+        let link = remote::invite(homes[1], &[]);
+        let pair = sei_client::pair(other.path(), &link, "off", "third", DeviceKind::Ios);
+        pair.await.unwrap();
+        assert!(works(other.path(), "off").await);
+        let all = remote::devices(homes[1]);
+        let third = all
+            .iter()
+            .find(|device| device["label"] == "third")
+            .unwrap();
+        let third = third["id"].as_str().unwrap();
+        let unknown = "dev_01J00000000000000000000000";
+        let args = ["daemon", "start", "--revoke", unknown, "--revoke", third];
+        let (code, said, why) = remote::run(homes[1], &args);
+        assert!(code != 0 && why.contains(unknown), "{why}");
+        assert!(said.contains(third), "{said}");
+        assert!(!works(other.path(), "off").await);
+        drop(stop);
+        up.wait().unwrap();
     });
 }
 

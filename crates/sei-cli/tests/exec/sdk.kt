@@ -43,6 +43,7 @@ fun main(args: Array<String>) = runBlocking {
     notices()
     val (dir, link, session) = args
     pair(dir, link, "work", "app", DeviceKind.ANDROID)
+    check(spaces(dir).single().spaceId!!.startsWith("spc_")) { "it does not say which it is" }
     check(paired(dir) == listOf("work")) { "it was not remembered" }
     kept(session)
     SeiClient(dir, "work").use { client ->

@@ -5,6 +5,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, header, server::conn::http1};
 use hyper_util::rt::TokioIo;
+use sei_os::net::UnixListener;
 use sei_proxy::through;
 use sei_types::policy::ModelApi;
 use serde_json::{Value, json};
@@ -14,10 +15,31 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use tokio::net::UnixListener;
 
 /// Largest question that is read.
 const MOST: usize = 32 << 20;
+
+/// `text` as one word for the shell that a harness has here. On Windows it is Codex's PowerShell.
+pub(super) fn quoted(text: &str) -> String {
+    let mut word = String::from("'");
+    for c in text.chars() {
+        match c {
+            // PowerShell takes the typographic ones for a quote as well.
+            '\'' | '\u{2018}'..='\u{201b}' if cfg!(windows) => word.extend([c, c]),
+            '\'' => word.push_str(r"'\''"),
+            _ => word.push(c),
+        }
+    }
+    word + "'"
+}
+
+/// What has that shell put `text` in `file`. The usual way would write UTF-16 on Windows.
+pub(super) fn put(text: &str, file: &str) -> String {
+    match cfg!(windows) {
+        true => format!("Set-Content -LiteralPath {} {text}", quoted(file)),
+        false => format!("echo {text} > {}", quoted(file)),
+    }
+}
 
 /// What the model does when it is asked the next time.
 #[derive(Clone)]
@@ -95,6 +117,7 @@ impl Prompter {
     /// Take questions until this is dropped.
     pub async fn listen(self: Arc<Self>, at: &Path) -> std::io::Result<()> {
         let listener = UnixListener::bind(at)?;
+        #[cfg(unix)]
         std::fs::set_permissions(at, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         loop {
             let (stream, _) = listener.accept().await?;
@@ -205,7 +228,7 @@ impl Prompter {
                 ModelApi::Responses => ("exec_command".to_owned(), json!({ "cmd": command })),
             }),
             Some(Part::Outside(at)) => {
-                let command = format!("echo here > '{}'", at.display());
+                let command = put("here", &at.to_string_lossy());
                 let asks = tools.iter().find_map(|tool| escalated(tool, &command));
                 asks.or_else(|| by_file(&at.to_string_lossy()))
             }

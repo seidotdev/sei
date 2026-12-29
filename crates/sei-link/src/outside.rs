@@ -13,6 +13,8 @@ use tokio::{
 
 /// How long the start of a peer may take longer for it.
 pub(crate) const AT_START: Duration = Duration::from_millis(300);
+/// The same where there was an answer before: a network that has just come up is slower.
+pub(crate) const AGAIN: Duration = Duration::from_secs(1);
 /// How long to wait where nobody waits for it, or where it is asked only once.
 pub(crate) const LATER: Duration = Duration::from_secs(3);
 
@@ -45,7 +47,7 @@ pub(crate) enum Next {
 
 /// What follows when another socket than that of the peer, which is at `port`, was `seen`.
 /// `lost` is whether the relay or a direct way was lost before that, and `tried` whether an endpoint
-/// was opened anew on this network already.
+/// was opened anew on this network already, which is another one if its public address is.
 ///
 /// An address that was measured stays while the network does, and opening anew leads to that again
 /// at most once.

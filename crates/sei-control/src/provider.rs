@@ -13,7 +13,6 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
     fs, io,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -275,6 +274,19 @@ impl Config {
 /// A file's identity: a changed CLI is asked for its version again.
 type Stamp = (u64, u64, i64, i64);
 
+#[cfg(unix)]
+fn stamp(m: &fs::Metadata) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    (m.ino(), m.size(), m.mtime(), m.mtime_nsec())
+}
+
+#[cfg(windows)]
+fn stamp(m: &fs::Metadata) -> Stamp {
+    use std::os::windows::fs::MetadataExt;
+    let changed = m.last_write_time() as i64;
+    (m.creation_time(), m.file_size(), changed, 0)
+}
+
 pub struct Providers {
     home: PathBuf,
     offline: Arc<AtomicBool>,
@@ -434,11 +446,10 @@ impl Providers {
             return Ok(view);
         }
         self.online()?;
-        let scratch = self
-            .home
-            .join(crate::daemon::TMP)
+        let scratch = sei_os::fs::below(&self.home, crate::daemon::TMP)
+            .map_err(|e| refuse(ErrorCode::Internal, e.to_string()))?
             .join(ulid::Ulid::generate().to_string());
-        let made = fs::create_dir_all(&scratch);
+        let made = fs::create_dir(&scratch);
         let installed = match made {
             Ok(()) => harness.install(&scratch).await,
             Err(e) => Err(refuse(ErrorCode::Internal, e.to_string())),
@@ -487,6 +498,9 @@ impl Providers {
     ) -> Result<(PathBuf, String), SeiError> {
         let harness = installer::named(name)?;
         let unready = |why: String| refuse(ErrorCode::ProviderPreflightFailed, why);
+        if let Some(why) = harness.barred() {
+            return Err(unready(why));
+        }
         let path = match told {
             Some(path) => path.into(),
             None => harness.path().ok_or_else(|| {
@@ -495,8 +509,9 @@ impl Providers {
                 ))
             })?,
         };
+        installer::check_program(&path).map_err(|why| unready(why.into()))?;
         let stamp = fs::metadata(&path)
-            .map(|m| (m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
+            .map(|m| stamp(&m))
             .map_err(|e| unready(format!("{}: {e}", path.display())))?;
         let known = self.versions.lock().unwrap().get(&path).cloned();
         let version = match known {

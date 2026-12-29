@@ -10,6 +10,12 @@ pub const DECK: &[u8] = b"sei/deck/1";
 pub const WORKER: &[u8] = b"sei/worker/1";
 /// How long to look for a Space.
 pub const DIAL: Duration = Duration::from_secs(10);
+/// For how much of [`DIAL`] to look at one relay while there is another one to look at.
+pub const HEAD_START: Duration = Duration::from_secs(4);
+/// How often to see whether anything was heard, and how many times in a row nothing was before the
+/// Space is looked for at another relay. The other side speaks every [`PATH_BEAT`].
+pub const LISTEN: Duration = Duration::from_secs(2);
+pub const SILENT: u32 = 3;
 /// How long a way that went silent is still trusted, and how often it is tried.
 pub const PATH_IDLE: Duration = Duration::from_secs(5);
 pub const PATH_BEAT: Duration = Duration::from_millis(1_600);
@@ -21,6 +27,15 @@ pub const WINDOW: u32 = 16 << 20;
 pub const REFUSED: u32 = 1;
 /// The TLS alert for a certificate that was not expected: here, for another key.
 pub const STRANGER: u8 = 48;
+
+/// Whether another relay may be tried after one that said no with `why`: only if it says that the
+/// Space is not there, that it is closed for everybody, or that the account used its share of this
+/// relay, which has another one there. Anything else can be about this device or its account, and
+/// that is not to be got around.
+pub fn may_go_elsewhere(why: &str) -> bool {
+    let word = why.split(':').next().unwrap_or_default();
+    matches!(word, "space-offline" | "relay-used-up" | "share-used-up")
+}
 
 /// Why the Space closed a connection for good.
 pub fn refused(reason: &[u8]) -> SeiError {

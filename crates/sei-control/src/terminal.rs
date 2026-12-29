@@ -5,6 +5,7 @@ use sei_link::{
     frame,
     terminal::{MARK, Said},
 };
+use sei_os::net::UnixStream;
 use sei_store::{WorkspaceStore, sqlite::StorePool};
 use sei_types::{
     error::{ErrorCode, SeiError},
@@ -18,13 +19,11 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     fs, io,
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
-    net::UnixStream,
     sync::{mpsc, watch},
     task::AbortHandle,
 };
@@ -112,11 +111,7 @@ impl Terminals {
                 "the workspace's directory is gone",
             ));
         }
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(self.home.join("run/pty"))
-            .map_err(internal)?;
+        sei_os::fs::below(&self.home, "run/pty").map_err(internal)?;
         let mut surface = WorkspaceSurface {
             id,
             workspace_id: workspace.workspace_id,
@@ -180,17 +175,23 @@ impl Terminals {
                 }
                 std::future::pending::<()>().await
             };
-            tokio::select! {
-                // It says nothing but how it ended.
-                _ = frame::read_body(&mut read) => {}
-                () = telling => {}
+            let reply = tokio::select! {
+                said = frame::read_body(&mut read) => said.ok().flatten(),
+                () = telling => None,
+            };
+            // A disconnect closes the sender without a receipt. Keep the surface counted:
+            // otherwise an on-demand daemon would exit and the next call could clean up.
+            let how = reply.as_deref().and_then(ending);
+            if let Some(code) = how.as_ref().and_then(|v| v.get("exit_code"))
+                && (code.is_null() || code.as_u64().is_some_and(|n| u32::try_from(n).is_ok()))
+            {
+                if let Err(e) = store.remove_surface(id).await {
+                    crate::log!("sei: a closed terminal is still listed: {}", e.message);
+                }
+                open.lock().unwrap().remove(&id);
+                count.send_modify(|n| *n -= 1);
+                over.send_replace(true);
             }
-            if let Err(e) = store.remove_surface(id).await {
-                crate::log!("sei: a closed terminal is still listed: {}", e.message);
-            }
-            open.lock().unwrap().remove(&id);
-            over.send_replace(true);
-            count.send_modify(|n| *n -= 1);
         });
         let task = task.abort_handle();
         all.insert(
@@ -257,27 +258,43 @@ impl Terminals {
         }
     }
 
-    /// End those that `which` picks, with everything that runs in them. Gives their names.
-    pub async fn stop(&self, which: impl Fn(&WorkspaceSurface) -> bool) -> Vec<String> {
+    /// Never release a workspace without a receipt from every selected terminal.
+    pub async fn stop(
+        &self,
+        which: impl Fn(&WorkspaceSurface) -> bool,
+    ) -> Result<Vec<String>, SeiError> {
         let stopping: Vec<_> = {
             let open = self.open.lock().unwrap();
-            let picked = open.values().filter(|o| which(&o.surface));
-            picked
+            open.values()
+                .filter(|o| which(&o.surface))
                 .map(|o| (o.surface.clone(), o.to.clone(), o.ended.clone()))
                 .collect()
         };
+        let deadline = tokio::time::Instant::now() + STOP;
         for (surface, to, _) in &stopping {
-            let _ = to.send(Said::Data(b"").frame(surface.id)).await;
+            // A concurrent natural exit can still give us a receipt if this fails.
+            let request = to.send(Said::Data(b"").frame(surface.id));
+            let _ = tokio::time::timeout_at(deadline, request).await;
         }
         let mut names = Vec::new();
         for (surface, _, mut ended) in stopping {
-            let _ = tokio::time::timeout(STOP, ended.wait_for(|over| *over)).await;
+            let receipt = tokio::time::timeout_at(deadline, ended.wait_for(|over| *over)).await;
+            if !matches!(receipt, Ok(Ok(_))) {
+                return Err(error(
+                    ErrorCode::Conflict,
+                    &format!("could not confirm that terminal '{}' stopped", surface.name),
+                ));
+            }
             names.push(format!("terminal: {}", surface.name));
         }
-        names
+        Ok(names)
     }
 
-    pub async fn stop_in(&self, workspace: WorkspaceId, settle_only: bool) -> Vec<String> {
+    pub async fn stop_in(
+        &self,
+        workspace: WorkspaceId,
+        settle_only: bool,
+    ) -> Result<Vec<String>, SeiError> {
         self.stop(|s| s.workspace_id == workspace && (!settle_only || s.stop_on_settle))
             .await
     }
@@ -287,5 +304,77 @@ impl Terminals {
         for (_, open) in self.open.lock().unwrap().drain() {
             open.task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sei_os::net::UnixListener;
+
+    /// A terminal whose host reads that it is to end, and then answers with `last` or goes away. It
+    /// stays without a word if `goes` is not set.
+    async fn told(
+        all: &Terminals,
+        listener: &UnixListener,
+        at: &Path,
+        last: Option<&'static str>,
+        goes: bool,
+    ) -> WorkspaceSurfaceId {
+        let ulid = |prefix: &str| format!("{prefix}{}", ulid::Ulid::generate());
+        let surface = WorkspaceSurface {
+            id: ulid("srf_").parse().unwrap(),
+            workspace_id: ulid("wks_").parse().unwrap(),
+            kind: WorkspaceSurfaceKind::Terminal,
+            name: "build".into(),
+            cwd: None,
+            port: None,
+            preview_url: None,
+            stop_on_settle: true,
+            meta_json: None,
+            created_at: String::new(),
+        };
+        let id = surface.id;
+        let near = UnixStream::connect(at).await.unwrap();
+        let (mut far, _) = listener.accept().await.unwrap();
+        all.join(surface, near).await.unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                frame::read_body(&mut far).await.unwrap().unwrap();
+            }
+            if let Some(last) = last {
+                frame::write_body(&mut far, last.as_bytes()).await.unwrap();
+            }
+            if !goes {
+                std::future::pending::<()>().await;
+            }
+        });
+        id
+    }
+
+    #[tokio::test]
+    async fn a_terminal_has_ended_only_when_its_host_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let space = dir.path().join("space");
+        sei_os::fs::home(&space).unwrap();
+        let all = Terminals::new(space.clone(), StorePool::open(&space).unwrap());
+        let at = space.join("s");
+        let listener = UnixListener::bind(&at).unwrap();
+
+        told(&all, &listener, &at, Some(r#"{"exit_code":null}"#), true).await;
+        assert_eq!(all.stop(|_| true).await.unwrap(), ["terminal: build"]);
+        assert_eq!(*all.count.borrow(), 0);
+        for last in [None, Some("{}"), Some(r#"{"exit_code":"bad"}"#)] {
+            let id = told(&all, &listener, &at, last, true).await;
+            let workspace = all.get(id).unwrap().workspace_id;
+            assert!(all.stop_in(workspace, true).await.is_err());
+            assert!(all.get(id).is_some(), "lost without an end receipt");
+            assert_ne!(*all.count.borrow(), 0, "the daemon must not exit as idle");
+            assert!(all.stop_in(workspace, false).await.is_err());
+        }
+        let silent = told(&all, &listener, &at, None, false).await;
+        tokio::time::pause();
+        assert!(all.stop(|s| s.id == silent).await.is_err());
+        assert!(all.get(silent).is_some(), "it can be tried again");
     }
 }

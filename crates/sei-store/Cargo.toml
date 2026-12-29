@@ -16,6 +16,7 @@ fs2 = "0.4.3"
 serde.workspace = true
 serde_json.workspace = true
 rusqlite = { version = "0.41.1", features = ["bundled", "backup", "functions", "serialize"] }
+sei-os = { path = "../sei-os" }
 sei-types = { path = "../sei-types" }
 tempfile = "3"
 ulid = { workspace = true, features = ["std"] }
@@ -26,7 +27,6 @@ jiff = "1.0.3"
 zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
 nix = { version = "0.31", features = ["fs", "mount", "user"] }
 
 [dev-dependencies]

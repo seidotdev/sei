@@ -142,7 +142,7 @@ fn browsers() -> Option<(PathBuf, String)> {
 
 /// Run `script` as `name` next to the package that is installed in `app`, tell it what it `knows`,
 /// and return what it printed.
-fn node(app: &Path, name: &str, script: &str, knows: &Value) -> Value {
+pub(super) fn node(app: &Path, name: &str, script: &str, knows: &Value) -> Value {
     let file = app.join(name);
     fs::write(&file, script).unwrap();
     fs::write(app.join("browser.mjs"), include_str!("browser.mjs")).unwrap();
@@ -176,6 +176,7 @@ fn a_web_page_follows_a_session_over_a_network_that_fails_and_nothing_happens_tw
             "expired": relay(None, Some("expired")).0,
             "offline": relay(None, Some("space-offline")).0,
             "closed": relay(None, Some("month-used-up: open again on 2027-01-01")).0,
+            "share": relay(None, Some("share-used-up: open again on 2027-01-01")).0,
             "empty": relay(None, None).0,
         },
     });

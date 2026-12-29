@@ -62,8 +62,9 @@ impl Program {
         let env: Vec<_> = process::base_env().into_iter().chain(env).collect();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let command = process::command(command.as_ref(), &args, cwd, &env);
-        let mut child = (command.map_err(said)?.stderr(Stdio::null()).spawn()).map_err(said)?;
-        let guard = Guard::new(&child).map_err(said)?;
+        let mut command = command.map_err(said)?;
+        command.stderr(Stdio::null());
+        let (mut child, guard) = process::start(command).map_err(said)?;
         let ends = (
             child.stdout.take().expect("piped"),
             child.stdin.take().expect("piped"),

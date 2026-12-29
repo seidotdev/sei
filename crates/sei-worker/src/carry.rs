@@ -231,6 +231,8 @@ pub fn adopt(repo: &Path, new: &State) -> io::Result<()> {
         &[],
     )?;
     let own = [("GIT_INDEX_FILE", OsStr::new(&index))];
+    #[cfg(windows)]
+    let _folders = crate::checkpoint::may_become(repo, &now.commit, &new.commit)?;
     git(repo, &["read-tree", "--reset", &now.commit], &own)?;
     // So that it knows which files are as they should be already.
     let _ = git(repo, &["update-index", "-q", "--refresh"], &own);
@@ -263,7 +265,8 @@ pub fn adopt(repo: &Path, new: &State) -> io::Result<()> {
     }
 }
 
-#[cfg(test)]
+// No checkout is worked in on Windows itself yet.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

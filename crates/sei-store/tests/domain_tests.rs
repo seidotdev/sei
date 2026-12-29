@@ -15,6 +15,18 @@ use sei_types::{
     transcript::Sourced,
 };
 
+/// Write a file as Sei does, for this user alone also where the test runs elevated on Windows.
+fn put_file(at: &std::path::Path, bytes: impl AsRef<[u8]>) {
+    let _ = std::fs::remove_file(at);
+    let mut file = sei_os::fs::create(at).unwrap();
+    std::io::Write::write_all(&mut file, bytes.as_ref()).unwrap();
+}
+
+/// What a Space keeps of who made it.
+fn whose() -> Option<String> {
+    cfg!(windows).then(|| sei_os::user().unwrap())
+}
+
 const A: &str = "agt_01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const B: &str = "agt_01ARZ3NDEKTSV4RRFFQ69G5FAW";
 
@@ -598,6 +610,8 @@ fn mixed_fork_replay_uses_the_original_result_and_current_authority() {
         [space],
     )
     .unwrap();
+    db.execute("UPDATE space_state SET local_owner=?", [whose()])
+        .unwrap();
     let grants = serde_json::json!([
         {"permission":"workspace.write", "target":{"agent":A}},
         {"permission":"workspace.write", "target":{"agent":B}},
@@ -1020,6 +1034,8 @@ fn setup_with_projects() -> (tempfile::TempDir, StorePool, Connection) {
     let (dir, pool, db) = setup();
     db.execute_batch("INSERT INTO hosts(id,name,kind,created_at) VALUES('hst_01ARZ3NDEKTSV4RRFFQ69G5FAV','local','local','now');
         INSERT INTO space_state(singleton,space_id,updated_at) VALUES(1,'spc_01ARZ3NDEKTSV4RRFFQ69G5FAV','now');").unwrap();
+    db.execute("UPDATE space_state SET local_owner=?", [whose()])
+        .unwrap();
     for (agent, id) in [
         (A, "prj_01ARZ3NDEKTSV4RRFFQ69G5FAV"),
         (B, "prj_01ARZ3NDEKTSV4RRFFQ69G5FAW"),
@@ -1031,6 +1047,7 @@ fn setup_with_projects() -> (tempfile::TempDir, StorePool, Connection) {
     (dir, pool, db)
 }
 
+#[cfg_attr(windows, ignore = "an older Space is nobody's there")]
 #[test]
 fn upgrading_the_previous_layout_preserves_history_and_rolls_back_failed_ddl() {
     use sei_types::error::ErrorCode;
@@ -1171,6 +1188,7 @@ fn task_gate_records_and_replays_the_decision_on_its_owners_stream() {
     assert_eq!(submit(&pool, resolve(A, 1)).unwrap(), receipt);
 }
 
+#[cfg_attr(windows, ignore = "an older Space is nobody's there")]
 #[test]
 fn interim_inline_layout_keeps_the_original_proof_and_requires_its_guard() {
     let (dir, pool, db) = setup();
@@ -1181,12 +1199,7 @@ fn interim_inline_layout_keeps_the_original_proof_and_requires_its_guard() {
     // Keep the real writer's immutable envelope, but install it in the historical inline layout.
     drop(pool);
     let old = dir.path().join("inline");
-    std::fs::create_dir(&old).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    sei_os::fs::home(&old).unwrap();
     drop(db);
     let db = Connection::open(old.join("sei.db")).unwrap();
     db.execute_batch(include_str!("../migrations/0001_initial.sql"))
@@ -3674,7 +3687,7 @@ mod purge {
         let (dir, pool, db, id) = shared_secret();
         // Without any device to ask.
         db.execute("DELETE FROM paired_devices", []).unwrap();
-        let uid = nix::unistd::geteuid().as_raw();
+        let uid = sei_store::sqlite::local_user();
         let me = StoreCaller::Local { uid };
         let of = |event| PurgeTarget::Event {
             agent: A.parse().unwrap(),
@@ -3686,7 +3699,9 @@ mod purge {
         };
         let review = preview(&pool, &me, &target).unwrap();
         let digest = review.scope_sha256.as_str();
-        let other = StoreCaller::Local { uid: uid + 1 };
+        let other = StoreCaller::Local {
+            uid: uid.wrapping_add(1),
+        };
         assert_eq!(
             code(preview(&pool, &other, &target)),
             ErrorCode::ScopeForbidden
@@ -3721,7 +3736,10 @@ mod purge {
                 "space_id='another'",
                 "space_id=(SELECT space_id FROM space_state)",
             ),
-            ("local_uid=local_uid+1", "local_uid=local_uid-1"),
+            (
+                "local_uid=(local_uid+1)%4294967296",
+                "local_uid=(local_uid+4294967295)%4294967296",
+            ),
         ] {
             let change = |what: &str| {
                 db.execute(
@@ -3759,24 +3777,29 @@ mod purge {
         refused(&more);
         let twin = allow(&me, digest).unwrap();
         // It does not begin what it could not finish: the database is rewritten afterwards.
-        let space = dir.path().join("space");
-        let file = fs::File::options().write(true).open(space.join("sei.db"));
-        let file = file.unwrap();
-        let size = file.metadata().unwrap().len();
-        file.set_len(size + (1 << 42)).unwrap();
-        let full = purge(&pool, &me, &asked);
-        file.set_len(size).unwrap();
-        assert_eq!(code(full), ErrorCode::Internal);
+        // Such a file takes no room on Unix alone.
+        #[cfg(unix)]
+        {
+            let space = dir.path().join("space");
+            let file = fs::File::options().write(true).open(space.join("sei.db"));
+            let file = file.unwrap();
+            let size = file.metadata().unwrap().len();
+            file.set_len(size + (1 << 42)).unwrap();
+            let full = purge(&pool, &me, &asked);
+            file.set_len(size).unwrap();
+            assert_eq!(code(full), ErrorCode::Internal);
+        }
         // Nor does a request that could not be recorded use up its permission.
-        let records = space.join("purge");
-        let mode = |mode| {
+        #[cfg(unix)]
+        {
+            let records = dir.path().join("space/purge");
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&records, fs::Permissions::from_mode(mode)).unwrap()
-        };
-        fs::create_dir(&records).unwrap();
-        mode(0o500);
-        purge(&pool, &me, &asked).unwrap_err();
-        mode(0o700);
+            let mode = |mode| fs::set_permissions(&records, fs::Permissions::from_mode(mode));
+            fs::create_dir(&records).unwrap();
+            mode(0o500).unwrap();
+            purge(&pool, &me, &asked).unwrap_err();
+            mode(0o700).unwrap();
+        }
         assert_eq!(payload(&db, id).0, 0);
         let receipt = purge(&pool, &me, &asked).unwrap();
         assert_eq!(payload(&db, id), (254, "{}".into()));
@@ -3828,7 +3851,7 @@ mod purge {
 
     #[test]
     fn a_purge_replaces_the_automatic_backups_and_no_older_one_comes_after_it() {
-        use std::{os::unix::fs::PermissionsExt, time::Duration};
+        use std::time::Duration;
         const HOUR: Duration = Duration::from_secs(3600);
         let (dir, pool, db, id) = shared_secret();
         grant(&db, purge_grants(&[A, B]));
@@ -3859,16 +3882,14 @@ mod purge {
         }
         assert_eq!(names(), (2..=6).map(file).collect::<Vec<_>>());
         for name in names() {
-            let mode = fs::metadata(auto.join(&name)).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
+            assert!(sei_os::fs::is_private(&auto.join(&name)).unwrap());
             assert!(contains(&auto.join(&name), MARKER));
         }
 
         // An older state that was put back copies nothing, or it would push out the later ones.
         let old = dir.path().join("old");
-        fs::create_dir_all(&old).unwrap();
-        fs::set_permissions(&old, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::copy(auto.join(file(6)), old.join("sei.db")).unwrap();
+        sei_os::fs::home(&old).unwrap();
+        super::put_file(&old.join("sei.db"), fs::read(auto.join(file(6))).unwrap());
         {
             let pool = StorePool::open(&old).unwrap();
             assert!(pool.frozen().unwrap());
@@ -3898,10 +3919,14 @@ mod purge {
         assert!(!pool.back_up_if_due(Duration::ZERO).unwrap());
 
         // As long as there is no new one, the old ones stay, and it is not finished.
-        let mode = |mode| fs::set_permissions(&auto, fs::Permissions::from_mode(mode)).unwrap();
-        mode(0o500);
-        assert!(block_on(pool.collect_purges()).is_err());
-        mode(0o700);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |mode| fs::set_permissions(&auto, fs::Permissions::from_mode(mode));
+            mode(0o500).unwrap();
+            assert!(block_on(pool.collect_purges()).is_err());
+            mode(0o700).unwrap();
+        }
         assert_eq!(names().len(), 5);
         fs::write(auto.join(".tmpAbC"), MARKER).unwrap();
         assert!(collect(&pool));
@@ -3924,10 +3949,10 @@ mod purge {
             let (at, len): (i64, i64) =
                 (copy.query_row(page, [], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
             drop(copy);
-            use std::os::unix::fs::FileExt;
-            let file = fs::File::options().write(true).open(path).unwrap();
-            file.write_all_at(&vec![0xA5; len as usize], at as u64)
-                .unwrap();
+            use std::io::{Seek, SeekFrom, Write};
+            let mut file = fs::File::options().write(true).open(path).unwrap();
+            file.seek(SeekFrom::Start(at as u64)).unwrap();
+            file.write_all(&vec![0xA5; len as usize]).unwrap();
         }
         let again = "UPDATE rpc_idempotency_receipts SET state='pending' WHERE kind='purge_outbox'";
         assert_eq!(db.execute(again, []).unwrap(), 1);
@@ -3967,7 +3992,7 @@ mod purge {
         for ext in ["db-wal", "db-shm"] {
             let _ = fs::remove_file(space.join("sei").with_extension(ext));
         }
-        fs::copy(&before, space.join("sei.db")).unwrap();
+        super::put_file(&space.join("sei.db"), fs::read(&before).unwrap());
         assert!(contains(&space.join("sei.db"), MARKER));
         // As if the file had been copied by hand, so that it does not say it is a copy.
         let unmark = "UPDATE space_state SET transfer_state='normal'";
@@ -4038,9 +4063,12 @@ mod purge {
         let space = dir.path().join("space");
         let first = space.join("purge/00000000000000000001.json");
         let original = fs::read(&first).unwrap();
+        let write = |at: &std::path::Path, bytes: &[u8]| {
+            super::put_file(at, bytes);
+        };
         let reject = |name: &str, bytes: &[u8]| {
             fs::remove_file(&first).unwrap();
-            fs::write(space.join("purge").join(name), bytes).unwrap();
+            write(&space.join("purge").join(name), bytes);
             let db = fs::read(space.join("sei.db")).unwrap();
             assert_eq!(
                 StorePool::open(&space).err().unwrap().code(),
@@ -4049,7 +4077,7 @@ mod purge {
             );
             assert_eq!(fs::read(space.join("sei.db")).unwrap(), db);
             fs::remove_file(space.join("purge").join(name)).unwrap();
-            fs::write(&first, &original).unwrap();
+            write(&first, &original);
         };
         let text = String::from_utf8(original.clone()).unwrap();
         reject(

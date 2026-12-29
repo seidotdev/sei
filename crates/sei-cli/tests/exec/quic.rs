@@ -734,7 +734,7 @@ async fn a_worker_keeps_a_link_that_came_while_the_space_was_greeting_it() {
     spaces::pair(machine, &offer, "work", "box", DeviceKind::Worker)
         .await
         .unwrap();
-    let (over, before) = spaces::work(machine, "work").await.unwrap();
+    let (over, before) = spaces::work(machine, "work", &mut None).await.unwrap();
     let (_opener, mut asked) = streams::of(over);
     let mut look = timeout(LONG, asked.recv()).await.unwrap().unwrap();
     let look: Value = streams::hear(&mut look).await.unwrap();

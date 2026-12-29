@@ -196,16 +196,34 @@ pub async fn serve<H: Host>(
                 // one during the handshake. Many changes are told as one, and never as none.
                 let mut changed = changed.clone();
                 changed.mark_unchanged();
-                let (host, mut ends) = (host.clone(), ends.clone());
+                let (host, guests, mut ends) = (host.clone(), peer.guests(), ends.clone());
                 connections.spawn(async move {
+                    // Told so before it is let in, it comes again by itself, and nothing that it says
+                    // is lost.
+                    let enters = async {
+                        if guests.sure().await {
+                            incoming.refuse();
+                            return None;
+                        }
+                        let _shaking = guests.clone().shakes();
+                        incoming.await.ok()
+                    };
+                    let ended = async {
+                        turned(&mut ends).await;
+                        guests.finish().await;
+                    };
                     let made = tokio::select! {
-                        made = timeout_at(deadline, incoming) => made,
+                        biased;
                         () = place.lost() => return,
                         // One that was given up in the middle would hold this up to the deadline.
-                        () = turned(&mut ends) => return,
+                        () = ended => return,
+                        made = timeout_at(deadline, enters) => made,
                     };
-                    let Ok(Ok(made)) = made else { return };
+                    let Ok(Some(made)) = made else { return };
                     let Some(who) = Connection::accepted(made) else { return };
+                    if *ends.borrow() {
+                        return who.close();
+                    }
                     // It may take its time, and must not do so in the way of a paired device.
                     if who.protocol() == Protocol::Pair {
                         place = pairing.take(source);
@@ -216,8 +234,13 @@ pub async fn serve<H: Host>(
                             () = place.lost() => {}
                         }
                     };
+                    // Before the host hears of it, which may begin work with it at once.
+                    let Some(mut guest) = guests.enter() else {
+                        return who.close();
+                    };
                     if let Some(access) = meet(&*host, &who, over).await {
                         drop(place);
+                        guest.mind(&who);
                         serve_paired(&host, &who, access, changed, ends).await;
                     }
                 });
@@ -281,6 +304,9 @@ async fn serve_paired<H: Host>(
 ) {
     let mut streams = JoinSet::new();
     let mut leaving = false;
+    let confirm = who.confirm_access();
+    tokio::pin!(confirm);
+    let mut confirmed = false;
     loop {
         if leaving && streams.is_empty() {
             who.close();
@@ -304,6 +330,7 @@ async fn serve_paired<H: Host>(
                 break;
             }
             () = turned(&mut closing), if !leaving => leaving = true,
+            () = &mut confirm, if !confirmed && !leaving => confirmed = true,
             Some(_) = streams.join_next() => {}
             stream = who.next(), if !leaving => {
                 let Some(stream) = stream else { break };

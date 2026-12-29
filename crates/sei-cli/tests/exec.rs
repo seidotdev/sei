@@ -1,5 +1,7 @@
 //! `sei exec` through a real daemon and Worker in a temporary Space, against a fake
 //! `codex app-server`, so no vendor account is involved.
+// Its stand-ins are scripts.
+#![cfg(unix)]
 use std::{
     fs,
     path::{Path, PathBuf},

@@ -19,7 +19,6 @@ use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -660,7 +659,7 @@ impl Workspaces {
             Err(_) => Vec::new(),
         };
         let mut stopped = self.running.stop(&key, true).await;
-        stopped.extend(self.terminals.stop_in(id, true).await);
+        stopped.extend(self.terminals.stop_in(id, true).await?);
         let workspace = self.store.settle_workspace(id).await?;
         Ok(json!({ "workspace": workspace, "hooks": hooks, "stopped": stopped }))
     }
@@ -670,15 +669,8 @@ impl Workspaces {
         let dir = self.home.join("audit");
         let path = dir.join(file);
         blocking(move || {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&dir)?;
-            let mut f = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(path)?;
+            sei_os::fs::home(&dir)?;
+            let mut f = sei_os::fs::append(&path)?;
             let mut line = serde_json::to_vec(&entry).map_err(io::Error::other)?;
             line.push(b'\n');
             f.write_all(&line)?;
@@ -801,7 +793,7 @@ impl Workspaces {
         }
         let key = id.to_string();
         self.running.stop(&key, false).await;
-        self.terminals.stop_in(id, false).await;
+        self.terminals.stop_in(id, false).await?;
         let disk = if !view.managed {
             Disk::Kept {
                 why: "user_directory",
@@ -821,9 +813,8 @@ impl Workspaces {
                 if let [only] = &list[..]
                     && let Some(sandbox) = Sandbox::of(Path::new(&only.worktree_path))?
                 {
-                    return Ok(
-                        sandbox.complete() && sandbox.repo().starts_with(sandboxes.canonicalize()?)
-                    );
+                    return Ok(sandbox.complete()
+                        && sandbox.repo().starts_with(sei_os::fs::full(&sandboxes)?));
                 }
                 Ok(!list.is_empty()
                     && list.iter().all(|m| {

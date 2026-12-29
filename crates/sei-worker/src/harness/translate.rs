@@ -2,10 +2,7 @@
 //! translates: the engine is a process of the Worker, in the sandbox of the work, and the program
 //! runs apart from it, in a room where it reaches nothing. All it can do is say something.
 use super::lines::{Lines, feed};
-use crate::{
-    plugin::{Room, start},
-    process::Guard,
-};
+use crate::plugin::{Room, start};
 use sei_plugin::harness::Line;
 use serde::{Deserialize, Serialize};
 use std::{io, path::PathBuf, time::Duration};
@@ -36,16 +33,14 @@ impl Through {
     /// Have it stand between, until either side is gone.
     pub fn start(&self, engine_in: ChildStdin, engine_out: ChildStdout) -> io::Result<Ends> {
         let own = tempfile::tempdir()?;
-        let mut child = start(&Room {
+        let room = start(&Room {
             space: &self.space,
             plugin: &self.plugin,
             program: &self.program,
             project: None,
             own: own.path(),
-        })?
-        .command
-        .spawn()?;
-        let guard = Guard::new(&child)?;
+        })?;
+        let (mut child, guard) = crate::process::start(room.command)?;
         let (Some(stdin), Some(stdout), Some(mut stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {

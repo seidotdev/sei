@@ -73,8 +73,8 @@ fn ensure_space(tx: &Transaction<'_>) -> Result<SpaceInit> {
     };
     // An existing row keeps its identity, generation and transfer state.
     tx.execute(
-        &format!("INSERT INTO space_state(singleton,space_id,primary_host_id,updated_at) VALUES(1,?,?,{NOW}) ON CONFLICT DO NOTHING"),
-        (new_id::<SpaceId>("spc_").to_string(), host_id.to_string()),
+        &format!("INSERT INTO space_state(singleton,space_id,primary_host_id,local_owner,updated_at) VALUES(1,?,?,?,{NOW}) ON CONFLICT DO NOTHING"),
+        (new_id::<SpaceId>("spc_").to_string(), host_id.to_string(), super::owner::of_new()?),
     )?;
     let space_id: String = tx.query_row(
         "SELECT space_id FROM space_state WHERE singleton=1",

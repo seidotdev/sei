@@ -7,6 +7,7 @@ use sei_link::{
     local::{LinkError, PROTOCOL_VERSION},
     uds,
 };
+use sei_os::net::UnixStream;
 use sei_store::{
     CheckpointStore, EffectStore, ProjectStore, ResultStore, SessionStore, TakeoverStore,
     WorkspaceStore,
@@ -16,21 +17,17 @@ use sei_types::{
     envelope::{Envelope, Flag, Reply},
     error::{ErrorCode, SeiError},
     id::{AgentId, DeviceId, HostId, ProjectId, WorkspaceId},
-    schema::{CheckoutKind, GrantTarget, Permission},
+    schema::{CheckoutKind, GrantTarget, Permission, RevocationReason},
     store::{Choice, ProjectRegistration, SessionDelegation, StoreCaller},
 };
 use serde_json::{Value, json};
 use std::{
     io,
-    os::unix::fs::MetadataExt,
     path::Path,
     sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
-use tokio::{
-    net::UnixStream,
-    sync::{Notify, broadcast::error::RecvError},
-};
+use tokio::sync::{Notify, broadcast::error::RecvError};
 
 pub(crate) use race::candidates;
 pub(crate) use review::named as reviewer;
@@ -199,7 +196,7 @@ struct Shared {
     stops: tokio::sync::watch::Sender<()>,
     /// The file this daemon's endpoint is, and a new listener when that had to be put back.
     endpoint: Mutex<(u64, u64)>,
-    relisten: Mutex<Option<tokio::net::UnixListener>>,
+    relisten: Mutex<Option<sei_os::net::UnixListener>>,
     generation: String,
     home: Value,
     path: std::path::PathBuf,
@@ -808,7 +805,7 @@ impl Shared {
         let back = uds::take_over(&self.path).and_then(|listener| {
             listener.set_nonblocking(true)?;
             *ours = uds::endpoint(&self.path)?;
-            tokio::net::UnixListener::from_std(listener)
+            sei_os::net::UnixListener::from_std(listener)
         });
         match back {
             Ok(listener) => {
@@ -830,8 +827,7 @@ pub fn check_database(home: &Path) -> Result<(), SeiError> {
 /// serve it.
 pub fn check_upgrade(home: &Path) -> Result<(), DaemonError> {
     crate::provider::Config::read(home).map_err(DaemonError::Config)?;
-    let scratch = home.join(TMP);
-    std::fs::create_dir_all(&scratch).map_err(DaemonError::Io)?;
+    let scratch = sei_os::fs::below(home, TMP).map_err(DaemonError::Io)?;
     StorePool::rehearse_upgrade(home, &scratch).map_err(DaemonError::Store)
 }
 
@@ -856,12 +852,14 @@ async fn open(home: &Path, succeeds: bool) -> Result<StorePool, DaemonError> {
 /// `replaces` is the launch of the daemon this one takes over from, which has agreed to it.
 /// `ambient` is the launching environment less the base variables. It stays in memory: only
 /// the names an Owner approved for a project reach that project's Worker.
-/// `offline` keeps it off the public network, whatever the configuration says.
+/// `offline` keeps it off the public network, whatever the configuration says. The devices `revoke` are
+/// revoked before any device can connect.
 pub async fn run(
     home: &Path,
     explicit: bool,
     offline: bool,
     replaces: Option<String>,
+    revoke: &[DeviceId],
     ambient: std::collections::HashMap<String, String>,
 ) -> Result<(), DaemonError> {
     let config = crate::provider::Config::read(home).map_err(DaemonError::Config)?;
@@ -877,7 +875,16 @@ pub async fn run(
     let store = open(home, taken.is_some()).await?;
     // Every Space has its `@sei` from the start.
     let space = store.init_space().await.map_err(DaemonError::Init)?;
-    let home = home.canonicalize().map_err(DaemonError::Io)?;
+    use sei_store::DeviceStore as _;
+    for device in (store.devices().await).map_err(DaemonError::Init)? {
+        // Whoever asked is told of one that is not there once this runs.
+        if revoke.contains(&device.id) && device.revoked_at.is_none() {
+            let done = store.revoke_device(device.id, RevocationReason::ManualRevoke);
+            done.await.map_err(DaemonError::Init)?;
+        }
+    }
+    // A direct launch also removes stale Worker records before it empties the temporary folder.
+    let home = sei_link::local::prepare_home(home).map_err(DaemonError::Io)?;
     sei_worker::sandbox::share(&home, &config.sandbox.read).map_err(DaemonError::Io)?;
     let held = crate::transfer::held(&home, &store).map_err(DaemonError::Init)?;
     // Turns that their Workers still have go on. Every other one that the previous daemon left
@@ -939,11 +946,8 @@ pub async fn run(
     // daemon answers already: what was purged is out of reach since it was confirmed.
     let _ = tokio::time::timeout(Duration::from_secs(2), finish_purges(&home, &store)).await;
     // This daemon alone holds the Space now, so what no Worker uses was left by a dead one.
-    for file in std::fs::read_dir(home.join(TMP))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    let scratch = sei_os::fs::below(&home, TMP).map_err(DaemonError::Io)?;
+    for file in std::fs::read_dir(scratch).into_iter().flatten().flatten() {
         let path = file.path();
         if joined.iter().any(|(l, _)| l.runtime.tmp() == Some(&path)) {
             continue;
@@ -963,8 +967,8 @@ pub async fn run(
     };
     let endpoint = uds::endpoint(&home).map_err(DaemonError::Io)?;
     listener.set_nonblocking(true).map_err(DaemonError::Io)?;
-    let mut listener = tokio::net::UnixListener::from_std(listener).map_err(DaemonError::Io)?;
-    let meta = std::fs::metadata(&home).map_err(DaemonError::Io)?;
+    let mut listener = sei_os::net::UnixListener::from_std(listener).map_err(DaemonError::Io)?;
+    let (dev, ino) = sei_os::fs::id(&home).map_err(DaemonError::Io)?;
     let idle = secs("SEI_IDLE_UNLOAD_SECS", sei_worker::session::IDLE);
     let days = config.archive_after_days.map_or(30, |days| days.get());
     let archive_after = secs("SEI_ARCHIVE_SECS", DAY * days);
@@ -973,7 +977,8 @@ pub async fn run(
     let loopback = cfg!(debug_assertions) && ambient.contains_key("SEI_TEST_LOOPBACK");
     let official = ambient.get("SEI_TEST_OFFICIAL").filter(|_| loopback);
     if let Some((service, relay)) = official.and_then(|both| both.split_once(' ')) {
-        (network.service, network.official) = (service.into(), relay.into());
+        network.service = service.into();
+        network.official = relay.split(' ').map(Into::into).collect();
     }
     let stun = ambient.get("SEI_TEST_STUN").filter(|_| loopback);
     network.stun = stun.map(Into::into);
@@ -1016,7 +1021,7 @@ pub async fn run(
         endpoint: Mutex::new(endpoint),
         relisten: Mutex::default(),
         generation,
-        home: json!({ "dev": meta.dev(), "ino": meta.ino() }),
+        home: json!({ "dev": dev, "ino": ino }),
         path: home.clone(),
         hosts,
         store: store.clone(),
@@ -1096,11 +1101,10 @@ pub async fn run(
     if shared.held.is_none() {
         lose_commands(&shared, None, shared.slots.keys()).await;
         (shared.workspaces.terminals.adopt().await).map_err(DaemonError::Init)?;
-        estop::enforce(&shared).await.map_err(DaemonError::Init)?;
+        let (_, _logged) = estop::enforce(&shared).await.map_err(DaemonError::Init)?;
     }
     let mut terminals = shared.workspaces.terminals.count.subscribe();
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(DaemonError::Io)?;
+    let mut terminate = sei_os::signal::Terminate::new().map_err(DaemonError::Io)?;
     let grace = tokio::time::sleep(FIRST_CLIENT);
     tokio::pin!(grace);
     let sweeping = tokio::spawn(sweep(shared.clone()));
@@ -1122,10 +1126,10 @@ pub async fn run(
     loop {
         tokio::select! {
             accepted = uds::accept(&listener) => {
-                if let Ok(Some(stream)) = accepted
-                    && let Ok(peer) = stream.peer_cred()
-                {
-                    connections.spawn(serve(stream, shared.clone(), Caller::Local(peer.uid())));
+                // Only this user's come this far.
+                if let Ok(Some(stream)) = accepted {
+                    let caller = Caller::Local(sei_store::sqlite::local_user());
+                    connections.spawn(serve(stream, shared.clone(), caller));
                 }
             }
             Some((stream, device)) = devices.recv() => {
@@ -1135,7 +1139,7 @@ pub async fn run(
             _ = terminals.changed() => {}
             // Once over, it would be ready again on every pass.
             _ = &mut grace, if !grace.is_elapsed() => shared.update(|life| life.seen_client = true),
-            _ = terminate.recv() => shared.update(|life| life.phase = Phase::Stopping),
+            () = terminate.recv() => shared.update(|life| life.phase = Phase::Stopping),
             Some(_) = connections.join_next() => {}
         }
         if let Some(back) = shared.relisten.lock().unwrap().take() {
@@ -1192,8 +1196,10 @@ pub async fn run(
     let _ = tokio::time::timeout(Duration::from_secs(5), channels::stop_all(&shared)).await;
     tools::stop_all(&shared).await;
     plugins::stop_all(&shared).await;
-    // What devices were told last still has to get out.
-    if tokio::time::timeout(Duration::from_secs(1), &mut reachable)
+    // What devices were told last still has to get out, and then that this one leaves: who does not hear
+    // that goes on waiting for it, also when the next one is there.
+    let farewell = peers::LEAVING + Duration::from_secs(1);
+    if tokio::time::timeout(farewell, &mut reachable)
         .await
         .is_err()
     {
@@ -1213,7 +1219,9 @@ pub async fn run(
     shared.workspaces.running.stop_all().await;
     if !leaving {
         observe::last(&shared).await;
-        shared.workspaces.terminals.stop(|_| true).await;
+        if let Err(e) = shared.workspaces.terminals.stop(|_| true).await {
+            crate::log!("sei: {}", e.message);
+        }
     }
     shared.workspaces.terminals.leave();
     drop(store);
@@ -1367,11 +1375,19 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
         return;
     }
     let _guard = keep_alive.then(|| Departure(shared.clone()));
+    let space = match sei_store::DeviceStore::space_id(&shared.store).await {
+        Ok(space) => space,
+        Err(e) => {
+            let _ = reply(&mut stream, id, Err(e)).await;
+            return;
+        }
+    };
     let mut ready = json!({
         "protocol_version": PROTOCOL_VERSION,
         "daemon_version": env!("CARGO_PKG_VERSION"),
         "launch_generation": shared.generation,
         "home": shared.home,
+        "space_id": space,
         "server_capabilities": [],
     });
     let ready = match caller {
@@ -1645,9 +1661,12 @@ async fn drain(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, params
                 ErrorCode::Conflict,
                 &format!(
                     "{pinned} of the turns or background jobs that run cannot go on under another \
-                     version, because this Space's path is too long or cannot be written. Nothing \
-                     was stopped, and this version goes on. `sei agents` lists what runs; wait \
-                     longer with `--wait`, or end it with `sei stop`"
+                     version, because {}. Nothing was stopped, and this version goes on. `sei \
+                     agents` lists what runs; wait longer with `--wait`, or end it with `sei stop`",
+                    match cfg!(windows) {
+                        true => "on Windows itself they end with the version that started them",
+                        false => "this Space's path is too long or cannot be written",
+                    }
                 ),
             )));
         }
@@ -2044,6 +2063,7 @@ async fn one_turn(
     };
     let candidate = host.candidate;
     let away = matches!(report, Ok(crate::worker::Ended::Lost));
+    let full = matches!(report, Ok(crate::worker::Ended::Full));
     if matches!(report, Ok(crate::worker::Ended::Parked)) {
         let mut loaded = lease.loaded().take().expect("still loaded");
         loaded.runtime.context["candidate"] = json!(candidate);
@@ -2090,6 +2110,12 @@ async fn one_turn(
             "{} was away for too long; what the turn did there is not used",
             there.name
         );
+    }
+    if full {
+        settlement.outcome = sei_types::event::Outcome::Interrupted;
+        settlement.reason = "the disk is nearly full, so the turn was ended; what it changed is \
+                             kept, and it is not tried again by itself"
+            .into();
     }
     // The check has not judged a turn that only stopped at a limit.
     let rest = limit.and_then(|limit| tasks::rest(limit, place, gate));
@@ -2291,6 +2317,12 @@ async fn run_turn(
             Some(agent) => wanted.push(agent),
             None => return not_sent("config.toml has no such agent any more"),
         }
+    }
+    if cfg!(windows) && host.there.is_none() && !wanted.is_empty() {
+        return not_sent(
+            "a credential of config.toml cannot be used in a Space on Windows itself yet: nothing \
+             there keeps it from the other programs",
+        );
     }
     wanted.sort_by(|a, b| a.name.cmp(&b.name));
     let mut cwd = place.cwd.clone();
@@ -2618,7 +2650,8 @@ pub(crate) const BRAKE: Duration = Duration::from_secs(2);
 pub(crate) const FLOOR: &str = "SEI_DISK_FLOOR_FILE";
 
 /// Have all that agents run stand still while the disk is nearly full: one command that writes
-/// without an end would otherwise take the room that Sei needs to store what happened.
+/// without an end would otherwise take the room that Sei needs to store what happened. On Windows
+/// it is ended, as nothing there can make it stand still.
 async fn brake(shared: Arc<Shared>, floor: Option<String>) {
     let mut low = false;
     // Held as long as the work in them stands still, so that no turn begins there.
@@ -2637,8 +2670,11 @@ async fn brake(shared: Arc<Shared>, floor: Option<String>) {
                     && let Some(loaded) = lease.loaded()
                     && loaded.hold.count() > 0
                 {
-                    loaded.runtime.pause(true).await;
-                    left.push((session, lease));
+                    if loaded.runtime.pause(true).await {
+                        left.push((session, lease));
+                    } else if let Some(loaded) = lease.loaded().take() {
+                        unload(&shared, loaded).await;
+                    }
                 }
             }
         }
@@ -2662,7 +2698,11 @@ async fn brake(shared: Arc<Shared>, floor: Option<String>) {
             }
         }
         if low != was {
-            let now = if low { "stands still" } else { "goes on" };
+            let now = match low {
+                true if cfg!(windows) => "was ended",
+                true => "stands still",
+                false => "goes on",
+            };
             crate::log!("sei: what agents run here {now}, for the room that the disk has");
         }
     }
@@ -4584,7 +4624,7 @@ pub(crate) fn error(code: ErrorCode, message: &str) -> SeiError {
 
 /// Resolves when the peer closes the connection. Clients wait for each reply, so any data
 /// arriving meanwhile is a protocol error and also ends the call.
-async fn closed(stream: &tokio::net::unix::ReadHalf<'_>) {
+async fn closed(stream: &sei_os::net::ReadHalf<'_>) {
     let mut probe = [0u8; 1];
     loop {
         if stream.readable().await.is_err() {

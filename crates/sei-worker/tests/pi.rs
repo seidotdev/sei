@@ -1,5 +1,6 @@
 //! The Pi driver against a fake `pi` that sends the frames Pi 1.5.0 does: no prompt without the
 //! file gate, no file beyond the workspace, and nothing of one turn in another.
+#![cfg(unix)]
 mod host;
 use sei_worker::{
     harness::{Engine, NotSent, Out, TurnEnd, TurnLimits, TurnOutcome, TurnSpec, run_turn},

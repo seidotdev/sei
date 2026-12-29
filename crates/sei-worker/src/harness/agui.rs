@@ -25,7 +25,6 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -459,7 +458,7 @@ impl Talk {
 
     fn keep(&self, turn: &str) -> io::Result<()> {
         let folder = self.file.parent().expect("it is in one");
-        (fs::DirBuilder::new().recursive(true).mode(0o700)).create(folder)?;
+        sei_os::fs::home(folder)?;
         let kept = Kept {
             last_turn_id: turn.into(),
             thread: self.thread.snapshot(),
@@ -467,12 +466,8 @@ impl Talk {
         };
         let next = self.file.with_extension("new");
         let mut open = fs::OpenOptions::new();
-        let file = open
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&next)?;
+        let open = open.write(true).create(true).truncate(true);
+        let file = sei_os::fs::private(open).open(&next)?;
         serde_json::to_writer(io::BufWriter::new(&file), &kept)?;
         file.sync_all()?;
         fs::rename(&next, &self.file)

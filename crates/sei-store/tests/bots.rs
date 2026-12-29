@@ -39,6 +39,22 @@ use serde_json::{Value, json};
 
 type Answer<T> = Result<T, SeiError>;
 
+/// Write a file as Sei does, for this user alone also where the test runs elevated on Windows.
+fn put_file(at: &std::path::Path, bytes: impl AsRef<[u8]>) {
+    let _ = std::fs::remove_file(at);
+    let mut file = sei_os::fs::create(at).unwrap();
+    std::io::Write::write_all(&mut file, bytes.as_ref()).unwrap();
+}
+
+/// A folder of a project. Nothing looks whether it is there.
+fn place(name: &str) -> String {
+    let drive = if cfg!(windows) { "C:" } else { "" };
+    format!("{drive}/work/{name}")
+}
+
+/// Where the sandboxes are.
+const S: &str = if cfg!(windows) { "C:/s" } else { "/s" };
+
 const ANY: Most = Most {
     minutes: u32::MAX,
     per_bot: u32::MAX,
@@ -59,7 +75,7 @@ fn project(pool: &StorePool, name: &str) -> ProjectId {
             canonical_key: format!("git:h/a/{name}"),
             kind: ProjectKind::Git,
             title: name.into(),
-            root_path: format!("/work/{name}"),
+            root_path: place(name),
         },
     ))
     .unwrap()
@@ -126,7 +142,7 @@ impl Space {
             session_id: bot,
             content: "tidy up".into(),
             pass_env: Vec::new(),
-            origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+            origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
             steer: false,
             turn: None,
             attended,
@@ -216,12 +232,12 @@ impl Space {
 
     /// The one workspace of the first project.
     fn place(&self) -> WorkspaceId {
-        self.workspace("place", CheckoutKind::LocalCheckout, "/work/alpha".into())
+        self.workspace("place", CheckoutKind::LocalCheckout, place("alpha"))
     }
 
     /// One that nothing gets out of.
     fn sandbox(&self) -> WorkspaceId {
-        let path = format!("/s/sandboxes/{}/0123456789abcdef/work/alpha", self.a);
+        let path = format!("{S}/sandboxes/{}/0123456789abcdef/work/alpha", self.a);
         self.workspace("sandbox", CheckoutKind::Worktree, path)
     }
 
@@ -640,7 +656,7 @@ fn contradicting_goals_pause_only_conflicting_actions_and_raise_one_owner_card()
         session_id: bot,
         content: "and this".into(),
         pass_env: Vec::new(),
-        origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+        origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
         steer: true,
         turn: Some(turn.physical_session_id),
         attended: true,
@@ -956,7 +972,7 @@ fn a_bot_may_only_ask_for_a_race_and_all_of_it_counts_against_one_budget() {
     assert!(why(s.run_in(race, "itself", s.sandbox())).contains("is a race"));
 
     let place = |key: &str| {
-        let path = format!("/s/sandboxes/{}/{key}/work/alpha", s.a);
+        let path = format!("{S}/sandboxes/{}/{key}/work/alpha", s.a);
         s.workspace(key, CheckoutKind::Worktree, path)
     };
     let first = s.run_in(tasks[0], "r0", place("0123456789abcde0")).unwrap();
@@ -1108,7 +1124,7 @@ fn nothing_starts_by_itself_past_what_somebody_allowed() {
             session_id: bot,
             content: "and this".into(),
             pass_env: Vec::new(),
-            origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+            origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
             steer: true,
             turn: Some(turn.physical_session_id),
             attended,
@@ -3577,7 +3593,7 @@ fn project_result_search_requires_grant_and_inherited_scope() {
         title: "w".into(),
         managed: false,
         kind: CheckoutKind::LocalCheckout,
-        root_path: "/work/beta".into(),
+        root_path: place("beta"),
         branch: None,
         base_ref: None,
         repos: None,
@@ -4670,7 +4686,7 @@ fn a_drained_or_lost_machine_gives_its_next_attempt_to_another_and_healthy_ones_
 
     // Two machines that can both take it: nothing moves, however much one of them has to do.
     block_on(s.pool.drain(first, false)).unwrap();
-    let there = format!("/s/sandboxes/{}/0123456789abcdef/work/more", s.a);
+    let there = format!("{S}/sandboxes/{}/0123456789abcdef/work/more", s.a);
     let there = s.workspace("there", CheckoutKind::Worktree, there);
     block_on(s.pool.put_on(there, first)).unwrap();
     block_on(
@@ -4706,7 +4722,7 @@ fn a_drained_or_lost_machine_gives_its_next_attempt_to_another_and_healthy_ones_
     let idle = s.workspace(
         "idle",
         CheckoutKind::Worktree,
-        format!("/s/sandboxes/{}/0123456789abcdee/work/alpha", s.a),
+        format!("{S}/sandboxes/{}/0123456789abcdee/work/alpha", s.a),
     );
     block_on(s.pool.put_on(idle, second)).unwrap();
     s.db()
@@ -4792,7 +4808,7 @@ fn a_machine_gets_only_what_can_leave_and_what_it_can_run() {
     let other = s.workspace(
         "other",
         CheckoutKind::Worktree,
-        format!("/s/sandboxes/{}/0123456789abcdee/work/alpha", s.a),
+        format!("{S}/sandboxes/{}/0123456789abcdee/work/alpha", s.a),
     );
     assert!(why(s.run_in(two, "full", other)).contains("no connected machine"));
     s.ran(run, Outcome::Succeeded);
@@ -4962,7 +4978,7 @@ fn a_bot_notes_only_what_its_owner_tells_it_and_what_went_stays_out() {
         session_id: bot,
         content: "and be brief".into(),
         pass_env: Vec::new(),
-        origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+        origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
         steer: true,
         turn: Some(woken.physical_session_id),
         attended: true,
@@ -6747,7 +6763,7 @@ fn answers_get_a_message_of_their_own_only_if_nothing_else_takes_them() {
             session_id: bot,
             content: "The application answered.".into(),
             pass_env: Vec::new(),
-            origin: InputOrigin::LocalUser(nix::unistd::geteuid().as_raw()),
+            origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
             steer: false,
             turn: None,
             attended: false,
@@ -7588,15 +7604,17 @@ fn what_may_go_out_because_a_device_said_so_ends_with_the_access_of_that_device(
     // An older copy hears of it from the record outside of it.
     let home = s._dir.path().join("space");
     let old = s._dir.path().join("old");
-    std::fs::create_dir(&old).unwrap();
-    std::fs::set_permissions(&old, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    sei_os::fs::home(&old).unwrap();
     s.pool.backup(&old.join("sei.db")).unwrap();
     let ready = block_on(s.pool.next_part(channel)).unwrap();
     assert!(matches!(ready, NextPart::Send { .. }));
     block_on(s.pool.revoke_device(phone, LostDevice)).unwrap();
-    std::fs::create_dir(old.join("revoked")).unwrap();
+    sei_os::fs::folder(&old.join("revoked")).unwrap();
     let record = format!("revoked/{phone}.json");
-    std::fs::copy(home.join(&record), old.join(&record)).unwrap();
+    put_file(
+        &old.join(&record),
+        std::fs::read(home.join(&record)).unwrap(),
+    );
     for pool in [&s.pool, &StorePool::open(&old).unwrap()] {
         let left = block_on(pool.outbound(s.a)).unwrap();
         assert_eq!(left, list(&["llm:work:m1", "llm:work:m3"]));

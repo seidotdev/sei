@@ -20,6 +20,7 @@ n0-error = "1"
 rustls-native-certs = "0.8"
 sei-client-core = { path = "../sei-client-core", version = "=0.2.0" }
 sei-crypto = { path = "../sei-crypto", version = "=0.2.0" }
+sei-os = { path = "../sei-os", version = "=0.2.0", features = ["net"] }
 sei-types = { path = "../sei-types", version = "=0.2.0" }
 serde.workspace = true
 serde_json.workspace = true
@@ -32,12 +33,9 @@ ulid = { workspace = true, features = ["std"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 iroh = { version = "~1.7.0", default-features = false, features = ["fast-apple-datapath"] }
 
-[target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", features = ["fs", "user"] }
-
 [dev-dependencies]
 iroh-relay = { version = "~1.7.0", default-features = false, features = ["server"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "net", "time", "rt", "macros", "process"] }
+tokio = { version = "1", features = ["io-util", "net", "time", "rt-multi-thread", "macros", "process"] }

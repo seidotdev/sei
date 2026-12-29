@@ -9,7 +9,6 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -125,26 +124,28 @@ pub fn place(space: &Path, digest: &str) -> PathBuf {
 /// Put what is in the package at `path` into `space`, if it still is what `digest` stands for.
 pub fn unpack(path: &Path, digest: &str, space: &Path) -> io::Result<()> {
     let at = place(space, digest);
-    let folder = |dir: &Path| (fs::DirBuilder::new().recursive(true).mode(0o700)).create(dir);
+    let folder = |dir: &Path| sei_os::fs::home(dir);
     let all = space.join("plugins");
     folder(&all)?;
     let staged = tempfile::Builder::new().prefix(".new-").tempdir_in(&all)?;
-    let write = |path: &str, mode| {
+    let write = |path: &str, executable| {
+        #[cfg(windows)]
+        let _: bool = executable;
         let to = staged.path().join(path);
         to.parent().map(folder).transpose()?;
-        (fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode))
-        .open(to)
+        let mut options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(
+            &mut options,
+            if executable { 0o500 } else { 0o400 },
+        );
+        options.write(true).create_new(true).open(to)
     };
-    let package = read(path, |path, entry| {
-        write(path, if entry.executable { 0o500 } else { 0o400 })
-    })?;
+    let package = read(path, |path, entry| write(path, entry.executable))?;
     if package.digest != digest {
         return Err(bad("the package is no longer the one that you looked at"));
     }
-    write(manifest::NAME, 0o400)?.write_all(&package.text)?;
+    write(manifest::NAME, false)?.write_all(&package.text)?;
     if intact(space, digest).is_ok() {
         return Ok(());
     }
@@ -213,7 +214,7 @@ pub fn pack(dir: &Path, key: Option<&Signer>, out: &Path) -> io::Result<Package>
         let entry = Entry {
             sha256: HEXLOWER.encode(&sums.1.finalize()),
             size,
-            executable: about.permissions().mode() & 0o100 != 0,
+            executable: executable(&from, &about),
         };
         files.insert(path.clone(), entry);
     }
@@ -239,19 +240,32 @@ pub fn pack(dir: &Path, key: Option<&Signer>, out: &Path) -> io::Result<Package>
     // As anybody who gets it will read it.
     let package = open(to.path())?;
     to.as_file().sync_all()?;
-    fs::set_permissions(to.path(), fs::Permissions::from_mode(0o644))?;
+    #[cfg(unix)]
+    fs::set_permissions(
+        to.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )?;
     to.persist(out).map_err(|e| e.error)?;
     Ok(package)
+}
+
+#[cfg(unix)]
+fn executable(_: &Path, about: &fs::Metadata) -> bool {
+    std::os::unix::fs::PermissionsExt::mode(&about.permissions()) & 0o100 != 0
+}
+
+/// Windows does not say. What a system starts by itself begins like this.
+#[cfg(windows)]
+fn executable(at: &Path, _: &fs::Metadata) -> bool {
+    let mut start = [0; 4];
+    let read = File::open(at).and_then(|mut file| file.read(&mut start));
+    read.is_ok_and(|_| start.starts_with(b"#!") || start.starts_with(b"MZ") || start == *b"\x7fELF")
 }
 
 /// A new key to sign packages with, in a file of its own.
 pub fn new_key(path: &Path) -> io::Result<String> {
     let key = Signer::generate().map_err(io::Error::other)?;
-    let mut to = (fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600))
-    .open(path)?;
+    let mut to = sei_os::fs::create(path)?;
     writeln!(to, "{}", HEXLOWER.encode(&*key.private()))?;
     to.sync_all()?;
     Ok(HEXLOWER.encode(&key.public()))
@@ -270,11 +284,11 @@ pub fn read_key(path: &Path) -> io::Result<Signer> {
         })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn author(dir: &Path) {
         fs::create_dir_all(dir.join("bin")).unwrap();

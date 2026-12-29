@@ -1,8 +1,7 @@
-#![cfg(unix)]
 use sei_link::uds::{self, PublishError};
+use sei_os::net::blocking::UnixStream;
 use std::{
     fs,
-    os::unix::{fs::MetadataExt, net::UnixStream},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -23,7 +22,8 @@ fn uds_atomic_publish_never_unlinks_replacement_and_rejects_live_incumbent() {
     let home = dir.path();
     let public = home.join(uds::SOCKET);
     let first = uds::publish(home).unwrap();
-    assert_eq!(fs::metadata(&public).unwrap().mode() & 0o777, 0o600);
+    #[cfg(unix)]
+    assert!(sei_os::fs::is_private(&public).unwrap());
 
     // A live incumbent is never replaced, and the loser leaves no private name behind.
     assert!(matches!(uds::publish(home), Err(PublishError::Incumbent)));

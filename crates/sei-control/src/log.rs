@@ -1,8 +1,7 @@
 //! What a daemon says about itself. One that was started in the background has no terminal, so it
 //! also goes to a private file, which no program that the daemon starts gets to see.
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
@@ -83,12 +82,7 @@ fn open(path: &Path) -> io::Result<File> {
     if std::fs::symlink_metadata(path).is_ok_and(|is| is.len() > LARGEST) {
         std::fs::rename(path, path.with_extension("log.1"))?;
     }
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-        .open(path)
+    sei_os::fs::append(path)
 }
 
 pub(crate) fn say(said: std::fmt::Arguments<'_>) {
@@ -118,14 +112,15 @@ fn put(kept: &mut Option<Kept>, said: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn what_a_daemon_says_is_kept_private_bounded_and_without_secrets() {
-        let home = tempfile::tempdir().unwrap();
-        let path = home.path().join(NAME);
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("space");
+        sei_os::fs::home(&home).unwrap();
+        let path = home.join(NAME);
         std::fs::write(&path, vec![b'x'; LARGEST as usize + 1]).unwrap();
-        keep(home.path(), ["hunter2-hunter2".to_owned()]).unwrap();
+        keep(&home, ["hunter2-hunter2".to_owned()]).unwrap();
         log!("sei: no luck\nwith hunter2-hunter2");
         // Read only after the daemon started.
         hide(["swordfish-swordfish".to_owned()]);
@@ -149,8 +144,7 @@ mod tests {
         assert!(text.contains("sei: goes on"), "{text}");
         assert!(text.contains("sei: a fault at "), "{text}");
         assert!(!text.contains("quotes a prompt"), "{text}");
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        assert!(sei_os::fs::is_private(&path).unwrap());
         assert!(path.with_extension("log.1").exists());
     }
 }

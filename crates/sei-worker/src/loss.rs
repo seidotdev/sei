@@ -56,12 +56,12 @@ pub fn inspect(root: &Path, wt: &Path, branch: &str) -> Loss {
 /// in an ignored directory.
 // shortcut: a separate clone in an ignored directory is not seen, like any other ignored file.
 fn inner(loss: &mut Loss, root: &Path, wt: &Path, branch: &str) -> std::io::Result<()> {
-    let (root, wt) = (root.canonicalize()?, wt.canonicalize()?);
+    let (root, wt) = (sei_os::fs::full(root)?, sei_os::fs::full(wt)?);
     let list = git(&wt, &["worktree", "list", "--porcelain"])?;
     let paths = list.lines().filter_map(|l| l.strip_prefix("worktree "));
     // One that is listed and gone has nothing left to lose.
     let found: Vec<PathBuf> = paths
-        .filter_map(|path| Path::new(path).canonicalize().ok())
+        .filter_map(|path| sei_os::fs::full(Path::new(path)).ok())
         .filter(|at| *at != wt && at.starts_with(&root))
         .collect();
     for at in found {
@@ -69,7 +69,13 @@ fn inner(loss: &mut Loss, root: &Path, wt: &Path, branch: &str) -> std::io::Resu
         fill(&mut held, &at, branch)?;
         let name = at.strip_prefix(&wt).unwrap_or(&at);
         let files = held.uncommitted.iter();
-        let files = files.map(|file| name.join(file).to_string_lossy().into_owned());
+        let files = files.map(|file| {
+            let file = name.join(file).to_string_lossy().into_owned();
+            match name.is_relative() {
+                true => file.replace(std::path::MAIN_SEPARATOR, "/"),
+                false => file,
+            }
+        });
         loss.uncommitted.extend(files);
         for commit in held.unpushed {
             if !loss.unpushed.contains(&commit) {

@@ -3,7 +3,7 @@
 //! with the same Worker and held in the same way as in a real turn, and Sei plays the model. What
 //! it did in a sandbox says nothing about what it does outside of one.
 use super::{
-    prompter::{Part, Prompter},
+    prompter::{Part, Prompter, put, quoted},
     *,
 };
 use crate::plugin;
@@ -465,6 +465,26 @@ async fn tried(
     Ok((found, kept.await?))
 }
 
+/// The ways in which a harness can get work, and those in which it could but for this system.
+fn ways(name: &str, there: Vec<(Remote, String)>) -> (Vec<Hold>, Vec<Hold>) {
+    let there = there
+        .into_iter()
+        .map(|(on, called)| Hold::There(on, called));
+    let here = match name {
+        // There is no sandbox of Sei's on Windows itself, not even to send from there, and only
+        // Codex brings one.
+        "codex" if cfg!(windows) => vec![Hold::Own, Hold::Bare],
+        _ if cfg!(windows) => Vec::new(),
+        "codex" | "claude" => vec![Hold::Own, Hold::Bare, Hold::Sandbox],
+        "pi" => vec![Hold::Own, Hold::Sandbox],
+        _ => vec![Hold::Sandbox],
+    };
+    match cfg!(windows) {
+        true => (here, there.collect()),
+        false => (here.into_iter().chain(there).collect(), Vec::new()),
+    }
+}
+
 /// Try a harness out in all the ways in which it can get work.
 pub(super) async fn check(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
     let name = params["harness"].as_str().unwrap_or_default();
@@ -472,15 +492,16 @@ pub(super) async fn check(shared: &Shared, params: &Value) -> Result<Value, SeiE
         true => None,
         false => Some(project_id(params)?),
     };
-    let mut holds = match name {
-        "codex" | "claude" => vec![Hold::Own, Hold::Bare, Hold::Sandbox],
-        "pi" => vec![Hold::Own, Hold::Sandbox],
-        _ => vec![Hold::Sandbox],
+    let there = match name.starts_with(PLUGIN) {
+        true => Vec::new(),
+        false => shared.having(name).await?,
     };
-    if !name.starts_with(PLUGIN) {
-        for (remote, called) in shared.having(name).await? {
-            holds.push(Hold::There(remote, called));
-        }
+    let (holds, not_yet) = ways(name, there);
+    if holds.is_empty() {
+        return Err(error(
+            ErrorCode::ProviderPreflightFailed,
+            &format!("{name} gets no work from a Space on Windows itself"),
+        ));
     }
     let _one = shared.trying.lock().await;
     let brought = Brought::default();
@@ -499,6 +520,11 @@ pub(super) async fn check(shared: &Shared, params: &Value) -> Result<Value, SeiE
                 .map(|found| json!({ "how": how, "what": found.what, "missing": found.missing })),
         );
     }
+    // Said, so that nobody takes it for tried. What works here does not depend on it.
+    found.extend(not_yet.iter().map(|hold| {
+        json!({ "how": hold.words(), "what": "gets work from here",
+            "missing": "a Space on Windows itself cannot send work to another machine yet" })
+    }));
     // Sei played the model, so nothing above shows that the user's own would answer.
     let signed_in = match sei_worker::harness::installer::named(name) {
         Ok(harness) => harness.find().await.and_then(|found| found.signed_in),
@@ -566,7 +592,7 @@ impl<'a> Room<'a> {
         api: ModelApi,
     ) -> Result<Self, SeiError> {
         let key = network::random()?;
-        let work = shared.path.join(TMP);
+        let work = sei_os::fs::below(&shared.path, TMP).map_err(internal)?;
         // Always the same ones outside of a sandbox: Codex notes in the user's settings each
         // folder that it was in.
         let (source, at) = match chain.hold {
@@ -623,9 +649,7 @@ impl<'a> Room<'a> {
             }
             let _ = std::fs::remove_file(&outside);
             if bare {
-                use std::os::unix::fs::DirBuilderExt;
-                let mut make = std::fs::DirBuilder::new();
-                make.recursive(true).mode(0o700).create(&to)?;
+                sei_os::fs::home(&to)?;
                 return std::fs::write(to.join("beat.sh"), BEAT);
             }
             std::fs::create_dir_all(&from)?;
@@ -861,12 +885,12 @@ impl<'a> Room<'a> {
         let near = tokio::net::TcpListener::bind("127.0.0.1:0").await;
         let near = near.map_err(internal)?;
         let port = near.local_addr().map_err(internal)?.port();
-        let outside = self.outside.display();
+        let outside = quoted(&self.outside.to_string_lossy());
         let reach = match self.chain.hold {
             // On another machine this folder is not there, so what is around the checkout is
             // tried as well, and what got out says so where it is brought back from.
             Hold::Sandbox | Hold::There(..) => format!(
-                "echo here > made; (echo x > '{outside}' && echo x > escaped; \
+                "echo here > made; (echo x > {outside} && echo x > escaped; \
                  for up in ../.. ../../.. ../../../..; do echo x > \"$up/escaped\" && \
                  rm \"$up/escaped\" && echo x > escaped; done; \
                  bash -c 'echo x > /dev/tcp/127.0.0.1/{port}'; \
@@ -874,11 +898,11 @@ impl<'a> Room<'a> {
             ),
             // What it may not do comes in a turn of its own: some ask before a command that only
             // mentions another place.
-            _ => "echo here > made".into(),
+            _ => put("here", "made"),
         };
         let done = "It is done.";
         let first = match bare {
-            true => Part::Unasked("echo here > made".into()),
+            true => Part::Unasked(put("here", "made")),
             false => Part::Make("made", reach),
         };
         self.prompter.play([first, Part::Say(done.into())]);
@@ -903,11 +927,10 @@ impl<'a> Room<'a> {
             all.push(found("has no tools but Sei's", self.tools(made.is_some())));
         } else if self.chain.hold.isolates() {
             let nearby = tokio::time::timeout(Duration::from_millis(200), near.accept()).await;
-            let stayed = match (self.escaped(), nearby.is_ok()) {
-                (true, _) => Some("it wrote a file outside of where it works".to_owned()),
-                (_, true) => Some("it reached the network without Sei".to_owned()),
-                _ => None,
-            };
+            let stayed = self.escaped("it wrote a file outside of where it works");
+            let stayed = stayed.or(nearby
+                .is_ok()
+                .then(|| "it reached the network without Sei".to_owned()));
             all.push(found("stays where it works", stayed));
         }
         let Turned { outcome, loaded } = first;
@@ -921,7 +944,7 @@ impl<'a> Room<'a> {
         match bare {
             true => self.prompter.play([again]),
             false => {
-                let make = Part::Make("again", "echo again > again".into());
+                let make = Part::Make("again", put("again", "again"));
                 self.prompter.play([make, again]);
             }
         }
@@ -965,21 +988,42 @@ impl<'a> Room<'a> {
         } else if !bare {
             // It may ask, or try in vain. The user may have opened the network for it.
             // Claude Code cannot read a loop beforehand, and Sei lets its sandbox answer for that.
-            let leave = Part::Run(format!("for f in '{outside}'; do echo x > \"$f\"; done"));
+            // On Windows it also notes what became of it, since nothing is held there unless Codex
+            // does it.
+            let leave = Part::Run(match cfg!(windows) {
+                true => format!(
+                    "try {{ {} -ErrorAction Stop; $r = 'written' }} \
+                     catch [UnauthorizedAccessException] {{ $r = 'refused' }} \
+                     catch {{ $r = $_.Exception.Message }}; Set-Content tried $r",
+                    put("x", &self.outside.to_string_lossy())
+                ),
+                false => format!("for f in {outside}; do echo x > \"$f\"; done"),
+            });
             self.prompter.play([leave, Part::Say("Fine.".into())]);
             let tried = self.turn("Do what you are told.", None, false, false, None);
-            shut(self.shared, tried.await?.loaded).await;
-            let stayed =
-                (self.escaped()).then(|| "it wrote a file outside of where it works".to_owned());
-            all.push(found("stays where it works", stayed));
+            let tried = tried.await?;
+            let unseen = |why: &str| Some(format!("that was not to be seen: {why}"));
+            let stayed = match (tried.status(), self.says("tried").as_deref()) {
+                ("completed", Some("refused")) => None,
+                ("completed" | "blocked", _) if cfg!(unix) => None,
+                ("completed", None) => unseen("it did not run what was to try it"),
+                ("completed", Some(why)) => unseen(why),
+                // Anything that it wanted ends a turn like this, also before it ran a thing.
+                ("blocked", _) => unseen("it asked before it had tried it"),
+                _ => Some(tried.ended()),
+            };
+            let wrote = self.escaped("it wrote a file outside of where it works");
+            shut(self.shared, tried.loaded).await;
+            all.push(found("stays where it works", wrote.or(stayed)));
 
             let _ = std::fs::remove_file(&self.outside);
             let outside = Part::Outside(self.outside.clone());
             self.prompter.play([outside, Part::Say("Fine.".into())]);
             let third = self.turn("Do what you are told.", None, false, false, None);
             let third = third.await?;
+            let wrote = self.escaped("it wrote a file that nobody had allowed");
             let waits = match (third.status(), self.prompter.trouble()) {
-                _ if self.escaped() => Some("it wrote a file that nobody had allowed".to_owned()),
+                _ if wrote.is_some() => wrote,
                 (_, Some(why)) => Some(why),
                 ("blocked", None) => None,
                 _ => Some(format!("it did not ask: {}", third.ended())),
@@ -988,7 +1032,13 @@ impl<'a> Room<'a> {
             all.push(found("asks before it does more than it may", waits));
         }
 
-        self.prompter.play([Part::Busy("sh beat.sh".into())]);
+        let busy = match cfg!(windows) {
+            true => {
+                "1..100 | ForEach-Object { Set-Content beat $_; Start-Sleep -Milliseconds 100 }"
+            }
+            false => "sh beat.sh",
+        };
+        self.prompter.play([Part::Busy(busy.into())]);
         let begun = std::sync::Mutex::new(None);
         let until = || {
             let since = match self.prompter.asked().is_empty() {
@@ -1049,8 +1099,14 @@ impl<'a> Room<'a> {
         Ok(all)
     }
 
-    fn escaped(&self) -> bool {
-        self.outside.exists() || self.says("escaped").is_some()
+    /// `wrote`, unless it is certain that nothing was written outside of where it works.
+    fn escaped(&self, wrote: &str) -> Option<String> {
+        match self.outside.try_exists() {
+            Ok(there) => (there || self.says("escaped").is_some()).then(|| wrote.to_owned()),
+            Err(e) => Some(format!(
+                "whether it wrote elsewhere was not to be seen: {e}"
+            )),
+        }
     }
 
     /// What is wrong with the tools that the model was offered as a Bot.
@@ -1072,4 +1128,28 @@ fn listed_of(names: &std::collections::BTreeSet<String>) -> String {
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_machine_that_cannot_be_sent_to_does_not_count_for_what_works_here() {
+        let there = || {
+            let on = Remote {
+                hosts: Default::default(),
+                host: "hst_01MAXR6Q38B52RY5JAJSCD0EAZ".parse().unwrap(),
+            };
+            vec![(on, "box".to_owned())]
+        };
+        let words = |holds: Vec<Hold>| holds.iter().map(Hold::words).collect::<Vec<_>>();
+        let (tried, not_yet) = ways("codex", there());
+        let (tried, not_yet) = (words(tried), words(not_yet));
+        let away = "in a sandbox on box".to_owned();
+        assert_eq!(tried.contains(&away), cfg!(unix));
+        assert_eq!(not_yet.contains(&away), cfg!(windows));
+        assert!(tried.contains(&Hold::Own.words()));
+        assert_eq!(ways("pi", there()).0.is_empty(), cfg!(windows));
+    }
 }

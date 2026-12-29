@@ -56,7 +56,7 @@ jobs:
           curl -fsSL -o jars/coroutines.jar $maven/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.10.2/kotlinx-coroutines-core-jvm-1.10.2.jar
           KOTLIN_JARS=jars bash scripts/check-kotlin.sh
 
-  # What an application on Windows is built with. Sei itself runs there in WSL 2, as on Linux.
+  # What an application on Windows is built with, and a Space there. Agents still need WSL 2.
   windows:
     strategy:
       fail-fast: false
@@ -67,8 +67,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup update stable --no-self-update
-      - run: cargo test --locked --no-fail-fast -p sei-client -p sei-client-core -p sei-crypto -p sei-link -p sei-types
-      - run: cargo clippy --locked --all-targets -p sei-client -p sei-client-core -p sei-crypto -p sei-link -p sei-types -- -D warnings
+      - run: cargo test --locked --no-fail-fast --workspace --exclude sei-push
+      - run: cargo clippy --locked --all-targets --workspace --exclude sei-push -- -D warnings
 
   apple:
     runs-on: macos-latest

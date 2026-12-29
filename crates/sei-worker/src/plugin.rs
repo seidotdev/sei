@@ -29,6 +29,7 @@ pub struct Placed {
 
 /// Waits until somebody would end it if Sei died, then limits the memory that it may use in kB,
 /// its processor seconds, and its open files.
+#[cfg(unix)]
 const FIRST: &str = "read -r _ || exit 0; unset INVOCATION_ID; \
     ulimit -c 0; ulimit -n 256; ulimit -t 600; ulimit -d 1048576 2>/dev/null;";
 
@@ -58,13 +59,16 @@ pub async fn over(pid: u32, own: &Path) -> &'static str {
 
 /// What the files under `dir` take on the disk.
 fn taken(dir: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
+    let size = |about: std::fs::Metadata| std::os::unix::fs::MetadataExt::blocks(&about) * 512;
+    #[cfg(windows)]
+    let size = |about: std::fs::Metadata| about.len();
     let (mut dirs, mut bytes) = (vec![dir.to_owned()], 0);
     while let Some(dir) = dirs.pop() {
         for one in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             match one.metadata() {
                 Ok(about) if about.is_dir() => dirs.push(one.path()),
-                Ok(about) => bytes += about.blocks() * 512,
+                Ok(about) => bytes += size(about),
                 Err(_) => {}
             }
         }
@@ -92,13 +96,23 @@ pub fn start(room: &Room<'_>) -> io::Result<Placed> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .process_group(0);
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
     Ok(Placed {
         command,
         plugin,
         project,
     })
+}
+
+#[cfg(windows)]
+mod system {
+    use super::*;
+
+    pub fn line(_: &Room<'_>, _: &[PathBuf]) -> io::Result<Line> {
+        Err(crate::process::unheld("a plugin"))
+    }
 }
 
 type Line = (Vec<OsString>, PathBuf, Option<PathBuf>, PathBuf);

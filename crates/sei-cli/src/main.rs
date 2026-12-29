@@ -29,7 +29,6 @@ use sei_link::local::{self, Connection, LinkError};
 use sei_types::error::{ErrorCode, SeiError};
 use serde_json::{Value, json};
 use std::{
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Stdio},
 };
@@ -373,6 +372,15 @@ enum Command_ {
         socket: PathBuf,
         #[arg(last = true, required = true)]
         program: Vec<std::ffi::OsString>,
+    },
+    /// Keep together what runs in one terminal. Started by its host.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    PtyKeep {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(last = true)]
+        program: Vec<String>,
     },
     /// Host one terminal. Started by the daemon.
     #[command(hide = true)]
@@ -884,6 +892,9 @@ enum Daemon {
         /// ends a Linux in which no command runs, and the service with it: this one prevents that.
         #[arg(long)]
         hold: bool,
+        /// Revoke this device before any device can connect. Give it more than once for several.
+        #[arg(long, value_name = "DEVICE_ID")]
+        revoke: Vec<sei_types::id::DeviceId>,
     },
     /// Stop the service.
     Stop,
@@ -921,6 +932,8 @@ enum Daemon {
         /// Take over from the daemon of this launch.
         #[arg(long, value_name = "GENERATION")]
         replaces: Option<String>,
+        #[arg(long)]
+        revoke: Vec<sei_types::id::DeviceId>,
     },
 }
 
@@ -955,7 +968,22 @@ enum Db {
     },
 }
 
+/// Windows gives the first thread only 1 MB, which a Worker's turn does not fit in. This is what it
+/// has elsewhere.
+#[cfg(windows)]
 fn main() -> ExitCode {
+    let own = std::thread::Builder::new().stack_size(8 << 20).spawn(run);
+    own.expect("start a thread")
+        .join()
+        .unwrap_or(ExitCode::from(101))
+}
+
+#[cfg(unix)]
+fn main() -> ExitCode {
+    run()
+}
+
+fn run() -> ExitCode {
     // Whoever started Sei may have files open that no agent or plugin it starts may reach.
     // On macOS a sandbox closes them as it starts.
     #[cfg(target_os = "linux")]
@@ -1194,6 +1222,12 @@ fn main() -> ExitCode {
                 return feed::run(&home, feed::Feed::needs_you(json)).await;
             }
             Command_::Terminal { action } => return terminal::run(&home, action).await,
+            #[cfg(windows)]
+            Command_::PtyKeep { socket, program } => {
+                let code = (sei_worker::terminal::keep(&socket, &program).await)
+                    .map_err(|e| (1, e.to_string()))?;
+                std::process::exit(code.cast_signed());
+            }
             Command_::PtyHost {
                 surface,
                 socket,
@@ -1222,8 +1256,7 @@ fn main() -> ExitCode {
             }
             Command_::Work { rejoin, window } => {
                 let mut terminate =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .map_err(|e| (1, e.to_string()))?;
+                    sei_os::signal::Terminate::new().map_err(|e| (1, e.to_string()))?;
                 let stop = async move {
                     terminate.recv().await;
                 };
@@ -1243,11 +1276,13 @@ fn main() -> ExitCode {
                 offline,
                 env_stdin,
                 replaces,
+                revoke,
             } => {
-                // Detach from the launching terminal's session.
+                // Detach from the launching terminal's session. On Windows it was started without.
+                #[cfg(unix)]
                 let _ = nix::unistd::setsid();
                 let ambient = launch_env(env_stdin).map_err(|e| (1, e.to_string()))?;
-                sei_control::daemon::run(&home, explicit, offline, replaces, ambient)
+                sei_control::daemon::run(&home, explicit, offline, replaces, &revoke, ambient)
                     .await
                     .map_err(|e| (e.exit_code(), e.to_string()))
             }
@@ -1255,9 +1290,10 @@ fn main() -> ExitCode {
                 offline,
                 no_worker,
                 hold,
+                revoke,
             } => {
                 async {
-                    start(&home, offline).await?;
+                    start(&home, offline, &revoke).await?;
                     if no_worker {
                         call(&home, "worker.drain", json!({ "worker": "local" }), None).await?;
                     }
@@ -1553,7 +1589,7 @@ async fn diary(home: &Path, action: Diary) -> Result<(), (u8, String)> {
 }
 
 fn here() -> std::io::Result<String> {
-    let cwd = std::env::current_dir()?.canonicalize()?;
+    let cwd = sei_os::fs::full(&std::env::current_dir()?)?;
     Ok(cwd.to_string_lossy().into_owned())
 }
 
@@ -2257,14 +2293,10 @@ async fn foreground(
         }
     }
     let interrupted = async {
-        use tokio::signal::unix::{SignalKind, signal};
-        let (Ok(mut int), Ok(mut term)) = (
-            signal(SignalKind::interrupt()),
-            signal(SignalKind::terminate()),
-        ) else {
+        let Ok(mut term) = sei_os::signal::Terminate::new() else {
             return std::future::pending().await;
         };
-        tokio::select! { _ = int.recv() => {}, _ = term.recv() => {} }
+        tokio::select! { Ok(()) = tokio::signal::ctrl_c() => {}, () = term.recv() => {} }
     };
     let mut result = tokio::select! {
         result = call(&mut connection) => result.map_err(fail),
@@ -2347,7 +2379,7 @@ fn launch_env(from_stdin: bool) -> std::io::Result<std::collections::HashMap<Str
     use std::io::Read;
     if !from_stdin {
         return Ok(std::env::vars()
-            .filter(|(k, _)| !sei_worker::process::BASE_ENV.contains(&k.as_str()))
+            .filter(|(k, _)| !sei_worker::process::is_base(k))
             .collect());
     }
     let mut text = String::new();
@@ -2371,21 +2403,16 @@ fn space_home(flag: Option<PathBuf>) -> Option<PathBuf> {
 /// base environment, so nothing it runs inherits credentials; the rest of this environment goes
 /// over stdin into its memory, for the variables an Owner approves per project.
 fn launch(home: &Path) -> Result<Child, LinkError> {
-    launch_with(home, &[])
+    launch_with(home, &[""; 0])
 }
 
-/// It is offline from its first moment, not from when it is told so.
-fn launch_offline(home: &Path) -> Result<Child, LinkError> {
-    launch_with(home, &["--offline"])
-}
-
-fn launch_with(home: &Path, args: &[&str]) -> Result<Child, LinkError> {
+fn launch_with(home: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<Child, LinkError> {
     use std::io::Write;
     // The daemon has no terminal to explain a bad configuration or a newer Space on.
     sei_control::Config::read(home)?;
     sei_control::daemon::check_database(home).map_err(LinkError::Refused)?;
     let ambient: std::collections::BTreeMap<String, String> = std::env::vars()
-        .filter(|(k, _)| !sei_worker::process::BASE_ENV.contains(&k.as_str()))
+        .filter(|(k, _)| !sei_worker::process::is_base(k))
         .collect();
     let mut command = Command::new(std::env::current_exe()?);
     command
@@ -2398,20 +2425,79 @@ fn launch_with(home: &Path, args: &[&str]) -> Result<Child, LinkError> {
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     // A run's temporary directory goes with the run, and so does what uses it.
     if std::env::var_os("SEI_CLI_RUN").is_some() {
         command.env_remove("TMPDIR");
     }
-    let mut child = command.spawn()?;
+    let mut child = spawn_apart(&mut command)?;
     let mut stdin = child.stdin.take().expect("piped");
     stdin.write_all(&serde_json::to_vec(&ambient).map_err(std::io::Error::from)?)?;
     Ok(child)
 }
 
-async fn start(home: &Path, offline: bool) -> Result<(), LinkError> {
-    let start: &local::Launcher = if offline { &launch_offline } else { &launch };
+#[cfg(unix)]
+fn spawn_apart(command: &mut Command) -> std::io::Result<Child> {
+    command.spawn()
+}
+
+/// Without the console of this command, whose window could be closed, and outside of what may end with whoever
+/// started this command, such as an SSH session. Where the last is not allowed, it ends with that.
+#[cfg(windows)]
+fn spawn_apart(command: &mut Command) -> std::io::Result<Child> {
+    use std::os::windows::process::CommandExt;
+    // It has a console that nobody sees. With none at all, each program it starts would open one.
+    const NO_WINDOW: u32 = 0x0800_0000;
+    const NEW_GROUP: u32 = 0x0000_0200;
+    const OUT_OF_THE_JOB: u32 = 0x0100_0000;
+    keep_streams_from_children();
+    match command
+        .creation_flags(NO_WINDOW | NEW_GROUP | OUT_OF_THE_JOB)
+        .spawn()
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            command.creation_flags(NO_WINDOW | NEW_GROUP).spawn()
+        }
+        started => started,
+    }
+}
+
+/// A program started here gets every handle that may be inherited. If that were the pipe this
+/// command writes to, whoever reads it would wait until the daemon ends.
+#[cfg(windows)]
+fn keep_streams_from_children() {
+    use filedescriptor::{FileDescriptor, StdioDescriptor};
+    use std::{io, os::windows::io::AsRawHandle};
+    // Both may be one handle, which is closed once.
+    let one = io::stdout().as_raw_handle() == io::stderr().as_raw_handle();
+    let out = FileDescriptor::redirect_stdio(&io::stdout(), StdioDescriptor::Stdout);
+    let err = FileDescriptor::redirect_stdio(&io::stderr(), StdioDescriptor::Stderr);
+    if one {
+        std::mem::forget(err);
+    }
+    drop(out);
+}
+
+async fn start(
+    home: &Path,
+    offline: bool,
+    revoke: &[sei_types::id::DeviceId],
+) -> Result<(), LinkError> {
+    // It is offline, and lets in none of those, from its first moment and not from when it is told so.
+    let mut args: Vec<_> = offline
+        .then(|| "--offline".to_owned())
+        .into_iter()
+        .collect();
+    args.extend(
+        revoke
+            .iter()
+            .flat_map(|id| ["--revoke".to_owned(), id.to_string()]),
+    );
+    // Once for the whole process.
+    let start: &'static local::Launcher =
+        Box::leak(Box::new(move |home: &Path| launch_with(home, &args)));
     let mut connection = local::connect(home, false, Some(start))
         .await?
         .expect("started");
@@ -2423,7 +2509,26 @@ async fn start(home: &Path, offline: bool) -> Result<(), LinkError> {
         )
         .await?;
     println!("Sei daemon running (launch {generation}).");
-    Ok(())
+    // It may have run already. One that fails does not keep the others in.
+    let (mut failed, mut why) = (Vec::new(), None);
+    for id in revoke {
+        let params = json!({ "device_id": id });
+        match connection.call("device.revoke", params).await {
+            Ok(_) => println!("Revoked {id}."),
+            Err(e) => {
+                failed.push(format!("{id} was not revoked: {e}"));
+                why.get_or_insert(e);
+            }
+        }
+    }
+    match why {
+        None => Ok(()),
+        Some(LinkError::Refused(e)) => Err(LinkError::Refused(SeiError {
+            message: failed.join("\n"),
+            ..e
+        })),
+        Some(_) => Err(LinkError::Unreachable(failed.join("\n"))),
+    }
 }
 
 /// Return once the Space has no service any more. Another version may take over meanwhile.

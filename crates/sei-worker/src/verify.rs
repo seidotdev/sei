@@ -1,8 +1,5 @@
 //! The acceptance check a turn is verified against, frozen before the turn starts.
-use crate::{
-    process::{Guard, command},
-    stream::Redactor,
-};
+use crate::{process::command, stream::Redactor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -164,7 +161,9 @@ fn lexical(root: &Path, word: &str) -> Option<String> {
         }
     }
     let relative = path.strip_prefix(root).ok()?;
-    (!relative.as_os_str().is_empty()).then(|| relative.to_string_lossy().into_owned())
+    let relative = relative.to_string_lossy();
+    // As Git writes it.
+    (!relative.is_empty()).then(|| relative.replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
 /// Test files in `root` that were not there when the check was frozen.
@@ -295,10 +294,14 @@ pub async fn run(
         return v;
     }
     let start = Instant::now();
-    let spawned = command(Path::new("/bin/sh"), &["-c", &check.command], root, env)
-        .and_then(|mut command| command.stdin(std::process::Stdio::null()).spawn());
-    let mut child = match spawned {
-        Ok(child) => child,
+    let spawned = crate::process::shell()
+        .and_then(|shell| command(&shell, &["-c", &check.command], root, env))
+        .and_then(|mut command| {
+            command.stdin(std::process::Stdio::null());
+            crate::process::start(command)
+        });
+    let (mut child, guard) = match spawned {
+        Ok(started) => started,
         Err(e) => {
             return Verification::not_run(
                 Status::Unverified,
@@ -311,15 +314,6 @@ pub async fn run(
         ("stdout", tokio::spawn(tail(child.stdout.take()))),
         ("stderr", tokio::spawn(tail(child.stderr.take()))),
     ];
-    let guard = match Guard::new(&child) {
-        Ok(guard) => guard,
-        Err(e) => {
-            return Verification::not_run(
-                Status::Unverified,
-                format!("the check could not start: {e}"),
-            );
-        }
-    };
     started(guard.id()).await;
     let (status, reason, exit_code) = tokio::select! {
         ended = child.wait() => match ended {
@@ -445,22 +439,14 @@ mod tests {
         assert_eq!(big.status, Status::Failed);
         assert!(big.output.len() <= REPORT);
         // A process the check leaves behind neither delays the result nor outlives it.
-        let left = go(root, "sleep 300 & echo $! > left; exit 0", 20).await;
+        let stays = "(while :; do echo x >>beat; sleep 0.1; done) & exit 0";
+        let left = go(root, stays, 20).await;
         assert_eq!(left.status, Status::Passed);
         assert!(left.duration_ms < 10_000);
-        let pid: i32 = std::fs::read_to_string(root.join("left"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok() {
-            assert!(
-                Instant::now() < deadline,
-                "the check's child is still alive"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let beats = || std::fs::metadata(root.join("beat")).map_or(0, |beat| beat.len());
+        let then = beats();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(beats(), then, "the check's child is still alive");
     }
 
     #[tokio::test]
@@ -479,7 +465,14 @@ mod tests {
             "package.json",
             r#"{"scripts":{"test":"false"},"dependencies":{}}"#,
         );
-        std::os::unix::fs::symlink("check.sh", root.join("ci/link.sh")).unwrap();
+        let link = |to: &str| {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(to, root.join("ci/link.sh")).unwrap();
+            // Not every user of Windows may make one.
+            #[cfg(windows)]
+            write("ci/link.sh", &format!("exec sh ci/{to}\n"));
+        };
+        link("check.sh");
         let command = "CI=1 bash -e ci/check.sh && sh ./ci/link.sh && cat out.txt || ./new.sh; npm test; sh /etc/x.sh";
         let check = freeze(command, Duration::from_secs(5), root).unwrap();
         let pinned: Vec<_> = check.pinned.iter().map(|p| p.path.as_str()).collect();
@@ -507,7 +500,7 @@ mod tests {
         write("new.sh", "exit 0\n");
         std::fs::remove_file(root.join("tests/a.txt")).unwrap();
         std::fs::remove_file(root.join("ci/link.sh")).unwrap();
-        std::os::unix::fs::symlink("other.sh", root.join("ci/link.sh")).unwrap();
+        link("other.sh");
         let v = rerun(&check, root).await;
         assert_eq!(v.status, Status::Unverified);
         assert_eq!(

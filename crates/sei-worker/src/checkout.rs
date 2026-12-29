@@ -38,12 +38,12 @@ fn refuse(message: String) -> io::Error {
 
 /// The `git worktree list` entry for `wt`, as `(path, branch)`.
 fn listed(repo: &Path, wt: &Path) -> Option<String> {
-    let wt = wt.canonicalize().ok()?;
+    let wt = sei_os::fs::full(wt).ok()?;
     let list = git(repo, &["worktree", "list", "--porcelain"]).ok()?;
     let mut current: Option<PathBuf> = None;
     for line in list.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
-            current = Path::new(path).canonicalize().ok();
+            current = sei_os::fs::full(Path::new(path)).ok();
         } else if let Some(branch) = line.strip_prefix("branch refs/heads/")
             && current.as_deref() == Some(wt.as_path())
         {
@@ -56,7 +56,7 @@ fn listed(repo: &Path, wt: &Path) -> Option<String> {
 /// Whether `wt` is a worktree of `repo` on `branch`, at its real path, under `managed_root`.
 /// Anything Sei cannot prove it made is left on disk.
 pub fn owned(repo: &Path, wt: &Path, branch: &str, managed_root: &Path) -> bool {
-    let (Ok(real), Ok(root)) = (wt.canonicalize(), managed_root.canonicalize()) else {
+    let (Ok(real), Ok(root)) = (sei_os::fs::full(wt), sei_os::fs::full(managed_root)) else {
         return false;
     };
     let unlinked = fs::symlink_metadata(wt).is_ok_and(|m| !m.is_symlink());
@@ -72,12 +72,12 @@ pub fn create_worktree(
     branch: &str,
     base: &str,
 ) -> io::Result<Created> {
-    let repo_root = repo.canonicalize()?;
+    let repo_root = sei_os::fs::full(repo)?;
     let parent = wt
         .parent()
         .ok_or_else(|| refuse("a worktree needs its own parent directory".into()))?;
     fs::create_dir_all(parent)?;
-    if parent.canonicalize()?.starts_with(&repo_root) {
+    if sei_os::fs::full(parent)?.starts_with(&repo_root) {
         return Err(refuse(format!(
             "{} is inside the source repository",
             wt.display()
@@ -266,7 +266,7 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
         }
         fs::set_permissions(to, meta.permissions())
     } else if meta.file_type().is_symlink() {
-        std::os::unix::fs::symlink(fs::read_link(from)?, to)
+        sei_os::fs::link(&fs::read_link(from)?, to)
     } else if meta.is_file() {
         // On APFS this is a clone and takes no extra space.
         fs::copy(from, to).map(|_| ())
@@ -294,7 +294,7 @@ pub fn link_paths(
             .map(|path| skipped(path, "a sandbox gets no files that Git ignores"))
             .collect());
     }
-    let root = source.canonicalize()?;
+    let root = sei_os::fs::full(source)?;
     let mut out = Vec::new();
     let (mut entries, mut bytes) = (0u64, 0u64);
     let jobs = shared
@@ -316,7 +316,7 @@ pub fn link_paths(
             out.push(skipped(path, "already in the worktree"));
             continue;
         }
-        let Ok(real) = from.canonicalize() else {
+        let Ok(real) = sei_os::fs::full(&from) else {
             out.push(skipped(path, "missing in the source checkout"));
             continue;
         };
@@ -339,12 +339,20 @@ pub fn link_paths(
             fs::create_dir_all(parent)?;
         }
         if share {
-            std::os::unix::fs::symlink(&real, &to)?;
-            out.push(Linked {
-                path: path.clone(),
-                action: "shared",
-                reason: None,
-            });
+            match sei_os::fs::link(&real, &to) {
+                Ok(()) => out.push(Linked {
+                    path: path.clone(),
+                    action: "shared",
+                    reason: None,
+                }),
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                    out.push(skipped(
+                        path,
+                        "Windows has no links that every user may make",
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
             continue;
         }
         let (e, b) = measure(&real)?;

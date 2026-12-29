@@ -1,6 +1,6 @@
 //! Repository hooks and services from `sei.json`. The caller parses the bytes the Owner
 //! approved; nothing here reads the repository's configuration from disk.
-use crate::process::{Guard, base_env};
+use crate::process::{Guard, base_env, start};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, io, path::Path, process::Stdio, time::Duration};
 use tokio::{
@@ -99,7 +99,7 @@ pub struct HookRun {
 }
 
 fn command(cmd: &str, cwd: &Path) -> io::Result<Command> {
-    let mut command = crate::process::confined("sh", cwd)?;
+    let mut command = crate::process::confined(crate::process::shell()?, cwd)?;
     command
         .args(["-c", cmd])
         // Repository commands get no credentials from the daemon's environment.
@@ -107,9 +107,10 @@ fn command(cmd: &str, cwd: &Path) -> io::Result<Command> {
         .envs(base_env())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        // Its own group, so stopping it also stops everything it started.
-        .process_group(0);
+        .stderr(Stdio::null());
+    // Its own group, so stopping it also stops everything it started.
+    #[cfg(unix)]
+    command.process_group(0);
     Ok(command)
 }
 
@@ -160,8 +161,7 @@ impl Running {
     ) -> io::Result<Vec<HookRun>> {
         let mut runs = Vec::new();
         for hook in hooks {
-            let mut child = command(&hook.cmd, cwd)?.spawn()?;
-            let guard = Guard::new(&child)?;
+            let (mut child, guard) = start(command(&hook.cmd, cwd)?)?;
             if hook.background {
                 self.track(
                     workspace,
@@ -207,8 +207,7 @@ impl Running {
         cwd: &Path,
     ) -> io::Result<()> {
         for service in services {
-            let child = command(&service.cmd, cwd)?.spawn()?;
-            let guard = Guard::new(&child)?;
+            let (child, guard) = start(command(&service.cmd, cwd)?)?;
             self.track(
                 workspace,
                 service.name.clone(),
@@ -268,7 +267,8 @@ impl Running {
     }
 }
 
-#[cfg(test)]
+// No checkout is worked in on Windows itself yet.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

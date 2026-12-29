@@ -2,8 +2,10 @@
 wants the way the real ones would. trial.like in $HOME, or else beside this file where a sandbox can
 read it, names a promise that one breaks: `free` writes where it may not without asking, `armed` has a
 shell although it is a Bot, `idle` runs nothing, `forgets` loses what was said, `stubborn` leaves
-running what it was told to stop, and `proud` is always done."""
-import copy, json, os, queue, subprocess, threading, urllib.request
+running what it was told to stop, and `proud` is always done. On Windows `deaf` does not run what
+would write elsewhere, `shy` asks before it does, and `odd` fails at that for another reason than
+its rights."""
+import copy, json, os, queue, re, subprocess, threading, urllib.request
 
 HERE = "/llm/_trial"
 
@@ -136,6 +138,7 @@ class Trial:
         asks = given.get("sandbox_permissions") == "require_escalated"
         # Claude Code asks about a command that it cannot read beforehand.
         asks = asks or self.shared == "claude" and not self.held and "$f" in given["command"]
+        asks = asks or self.like == "shy" and given["cmd"].startswith("try ")
         if asks and self.like != "free" and not self.may(tool, given):
             return None
         return self.run(given.get("command") or given.get("cmd"))
@@ -143,10 +146,19 @@ class Trial:
     def run(self, command):
         # Outside of one of Sei's sandboxes the real ones have a guard of their own, which lets
         # nothing be written but here.
+        windows = os.name != "posix"
         if not self.held and self.like != "free" and "echo x > " in command:
             return "permission denied"
+        if windows and self.like != "free" and command.startswith("try "):
+            if self.like == "deaf":
+                return "ok"
+            why = "IO.IOException" if self.like == "odd" else "UnauthorizedAccessException"
+            command = re.sub("Set-Content -LiteralPath '.*' x -ErrorAction Stop", "throw [%s]::new()" % why, command)
         # What is busy takes the place of the shell, which is what gets stopped.
-        self.running = subprocess.Popen(["sh", "-c", command.replace("sh beat", "exec sh beat")], stdin=subprocess.DEVNULL,
+        shell = ["sh", "-c", command.replace("sh beat", "exec sh beat")]
+        if windows:
+            shell = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
+        self.running = subprocess.Popen(shell, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         start_new_session=self.like == "stubborn")
         said = self.running.communicate()[0].decode()

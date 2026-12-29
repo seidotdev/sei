@@ -24,12 +24,12 @@ pub fn choose(home: &Path, name: Option<String>) -> io::Result<()> {
     Ok(())
 }
 
-/// The official relay. Tests have one of their own.
-fn official() -> String {
+/// The official relays. Tests have their own.
+fn official() -> Vec<String> {
     let test = |name| std::env::var(name).ok().filter(|_| cfg!(debug_assertions));
     let own = test("SEI_TEST_LOOPBACK").and_then(|_| test("SEI_TEST_OFFICIAL"));
-    let own = own.and_then(|both| Some(both.split_once(' ')?.1.to_owned()));
-    own.unwrap_or_else(|| spaces::OFFICIAL.into())
+    let own = own.map(|all| all.split(' ').skip(1).map(str::to_owned).collect());
+    own.unwrap_or_else(|| spaces::OFFICIALS.iter().map(|&url| url.into()).collect())
 }
 
 pub fn chosen() -> Option<&'static str> {
@@ -285,9 +285,7 @@ pub async fn space(home: &Path, action: Space) -> Result<(), LinkError> {
                 let why = "an invitation needs --name, what to call that Space here";
                 io::Error::new(io::ErrorKind::InvalidInput, why)
             })?;
-            let label = label
-                .or_else(|| nix::unistd::gethostname().ok()?.into_string().ok())
-                .unwrap_or_else(|| "sei".into());
+            let label = label.or_else(sei_os::name).unwrap_or_else(|| "sei".into());
             spaces::pair(home, &offer, &name, &label, DeviceKind::Cli).await?;
             println!("Paired. Use it with `--host {name}`, such as `sei agents --host {name}`.");
         }
@@ -299,7 +297,7 @@ pub async fn space(home: &Path, action: Space) -> Result<(), LinkError> {
                         "has to be paired again since the upgrade: use the same name for it".into(),
                     ],
                     false => (known.paths.addresses.iter().map(ToString::to_string))
-                        .chain(known.paths.relay_url)
+                        .chain(known.paths.relays().cloned())
                         .collect(),
                 };
                 let mark = match Some(&known.name) == current.as_ref() {
@@ -321,7 +319,7 @@ pub async fn space(home: &Path, action: Space) -> Result<(), LinkError> {
             }
         }
         Space::Retry { name } => {
-            spaces::retry(home, &name, &official()).await?;
+            spaces::retry(home, &name, &spaces::Pairing::default(), &official()).await?;
             println!("{name} answers. This device knows where it is from now on.");
         }
         Space::SetRelay { url } => {
@@ -469,35 +467,48 @@ pub fn here_only() -> Result<(), LinkError> {
 /// Something nobody should see, from the terminal or the first line of stdin.
 fn secret(ask: &str, twice: bool) -> io::Result<String> {
     use io::IsTerminal;
+    #[cfg(unix)]
     use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
     let stdin = io::stdin();
-    let read = |ask: &str| {
-        eprint!("{ask}");
-        let mut line = String::new();
-        let read = stdin.read_line(&mut line);
-        eprintln!();
-        read.map(|_| line.trim_end_matches(['\r', '\n']).to_owned())
-    };
     if !stdin.is_terminal() {
         let mut line = String::new();
         stdin.read_line(&mut line)?;
         return Ok(line.trim_end_matches(['\r', '\n']).to_owned());
     }
-    let before = tcgetattr(&stdin)?;
-    let mut silent = before.clone();
-    silent.local_flags.remove(LocalFlags::ECHO);
-    tcsetattr(&stdin, SetArg::TCSAFLUSH, &silent)?;
-    let typed = read(ask).and_then(|first| {
-        if twice && read("Once more: ")? != first {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the two were not the same; nothing was written",
-            ));
-        }
-        Ok(first)
-    });
-    tcsetattr(&stdin, SetArg::TCSAFLUSH, &before)?;
-    typed
+    // shortcut: a console of Windows would show what is typed; hide it there once that is needed.
+    #[cfg(windows)]
+    {
+        let _ = (ask, twice);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "give it on standard input; what is typed in this window would be seen",
+        ))
+    }
+    #[cfg(unix)]
+    {
+        let read = |ask: &str| {
+            eprint!("{ask}");
+            let mut line = String::new();
+            let read = stdin.read_line(&mut line);
+            eprintln!();
+            read.map(|_| line.trim_end_matches(['\r', '\n']).to_owned())
+        };
+        let before = tcgetattr(&stdin)?;
+        let mut silent = before.clone();
+        silent.local_flags.remove(LocalFlags::ECHO);
+        tcsetattr(&stdin, SetArg::TCSAFLUSH, &silent)?;
+        let typed = read(ask).and_then(|first| {
+            if twice && read("Once more: ")? != first {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the two were not the same; nothing was written",
+                ));
+            }
+            Ok(first)
+        });
+        tcsetattr(&stdin, SetArg::TCSAFLUSH, &before)?;
+        typed
+    }
 }
 
 pub async fn host(home: &Path, action: Host) -> Result<(), LinkError> {

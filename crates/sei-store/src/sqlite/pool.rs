@@ -9,25 +9,38 @@ use std::{
 
 pub(super) fn private_file(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
+    let file = match sei_os::fs::create(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            sei_os::fs::private(options.read(true).write(true)).open(path)?
+        }
+        made => made?,
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(StoreError::UnsupportedDirectory(
+            "expected a regular file".into(),
+        ));
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        let file = options.open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(StoreError::UnsupportedDirectory(
-                "expected a regular file".into(),
-            ));
-        }
+        use std::os::unix::fs::PermissionsExt;
         if meta.permissions().mode() & 0o777 != 0o600 {
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        Ok(file)
     }
-    #[cfg(not(unix))]
-    Ok(options.open(path)?)
+    #[cfg(windows)]
+    if !sei_os::fs::is_private_file(&file)? {
+        return Err(StoreError::UnsupportedDirectory(format!(
+            "{} is not yours, or others on this computer get at it",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// A file in `dir` for this user alone that is gone when it is dropped.
+pub(super) fn temporary(dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new().make_in(dir, sei_os::fs::create)
 }
 
 /// Copy what `src` shows now into the empty file at `to`. `check` runs before each step.
@@ -135,9 +148,18 @@ pub(super) struct Accounts {
     pub keeps: Option<u8>,
 }
 
+#[cfg(unix)]
+fn others_get_at(_: &Path, home: &fs::Metadata) -> Result<bool> {
+    Ok(std::os::unix::fs::PermissionsExt::mode(&home.permissions()) & 0o077 != 0)
+}
+
+#[cfg(windows)]
+fn others_get_at(home: &Path, _: &fs::Metadata) -> Result<bool> {
+    Ok(!sei_os::fs::is_private(home)?)
+}
+
 /// Nobody else on this machine may look into a Space.
 fn check_directory(home: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let meta = fs::symlink_metadata(home)?;
     if meta.is_dir() {
         // First, because permissions cannot be set on a Windows drive.
@@ -145,8 +167,12 @@ fn check_directory(home: &Path) -> Result<()> {
     }
     let wrong = if !meta.is_dir() {
         "expected a directory"
-    } else if meta.permissions().mode() & 0o077 != 0 {
-        "set the space directory permissions to 0700"
+    } else if others_get_at(home, &meta)? {
+        if cfg!(windows) {
+            "others on this computer get at the space directory; name one that is not there yet"
+        } else {
+            "set the space directory permissions to 0700"
+        }
     } else {
         return Ok(());
     };
@@ -177,14 +203,7 @@ impl StorePool {
         reserve_bytes: u64,
         write_timeout: std::time::Duration,
     ) -> Result<Self> {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(home)?;
+        sei_os::fs::home(home)?;
         check_directory(home)?;
         let owner = private_file(&home.join("sei.lock"))?;
         owner.try_lock().map_err(|e| match e {
@@ -192,7 +211,7 @@ impl StorePool {
             std::fs::TryLockError::Error(e) => StoreError::Io(e),
         })?;
         migrate::probe(home).map_err(|e| StoreError::UnsupportedDirectory(e.to_string()))?;
-        let path = home.canonicalize()?.join("sei.db");
+        let path = sei_os::fs::full(home)?.join("sei.db");
         let writer = migrate::open(&path, reserve_bytes)?;
         let writer = super::writer::Writer::start(
             writer,
@@ -251,7 +270,7 @@ impl StorePool {
 
     /// Whether this program can serve the Space at `home`. Reads only, also while it is served.
     pub fn inspect(home: &Path) -> Result<()> {
-        match home.canonicalize() {
+        match sei_os::fs::full(home) {
             Ok(real) => {
                 check_directory(home)?;
                 migrate::inspect(&real.join("sei.db")).map(drop)
@@ -269,7 +288,7 @@ impl StorePool {
 
     /// Whether it can also be upgraded to this version, tried on a copy inside `scratch`.
     pub fn rehearse_upgrade(home: &Path, scratch: &Path) -> Result<()> {
-        migrate::rehearse(&home.canonicalize()?.join("sei.db"), scratch)
+        migrate::rehearse(&sei_os::fs::full(home)?.join("sei.db"), scratch)
     }
 
     /// All that `f` reads is of one moment, whatever is written meanwhile.
@@ -444,7 +463,7 @@ impl StorePool {
             }
         };
         check()?;
-        let tmp = tempfile::NamedTempFile::new_in(dir)?;
+        let tmp = temporary(dir)?;
         self.read_in_own_transaction(|src| {
             copy(src, tmp.path(), || {
                 check()?;

@@ -1,5 +1,6 @@
 //! The Claude Code driver against a fake `claude` that sends the frames the real one does:
 //! what ends a turn, what goes on after it, and what is never sent twice.
+#![cfg(unix)]
 mod host;
 use sei_worker::{
     harness::{

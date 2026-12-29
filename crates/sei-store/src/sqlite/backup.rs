@@ -3,7 +3,7 @@
 use super::{Result, StoreError, StorePool, purge, transfer};
 use rusqlite::{Connection, OpenFlags};
 use std::{
-    fs::{self, File},
+    fs,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -109,7 +109,7 @@ impl StorePool {
             fs::remove_file(path)?;
         }
         if let Some(dir) = purge::record_dir(home, AUTO, false)? {
-            File::open(dir)?.sync_all()?;
+            sei_os::fs::sync_folder(&dir)?;
         }
         Ok(())
     }
@@ -154,7 +154,7 @@ impl StorePool {
         copy.as_file().set_modified(written)?;
         copy.as_file().sync_all()?;
         (copy.persist_noclobber(dir.join(format!("{number:020}.db")))).map_err(|e| e.error)?;
-        File::open(dir)?.sync_all()?;
+        sei_os::fs::sync_folder(&dir)?;
         Ok(())
     }
 }
