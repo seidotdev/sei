@@ -397,14 +397,14 @@ impl Care {
 /// Tell each time that a connection has no direct way any more, only the relay.
 fn when_it_falls_back(over: &endpoint::Connection, tell: impl Fn() + Send + 'static) {
     let mut events = over.path_events();
-    let mut before = selected(over).is_some_and(|at| at.is_ip());
+    let mut before = reported(over).is_some_and(|at| at.is_ip());
     let over = over.weak_handle();
     tokio::spawn(async move {
         while events.next().await.is_some() {
             let Some(over) = over.upgrade().filter(|over| over.close_reason().is_none()) else {
                 return;
             };
-            let direct = selected(&over).is_some_and(|at| at.is_ip());
+            let direct = reported(&over).is_some_and(|at| at.is_ip());
             if before && !direct {
                 tell();
             }
@@ -916,7 +916,7 @@ impl Peer {
         self.find(host, direct, protocol, false).await
     }
 
-    async fn find(
+    pub(crate) async fn find(
         self: &Arc<Self>,
         host: &PublicKey,
         direct: &[SocketAddr],
@@ -1471,8 +1471,22 @@ async fn find_again(endpoint: &Endpoint, care: &Care, lost: bool, stuck: bool, h
     }
 }
 
-/// Where what is sent over a connection goes now.
-fn selected(over: &endpoint::Connection) -> Option<TransportAddr> {
+/// Open paths can include backups. Only a selected path can justify using a connection
+/// after a refusal, or replacing a working connection.
+fn active_path(mut paths: impl Iterator<Item = (bool, TransportAddr)>) -> Option<TransportAddr> {
+    paths.find_map(|(selected, at)| selected.then_some(at))
+}
+
+fn active(paths: &endpoint::PathList<'_>) -> Option<TransportAddr> {
+    active_path(
+        paths
+            .iter()
+            .map(|p| (p.is_selected(), p.remote_addr().clone())),
+    )
+}
+
+/// A best estimate for reporting and network change hints, never for admission.
+fn reported(over: &endpoint::Connection) -> Option<TransportAddr> {
     let paths = over.paths();
     let path = (paths.iter().find(|path| path.is_selected())).or_else(|| paths.iter().next())?;
     Some(path.remote_addr().clone())
@@ -1517,7 +1531,7 @@ impl Connection {
 
     /// How it goes now. It can change at any time.
     pub fn way(&self) -> Option<Way> {
-        Some(match selected(&self.inner)? {
+        Some(match reported(&self.inner)? {
             TransportAddr::Ip(at) => way(at.ip()),
             _ => Way::Relay,
         })
@@ -1583,23 +1597,21 @@ impl Connection {
 
     /// A path that is merely available is not enough to replace a working connection.
     pub(crate) fn is_direct(&self) -> bool {
-        self.inner
-            .paths()
-            .iter()
-            .any(|path| path.is_selected() && path.remote_addr().is_ip())
+        active(&self.inner.paths()).is_some_and(|at| at.is_ip())
     }
 
-    /// Whether it has no need of a relay now. A new one cannot say so for a moment.
-    pub(crate) async fn goes_directly(&self) -> bool {
+    /// The first confirmed choice, if any. A new connection can take a moment to report it.
+    pub(crate) async fn selected_path(&self) -> Option<TransportAddr> {
         let known = async {
-            loop {
-                if let Some(at) = selected(&self.inner) {
-                    return at.is_ip();
+            let mut paths = self.inner.paths_stream();
+            while let Some(snapshot) = paths.next().await {
+                if let Some(at) = active(&snapshot) {
+                    return Some(at);
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            None
         };
-        timeout(PAUSE, known).await.unwrap_or(false)
+        timeout(PAUSE, known).await.ok().flatten()
     }
 
     /// Wait until it has a direct way.
@@ -1747,10 +1759,8 @@ impl Afar {
         (over.close_reason().is_none()).then_some(heard.acks + heard.path_acks)
     }
 
-    pub(crate) fn is_at_relay(&self) -> bool {
-        let over = self.0.upgrade();
-        over.and_then(|over| selected(&over))
-            .is_some_and(|at| at.is_relay())
+    pub(crate) fn selected_path(&self) -> Option<TransportAddr> {
+        active(&self.0.upgrade()?.paths())
     }
 
     pub(crate) fn close(&self) {
@@ -1871,6 +1881,72 @@ mod tests {
     use iroh_relay::server::{self, Access, AccessControl, ClientRequest, Server, ServerConfig};
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+    #[test]
+    fn an_open_ip_path_is_not_proof_of_a_direct_connection() {
+        let ip = TransportAddr::Ip("127.0.0.1:1234".parse().unwrap());
+        let relay = TransportAddr::Relay("https://relay.example".parse().unwrap());
+        let open = [(false, ip.clone()), (false, relay.clone())];
+        assert_eq!(active_path(open.into_iter()), None);
+        let chosen = [(false, ip), (true, relay.clone())];
+        assert_eq!(active_path(chosen.into_iter()), Some(relay));
+    }
+
+    #[tokio::test]
+    async fn losing_a_place_cancels_the_wait_for_the_public_address() {
+        use crate::host::{self, Answer, Host, Limits};
+
+        struct Closed;
+        impl Host for Closed {
+            type Access = ();
+
+            async fn access(&self, _: &Connection) -> Answer<()> {
+                Answer::Unknown
+            }
+
+            async fn pair(&self, _: &Connection) {}
+
+            async fn stream(&self, _: &Connection, _: Class, _: Stream) {}
+        }
+
+        let bind = async |accepts| {
+            let key = sei_crypto::random().unwrap();
+            let here = ["127.0.0.1:0".parse().unwrap()];
+            Arc::new(Peer::bind(&key, Some(&here), None, accepts).await.unwrap())
+        };
+        let (space, first, second) = tokio::join!(bind(true), bind(false), bind(false));
+        let (key, addresses) = (space.key(), space.addresses().await);
+        let (changed, closing) = (watch::Sender::new(()), watch::Sender::new(false));
+        let limits = Limits {
+            unknown: 1,
+            ..Limits::default()
+        };
+        let serving = host::serve(
+            &space,
+            Arc::new(Closed),
+            changed.subscribe(),
+            closing.subscribe(),
+            limits,
+        );
+        let guests = space.guests();
+        guests.unsure.send_replace(true);
+        let next = async {
+            while guests.unsure.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            second.dial(&key, &addresses, Protocol::Deck).await
+        };
+        let evicted = async {
+            tokio::select! {
+                made = first.dial(&key, &addresses, Protocol::Deck) => assert!(made.is_err()),
+                _ = next => panic!("the second dial ended first"),
+                () = serving => panic!("the Space stopped"),
+            }
+        };
+        timeout(UNSURE / 2, evicted)
+            .await
+            .expect("the old handshake kept waiting");
+    }
+
     #[tokio::test]
     async fn a_connection_lock_lasts_until_the_last_waiter_leaves() {
         let key = sei_crypto::random().unwrap();
@@ -1908,11 +1984,18 @@ mod tests {
 
     /// Says why it lets nobody in, for as long as there is a reason, and counts who asks.
     #[derive(Clone, Debug, Default)]
-    struct Gate(Arc<Mutex<Option<String>>>, Arc<AtomicUsize>);
+    struct Gate(
+        Arc<Mutex<Option<String>>>,
+        Arc<AtomicUsize>,
+        Option<watch::Receiver<bool>>,
+    );
 
     impl AccessControl for Gate {
         async fn on_connect(&self, _: &ClientRequest) -> Access {
             self.1.fetch_add(1, Relaxed);
+            if let Some(mut hold) = self.2.clone() {
+                let _ = hold.wait_for(|hold| !hold).await;
+            }
             match self.0.lock().unwrap().clone() {
                 Some(why) => Access::Deny { reason: Some(why) },
                 None => Access::Allow,
@@ -1930,6 +2013,62 @@ mod tests {
         all.relay = Some(config);
         let grant = Some("granted".into());
         (Server::spawn(all).await.unwrap(), Relay::new(url, grant))
+    }
+
+    #[tokio::test]
+    async fn a_refusal_during_the_business_handshake_prevents_delivery() {
+        let (release, held) = watch::channel(true);
+        let gate = Gate(
+            Arc::new(Mutex::new(Some("bad-grant".into()))),
+            Arc::default(),
+            Some(held),
+        );
+        let (_one, first) = relay(&gate).await;
+        let (_two, second) = relay(&Gate::default()).await;
+        let own = sei_crypto::random().unwrap();
+        let space = Peer::bind(&own, Some(&[]), Some(&second), true)
+            .await
+            .unwrap();
+        assert_eq!(space.relay_answer().await, RelayState::Connected);
+        let key = sei_crypto::random().unwrap();
+        let route = || crate::route::Route {
+            key,
+            host: space.key(),
+            direct: Vec::new(),
+            folder: None,
+            relays: vec![first.clone(), second.clone()],
+        };
+        // The first relay answers only after the second has delivered the probe and
+        // the Space has received, but not yet accepted, the business handshake.
+        let serve = async {
+            let probe = space.accept().await.unwrap().await.unwrap();
+            let pending = space.accept().await.unwrap();
+            let device = Peer::shared_among(&key, None, Some(first.clone()), &route().relays)
+                .await
+                .unwrap();
+            assert!(gate.1.load(Relaxed) > 0);
+            release.send_replace(false);
+            // Wait until the endpoint has actually processed the refusal.
+            device
+                .care
+                .away
+                .subscribe()
+                .wait_for(|away| *away)
+                .await
+                .unwrap();
+            assert_eq!(device.relay(), RelayState::Refused("bad-grant".into()));
+            let over = pending.await.unwrap();
+            (probe, over)
+        };
+        let dial = route().take(Protocol::Deck);
+        let (made, _held) = timeout(DIAL * 2, async { tokio::join!(dial, serve) })
+            .await
+            .unwrap();
+        let said = made.map(drop);
+        assert!(
+            matches!(&said, Err(LinkError::TurnedAway(why)) if why == "bad-grant"),
+            "{said:?}"
+        );
     }
 
     /// A Space tries another relay under the key that it waits at this one with.
