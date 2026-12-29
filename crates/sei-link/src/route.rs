@@ -38,10 +38,10 @@ static LAST: LazyLock<Mutex<HashMap<PublicKey, String>>> = LazyLock::new(Mutex::
 /// The Spaces that a direct way led to. Where there never was one, no other relay is asked for it.
 static NEAR: LazyLock<Mutex<HashSet<PublicKey>>> = LazyLock::new(Mutex::default);
 
-/// Which relay turned a device away from a Space, by the public keys of both, if it did not say until
-/// when. A connection that goes on directly outlives the peer that heard it, and what comes after it
+/// Why a relay turned a device away from a Space, by the public keys of both and the address of the
+/// relay, if it did not say until when. A connection that goes on directly outlives the peer that heard it, and what comes after it
 /// must not get around that. Another grant makes it another relay.
-type Said = HashMap<(PublicKey, PublicKey), (Relay, String)>;
+type Said = HashMap<(PublicKey, PublicKey, String), (Relay, String)>;
 static SAID: LazyLock<Mutex<Said>> = LazyLock::new(Mutex::default);
 
 /// After how many times [`LISTEN`] without a direct way it is looked for one at the other relays. From
@@ -198,7 +198,7 @@ impl Route {
 
     /// What `relay` decided about this device, if that still counts.
     fn refused_at(&self, relay: &Relay) -> Option<String> {
-        let to = (peer::public(&self.key), self.host);
+        let to = (peer::public(&self.key), self.host, relay.url.clone());
         let said = SAID.lock().unwrap().get(&to).cloned();
         let said = said.filter(|(at, _)| at == relay).map(|(_, why)| why);
         peer::decided_before(&self.key, relay).or(said)
@@ -207,7 +207,7 @@ impl Route {
     /// Remember that `relay` refused this device, unless it said until when: that is known already.
     fn note(&self, relay: &Relay, why: &str) {
         if peer::decided_before(&self.key, relay).is_none() {
-            let to = (peer::public(&self.key), self.host);
+            let to = (peer::public(&self.key), self.host, relay.url.clone());
             let said = (relay.clone(), why.to_owned());
             SAID.lock().unwrap().insert(to, said);
         }
@@ -215,7 +215,7 @@ impl Route {
 
     /// `relay` lets this device in now.
     fn forget(&self, relay: &Relay) {
-        let to = (peer::public(&self.key), self.host);
+        let to = (peer::public(&self.key), self.host, relay.url.clone());
         let mut said = SAID.lock().unwrap();
         if said.get(&to).is_some_and(|(at, _)| at == relay) {
             said.remove(&to);
@@ -636,6 +636,10 @@ mod tests {
         let split = Split::new(&[]).await;
         let over = split.route().take(Protocol::Deck).await.unwrap();
         split.route().note(&split.relays[1], "bad-grant");
+        assert!(!split.gets_in(Protocol::Deck).await);
+        assert_eq!(split.came(Protocol::Deck), 1);
+        // The first one refused too, and lets this device in again. The other one has not.
+        split.route().note(&split.relays[0], "bad-grant");
         assert!(!split.gets_in(Protocol::Deck).await);
         assert_eq!(split.came(Protocol::Deck), 1);
         assert!(matches!(over.closed().await, LinkError::TurnedAway(why) if why == "bad-grant"));
