@@ -83,6 +83,8 @@ const LEFT: Duration = Duration::from_millis(500);
 const SETTLE: Duration = Duration::from_secs(1);
 /// How long those who come in wait at most for a Space that looks at its network.
 const UNSURE: Duration = Duration::from_secs(2);
+/// How long a peer that closes lets those finish who are just being let in.
+const FINISH: Duration = Duration::from_millis(500);
 /// Who tells a public address where the official relay cannot.
 const STUN: &str = "stun.cloudflare.com:3478";
 /// How often to look at the clocks.
@@ -257,6 +259,8 @@ pub(crate) struct Guests {
     left: Notify,
     /// Whether it is being found out if it is to be opened anew.
     unsure: watch::Sender<bool>,
+    /// How many are in a handshake.
+    shaking: watch::Sender<usize>,
 }
 
 #[derive(Default)]
@@ -291,6 +295,19 @@ impl Guests {
         self.here.lock().unwrap().shut
     }
 
+    /// Note a handshake until the result is dropped.
+    pub(crate) fn shakes(self: Arc<Self>) -> Shaking {
+        self.shaking.send_modify(|all| *all += 1);
+        Shaking(self)
+    }
+
+    /// Wait for the handshakes that have begun, but not for long. The library holds a port for 3 s
+    /// more if one is broken off before the other side ever answered.
+    pub(crate) async fn finish(&self) {
+        let mut shaking = self.shaking.subscribe();
+        let _ = timeout(FINISH, shaking.wait_for(|all| *all == 0)).await;
+    }
+
     fn idle(&self) -> bool {
         self.here.lock().unwrap().count == 0
     }
@@ -323,6 +340,14 @@ impl Guests {
             }
             tokio::time::sleep(PAUSE).await;
         }
+    }
+}
+
+pub(crate) struct Shaking(Arc<Guests>);
+
+impl Drop for Shaking {
+    fn drop(&mut self) {
+        self.0.shaking.send_modify(|all| *all -= 1);
     }
 }
 
@@ -474,9 +499,13 @@ static PEERS: LazyLock<Mutex<HashMap<PublicKey, Slot>>> = LazyLock::new(Mutex::d
 type Turns = HashMap<(PublicKey, String), Weak<tokio::sync::Mutex<()>>>;
 static TURNS: LazyLock<Mutex<Turns>> = LazyLock::new(Mutex::default);
 
+pub(crate) fn public(key: &[u8; 32]) -> PublicKey {
+    *SecretKey::from_bytes(key).public().as_bytes()
+}
+
 /// Wait until nobody else in this process does the same with this key of a device.
 pub(crate) async fn turn(key: &[u8; 32], what: String) -> tokio::sync::OwnedMutexGuard<()> {
-    let public = *SecretKey::from_bytes(key).public().as_bytes();
+    let public = public(key);
     let turn = {
         let mut turns = TURNS.lock().unwrap();
         turns.retain(|_, turn| turn.strong_count() > 0);
@@ -584,7 +613,7 @@ impl Peer {
         relay: Option<Relay>,
         among: &[Relay],
     ) -> Result<Arc<Self>, LinkError> {
-        let public = *SecretKey::from_bytes(key).public().as_bytes();
+        let public = public(key);
         // To open one can take seconds, and those at other relays do not wait for that.
         let at = relay.as_ref().map_or_else(String::new, |at| at.url.clone());
         let _turn = turn(key, format!("open {at}")).await;
@@ -640,7 +669,7 @@ impl Peer {
         host: &PublicKey,
         protocol: Protocol,
     ) -> Option<Connection> {
-        let public = *SecretKey::from_bytes(key).public().as_bytes();
+        let public = public(key);
         let slot = PEERS.lock().unwrap().get(&public).cloned()?;
         let slot = slot.lock().await;
         let mut all = slot.0.iter().filter_map(Weak::upgrade);
@@ -1030,6 +1059,7 @@ impl Peer {
     /// End all its connections, and give the others time to hear of it.
     pub async fn close(&self) {
         let _one = self.anew.lock().await;
+        self.care.guests.finish().await;
         self.endpoint().close().await;
         self.held.lock().unwrap().take();
     }
@@ -1284,7 +1314,13 @@ async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
             if look || returned || (arrived && care.known.lock().unwrap().is_none()) {
                 let unasked = care.known.lock().unwrap().is_none();
                 let asks = care.stun.lock().unwrap().is_some();
-                let unsure = asks && (lost || returned || unasked);
+                // Where nobody ever told an address, nothing is to be waited for.
+                let told = PAST
+                    .lock()
+                    .unwrap()
+                    .get(&endpoint.id())
+                    .is_some_and(|p| p.seen);
+                let unsure = asks && told && (lost || returned || unasked);
                 care.guests.unsure.send_replace(unsure);
                 let heard = care.guests.heard();
                 // A relay that answers again shows that the network is there, and nobody else has
@@ -1393,6 +1429,7 @@ async fn find_again(endpoint: &Endpoint, care: &Care, lost: bool, stuck: bool, h
     };
     let (known, from) = (*care.known.lock().unwrap(), seen.from.ip());
     let id = endpoint.id();
+    PAST.lock().unwrap().entry(id).or_default().seen = true;
     // In a virtual machine its own address is the same on each network.
     let here = (from, seen.at.ip());
     let tried = {
@@ -1422,7 +1459,6 @@ async fn find_again(endpoint: &Endpoint, care: &Care, lost: bool, stuck: bool, h
             {
                 let mut past = PAST.lock().unwrap();
                 let past = past.entry(id).or_default();
-                past.seen = true;
                 past.anew.insert(relay, (here, true));
             }
             care.outdated.send_replace(true);

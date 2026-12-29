@@ -474,6 +474,7 @@ pub async fn connect_for(
             Err(LinkError::Refused(e)) if e.code != ErrorCode::DaemonShuttingDown => {
                 return Err(LinkError::Refused(e));
             }
+            Err(why @ LinkError::TurnedAway(_)) => return Err(why),
             // It ended before anything was asked, as when the Space just opens itself again.
             Err(e) if over.is_closed() => {
                 why = e;

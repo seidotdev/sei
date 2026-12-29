@@ -205,17 +205,25 @@ pub async fn serve<H: Host>(
                             incoming.refuse();
                             return None;
                         }
+                        let _shaking = guests.clone().shakes();
                         incoming.await.ok()
+                    };
+                    let ended = async {
+                        turned(&mut ends).await;
+                        guests.finish().await;
                     };
                     let made = tokio::select! {
                         biased;
                         () = place.lost() => return,
                         // One that was given up in the middle would hold this up to the deadline.
-                        () = turned(&mut ends) => return,
+                        () = ended => return,
                         made = timeout_at(deadline, enters) => made,
                     };
                     let Ok(Some(made)) = made else { return };
                     let Some(who) = Connection::accepted(made) else { return };
+                    if *ends.borrow() {
+                        return who.close();
+                    }
                     // It may take its time, and must not do so in the way of a paired device.
                     if who.protocol() == Protocol::Pair {
                         place = pairing.take(source);

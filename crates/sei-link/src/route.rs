@@ -38,6 +38,12 @@ static LAST: LazyLock<Mutex<HashMap<PublicKey, String>>> = LazyLock::new(Mutex::
 /// The Spaces that a direct way led to. Where there never was one, no other relay is asked for it.
 static NEAR: LazyLock<Mutex<HashSet<PublicKey>>> = LazyLock::new(Mutex::default);
 
+/// Which relay turned a device away from a Space, by the public keys of both, if it did not say until
+/// when. A connection that goes on directly outlives the peer that heard it, and what comes after it
+/// must not get around that. Another grant makes it another relay.
+type Said = HashMap<(PublicKey, PublicKey), (Relay, String)>;
+static SAID: LazyLock<Mutex<Said>> = LazyLock::new(Mutex::default);
+
 /// After how many times [`LISTEN`] without a direct way it is looked for one at the other relays. From
 /// then on it waits twice as long each time.
 const RELAYED: u32 = 2;
@@ -110,7 +116,7 @@ impl Route {
         let last = LAST.lock().unwrap().get(&self.host).cloned();
         let mut order: Vec<_> = self.relays.iter().collect();
         // What one of them decided still counts, and with that one only the direct way is left.
-        let refused = |relay: &&Relay| peer::decided_before(&self.key, relay).is_some();
+        let refused = |relay: &&Relay| self.refused_at(relay).is_some();
         if order.iter().any(refused) {
             order.retain(refused);
         }
@@ -158,6 +164,34 @@ impl Route {
         }))
     }
 
+    /// What `relay` decided about this device, if that still counts.
+    fn refused_at(&self, relay: &Relay) -> Option<String> {
+        let to = (peer::public(&self.key), self.host);
+        let said = SAID.lock().unwrap().get(&to).cloned();
+        let said = said.filter(|(at, _)| at == relay).map(|(_, why)| why);
+        peer::decided_before(&self.key, relay).or(said)
+    }
+
+    /// What the relay of `peer` decided about this device, or else another one. It is remembered for
+    /// those who come later, until that relay lets this device in.
+    fn decided(&self, peer: &Peer) -> Option<String> {
+        let why = decision(peer);
+        if let Some(relay) = peer.wanted() {
+            let to = (peer.key(), self.host);
+            let mut said = SAID.lock().unwrap();
+            if let Some(why) = &why {
+                if peer::decided_before(&self.key, relay).is_none() {
+                    said.insert(to, (relay.clone(), why.clone()));
+                }
+            } else if peer.relay() == RelayState::Connected
+                && said.get(&to).is_some_and(|(at, _)| at == relay)
+            {
+                said.remove(&to);
+            }
+        }
+        why.or_else(|| self.relays.iter().find_map(|relay| self.refused_at(relay)))
+    }
+
     async fn peer(&self, relay: Option<&Relay>) -> Result<Arc<Peer>, LinkError> {
         let folder = self.folder.as_deref();
         Peer::shared_among(&self.key, folder, relay.cloned(), &self.relays).await
@@ -173,7 +207,7 @@ impl Route {
     /// One that lost its direct way ends when there is a direct one at another relay, which is then
     /// there for whoever used it.
     async fn stand_by(self, mut peer: Weak<Peer>, mut over: Afar, protocol: Protocol) {
-        let decided = |peer: &Weak<Peer>| peer.upgrade().and_then(|peer| decision(&peer));
+        let decided = |peer: &Weak<Peer>| peer.upgrade().and_then(|peer| self.decided(&peer));
         let watch = |peer: &Weak<Peer>| Some(peer.upgrade()?.endpoint().home_relay_status());
         let Some(mut told) = watch(&peer) else { return };
         let mut listen = interval_at(Instant::now() + LISTEN, LISTEN);
@@ -200,11 +234,8 @@ impl Route {
                 silent = if answers == before { silent + 1 } else { 0 };
                 before = answers;
             }
-            if over.is_at_relay() {
-                let why = decided(&peer).or_else(|| found.as_ref()?.as_ref().err().cloned());
-                if let Some(why) = why {
-                    return over.end(why);
-                }
+            if let Some(why) = decided(&peer).filter(|_| over.is_at_relay()) {
+                return over.end(why);
             }
             if look && !over.is_at_relay() {
                 NEAR.lock().unwrap().insert(self.host);
@@ -313,7 +344,7 @@ impl Route {
                 tokio::pin!(connect);
                 // A relay can refuse while the Space is still checking access.
                 loop {
-                    if let Some(why) = decision(&peer) {
+                    if let Some(why) = self.decided(&peer) {
                         return Err(LinkError::TurnedAway(why));
                     }
                     tokio::select! {
@@ -395,7 +426,9 @@ impl Route {
         begun(&peer);
         // This protocol does nothing there by itself. A machine that runs Sessions would take the
         // place of the one that is there.
-        match peer.probe(&self.host, direct).await {
+        let probe = peer.probe(&self.host, direct).await;
+        self.decided(&peer);
+        match probe {
             Ok(probe) => Ok((peer, probe)),
             Err(LinkError::Unreachable(why)) => {
                 let decided = decision(&peer).map(LinkError::TurnedAway);

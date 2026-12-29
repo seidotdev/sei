@@ -961,6 +961,37 @@ async fn a_device_that_comes_right_after_a_change_does_not_keep_the_old_address(
     here.stop().await;
 }
 
+/// As in a network that lets no question to such a server through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_never_tells_an_address_holds_nobody_up() {
+    let stun = Stun::new().await;
+    let (server, plain) = relay(false).await;
+    let mut asks = plain.clone();
+    asks.stun = Some(stun.at.clone());
+    let phone = device(NONE, Some(&plain)).await;
+    assert_eq!(phone.relay_answer().await, RelayState::Connected);
+    let here = run(Some(&self::here()), Some(&asks), Limits::default()).await;
+    here.space.set(phone.key(), Some(1));
+    let served = async || {
+        let since = Instant::now();
+        let over = phone.dial(&here.key, &[], Protocol::Deck).await.unwrap();
+        echo(&over, b"hello").await.unwrap();
+        since.elapsed()
+    };
+    let first = served().await;
+    sleep(SETTLED).await;
+    let _server = restarted(server, &here.peer).await;
+    for peer in [&here.peer, &phone] {
+        while peer.relay() != RelayState::Connected {
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+    let again = served().await;
+    assert!(stun.count() > 1);
+    assert!(first < SOON * 2 && again < SOON, "{first:?} {again:?}");
+    here.stop().await;
+}
+
 /// While a Space looks at its network, whoever comes waits. That holds no more of them than there are
 /// places, and nobody longer than they may take.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1485,6 +1516,28 @@ async fn whoever_comes_at_a_bad_moment_is_let_in_a_little_later() {
     here.stop().await;
 }
 
+/// The next one waits for its port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_that_closes_while_somebody_is_let_in_is_soon_gone() {
+    let here = run(Some(&self::here()), None, Limits::default()).await;
+    let (at, open) = leads_to(here.at[0], Duration::from_millis(30)).await;
+    open.notify_one();
+    let phone = device(Some(&self::here()), None).await;
+    here.space.set(phone.key(), Some(1));
+    let before = Arc::strong_count(&here.space);
+    let (key, dials) = (here.key, phone.clone());
+    tokio::spawn(async move { dials.dial(&key, &[at], Protocol::Deck).await });
+    while Arc::strong_count(&here.space) == before {
+        sleep(Duration::from_millis(1)).await;
+    }
+    sleep(Duration::from_millis(10)).await;
+    assert_eq!(here.space.asked.load(Relaxed), 0, "it is in already");
+    let since = Instant::now();
+    here.stop().await;
+    assert!(since.elapsed() < SOON, "{:?}", since.elapsed());
+    phone.close().await;
+}
+
 #[tokio::test]
 async fn strangers_on_a_relay_keep_no_device_out() {
     let (server, relay) = relay(true).await;
@@ -1537,6 +1590,8 @@ struct Greeted {
     shut: AtomicBool,
     /// What each connection that was let in was for.
     came: Mutex<Vec<Protocol>>,
+    /// It hears what it is asked for now, and says nothing.
+    mute: AtomicBool,
     /// Done before it answers.
     before: Option<Box<dyn Fn() + Send + Sync>>,
 }
@@ -1570,6 +1625,10 @@ impl Host for Greeted {
         };
         if let Some(before) = &self.before {
             before();
+        }
+        if self.mute.load(Relaxed) {
+            from.closed().await;
+            return;
         }
         let answer = json!({ "t": "res", "id": id, "ok": true, "result": self.ready });
         let answer = serde_json::to_vec(&answer).unwrap();
@@ -2265,8 +2324,8 @@ async fn a_connection_moves_to_the_other_relay_only_when_the_space_answers_there
     );
 }
 
-/// Leads to the UDP port `to` from another one, once it is told to.
-async fn leads_to(to: SocketAddr) -> (SocketAddr, Arc<Notify>) {
+/// Leads to the UDP port `to` from another one, once it is told to. Each way takes as long as `far_off`.
+async fn leads_to(to: SocketAddr, far_off: Duration) -> (SocketAddr, Arc<Notify>) {
     let near = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let (at, open) = (near.local_addr().unwrap(), Arc::new(Notify::new()));
     let opened = open.clone();
@@ -2286,10 +2345,12 @@ async fn leads_to(to: SocketAddr) -> (SocketAddr, Arc<Notify>) {
                 tokio::spawn(async move {
                     let mut some = [0; 2048];
                     while let Ok(n) = far.recv(&mut some).await {
+                        sleep(far_off).await;
                         let _ = near.send_to(&some[..n], from).await;
                     }
                 });
             }
+            sleep(far_off).await;
             let _ = each[&from].send(&some[..n]).await;
         }
     });
@@ -2457,6 +2518,162 @@ async fn loses_its_direct_way(says: Option<String>) {
     later.shutdown_background();
 }
 
+/// The Space stands still for a moment, so whoever comes asks the other relay, and that one refuses.
+/// The connection that there is goes on directly all the time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_heard_during_a_direct_connection_still_counts_once_that_is_gone() {
+    let one = async |says: &str| {
+        let (first, other) = (Meets::new(None).await, Meets::new(None).await);
+        let space = key();
+        let paths = json!({ "relay_url": first.url, "other_relays": [other.url] });
+        let ready = json!({ "protocol_version": rpc::PROTOCOL_VERSION, "paths": paths });
+        let (told, closing) = (watch::Sender::new(()), watch::Sender::new(false));
+        let open = async |listen: Vec<SocketAddr>| {
+            let relay = Relay::new(first.url.clone(), None);
+            let runtime = tokio::runtime::Builder::new_multi_thread();
+            let runtime = { runtime }.worker_threads(1).enable_all().build().unwrap();
+            let bind = async move {
+                let peer = Peer::bind(&space, Some(&listen), Some(&relay), true).await;
+                peer.unwrap()
+            };
+            let peer = runtime.spawn(bind).await.unwrap();
+            let public = data_encoding::BASE64.encode(&peer.key());
+            assert_eq!(peer.relay_answer().await, RelayState::Connected);
+            let host = Arc::new(Greeted {
+                ready: ready.clone(),
+                steady: true,
+                ..Greeted::default()
+            });
+            let (seen, changed, closing) = (host.clone(), told.subscribe(), closing.subscribe());
+            runtime.spawn(async move {
+                host::serve(&peer, host, changed, closing, Limits::default()).await;
+            });
+            (runtime, seen, public)
+        };
+        let (gone, _, public) = open(here()).await;
+        let folder = tempfile::tempdir().unwrap();
+        let home = folder.path().join("home");
+        let mut known = json!({ "name": "work", "key": public, "endpoint": public,
+            "device_key": data_encoding::BASE64.encode(&key()) });
+        let all = known.as_object_mut().unwrap();
+        all.extend(paths.as_object().unwrap().clone());
+        local::prepare_home(&home).unwrap();
+        let file = home.join(spaces::FILE);
+        identity::write_private(&file, &json!({ "spaces": [known] }), true).unwrap();
+        *other.door.0.lock().unwrap() = Some(says.into());
+        // A busy machine can be so late that the other one is asked at once.
+        other.silent.send_replace(true);
+        let (over, _) = spaces::work(&*home, "work", &mut None).await.unwrap();
+        let direct = async {
+            while over.way() == Some(Way::Relay) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(LONG, direct).await.expect("it goes directly");
+        sleep(SOON).await;
+
+        let (goes_on, waits) = std::sync::mpsc::channel::<()>();
+        gone.spawn(async move { waits.recv() });
+        let before = other.asked();
+        other.silent.send_replace(false);
+        let deck = timeout(LONG, spaces::connect(&*home, "work"));
+        let deck = deck.await.unwrap().map(drop);
+        assert!(
+            matches!(&deck, Err(LinkError::TurnedAway(why)) if why == says),
+            "{deck:?}"
+        );
+        assert!(other.asked() > before);
+        goes_on.send(()).unwrap();
+        sleep(SOON * 3).await;
+        assert!(!over.is_closed(), "{says}: {}", over.closed().await);
+        assert_ne!(over.way(), Some(Way::Relay));
+
+        gone.shutdown_background();
+        let (later, there, _) = open(Vec::new()).await;
+        let mut said = Vec::new();
+        let since = Instant::now();
+        while since.elapsed() < SOON * 10 {
+            let work = timeout(LONG, spaces::work(&*home, "work", &mut None)).await;
+            said.push(work.unwrap().map(drop));
+            let deck = timeout(LONG, spaces::connect(&*home, "work")).await;
+            said.push(deck.unwrap().map(drop));
+            sleep(Duration::from_millis(200)).await;
+        }
+        let came = there.came.lock().unwrap().clone();
+        assert!(
+            came.iter().all(|what| *what == Protocol::Pair),
+            "{says}: {came:?}"
+        );
+        let last = said.pop().unwrap();
+        assert!(
+            matches!(&last, Err(LinkError::TurnedAway(why)) if why == says),
+            "{last:?}"
+        );
+        // For the other word it says so itself how long that counts.
+        if says == "bad-grant" {
+            *other.door.0.lock().unwrap() = None;
+            let comes = async {
+                while spaces::connect(&*home, "work").await.is_err() {
+                    sleep(Duration::from_millis(200)).await;
+                }
+            };
+            timeout(LONG, comes)
+                .await
+                .expect("it lets this device in again");
+        }
+        later.shutdown_background();
+    };
+    tokio::join!(one("bad-grant"), one("blocked"));
+}
+
+/// The relay lets the device in again right after that, so whoever comes again gets there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_while_a_space_is_greeted_reaches_whoever_greets_it() {
+    let (first, other) = (Meets::new(None).await, Meets::new(None).await);
+    let split = Split::new([&first.url, &other.url], &[&first]).await;
+    *first.door.2.lock().unwrap() = Some(split.key);
+    let kept = split.connect().await.unwrap();
+    let space = split.at[0].clone();
+    space.mute.store(true, Relaxed);
+    let refuses = async {
+        while space.seen.lock().unwrap().len() < 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+        drop(kept);
+        // A busy machine can miss it.
+        loop {
+            let asked = first.asked();
+            *first.door.0.lock().unwrap() = Some("bad-grant".into());
+            first.cut.send_replace(());
+            while first.asked() == asked {
+                sleep(Duration::from_millis(5)).await;
+            }
+            sleep(Duration::from_millis(50)).await;
+            *first.door.0.lock().unwrap() = None;
+            space.mute.store(false, Relaxed);
+            sleep(SOON * 3).await;
+        }
+    };
+    let said = tokio::select! {
+        said = split.connect() => said.map(drop),
+        () = refuses => unreachable!(),
+    };
+    assert!(
+        matches!(&said, Err(LinkError::TurnedAway(why)) if why == "bad-grant"),
+        "{said:?}"
+    );
+    assert_eq!(
+        space
+            .came
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|what| **what == Protocol::Deck)
+            .count(),
+        1
+    );
+}
+
 /// As when the local network is gone and Tailscale is not, while the relays do not work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_silent_connection_is_replaced_by_one_to_another_address_whatever_the_relays_do() {
@@ -2474,7 +2691,7 @@ async fn a_silent_connection_is_replaced_by_one_to_another_address_whatever_the_
         let before = gone.spawn(bind()).await.unwrap();
         let after = bind().await;
         let at = before.addresses().await[0];
-        let (later, open) = leads_to(after.addresses().await[0]).await;
+        let (later, open) = leads_to(after.addresses().await[0], Duration::ZERO).await;
         let relays = match what {
             "none" => json!({}),
             _ => json!({ "relay_url": first.url, "other_relays": [other.url] }),
