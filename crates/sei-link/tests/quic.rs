@@ -2610,16 +2610,14 @@ async fn a_refusal_while_a_better_way_waits_for_another_dial_is_kept() {
     let (first, other) = (Meets::new(None).await, Meets::new(None).await);
     let split = Alone::new(&other, &first).await;
     let (before, gone) = split.open(&other, here()).await;
+    let over = split.connect().await.unwrap();
+    // The same connection all the time: one that has just begun can still be at the relay.
     let direct = async {
-        loop {
-            let over = split.connect().await.unwrap();
-            if over.way().is_some_and(|way| way != Way::Relay) {
-                return over;
-            }
-            sleep(Duration::from_millis(100)).await;
+        while over.way().is_none_or(|way| way == Way::Relay) {
+            sleep(Duration::from_millis(20)).await;
         }
     };
-    let over = timeout(LONG, direct).await.expect("it goes directly");
+    timeout(LONG, direct).await.expect("it goes directly");
     // It is noted as one that can be reached directly.
     sleep(SOON * 3).await;
     drop((over, before));
