@@ -514,8 +514,8 @@ fn a_machine_that_a_relay_refuses_while_it_is_direct_asks_no_relay_afterwards() 
     assert_eq!((door.refused(), counts()), (before, (2, 1)));
 }
 
-/// As when the Space's laptop goes to another network: its relay is lost for a moment, it has another
-/// public address then, and to find that out its port is opened anew under everybody.
+/// As when the Space's laptop goes to another network: its relay is lost for a moment, and it has another
+/// public address then. To find that out its port has to be opened anew, which waits for everybody.
 #[test]
 fn another_public_address_of_the_space_ends_no_turn_and_nobody_has_to_do_anything() {
     let (dir, project, _log, _service, up) = ready();
@@ -569,20 +569,25 @@ fn another_public_address_of_the_space_ends_no_turn_and_nobody_has_to_do_anythin
     let caught_up = || seen.lock().unwrap().0;
     wait_for("the device to look on", || caught_up() == 1);
 
+    let connected = || {
+        let log = fs::read_to_string(one.dir.path().join("run.log"));
+        log.unwrap().matches("sei: connected").count()
+    };
     let before = asked.lock().unwrap().len();
     last.store(9, Ordering::SeqCst);
     runtime.block_on(server.shutdown()).unwrap();
     let _relay = runtime.block_on(relay::official(Some(at)));
-    // From a port of its own first, and then from the one that it opens anew.
-    wait_for("the port to be opened anew", || {
+    // From a port of its own first, and only then from the one that it opens anew.
+    let anew = || {
         let asked = asked.lock().unwrap();
         asked[before..].iter().any(|port| *port != asked[before])
+    };
+    wait_for("the change to be seen", || {
+        asked.lock().unwrap().len() > before
     });
-    wait_for("the machine to be back", || {
-        let log = fs::read_to_string(one.dir.path().join("run.log"));
-        log.unwrap().matches("sei: connected").count() > 1
-    });
-    wait_for("the device to be back", || caught_up() > 1);
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(!anew(), "it is opened anew under a machine that works");
+    assert_eq!((connected(), caught_up()), (1, 1), "somebody was cut off");
     assert!(copy.join("began").exists(), "the turn waited for all that");
 
     fs::write(copy.join("go"), "").unwrap();
@@ -601,6 +606,8 @@ fn another_public_address_of_the_space_ends_no_turn_and_nobody_has_to_do_anythin
     let seen = seen.lock().unwrap();
     assert_eq!(seen.1, sdk::history(home, &session));
     assert_eq!(seen.2.as_deref(), Some("idle"));
+    drop(one);
+    wait_for("the port to be opened anew", anew);
 }
 
 #[test]

@@ -92,7 +92,7 @@ impl Route {
         let last = LAST.lock().unwrap().get(&self.host).cloned();
         let mut order: Vec<_> = self.relays.iter().collect();
         order.sort_by_key(|relay| Some(&relay.url) != last.as_ref());
-        let look = |relay| async move { (relay, self.leads(relay, &self.direct).await) };
+        let look = |relay| async move { (relay, self.look(relay, &self.direct).await) };
         let mut others = order.split_off(1);
         let mut looks: FuturesUnordered<_> = order.into_iter().map(look).collect();
         let mut ahead = pin!(sleep(AHEAD));
@@ -101,8 +101,12 @@ impl Route {
             tokio::select! {
                 Some((relay, peer)) = looks.next() => match peer {
                     Err(LinkError::Unreachable(why)) => failed.push((&relay.url, why)),
-                    // What a relay or the Space decided is not got around elsewhere.
-                    done => return done,
+                    // What a relay decided is not got around elsewhere.
+                    Err(e) => return Err(e),
+                    Ok((peer, probe)) => {
+                        probe.close();
+                        return Ok(peer);
+                    }
                 },
                 () = &mut ahead, if !others.is_empty() => {}
                 else => break,
@@ -212,12 +216,19 @@ impl Route {
     /// The first relay but the one `at` that leads to the Space, or what one decided about this device.
     async fn elsewhere(&self, at: &str) -> Result<Found, String> {
         let others = self.relays.iter().filter(|relay| relay.url != at);
-        let looks = others
-            .map(|relay| async move { (relay, timeout(HEAD_START, self.leads(relay, &[])).await) });
+        let looks = others.map(|relay| async move {
+            let leads = async {
+                let (peer, probe) = self.look(relay, &[]).await?;
+                let leads = probe.comes_through(&relay.url).await;
+                probe.close();
+                Ok(leads.then(|| Found::Through(relay.url.clone(), peer)))
+            };
+            timeout(HEAD_START, leads).await
+        });
         let mut looks: FuturesUnordered<_> = looks.collect();
-        while let Some((relay, peer)) = looks.next().await {
-            match peer {
-                Ok(Ok(peer)) => return Ok(Found::Through(relay.url.clone(), peer)),
+        while let Some(found) = looks.next().await {
+            match found {
+                Ok(Ok(Some(found))) => return Ok(found),
                 Ok(Err(LinkError::TurnedAway(why))) => return Err(why),
                 _ => {}
             }
@@ -225,23 +236,22 @@ impl Route {
         Ok(Found::Nothing)
     }
 
-    /// The peer at `relay`, once the Space has answered there or at one of the addresses `direct`.
-    async fn leads(&self, relay: &Relay, direct: &[SocketAddr]) -> Result<Arc<Peer>, LinkError> {
+    /// The peer at `relay`, and what it reached the Space with, there or at one of the addresses `direct`.
+    async fn look(
+        &self,
+        relay: &Relay,
+        direct: &[SocketAddr],
+    ) -> Result<(Arc<Peer>, Connection), LinkError> {
         let peer = self.peer(Some(relay)).await?;
         // This protocol does nothing there by itself. A machine that runs Sessions would take the
         // place of the one that is there.
-        let probe = match peer.probe(&self.host, direct).await {
+        match peer.probe(&self.host, direct).await {
+            Ok(probe) => Ok((peer, probe)),
             Err(LinkError::Unreachable(why)) => {
                 let decided = decision(&peer).map(LinkError::TurnedAway);
-                return Err(decided.unwrap_or(LinkError::Unreachable(why)));
+                Err(decided.unwrap_or(LinkError::Unreachable(why)))
             }
-            made => made?,
-        };
-        let leads = !direct.is_empty() || probe.comes_through(&relay.url).await;
-        probe.close();
-        match leads {
-            true => Ok(peer),
-            false => Err(LinkError::Unreachable("it did not answer there".into())),
+            Err(e) => Err(e),
         }
     }
 }
